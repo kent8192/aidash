@@ -72,6 +72,7 @@ pub(crate) struct ThreadInsert<'a> {
 	pub title: &'a str,
 	pub scratch_space_id: Uuid,
 	pub created_by: &'a str,
+	pub completion_review: Option<bool>,
 }
 
 pub(crate) enum RunSave {
@@ -232,6 +233,11 @@ pub struct Store {
 	/// admitting `ItemMigrated` transitions out of an image-mismatch
 	/// `JudgmentHold`. Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) image_hold_recovery: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for Journal outer-edge transitions (ADR 0227 §6):
+	/// emitting `InterventionParked`, `InterventionResumeAuthorized`,
+	/// `InterventionHoldCleared`, and scoped `HoldReleased` fields. Defaults to
+	/// `false` (phase 1 reader-first rollout).
+	pub(crate) journal_outer_edges: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -794,6 +800,7 @@ impl Store {
 			)),
 			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			image_hold_recovery: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			journal_outer_edges: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -925,6 +932,25 @@ impl Store {
 	/// Readers always accept replaying them during phase 1.
 	pub fn image_hold_recovery_enabled(&self) -> bool {
 		self.image_hold_recovery
+			.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0227 §6 phase-2 Journal outer-edge switch from `[deployment]`.
+	pub fn with_journal_outer_edges(mut self, enabled: bool) -> Self {
+		self.journal_outer_edges = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0227 §6 phase-2 Journal outer-edge switch across clones of this Store.
+	pub fn set_journal_outer_edges(&self, enabled: bool) {
+		self.journal_outer_edges
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether Journal outer-edge event shapes are emitted (ADR 0227 §6).
+	/// Readers always accept replaying them during phase 1.
+	pub fn journal_outer_edges_enabled(&self) -> bool {
+		self.journal_outer_edges
 			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
@@ -1076,6 +1102,7 @@ impl Store {
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
 			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1164,6 +1191,7 @@ impl Store {
 			role_prompts: self.role_prompts.clone(),
 			conductor_requests: self.conductor_requests.clone(),
 			image_hold_recovery: self.image_hold_recovery.clone(),
+			journal_outer_edges: self.journal_outer_edges.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1309,6 +1337,7 @@ impl Store {
 										title: &title,
 										scratch_space_id,
 										created_by: &owner,
+										completion_review: None,
 									},
 								)
 								.await?;
@@ -1361,6 +1390,7 @@ impl Store {
 			title,
 			scratch_space_id,
 			created_by,
+			completion_review,
 		} = input;
 		nonempty(title, "title")?;
 		let w_row = crate::database::lock_order::execute_fresh_row_returning_optional(
@@ -1378,6 +1408,7 @@ impl Store {
 						Alias::new("scratch_space_id"),
 						Alias::new("created_by"),
 						Alias::new("card_thread_id"),
+						Alias::new("completion_review"),
 					])
 					.from_subquery(
 						Query::select()
@@ -1394,6 +1425,7 @@ impl Store {
 							.expr(Expr::value(scratch_space_id))
 							.expr(Expr::value(created_by.to_owned()))
 							.expr(Expr::value(card_thread_id))
+							.expr(Expr::value(completion_review))
 							.to_owned(),
 					)
 					.returning_all();
@@ -1437,7 +1469,7 @@ impl Store {
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						store.update_title_in(tx, id, revision, &title).await
+						store.update_thread_in(tx, id, revision, &title, None).await
 					})
 					.await
 			})
@@ -1446,12 +1478,13 @@ impl Store {
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
 	}
-	pub(crate) async fn update_title_in(
+	pub(crate) async fn update_thread_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		id: Uuid,
 		revision: i64,
 		title: &str,
+		completion_review: Option<Option<bool>>,
 	) -> Result<Thread> {
 		nonempty(title, "title")?;
 		let w_row = crate::database::lock_order::execute_update_returning_optional(
@@ -1460,20 +1493,24 @@ impl Store {
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			|update| {
+				update.value_expr(
+					Alias::new("title"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(title.to_owned()).into()],
+					),
+				);
+				if let Some(review) = completion_review {
+					update.value_expr(Alias::new("completion_review"), Expr::value(review));
+				}
 				update
-					.value_expr(
-						Alias::new("title"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(title.to_owned()).into()],
-						),
-					)
 					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(id = ? AND revision = ?)".to_owned(),
 						vec![
 							Expr::value(id).into(),
-							Expr::value(revision).into()],
+							Expr::value(revision).into(),
+						],
 					))
 					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
@@ -2882,10 +2919,8 @@ impl Store {
 		parent: Option<&Attempt>,
 	) -> Result<Task> {
 		let id = task.id;
-		let active_children: bool = {
-			let query_bind_1 = id;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
-		};
+		let active_children =
+			crate::apps::workspaces::models::Task::unfinished_children(&mut **tx, id).await?;
 		if active_children {
 			return Err(Error::Conflict(
 				"resolve or abandon this task's children first".into(),
@@ -3180,6 +3215,7 @@ impl Store {
 		completion: &aidash_domain::deliverable::Completion,
 		tracked: bool,
 		abandon: &[Uuid],
+		prepared: Option<std::sync::Arc<super::task_pods::fold::gate::Prepared>>,
 	) -> std::result::Result<(Task, aidash_domain::deliverable::Completion), Settling> {
 		enum Ending {
 			Ended(Box<(Task, aidash_domain::deliverable::Completion)>),
@@ -3190,49 +3226,81 @@ impl Store {
 		let owned = scope.clone();
 		let owner = owner.to_owned();
 		let key = key.to_owned();
-		let completion = completion.clone();
+		let original = completion.clone();
 		let abandon = abandon.to_vec();
 		let ending = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-					outside,
-					&store.pool,
-					&owned,
-					async |tx| {
-						nonempty(&key, "idempotency key")?;
-						store
-							.conductor_may_complete(tx, id, run, &completion)
-							.await?;
-						if let Some(card) = super::settle::defer(
-							tx,
-							id,
-							run,
-							&owner,
-							&key,
-							&completion,
-							publication,
-							&abandon,
-						)
-						.await?
-						{
-							return Ok(Ending::Settling(card));
-						}
-						store
-							.complete_in(
+				let review_id = prepared.as_ref().and_then(|candidate| candidate.review);
+				let result =
+					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+						outside,
+						&store.pool,
+						&owned,
+						async |tx| {
+							nonempty(&key, "idempotency key")?;
+							let mut completion = original.clone();
+							if let Some(review) = review_id {
+								let published =
+									Box::pin(crate::apps::drives::jobs::review::publish(
+										tx, &store, run, review,
+									))
+									.await?;
+								completion.deliverable.drive_versions.extend(published);
+							}
+
+							store
+								.conductor_may_complete(tx, id, run, &completion)
+								.await?;
+							if let Some(candidate) = prepared.as_ref() {
+								candidate.lock(tx).await?;
+							} else if let Some(card) = super::settle::defer(
 								tx,
 								id,
+								run,
 								&owner,
 								&key,
 								&completion,
 								publication,
-								None,
 								&abandon,
 							)
-							.await
-							.map(|ended| Ending::Ended(Box::new(ended)))
-					},
-				)
-				.await
+							.await?
+							{
+								return Ok(Ending::Settling(card));
+							}
+							let mut ended = store
+								.complete_in(
+									tx,
+									id,
+									&owner,
+									&key,
+									&completion,
+									publication,
+									None,
+									&abandon,
+								)
+								.await?;
+							if let Some(candidate) = prepared.as_ref() {
+								Box::pin(candidate.commit(&store, tx, &ended.0, &mut ended.1))
+									.await?;
+							}
+							Ok(Ending::Ended(Box::new(ended)))
+						},
+					)
+					.await;
+				// A conflicting Drive rolls back all staged publications and Task settlement
+				// before the saved review continuation is parked again.
+				if let (Some(review), Err(Error::Conflict(detail))) = (review_id, &result)
+					&& detail == crate::apps::drives::jobs::review::PUBLICATION_CHANGED
+				{
+					store
+						.control_pool
+						.scoped_with(outside, &owned, async |tx| {
+							super::completion_reviews::repark(tx, review, true, detail).await
+						})
+						.await?;
+					return Err(Error::TransactionPending);
+				}
+				result
 			})
 		})
 		.await
@@ -3492,6 +3560,9 @@ impl Store {
 		}
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
+		}
+		if !impossible {
+			super::tools::script::completion::accept(self, &mut **tx, &t, &completion.text).await?;
 		}
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
@@ -5860,6 +5931,8 @@ tx.as_mut(),
 			&& !task.status.is_terminal()
 		{
 			finalization::after_runs(tx, task).await?;
+		} else {
+			super::tools::script::settlement::task_ended(tx.as_mut(), run.task_id).await?;
 		}
 		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
 		let saved: crate::domain::run_state::RawRun = crate::database::query_as(
@@ -5963,6 +6036,8 @@ tx.as_mut(),
 				.await?
 				.ok_or_else(|| Error::Conflict("task unavailable".into()))?;
 				super::task_pods::stint::park_pending(tx, &task).await?;
+				super::completion_reviews::retire_for_run(tx.as_mut(), run_id, "Run cancelled")
+					.await?;
 				settlement::failed(
 					&store,
 					tx,

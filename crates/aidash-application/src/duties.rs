@@ -436,7 +436,8 @@ async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Re
 	replace_deleted_thread(scope, duty, &definition).await?;
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &definition).await?;
-	let rewatched = definition.watcher != duty.definition.watcher;
+	let rewatched = definition.watcher != duty.definition.watcher
+		|| definition.watcher_tool != duty.definition.watcher_tool;
 	duty.definition = definition;
 	let now = scope.now();
 	if retimed && duty.halt.is_none() {

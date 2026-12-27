@@ -822,8 +822,6 @@ fn the_evaluator_settles_an_item_on_the_worker_stack(database: DatabaseFuture) {
 async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	use crate::apps::identity::services::interaction;
 	use reinhardt::test::{fixtures::server::test_server_guard, stub::StubRouter};
-	use std::sync::Arc;
-	use tokio::sync::RwLock;
 
 	database.tenant("acme").await;
 	let mut store = Store::from_pool(
@@ -932,6 +930,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -1053,12 +1052,12 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 			.await
 			.unwrap()
 			.unwrap();
-		let authority = super::super::super::WorkerAuthority {
-			access: Arc::new(RwLock::new(super::super::super::AuthoritySlot::active(
-				access,
-			))),
-			remote: None,
-		};
+		let authority = super::super::super::WorkerAuthority::new(
+			store.clone(),
+			run.metadata(),
+			None,
+			super::super::super::ToolBatchLease::of_calls(access),
+		);
 		assert_eq!(
 			crate::database::provider_io::open(),
 			1,
@@ -1088,9 +1087,11 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		.with_authority(Some(authority.clone()));
 	let key = run.completion_key();
 	let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
-	Box::pin(home.complete(&key, &completion, &[]))
-		.await
-		.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(home.complete(outside, &key, &completion, &[])).await
+	}))
+	.await
+	.unwrap();
 	drop(home);
 	assert_eq!(
 		crate::database::provider_io::open(),
@@ -1098,11 +1099,8 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 		"Home::complete must restore its authority transaction after dispatch"
 	);
 
-	let access = Arc::try_unwrap(authority.access)
-		.ok()
-		.expect("no dangling authority handle")
-		.into_inner();
-	access.finish(Ok(())).await.unwrap();
+	assert!(authority.is_held().await);
+	authority.finish(Ok(())).await.unwrap();
 	assert_eq!(crate::database::provider_io::open(), 0);
 
 	let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -1131,7 +1129,7 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				&reader,
 				"work_return",
 				json!({"content":"Page one transcribed"}),
-				None,
+				&Default::default(),
 				"return-1",
 			)
 			.await;
@@ -1187,12 +1185,12 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 					.await
 					.unwrap()
 					.unwrap();
-				let authority = super::super::super::WorkerAuthority {
-					access: Arc::new(RwLock::new(super::super::super::AuthoritySlot::active(
-						access,
-					))),
-					remote: None,
-				};
+				let authority = super::super::super::WorkerAuthority::new(
+					store.clone(),
+					reader.metadata(),
+					None,
+					super::super::super::ToolBatchLease::of_calls(access),
+				);
 				assert_eq!(crate::database::provider_io::open(), 1);
 				let returned = Box::pin(authority.conduct(
 					outside,
@@ -1204,9 +1202,8 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 				))
 				.await;
 				assert_eq!(crate::database::provider_io::open(), 1);
-				let access = Arc::try_unwrap(authority.access).ok().unwrap().into_inner();
-				assert!(access.is_active());
-				access.finish(Ok(())).await.unwrap();
+				assert!(authority.is_held().await);
+				authority.finish(Ok(())).await.unwrap();
 				assert_eq!(crate::database::provider_io::open(), 0);
 				returned
 			},
@@ -1370,6 +1367,7 @@ async fn conductor_card(
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await
@@ -2533,6 +2531,7 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 				scratch_space_id: None,
 				correction: None,
 				share_intended: false,
+				completion_review: None,
 			},
 		))
 		.await

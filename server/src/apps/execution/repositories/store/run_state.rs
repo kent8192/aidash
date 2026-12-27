@@ -13,7 +13,7 @@ pub(crate) type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RecoveryPosition {
 	pub cursor: RecoveryCursor,
-	/// When the scan was last at the front of the line (#1860).
+	/// When the active round began, even if a claim rewound the cursor (#1860).
 	pub round: Option<DateTime<Utc>>,
 }
 

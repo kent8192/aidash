@@ -96,6 +96,7 @@ impl SemanticSearchRepository for Repository {
 		node: &str,
 		grant: Uuid,
 	) -> Result<(Self::Scope<'a>, Description)> {
+		outside.require_disposed("SemanticSearchRepository::description")?;
 		outside.assert_current_task("SemanticSearchRepository::description");
 		let (access, description) =
 			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;

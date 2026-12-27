@@ -583,7 +583,11 @@ mod tests {
 
 	#[async_trait]
 	impl BindingResolver for TestBackend {
-		async fn tools(&self, _: &Run) -> Result<Tools> {
+		async fn tools(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<Tools> {
 			Ok(self.0.tools.lock().unwrap().clone())
 		}
 	}
@@ -658,20 +662,36 @@ mod tests {
 		fn is_remote(&self) -> bool {
 			false
 		}
-		async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+		async fn action(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &str,
+			_: &str,
+			_: Uuid,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn inference(&self) -> Result<()> {
+		async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
-		async fn tool(&self, _: &ToolCall, _: &ToolContract) -> Result<()> {
+		async fn tool(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &ToolCall,
+			_: &ToolContract,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn human_read(&self, _: Uuid) -> Result<()> {
+		async fn human_read(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn tool_call_approval(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 		) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -679,15 +699,21 @@ mod tests {
 		}
 		async fn approval_mode(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 		) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 			Ok(None)
 		}
-		async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+		async fn answer_deadline(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<Option<i64>> {
 			Ok(None)
 		}
 		async fn approval_judgement(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: Uuid,
 		) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -695,6 +721,7 @@ mod tests {
 		}
 		async fn settle_judgement(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: Uuid,
 			_: aidash_application::capabilities::approvals::Settlement,
@@ -738,6 +765,7 @@ mod tests {
 		}
 		async fn admit_inference(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: &ModelRequest,
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -899,16 +927,28 @@ mod tests {
 				thread_retrieved: false,
 			}
 		}
-		async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+		async fn recheck_source_observation(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: &Value,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn direct_skills(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 		) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 			Ok(vec![])
 		}
-		async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+		async fn direct_skill_body(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: Uuid,
+			_: &str,
+		) -> Result<Option<String>> {
 			Ok(None)
 		}
 		async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
@@ -920,7 +960,11 @@ mod tests {
 				key_version: 1,
 			})
 		}
-		async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+		async fn retrieval_scope(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<RetrievalScope> {
 			Ok(RetrievalScope {
 				tenant: "tenant-a".into(),
 				subject: "alice".into(),
@@ -932,6 +976,7 @@ mod tests {
 		}
 		async fn source_retrieval_key(
 			&self,
+			outside: &mut aidash_application::OutsideTx,
 			run: &Run,
 			_: &str,
 			frame: ContextSourceFrame<'_>,
@@ -946,7 +991,7 @@ mod tests {
 				vec![],
 				frame.budget,
 				"binding".into(),
-				self.retrieval_scope(run).await?,
+				self.retrieval_scope(outside, run).await?,
 			))
 		}
 		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
@@ -963,6 +1008,7 @@ mod tests {
 		}
 		async fn transition_terminal_run_messages(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			status: TaskStatus,
 		) -> Result<TaskStatus> {
@@ -986,6 +1032,7 @@ mod tests {
 		}
 		async fn summary_dependencies_current(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			_: &aidash_domain::context::summary::SummaryDependencies,
 		) -> Result<bool> {

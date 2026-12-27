@@ -1,25 +1,28 @@
 //! Authority Changes and the new work that waits for them (ADR 0121).
 //!
-//! An Authority Change waits on the row locks of work using the old authority.
-//! A private PNG decode can finish after a change. The attachment service
-//! ends its read lease first and reauthorizes before using any result. A
-//! waiting `FOR UPDATE` does not stop new `FOR SHARE` requests, so while work
-//! overlaps it would never get its turn. So it raises a flag for its Tenant,
-//! an exclusive advisory lock its transaction holds, and new work tests that
-//! flag at its entrance. New work holds no advisory lock and no connection
-//! while it waits, and code inside an open hold never tests, so nothing can
-//! wait on itself.
+//! An Authority Change waits on the row locks of work using the old authority
+//! and on any admitted external call or Runner write that released its
+//! transaction around external I/O (ADR 0010, ADR 0234). A private PNG decode
+//! can finish after a change. The attachment service ends its read lease first
+//! and reauthorizes before using any result. A waiting `FOR UPDATE` does not
+//! stop new `FOR SHARE` requests, so while work overlaps it would never get its
+//! turn. So it raises a flag for its Tenant, an exclusive advisory lock its
+//! transaction holds, and new work tests that flag at its entrance. New work
+//! holds no advisory lock and no connection while it waits, and code inside an
+//! open hold never tests, so nothing can wait on itself.
 use crate::{Error, Result, database::native::Pool};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
+use sqlx::Connection as _;
 use std::{
 	collections::HashMap,
-	sync::{LazyLock, Mutex, OnceLock},
+	sync::{Arc, LazyLock, Mutex, OnceLock},
 	time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 const SETTING: &str = "AIDASH_POLICY_WAIT_SECONDS";
 const DEFAULT_LIMIT: Duration = Duration::from_secs(10);
@@ -29,6 +32,8 @@ const RECHECK: Duration = Duration::from_millis(200);
 /// waits one part in `1 + PAUSE_LIMITS` of the time.
 const PAUSE_LIMITS: u32 = 3;
 const FLAG_SEED: i64 = 71_003_768;
+const IN_FLIGHT_SEED: i64 = 71_003_769;
+const SUBNODE_IN_FLIGHT_SEED: i64 = 71_003_770;
 /// Transaction-local, so it ends with the flag it records, savepoints included.
 const RAISED: &str = "aidash.authority_change_raised";
 
@@ -117,6 +122,26 @@ fn flag(tenant: &str) -> SimpleExpr {
 		vec![
 			Expr::value(tenant.to_owned()).into(),
 			Expr::value(FLAG_SEED).into(),
+		],
+	)
+}
+
+fn in_flight_flag(tenant: &str) -> SimpleExpr {
+	SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(tenant.to_owned()).into(),
+			Expr::value(IN_FLIGHT_SEED).into(),
+		],
+	)
+}
+
+pub(crate) fn subnode_in_flight_flag(subnode: Uuid) -> SimpleExpr {
+	SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(subnode.to_string()).into(),
+			Expr::value(SUBNODE_IN_FLIGHT_SEED).into(),
 		],
 	)
 }
@@ -240,6 +265,21 @@ pub async fn raise(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Wai
 	set_local(&mut *tx, RAISED, "1".to_owned()).await?;
 	let oldest = oldest_holder(&mut *tx).await;
 	limit_locks(&mut *tx, remaining(started, limit)).await?;
+	if let Err(error) = crate::database::lock_order::advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryAuthorityInFlight,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![in_flight_flag(tenant)],
+	)
+	.await
+	{
+		return Err(if error.has_database_code("55P03") {
+			refuse(&database, tenant, started.elapsed(), oldest)
+		} else {
+			error
+		});
+	}
+	limit_locks(&mut *tx, remaining(started, limit)).await?;
 	Ok(Waiting {
 		first: Some(First {
 			tenant: tenant.to_owned(),
@@ -356,6 +396,472 @@ pub(crate) async fn enter_releasing(
 	visibility.suspend().await?;
 	enter(&store.pool, tenant).await;
 	visibility.resume(store).await
+}
+
+/// Process-local sentinel holding PostgreSQL session-level shared advisory
+/// locks for admitted external calls and Runner writes that run without an open
+/// database transaction (ADR 0010, ADR 0121, ADR 0234).
+///
+/// One lazy dedicated connection outside the application pools holds every
+/// active lock on this `Pool` with no open transaction (`idle`, no `xact_start`)
+/// and closes immediately whenever the held count drops to zero.
+pub struct InFlightLocks {
+	options: Arc<sqlx::postgres::PgConnectOptions>,
+	state: Mutex<SentinelState>,
+}
+
+enum SentinelState {
+	Idle,
+	Running {
+		generation: u64,
+		tx: tokio::sync::mpsc::UnboundedSender<SentinelCommand>,
+	},
+	Closed,
+}
+
+#[derive(Clone, Debug)]
+enum InFlightKey {
+	Authority(String),
+	Subnode(Uuid),
+}
+
+enum SentinelCommand {
+	TryAcquireAuthority {
+		tenant: String,
+		reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
+	},
+	AcquireSubnode {
+		subnode: Uuid,
+		reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
+	},
+	Release {
+		key: InFlightKey,
+		done: Option<tokio::sync::oneshot::Sender<()>>,
+	},
+	Close {
+		done: tokio::sync::oneshot::Sender<()>,
+	},
+}
+
+/// Shared session advisory lock held while an admitted external call or
+/// Subnode Runner write runs with its database transaction released.
+///
+/// Call [`Self::release`] after reacquiring the step's transaction lease or
+/// committing the final settlement. Dropping without calling `release` queues
+/// an asynchronous unlock so cancellation never leaks a lock.
+pub struct InFlightHoldGuard {
+	locks: Option<Arc<InFlightLocks>>,
+	key: InFlightKey,
+}
+
+impl InFlightHoldGuard {
+	/// Disarm this guard when the sentinel releases the lock directly.
+	fn disarm(&mut self) {
+		self.locks = None;
+	}
+
+	/// Release the session advisory lock and wait until PostgreSQL confirms it.
+	pub async fn release(mut self) {
+		let Some(locks) = self.locks.take() else {
+			return;
+		};
+		locks.release_confirmed(self.key.clone()).await;
+	}
+}
+
+impl Drop for InFlightHoldGuard {
+	fn drop(&mut self) {
+		let Some(locks) = self.locks.take() else {
+			return;
+		};
+		locks.release_on_drop(self.key.clone());
+	}
+}
+
+impl InFlightLocks {
+	pub(crate) fn new(options: Arc<sqlx::postgres::PgConnectOptions>) -> Arc<Self> {
+		Arc::new(Self {
+			options,
+			state: Mutex::new(SentinelState::Idle),
+		})
+	}
+
+	/// Atomically test the Tenant's Authority Change flag and acquire its shared
+	/// in-flight session advisory lock. Returns `Ok(None)` when an Authority
+	/// Change is already raised so unsent calls freeze behind it (ADR 0121).
+	pub async fn try_acquire_authority(
+		self: &Arc<Self>,
+		tenant: &str,
+	) -> Result<Option<InFlightHoldGuard>> {
+		self.request(|reply| SentinelCommand::TryAcquireAuthority {
+			tenant: tenant.to_owned(),
+			reply,
+		})
+		.await
+	}
+
+	/// Acquire the shared Subnode in-flight session advisory lock while the
+	/// caller holds `Subnodes` `FOR SHARE`, so a concurrent Subnode end waits
+	/// for the Runner write and its settlement before dissolving the Subnode.
+	pub async fn acquire_subnode(self: &Arc<Self>, subnode: Uuid) -> Result<InFlightHoldGuard> {
+		self.request(|reply| SentinelCommand::AcquireSubnode { subnode, reply })
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))
+	}
+
+	/// Close any open sentinel connection when the owning `Pool` closes.
+	pub(crate) async fn close(&self) {
+		let tx = {
+			let mut guard = self
+				.state
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			match std::mem::replace(&mut *guard, SentinelState::Closed) {
+				SentinelState::Running { tx, .. } => Some(tx),
+				SentinelState::Idle | SentinelState::Closed => None,
+			}
+		};
+		if let Some(tx) = tx {
+			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+			if tx.send(SentinelCommand::Close { done: done_tx }).is_ok() {
+				let _ = done_rx.await;
+			}
+		}
+	}
+
+	async fn request<F>(self: &Arc<Self>, make: F) -> Result<Option<InFlightHoldGuard>>
+	where
+		F: Fn(tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>) -> SentinelCommand,
+	{
+		for _ in 0..2 {
+			let tx = self.ensure_sentinel()?;
+			let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+			if tx.send(make(reply_tx)).is_err() {
+				continue;
+			}
+			match reply_rx.await {
+				Ok(result) => return result,
+				Err(_) => continue,
+			}
+		}
+		Err(Error::Conflict(
+			"in-flight authority sentinel is unavailable".into(),
+		))
+	}
+
+	fn ensure_sentinel(
+		self: &Arc<Self>,
+	) -> Result<tokio::sync::mpsc::UnboundedSender<SentinelCommand>> {
+		let mut guard = self
+			.state
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		match &*guard {
+			SentinelState::Running { tx, .. } => Ok(tx.clone()),
+			SentinelState::Closed => Err(Error::Conflict(
+				"in-flight authority sentinel is closed".into(),
+			)),
+			SentinelState::Idle => {
+				static NEXT_GEN: std::sync::atomic::AtomicU64 =
+					std::sync::atomic::AtomicU64::new(1);
+				let generation = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+				*guard = SentinelState::Running {
+					generation,
+					tx: tx.clone(),
+				};
+				drop(guard);
+				let locks = Arc::clone(self);
+				tokio::spawn(run_in_flight_sentinel(locks, generation, rx));
+				Ok(tx)
+			}
+		}
+	}
+
+	async fn release_confirmed(&self, key: InFlightKey) {
+		let tx = {
+			let guard = self
+				.state
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			match &*guard {
+				SentinelState::Running { tx, .. } => Some(tx.clone()),
+				SentinelState::Idle | SentinelState::Closed => None,
+			}
+		};
+		if let Some(tx) = tx {
+			let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+			if tx
+				.send(SentinelCommand::Release {
+					key,
+					done: Some(done_tx),
+				})
+				.is_ok()
+			{
+				let _ = done_rx.await;
+			}
+		}
+	}
+
+	fn release_on_drop(&self, key: InFlightKey) {
+		let tx = {
+			let guard = self
+				.state
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner);
+			match &*guard {
+				SentinelState::Running { tx, .. } => Some(tx.clone()),
+				SentinelState::Idle | SentinelState::Closed => None,
+			}
+		};
+		if let Some(tx) = tx {
+			let _ = tx.send(SentinelCommand::Release { key, done: None });
+		}
+	}
+}
+
+fn sentinel_error(error: sqlx::Error) -> Error {
+	Error::Conflict(format!("in-flight advisory lock failed: {error}"))
+}
+
+async fn connect_sentinel(
+	options: &sqlx::postgres::PgConnectOptions,
+) -> std::result::Result<sqlx::PgConnection, sqlx::Error> {
+	let options = options
+		.clone()
+		.application_name("aidash-in-flight-sentinel");
+	sqlx::PgConnection::connect_with(&options).await
+}
+
+async fn sentinel_try_acquire_authority(
+	conn: &mut sqlx::PgConnection,
+	tenant: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+	// Autocommit single statement: `pg_try_advisory_xact_lock_shared` tests the
+	// Authority Change flag and releases it when the statement finishes, while
+	// `CASE WHEN` guarantees `pg_try_advisory_lock_shared` runs only if clear.
+	sqlx::query_scalar(
+		"SELECT CASE \
+		 WHEN pg_try_advisory_xact_lock_shared(hashtextextended($1, $2)) \
+		 THEN pg_try_advisory_lock_shared(hashtextextended($1, $3)) \
+		 ELSE false END",
+	)
+	.bind(tenant)
+	.bind(FLAG_SEED)
+	.bind(IN_FLIGHT_SEED)
+	.fetch_one(conn)
+	.await
+}
+
+async fn sentinel_acquire_subnode(
+	conn: &mut sqlx::PgConnection,
+	subnode: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+	sqlx::query_scalar("SELECT pg_try_advisory_lock_shared(hashtextextended($1, $2))")
+		.bind(subnode.to_string())
+		.bind(SUBNODE_IN_FLIGHT_SEED)
+		.fetch_one(conn)
+		.await
+}
+
+async fn sentinel_unlock(
+	conn: &mut sqlx::PgConnection,
+	key: &InFlightKey,
+) -> std::result::Result<bool, sqlx::Error> {
+	let (value, seed) = match key {
+		InFlightKey::Authority(tenant) => (tenant.clone(), IN_FLIGHT_SEED),
+		InFlightKey::Subnode(subnode) => (subnode.to_string(), SUBNODE_IN_FLIGHT_SEED),
+	};
+	sqlx::query_scalar("SELECT pg_advisory_unlock_shared(hashtextextended($1, $2))")
+		.bind(value)
+		.bind(seed)
+		.fetch_one(conn)
+		.await
+}
+
+async fn run_in_flight_sentinel(
+	locks: Arc<InFlightLocks>,
+	generation: u64,
+	mut rx: tokio::sync::mpsc::UnboundedReceiver<SentinelCommand>,
+) {
+	let mut conn: Option<sqlx::PgConnection> = None;
+	let mut held_count: usize = 0;
+
+	while let Some(command) = rx.recv().await {
+		let mut close_reply: Option<tokio::sync::oneshot::Sender<()>> = None;
+		let mut release_reply: Option<tokio::sync::oneshot::Sender<()>> = None;
+		let mut force_close = false;
+
+		match command {
+			SentinelCommand::TryAcquireAuthority { tenant, reply } => {
+				if !reply.is_closed() {
+					let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
+						Box::pin(sentinel_try_acquire_authority(c, &tenant))
+					})
+					.await;
+					let key = InFlightKey::Authority(tenant);
+					finish_acquire(&locks, &mut conn, &mut held_count, key, acquired, reply).await;
+				}
+			}
+			SentinelCommand::AcquireSubnode { subnode, reply } => {
+				if !reply.is_closed() {
+					let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
+						Box::pin(sentinel_acquire_subnode(c, subnode))
+					})
+					.await;
+					let key = InFlightKey::Subnode(subnode);
+					finish_acquire(&locks, &mut conn, &mut held_count, key, acquired, reply).await;
+				}
+			}
+			SentinelCommand::Release { key, done } => {
+				release_reply = done;
+				release_held(&mut conn, &mut held_count, &key).await;
+			}
+			SentinelCommand::Close { done } => {
+				close_reply = Some(done);
+				force_close = true;
+			}
+		}
+
+		if force_close {
+			if let Some(active) = conn.take() {
+				let _ = active.close().await;
+			}
+			if let Some(done) = close_reply {
+				let _ = done.send(());
+			}
+			return;
+		}
+
+		if held_count == 0 {
+			let should_exit = {
+				let mut guard = locks
+					.state
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner);
+				if rx.is_empty() {
+					if matches!(
+						&*guard,
+						SentinelState::Running {
+							generation: current,
+							..
+						} if *current == generation
+					) {
+						*guard = SentinelState::Idle;
+					}
+					true
+				} else {
+					false
+				}
+			};
+			if should_exit {
+				drop(rx);
+				if let Some(active) = conn.take() {
+					let _ = active.close().await;
+				}
+				if let Some(done) = release_reply {
+					let _ = done.send(());
+				}
+				return;
+			}
+		}
+
+		if let Some(done) = release_reply {
+			let _ = done.send(());
+		}
+	}
+
+	if let Some(active) = conn.take() {
+		let _ = active.close().await;
+	}
+	let mut guard = locks
+		.state
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	if matches!(
+		&*guard,
+		SentinelState::Running {
+			generation: current,
+			..
+		} if *current == generation
+	) {
+		*guard = SentinelState::Idle;
+	}
+}
+
+/// Transfer an owned [`InFlightHoldGuard`] through `reply` so cancellation
+/// after send drops the guard and queues an unlock. If the receiver is already
+/// gone when sending, disarm the guard and unlock synchronously on `conn`.
+async fn finish_acquire(
+	locks: &Arc<InFlightLocks>,
+	conn: &mut Option<sqlx::PgConnection>,
+	held_count: &mut usize,
+	key: InFlightKey,
+	acquired: Result<bool>,
+	reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
+) {
+	let response = match acquired {
+		Ok(true) => {
+			*held_count += 1;
+			Ok(Some(InFlightHoldGuard {
+				locks: Some(Arc::clone(locks)),
+				key: key.clone(),
+			}))
+		}
+		Ok(false) => Ok(None),
+		Err(error) => Err(error),
+	};
+	if let Err(Ok(Some(mut guard))) = reply.send(response) {
+		guard.disarm();
+		release_held(conn, held_count, &key).await;
+	}
+}
+
+async fn release_held(
+	conn: &mut Option<sqlx::PgConnection>,
+	held_count: &mut usize,
+	key: &InFlightKey,
+) {
+	if *held_count > 0 {
+		*held_count -= 1;
+		if let Some(active) = conn.as_mut()
+			&& let Err(error) = sentinel_unlock(active, key).await
+		{
+			tracing::warn!(%error, ?key, "in-flight sentinel unlock failed; dropping connection");
+			*conn = None;
+			*held_count = 0;
+		}
+	}
+}
+
+async fn execute_acquire<'a, F>(
+	options: &sqlx::postgres::PgConnectOptions,
+	conn: &mut Option<sqlx::PgConnection>,
+	held_count: usize,
+	op: F,
+) -> Result<bool>
+where
+	F: for<'c> Fn(
+		&'c mut sqlx::PgConnection,
+	) -> futures_util::future::BoxFuture<'c, std::result::Result<bool, sqlx::Error>>,
+{
+	if conn.is_none() {
+		*conn = Some(connect_sentinel(options).await.map_err(sentinel_error)?);
+	}
+	let result = op(conn.as_mut().expect("sentinel connection opened")).await;
+	match result {
+		Ok(acquired) => Ok(acquired),
+		Err(_) if held_count == 0 => {
+			*conn = None;
+			let mut fresh = connect_sentinel(options).await.map_err(sentinel_error)?;
+			let retry = op(&mut fresh).await.map_err(sentinel_error)?;
+			*conn = Some(fresh);
+			Ok(retry)
+		}
+		Err(error) => Err(sentinel_error(error)),
+	}
 }
 
 #[cfg(test)]

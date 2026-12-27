@@ -712,6 +712,18 @@ impl SealedObject {
 		&self.hash
 	}
 
+	/// Let a row of the caller's transaction own the blob, in place of a
+	/// published object. Keep this value until that transaction commits: it
+	/// holds the reservation that protects the bytes until then.
+	pub(crate) async fn hold_for_owner(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+	) -> Result<()> {
+		self.upload.require_tenant(tenant)?;
+		self.upload.require_live(tx, &self.hash).await
+	}
+
 	pub(crate) async fn publish(self, access: &mut Access) -> Result<(Uuid, String)> {
 		self.publish_in(access.tx.as_mut(), &access.identity.tenant)
 			.await
@@ -722,10 +734,22 @@ impl SealedObject {
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		tenant: &str,
 	) -> Result<(Uuid, String)> {
+		let id = self.publish_reserved(tx, tenant).await?;
+		Ok((id, self.hash))
+	}
+
+	/// Keep ownership of the reservation across a Journal transaction retry.
+	/// A rolled-back attempt wrote no object. The next one must check the live
+	/// reservation again and insert the same object ID.
+	pub(crate) async fn publish_reserved(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+	) -> Result<Uuid> {
 		let Self { upload, hash } = self;
 		upload.require_tenant(tenant)?;
 		if upload.lease.is_some() {
-			upload.require_live(&mut *tx, &hash).await?;
+			upload.require_live(&mut *tx, hash).await?;
 		}
 		// Without a lease, the transaction that began the upload retains its
 		// object lock until this publication commits or rolls back.
@@ -746,7 +770,7 @@ impl SealedObject {
 		)
 		.execute(tx)
 		.await?;
-		Ok((upload.id, hash))
+		Ok(upload.id)
 	}
 }
 
@@ -1938,17 +1962,6 @@ impl Runtime {
 		}
 		Ok(bytes)
 	}
-	/// Transfer chunks are provisional until the receiving side verifies the
-	/// complete size and digest; they must never be disclosed as verified text.
-	pub(crate) async fn read_chunk(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_range(access, entry, offset, 4 << 20).await
-	}
-
 	pub(crate) async fn read_range(
 		&self,
 		access: &mut Access,

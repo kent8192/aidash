@@ -84,6 +84,22 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "forward_app_api",
+      "kind": "mux",
+      "count": 2,
+      "stage": "permanent",
+      "reason": "Pure egress App API upload/downstream streams racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress.rs",
+      "site": "forward_app_api",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure egress App API response bridge task; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
+      "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_service",
       "kind": "mux",
       "count": 5,
@@ -140,7 +156,7 @@
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "spawn_gateway_monitor",
+      "site": "spawn_monitor",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
@@ -1304,7 +1320,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "PR 8f-1 moved remote grant source_begin onto Access::begin until PR 8f-2/8f-3 removes AuthoritySlot::active and seals Access::begin (ADR 0234)."
+      "reason": "PR 8f-1 moved remote grant source_begin onto Access::begin until PR 8f-3 seals Access::begin (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -1419,12 +1435,20 @@
       "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
     },
     {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "reopen_slot",
+      "path": "server/src/apps/identity/services/execution/lease.rs",
+      "site": "impl WorkerAuthority::open",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 8",
-      "reason": "PR 8d kept boundary: AuthoritySlot reopen primitive used by PR 8e execution/ callers (ADR 0234)."
+      "stage": "permanent",
+      "reason": "Opens the transaction of one Phase, which the Phase ends or poisons the task (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/lease.rs",
+      "site": "impl WorkerAuthority::retake",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Takes the lease of a step's tool calls again; ToolBatchLease owns it to its end (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
@@ -1687,8 +1711,8 @@
       "site": "mapped_access",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 8",
-      "reason": "PR 8f-1 kept mapped_access returning live Access for PR 8f-2/8f-3 callers; migrates to closure scope once AuthoritySlot::active is retired (ADR 0234)."
+      "stage": "permanent",
+      "reason": "Returns the live Access that ToolBatchLease owns for a Run of another Home; other callers use with_mapped_access (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/peer/discovery.rs",
@@ -2035,6 +2059,14 @@
       "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
+      "path": "server/src/database/authority_change.rs",
+      "site": "impl InFlightLocks::ensure_sentinel",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Spawns one lazy DB-only per-Pool sentinel actor holding session-level shared advisory locks (no open transaction, no provider I/O, closes immediately when held count reaches zero) so Authority Changes and Subnode ends wait for in-flight external calls and Runner writes without keeping any transaction open (ADR 0010, ADR 0121, ADR 0234)."
+    },
+    {
       "path": "server/src/database/disposal.rs",
       "site": "ensure_observer",
       "kind": "raw-spawn",
@@ -2153,6 +2185,22 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/collections/app_api_script/model.rs",
+      "site": "generate_with_model",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "The answer is paid for even when the caller hangs up, so asking and charging run on a task root of their own that outlives the request (#1657)."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/tools/script/completion.rs",
+      "site": "may_receive",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Checks the caller's current authority beside the completing transaction, admitted by native::beside (ADR 0220, #1657)."
     }
   ]
 }

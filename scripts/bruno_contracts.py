@@ -1095,6 +1095,26 @@ def render():
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
             continue
+        if route["name"] == "completion-reviews":
+            add(endpoint, "Anonymous callers cannot list Completion Reviews", 401)
+            add(endpoint, "Deployment credentials cannot list Tenant reviews", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "A subject without any pending decisions sees an empty queue", 200,
+                headers=SUBJECT, checks="expect(res.getBody()).to.deep.equal([]);")
+            continue
+        if route["name"] == "decide_completion_review":
+            approval = '{"action":"approve","expected_revision":0}'
+            add(endpoint, "Anonymous callers cannot approve a completion", 401,
+                body=approval, immutable=True)
+            add(endpoint, "Deployment credentials cannot decide a Tenant review", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=approval, immutable=True)
+            add(endpoint, "An unavailable review cannot be approved", 403,
+                headers=SUBJECT, body=approval, immutable=True)
+            add(endpoint, "Requesting changes requires feedback", 422, headers=SUBJECT,
+                body='{"action":"request_changes","expected_revision":0}', immutable=True)
+            add(endpoint, "A decision requires the reviewed revision", 422, headers=SUBJECT,
+                body='{"action":"approve"}', immutable=True)
+            continue
         if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None
@@ -1766,6 +1786,34 @@ def render():
                 add(endpoint, "Unknown Ticket fields are rejected", 422,
                     headers=SUBJECT, body=json.dumps({"area_id": MISSING, "file_id": MISSING, "unexpected": True}))
                 add(endpoint, "Ticket input is required", 422, headers=SUBJECT, body="{}")
+            continue
+        memory_lists = {
+            "memory-grants-list": "grants",
+            "memory-reconciliation-supersessions-list": "supersessions",
+            "memory-reconciliation-counter-evidence-list": "counter_evidence",
+        }
+        if route["name"] in memory_lists:
+            field = memory_lists[route["name"]]
+            add(endpoint, "Deployment Administrator cannot read Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Subject reads the empty memory collection", 200,
+                headers=SUBJECT, checks=f'expect(res.getBody().{field}).to.eql([]);')
+            continue
+        memory_writes = {
+            "memory-grant-unshare": "grant",
+            "memory-reconciliation-supersession-undo": "supersession",
+            "memory-reconciliation-pin-clear": "pin",
+            "memory-reconciliation-counter-evidence-acknowledge": "counter_evidence",
+        }
+        if route["name"] in memory_writes:
+            parameter = memory_writes[route["name"]]
+            add(endpoint, "Deployment Administrator cannot change Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            add(endpoint, "Unknown memory resource cannot be changed", 404,
+                headers=SUBJECT, immutable=True)
+            add(endpoint, "Typed memory ID rejects malformed UUID", 400,
+                path=path.replace("{" + parameter + "}", "not-a-uuid"),
+                headers=SUBJECT, immutable=True)
             continue
         if route["name"] == "memory-learning-update":
             enrollment = "/api/threads/{{thread_id}}/memory/learning"

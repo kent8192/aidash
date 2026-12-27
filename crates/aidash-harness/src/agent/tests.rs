@@ -281,6 +281,8 @@ struct State {
 	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	goal_judge_config: Mutex<aidash_application::ports::execution::TenantGoalJudgeConfig>,
+	working_model_override: Mutex<Option<Value>>,
 	// Fail the next Home verdict write before it records anything.
 	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
@@ -337,7 +339,12 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	/// How the Script tool call the Run was made for ends (#1657).
+	script_tool: Mutex<Option<Result<Value>>>,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
+	seat_jobs: Mutex<Vec<ExternalAgentSeatJobRequest>>,
+	pre_completion_outcomes: Mutex<VecDeque<PreCompletionOutcome>>,
+	completion_review_states: Mutex<VecDeque<CompletionReviewDecisionState>>,
 	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
 	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
 	goal_verified_publications:
@@ -413,9 +420,15 @@ impl Backend {
 		} else {
 			("agent", 128_000, 4096)
 		};
-		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
-		});
+		let mut config = if id == "model"
+			&& let Some(override_cfg) = self.0.working_model_override.lock().unwrap().clone()
+		{
+			override_cfg
+		} else {
+			json!({
+				"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
+			})
+		};
 		if id == "model"
 			&& let Some(threshold) = &self.0.compaction_threshold
 		{
@@ -1107,9 +1120,13 @@ impl ExecutionStore for Backend {
 #[async_trait]
 impl ExecutionCatalog for Backend {
 	async fn get_for_run(&self, run: &Run, id: &str, version: &str) -> Result<Entry> {
-		let _ = (run, version);
+		let _ = version;
 		self.record("catalog");
-		Ok(self.entry(id))
+		let mut entry = self.entry(id);
+		if run.context.is_external_agent_seat() {
+			entry.kind = "external_agent".into();
+		}
+		Ok(entry)
 	}
 
 	fn skill_instructions(&self, entry: &Entry) -> Result<String> {
@@ -1183,10 +1200,11 @@ impl ExecutionHome for Backend {
 	}
 	async fn plan_wake(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		Ok(self.0.plan_wake.lock().unwrap().clone())
 	}
-	async fn task(&self) -> Result<Task> {
+	async fn task(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Task> {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
@@ -1204,12 +1222,21 @@ impl ExecutionHome for Backend {
 		self.record("home.claim");
 		Ok(self.task_value())
 	}
-	async fn transition(&self, next: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		next: TaskStatus,
+	) -> Result<Task> {
 		self.record("home.transition");
 		self.0.task.lock().unwrap().status = next;
 		Ok(self.task_value())
 	}
-	async fn read_record(&self, kind: &str, id: &str) -> Result<Value> {
+	async fn read_record(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		kind: &str,
+		id: &str,
+	) -> Result<Value> {
 		if kind == "message" {
 			if let Some(message) = self
 				.0
@@ -1247,6 +1274,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn read_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -1259,7 +1287,7 @@ impl ExecutionHome for Backend {
 		}
 		if !self.0.messages.is_empty() || kind == "task" {
 			self.record("home.read_record_chunk");
-			let record = self.read_record(kind, id).await?;
+			let record = self.read_record(outside, kind, id).await?;
 			return Ok(aidash_domain::context::observation::chunk_record(
 				record, kind, id, offset, maximum,
 			)?);
@@ -1269,6 +1297,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn read_subnode_record_chunk(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -1296,7 +1325,12 @@ impl ExecutionHome for Backend {
 			"{kind} {id} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
 		)))
 	}
-	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
 		let _ = (offset, limit);
 		let mut observation = json!({"thread_id":self.task_value().thread_id});
 		observation
@@ -1305,11 +1339,17 @@ impl ExecutionHome for Backend {
 			.extend(self.0.observation_extra.clone());
 		Ok(observation)
 	}
-	async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value> {
-		self.observation(offset, limit).await
+	async fn step_observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
+		self.observation(outside, offset, limit).await
 	}
 	async fn observation_fitted(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		offset: usize,
 		limit: usize,
 		fits: &ObservationFit<'_>,
@@ -1322,7 +1362,11 @@ impl ExecutionHome for Backend {
 		}
 		unexpected("ExecutionHome.observation_fitted")
 	}
-	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
+	async fn child_summary(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		parent: Uuid,
+	) -> Result<ChildTaskSummary> {
 		let _ = parent;
 		self.record("home.child_summary");
 		if let Some(node) = self.0.unconfirmed_child {
@@ -1345,6 +1389,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn record_goal_verdict(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
 		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
@@ -1360,6 +1405,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn complete(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
@@ -1392,6 +1438,36 @@ impl ExecutionHome for Backend {
 		task.outcome = completion.outcome;
 		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
+	}
+	async fn prepare_completion(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		self.record("home.prepare_completion");
+		Ok(self
+			.0
+			.pre_completion_outcomes
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or(PreCompletionOutcome::Proceed))
+	}
+	async fn completion_review_status(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_review_id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		self.record("home.completion_review_status");
+		Ok(self
+			.0
+			.completion_review_states
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or(CompletionReviewDecisionState::Pending))
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		let _ = parent;
@@ -1438,7 +1514,13 @@ impl ExecutionAuthority for Backend {
 	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
 		aidash_application::task_group::LentLease::unheld()
 	}
-	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		action: &str,
+		kind: &str,
+		id: Uuid,
+	) -> Result<()> {
 		let _ = (kind, id);
 		self.record("authority.action");
 		self.0.actions.lock().unwrap().push(action.to_owned());
@@ -1449,7 +1531,7 @@ impl ExecutionAuthority for Backend {
 		}
 		Ok(())
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.record("authority.inference");
 		if self.0.deny_inference
 			|| (self.0.revoke_inference_after_response
@@ -1465,6 +1547,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn tool(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		call: &ToolCall,
 		_contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -1477,13 +1560,18 @@ impl ExecutionAuthority for Backend {
 		}
 		unexpected("ExecutionAuthority.tool")
 	}
-	async fn human_read(&self, id: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<()> {
 		let _ = id;
 		self.record("authority.human_read");
 		Ok(())
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		request: ToolCallRequest,
 	) -> Result<ToolCallApproval> {
@@ -1498,6 +1586,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn sampling_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_request: aidash_application::ports::capabilities::approvals::SamplingApprovalRequest,
 	) -> Result<ToolCallApproval> {
@@ -1511,21 +1600,31 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		self.record("authority.approval_mode");
 		Ok(self.0.approval_mode)
 	}
-	async fn auto_judging(&self, _run: &Run) -> Result<bool> {
+	async fn auto_judging(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<bool> {
 		self.record("authority.auto_judging");
 		Ok(self.0.auto_judging)
 	}
-	async fn answer_deadline(&self, _run: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+	) -> Result<Option<i64>> {
 		self.record("authority.answer_deadline");
 		Ok(self.0.answer_deadline)
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 	) -> Result<Option<JudgeRequest>> {
@@ -1540,6 +1639,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_approval: Uuid,
 		settlement: aidash_application::capabilities::approvals::Settlement,
@@ -1588,6 +1688,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -1653,6 +1754,34 @@ impl ExecutionAuthority for Backend {
 
 #[async_trait]
 impl ExecutionEnvironment for Backend {
+	async fn submit_external_agent_seat_job(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.0.seat_jobs.lock().unwrap().push(request);
+		self.poll_external_agent_seat_job(run, Uuid::new_v4()).await
+	}
+	async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Ok(ExternalAgentSeatJobStatus {
+			operation_id,
+			state: "completed".into(),
+			result: json!({"status":"completed", "response":"Files updated"}),
+			profile: aidash_domain::external_agent::AcpProfileKey {
+				tenant: "acme".into(),
+				requester_subject: "requester".into(),
+				harness: run.context.external_agent_seat().unwrap().harness,
+			},
+			credential_generation: 1,
+			secret_scope: None,
+		})
+	}
+
 	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
 		Ok(self.0.external_services.clone())
 	}
@@ -1716,7 +1845,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn context_source(
 		&self,
-		_outside: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1762,7 +1891,7 @@ impl ExecutionEnvironment for Backend {
 			}
 			"thread" => self
 				.home(run)
-				.step_observation(0, context::observation::DEFAULT_LIMIT)
+				.step_observation(outside, 0, context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			"skills" => self.skill_context(run).await.map(|text| Some(json!(text))),
@@ -1779,6 +1908,15 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
+	async fn run_script_tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		self.record("environment.run_script_tool");
+		self.0.script_tool.lock().unwrap().take().unwrap()
+	}
 	async fn poll_operation(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -1822,7 +1960,12 @@ impl ExecutionEnvironment for Backend {
 		self.0.closed_sessions.lock().unwrap().push(run);
 	}
 
-	async fn recheck_source_observation(&self, _: &Run, content: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		content: &Value,
+	) -> Result<()> {
 		if self.0.deny_source_after_dispatch
 			&& !self.0.requests.lock().unwrap().is_empty()
 			&& content.get("semantic_memory") == Some(&*self.0.memory_value.lock().unwrap())
@@ -1845,13 +1988,18 @@ impl ExecutionEnvironment for Backend {
 		Ok(())
 	}
 
-	async fn direct_skills(&self, run: &Run) -> Result<Vec<DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<Vec<DirectSkill>> {
 		let _ = run;
 		self.record("skills.direct");
 		Ok(self.0.direct_skills.clone())
 	}
 	async fn direct_skill_body(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		skill_id: Uuid,
 		digest: &str,
@@ -1884,12 +2032,17 @@ impl ExecutionEnvironment for Backend {
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, run: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<RetrievalScope> {
 		let _ = run;
 		Ok(self.0.retrieval.lock().unwrap().clone())
 	}
 	async fn source_retrieval_key(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		bindings: &str,
 		frame: ContextSourceFrame<'_>,
@@ -1898,7 +2051,7 @@ impl ExecutionEnvironment for Backend {
 			run,
 			bindings,
 			frame,
-			self.retrieval_scope(run).await?,
+			self.retrieval_scope(outside, run).await?,
 		)
 	}
 
@@ -1928,6 +2081,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn transition_terminal_run_messages(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
 	) -> Result<TaskStatus> {
@@ -2004,6 +2158,12 @@ impl ExecutionEnvironment for Backend {
 			prompt_cache_ttl: self.0.prompt_cache_ttl,
 		})
 	}
+	async fn goal_judge_config(
+		&self,
+		_run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
+		Ok(self.0.goal_judge_config.lock().unwrap().clone())
+	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
@@ -2075,6 +2235,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {
@@ -2560,6 +2721,8 @@ fn fixture() -> Fixture {
 		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
+		goal_judge_config: Mutex::new(Default::default()),
+		working_model_override: Mutex::new(None),
 		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],
@@ -2587,7 +2750,11 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		script_tool: Mutex::new(None),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
+		seat_jobs: Mutex::new(Vec::new()),
+		pre_completion_outcomes: Mutex::new(VecDeque::new()),
+		completion_review_states: Mutex::new(VecDeque::new()),
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
 		goal_verified_reads: Mutex::new(VecDeque::new()),
 		goal_verified_publications: Mutex::new(VecDeque::new()),
@@ -3841,7 +4008,7 @@ async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixtur
 
 #[async_trait]
 impl aidash_application::ports::bindings::BindingResolver for Backend {
-	async fn tools(&self, _: &Run) -> Result<Tools> {
+	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
 		let mut tools: Tools = self
 			.0
 			.tools
@@ -5693,28 +5860,62 @@ async fn streamed_progress_is_stored_before_the_response_is_accepted(fixture: Fi
 }
 
 #[rstest]
+#[case::before_recheck(FLUSH_INTERVAL * 2, false, false)]
+#[case::during_recheck(Duration::from_millis(1500), true, false)]
+#[case::late_revocation(Duration::from_millis(1500), true, true)]
 #[tokio::test(start_paused = true)]
-async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixture: Fixture) {
+async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(
+	fixture: Fixture,
+	#[case] cancel_after: Duration,
+	#[case] during_recheck: bool,
+	#[case] revoked: bool,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.recheck_delay = Some(Duration::from_secs(1));
+	state.deny_recheck = revoked;
 	fixture.backend.script(vec![
 		text("Partial"),
-		Step::Sleep(FLUSH_INTERVAL * 2),
+		Step::Sleep(cancel_after),
 		Step::Interrupt(InferenceInterruption::Cancelled),
 		Step::Sleep(Duration::from_secs(60)),
 	]);
 	// Act
-	let result = advance_sources(&mut fixture).await;
+	let result = tokio::time::timeout(Duration::from_secs(3), advance_sources(&mut fixture))
+		.await
+		.expect("cancellation must drain the check without waiting for the provider");
 	// Assert
-	assert!(matches!(result, Err(Error::Conflict(_))));
+	let reason = if revoked {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
+		InterruptionReason::Revoked
+	} else {
+		assert!(matches!(result, Err(Error::Conflict(_))));
+		InterruptionReason::Cancelled
+	};
 	assert_eq!(fixture.backend.progress_text(), "Partial");
 	assert_eq!(
 		fixture.backend.outcomes(),
-		[[ProgressOutcome::Interrupted(InterruptionReason::Cancelled)]]
+		[[ProgressOutcome::Interrupted(reason)]]
 	);
 	let calls = fixture.backend.calls();
+	for event in ["authority.recheck", "authority.rechecked"] {
+		assert_eq!(
+			calls.iter().filter(|&&call| call == event).count(),
+			usize::from(during_recheck)
+		);
+	}
+	if during_recheck {
+		let pending = &calls[position(&calls, "authority.recheck")..];
+		assert!(position(pending, "authority.rechecked") < position(pending, "authority.release"));
+	}
 	assert!(!calls.contains(&"reservation.settle"));
 	assert!(!calls.contains(&"provider.response"));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
@@ -5725,7 +5926,11 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 			.contains(&"model.completed".to_owned())
 	);
 	assert_eq!(
-		metrics.get("aidash_inference_interruptions_total{reason=cancelled}"),
+		metrics.get(if revoked {
+			"aidash_inference_interruptions_total{reason=revoked}"
+		} else {
+			"aidash_inference_interruptions_total{reason=cancelled}"
+		}),
 		1
 	);
 }
@@ -7169,14 +7374,23 @@ async fn deferred_exposure_keeps_injected_subnode_coordination_tools_mandatory(
 }
 
 async fn deferred_catalog(fixture: &Fixture) -> Vec<exposure::Capability> {
-	let tools =
-		aidash_application::ports::bindings::BindingResolver::tools(&fixture.backend, &fixture.run)
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let tools = aidash_application::ports::bindings::BindingResolver::tools(
+				&fixture.backend,
+				outside,
+				&fixture.run,
+			)
 			.await
 			.unwrap();
-	let snapshot = fixture.run.context.binding_snapshot.as_deref().unwrap();
-	exposure_catalog(&fixture.backend, &fixture.run, snapshot, &tools)
-		.await
-		.unwrap()
+			let snapshot = fixture.run.context.binding_snapshot.as_deref().unwrap();
+			exposure_catalog(outside, &fixture.backend, &fixture.run, snapshot, &tools)
+				.await
+				.unwrap()
+		},
+	))
+	.await
 }
 fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIdentity) -> String {
 	catalog
@@ -9946,6 +10160,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 mod answer_deadline;
 mod approvals;
 mod batch;
+mod completion_review_and_fold_verification;
 mod decider;
 mod degraded;
 mod handover;

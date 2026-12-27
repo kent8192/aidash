@@ -108,11 +108,17 @@ impl ToolOperations for Operations {
 		})
 		.collect())
 	}
-	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
+	async fn subnode_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &crate::subnodes::Command,
+	) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}
 	async fn subnode_create(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &str,
 		_: &crate::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
@@ -157,13 +163,19 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		search: &Search,
 		_: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value> {
 		self.record("agent.discover");
 		Ok(json!(search))
 	}
-	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
+	async fn create_task(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task> {
 		self.record("task.create");
 		self.inputs
 			.lock()
@@ -173,6 +185,7 @@ impl ToolOperations for Operations {
 	}
 	async fn assign(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_id: Uuid,
 		_policy: &str,
 		_reason: &str,
@@ -191,6 +204,7 @@ impl ToolOperations for Operations {
 	}
 	async fn authorize_delegation(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::provider::ToolCall,
 		_: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -202,6 +216,7 @@ impl ToolOperations for Operations {
 	}
 	async fn delegate_with_key(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: &str,
 		id: Uuid,
 		node: &str,
@@ -224,7 +239,12 @@ impl ToolOperations for Operations {
 			.push((key.to_owned(), json!({"node":node,"agent":agent})));
 		Ok(json!({"node_id":node}))
 	}
-	async fn message(&self, _key: &str, _content: &str) -> Result<()> {
+	async fn message(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_content: &str,
+	) -> Result<()> {
 		panic!("unexpected tool effect: message")
 	}
 	async fn message_with_files(
@@ -244,11 +264,17 @@ impl ToolOperations for Operations {
 		// A Home with a storage limit says how much it has left.
 		Ok((content == "to a limited Home").then_some(4096))
 	}
-	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_offset: usize,
+		_limit: usize,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: observation")
 	}
 	async fn read_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -269,6 +295,7 @@ impl ToolOperations for Operations {
 	}
 	async fn read_subnode_record_chunk(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -345,10 +372,19 @@ impl ToolOperations for Operations {
 		));
 		Ok(json!({"operation": operation, "input": input}))
 	}
-	async fn direct_skills(&self) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		panic!("unexpected tool effect: direct_skills")
 	}
-	async fn direct_skill_file(&self, _: Uuid, _: &str, _: &str) -> Result<Option<Vec<u8>>> {
+	async fn direct_skill_file(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+		_: &str,
+	) -> Result<Option<Vec<u8>>> {
 		panic!("unexpected tool effect: direct_skill_file")
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
@@ -1107,7 +1143,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
-		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 		(
 			VERSION,
 			"request_reply",
@@ -2449,11 +2485,10 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
-/// `uncertain_call` belongs to human_request 1.2.0, which only the current
-/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+/// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
-fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, REQUESTS_VERSION, VERSION};
 	let tools = builtins();
 	let tool = &tools["human_request"];
 	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
@@ -2461,6 +2496,7 @@ fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
 	lost_call["uncertain_call"] = json!("run:1:0");
 	for (agent, version, allowed) in [
 		(ID, VERSION, true),
+		(ID, REQUESTS_VERSION, true),
 		(ID, DECISIONS_VERSION, false),
 		("worker", VERSION, false),
 	] {

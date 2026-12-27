@@ -610,3 +610,118 @@ async fn a_deployment_administrator_disabling_a_mapping_is_an_authority_change(
 		.unwrap();
 	assert!(enabled, "the refused change left the Mapping as it was");
 }
+
+#[rstest]
+#[tokio::test]
+async fn an_in_flight_call_holds_a_change_without_an_open_transaction_and_refuses_at_the_limit(
+	#[future] endpoint: EndpointFixture,
+) {
+	short_limit();
+	let app = endpoint.await;
+	tenant(&app, "inflight").await;
+	let pool = app.runtime.store.pool.clone();
+	let admin = app.deployment_administrator.clone();
+	let body = json!({"expected_revision":1,"bundle":bundle("inflight")});
+
+	// Acquire the in-flight hold: the sentinel session must remain idle with no open transaction.
+	let hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("no authority change is raised yet");
+	let open_sentinel_xacts: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity \
+		 WHERE datname = current_database() \
+		   AND application_name = 'aidash-in-flight-sentinel' \
+		   AND xact_start IS NOT NULL",
+	)
+	.fetch_one(pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		open_sentinel_xacts, 0,
+		"in-flight advisory lock must not keep any database transaction open"
+	);
+
+	// An Authority Change must wait for the in-flight hold and time out with 503 POLICY_BUSY.
+	let started = Instant::now();
+	let change = {
+		let admin = admin.clone();
+		let body = body.clone();
+		tokio::spawn(async move {
+			admin
+				.post("/api/authorization/inflight", &body, "json")
+				.await
+				.unwrap()
+		})
+	};
+	raised(&pool, "inflight").await;
+	// While the change is raised, an unsent call must freeze instead of entering.
+	assert!(
+		pool.in_flight()
+			.try_acquire_authority("inflight")
+			.await
+			.unwrap()
+			.is_none(),
+		"an unsent call must not acquire the in-flight lock while an Authority Change is raised"
+	);
+	let refused = change.await.unwrap();
+	assert!(started.elapsed() >= LIMIT);
+	assert_eq!(refused.status_code(), 503);
+	assert_eq!(refused.json_value().unwrap()["error"], "POLICY_BUSY");
+	assert_eq!(
+		refused.header("retry-after").unwrap(),
+		PAUSE_SECONDS.to_string()
+	);
+	assert_eq!(
+		revision(&pool, "inflight").await,
+		1,
+		"a timed-out Authority Change must leave the policy revision unchanged"
+	);
+
+	// Explicitly releasing the hold closes the sentinel connection when no holds remain.
+	hold.release().await;
+	let lingering_sentinels: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_stat_activity \
+		 WHERE datname = current_database() \
+		   AND application_name = 'aidash-in-flight-sentinel'",
+	)
+	.fetch_one(pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		lingering_sentinels, 0,
+		"sentinel connection must close once all in-flight holds are released"
+	);
+
+	// After the refusal pause, a change waits for a new hold and passes once released.
+	tokio::time::sleep(Duration::from_secs(PAUSE_SECONDS)).await;
+	let second_hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("clear after refusal pause");
+	let waiting_change = replacing(&pool, "inflight", 1);
+	raised(&pool, "inflight").await;
+	assert!(
+		!waiting_change.is_finished(),
+		"Authority Change must wait for the active in-flight hold"
+	);
+	second_hold.release().await;
+	assert_eq!(waiting_change.await.unwrap().unwrap(), 2);
+
+	// Dropping a hold on cancellation without calling `release` must still unlock cleanly.
+	let dropped_hold = pool
+		.in_flight()
+		.try_acquire_authority("inflight")
+		.await
+		.unwrap()
+		.expect("clear for drop test");
+	let third_change = replacing(&pool, "inflight", 2);
+	raised(&pool, "inflight").await;
+	assert!(!third_change.is_finished());
+	drop(dropped_hold);
+	assert_eq!(third_change.await.unwrap().unwrap(), 3);
+}

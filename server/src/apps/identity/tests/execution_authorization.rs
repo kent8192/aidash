@@ -737,7 +737,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.len(),
-		1 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
+		2 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
 	);
 	let mut other = policy.clone();
 	other["tenant"] = json!("other");
@@ -2010,6 +2010,15 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.find(|definition| definition["definition"]["kind"] == "agent")
 		.expect("the admitted Run pins its Agent");
 	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	// A historical snapshot also embeds full Registry entries on resolved
+	// bindings. The inspection projection must handle both copies.
+	let binding = context["binding_snapshot"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["alias"] == "plugin_0")
+		.expect("the admitted Run pins the HTTP tool");
+	binding["definition"]["skills"] = json!([]);
 	{
 		use reinhardt::query::{Alias, Expr, ExprTrait as _};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -8594,11 +8603,14 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	let harness = Harness {
 		federation: f.clone(),
 	};
-	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// The member's worker has a task of its own, beside the one that holds the lock.
+	let worker = tokio::spawn(async move {
 		harness.worker_once().await.unwrap() || harness.worker_once().await.unwrap()
-	})
-	.await
-	.expect("member message must not wait for the creator worker's Run reference");
+	});
+	let leased = tokio::time::timeout(std::time::Duration::from_secs(10), worker)
+		.await
+		.expect("member message must not wait for the creator worker's Run reference")
+		.unwrap();
 	creator_authority.rollback().await.unwrap();
 	assert!(leased, "member Run was never leased");
 	let inputs = f
