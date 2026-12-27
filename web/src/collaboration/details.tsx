@@ -167,7 +167,7 @@ export function OperationsDialog({
       let cursor: string | null = null;
       do {
         const page = await humanRequests(
-          { run: d.request!.run_id, state: "all", cursor },
+          { run: d.request!.run_id, state: "all", cursor: cursor ?? undefined },
           { signal },
         );
         const match = page.items.find((item) => item.id === d.request!.id);
@@ -211,7 +211,11 @@ export function OperationsDialog({
     queryFn: async ({ signal }) => {
       let cursor: string | null = null;
       do {
-        const page = await taskRunPage(task!.id, { cursor }, { signal });
+        const page = await taskRunPage(
+          task!.id,
+          { cursor: cursor ?? undefined },
+          { signal },
+        );
         if (page.items.length) return true;
         cursor = page.next_cursor;
       } while (cursor);
