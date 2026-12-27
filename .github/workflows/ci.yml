@@ -120,6 +120,9 @@ jobs:
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
+      - name: Check the remote-memory provider fixture
+        if: steps.release_check.outputs.is_release == 'false'
+        run: python3 -m unittest discover -s scripts -p test_memory_provider_fixtures.py
       - name: Check the transaction trial decisions and Work Queue fixture
         if: steps.release_check.outputs.is_release == 'false'
         run: |

@@ -306,6 +306,7 @@ fn receipt(profile: IsolatedProfile, operation: Uuid) -> IsolatedReceipt {
 		stdout: None,
 		truncated: None,
 		files: None,
+		disk_wait_reason: None,
 		error: None,
 	}
 }

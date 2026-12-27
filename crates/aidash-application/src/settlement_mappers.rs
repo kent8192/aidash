@@ -631,9 +631,7 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		Error::Conflict(_)
 		| Error::UnresolvedChildren
 		| Error::ApprovalDecided { .. }
-		| Error::ConductorWaitDenied(_) => {
-			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
-		}
+		| Error::ConductorWaitDenied(_) => BoundaryFailure::Application(ApplicationFailureCode::Conflict),
 		Error::NotFound(_) => BoundaryFailure::Application(ApplicationFailureCode::NotFound),
 		Error::Json(_) => BoundaryFailure::Application(ApplicationFailureCode::MalformedData),
 		Error::QueueLimit => BoundaryFailure::Application(ApplicationFailureCode::QueueLimit),
