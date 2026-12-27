@@ -520,28 +520,33 @@ pub(crate) async fn gate_for(
 	now: DateTime<Utc>,
 ) -> Result<(Gate, Vec<Budget>)> {
 	let mut covering = vec![];
-	let budgets = list(tx, &charge.tenant).await?;
-	if budgets
-		.iter()
-		.all(|budget| budget.definition.hard_limit_nanocredits.is_none())
-	{
+	let mut budgets = list(tx, &charge.tenant).await?;
+	budgets.retain(|budget| budget.definition.hard_limit_nanocredits.is_some());
+	if budgets.is_empty() {
 		return Ok((Gate::Open, vec![]));
 	}
 	// The Budgets of the Duties and Nodes above the charged ones cover it
 	// too: what an Agent creates draws on its creator's Budget (#1012
 	// decision 33).
 	let mut duties = vec![];
-	if charge.duty != NO_DUTY {
+	if charge.duty != NO_DUTY
+		&& budgets
+			.iter()
+			.any(|budget| matches!(budget.definition.scope, Scope::Duty { .. }))
+	{
 		duties.push(charge.duty.to_string());
 		duties
 			.extend(ancestors(tx, &charge.tenant, Lineage::Duty, &charge.duty.to_string()).await?);
 	}
-	let mut nodes = vec![charge.node.clone()];
-	nodes.extend(ancestors(tx, &charge.tenant, Lineage::Node, &charge.node).await?);
+	let mut nodes = vec![];
+	if budgets
+		.iter()
+		.any(|budget| matches!(budget.definition.scope, Scope::Node { .. }))
+	{
+		nodes.push(charge.node.clone());
+		nodes.extend(ancestors(tx, &charge.tenant, Lineage::Node, &charge.node).await?);
+	}
 	for budget in budgets {
-		if budget.definition.hard_limit_nanocredits.is_none() {
-			continue;
-		}
 		let covers = match &budget.definition.scope {
 			Scope::Tenant => true,
 			Scope::Node { node } => nodes.contains(node),
@@ -886,3 +891,6 @@ pub(crate) async fn delete_for_duty(
 	.await?;
 	Ok(())
 }
+
+#[cfg(test)]
+mod tests;
