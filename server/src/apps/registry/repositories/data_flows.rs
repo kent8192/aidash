@@ -1,4 +1,4 @@
-//! Approved data flows of Script tool versions (`registry/0146_script_tool_flows.rs`).
+//! Approved data flows of Script tool versions (`registry/0147_script_tool_flows.rs`).
 use crate::apps::registry::models::ScriptToolFlowRow;
 use crate::{Error, Result};
 use aidash_domain::app_api::flows::{

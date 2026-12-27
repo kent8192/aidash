@@ -1,5 +1,22 @@
 # Aidash native migration history
 
+For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+For mixed-version rollout/rollback compatibility of `tenants.goal_judge_model`,
+empty policies store `NULL`, single-model non-strict policies keep the legacy
+`EntityRef` JSON object, and the extended `{models, require_distinct_judge_family}`
+object is written only for multi-model or `require_distinct_judge_family = true`
+policies. Do not roll back to pre-ADR-0270 readers while any Tenant row holds
+that extended object. `AdoptedVerdictRef.same_family_judge` omits `false` on the
+wire so ordinary verdicts remain compatible with strict `deny_unknown_fields`
+readers; mixed-version Homes must retain `same_family_judge: true` before
+enabling fallback judgment on remote Workers.
+
 For ADR 0267, `registry/0139_prompt_cache_ttl` (after
 `registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
 to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
@@ -1941,4 +1958,4 @@ gateway function to lock and return exact Registry pins in key order. The
 existing single-definition function remains available. Reversal drops only
 the batch function.
 
-`registry/0144_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0144_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0145_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `registry/0146_script_tool_flows`, `registry/0147_script_tool_flows_rls`, and `registry/0148_script_tool_flows_state` add `script_tool_flows` with its partial unique index and Row-Level Security policy (`sql/{forward,backward}/0147_script_tool_flows_rls.sql`). `execution/0341_app_previews` and `execution/0342_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0161_tenant_apps`, `workspaces/0162_tenant_apps_row_level_security`, and `workspaces/0163_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0162_tenant_apps_row_level_security.sql`). `workspaces/0164_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0164_app_trials.sql`, because they stay outside the model state. `workspaces/0165_duty_app_placement` adds nullable `app_placement_id` on `duties`. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.
+`registry/0145_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0145_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0146_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `registry/0147_script_tool_flows`, `registry/0148_script_tool_flows_rls`, and `registry/0149_script_tool_flows_state` add `script_tool_flows` with its partial unique index and Row-Level Security policy (`sql/{forward,backward}/0148_script_tool_flows_rls.sql`). `execution/0341_app_previews` and `execution/0342_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0161_tenant_apps`, `workspaces/0162_tenant_apps_row_level_security`, and `workspaces/0163_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0162_tenant_apps_row_level_security.sql`). `workspaces/0164_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0164_app_trials.sql`, because they stay outside the model state. `workspaces/0165_duty_app_placement` adds nullable `app_placement_id` on `duties`. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.

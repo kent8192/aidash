@@ -322,6 +322,7 @@ impl Cloud {
 			provider_route: None,
 
 			reasoning_passback: None,
+			model_family: None,
 		}
 	}
 	fn request() -> aidash_domain::provider::ModelRequest {

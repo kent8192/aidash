@@ -6486,7 +6486,7 @@ SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
 # backup/delegation statements). Only the real 0137 rejection guard's array may
 # vary. A change to the validator's control flow must update this checker.
 SCRIPT_DESCRIPTOR_BASE = "0140_script_tools_descriptor.sql"
-SCRIPT_DESCRIPTOR_WRAPPER = "0144_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0145_app_kind_and_tools.sql"
 SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
 SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
 _SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")

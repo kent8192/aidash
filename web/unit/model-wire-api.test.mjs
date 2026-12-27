@@ -35,3 +35,25 @@ test("only an OpenRouter definition declares a wire API", () => {
       !("wire_api" in modelDefinitionConfig(source, model, "responses")),
     );
 });
+
+test("only a Keyless definition carries an optional model_family when non-empty", () => {
+  assert.equal(
+    modelDefinitionConfig("keyless", { ...model, model_family: " qwen " })
+      .model_family,
+    "qwen",
+  );
+  assert.ok(!("model_family" in modelDefinitionConfig("keyless", model)));
+  assert.ok(
+    !(
+      "model_family" in
+      modelDefinitionConfig("keyless", { ...model, model_family: "   " })
+    ),
+  );
+  for (const source of ["openrouter", "chatgpt"])
+    assert.ok(
+      !(
+        "model_family" in
+        modelDefinitionConfig(source, { ...model, model_family: "qwen" })
+      ),
+    );
+});

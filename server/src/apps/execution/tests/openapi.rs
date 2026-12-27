@@ -663,3 +663,76 @@ fn openapi_skill_response_types_exclude_integrity_fields(document: Value) {
 		assert!(!schemas[name].to_string().contains(r#""digest""#), "{name}");
 	}
 }
+
+#[rstest]
+fn memory_reconciliation_publishes_its_typed_http_contracts(document: Value) {
+	for (path, method, name, schema, parameters) in [
+		(
+			"/api/memory/reconciliation/supersessions",
+			"get",
+			"memory-reconciliation-supersessions-list",
+			"SupersessionListResponse",
+			&[
+				("query", "include_shadow", "boolean"),
+				("query", "include_undone", "boolean"),
+			][..],
+		),
+		(
+			"/api/memory/reconciliation/supersessions/{supersession}/undo",
+			"post",
+			"memory-reconciliation-supersession-undo",
+			"UndoSupersessionResponse",
+			&[("path", "supersession", "uuid")][..],
+		),
+		(
+			"/api/memory/reconciliation/pins/{pin}/clear",
+			"post",
+			"memory-reconciliation-pin-clear",
+			"ClearPinResponse",
+			&[("path", "pin", "uuid")][..],
+		),
+		(
+			"/api/memory/reconciliation/counter-evidence",
+			"get",
+			"memory-reconciliation-counter-evidence-list",
+			"CounterEvidenceListResponse",
+			&[
+				("query", "include_acknowledged", "boolean"),
+				("query", "include_shadow", "boolean"),
+			][..],
+		),
+		(
+			"/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge",
+			"post",
+			"memory-reconciliation-counter-evidence-acknowledge",
+			"AcknowledgeCounterEvidenceResponse",
+			&[("path", "counter_evidence", "uuid")][..],
+		),
+	] {
+		let operation = &document["paths"][path][method];
+		assert_eq!(operation["operationId"], name, "{path}");
+		assert_eq!(operation["security"], json!([{"bearer_auth": []}]));
+		assert_eq!(
+			operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+			format!("#/components/schemas/{schema}")
+		);
+		assert!(document["components"]["schemas"][schema].is_object());
+		let actual = operation["parameters"]
+			.as_array()
+			.expect("typed parameters");
+		assert_eq!(actual.len(), parameters.len(), "{path}");
+		for (location, name, kind) in parameters {
+			let parameter = actual
+				.iter()
+				.find(|p| p["in"] == *location && p["name"] == *name)
+				.unwrap_or_else(|| panic!("{path} missing {location} {name}"));
+			if *location == "path" {
+				assert_eq!(parameter["required"], true);
+				assert_eq!(parameter["schema"]["format"], *kind);
+			} else {
+				assert_eq!(parameter["required"], false);
+				assert_eq!(parameter["schema"]["type"], *kind);
+			}
+		}
+	}
+}

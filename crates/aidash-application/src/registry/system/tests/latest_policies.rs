@@ -102,6 +102,7 @@ fn model_lag(config: &Value) -> Vec<&'static str> {
 		provider_route: _,
 		cost: _,
 		cache_mode,
+		model_family: _,
 	} = serde_json::from_value(config.clone()).unwrap();
 	lagging([
 		("wire_api", wire_api == Some(WireApi::Responses)),

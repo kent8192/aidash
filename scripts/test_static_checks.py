@@ -4489,7 +4489,7 @@ const first = query === "accepted-inputs-first@1";
 class ScriptDescriptorTests(unittest.TestCase):
     FORWARD = "server/migrations/registry/sql/forward/"
     BASE = "0140_script_tools_descriptor.sql"
-    WRAPPER = "0144_app_kind_and_tools.sql"
+    WRAPPER = "0145_app_kind_and_tools.sql"
 
     def check(self, transform_base=lambda sql: sql, transform_wrapper=lambda sql: sql,
               extra=None, field="data_flows"):

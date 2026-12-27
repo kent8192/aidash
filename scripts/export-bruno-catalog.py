@@ -25,7 +25,20 @@ CAPACITY_SOURCE = "server/src/apps/execution/capabilities/views/capacity.rs"
 REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
+MEMORY_SOURCE = "server/src/apps/knowledge/views/memory.rs"
+MEMORY_TYPED = {
+    ("GET", "/api/memory/grants"): ("memory-grants-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", MEMORY_SOURCE),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", MEMORY_SOURCE),
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", MEMORY_SOURCE),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", MEMORY_SOURCE),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", MEMORY_SOURCE),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", MEMORY_SOURCE),
+}
 ADDITIONS = {
+    **MEMORY_TYPED,
     ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
@@ -51,6 +64,15 @@ ADDITIONS = {
     ("GET", "/api/nodes/{node}/reports"): ("node-reports", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
+    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
     ("PUT", "/api/threads/{thread}/memory/learning"): ("memory-learning-update", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/executions/{id}/external-agent-history"): ("external-agent-history", "execution/external_agent_history"),
@@ -141,11 +163,6 @@ ADDITIONS = {
     ("GET", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows", "registry/script_tools"),
     ("PUT", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows-set", "registry/script_tools"),
     ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
-    # Upstream memory promotion/grant routes (develop/0.1.0 31a5eace4f) missing catalog annotations.
-    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),
-    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
-    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
-    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
     # Tenant Apps and App Placements (#1658).
     ("GET", "/api/tenant-apps"): ("tenant-app-list", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/tenant-apps/install"): ("tenant-app-install", "server/src/apps/tenant_apps/views.rs"),
@@ -168,11 +185,6 @@ ADDITIONS = {
     ("POST", "/api/app-placements/{id}/duty-drafts"): ("app-placement-duty-draft", "server/src/apps/tenant_apps/views.rs"),
     ("POST", "/api/app-placements/{id}/duties"): ("app-placement-duty-create", "server/src/apps/tenant_apps/views.rs"),
     ("DELETE", "/api/app-placements/{id}/pin"): ("app-placement-unpin", "server/src/apps/tenant_apps/views.rs"),
-    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
-    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", "server/src/apps/knowledge/views/memory.rs"),
-    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", "server/src/apps/knowledge/views/memory.rs"),
-    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
-    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", "server/src/apps/knowledge/views/memory.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.
@@ -306,6 +318,16 @@ def parameters(document, item, operation):
 def project(showurls, document, reviewed):
     registered = native_routes(showurls)
     public = operations(document)
+    # Registered typed Memory API routes cannot fall back to transport-only
+    # metadata after their catalog entries have been created.
+    for identity in sorted(set(registered) & set(MEMORY_TYPED)):
+        if identity not in public:
+            raise ValueError(f"typed Memory operation missing from native OpenAPI: {identity}")
+        _, operation = public[identity]
+        response = resolve_object(document, operation.get("responses", {}).get("200", {}))
+        schema = response.get("content", {}).get("application/json", {}).get("schema")
+        if not schema:
+            raise ValueError(f"typed Memory response missing from native OpenAPI: {identity}")
     extras = sorted(set(public) - set(registered))
     if extras:
         raise ValueError(f"OpenAPI operations absent from native inventory: {extras}")
