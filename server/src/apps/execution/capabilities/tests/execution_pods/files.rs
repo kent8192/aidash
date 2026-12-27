@@ -752,12 +752,9 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let metadata = loop {
 			let hub = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
-			if let Some((_, read)) = tool_results(&hub)
-				.into_iter()
-				.find(|(name, result)| {
-					name == "thread_read" && result["metadata"]["id"] == json!(attachment)
-				})
-			{
+			if let Some((_, read)) = tool_results(&hub).into_iter().find(|(name, result)| {
+				name == "thread_read" && result["metadata"]["id"] == json!(attachment)
+			}) {
 				break read["metadata"].clone();
 			}
 			assert!(
