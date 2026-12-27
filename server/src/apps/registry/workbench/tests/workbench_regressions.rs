@@ -2473,7 +2473,7 @@ async fn deferred_sandbox_replays_loads_only_between_model_requests(
 	assert_eq!(loaded["tool_calls"][0]["result"]["status"], "loaded");
 	assert_eq!(
 		loaded["tool_calls"][1]["result"]["error"]["code"],
-		"capability_loaded_this_response"
+		"capability_not_loaded_yet"
 	);
 
 	input["continue_from"] = loaded["id"].clone();

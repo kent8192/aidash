@@ -8881,57 +8881,58 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	// loaded Skill state, `"unloaded_eager": []`, legacy pending `Unload`, and a
 	// historical `ExposureEntry` with `withdrawn`/`available_again` decodes cleanly
 	// out of PostgreSQL JSONB after migration 0138.
-	let persisted_pre_0138_context = json!({
-		"history": [
-			{
-				"seq": 1,
-				"event": {
-					"kind": "exposure_entry",
-					"entry": {
-						"generation": 1,
-						"tools": [],
-						"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
-						"withdrawn": ["old_tool"],
-						"available_again": []
-					}
+	let mut persisted_pre_0138_context =
+		serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
+	persisted_pre_0138_context["journal"]["head"] = json!(1);
+	persisted_pre_0138_context["history"] = json!([
+		{
+			"seq": 1,
+			"event": {
+				"kind": "exposure_entry",
+				"entry": {
+					"generation": 1,
+					"tools": [],
+					"skills": [{"alias": "skill_guide_12345678", "text": "Guide body"}],
+					"withdrawn": ["old_tool"],
+					"available_again": []
 				}
 			}
-		],
-		"exposure": {
-			"loaded": [
-				{
-					"alias": "skill_guide_12345678",
-					"kind": "skill",
-					"identity": {
-						"registry": {
-							"registry_deployment": "aidash://fixture",
-							"id": "guide",
-							"version": "1.0.0"
-						}
-					},
-					"digest": "sha256:guide",
-					"step": 1
-				}
-			],
-			"unloaded_eager": [],
-			"pending": [{"unload": {"alias": "old_tool"}}],
-			"delivery": "in_history",
-			"head": {
-				"tools": ["capability_describe", "capability_load", "capability_search", "capability_unload", "thread_read"],
-				"skills": [],
-				"exposed": [["thread_read", "sha256:thread_read"]],
-				"index": "",
-				"index_omitted": 0
-			},
-			"head_generation": 1
 		}
+	]);
+	persisted_pre_0138_context["exposure"] = json!({
+		"loaded": [
+			{
+				"alias": "skill_guide_12345678",
+				"kind": "skill",
+				"identity": {
+					"registry": {
+						"registry_deployment": "aidash://fixture",
+						"id": "guide",
+						"version": "1.0.0"
+					}
+				},
+				"digest": "sha256:guide",
+				"step": 1
+			}
+		],
+		"unloaded_eager": [],
+		"pending": [{"unload": {"alias": "old_tool"}}],
+		"delivery": "in_history",
+		"head": {
+			"tools": ["capability_describe", "capability_load", "capability_search", "capability_unload", "thread_read"],
+			"skills": [],
+			"exposed": [["thread_read", "sha256:thread_read"]],
+			"index": "",
+			"index_omitted": 0
+		},
+		"head_generation": 1
 	});
 	let roundtripped: Value = sqlx::query_scalar("SELECT $1::jsonb")
 		.bind(persisted_pre_0138_context)
 		.fetch_one(&pool)
 		.await
 		.unwrap();
-	let decoded_ctx: aidash_domain::Context =
+	let decoded_ctx: aidash_domain::context::Context =
 		serde_json::from_value(roundtripped).expect("pre-0138 persisted Context must decode");
 	assert_eq!(decoded_ctx.exposure.loaded.len(), 1);
 	assert_eq!(decoded_ctx.exposure.loaded[0].alias, "skill_guide_12345678");
@@ -9292,16 +9293,16 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_gen_policy}"
 	);
 
-	let mut del_gen_policy_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	let mut clear_gen_policy_tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
 	sqlx::query(
-		"DELETE FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
+		"UPDATE public.generation_policies SET spec = '{}'::jsonb WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
 	)
-	.execute(&mut *del_gen_policy_tx)
+	.execute(&mut *clear_gen_policy_tx)
 	.await
 	.unwrap();
-	del_gen_policy_tx.commit().await.unwrap();
+	clear_gen_policy_tx.commit().await.unwrap();
 
 	let refused_gen_history = executor
 		.rollback_migrations(std::slice::from_ref(&migration))
@@ -9321,6 +9322,12 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		.execute(&mut *del_gen_history_tx)
 		.await
 		.unwrap();
+	sqlx::query(
+		"DELETE FROM public.generation_policies WHERE tenant = 'acme' AND id = 'legacy-gen-policy'",
+	)
+	.execute(&mut *del_gen_history_tx)
+	.await
+	.unwrap();
 	del_gen_history_tx.commit().await.unwrap();
 
 	// With every earlier table clear, only the post-0138 deferred@1 Run remains.
@@ -9503,16 +9510,20 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			}
 		]
 	});
-	let migrated_agent_pre = json!({
-		"id": "migrated-agent",
-		"version": "1.0.0",
-		"kind": "agent",
-		"name": {"en": "Migrated deferred agent"},
-		"description": {"en": "Pre-0138 keyed registration rewritten by 0138"},
-		"schema": {},
-		"binding_normalization": pre_0138_normalization(&migrated_config_pre),
-		"config": migrated_config_pre
-	});
+	let migrated_agent_pre = serde_json::to_value(
+		serde_json::from_value::<aidash_domain::registry::Entry>(json!({
+			"id": "migrated-agent",
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": "Migrated deferred agent"},
+			"description": {"en": "Pre-0138 keyed registration rewritten by 0138"},
+			"schema": {},
+			"binding_normalization": pre_0138_normalization(&migrated_config_pre),
+			"config": migrated_config_pre
+		}))
+		.unwrap(),
+	)
+	.unwrap();
 
 	// Case B: pre-0138 deferred Agent with no budget keys or explicit unload binding,
 	// whose saved binding_normalization still pinned retired `aidash.capability_unload`;
@@ -9524,16 +9535,20 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		"exposure": {"version": "deferred@1"}
 	});
 	let unmodified_norm = pre_0138_normalization(&unmodified_config);
-	let unmodified_agent_pre = json!({
-		"id": "unmodified-agent",
-		"version": "1.0.0",
-		"kind": "agent",
-		"name": {"en": "Unmodified deferred agent"},
-		"description": {"en": "Pre-0138 keyed registration whose stale unload normalization is cleared by 0138"},
-		"schema": {},
-		"binding_normalization": unmodified_norm.clone(),
-		"config": unmodified_config
-	});
+	let unmodified_agent_pre = serde_json::to_value(
+		serde_json::from_value::<aidash_domain::registry::Entry>(json!({
+			"id": "unmodified-agent",
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": "Unmodified deferred agent"},
+			"description": {"en": "Pre-0138 keyed registration whose stale unload normalization is cleared by 0138"},
+			"schema": {},
+			"binding_normalization": unmodified_norm.clone(),
+			"config": unmodified_config
+		}))
+		.unwrap(),
+	)
+	.unwrap();
 
 	// Case C: pre-0138 Workbench draft explicitly pinning 1.0.0 exposure tools;
 	// migration 0138 re-pins it to 1.1.0 so Workbench publication succeeds under

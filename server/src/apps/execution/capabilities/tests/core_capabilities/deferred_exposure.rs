@@ -1256,10 +1256,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 						json!({"kind":"message","id":id,"thread_id":current_thread,"max_chars":40}),
 					);
 				}
-				Some((_, result)) if result["next_offset"].is_u64() => {
+				Some((_, result))
+					if crate::common::tool_receipt(result)["next_offset"].is_u64() =>
+				{
 					return Reply::Call(
 						"thread_read",
-						json!({"kind":"message","id":id,"thread_id":"","offset":result["next_offset"]}),
+						json!({"kind":"message","id":id,"thread_id":"","offset":crate::common::tool_receipt(result)["next_offset"]}),
 					);
 				}
 				Some(_) => {}
