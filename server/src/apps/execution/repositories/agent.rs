@@ -419,23 +419,30 @@ impl ExecutionStore for RunStore {
 		let run_id = run.id;
 		let continuation = run.recovery.wait_continuation.clone();
 		let filter = filter.clone();
-		let (mut events, results) = crate::database::provider_io::try_isolated_root(move |outside| {
-			Box::pin(async move {
-				// Read eligibility, payloads and current completion records from one snapshot.
-				let mut tx = store.pool.begin_serializable_with(outside, &scope).await?;
-				match read_wait_events(tx.as_mut(), run_id, continuation.as_ref(), after, &filter)
+		let (mut events, results) =
+			crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(async move {
+					// Read eligibility, payloads and current completion records from one snapshot.
+					let mut tx = store.pool.begin_serializable_with(outside, &scope).await?;
+					match read_wait_events(
+						tx.as_mut(),
+						run_id,
+						continuation.as_ref(),
+						after,
+						&filter,
+					)
 					.await
-				{
-					Ok(events) => {
-						tx.commit().await?;
-						Ok::<_, aidash_application::Error>(events)
+					{
+						Ok(events) => {
+							tx.commit().await?;
+							Ok::<_, aidash_application::Error>(events)
+						}
+						Err(error) => Err(tx.abandon(error.into()).await.into()),
 					}
-					Err(error) => Err(tx.abandon(error.into()).await.into()),
-				}
+				})
 			})
-		})
-		.await
-		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))??;
+			.await
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))??;
 		if results.is_empty() {
 			return Ok(events);
 		}
