@@ -352,10 +352,12 @@ pub(super) async fn scoped_timed<T>(
 	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 ) -> Result<T> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let started = std::time::Instant::now();
-	pool.scoped_with(outside, &scope, async |tx| {
-		metrics::histogram!("aidash_egress_store_begin_seconds")
-			.record(started.elapsed().as_secs_f64());
+	let elapsed = Elapsed(
+		metrics::histogram!("aidash_egress_store_begin_seconds"),
+		std::time::Instant::now(),
+	);
+	pool.scoped_with(outside, &scope, async move |tx| {
+		drop(elapsed);
 		work(tx).await
 	})
 	.await
