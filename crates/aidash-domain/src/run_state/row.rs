@@ -259,6 +259,12 @@ impl RawRun {
 	pub fn resumed_pending(&self, pause_id: Option<Uuid>) -> crate::Result<Option<Value>> {
 		use crate::context::recovery::{Failure, SummaryScope};
 		let (state, mut recovery) = decode(self.phase, self.pending.clone())?;
+		if recovery.queue_hold_fenced {
+			return Err(crate::Error::Conflict(
+				"Run is fenced by a Work Queue Judgment Hold; recover the item via topology_apply and queue_resume or migrate_item"
+					.into(),
+			));
+		}
 		if !state.failure_delivery() {
 			self.decode()?;
 		}

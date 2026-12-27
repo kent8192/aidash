@@ -138,7 +138,15 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
-	if current.control == RunControl::Cancelled {
+	// Cancellation stops new work. A transient publication failure after
+	// the completion fence must retry only that saved delivery.
+	let retry_completion = current.context.final_completion.is_some()
+		&& current.state.tool().is_ok_and(|tool| tool.finalizing)
+		&& matches!(
+			failure,
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::Deferred
+		);
+	if current.control == RunControl::Cancelled && !retry_completion {
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).

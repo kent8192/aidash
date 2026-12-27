@@ -155,6 +155,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -223,6 +224,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -333,6 +335,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
+	("execution", "0339_pinned_definition_locks"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -13170,6 +13173,7 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
@@ -13483,6 +13487,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
@@ -14269,7 +14274,9 @@ async fn queue_limit_reversal_drops_cleared_caps_and_keeps_the_others(
 ) {
 	// Arrange: one cap in force and one a person cleared.
 	let fixture = fresh_database.await;
-	fixture.migrate().await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0157_task_updated_at")])
+		.await;
 	fixture.tenant_root("acme").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let mut tx = aidash_server::database::native::Pool::from(pool.clone())

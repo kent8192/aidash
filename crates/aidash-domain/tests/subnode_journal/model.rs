@@ -691,6 +691,7 @@ mod requests {
 
 	const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 		conductor_requests: true,
+		image_hold_recovery: false,
 	};
 	const CARD: Uuid = Uuid::from_u128(0xca7d);
 	const SUBNODE: Uuid = Uuid::from_u128(0x5b);
@@ -2414,6 +2415,7 @@ mod held_requests {
 
 	const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 		conductor_requests: true,
+		image_hold_recovery: false,
 	};
 	const CARD: Uuid = Uuid::from_u128(0xca7d);
 	const MAX_SENDS: u8 = 5;

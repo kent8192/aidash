@@ -1120,8 +1120,10 @@ async fn the_commit_fence_persists_the_completion_basis(
 /// (#772): without the saved list the completion would fail on the unresolved
 /// child and the cancel would retry forever.
 #[rstest::rstest]
-#[case::before_task_commit(false, "COMPLETED")]
-#[case::after_failed_task_commit(true, "FAILED")]
+#[case::before_task_commit(false, "COMPLETED", false)]
+#[case::after_failed_task_commit(true, "FAILED", false)]
+#[case::ordinary_cancel_before_ack(false, "COMPLETED", true)]
+#[case::ordinary_cancel_lost_ack(true, "FAILED", true)]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	#[future(awt)]
@@ -1129,7 +1131,11 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	fixture: common::ApplicationFixture,
 	#[case] task_already_failed: bool,
 	#[case] terminal_status: &str,
+	#[case] ordinary: bool,
 ) {
+	use aidash_application::ports::execution::ExecutionStore;
+	use aidash_domain::context::ContextEvent;
+
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
@@ -1208,6 +1214,8 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let saved = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(saved.state.tool().unwrap().abandoning, abandoning);
+	let reply_seq = saved.context.journal.head + 1;
+	let reply_epoch = saved.state.tool().unwrap().response_epoch;
 	if task_already_failed {
 		// Simulate the worker stopping after committing the Task's message.
 		let result = Home::new(f.clone(), leased)
@@ -1226,44 +1234,93 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		);
 	}
 
-	// The Node is deleted and restored: its Runs are cancelled and the saved
-	// completion is settled.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let node = common::default_node(&f.store, "acme").await;
-	let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
-	for (path, body) in [
-		(
-			format!("/api/tenants/acme/nodes/{sibling}/default"),
-			Value::Null,
-		),
-		(
-			format!("/api/tenants/acme/nodes/{}/deletion", node.node),
-			json!({"confirmation":node.node}),
-		),
-		(
-			format!("/api/tenants/acme/nodes/{}/restore", node.node),
-			Value::Null,
-		),
-	] {
-		let (status, body) = common::administer_node(&f, "acme", &path, body).await;
-		assert_eq!(status, 200, "{body}");
-	}
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("node_cancellation_jobs"))
-			.value_expr(Alias::new("retry_at"), Expr::current_timestamp())
-			.and_where(Expr::col("node").eq(node.node.as_str()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	for _ in 0..3 {
-		aidash_server::generation::provision::reconcile(&f)
+	if ordinary {
+		// The durable fence is in place and the worker still owns the lease.
+		// Inject the transient failure at the same recovery boundary used
+		// after a lost publication acknowledgement.
+		f.store
+			.control(
+				&TEST_FIXTURE,
+				run.id,
+				aidash_server::domain::RunControlAction::Cancel,
+			)
 			.await
 			.unwrap();
+		let recovery = aidash_server::bootstrap::recovery_store(&f.store);
+		aidash_harness::recovery::recover(
+			&recovery,
+			worker,
+			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		let pending = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		assert!(pending.state.tool().unwrap().finalizing);
+		assert_eq!(pending.state.tool().unwrap().response_epoch, reply_epoch);
+		assert_eq!(
+			pending.context.final_completion.as_deref(),
+			Some(&completion)
+		);
+		let worker = Harness {
+			federation: f.clone(),
+		};
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+		while !f
+			.store
+			.run(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal()
+		{
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"saved completion was not delivered"
+			);
+			worker.worker_once().await.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	} else {
+		// The Node is deleted and restored: its Runs are cancelled and the saved
+		// completion is settled.
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let node = common::default_node(&f.store, "acme").await;
+		let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
+		for (path, body) in [
+			(
+				format!("/api/tenants/acme/nodes/{sibling}/default"),
+				Value::Null,
+			),
+			(
+				format!("/api/tenants/acme/nodes/{}/deletion", node.node),
+				json!({"confirmation":node.node}),
+			),
+			(
+				format!("/api/tenants/acme/nodes/{}/restore", node.node),
+				Value::Null,
+			),
+		] {
+			let (status, body) = common::administer_node(&f, "acme", &path, body).await;
+			assert_eq!(status, 200, "{body}");
+		}
+		sqlx::query(
+			&Query::update()
+				.table(Alias::new("node_cancellation_jobs"))
+				.value_expr(Alias::new("retry_at"), Expr::current_timestamp())
+				.and_where(Expr::col("node").eq(node.node.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		for _ in 0..3 {
+			aidash_server::generation::provision::reconcile(&f)
+				.await
+				.unwrap();
+		}
 	}
 	assert_eq!(
 		f.store
@@ -1274,6 +1331,21 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.as_str(),
 		terminal_status
 	);
+	let journal = ExecutionStore::context_journal(
+		&f.store.for_run(TEST_FIXTURE),
+		run.id,
+		reply_seq,
+		reply_seq + 1,
+	)
+	.await
+	.unwrap();
+	assert_eq!(journal.len(), 1);
+	assert_eq!(journal[0].seq, reply_seq);
+	assert!(matches!(
+		&journal[0].event,
+		ContextEvent::Assistant { epoch, text, calls, .. }
+			if *epoch == reply_epoch && text == "Done." && calls.is_empty()
+	));
 	assert_eq!(
 		f.store
 			.task(&TEST_FIXTURE, run.task_id)

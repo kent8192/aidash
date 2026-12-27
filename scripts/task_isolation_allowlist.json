@@ -588,14 +588,6 @@
     },
     {
       "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "judge_failed",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/settle.rs",
       "site": "next_judge_intervention",
       "kind": "tx-owner",
       "count": 1,

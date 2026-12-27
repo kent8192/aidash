@@ -131,6 +131,7 @@ async fn interruption_store(
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		image_hold_recovery: Default::default(),
 		journal_cache: Default::default(),
 	}
 }

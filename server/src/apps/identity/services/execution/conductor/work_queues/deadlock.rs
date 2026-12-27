@@ -258,6 +258,15 @@ pub(super) fn detect_runtime_cycles(state: &Saved) -> Vec<(String, BTreeSet<(Str
 /// Conductor decides (ADR 0211). An unknown outcome that a live Run asked a
 /// person about waits for that person instead (ADR 0252 §4).
 fn item_owner(state: &Saved, queue: &str, item: &QueueItemRecord) -> ProgressOwner {
+	if state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|q| q.executions.get(&item.item_id))
+		.is_some_and(|exec| exec.held_image_reader.is_some())
+	{
+		return ProgressOwner::ConductorDispatch;
+	}
 	let judging_ended = state
 		.runtime
 		.queues

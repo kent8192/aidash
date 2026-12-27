@@ -414,32 +414,10 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 			task_id,
 		)
 		.await?;
-		let access = &mut *self.access;
-		let task: Task = {
-			use reinhardt::query::ExprTrait as _;
-			let mut query = reinhardt::query::Query::select();
-			query
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-				))
-				.from(reinhardt::query::Alias::new("tasks"))
-				.and_where(Expr::col(reinhardt::query::Alias::new("id")).eq(Expr::value(task_id)));
-			let row = crate::database::lock_order::query_optional(
-				access.tx.as_mut(),
-				crate::database::lock_order::LockResource::Tasks,
-				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
-				crate::database::lock_order::LockMode::Update,
-				None,
-				query,
-				None,
-			)
-			.await?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			))?;
-			crate::database::Record::decode(&row)?
-		};
-		Ok(task)
+		// A scoped task_assign holds the parent's binding, just like delegate.
+		crate::apps::workspaces::repositories::goals::locked_task(&mut **self.access.tx, task_id)
+			.await
+			.map_err(Into::into)
 	}
 
 	async fn thread(&mut self, id: Uuid) -> aidash_application::Result<Resource> {

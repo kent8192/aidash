@@ -5,7 +5,7 @@ use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
 use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
-		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
+		Judgment, JudgmentOutcome, OutcomeDeclaration, PendingJudgment, Verdict, VerdictRecord,
 		budget::NotYetBudget,
 		evidence::{
 			Evidence, JudgmentValidityFingerprint, ProgressEvidenceFingerprint,
@@ -13,7 +13,7 @@ use aidash_domain::{
 		},
 		judge_input_digest,
 		scope::GoalRevision,
-		settlement::{JudgmentSubject, LogicalJudgmentKey},
+		settlement::{DEFAULT_MAX_PARSE_ATTEMPTS, JudgmentSubject, LogicalJudgmentKey},
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -21,9 +21,38 @@ use aidash_domain::{
 	tool::ToolContract,
 };
 
+/// Failure reports and held work do not dispatch a judge. Older Homes
+/// can still accept these reports without advertising a Goal revision.
+pub(super) async fn completion_target(
+	home: &dyn ExecutionHome,
+	judge: bool,
+) -> Result<(aidash_domain::Task, Option<GoalRevision>)> {
+	if !judge {
+		return Ok((home.task().await?, None));
+	}
+	let (task, revision) = home.task_for_judgment().await?;
+	Ok((task, Some(revision)))
+}
+
+async fn goal_changed(
+	home: &dyn ExecutionHome,
+	goal: &str,
+	revision: GoalRevision,
+) -> Result<bool> {
+	let (task, current) = home.task_for_judgment().await?;
+	Ok(task.goal.as_deref() != Some(goal) || current != revision)
+}
+
+fn recorded_revision(record: &VerdictRecord) -> GoalRevision {
+	record
+		.identity
+		.as_ref()
+		.map_or(GoalRevision::INITIAL, |identity| identity.goal_revision)
+}
+
 impl Executor<'_> {
 	pub(super) async fn restart_after_goal_edit(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		run.context.final_completion = None;
+		clear_completion_draft(&mut run.context);
 		run.context.goal_judging = Default::default();
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
@@ -50,25 +79,73 @@ impl Executor<'_> {
 		visibility: &mut dyn ExecutionVisibility,
 		answer: &str,
 		evidence: &Evidence,
+		attachments: &[String],
 		goal: Option<String>,
+		revision: GoalRevision,
 	) -> Result<Option<Option<Judgment>>> {
-		let Some(goal) = goal else {
-			return Ok(Some(None));
-		};
-		let guard = self.environment.authority();
-		let store = self.environment.store();
 		let epoch = run.state.tool()?.response_epoch;
-		let mut last_error = None;
 		let mut record = run
 			.context
 			.goal_judging
 			.last
 			.as_deref()
-			.filter(|last| {
-				last.run_id == run.id && last.response_epoch == epoch && last.goal == goal
-			})
+			.filter(|last| last.run_id == run.id && last.response_epoch == epoch)
 			.cloned();
+		// A finalization retry can carry a verdict recorded before a Goal edit.
+		if record.as_ref().is_some_and(|last| {
+			Some(&last.goal) != goal.as_ref() || recorded_revision(last) != revision
+		}) {
+			self.restart_after_goal_edit(run, token).await?;
+			return Ok(None);
+		}
+		let pending = run
+			.context
+			.goal_judging
+			.pending
+			.as_deref()
+			.filter(|p| p.key.response_epoch == epoch)
+			.cloned();
+		if pending
+			.as_ref()
+			.is_some_and(|p| p.key.goal_revision != revision || goal.is_none())
+		{
+			self.restart_after_goal_edit(run, token).await?;
+			return Ok(None);
+		}
+		let Some(goal) = goal else {
+			return Ok(Some(None));
+		};
+		let digest = judge_input_digest(evidence, answer, revision)?;
+		let key = LogicalJudgmentKey {
+			subject: JudgmentSubject::StandaloneRun { run_id: run.id },
+			response_epoch: epoch,
+			goal_revision: revision,
+			validity: JudgmentValidityFingerprint::parse(digest.as_str())?,
+		};
+		if pending.as_ref().is_some_and(|p| p.key != key)
+			|| record
+				.as_ref()
+				.is_some_and(|r| r.input_digest.as_ref().is_some_and(|old| old != &digest))
+		{
+			return self.restart_after_evidence_change(run, token).await;
+		}
+		let guard = self.environment.authority();
+		let store = self.environment.store();
+		let mut last_error = None;
+		let mut attempt_index = 0;
+		if let Some(pending) = pending {
+			match pending.outcome {
+				JudgmentOutcome::Recorded(saved) => record = Some(*saved),
+				JudgmentOutcome::InFlightUnknown => {
+					last_error = Some(Error::Invalid("The previous Goal judge request has an unknown outcome. It will not be sent again.".into()));
+				}
+				JudgmentOutcome::Malformed => {
+					attempt_index = pending.attempt_index.saturating_add(1)
+				}
+			}
+		}
 		if record.is_none()
+			&& last_error.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
 			match self.judge_model(run, agent).await {
@@ -84,7 +161,7 @@ impl Executor<'_> {
 						model: None,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
-						input_digest: Some(judge_input_digest(evidence, answer)?),
+						input_digest: Some(judge_input_digest(evidence, answer, revision)?),
 						identity: None,
 					});
 				}
@@ -98,52 +175,74 @@ impl Executor<'_> {
 			}
 		}
 		if record.is_none() && last_error.is_none() {
-			for _ in 0..2 {
-				match self
+			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
+				let pending = PendingJudgment {
+					key: key.clone(),
+					attempt_index,
+					outcome: JudgmentOutcome::InFlightUnknown,
+				};
+				let (parsed, model, cost_nanocredits) = self
 					.call_goal_judge(
-						outside, run, token, agent, visibility, &goal, answer, evidence,
+						outside, run, token, agent, visibility, &goal, answer, evidence, pending,
 					)
-					.await
-				{
-					Ok((judgment, model, cost_nanocredits)) => {
-						record = Some(VerdictRecord {
-							run_id: run.id,
-							response_epoch: epoch,
-							goal: goal.clone(),
-							judgment,
-							model: Some(model),
-							cost_nanocredits,
-							judged_at: chrono::Utc::now(),
-							input_digest: Some(judge_input_digest(evidence, answer)?),
-							identity: None,
-						});
-						break;
-					}
-					Err(
-						error @ (Error::BudgetExhausted { .. }
-						| Error::ForbiddenBecause(_)
-						| Error::Unauthorized
-						| Error::TransactionPending),
-					) => return Err(error),
-					// The elected Provider probe owns the retry schedule for this Run.
-					Err(Error::Port(source))
-						if source.is::<aidash_application::recovery::DependencyWait>() =>
-					{
-						return Err(Error::Port(source));
-					}
-					Err(error) if !outside.is_usable() => return Err(error),
-					Err(error) => last_error = Some(error),
+					.await?;
+				let outcome = if let Some(judgment) = parsed {
+					let paid = VerdictRecord {
+						run_id: run.id,
+						response_epoch: epoch,
+						goal: goal.clone(),
+						judgment,
+						model: Some(model),
+						cost_nanocredits,
+						judged_at: chrono::Utc::now(),
+						input_digest: Some(digest.clone()),
+						identity: None,
+					};
+					record = Some(paid.clone());
+					JudgmentOutcome::Recorded(Box::new(paid))
+				} else {
+					JudgmentOutcome::Malformed
+				};
+				run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+					key: key.clone(),
+					attempt_index,
+					outcome,
+				}));
+				// Never contact Home with a paid result until another worker can recover it.
+				store.checkpoint_goal(run, token).await?;
+				if goal_changed(home, &goal, revision).await? {
+					self.restart_after_goal_edit(run, token).await?;
+					return Ok(None);
 				}
+				let fresh = self
+					.environment
+					.goal_evidence(outside, run, Some(&goal), attachments)
+					.await?;
+				if judge_input_digest(&fresh, answer, revision)? != digest {
+					return self.restart_after_evidence_change(run, token).await;
+				}
+				if record.is_some() {
+					break;
+				}
+				attempt_index += 1;
+			}
+			if record.is_none() {
+				last_error = Some(Error::Invalid(
+					"The Goal judge returned invalid JSON".into(),
+				));
 			}
 		}
-		if home.task().await?.goal.as_deref() != Some(goal.as_str()) {
+		if goal_changed(home, &goal, revision).await? {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
+		let mut candidate;
 		let prompt = if let Some(record) = record {
-			let record = match home.record_goal_verdict(&record).await {
+			let record = match home.record_goal_verdict(&record, revision).await {
 				Ok(record) => record,
-				Err(_) if home.task().await?.goal.as_deref() != Some(&goal) => {
+				Err(Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_)))
+					if goal_changed(home, &goal, revision).await? =>
+				{
 					return self
 						.restart_after_goal_edit(run, token)
 						.await
@@ -151,20 +250,43 @@ impl Executor<'_> {
 				}
 				Err(error) => return Err(error),
 			};
+			if record
+				.identity
+				.as_ref()
+				.is_some_and(|identity| identity.goal_revision != revision)
+			{
+				if goal_changed(home, &goal, revision).await? {
+					self.restart_after_goal_edit(run, token).await?;
+					return Ok(None);
+				}
+				return Err(Error::Conflict(
+					"Home returned a verdict for a different Goal revision".into(),
+				));
+			}
+			if record
+				.input_digest
+				.as_ref()
+				.is_some_and(|old| old != &digest)
+			{
+				return self.restart_after_evidence_change(run, token).await;
+			}
 			if record.judgment.verdict != Verdict::NotYet {
+				run.context.goal_judging.pending = None;
 				run.context.goal_judging.last = Some(Box::new(record.clone()));
 				return Ok(Some(Some(record.judgment)));
 			}
+			// Do not leak a rejected correction into a later save of the live Run.
+			candidate = run.clone();
+			let run = &mut candidate;
 			let progress = &mut run.context.goal_judging;
-			let revision = record
-				.identity
+			progress.pending = None;
+			let previous = progress
+				.budget
 				.as_ref()
-				.map_or(GoalRevision::INITIAL, |identity| identity.goal_revision);
+				.map(|budget| budget.goal_revision())
+				.or_else(|| progress.last.as_deref().map(recorded_revision));
 			if progress.last.as_ref().is_some_and(|last| last.goal != goal)
-				|| progress
-					.budget
-					.as_ref()
-					.is_some_and(|budget| budget.goal_revision() != revision)
+				|| previous.is_some_and(|previous| previous != revision)
 			{
 				*progress = Default::default();
 			}
@@ -176,7 +298,7 @@ impl Executor<'_> {
 			let budget = progress.budget.as_mut().expect("initialized above");
 			let digest = match &record.input_digest {
 				Some(digest) => digest.clone(),
-				None => judge_input_digest(evidence, answer)?,
+				None => judge_input_digest(evidence, answer, revision)?,
 			};
 			let mut verified_reads = evidence.verified_reads.clone();
 			for delivery in &run.context.source_deliveries {
@@ -230,54 +352,85 @@ impl Executor<'_> {
 				},
 			});
 			if !stalled && !total_exhausted {
-				run.step += 1;
-				run.state = RunState::Thinking(ThinkingState::default());
-				store
-					.save_run(
-						run,
-						token,
-						aidash_domain::run_state::RunEventKind::GoalNotYet,
-					)
-					.await?;
-				return Ok(None);
-			}
-			let message = if total_exhausted {
-				"The Goal has reached its total limit for not yet met verdicts."
+				None
 			} else {
-				"The Goal was judged not yet met three times without a change in the recorded evidence."
-			};
-			format!("{message} {reason}\nPlease clarify the Goal or advise how to proceed.")
+				let message = if total_exhausted {
+					"The Goal has reached its total limit for not yet met verdicts."
+				} else {
+					"The Goal was judged not yet met three times without a change in the recorded evidence."
+				};
+				Some(format!(
+					"{message} {reason}\nPlease clarify the Goal or advise how to proceed."
+				))
+			}
 		} else {
+			candidate = run.clone();
 			let detail = last_error
 				.map(|error| error.to_string())
 				.unwrap_or_default();
-			format!(
-				"The Goal judge could not give a verdict after retrying. {detail}\nPlease advise how to proceed."
-			)
+			Some(format!(
+				"The Goal judge could not give a verdict. {detail}\nPlease advise how to proceed."
+			))
 		};
-		if let Some(guard) = guard {
+		if prompt.is_some()
+			&& let Some(guard) = guard
+		{
 			guard.action("human.request", "run", run.id).await?;
 		}
-		let request = home
-			.human_request(
-				run,
-				"INFORMATION_REQUEST",
-				&prompt,
-				&format!("{}:{epoch}:goal", run.id),
-			)
-			.await?;
-		run.context.goal_judging.pending_goal_request = Some(request.id);
+		if home.local() {
+			match store
+				.save_local_goal_progress(&candidate, token, revision, prompt.as_deref())
+				.await?
+			{
+				Some(saved) => *run = saved,
+				None => self.restart_after_goal_edit(run, token).await?,
+			}
+		} else {
+			// The remote Home fences its commands with the grant's Task revision.
+			if goal_changed(home, &goal, revision).await? {
+				self.restart_after_goal_edit(run, token).await?;
+				return Ok(None);
+			}
+			let request = if let Some(prompt) = prompt {
+				Some(
+					home.human_request(
+						&candidate,
+						"INFORMATION_REQUEST",
+						&prompt,
+						&format!("{}:{epoch}:goal", run.id),
+					)
+					.await?
+					.id,
+				)
+			} else {
+				None
+			};
+			let event = aidash_application::ports::execution::completion::advance_goal_progress(
+				&mut candidate,
+				request,
+			);
+			store.save_run(&candidate, token, event).await?;
+			*run = candidate;
+		}
+		Ok(None)
+	}
+
+	async fn restart_after_evidence_change(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+	) -> Result<Option<Option<Judgment>>> {
+		// Keep the correction budget for this Goal. Only the current draft is stale.
+		discard_completion(&mut run.context);
+		run.context.goal_judging.pending = None;
 		run.step += 1;
-		run.state = RunState::Waiting(Box::new(WaitingState::Human {
-			request_id: request.id,
-			answer_by: None,
-			resume: ResumeState::Thinking(ThinkingState::default()),
-		}));
-		store
+		run.state = RunState::Thinking(ThinkingState::default());
+		self.environment
+			.store()
 			.save_run(
 				run,
 				token,
-				aidash_domain::run_state::RunEventKind::GoalWaiting,
+				aidash_domain::run_state::RunEventKind::GoalChanged,
 			)
 			.await?;
 		Ok(None)
@@ -318,14 +471,15 @@ impl Executor<'_> {
 	async fn call_goal_judge(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
+		run: &mut Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
 		visibility: &mut dyn ExecutionVisibility,
 		goal: &str,
 		answer: &str,
 		evidence: &Evidence,
-	) -> Result<(Judgment, EntityRef, Option<i64>)> {
+		pending: PendingJudgment,
+	) -> Result<(Option<Judgment>, EntityRef, Option<i64>)> {
 		let (reference, config) = self.judge_model(run, agent).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
@@ -357,10 +511,14 @@ impl Executor<'_> {
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
 					prompt_cache: agent.prompt_cache,
-					retry_key: None,
+					retry_key: format!(
+						"{}:{}",
+						pending.key.canonical_digest(),
+						pending.attempt_index
+					),
+					judgment: Some(pending),
 				},
 				|text| Judgment::parse(text).ok(),
-				"The Goal judge returned invalid JSON",
 			)
 			.await?;
 		Ok((judgment, reference, cost_nanocredits))

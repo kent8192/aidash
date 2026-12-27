@@ -24,7 +24,10 @@ use crate::{
 			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
 			services::{policies::PendingReviews, run_inputs::record_reads},
 		},
-		workspaces::repositories::{duties as duty_repo, kanban, reports},
+		workspaces::{
+			models::Task as TaskRecord,
+			repositories::{duties as duty_repo, kanban, reports, topology_history},
+		},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	database::native,
@@ -57,7 +60,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
+use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, IntoValue, JoinType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
@@ -864,40 +867,48 @@ pub async fn list_tasks(
 				}
 
 				let thread_ids: Vec<Uuid> = threads.keys().copied().collect();
-				let task_sql = Query::select()
-					.expr(Expr::cust("*"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(
-						Expr::col("thread_id").is_in(thread_ids.iter().copied().map(Expr::value)),
-					)
-					.order_by(Alias::new("created_at"), Order::Desc)
-					.order_by(Alias::new("id"), Order::Asc)
-					.to_string(PostgresQueryBuilder);
-				let tasks: Vec<Task> = crate::database::query_as(&task_sql)
-					.fetch_all(&mut **access.tx)
-					.await?;
+				let tasks = TaskRecord::objects()
+					.filter(TaskRecord::field_tenant().eq(tenant.clone()))
+					.filter(TaskRecord::field_thread_id().is_in(thread_ids))
+					.order_by(&["-created_at", "id"])
+					.all_with_executor(&mut **access.tx)
+					.await
+					.map_err(framework)?;
 
-				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
-				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+				// Match the board's (created_at DESC, id DESC) independently of
+				// App pagination. A hidden winner must not transfer its column.
+				let mut latest_root_by_thread = BTreeMap::new();
 				for task in &tasks {
 					if task.parent_id.is_none() {
-						latest_root_by_thread
-							.entry(task.thread_id)
-							.or_insert(task.id);
+						let key = (task.created_at, task.id);
+						let latest = latest_root_by_thread.entry(task.thread_id).or_insert(key);
+						*latest = (*latest).max(key);
 					}
 				}
 
-				let mut items = Vec::new();
-				for task in tasks {
-					let Some(thread) = threads.get(&task.thread_id) else {
+				let mut visible = Vec::new();
+				let mut undated = Vec::new();
+				for record in tasks {
+					let Some(thread) = threads.get(&record.thread_id) else {
 						continue;
 					};
+					let updated_at = record.updated_at;
+					let task = Task::from(record);
 					if !access.task_visible(&task).await? {
 						continue;
 					}
+					if updated_at.is_none() {
+						undated.push(task.id);
+					}
+					visible.push((task, thread, updated_at));
+				}
+
+				let history = topology_history::legacy_task_times(access, undated).await?;
+				let mut items = Vec::with_capacity(visible.len());
+				for (task, thread, updated_at) in visible {
 					let kanban_column = if task.parent_id.is_none()
-						&& latest_root_by_thread.get(&task.thread_id) == Some(&task.id)
+						&& latest_root_by_thread.get(&task.thread_id)
+							== Some(&(task.created_at, task.id))
 					{
 						card_columns
 							.get(&task.thread_id)
@@ -905,7 +916,10 @@ pub async fn list_tasks(
 					} else {
 						None
 					};
-					let updated_at = task.created_at;
+					let updated_at = updated_at
+						.or_else(|| history.get(&task.id).copied())
+						.unwrap_or(task.created_at)
+						.max(task.created_at);
 					items.push(AidashTaskItem {
 						id: task.id,
 						thread_id: task.thread_id,
@@ -1942,6 +1956,7 @@ pub async fn list_duties(
 								access.tx.as_mut(),
 								&tenant,
 								duty.id,
+								duty_repo::TickHistory::Standalone,
 								tick_offset,
 								HISTORY_BATCH,
 							)

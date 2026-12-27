@@ -648,11 +648,9 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
 		}
 		let _lock = self.execution_lock.lock().await;
@@ -1676,6 +1674,11 @@ impl Controller {
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
+					// Pool reconciliation holds the execution lock. Yield to leased Tasks
+					// while Kubernetes waits for capacity, keeping the spare for retry.
+					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
+						return Err(unavailable());
+					}
 					Some("Running") => break,
 					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}

@@ -11,7 +11,12 @@ pub async fn advance(
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
-	scope.admit().await?;
+	if let Err(error) = scope.admit().await {
+		if scope.recover_terminal_completion(token, &error).await? {
+			return Ok(());
+		}
+		return Err(error);
+	}
 	let result = scope.invoke(outside, token).await;
 	scope.finish_authority(result).await
 }

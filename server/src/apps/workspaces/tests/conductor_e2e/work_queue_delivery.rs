@@ -413,6 +413,21 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				}
 			}
 			"feeder" => {
+				if st.feeder_turn == 0 {
+					let enqueue = body["tools"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.map(|tool| &tool["function"])
+						.find(|function| function["name"] == "queue_enqueue")
+						.expect("the Feeder receives queue_enqueue");
+					let description = enqueue["description"].as_str().unwrap();
+					assert!(description.contains("final=false (default)"));
+					assert!(description.contains("final=true"));
+					assert!(description.contains("Other notices can wake you sooner"));
+					assert!(description.contains("host-assigned wave ID for queue_wave_read"));
+					assert!(enqueue["parameters"]["properties"].get("final").is_some());
+				}
 				st.feeder_turn += 1;
 				let turn = st.feeder_turn;
 				st.feeder_tools.push(tools);
