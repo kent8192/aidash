@@ -245,6 +245,10 @@ async fn inference_interruption(
 			if RunRecord::committed_control(tx, id).await? == RunControl::Cancelled {
 				return Ok(Some(InferenceInterruption::Cancelled));
 			}
+			// Cancellation-only watches pass the largest possible run_inputs.seq (BIGINT).
+			if included_input_seq == i64::MAX {
+				return Ok(None);
+			}
 			let newer = RunInput::newer_committed(tx, id, included_input_seq).await?;
 			Ok(newer.then_some(InferenceInterruption::Superseded))
 		})

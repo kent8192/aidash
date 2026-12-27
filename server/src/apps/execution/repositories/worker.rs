@@ -256,6 +256,7 @@ async fn start_stint(
 			)
 			.await?;
 			if let Some(row) = locked {
+				// orm-query-exception: Return the new Stint ID only when ON CONFLICT inserts the row.
 				let insert = Query::insert()
 					.into_table(Alias::new("stints"))
 					.columns(
@@ -284,21 +285,17 @@ async fn start_stint(
 							.to_owned(),
 					)
 					.on_conflict(OnConflict::new().do_nothing().to_owned())
+					.returning_col("id")
 					.to_string(PostgresQueryBuilder);
-				crate::database::native::query(&insert)
-					.execute(&mut *tx)
-					.await?;
+				if let Some(id) = crate::database::native::query_scalar::<Uuid>(&insert)
+					.scalar_optional(&mut *tx)
+					.await?
+				{
+					return Ok(Some(id));
+				}
 			}
-			crate::database::native::query_scalar::<Uuid>(
-				&Query::select()
-					.column("id")
-					.from("stints")
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(Expr::col("ended_at").is_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await
+			// A concurrent opener can win the insert. Read its Stint in a fresh statement.
+			super::operations::pods::open_stint(&mut *tx, run.id).await
 		})
 		.await?;
 	let (Some(opened), Some(tenant), Some(guard)) = (opened, tenant, guard) else {

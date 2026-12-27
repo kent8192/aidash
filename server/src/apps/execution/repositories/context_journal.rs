@@ -10,7 +10,6 @@ use aidash_domain::{
 	Run,
 	context::{
 		Context, HistoryEntry,
-		lifecycle::JournalState,
 		recovery::{
 			Attempt, Outcome, Settlement, SummaryAllowance, SummaryBlock, SummaryExhaustion,
 			SummaryScope,
@@ -328,29 +327,6 @@ impl Store {
 
 pub(crate) const EVENTS: &str = "run_context_events";
 
-/// The state of a journal whose events have left PostgreSQL, and `None` while it
-/// has them. The journal row stays locked until the transaction ends.
-pub(crate) async fn removed_state(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	run: Uuid,
-) -> Result<Option<JournalState>> {
-	use crate::database::lock_order::{self, LockKey, LockResource};
-	let state: Option<JournalState> = lock_order::late::scalar_optional(
-		tx,
-		LockResource::RunContextJournals,
-		vec![LockKey::Uuid(run)],
-		LockMode::Share,
-		// orm-query-exception: `lock_order` adds the row lock to this query
-		Query::select()
-			.column(Alias::new("journal_state"))
-			.from(Alias::new("run_context_journals"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_owned(),
-	)
-	.await?;
-	Ok(state.filter(|state| !matches!(state, JournalState::Active | JournalState::Closed)))
-}
-
 /// Whether the Run was told that memory it had used was deleted. The answer stays
 /// known after the events have left PostgreSQL.
 pub(crate) async fn has_memory_notice(
@@ -368,6 +344,13 @@ pub(crate) async fn has_memory_notice(
 	if kept.is_some_and(|summary| summary.0["memory_notice_received"] == true) {
 		return Ok(true);
 	}
+	has_notice_event(tx, run).await
+}
+
+pub(crate) async fn has_notice_event(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<bool> {
 	let notice = native::query(
 		&Query::select()
 			.column(Alias::new("seq"))

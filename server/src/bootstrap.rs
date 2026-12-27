@@ -2434,8 +2434,9 @@ pub(crate) fn registry_verification_scope<'a>(
 
 pub(crate) fn stream_authority_store(
 	threads: &crate::apps::identity::services::thread::Threads,
+	check: crate::apps::identity::services::thread::StreamCheck,
 ) -> crate::apps::identity::repositories::visibility::stream::Authority<'_> {
-	crate::apps::identity::repositories::visibility::stream::Authority { threads }
+	crate::apps::identity::repositories::visibility::stream::Authority { threads, check }
 }
 
 /// Thread policies and atomic writes share the caller's existing authority transaction.
