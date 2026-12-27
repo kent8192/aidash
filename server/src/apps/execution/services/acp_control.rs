@@ -462,9 +462,7 @@ async fn release_acp_job_refs(
 			let sql = Query::delete()
 				.from_table(Alias::new("core_blob_references"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-				.and_where(
-					Expr::col(Alias::new("holder_kind")).is_in(["acp_input", "acp_output"]),
-				)
+				.and_where(Expr::col(Alias::new("holder_kind")).is_in(["acp_input", "acp_output"]))
 				.and_where(Expr::col(Alias::new("holder_id")).like(job_prefix.as_str()))
 				.to_string(PostgresQueryBuilder);
 			crate::database::native::query(&sql)
@@ -961,8 +959,14 @@ pub(crate) async fn put_session(
 	)
 	.await?;
 	for evicted in evicted_owners {
-		release_acp_blob_refs(&runtime.store, &claims.tenant, "acp_session", &evicted, None)
-			.await?;
+		release_acp_blob_refs(
+			&runtime.store,
+			&claims.tenant,
+			"acp_session",
+			&evicted,
+			None,
+		)
+		.await?;
 	}
 	Ok(json!({ "saved": true, "digest": saved_digest, "bytes": saved_bytes }))
 }

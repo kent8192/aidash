@@ -29,9 +29,11 @@ async fn runner_failover_updates_the_recorded_instance_across_replicas(
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	crate::database::test_root(async |outside| confirm(outside, &restarted, &deployment, two).await)
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		confirm(outside, &restarted, &deployment, two).await
+	})
+	.await
+	.unwrap();
 	let replacement = Uuid::new_v4();
 	crate::database::test_root(async |outside| {
 		confirm(outside, &restarted, &deployment, replacement).await

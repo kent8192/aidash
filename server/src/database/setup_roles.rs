@@ -80,7 +80,9 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				};
 				if iam_user.is_empty()
 					|| iam_user.len() > 256
-					|| iam_user.chars().any(|c| c.is_control() || c.is_whitespace())
+					|| iam_user
+						.chars()
+						.any(|c| c.is_control() || c.is_whitespace())
 				{
 					return Err(fail("invalid IAM database username in --iam-role-map"));
 				}
