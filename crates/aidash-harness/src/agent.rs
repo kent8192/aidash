@@ -103,6 +103,83 @@ fn cursor_invocation_key(run_id: Uuid, pending: &ToolCallState) -> String {
 	}
 }
 
+/// Resolve the host operation name for `call_name` from the Run's admitted
+/// bindings, falling back to `call_name` when no snapshot alias maps it.
+fn operation_for_call<'a>(run: &'a Run, call_name: &'a str) -> &'a str {
+	let Some(snapshot) = run.context.binding_snapshot.as_ref() else {
+		return call_name;
+	};
+	snapshot
+		.bindings
+		.iter()
+		.find(|binding| {
+			binding.alias.as_deref() == Some(call_name)
+				|| binding.identity.id == call_name
+				|| binding.identity.id.strip_prefix("aidash.") == Some(call_name)
+		})
+		.and_then(|binding| {
+			binding.definition.config["operation"]
+				.as_str()
+				.or_else(|| binding.identity.id.strip_prefix("aidash."))
+		})
+		.unwrap_or(call_name)
+}
+
+/// A committed waiting tool call whose result must survive a new `run_input`
+/// (such as a team notice or human correction) without re-running the call or
+/// admitting any later calls from the stale turn.
+#[derive(Debug, Clone, PartialEq)]
+struct CommittedWait {
+	receipt_field: Option<(&'static str, Value)>,
+}
+
+fn committed_wait(contract: WaitReceipt, operation: &str, stored: &Value) -> Option<CommittedWait> {
+	let receipt = Recorded::read(stored)?.data()?;
+	if operation == "work_return"
+		&& matches!(
+			serde_json::from_value::<aidash_domain::media::IndependentReadingReceipt>(
+				receipt.clone(),
+			),
+			Ok(aidash_domain::media::IndependentReadingReceipt::WaitingForPeers { .. })
+		) {
+		return Some(CommittedWait {
+			receipt_field: None,
+		});
+	}
+	let continuation = ToolContinuation::decode_wait_receipt(contract, receipt).ok()?;
+	match (contract, continuation) {
+		(
+			WaitReceipt::ConductorHandoff,
+			ToolContinuation::AwaitTeam(TeamWaitCause::Handoff { .. })
+			| ToolContinuation::AwaitSingleHandoff { .. },
+		) => Some(CommittedWait {
+			receipt_field: None,
+		}),
+		(WaitReceipt::TeamAction, ToolContinuation::AwaitTeam(TeamWaitCause::Participant)) => {
+			let receipt_field = match operation {
+				"queue_enqueue" => Some(("wave", json!(final_queue_wave(receipt)?))),
+				"work_return" | "pass" | "ask" => {
+					let status = receipt.get("status")?.as_str()?;
+					match (operation, status) {
+						("work_return", "returned") | ("pass", "passed") | ("ask", "asked") => {
+							Some(("status", json!(status)))
+						}
+						_ => return None,
+					}
+				}
+				_ => None,
+			};
+			Some(CommittedWait { receipt_field })
+		}
+		(WaitReceipt::TeamAction, ToolContinuation::AwaitConductorRequest { .. }) => {
+			Some(CommittedWait {
+				receipt_field: None,
+			})
+		}
+		_ => None,
+	}
+}
+
 /// Preserve only the receipt field the submitter needs after a team wait.
 /// A wake reason alone attests neither to a handoff nor to a wave (ADR 0209).
 fn team_action_receipt(
@@ -4454,34 +4531,88 @@ impl<'a> Executor<'a> {
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
 					let pending = run.state.tool()?;
-					// A final enqueue was already committed before the wait. Read its
-					// original receipt without admitting any call from the stale turn.
+					// A waiting handoff or team action was already committed before the
+					// wait. Read its original receipt without admitting any call from
+					// the stale turn.
 					let current = pending.response.tool_calls.get(pending.cursor);
-					let wave = if let Some(call) = current
-						&& call.name == "queue_enqueue"
-						&& pending.wait_result.as_ref().is_some_and(|wake| wake.get("reason").is_some())
+					let committed = if let Some(call) = current
+						&& pending
+							.wait_result
+							.as_ref()
+							.is_some_and(|wake| wake.get("reason").is_some())
 					{
-						let key = cursor_invocation_key(run.id, pending);
-						store.completed_invocation(outside, run, token, &key, &call.name, &call.arguments)
-							.await?.as_ref().and_then(participant_receipt).and_then(final_queue_wave)
+						let operation = operation_for_call(run, &call.name);
+						let contract = WaitReceipt::for_call(
+							run.agent_id == aidash_domain::tool::conductor::ID,
+							operation,
+						);
+						if matches!(
+							contract,
+							WaitReceipt::ConductorHandoff | WaitReceipt::TeamAction
+						) {
+							let key = cursor_invocation_key(run.id, pending);
+							store
+								.completed_invocation(
+									outside,
+									run,
+									token,
+									&key,
+									&call.name,
+									&call.arguments,
+								)
+								.await?
+								.as_ref()
+								.and_then(|stored| committed_wait(contract, operation, stored))
+						} else {
+							None
+						}
 					} else {
 						None
 					};
-					// Preserve every page whose cursor advanced, even without a wave.
+					// Preserve every committed waiting call, every page whose cursor
+					// advanced, and any closed request or plan state carried on the
+					// wake, without admitting later calls from the stale turn.
 					if let Some(call) = current
 						&& let Some(wake) = &pending.wait_result
 						&& wake.get("reason").is_some()
-						&& (wave.is_some() || wake["changes"].as_array().is_some_and(|changes| !changes.is_empty()))
+						&& (committed.is_some()
+							|| wake["changes"]
+								.as_array()
+								.is_some_and(|changes| !changes.is_empty())
+							|| wake
+								.get("conductor_request_status")
+								.is_some_and(|value| !value.is_null())
+							|| wake.get("task_plan").is_some_and(|value| !value.is_null()))
 					{
 						let mut data = json!({
-							"reason":wake["reason"], "changes":wake["changes"],
-							"has_more":wake["has_more"].as_bool().unwrap_or(false)
+							"reason": wake["reason"],
+							"changes": wake["changes"],
+							"has_more": wake["has_more"].as_bool().unwrap_or(false),
 						});
-						if let Some(wave) = wave {
-							data["wave"] = json!(wave);
+						if let Some(plan) = wake.get("task_plan").filter(|value| !value.is_null()) {
+							data["task_plan"] = plan.clone();
+						}
+						if let Some(note) = wake
+							.get("conductor_request_status")
+							.filter(|value| !value.is_null())
+						{
+							data["conductor_request_status"] = note.clone();
+						}
+						if let Some(unassigned) = wake
+							.get("unassigned_tasks")
+							.filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+						{
+							data["unassigned_tasks"] = unassigned.clone();
+						}
+						if let Some((field, value)) = committed.and_then(|wait| wait.receipt_field)
+						{
+							data[field] = value;
 						}
 						let page = AgentResult::Done { data };
-						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
+						context.push(ContextEvent::tool(
+							call.clone(),
+							boundary::sealed(page, false, boundary::waited(run))?,
+						));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
