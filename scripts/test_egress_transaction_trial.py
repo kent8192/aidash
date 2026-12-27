@@ -57,7 +57,7 @@ class EgressTrial(unittest.TestCase):
                     POOLS,
                     'aidash_egress_open_connections{tenant="private"} 3',
                     "aidash_egress_open_connections_total 3",
-                    f"aidash_egress_debit_retries_total {10 + n}",
+                    f"aidash_egress_debit_retries_total {10 if n == 0 else 100 + n}",
                 ]
                 for metric, operation in [
                     ("budget_lock", "refund"),
@@ -78,8 +78,12 @@ class EgressTrial(unittest.TestCase):
                 ready = self.server.done.exists()
                 if ready:
                     self.server.after += 1
-                stamp = time.time_ns() // 1_000_000 if self.server.after >= 4 else 1
-                if self.server.stale:
+                stamp = time.time_ns() // 1_000_000
+                if (
+                    n == 0
+                    or self.server.no_baseline
+                    or (ready and (self.server.stale or self.server.after < 4))
+                ):
                     stamp = 1
                 lines = [
                     line.replace("{", '{instance="private",', 1)
@@ -99,7 +103,7 @@ class EgressTrial(unittest.TestCase):
         ):
             server.count = server.after = 0
             server.done = Path(tmp) / "done"
-            server.stale = False
+            server.stale = server.no_baseline = False
             thread = Thread(target=server.serve_forever, args=(0.01,))
             thread.start()
             launcher = Path(tmp) / "install"
@@ -130,6 +134,12 @@ class EgressTrial(unittest.TestCase):
                     command, cwd=tmp, timeout=10, text=True
                 )
                 self.assertGreaterEqual(server.after, 4)
+                result = json.loads(output)
+                self.assertEqual(
+                    result["total"]["counters"]["debit_retries_total"],
+                    len(result["samples"]),
+                )
+                server.done.unlink()
                 server.stale = True
                 command[command.index("--delivery-timeout") + 1] = "0.1"
                 stale = subprocess.run(
@@ -144,6 +154,21 @@ class EgressTrial(unittest.TestCase):
                 self.assertIn(
                     "post-install export", json.loads(stale.stdout)["missing"]
                 )
+                server.done.unlink()
+                server.no_baseline = True
+                blocked = subprocess.run(
+                    command,
+                    check=False,
+                    cwd=tmp,
+                    timeout=5,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(blocked.returncode, 2)
+                report = json.loads(blocked.stdout)
+                self.assertEqual(report["missing"], ["pre-install export"])
+                self.assertEqual(report["installs"], [])
+                self.assertFalse(server.done.exists())
             finally:
                 server.shutdown()
                 thread.join()
@@ -152,11 +177,7 @@ class EgressTrial(unittest.TestCase):
                 ["pnpm", "pnpm", "bun"],
             )
             self.assertNotIn("private", output)
-            result = json.loads(output)
             total = result["total"]
             self.assertEqual(total["gauges"]["connections/egress/in_use"], 6)
-            self.assertEqual(
-                total["counters"]["debit_retries_total"], len(result["samples"])
-            )
             for op in ("refund", "debit"):
                 self.assertEqual(total["seconds"]["budget_lock/" + op]["mean"], 0.25)

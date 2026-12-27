@@ -7,7 +7,9 @@ Set OTEL_METRIC_EXPORT_INTERVAL to at most the sampling interval in ms.
 Enable send_timestamps on the Prometheus exporter and synchronize rig and
 gateway clocks. Allow --delivery-timeout seconds for the export period,
 transport and batching. Missing or stale sample timestamps mean incomplete
-collection (exit 2). Wait for pool gauges before starting. Supply a local launcher executable
+collection (exit 2). Wait for pool gauges before starting. The trial waits
+for a fresh baseline before launching any install and applies a separate
+delivery timeout after all installs finish. Supply a local launcher executable
 that runs one cold install to completion in the named existing Space and
 returns its exit code. It receives SPACE, TOOL and the JSON package manifest
 as separate arguments. Use fresh directories and caches, disable lifecycle
@@ -140,7 +142,30 @@ def measure(args):
         )
     if not 0 < args.delivery_timeout <= 600:
         raise ValueError("delivery timeout must be positive and at most 600 seconds")
-    baseline = previous = scrape()
+    # Drain setup observations before measuring any install. Every tracked
+    # series must have crossed the barrier, including batched histograms.
+    barrier_ms = time.time_ns() // 1_000_000
+    deadline = time.monotonic() + args.delivery_timeout
+    baseline = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            candidate = scrape(min(10, remaining))
+        except OSError:
+            break
+        if candidate.oldest_ms > barrier_ms and time.monotonic() <= deadline:
+            baseline = candidate
+            break
+        time.sleep(min(args.interval, max(0, deadline - time.monotonic())))
+    if baseline is None:
+        return {
+            "limit": args.limit,
+            "load": args.load,
+            "samples": [],
+            "installs": [],
+            "total": None,
+            "missing": ["pre-install export"],
+        }
+    previous = baseline
     start = time.monotonic()
     samples = []
     report = {
