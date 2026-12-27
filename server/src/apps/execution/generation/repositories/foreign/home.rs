@@ -98,7 +98,7 @@ impl HomeGenerationRepository for NativeHome {
 	fn now(&self) -> DateTime<Utc> {
 		Utc::now()
 	}
-	async fn load(&self, id: Uuid) -> Result<Record> {
+	async fn load(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<Record> {
 		let f = &self.federation;
 		let row = {
 			let query_bind_1 = id;
@@ -112,7 +112,7 @@ impl HomeGenerationRepository for NativeHome {
 					))
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(f.store.pool.in_scope(&self.tenancy()?))
+			.fetch_optional(f.store.pool.in_scope_with(outside, &self.tenancy()?))
 			.await?
 		}
 		.ok_or(Error::ForbiddenBecause(

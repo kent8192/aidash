@@ -157,6 +157,7 @@ impl Executor<'_> {
 		let home = self.environment.home(run);
 		let request = home
 			.human_request(
+				outside,
 				run,
 				aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
 				&need.prompt_for(run),
@@ -222,7 +223,7 @@ impl Executor<'_> {
 		guard: Option<&dyn ExecutionAuthority>,
 	) -> Result<()> {
 		let home = self.environment.home(run);
-		let request = home.human_request_by_id(request_id).await?;
+		let request = home.human_request_by_id(outside, request_id).await?;
 		if request.kind != aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND {
 			return Err(Error::Invalid("connection request has another kind".into()));
 		}
@@ -302,9 +303,9 @@ impl Executor<'_> {
 				.environment
 				.reconnect_plugin_tools(outside, run, &pending.resource)
 				.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			resumed?;
 			if let Some(guard) = guard {

@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::test_root;
 use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
@@ -69,13 +70,17 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":config});
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(entry).unwrap(),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					serde_json::from_value(entry).unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	let bundle = json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"profiles","effect":"allow","subjects":{"ids":["alice"]},"actions":["workbench.test_profile.update","workbench.test_limits.update"],"resources":{"kinds":["*"]}},{"id":"creator","effect":"allow","subjects":{"ids":["alice"]},"actions":["agent_draft.create","agent_draft.read","agent_draft.write","agent_draft.test","agent_dependency.read"],"resources":{"kinds":["agent_draft","registry_entry"]}}]});
 	common::tenant_root(&f, "acme").await;
@@ -308,13 +313,17 @@ async fn draft_conflict_register_and_factual_inspection(
 	common::tenant_root_in(f.store.pool.fixture_driver(), "acme").await;
 	let deployment_administrator = common::administrator_token(&f.store.pool).await;
 	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"Fixture"},"capabilities":[],"tags":[],"languages":["en"],"schema":{},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":65536,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}}});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			serde_json::from_value(model).unwrap(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				serde_json::from_value(model).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let bundle = json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[
 		{"id":"profiles","effect":"allow","subjects":{"ids":["alice"]},"actions":["workbench.test_profile.update"],"resources":{"kinds":["*"]}},
 		{"id":"creator","effect":"allow","subjects":{"ids":["alice"]},"actions":["agent_draft.create","agent_draft.read","agent_draft.write","agent_draft.register","agent_draft.test","agent_draft.share","agent_draft.transfer","agent_draft.archive","agent_dependency.read","agent_version.inspect","agent_incident.manage","agent_incident.read"],"resources":{"kinds":["agent_draft","registry_entry","agent_version","agent_incident"]}},
@@ -472,10 +481,17 @@ async fn draft_conflict_register_and_factual_inspection(
 		.0,
 		200
 	);
-	let catalog = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.catalog("acme", &aidash_domain::nodes::NodeName::derived("acme"))
+	let catalog = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(catalog.is_empty(), "{catalog:?}");

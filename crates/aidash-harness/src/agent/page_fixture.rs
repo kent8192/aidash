@@ -14,7 +14,7 @@ impl ExecutionVisibility for NoVisibility {
 	async fn suspend(&mut self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&mut self) -> Result<()> {
+	async fn resume(&mut self, _: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -65,7 +65,12 @@ impl ExecutionHome for PageHome {
 	async fn task(&self, _: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.task.lock().unwrap().clone())
 	}
-	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
+	async fn claim(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Task,
+		_: &Entry,
+	) -> Result<Task> {
 		Ok(self.task.lock().unwrap().clone())
 	}
 	async fn transition(
@@ -155,10 +160,21 @@ impl ExecutionHome for PageHome {
 		self.complete_called.store(true, Ordering::SeqCst);
 		Ok(completion.clone())
 	}
-	async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
+	async fn abandon_unassigned(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: &[Uuid],
+	) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
+	async fn report(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Value,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn response_message(
@@ -184,7 +200,7 @@ impl InferenceReservation for PageReservation {
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn abort(self: Box<Self>) -> Result<()> {
+	async fn abort(self: Box<Self>, _: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 }
@@ -220,6 +236,7 @@ macro_rules! page_store {
 		impl ExecutionStore for $backend {
 			async fn wait_events(
 				&self,
+				_: &mut aidash_application::OutsideTx,
 				_: &Run,
 				_: i64,
 				_: &aidash_domain::WaitFilter,
@@ -251,7 +268,7 @@ macro_rules! page_store {
 			) -> Result<()> {
 				Ok(())
 			}
-			async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+			async fn emit(&self, _: &mut aidash_application::OutsideTx, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
 				Ok(Event {
 					sequence: 1,
 					id: Uuid::new_v4(),
@@ -262,7 +279,7 @@ macro_rules! page_store {
 					created_at: chrono::Utc::now(),
 				})
 			}
-			async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
+			async fn run_inputs(&self, _: &mut aidash_application::OutsideTx, _: Uuid) -> Result<Vec<RunInput>> {
 				Ok(self.0.home.inputs.lock().unwrap().clone())
 			}
 			async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {

@@ -19,24 +19,40 @@ async fn mcp_connection_owner_is_only_the_local_runs_chain_root_person(
 			.await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut run = handoff.agent_run;
-	let found = owner(&f.store, &run).await.unwrap().unwrap();
+	let found =
+		aidash_server::database::test_root(async |outside| owner(outside, &f.store, &run).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(found.tenant, "acme");
 	assert_eq!(found.subject, "alice");
 	let home = run.home_node.clone();
 	run.home_node = "aidash://remote/home".into();
-	assert!(owner(&f.store, &run).await.unwrap().is_none());
+	assert!(
+		aidash_server::database::test_root(async |outside| owner(outside, &f.store, &run).await)
+			.await
+			.unwrap()
+			.is_none()
+	);
 	run.home_node = home;
 	let id = run.id;
 	run.id = uuid::Uuid::new_v4();
 	assert!(
-		owner(&f.store, &run).await.unwrap().is_none(),
+		aidash_server::database::test_root(async |outside| owner(outside, &f.store, &run).await)
+			.await
+			.unwrap()
+			.is_none(),
 		"calls without a Run grant have no person"
 	);
 	run.id = id;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = snapshot.bundle;
 	bundle.subjects.insert(
 		"mcp-service".into(),
@@ -66,7 +82,10 @@ async fn mcp_connection_owner_is_only_the_local_runs_chain_root_person(
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert!(
-		owner(&f.store, &run).await.unwrap().is_none(),
+		aidash_server::database::test_root(async |outside| owner(outside, &f.store, &run).await)
+			.await
+			.unwrap()
+			.is_none(),
 		"a service root cannot borrow a person's connection"
 	);
 }

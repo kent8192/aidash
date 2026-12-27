@@ -46,7 +46,7 @@ pub(in super::super) async fn submitted(
 	if matches!(source, QueueSource::Items { .. }) {
 		return Ok(None);
 	}
-	let mut call = authority.call().await?;
+	let mut call = authority.call(outside).await?;
 	let read = async {
 		let access = call.access_mut()?;
 		let tenant = access.identity.tenant.clone();
@@ -68,10 +68,11 @@ pub(in super::super) async fn submitted(
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let (items, _visibility) = authority
 			.without_pod_file_authority(
+				outside,
 				&mut call,
 				store,
 				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
-				async { Ok(self::read(outside, &pod, &source).await) },
+				async |outside| Ok(self::read(outside, &pod, &source).await),
 			)
 			.await?;
 		// The Run may have moved to another Space or Pod while the Runner answered.

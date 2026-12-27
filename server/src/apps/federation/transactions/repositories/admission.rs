@@ -71,7 +71,16 @@ impl AdmissionScope for Scope<'_> {
 		// the Tenant of the coordinator Node.
 		let tenant = match origin {
 			Some(origin) => aidash_domain::tenancy::TenantName::new(origin.tenant.clone())?,
-			None => self.runtime.node_tenant_of(&coordinator.node).await?,
+			None => {
+				let holder = crate::apps::identity::repositories::node_registrations::name_tenant(
+					self.tx,
+					coordinator.node.as_str(),
+				)
+				.await
+				.map_err(aidash_application::Error::from)?
+				.ok_or_else(|| aidash_application::Error::NotFound("node not found".into()))?;
+				aidash_domain::tenancy::TenantName::new(holder)?
+			}
 		};
 		let sender = aidash_domain::federation::route::Sender {
 			tenant,
@@ -145,14 +154,21 @@ pub(crate) struct Repository {
 
 #[async_trait]
 impl AdmissionRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn OwnedAdmissionScope>> {
+	async fn begin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<dyn OwnedAdmissionScope>> {
 		// Cross-node transaction admission records are Deployment-wide.
 		let tx = self
 			.runtime
 			.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TenancyScope::NoTenant)
+			.begin_with(
+				outside,
+				&aidash_application::tenancy::TenancyScope::NoTenant,
+			)
 			.await?
+			.detach()
 			.into_executor()
 			.await?;
 		Ok(Box::new(Owned {

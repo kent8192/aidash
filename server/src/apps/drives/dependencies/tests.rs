@@ -1,5 +1,6 @@
 //! Deterministic publication interleavings on the real temporal manifest.
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{drives::tools, execution::test_database},
 	authorization::{Authorization, identity::SubjectIdentity},
@@ -46,10 +47,12 @@ impl Fixture {
 		)
 		.await
 		.unwrap();
-		let credential = auth
-			.issue_credential("acme", "alice", 3600, "fixture")
-			.await
-			.unwrap();
+		let credential = test_root(async |outside| {
+			auth.issue_credential(outside, "acme", "alice", 3600, "fixture")
+				.await
+		})
+		.await
+		.unwrap();
 		let identity = SubjectIdentity {
 			http_session: None,
 			tenant: "acme".into(),
@@ -85,10 +88,13 @@ impl Fixture {
 		let mut row = run_fixtures::run();
 		row.home_node = format!("{}/{}", self.store.deployment, self.node);
 		run_fixtures::insert_run(&self.store.pool, &row).await;
-		self.store
-			.run(&aidash_application::tenancy::TEST_FIXTURE, row.id)
-			.await
-			.unwrap()
+		test_root(async |outside| {
+			self.store
+				.run(outside, &aidash_application::tenancy::TEST_FIXTURE, row.id)
+				.await
+		})
+		.await
+		.unwrap()
 	}
 
 	async fn read(&self, run: &Run, path: &str, pin: bool, prefix: bool) -> Json {
@@ -805,18 +811,11 @@ async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
 	let retry = async || {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				let access = Access::begin(&fixture.store, &fixture.identity)
-					.await
-					.unwrap();
-				tools::copy(
-					outside,
-					&fixture.store,
-					tools::CopyAuthority::Standalone(Box::new(access)),
-					&run,
-					arguments.clone(),
-					None,
-				)
-				.await
+				let access = crate::database::native::Open::with(outside, async || {
+					Access::begin(&fixture.store, &fixture.identity).await
+				})
+				.await?;
+				tools::copy(&fixture.store, access, &run, arguments.clone(), None).await
 			},
 		))
 		.await

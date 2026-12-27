@@ -14,10 +14,16 @@ use uuid::Uuid;
 #[async_trait]
 pub trait LineageRepository: Send + Sync {
 	/// Replay all committed lineage events for `root_task_id` into a [`LineageGraph`].
-	async fn load_graph(&self, scope: &TenancyScope, root_task_id: Uuid) -> Result<LineageGraph>;
+	async fn load_graph(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scope: &TenancyScope,
+		root_task_id: Uuid,
+	) -> Result<LineageGraph>;
 
 	async fn record_produced(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		deliverable: &ProducedDeliverable,
@@ -27,6 +33,7 @@ pub trait LineageRepository: Send + Sync {
 	#[allow(clippy::too_many_arguments)]
 	async fn apply_replace(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		root_task_id: Uuid,
 		replaced_task_id: &str,
@@ -39,6 +46,7 @@ pub trait LineageRepository: Send + Sync {
 	/// Return the subset of `root_task_ids` that have at least one confirmed taint event.
 	async fn roots_with_confirmed_taints(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scope: &TenancyScope,
 		root_task_ids: &[Uuid],
 	) -> Result<BTreeSet<Uuid>>;

@@ -174,7 +174,7 @@ impl Executor<'_> {
 		// team notice that wakes the Entry Point's Run must not make its calls
 		// look stale (#1384).
 		if let Some(latest) = store
-			.run_inputs(run.id)
+			.run_inputs(outside, run.id)
 			.await?
 			.last()
 			.map(|input| input.seq)
@@ -373,9 +373,9 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.release().await?;
 		}
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		resumed?;
 		let text = serde_json::to_string(&output?)?;
@@ -432,7 +432,7 @@ impl Executor<'_> {
 				let request_key = format!("{}:{}:script_children", run.id, run.step);
 				let prompt = "Resolve outstanding subtasks and answer to retry completion of the existing script result, or cancel the parent Task.";
 				let request = home
-					.human_request(run, "INFORMATION_REQUEST", prompt, &request_key)
+					.human_request(outside, run, "INFORMATION_REQUEST", prompt, &request_key)
 					.await?;
 				// Keep the settled operation receipt and its original invocation key.
 				// The answer authorizes another completion attempt, never a new script.

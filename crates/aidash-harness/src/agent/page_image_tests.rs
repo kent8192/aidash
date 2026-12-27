@@ -187,13 +187,18 @@ page_store!(HarnessBackend {
 		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+	async fn run_message_has_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		messages: &[Uuid],
+	) -> Result<bool> {
 		Ok(messages
 			.iter()
 			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		from: u64,
 		through: u64,
@@ -371,7 +376,7 @@ impl ExecutionAuthority for HarnessBackend {
 	async fn recheck_inference(&self) -> Result<()> {
 		Ok(())
 	}
-	async fn resume(&self) -> Result<()> {
+	async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if *self.0.deny_resume.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
@@ -497,10 +502,19 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> Result<Option<String>> {
 		Ok(None)
 	}
-	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+	async fn source_revision(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ContextSourceHandle,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
-	async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+	async fn cache_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<aidash_domain::projection::CacheScope> {
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
@@ -529,19 +543,39 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> Result<RetrievalKey> {
 		unreachable!()
 	}
-	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+	async fn run_message_limit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<usize> {
 		Ok(16_000)
 	}
-	async fn url_intents(&self, _: &Run) -> Result<Vec<UrlIntent>> {
+	async fn url_intents(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<UrlIntent>> {
 		Ok(self.0.url_intents.clone())
 	}
-	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+	async fn deliver_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+	async fn reconcile_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+	async fn require_terminal_safe_delivery(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn transition_terminal_run_messages(

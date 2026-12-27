@@ -19,15 +19,18 @@ async fn configuration_carries_an_opted_in_unchanged_approval(
 	)
 	.await;
 	assert_eq!(status, 200, "{approval}");
-	let source =
+	let source = aidash_server::database::test_root(async |outside| {
 		c.f.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let (status, saved) = request(
 		&c.app,
 		&c.token,
@@ -55,15 +58,18 @@ async fn subject_configuration_creates_an_immutable_version_without_catalog_gran
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let before =
+	let before = aidash_server::database::test_root(async |outside| {
 		c.f.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let input = json!({"idempotency_key":Uuid::new_v4(),"source_version":"1.1.0","new_version":"1.2.0","bindings":before.config["bindings"],"remove_default":[]});
 	let path = "/api/agents/research/capabilities";
 	// A configured Skill Source cannot remove its required support operations.
@@ -87,14 +93,18 @@ async fn subject_configuration_creates_an_immutable_version_without_catalog_gran
 		(200, saved.clone())
 	);
 	assert_eq!(
-		c.f.registry
+		aidash_server::database::test_root(async |outside| c
+			.f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0"
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		before
 	);
 	assert_eq!(saved["entry"]["config"]["model"], before.config["model"]);

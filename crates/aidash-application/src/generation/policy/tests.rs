@@ -177,7 +177,7 @@ impl GenerationPolicies for Repository {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn ids(&self, tenant: &str) -> Result<Vec<String>> {
+	async fn ids(&self, _outside: &mut crate::OutsideTx, tenant: &str) -> Result<Vec<String>> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push(format!("ids:{tenant}"));
 		Ok(state.persisted.keys().cloned().collect())

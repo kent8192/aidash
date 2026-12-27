@@ -114,7 +114,7 @@ impl Lease<'_> {
 				&& authority.tenant.is_empty()
 				&& authority.subjects.is_empty() =>
 			{
-				let scope = store.thread_tenancy(thread).await?;
+				let scope = store.thread_tenancy(outside, thread).await?;
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
@@ -181,7 +181,7 @@ impl Lease<'_> {
 					&& authority.tenant.is_empty()
 					&& authority.subjects.is_empty() =>
 				{
-					let scope = store.thread_tenancy(thread).await?;
+					let scope = store.thread_tenancy(outside, thread).await?;
 					store
 						.pool
 						.scoped_boxed(outside, &scope, move |tx, _within| {

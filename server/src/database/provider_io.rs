@@ -32,6 +32,13 @@ pub async fn run_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T)
 	OutsideTx::with_root(require_closed, work).await
 }
 
+/// Run one call of a test on the token of its own task. `outside-tx-roots`
+/// refuses it outside tests.
+#[doc(hidden)]
+pub async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	run_owner(run_root(work)).await
+}
+
 /// Run a complete provider exchange, including response consumption.
 pub async fn dispatch<T>(outside: &mut OutsideTx, exchange: impl AsyncFnOnce() -> T) -> T {
 	outside
@@ -171,7 +178,7 @@ where
 /// cleanup, so a loop that logged the refusals and went on would never work
 /// again. It returns the error instead, and `work` starts over on a new task
 /// and token. Any other end of `work` ends the service.
-pub(crate) async fn run_service<E>(
+pub async fn run_service<E>(
 	name: &'static str,
 	work: impl for<'a> Fn(
 		&'a mut OutsideTx,
@@ -216,6 +223,24 @@ where
 /// caller waits for the child as part of its own unit of work, so the child
 /// checks the caller's Visibility Epoch, and a child refused as Stale leaves
 /// the caller refused too (ADR 0153).
+pub(crate) fn spawn_isolated_root_under<T>(
+	supervisor: &DrainSupervisor,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> std::result::Result<IsolatedHandle<T>, DrainError>
+where
+	T: Send + 'static,
+{
+	let scope = CapturedTaskScope::capture();
+	try_spawn_independent_root(
+		require_closed,
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		super::visibility::inherited(),
+		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
+	)
+}
+
 pub(crate) async fn isolated_root_under<T>(
 	supervisor: &DrainSupervisor,
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
@@ -225,13 +250,7 @@ pub(crate) async fn isolated_root_under<T>(
 where
 	T: Send + 'static,
 {
-	let scope = CapturedTaskScope::capture();
-	let handle = try_spawn_independent_root(
-		require_closed,
-		CleanupOwner::AbortUnder(supervisor.clone()),
-		super::visibility::inherited(),
-		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
-	)?;
+	let handle = spawn_isolated_root_under(supervisor, work)?;
 	join_isolated_child(supervisor, handle).await
 }
 

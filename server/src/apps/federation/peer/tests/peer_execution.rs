@@ -12,6 +12,7 @@ mod peering;
 #[allow(dead_code)]
 #[path = "../../../execution/tests/provider_fixtures.rs"]
 mod provider_fixtures;
+use aidash_server::database::test_root;
 use aidash_server::{apps::execution::models::Run, registry::digest};
 use endpoint::EndpointFixture;
 use execution_fixtures::{ExecutionFixture, execution};
@@ -37,15 +38,18 @@ fn decoded(response: TestResponse) -> (u16, Value) {
 }
 async fn deployment_administrator(app: &EndpointFixture, path: &str, input: Value) -> (u16, Value) {
 	if path == "/api/registry" {
-		let entry = app
-			.runtime
-			.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(input).unwrap(),
-			)
-			.await
-			.unwrap();
+		let entry = test_root(async |outside| {
+			app.runtime
+				.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+					serde_json::from_value(input).unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		return (200, serde_json::to_value(entry).unwrap());
 	}
 	if let Some(tenant) = path
@@ -299,15 +303,18 @@ async fn receiver_preflight_intersects_executor_and_mapping_without_admitting_a_
 				.unwrap()
 			{
 				Some(entry) => entry,
-				None => f
-					.registry
-					.get(
-						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-						id,
-						version,
-					)
-					.await
-					.unwrap(),
+				None => aidash_server::database::test_root(async |outside| {
+					f.registry
+						.get(
+							outside,
+							&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+							id,
+							version,
+						)
+						.await
+				})
+				.await
+				.unwrap(),
 			};
 		assert_eq!(
 			definition["digest"],
@@ -458,12 +465,14 @@ async fn an_agent_bound_to_an_agent_on_another_node_is_refused_like_any_foreign_
 	let registered = deployment_administrator(&home, "/api/registry", tool).await;
 	assert_eq!(registered.0, 200, "{}", registered.1);
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut parent = home
-		.runtime
-		.registry
-		.get(&acme, "parent", "1.0.0")
-		.await
-		.unwrap();
+	let mut parent = aidash_server::database::test_root(async |outside| {
+		home.runtime
+			.registry
+			.get(outside, &acme, "parent", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	parent.version = "1.0.1".into();
 	parent.binding_normalization = None;
 	let foreign_reference = |bindings: Value| {
@@ -481,15 +490,28 @@ async fn an_agent_bound_to_an_agent_on_another_node_is_refused_like_any_foreign_
 		Err(aidash_server::Error::Invalid(message)) => message,
 		other => panic!("expected Invalid, got {other:?}"),
 	};
-	let through_agent = refusal(home.runtime.registry.register(&acme, through_agent).await);
-	let direct = refusal(home.runtime.registry.register(&acme, direct).await);
+	let through_agent = refusal(
+		test_root(async |outside| {
+			home.runtime
+				.registry
+				.register(outside, &acme, through_agent)
+				.await
+		})
+		.await,
+	);
+	let direct = refusal(
+		test_root(async |outside| home.runtime.registry.register(outside, &acme, direct).await)
+			.await,
+	);
 	assert_eq!(through_agent, "Binding origin is unavailable on this Node");
 	assert_eq!(through_agent, direct);
 	assert!(
-		home.runtime
+		aidash_server::database::test_root(async |outside| home
+			.runtime
 			.registry
-			.get(&acme, "parent", "1.0.1")
-			.await
-			.is_err()
+			.get(outside, &acme, "parent", "1.0.1")
+			.await)
+		.await
+		.is_err()
 	);
 }

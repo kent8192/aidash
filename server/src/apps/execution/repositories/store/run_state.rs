@@ -339,6 +339,7 @@ row)
 	/// cancellation for this exact attempt can replace failure delivery.
 	pub(crate) async fn finish_cancelled_declaration(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		federation: &crate::federation::Federation,
 		scope: &TenancyScope,
 		delivery: &FailureDelivery,
@@ -350,6 +351,7 @@ row)
 			|| run.causes.ended_by() != Some(aidash_domain::run_state::TerminalKind::CouldNot)
 			|| run.is_local(self.deployment.as_str())
 			|| !aidash_application::authorization::peer::admission::run_cancelled(
+				outside,
 				&crate::bootstrap::peer_admission_records(self),
 				run,
 			)
@@ -357,7 +359,7 @@ row)
 		{
 			return Ok(false);
 		}
-		let saved = self.run(scope, run.id).await?;
+		let saved = self.run(outside, scope, run.id).await?;
 		if saved.context.final_completion.is_some() || saved.context.final_settlement.is_some() {
 			return Ok(false);
 		}
@@ -623,7 +625,12 @@ row)
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(true)
 	}
-	pub async fn inspect_run(&self, scope: &TenancyScope, id: Uuid) -> Result<RunInspection> {
+	pub async fn inspect_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+		id: Uuid,
+	) -> Result<RunInspection> {
 		let raw: RawRun = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -631,12 +638,16 @@ row)
 				.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(self.pool.in_scope(scope))
+		.fetch_optional(self.pool.in_scope_with(outside, scope))
 		.await?
 		.ok_or_else(|| Error::NotFound("run".into()))?;
 		Ok(raw.inspect())
 	}
-	pub async fn inspect_runs(&self, scope: &TenancyScope) -> Result<Vec<RunInspection>> {
+	pub async fn inspect_runs(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		scope: &TenancyScope,
+	) -> Result<Vec<RunInspection>> {
 		let rows: Vec<RawRun> = aidash_server::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -645,7 +656,7 @@ row)
 				.limit(500)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		Ok(rows.into_iter().map(RawRun::inspect).collect())
 	}
