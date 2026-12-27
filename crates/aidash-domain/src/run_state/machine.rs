@@ -354,16 +354,6 @@ impl RunSlot {
 		}
 	}
 
-	pub fn with_tenant_deletion(mut self, tenant_deletion: Option<Uuid>) -> Self {
-		self.tenant_deletion = tenant_deletion;
-		self
-	}
-
-	pub fn with_active_intervention(mut self, kind: Option<intervention::Kind>) -> Self {
-		self.active_intervention = kind;
-		self
-	}
-
 	pub fn apply_to_run(&self, run: &mut Run) {
 		run.state = self.state.clone();
 		run.recovery = self.recovery.clone();
@@ -451,7 +441,6 @@ pub struct RunEffects {
 	pub card_handoffs: Vec<CardHandoffRequest>,
 	pub require_fresh_input: bool,
 	pub allow_cancelled: bool,
-	pub accept_sources: bool,
 	pub close_unrecorded_invocations: bool,
 	pub inference_close: InferenceCloseEffect,
 	pub detach_outages: bool,
@@ -482,7 +471,6 @@ impl RunEffects {
 			card_handoffs: Vec::new(),
 			require_fresh_input: event_kind == RunEventKind::ModelCompleted,
 			allow_cancelled: event_kind != RunEventKind::ModelCompleted,
-			accept_sources: event_kind == RunEventKind::ModelCompleted,
 			close_unrecorded_invocations: event_kind == RunEventKind::FailureDeferredForConnection,
 			inference_close: if event_kind == RunEventKind::ModelCompleted {
 				InferenceCloseEffect::Accepted
@@ -1436,7 +1424,6 @@ fn apply_control(
 		card_handoffs: handoffs,
 		require_fresh_input: false,
 		allow_cancelled: true,
-		accept_sources: false,
 		close_unrecorded_invocations: false,
 		inference_close: if action == RunControlAction::Cancel {
 			InferenceCloseEffect::Orphaned

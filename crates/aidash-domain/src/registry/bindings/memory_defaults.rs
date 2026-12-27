@@ -10,12 +10,6 @@ pub const RERANKER_ID: &str = "aidash.memory-rrf";
 pub const TOKENIZER_ID: &str = "aidash.memory-utf8";
 pub const VERSION: &str = "1.0.0";
 
-/// Internal algorithms are immutable parts of the built-in memory implementation.
-pub fn is_internal_role(entry: &Entry) -> bool {
-	matches!(entry.id.as_str(), RERANKER_ID | TOKENIZER_ID)
-		&& definitions().is_ok_and(|entries| entries.contains(entry))
-}
-
 /// The complete built-in Memory of this release, then of the earlier ones. Runs
 /// pin the exact bytes they were admitted with: the retired Query Policy until
 /// #2135, and before that also the per-call caps.

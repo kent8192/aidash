@@ -389,53 +389,6 @@ impl SessionScope for Scope<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn parent_areas(&mut self, id: Uuid) -> Result<Vec<Area>> {
-		let result: NativeResult<_> = async {
-			let access = &mut *self.access;
-			let areas: Vec<NativeArea> = {
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&select("core_execution_scopes")
-						.and_where(
-							Expr::col(Alias::new("id")).in_subquery(
-								Query::select()
-									.column(Alias::new("area_id"))
-									.from(Alias::new("core_run_scopes"))
-									.and_where(
-										Expr::col(Alias::new("run_id")).in_subquery(
-											Query::select()
-												.column(Alias::new("id"))
-												.from(Alias::new("task_executions"))
-												.and_where(
-													Expr::col(Alias::new("task_id"))
-														.eq(Expr::value(query_bind_1.to_owned())),
-												)
-												.and_where(
-													Expr::col(Alias::new("phase")).is_not_in([
-														"COMPLETED",
-														"FAILED",
-														"CANCELLED",
-													]),
-												)
-												.to_owned(),
-										),
-									)
-									.to_owned(),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["area_id"])
-				.fetch_all(&mut **access.tx)
-				.await?
-			};
-			Ok(areas)
-		}
-		.await;
-		result
-			.map(|rows| rows.into_iter().map(Into::into).collect())
-			.map_err(Into::into)
-	}
 	async fn lock_thread(&mut self, thread: Uuid) -> Result<()> {
 		let result: NativeResult<_> = async {
 			let access = &mut *self.access;

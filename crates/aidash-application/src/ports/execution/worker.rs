@@ -5,7 +5,7 @@ use crate::{
 	recovery::ExecutionFailure,
 	task_group::{AdmittedRun, DrainSupervisor},
 };
-use aidash_domain::{RunControl, RunMetadata};
+use aidash_domain::RunMetadata;
 use async_trait::async_trait;
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
@@ -67,8 +67,6 @@ pub trait WorkerLeases: Send + Sync {
 	fn database_sqlstate(&self, _error: &Error) -> Option<String> {
 		None
 	}
-	/// Read committed control independently of the current authority transaction.
-	async fn control(&self, run: Uuid) -> Result<RunControl>;
 	/// Atomically admit `(claim_revision, claim_token)` for `run` only when
 	/// `claim_revision` strictly exceeds the last admitted claim for `run`
 	/// (ADR 0234, #1967). Returns `None` for stale entrants without touching
@@ -85,8 +83,6 @@ pub trait WorkerLeases: Send + Sync {
 	/// Surviving cleanup supervisor slot isolated to one activation worker slot
 	/// so aborting or replacing one slot never aborts its siblings.
 	fn worker_slot_drain(&self, slot: usize) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
-	/// Surviving cleanup supervisor slot for worker-level background loops.
-	fn worker_drain(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
 }
 
 #[async_trait]

@@ -120,8 +120,3 @@ pub(crate) async fn run(store: Store, stopping: tokio::sync::watch::Receiver<boo
 	})
 	.await
 }
-#[cfg(test)]
-use aidash_domain::capabilities::references::lifecycle::next_receipt_cursor;
-#[cfg(test)]
-#[path = "../tests/services_references_tests.rs"]
-mod tests;

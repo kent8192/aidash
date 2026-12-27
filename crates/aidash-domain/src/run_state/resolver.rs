@@ -60,14 +60,6 @@ pub enum RunControlState {
 }
 
 impl RunControlState {
-	pub fn as_control(self) -> RunControl {
-		match self {
-			Self::Active => RunControl::Active,
-			Self::Paused(_) => RunControl::Paused,
-			Self::Cancelled => RunControl::Cancelled,
-		}
-	}
-
 	pub fn pause_owner(self) -> Option<PauseOwner> {
 		match self {
 			Self::Paused(owner) => Some(owner),
