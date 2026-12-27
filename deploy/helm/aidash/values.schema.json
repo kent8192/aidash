@@ -240,6 +240,11 @@
             },
             "journal": false,
             "uncertainRetentionSeconds": { "type": "integer", "minimum": 1 },
+            "appPods": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "image": { "type": "string" } }
+            },
             "externalAgentJobs": {
               "type": "object",
               "additionalProperties": false,
@@ -729,7 +734,8 @@
             "egress": { "type": "string" },
             "preview": { "type": "string" },
             "runner": { "type": "string" },
-            "memoryRecovery": { "type": "string" }
+            "memoryRecovery": { "type": "string" },
+            "memoryRecoveryPrune": { "type": "string" }
           }
         }
       }

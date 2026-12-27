@@ -75,7 +75,9 @@ impl reinhardt::commands::CapabilityCommand for Command {
 					"egress" => "aidash_egress",
 					"preview" => "aidash_preview",
 					"runner" => "aidash_runner",
-					"memory_recovery" | "memoryRecovery" => "aidash_memory_recovery",
+					"memory_recovery" | "memoryRecovery" | "memoryRecoveryPrune" => {
+						"aidash_memory_recovery"
+					}
 					_ => return Err(fail("unknown role key in --iam-role-map")),
 				};
 				if iam_user.is_empty()

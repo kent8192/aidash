@@ -138,7 +138,7 @@ readOnly: true
 {{- $port := int ($db.port | default 5432) -}}
 {{- if eq $mode "cloud_sql_iam" -}}
 {{- $host := required "database.host is required when database.authMode is cloud_sql_iam" $db.host -}}
-{{- $roleKey := trimPrefix "aidash_" .role -}}
+{{- $roleKey := .iamUserKey | default (trimPrefix "aidash_" .role) -}}
 {{- if eq $roleKey "memory_recovery" -}}{{- $roleKey = "memoryRecovery" -}}{{- end -}}
 {{- $iamUser := index ($db.iamUsers | default dict) $roleKey -}}
 {{- $user := required (printf "database.iamUsers.%s is required when database.authMode is cloud_sql_iam" $roleKey) $iamUser -}}
@@ -184,6 +184,14 @@ readOnly: true
 
 {{- define "aidash.workloadReady" -}}
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
+{{- end -}}
+
+{{- define "aidash.runnerCallers" -}}
+{{- $callers := list "server" "worker" "migration" -}}
+{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
+{{- $callers = append $callers "preview" -}}
+{{- end -}}
+{{- toJson $callers -}}
 {{- end -}}
 
 {{- /* A gateway that signs or checks App API tokens gets their key and no other

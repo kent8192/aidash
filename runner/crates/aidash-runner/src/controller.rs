@@ -40,6 +40,8 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
+	/// When an App Pod last ended to make room for another one.
+	pub(crate) app_room: Arc<Mutex<Option<tokio::time::Instant>>>,
 	pub(crate) scripts: Arc<script::Works>,
 	pub(crate) isolated_disk_wait: Arc<std::sync::Mutex<HashMap<Uuid, ScopedDiskWait>>>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
@@ -82,6 +84,7 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
+			app_room: Default::default(),
 			scripts: Default::default(),
 			isolated_disk_wait: Default::default(),
 			resolved_image_source,
@@ -226,6 +229,13 @@ impl Controller {
 	}
 	pub(crate) fn admitted(&self) -> bool {
 		self.is_leader_active() && self.verified.lock().ok().and_then(|v| *v) == Some(true)
+	}
+	/// Stand in for the admission proof, which needs a sandbox.
+	#[cfg(test)]
+	pub(crate) fn admit_for_test(&self) {
+		if let Ok(mut v) = self.verified.lock() {
+			*v = Some(true);
+		}
 	}
 
 	fn is_verified_set(&self) -> bool {
@@ -563,6 +573,7 @@ pub fn runner_manifest() -> RunnerManifest {
 			"external_agent_jobs",
 			"journal_eval",
 			"document_jobs",
+			"app_pods",
 		]
 		.map(String::from)
 		.into(),

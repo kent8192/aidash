@@ -1357,6 +1357,10 @@ fn app_api_target(base: &Url, path: &str, query: Option<&str>) -> Result<Url, Bo
 	Ok(url)
 }
 
+/// The Viewer Token of an App Pod carries its claims, so it is longer than a
+/// script's credential.
+const MAX_APP_API_CREDENTIAL: usize = 32 * 1024;
+
 /// Forwards `http://api.aidash.internal/...` from a Script Execution Pod (or
 /// App Pod) to the configured App API endpoint using the bearer token returned
 /// by [`EgressScopes::admit_app_api`] (#1657).
@@ -1384,7 +1388,7 @@ async fn forward_app_api(
 		if uri.scheme_str() != Some("http")
 			|| uri.port_u16().is_some_and(|port| port != 80)
 			|| uri.authority().is_some_and(|a| a.as_str().contains('@'))
-			|| token.len() > 512
+			|| token.len() > MAX_APP_API_CREDENTIAL
 		{
 			return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route");
 		}

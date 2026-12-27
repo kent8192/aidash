@@ -16,6 +16,10 @@ locals {
     runner    = google_service_account.runner.email
     preview   = google_service_account.preview.email
   }
+  cloudsql_memory_job_accounts = local.memory_recovery_required ? {
+    for role, account in google_service_account.memory_jobs : "memory_${role}" => account.email
+  } : {}
+  cloudsql_project_iam_accounts = merge(local.cloudsql_role_accounts, local.cloudsql_memory_job_accounts)
   cloudsql_iam_users = {
     for role, email in local.cloudsql_role_accounts : role => trimsuffix(email, ".gserviceaccount.com")
   }
@@ -69,11 +73,11 @@ resource "google_storage_bucket_iam_member" "memory_ledger_writers" {
   member = "serviceAccount:${each.value.email}"
 }
 
-resource "google_storage_bucket_iam_member" "memory_ledger_backup_reader" {
-  count  = local.memory_recovery_required ? 1 : 0
-  bucket = google_storage_bucket.memory_ledger.name
-  role   = "roles/storage.objectViewer"
-  member = "serviceAccount:${google_service_account.memory_jobs["backup"].email}"
+resource "google_storage_bucket_iam_member" "memory_ledger_job_readers" {
+  for_each = local.memory_recovery_required ? google_service_account.memory_jobs : {}
+  bucket   = google_storage_bucket.memory_ledger.name
+  role     = "roles/storage.objectViewer"
+  member   = "serviceAccount:${each.value.email}"
 }
 
 resource "google_sql_database" "environment" {
@@ -100,14 +104,14 @@ resource "google_sql_user" "memory_jobs" {
 }
 
 resource "google_project_iam_member" "cloudsql_client" {
-  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
+  for_each = var.cloudsql != null ? local.cloudsql_project_iam_accounts : {}
   project  = var.project_id
   role     = "roles/cloudsql.client"
   member   = "serviceAccount:${each.value}"
 }
 
 resource "google_project_iam_member" "cloudsql_instance_user" {
-  for_each = var.cloudsql != null ? local.cloudsql_role_accounts : {}
+  for_each = var.cloudsql != null ? local.cloudsql_project_iam_accounts : {}
   project  = var.project_id
   role     = "roles/cloudsql.instanceUser"
   member   = "serviceAccount:${each.value}"
@@ -127,8 +131,9 @@ output "cloudsql" {
     private_ip      = var.cloudsql.private_ip
     database_name   = google_sql_database.environment[0].name
     iam_users = merge(local.cloudsql_iam_users, {
-      owner          = local.cloudsql_iam_users["migration"]
-      memoryRecovery = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
+      owner               = local.cloudsql_iam_users["migration"]
+      memoryRecovery      = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
+      memoryRecoveryPrune = try(trimsuffix(google_service_account.memory_jobs["prune"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
     })
   } : null
 }

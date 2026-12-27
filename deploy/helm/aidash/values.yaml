@@ -209,6 +209,7 @@ database:
     preview: ""
     runner: ""
     memoryRecovery: ""
+    memoryRecoveryPrune: ""
 
 # Per-Environment scheduling (e.g. cloud.google.com/gke-nodepool: develop).
 environment:
@@ -322,6 +323,10 @@ execution:
       # Harnesses with a recorded test that a refresh from an unpacked profile
       # copy does not invalidate the encrypted master profile (ADR 0269).
       snapshotHarnesses: []
+    # Apps run in App Pods of this image (runner/app_pod/Dockerfile). Without it
+    # they are listed but do not open. Needs pods.enabled and egress.enabled.
+    appPods:
+      image: ""
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

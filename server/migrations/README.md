@@ -1,7 +1,7 @@
 # Aidash native migration history
 
-For ADR 0268, `execution/0342_runner_journal_schema` (after
-`execution/0341_fold_verification_and_completion_reviews`) creates the dedicated `runner`
+For ADR 0268, `execution/0344_runner_journal_schema` (after
+`execution/0343_app_previews_state`) creates the dedicated `runner`
 schema, revokes public schema access, and creates `runner.leader_leases`,
 `runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
 for pending and active receipts. The step uses raw SQL because Reinhardt has no
@@ -1982,3 +1982,5 @@ stores verification attempts per Fold target and decisions per Card (ADR 0271).
 PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
 for one verification per target and one open review per Thread. Reversal drops
 both tables and their history. Drain pending verifications and reviews first.
+
+`registry/0146_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0146_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0147_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `registry/0148_script_tool_flows`, `registry/0149_script_tool_flows_rls`, and `registry/0150_script_tool_flows_state` add `script_tool_flows` with its partial unique index and Row-Level Security policy (`sql/{forward,backward}/0149_script_tool_flows_rls.sql`). `execution/0342_app_previews` and `execution/0343_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0162_tenant_apps`, `workspaces/0163_tenant_apps_row_level_security`, and `workspaces/0164_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0163_tenant_apps_row_level_security.sql`). `workspaces/0165_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0165_app_trials.sql`, because they stay outside the model state. `workspaces/0166_duty_app_placement` adds nullable `app_placement_id` on `duties`. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.

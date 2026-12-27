@@ -228,6 +228,7 @@ impl Registry {
 							&mut NativeScope(&mut **tx),
 							&crate::bootstrap::registry_validation(),
 							self.deployment.as_str(),
+							&crate::bootstrap::builtin_app_tools(self.deployment.as_str())?,
 						)
 						.await?);
 					};
@@ -467,6 +468,7 @@ pub(crate) async fn seed_with_carry(
 		},
 		&crate::bootstrap::registry_validation(),
 		deployment.as_str(),
+		&crate::bootstrap::builtin_app_tools(deployment.as_str())?,
 	)
 	.await?)
 }
@@ -704,6 +706,7 @@ pub(crate) async fn seed_tenant<E: OrmExecutor>(
 		&mut OrmScope::new(db, tenant),
 		&crate::bootstrap::registry_validation(),
 		node,
+		&crate::bootstrap::builtin_app_tools(node)?,
 	)
 	.await?)
 }
@@ -848,6 +851,7 @@ async fn private_documents<E: OrmExecutor>(
 	)?)
 }
 
+pub(crate) mod data_flows;
 pub mod marketplace_recalls;
 pub mod script_tools;
 

@@ -351,6 +351,40 @@ pub(crate) async fn lock_webhook(
 	.transpose()
 }
 
+/// Which of these triggers are webhooks with a signing secret. A managed secret
+/// publishes its version on the trigger; the others are in the Secret Store.
+pub(crate) async fn issued_webhooks(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	triggers: &[DutyTrigger],
+) -> Result<std::collections::BTreeSet<Uuid>> {
+	let ids: Vec<Uuid> = triggers
+		.iter()
+		.filter(|trigger| matches!(trigger.kind, TriggerKind::Webhook))
+		.map(|trigger| trigger.id)
+		.collect();
+	if ids.is_empty() {
+		return Ok(Default::default());
+	}
+	let mut issued =
+		crate::apps::identity::repositories::secret_store::PostgresStore::issued_webhooks(
+			tx, tenant, &ids,
+		)
+		.await?;
+	issued.extend(
+		DutyTriggerRecord::objects()
+			.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+			.filter(DutyTriggerRecord::field_id().is_in(ids))
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+			.into_iter()
+			.filter(|row| row.webhook_secret_version.is_some())
+			.map(|row| row.id),
+	);
+	Ok(issued)
+}
+
 /// The published secret version of a webhook, or `None` without that webhook.
 pub(crate) async fn webhook_version(
 	tx: &mut dyn TransactionExecutor,
@@ -675,6 +709,27 @@ pub(crate) async fn lock_data_change_subscription_exclusive(
 		vec![data_change_subscription_hash(&key)],
 	)
 	.await
+}
+
+/// [`lock_data_change_subscription_exclusive`] for each `(node, collection_name)`
+/// once, in one order whatever order they come in.
+pub(crate) async fn lock_data_change_subscriptions_exclusive(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	watched: &[(String, &str)],
+) -> Result<()> {
+	let watched: std::collections::BTreeMap<String, &(String, &str)> = watched
+		.iter()
+		.map(|target| {
+			let (node, collection_name) = target;
+			let key = data_change_subscription_lock_key(tenant, node, collection_name);
+			(key, target)
+		})
+		.collect();
+	for (node, collection_name) in watched.into_values() {
+		lock_data_change_subscription_exclusive(&mut *tx, tenant, node, collection_name).await?;
+	}
+	Ok(())
 }
 
 /// Unlocked lookup of a `data_change` trigger's `(node, collection_name)` so

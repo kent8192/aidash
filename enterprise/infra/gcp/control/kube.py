@@ -822,7 +822,7 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     cluster.scale(namespace, NATS, nats_replicas)
     cluster.rollout(namespace, NATS)
     stop_egress(cluster, namespace)
-    # Apply migrations (including execution/0342_runner_journal_schema) before
+    # Apply migrations (including execution/0344_runner_journal_schema) before
     # scaling and waiting on the database-backed Runner deployment.
     migrate(cluster, identity, sha, demo_people, fork, output=output)
     cluster.scale(namespace, RUNNER, runner_replicas)
@@ -870,6 +870,7 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
             "runner",
             "memory_recovery",
             "memoryRecovery",
+            "memoryRecoveryPrune",
         )
         role_maps = " ".join(
             f"--iam-role-map {role_key}={iam_user}"

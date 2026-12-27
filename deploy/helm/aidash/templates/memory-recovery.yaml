@@ -77,7 +77,7 @@ spec:
                 - memory-recovery
                 - {{ ternary "backup-all" "prune-remote" (eq $role "backup") }}
               env:
-                - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery") | quote }} }
+                - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $root "role" "aidash_memory_recovery" "iamUserKey" (ternary "memoryRecovery" "memoryRecoveryPrune" (eq $role "backup"))) | quote }} }
                 {{- include "aidash.databaseAuthEnv" (dict "root" $root "role" "aidash_memory_recovery") | nindent 16 }}
                 - { name: AIDASH_DEPLOYMENT_ID, value: {{ $root.Values.deployment.id | quote }} }
                 - { name: AIDASH_ENDPOINT, value: {{ $root.Values.deployment.endpoint | default (printf "http://%s-backend.%s.svc:8080" $root.Release.Name $root.Release.Namespace) | quote }} }

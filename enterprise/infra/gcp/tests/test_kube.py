@@ -610,6 +610,7 @@ class SealAndMigrationTests(unittest.TestCase):
                 "egress": "aidash-production-egress@aidash-fixture.iam",
                 "preview": "aidash-production-preview@aidash-fixture.iam",
                 "memoryRecovery": "aidash-production-mem-backup@aidash-fixture.iam",
+                "memoryRecoveryPrune": "aidash-production-mem-prune@aidash-fixture.iam",
             },
         }
         output = dict(

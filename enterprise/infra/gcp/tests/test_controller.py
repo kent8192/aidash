@@ -194,6 +194,7 @@ class CloudFixture:
                         "runner": f"{key}-runner@{PROJECT}.iam",
                         "preview": f"{key}-preview@{PROJECT}.iam",
                         "memoryRecovery": f"{key}-backup@{PROJECT}.iam",
+                        "memoryRecoveryPrune": f"{key}-prune@{PROJECT}.iam",
                     },
                 },
                 memory_recovery={"required": key == "production" or self.managed[key].get("recovery_protected", False), "history_bucket": key + "-history",
