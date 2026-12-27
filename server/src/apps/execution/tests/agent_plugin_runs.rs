@@ -7,6 +7,7 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias, schema_digest,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::Authorization,

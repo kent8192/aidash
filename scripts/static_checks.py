@@ -2248,6 +2248,7 @@ ROOTS_ON_OTHER_TASKS = {
     ("server/src/apps/identity/services/credential_cells.rs", "open_revocation"),
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"),
     ("server/src/database/cells.rs", "refresh"),
+    ("server/src/database/cells.rs", "thread"),
 }
 
 
@@ -2425,6 +2426,50 @@ def check_one_root_per_task(root, other_tasks=frozenset(ROOTS_ON_OTHER_TASKS)):
                         f"{rel.as_posix()}:{line}: {name} takes the token and opens another root "
                         f"({found[0].rstrip('( ')}); pass the token on, or give the work a task of its own (ADR 0234)"
                     )
+    return errors
+
+
+# Test support that production never compiles, outside the paths `is_test_rs` knows.
+FIXTURE_OPENER_FILES = frozenset(
+    {
+        "server/src/database/fixture.rs",
+        "server/src/apps/identity/services/execution/testing.rs",
+        "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs",
+        # `#[cfg(test)] mod contention;` in `server/src/apps/knowledge/repositories.rs`.
+        "server/src/apps/knowledge/repositories/contention.rs",
+    }
+)
+FIXTURE_METHOD_DEF_FILES = frozenset({"server/src/database/native.rs"})
+FIXTURE_METHOD_OPENER = re.compile(r"\b(?:begin_elsewhere|fixture_driver)\b")
+FIXTURE_OPENER = re.compile(
+    r"\b(?:PoolFixture|AccessFixture|fixture\s*::\s*\*|database\s*::\s*fixture"
+    r"|begin_elsewhere|fixture_driver)\b"
+)
+
+
+def check_fixture_openers(root):
+    """ADR 0234: production code opens no transaction without the token, so it
+    does not import the tests' openers or call Pool's debug-only fixture
+    methods (`begin_elsewhere`, `fixture_driver`). A debug build compiles them,
+    so only a release build would refuse them.
+    """
+    errors = []
+    for base in ("server/src", "enterprise"):
+        for path in sorted((root / base).rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel) or rel in FIXTURE_OPENER_FILES or "target/" in rel:
+                continue
+            raw = path.read_text()
+            if not FIXTURE_OPENER.search(raw):
+                continue
+            _, code = _strip_test_items(*_scan_rust_lex(raw))
+            for match in FIXTURE_OPENER.finditer(code):
+                if rel in FIXTURE_METHOD_DEF_FILES and FIXTURE_METHOD_OPENER.fullmatch(match[0]):
+                    continue
+                errors.append(
+                    f"{rel}:{code.count(chr(10), 0, match.start()) + 1}: {match[0]} opens a transaction without the "
+                    f"token; production code opens with `begin_with` or `scoped_with` (ADR 0234)"
+                )
     return errors
 
 
@@ -3515,6 +3560,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/bootstrap/workload/attachment.rs", "handle"): 2,
     ("server/src/database/cells.rs", "follow"): 1,
     ("server/src/database/cells.rs", "refresh"): 1,
+    ("server/src/database/cells.rs", "thread"): 1,
+    ("server/src/database/contention.rs", "sample_holder"): 1,
     ("server/src/database/provider_io.rs", "test_root"): 1,
 }
 OUTSIDE_TX_HINT_TOKENS = (
@@ -3932,6 +3979,9 @@ TASK_ISOLATION_KINDS = frozenset(
 TASK_ISOLATION_PREFILTER = re.compile(
     r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
     r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
+    # What `TASK_TX_OWNER_RE` matches without one of the words above.
+    r"|unlent|run_atomic|scoped_disposing|Opening|detach"
+    r"|fixture_driver|opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside"
 )
 TASK_MUX_RE = re.compile(
     r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
@@ -4014,15 +4064,31 @@ TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\b" + _TASK_INDEPENDENT_NAME_RE
 # are not owners.
 _TASK_BEGIN_NAMES_RE = (
     r"(?:begin_serializable|begin_with_isolation|begin_audit|begin_under_lease"
-    r"|begin_in_cell|serializable_in_cell)"
+    r"|begin_in_cell|serializable_in_cell"
+    # The private steps under them, which open without a token of their own.
+    r"|open_unlent|open_read_only_unlent|scoped_disposing|run_atomic|run_atomic_write)"
 )
 _TASK_BEGIN_RE = r"\s*\.\s*begin\s*\("
+_TASK_TX_OWNER_HELPER_RE = (
+    r"(?:begin_elsewhere|fixture_driver"
+    r"|opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside)"
+)
 TASK_TX_OWNER_RE = re.compile(
     r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin\s*\("
     r"|(?:\b\w+\s*)?\.\s*" + _TASK_BEGIN_NAMES_RE + r"\s*\("
     r"|\bself\s*\.\s*begin\s*\((?:[^,()]|\([^()]*\))*\)"
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin\s*\("
     r"|\b(?:NativeAccess|Access|Lease|Pool)\s*::\s*begin\w*\s*\("
+    # Leave to open, made up instead of taken from the token.
+    r"|\bOpening\s*::\s*(?:lent|fixture)\s*\("
+    # Debug-only fixture openers on Pool (ADR 0234).
+    r"|\.\s*(?:begin_elsewhere|fixture_driver)\s*\("
+    r"|(?<![.\w])(?<!fn\s)(?:begin_elsewhere|fixture_driver)\b(?!\s*:)"
+    # Generic exceptional opener helpers (ADR 0234): restrict call sites, not just definitions.
+    r"|\.\s*(?:scoped_beside|atomic_beside)\s*\("
+    r"|(?<![.\w])(?<!fn\s)(?:opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside)\b"
+    # The transaction outlives the loan of the token that opened it.
+    r"|\.\s*detach\s*\(\s*\)|\bOpen\s*::\s*detach\b"
 )
 # A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
 # `Pool` parameter or field.
@@ -4373,6 +4439,10 @@ def _task_isolation_import_hits(wo):
                 statement.group(1) or local != item
             ):
                 hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
+            if re.fullmatch(_TASK_TX_OWNER_HELPER_RE, item) and (
+                local != item or (statement.group(1) and tuple(path) != ("ownership", item))
+            ):
+                hits.append(("tx-owner", statement.start(), f"use {item} as {local}"))
             if path[0] == "tokio" and re.fullmatch(_TASK_SPAWN_NAME_RE, item):
                 spawns.add(local)
             elif path == ("tokio", "task") or (path == ("tokio",) and local != "tokio"):
@@ -4460,6 +4530,8 @@ def _scan_task_isolation_hits(wo):
             raw_hits.append(("independent-root", match.start(), match.group(0)))
     begin_ends = set()
     for match in TASK_TX_OWNER_RE.finditer(wo):
+        if any(start <= match.start() < end for start, end in use_spans):
+            continue
         begin_ends.add(match.end())
         raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
     pools = {next(g for g in m.groups() if g) for m in TASK_POOL_BIND_RE.finditer(wo)}
@@ -7748,6 +7820,7 @@ CHECKS = {
     "lock-waits": check_lock_waits,
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
+    "fixture-openers": check_fixture_openers,
     "one-root-per-task": check_one_root_per_task,
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,

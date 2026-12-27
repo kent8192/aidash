@@ -1,6 +1,7 @@
 use crate::native_database::{DatabaseFixture, database};
 use crate::run_fixtures::run;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	apps::execution::models::{Run, RunInput, states::RunPhase},

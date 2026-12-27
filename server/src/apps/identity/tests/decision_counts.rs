@@ -4,6 +4,7 @@
 //! transaction however many Runs of a walk name it.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
 use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;

@@ -6,6 +6,7 @@ use aidash_domain::{
 	run_state::{PausedCall, RecoveryState, RunState, ToolCallState, encode},
 	tool::RefusalKind,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{federation::Federation, harness::Harness};
 use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;

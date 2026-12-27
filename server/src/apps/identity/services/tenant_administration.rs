@@ -74,7 +74,8 @@ impl TenantAdministrations {
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let maximum = routes.home.config.credential_max_seconds;
 		let home = Self {
 			runtime: routes.home,
@@ -113,7 +114,8 @@ impl TenantAdministrations {
 	) -> Result<crate::apps::identity::serializers::tenant_administration::CredentialMaximum> {
 		let deployment = self.runtime.config.credential_max_seconds;
 		aidash_domain::identity::credentials::validate_tenant_maximum(input.seconds, deployment)?;
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		Self {
 			runtime: routes.home.clone(),
 		}
@@ -132,7 +134,12 @@ impl TenantAdministrations {
 		Ok(input)
 	}
 	/// Bearer Subject Credentials and Deployment Administrators are never Tenant Administrators.
-	pub(crate) async fn home_for(&self, actor: &Actor, tenant: &str) -> Result<Self> {
+	pub(crate) async fn home_for(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: &Actor,
+		tenant: &str,
+	) -> Result<Self> {
 		aidash_domain::policy::identifier(tenant)?;
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::ForbiddenBecause(
@@ -145,7 +152,7 @@ impl TenantAdministrations {
 			));
 		}
 		Ok(Self {
-			runtime: self.runtime.tenant_home(tenant).await?,
+			runtime: self.runtime.tenant_home(outside, tenant).await?,
 		})
 	}
 

@@ -84,7 +84,7 @@ async fn with_upload<T>(
 			aidash_domain::ForbiddenReason::ActorNotAllowed,
 		));
 	};
-	let routes = Routes::load(f, actor, &identity.tenant).await?;
+	let routes = Routes::load(outside, f, actor, &identity.tenant).await?;
 	// `issuer` keeps the credential's own Cell open until the operation ends. When
 	// that Cell is the original database, the upload's transaction holds it.
 	let mut issuer = routes.issuer(outside, identity, Beside::Directory).await?;

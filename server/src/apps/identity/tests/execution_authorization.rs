@@ -1,6 +1,7 @@
 #![recursion_limit = "256"] // Layout of nested execution authorization test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use common::native_application as fixture;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};

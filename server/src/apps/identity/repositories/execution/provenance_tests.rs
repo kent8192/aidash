@@ -1,6 +1,7 @@
 //! Source retention cannot turn a Federated descendant into Local authority.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::authorization::Snapshot;
 use rstest::rstest;
 use serde_json::json;
