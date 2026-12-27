@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import re
 
-from bruno_catalog import pack, read_json, unpack
+from bruno_catalog import pack, read_json, reference, schema_contract, unpack
 
 METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 METHOD_PATTERN = "(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
@@ -166,18 +166,6 @@ def native_routes(text):
     return routes
 
 
-def reference(document, ref):
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        raise ValueError(f"only local native references are supported: {ref}")
-    value = document
-    for token in ref[2:].split("/"):
-        token = token.replace("~1", "/").replace("~0", "~")
-        if not isinstance(value, dict) or token not in value:
-            raise ValueError(f"unresolved native reference: {ref}")
-        value = value[token]
-    return value
-
-
 def resolve_object(document, value):
     seen = set()
     while isinstance(value, dict) and "$ref" in value:
@@ -189,35 +177,6 @@ def resolve_object(document, value):
     if not isinstance(value, dict):
         raise ValueError("native operation metadata must be an object")
     return value
-
-
-def schema_contract(document, schema):
-    definitions = {}
-
-    def visit(value):
-        if isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            if "$ref" in value:
-                ref = value["$ref"]
-                prefix = "#/components/schemas/"
-                if not isinstance(ref, str) or not ref.startswith(prefix):
-                    raise ValueError(f"unsupported native schema reference: {ref}")
-                encoded = ref[len(prefix):]
-                if "/" in encoded:
-                    raise ValueError(f"unsupported native schema sub-reference: {ref}")
-                name = encoded.replace("~1", "/").replace("~0", "~")
-                target = reference(document, ref)
-                if name not in definitions:
-                    definitions[name] = deepcopy(target)
-                    visit(target)
-            for key, child in value.items():
-                if key != "$ref":
-                    visit(child)
-
-    visit(schema)
-    return {"schema": deepcopy(schema), "definitions": definitions}
 
 
 def operations(document):

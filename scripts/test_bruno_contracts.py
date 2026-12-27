@@ -208,6 +208,65 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         self.assertEqual(unpack(catalog), original)
         self.assertEqual(pack(unpack(catalog)), catalog)
 
+    def test_catalog_follows_only_each_responses_reachable_components(self):
+        root = {"$ref": "#/components/schemas/Node"}
+        leaf = {"$ref": "#/components/schemas/Part~1A~0"}
+        node = {"properties": {"next": root, "part": leaf}}
+        text = {"type": "string"}
+        routes = [{"responses": {
+            "200": {"schema": root, "definitions": {"Node": node, "Part/A~": text}},
+            "201": {"schema": leaf, "definitions": {"Part/A~": text}},
+            "202": {"schema": text, "definitions": {}},
+        }}]
+        original = deepcopy(routes)
+        catalog = pack(routes)
+        self.assertEqual(routes, original)
+        self.assertEqual(set(catalog["components"]), {"Node", "Part/A~"})
+        self.assertEqual(catalog["routes"][0]["responses"]["200"], {"schema": root})
+        result = unpack(catalog)
+        self.assertEqual(result, original)
+        self.assertEqual(pack(result), catalog)
+        result[0]["responses"]["200"]["definitions"]["Part/A~"]["type"] = "integer"
+        self.assertEqual(result[0]["responses"]["201"]["definitions"]["Part/A~"], text)
+        self.assertEqual(unpack(catalog), original)
+
+        for names in ({}, {"Node": "missing"}, {**catalog["components"], "Unused": catalog["components"]["Node"]}):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                unpack({**catalog, "components": names})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "routes": routes})
+
+    def test_catalog_keeps_local_names_when_same_reference_has_distinct_meanings(self):
+        root = {"$ref": "#/components/schemas/Body"}
+        routes = [{"responses": {
+            "200": {"schema": root, "definitions": {"Body": {"default": False}}},
+            "201": {"schema": root, "definitions": {"Body": {"default": 0}}},
+        }}]
+        catalog = pack(routes)
+        self.assertNotIn("components", catalog)
+        self.assertEqual(json.dumps(unpack(catalog), sort_keys=True), json.dumps(routes, sort_keys=True))
+        local = [{"responses": {"200": {"schema": root, "definitions": {"Body": {}, "Extra": {}}}}}]
+        self.assertEqual(unpack(pack(local)), local)
+
+    def test_rendered_contracts_use_stable_key_order(self):
+        import shutil
+        import bruno_contracts as renderer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            collection = Path(tmp)
+            shutil.copytree(renderer.COLLECTION / "journeys", collection / "journeys")
+            with patch.multiple(renderer, COLLECTION=collection, MANIFEST=collection / "scenarios.json"):
+                renderer.render()
+            checked = 0
+            for request in sorted((collection / "contracts").glob("*.bru")):
+                _, marker, payload = request.read_text().partition("const contract=")
+                if marker:
+                    contract, end = json.JSONDecoder().raw_decode(payload)
+                    expected = json.dumps(contract, sort_keys=True, separators=(",", ":"))
+                    self.assertEqual(payload[:end], expected, request.name)
+                    checked += 1
+            self.assertGreater(checked, 0)
+
     def test_catalog_rejects_stale_missing_or_tampered_definitions(self):
         catalog = pack([{"responses": {"200": {"definitions": {"Body": {"type": "string"}}}}}])
         key, = catalog["definitions"]
