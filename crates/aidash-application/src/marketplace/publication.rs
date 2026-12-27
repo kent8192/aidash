@@ -121,6 +121,11 @@ async fn prepared(
 		}
 		// Export source bytes, not the installing tenant's configuration or bindings.
 		let original = manifest(&source)?;
+		// Validate a projection of the verified original. Never serialize the
+		// receiving Tenant's overrides or the adapted projection into the export.
+		let mut projection = original.entity.clone();
+		let _ = definitions::adapt_historical_package_entry(&mut projection, &source.repository);
+		validation.validate_in(&projection, false)?;
 		(
 			original.entity,
 			original.secrets,
@@ -199,7 +204,9 @@ async fn prepared(
 		dependencies: dependencies.iter().map(|d| d.reference.clone()).collect(),
 		secrets,
 	};
-	validation.validate_in(&package.entity, false)?;
+	if stored.installation.is_none() {
+		validation.validate_in(&package.entity, false)?;
+	}
 	let manifest_source = serde_json::to_string(&package)?;
 	if manifest_source.len() > 1_048_576 {
 		return Err(Error::Invalid("package exceeds one MiB".into()));
@@ -384,7 +391,7 @@ pub async fn share(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub async fn preview(
 	scope: &mut dyn PublicationScope,

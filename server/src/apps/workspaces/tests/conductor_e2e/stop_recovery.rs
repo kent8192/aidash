@@ -69,9 +69,7 @@ where
 
 /// A transaction that reads every Tenant's rows.
 async fn deployment(s: &Scenario) -> sqlx::Transaction<'static, sqlx::Postgres> {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	tx

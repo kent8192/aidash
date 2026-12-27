@@ -2,7 +2,7 @@
 use crate::{OutsideTx, Result, TaskGroup, ports::activation::*};
 use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::{
-	FailureTarget, Run, RunControl, RunState, WaitingState,
+	FailureTarget, Run, RunControl, RunMetadata, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
 	run_state::{
 		LEASE_RECOVERY_LIMIT, OUTAGE_BOUND, PersistedCapability, RawRun, StateRequirements,
@@ -684,6 +684,50 @@ async fn discover_pass(
 	}
 }
 
+async fn exceeded_recovery_limit(
+	scope: &mut dyn SchedulingScope,
+	metadata: &RunMetadata,
+	recoveries: u32,
+) -> Result<Option<u32>> {
+	if metadata.control == RunControl::Cancelled {
+		return Ok(None);
+	}
+	// The count includes the recovery a lost Isolated Step charged when it
+	// started, so a count above the bound means this claim would be one
+	// recovery too many (#604).
+	// Only a count above the smallest limit a Tenant may set needs its own.
+	let limit = if recoveries > *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start() {
+		scope.lease_recovery_limit(metadata.id).await?
+	} else {
+		LEASE_RECOVERY_LIMIT
+	};
+	Ok((recoveries > limit).then_some(limit))
+}
+
+async fn fail_crash_loop(
+	scope: &mut dyn SchedulingScope,
+	owned: &RunMetadata,
+	token: Uuid,
+	now: DateTime<Utc>,
+	node: &str,
+	limit: u32,
+	recoveries: u32,
+) -> Result<()> {
+	let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: now,
+		last_delivery_error: None,
+	}));
+	let reason = format!(
+		"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
+	);
+	scope
+		.crash_loop(owned, token, &state, &reason, node, recoveries - 1)
+		.await?;
+	metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
+	Ok(())
+}
+
 /// Phase 2 outcome for a single locked candidate row.
 pub enum ClaimAttempt {
 	Claimed(Box<Run>),
@@ -798,41 +842,16 @@ pub async fn claim_discovered(
 		return Ok(ClaimAttempt::Skipped);
 	}
 	if m.lease_owner.is_some() {
-		let limit = if !cancelled
-			&& run.recovery.lease_recoveries
-				> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
-		{
-			scope.lease_recovery_limit(m.id).await?
-		} else {
-			LEASE_RECOVERY_LIMIT
-		};
-		if !cancelled && run.recovery.lease_recoveries > limit {
-			let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-				target: FailureTarget::Failed,
-				wake_at: now,
-				last_delivery_error: None,
-			}));
+		let recoveries = run.recovery.lease_recoveries;
+		if let Some(limit) = exceeded_recovery_limit(scope, m, recoveries).await? {
 			return if let Some(owned) = scope.repair_lease(&raw.metadata, token, seconds).await? {
-				let reason = format!(
-					"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
-				);
-				scope
-					.crash_loop(
-						&owned,
-						token,
-						&state,
-						&reason,
-						node,
-						run.recovery.lease_recoveries - 1,
-					)
-					.await?;
-				metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
+				fail_crash_loop(scope, &owned, token, now, node, limit, recoveries).await?;
 				Ok(ClaimAttempt::Repaired)
 			} else {
 				Ok(ClaimAttempt::Skipped)
 			};
 		}
-		run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
+		run.recovery.lease_recoveries = recoveries.max(1);
 	}
 	if let Some(claimed) = scope.lease(&run, token, seconds, node).await? {
 		if claimed.recovery.lease_recoveries > 0 {
@@ -995,24 +1014,8 @@ async fn lease_pass(
 				continue;
 			}
 			if m.lease_owner.is_some() {
-				// The count includes the recovery a lost Isolated Step charged when it
-				// started, so a count above the bound means this claim would be one
-				// recovery too many (#604).
-				// Only a count above the smallest limit a Tenant may set needs its own.
-				let limit = if !cancelled
-					&& run.recovery.lease_recoveries
-						> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
-				{
-					scope.lease_recovery_limit(m.id).await?
-				} else {
-					LEASE_RECOVERY_LIMIT
-				};
-				if !cancelled && run.recovery.lease_recoveries > limit {
-					let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-						target: FailureTarget::Failed,
-						wake_at: now,
-						last_delivery_error: None,
-					}));
+				let recoveries = run.recovery.lease_recoveries;
+				if let Some(limit) = exceeded_recovery_limit(scope, m, recoveries).await? {
 					let Some(locked) = lock_for_claim(scope, target, &raw).await? else {
 						contended_skips += 1;
 						continue;
@@ -1020,20 +1023,7 @@ async fn lease_pass(
 					if let Some(owned) =
 						scope.repair_lease(&locked.metadata, token, seconds).await?
 					{
-						let reason = format!(
-							"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
-						);
-						scope
-							.crash_loop(
-								&owned,
-								token,
-								&state,
-								&reason,
-								node,
-								run.recovery.lease_recoveries - 1,
-							)
-							.await?;
-						metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
+						fail_crash_loop(scope, &owned, token, now, node, limit, recoveries).await?;
 					} else {
 						contended_skips += 1;
 					}
@@ -1042,7 +1032,7 @@ async fn lease_pass(
 				// The first recovery marks the step for isolation. Later ones were
 				// charged when their Isolated Step acquired the gate, so a Run that
 				// only waited behind another Isolated Step is not charged again.
-				run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
+				run.recovery.lease_recoveries = recoveries.max(1);
 			}
 			if lock_for_claim(scope, target, &raw).await?.is_none() {
 				contended_skips += 1;

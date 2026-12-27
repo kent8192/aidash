@@ -505,18 +505,18 @@ submission succeeds. A stream request with `Last-Event-ID: -1` starts from the
 current high-water mark; the dashboard refreshes state after the connection is
 established and then resumes from acknowledged event IDs on reconnect.
 
-Optional thread snapshots are reduced to the selected model's available
-context budget before history compaction, with a `snapshot_truncated` marker.
-The durable thread remains intact and tools can retrieve omitted details.
+Before history compaction, the harness can shorten a Task description in
+the Native request and set `snapshot_truncated`. The stored Task stays
+intact. The snapshot shares at most `context_window / 4` bytes across
+identity and Task fields, with less space when fixed content is large.
+See [how much of a Task description reaches the Agent](features/context-projection.md#how-much-of-a-task-description-reaches-the-agent)
+for the calculation and when `thread_read` can retrieve omitted text.
 Automatic semantic retrieval skips budgets too small to contain provenance.
 
 Agent registration uses the registered window to size optional context.
 Under `deferred@1`, registration measures Mandatory exposure, Eager tool
-definitions and eager Skill blocks plus the full `metadata_bytes`,
-`schema_bytes` and `skill_bytes` budgets. Exceeding the planning window leaves no optional quota.
-Registration rejects any single tool
-definition over `schema_bytes`, or any Registry or attached Skill block over
-`skill_bytes`, naming the alias and size.
+definitions, Eager Skill blocks, and the initial unloaded capability index.
+Exceeding the planning window leaves no optional quota.
 
 ### Unconfirmed items
 
@@ -578,6 +578,16 @@ if they block termination, consumption rolls back too. The executor sends the ID
 of the settlement it saved before the first send as `key`. The home answers a
 repeated `key` with its first result, although `revision` and `through_seq` may
 have changed since. Legacy key-based terminal requests remain supported.
+
+A receiver stop can come from local Node deletion. Before closing an unsent
+`could_not` declaration as cancelled, the receiver asks the Home for
+`run_message_cancelled_attempt` with the original `attempt_id`. This read-only
+command returns a boolean. The Home confirms only a committed cancellation
+without a Completion for the authenticated Node pair, Tenant, revoked grant,
+admission, Task and attempt. The receiver rechecks the attempt under its Run
+lock. A negative answer, a lost reply or an older Home leaves the existing
+failure delivery and retry path in charge. Frozen requests retain their
+original disposition and key.
 
 The fence migration backfills well-formed peer-prefixed corrections for active
 home tasks without requiring a local run row. Scoped admission fetches home

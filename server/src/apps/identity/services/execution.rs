@@ -1159,6 +1159,18 @@ pub(crate) struct WorkerAuthority {
 }
 
 impl WorkerAuthority {
+	/// Lend the step's lease to children that work under it. The slot itself is
+	/// what a child keeps alive, so a cancelled step does not end the lease while
+	/// a child's transaction is still rolling back.
+	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		use aidash_application::task_group::{LentLease, SharedLease};
+		let slot = self.access.read().await;
+		LentLease::new(
+			SharedLease::new(slot.uses.clone(), self.access.clone()),
+			slot.is_active()
+				.then(crate::database::provider_io::lend_lease),
+		)
+	}
 	/// The lease this authority refreshes.
 	pub(crate) fn lease(&self) -> Arc<RwLock<AuthoritySlot>> {
 		self.access.clone()
@@ -1540,7 +1552,7 @@ impl WorkerAuthority {
 	pub(crate) async fn subnode_coordination(
 		&self,
 		run: &Run,
-	) -> Result<Option<Vec<&'static str>>> {
+	) -> Result<Option<aidash_application::ports::authorization::tools::SubnodeCoordination>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -6135,17 +6147,8 @@ impl Guard {
 		}
 		rechecked
 	}
-	/// Lend the step's lease to children that work under it. The slot itself is
-	/// what a child keeps alive, so a cancelled step does not end the lease while
-	/// a child's transaction is still rolling back.
 	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
-		use aidash_application::task_group::{LentLease, SharedLease};
-		let slot = self.access.read().await;
-		LentLease::new(
-			SharedLease::new(slot.uses.clone(), self.access.clone()),
-			slot.is_active()
-				.then(crate::database::provider_io::lend_lease),
-		)
+		self.authority().share_lease().await
 	}
 	/// Who the Run acts for, to hold again where work done with its lease
 	/// released is recorded (ADR 0255 §4).
@@ -6708,7 +6711,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<Option<Vec<&'static str>>> {
+	) -> Result<Option<aidash_application::ports::authorization::tools::SubnodeCoordination>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,
@@ -7016,6 +7019,8 @@ pub(crate) mod safety_stop;
 mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
+#[path = "execution/session_host.rs"]
+mod session_host;
 #[path = "execution/subnodes.rs"]
 pub(crate) mod subnodes;
 

@@ -666,6 +666,213 @@ fn safety_stop_supersedes_system_pause_and_preserves_generation_transition() {
 }
 
 #[test]
+fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
+	let resume = |mut slot: RunSlot| {
+		slot.control = RunControl::Paused;
+		slot.lease_owner = None;
+		next(
+			slot,
+			RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+	};
+	let mut slot = initial_slot();
+	slot.causes
+		.wait(WaitKind::Person, "route unavailable", None);
+	slot.causes.last_transient_error = Some(TransientError::Provider);
+	slot.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
+	let resumed = resume(slot.clone());
+	assert!(resumed.effects.clear_current_wait);
+	assert!(resumed.slot.causes.current_wait.is_none());
+	assert_eq!(
+		resumed.slot.causes.last_transient_error,
+		slot.causes.last_transient_error
+	);
+	assert_eq!(
+		resumed.slot.causes.terminal_cause,
+		slot.causes.terminal_cause
+	);
+
+	let mut retry = initial_slot();
+	retry
+		.causes
+		.wait(WaitKind::Provider, "retry", Some(TransientError::Provider));
+	retry.recovery.retry = Some(RetryState {
+		count: 1,
+		at: now(),
+		waits: 0,
+	});
+	let resumed = resume(retry.clone());
+	assert!(!resumed.effects.clear_current_wait);
+	assert!(!resumed.effects.clear_retry);
+	assert_eq!(resumed.slot.causes, retry.causes);
+	assert!(resumed.slot.recovery.retry.is_some());
+
+	for wait in [
+		WaitingState::Human {
+			request_id: Uuid::from_u128(2),
+			answer_by: None,
+			resume: ResumeState::Ready(Default::default()),
+		},
+		WaitingState::Approval {
+			approval: crate::run_state::ApprovalRef::Capability {
+				approval_id: Uuid::from_u128(3),
+			},
+			resume: Default::default(),
+		},
+		WaitingState::Timer {
+			wake_at: now(),
+			resume: ResumeState::Ready(Default::default()),
+		},
+	] {
+		let mut held = initial_slot();
+		let (kind, detail) = match &wait {
+			WaitingState::Human { .. } => (WaitKind::Person, "Waiting for an answer"),
+			WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
+			_ => (WaitKind::Service, wait.reason()),
+		};
+		held.causes.wait(kind, detail, None);
+		held.state = RunState::Waiting(Box::new(wait));
+		let resumed = resume(held.clone());
+		assert!(!resumed.effects.clear_current_wait);
+		assert_eq!(resumed.slot.causes, held.causes);
+	}
+}
+
+#[test]
+fn authority_pause_releases_its_diagnostic_before_the_next_worker_step() {
+	let mut delivery = initial_slot();
+	delivery.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: now(),
+		last_delivery_error: Some("unreachable".into()),
+	}));
+	delivery.causes.wait(
+		WaitKind::Delivery,
+		"delivering failure",
+		Some(TransientError::Delivery),
+	);
+	delivery.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
+	let mut retry = initial_slot();
+	retry.recovery.retry = Some(RetryState {
+		count: 3,
+		at: now(),
+		waits: 1,
+	});
+	retry.causes.wait(
+		WaitKind::Provider,
+		"backoff",
+		Some(TransientError::ProviderThrottle),
+	);
+	let mut timer = initial_slot();
+	timer.state = RunState::Waiting(Box::new(WaitingState::Timer {
+		wake_at: now(),
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	timer.causes.wait(WaitKind::Service, "timer", None);
+	for original in [delivery, retry, timer] {
+		let paused = next(
+			original.clone(),
+			RunEvent::Observed(StepObservation::PauseRequested {
+				kind: intervention::Kind::AuthorityPause,
+				event_kind: RunEventKind::AuthorizationBlocked,
+				source: ControlSource::System,
+				detail: "authority withdrawn".into(),
+				identity_refresh_scheduled: false,
+				account_suspension_epoch: None,
+				semantic_reason: None,
+				context_reason: None,
+			}),
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
+		let resumed = next(
+			paused,
+			RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(resumed.control, RunControl::Active);
+		assert_eq!(
+			resumed.causes.current_wait.unwrap().kind,
+			original.causes.current_wait.unwrap().kind
+		);
+		assert_eq!(
+			resumed.causes.last_transient_error,
+			original.causes.last_transient_error
+		);
+		assert_eq!(
+			resumed.causes.terminal_cause,
+			original.causes.terminal_cause
+		);
+		assert_eq!(
+			json!(resumed.recovery.retry),
+			json!(original.recovery.retry)
+		);
+		assert_eq!(json!(resumed.state), json!(original.state));
+	}
+}
+
+#[test]
+fn a_second_pause_cannot_turn_a_system_diagnostic_into_an_answer_wait() {
+	let mut slot = initial_slot();
+	slot.state = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id: Uuid::from_u128(42),
+		answer_by: None,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	let pending = json!(slot.state);
+	let system = next(
+		slot,
+		RunEvent::Observed(StepObservation::PauseRequested {
+			kind: intervention::Kind::AuthorityPause,
+			event_kind: RunEventKind::AuthorizationBlocked,
+			source: ControlSource::System,
+			detail: "authority withdrawn".into(),
+			identity_refresh_scheduled: false,
+			account_suspension_epoch: None,
+			semantic_reason: None,
+			context_reason: None,
+		}),
+		now(),
+	)
+	.unwrap()
+	.slot;
+	let control = |slot, action| {
+		next(
+			slot,
+			RunEvent::ControlApplied {
+				action,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+		.slot
+	};
+	let held = control(system, RunControlAction::Pause);
+	assert_eq!(held.control_source, ControlSource::Tenant);
+	assert_eq!(held.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = control(held, RunControlAction::Resume);
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(json!(resumed.state), pending);
+	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
+}
+
+#[test]
 fn only_tenant_authority_lifts_a_safety_stop() {
 	let control = |slot: &RunSlot, action, source| {
 		next(

@@ -5,6 +5,7 @@
 //! `collection_unique_values`, appends immutable provenance versions, enforces
 //! `retained_bytes` quota, and enqueues pointer-only `data_change` Duty events
 //! in the writer's transaction.
+use super::framework;
 use super::models::{
 	CollectionRow, CollectionRuleRow, RecordRow, RecordVersionRow, UniqueValueRow,
 };
@@ -30,10 +31,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 fn is_unique_violation(error: &Error) -> Option<String> {
 	let Error::Framework(fw) = error else {
@@ -315,29 +312,7 @@ pub struct WriteOutcome<T> {
 }
 
 /// Single operation inside an atomic [`batch_write`].
-#[derive(Debug, Clone)]
-pub enum BatchOp {
-	Insert {
-		id: Option<Uuid>,
-		data: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Update {
-		id: Uuid,
-		expected_version: i64,
-		patch: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Delete {
-		id: Uuid,
-		expected_version: i64,
-		evidence: Vec<EvidenceRef>,
-	},
-	Restore {
-		id: Uuid,
-		evidence: Vec<EvidenceRef>,
-	},
-}
+pub use aidash_application::collections::RecordWriteOp as BatchOp;
 
 /// Outcome of one operation inside [`batch_write`].
 #[derive(Debug, Clone, Serialize, Deserialize)]

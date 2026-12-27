@@ -968,6 +968,9 @@ pub(super) async fn status(access: &mut Access, run: &Run, id: Uuid) -> Result<V
 }
 
 async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
+	use super::models::DriveJobBlobsRow;
+	use reinhardt::db::orm::Model;
+
 	if let Some(result) = &job.result {
 		let value: Value = serde_json::from_str(result)?;
 		if let Some(evidence) = value.get("evidence") {
@@ -979,10 +982,12 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 		}
 		return Ok(value);
 	}
-	let query = db::select("drive_job_blobs", &job.tenant)
-		.and_where(db::col("job_id").eq(Expr::value(job.id)))
-		.to_owned();
-	let complete = db::rows::<Value>(access.tx.as_mut(), &query).await?.len();
+	let complete = DriveJobBlobsRow::objects()
+		.filter(DriveJobBlobsRow::field_tenant().eq(&job.tenant))
+		.filter(DriveJobBlobsRow::field_job_id().eq(job.id))
+		.count_with_executor(access.tx.as_mut())
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
 	let total = job
 		.plan
 		.files
