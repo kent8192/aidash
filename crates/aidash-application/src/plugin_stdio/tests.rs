@@ -19,6 +19,9 @@ type PodFiles = BTreeMap<String, (Vec<u8>, Option<u32>)>;
 /// a script.
 #[derive(Default)]
 struct Pod {
+	ensure_errors: Mutex<VecDeque<ExecutionPodError>>,
+	placements: Mutex<Vec<ExecutionPodSettings>>,
+	preparation: Mutex<Vec<&'static str>>,
 	calls: Mutex<Vec<String>>,
 	commands: Mutex<Vec<String>>,
 	files: Mutex<PodFiles>,
@@ -84,9 +87,14 @@ impl ExecutionPodRuntime for Pod {
 	async fn ensure(
 		&self,
 		_outside: &mut crate::OutsideTx,
-		_: &ExecutionPodSettings,
+		settings: &ExecutionPodSettings,
 	) -> PodResult<PodReceipt> {
 		self.call("ensure");
+		self.placements.lock().unwrap().push(settings.clone());
+		self.preparation.lock().unwrap().push("ensure");
+		if let Some(error) = self.ensure_errors.lock().unwrap().pop_front() {
+			return Err(error);
+		}
 		Ok(PodReceipt {
 			protocol: "aidash-runner/2".into(),
 			pod: "pod".into(),
@@ -211,6 +219,7 @@ impl ExecutionPodRuntime for Pod {
 		_outside: &mut crate::OutsideTx,
 		request: &FileWriteRequest,
 	) -> PodResult<FileWriteResult> {
+		self.preparation.lock().unwrap().push("write");
 		assert!(request.final_chunk);
 		let bytes = STANDARD.decode(&request.data).unwrap();
 		let size = bytes.len() as u64;
@@ -421,6 +430,7 @@ impl Host {
 #[async_trait]
 impl StdioPluginHost for Host {
 	async fn pod(&self, _: &mut crate::OutsideTx) -> Result<Option<StdioPod>> {
+		self.pod.preparation.lock().unwrap().push("place");
 		Ok(Some(StdioPod {
 			admission: None,
 			browser_credential: String::new(),
@@ -472,6 +482,7 @@ impl StdioPluginHost for Host {
 		_: &StdioPod,
 		_: &PluginName,
 	) -> Result<Option<Vec<PluginFile>>> {
+		self.pod.preparation.lock().unwrap().push("restore");
 		Ok(self.saved.lock().unwrap().clone())
 	}
 	async fn save_data(
@@ -733,6 +744,106 @@ async fn close_waits_for_a_stdio_listing_before_stopping_its_process() {
 	assert_eq!(listing.await.unwrap().unwrap()[0].name, "search");
 	closing.await.unwrap();
 	assert_eq!(*pod.stopped.lock().unwrap(), [operation_id]);
+}
+
+fn pending_claim() -> ExecutionPodError {
+	ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+		message: "Waiting for the Task Layer claim identity".into(),
+		call: None,
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_waits_for_the_same_placement_before_restoring_or_starting() {
+	let (pod, _, _, sessions) = setup();
+	pod.ensure_errors
+		.lock()
+		.unwrap()
+		.extend([pending_claim(), pending_claim()]);
+	let began = Instant::now();
+	list_of(sessions.as_ref(), run(), &server(), &node())
+		.await
+		.unwrap();
+	assert_eq!(began.elapsed(), PREPARE_POLL * 2);
+	assert_eq!(
+		pod.calls(),
+		["ensure", "ensure", "ensure", "execute", "mcp_start"]
+	);
+	let placements = pod.placements.lock().unwrap();
+	assert!(placements.windows(2).all(|pair| pair[0] == pair[1]));
+	assert_eq!(
+		&pod.preparation.lock().unwrap()[..5],
+		&["place", "ensure", "ensure", "ensure", "restore"]
+	);
+	assert_eq!(pod.starts.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::wrong_labels(
+	ExecutionPodErrorCode::UnconfirmedLayerVolume,
+	"unconfirmed_layer_volume"
+)]
+#[case::replaced(ExecutionPodErrorCode::StaleGeneration, "stale_generation")]
+#[tokio::test(start_paused = true)]
+async fn startup_returns_runner_refusals_immediately(
+	#[case] code: ExecutionPodErrorCode,
+	#[case] expected: &str,
+) {
+	use crate::ports::capabilities::execution_pod::RunnerCall;
+	let (pod, _, _, sessions) = setup();
+	pod.ensure_errors
+		.lock()
+		.unwrap()
+		.push_back(ExecutionPodError::Remote {
+			code,
+			message: "Runner rejected placement".into(),
+			call: Some(Box::new(RunnerCall {
+				route: "/v2/pods/ensure".into(),
+				status: 409,
+				..Default::default()
+			})),
+		});
+	let began = Instant::now();
+	let result = list_of(sessions.as_ref(), run(), &server(), &node()).await;
+	assert!(matches!(result, Err(Error::Invalid(cause)) if cause == expected));
+	assert_eq!(began.elapsed(), Duration::ZERO);
+	assert_eq!(pod.calls(), ["ensure"]);
+	assert_eq!(*pod.preparation.lock().unwrap(), ["place", "ensure"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_stops_when_approval_is_withdrawn_during_the_claim_wait() {
+	let (pod, host, _, sessions) = setup();
+	pod.ensure_errors.lock().unwrap().push_back(pending_claim());
+	let (server, config) = (server(), node());
+	let (result, ()) = tokio::join!(list_of(sessions.as_ref(), run(), &server, &config), async {
+		tokio::time::sleep(PREPARE_POLL / 2).await;
+		assert_eq!(pod.calls(), ["ensure"]);
+		*host.approved.lock().unwrap() = false;
+	});
+	assert!(matches!(result, Err(Error::Invalid(cause)) if cause == NOT_APPROVED));
+	assert_eq!(pod.calls(), ["ensure"]);
+	assert_eq!(*pod.preparation.lock().unwrap(), ["place", "ensure"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_bounds_the_local_claim_wait() {
+	let (pod, _, _, sessions) = setup();
+	let limit = Duration::from_secs(PREPARE_SECONDS.into());
+	let attempts = limit.as_millis() / PREPARE_POLL.as_millis();
+	pod.ensure_errors
+		.lock()
+		.unwrap()
+		.extend((0..attempts).map(|_| pending_claim()));
+	let began = Instant::now();
+	let result = list_of(sessions.as_ref(), run(), &server(), &node()).await;
+	assert!(matches!(result, Err(Error::Invalid(cause)) if cause == "unconfirmed_layer_volume"));
+	assert_eq!(began.elapsed(), limit);
+	assert_eq!(pod.calls().len() as u128, attempts);
+	let preparation = pod.preparation.lock().unwrap();
+	assert_eq!(preparation[0], "place");
+	assert!(preparation[1..].iter().all(|step| *step == "ensure"));
 }
 
 #[tokio::test]

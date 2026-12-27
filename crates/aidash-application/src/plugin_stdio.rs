@@ -803,10 +803,24 @@ async fn prepare_start(
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(PREPARE_SECONDS.into());
 	loop {
 		match pod.ensure(outside).await {
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
-				..
-			}) if tokio::time::Instant::now() < deadline => tokio::time::sleep(PREPARE_POLL).await,
+			Err(
+				error @ ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+					call: None,
+					..
+				},
+			) => {
+				// A Runner HTTP 409 can mean immutable claim labels disagree.
+				// Only the local wait for a first UID can clear on this placement.
+				tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + PREPARE_POLL))
+					.await;
+				if tokio::time::Instant::now() >= deadline {
+					return Err(error.into());
+				}
+				if !state.host.approved().await? {
+					return Err(Setup::new(NOT_APPROVED));
+				}
+			}
 			result => {
 				result?;
 				break;
