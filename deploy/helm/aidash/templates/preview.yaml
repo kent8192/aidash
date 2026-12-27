@@ -93,6 +93,7 @@ spec:
             - { name: AIDASH_PREVIEW_POD_PORT, value: {{ $p.podPort | int64 | toString | quote }} }
             - { name: AIDASH_PREVIEW_HANDOVER_PORT, value: {{ $p.handoverPort | int64 | toString | quote }} }
             - { name: AIDASH_ENDPOINT, value: {{ .Values.deployment.endpoint | default (printf "http://%s-backend.%s.svc:8080" .Release.Name .Release.Namespace) | quote }} }
+            {{- include "aidash.appApiKeyEnv" $ | nindent 12 }}
             {{- if $profile }}
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- end }}
@@ -174,6 +175,7 @@ spec:
       - { key: aidash-v2, operator: DoesNotExist }
       - { key: aidash-journal, operator: DoesNotExist }
       - { key: aidash-external-agent, operator: DoesNotExist }
+      - { key: aidash-app-pod, operator: DoesNotExist }
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -189,4 +191,40 @@ spec:
         {{- if ne ($p.handoverPort | int) ($p.podPort | int) }}
         - { protocol: TCP, port: {{ $p.handoverPort | int }} }
         {{- end }}
+{{- end }}
+{{- if .Values.execution.runner.appPods.image }}
+---
+# An App Pod answers only the Preview gateway and reaches only the Egress gateway,
+# which passes its requests on to the App API and nowhere else. Its program needs no
+# name server: the gateway is an address.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-app-pods
+  namespace: {{ include "aidash.sandboxNamespace" . | quote }}
+spec:
+  podSelector:
+    matchLabels: { aidash-app-pod: "true" }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    {{- if .Values.preview.enabled }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: {{ ternary "server" "preview" .Values.preview.inProcess }}
+      ports: [{ protocol: TCP, port: 8080 }]
+    {{- else }} []
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+          podSelector:
+            matchLabels: {{ include "aidash.egressSelector" . }}
+      ports: [{ protocol: TCP, port: {{ .Values.execution.egress.port | int }} }]
 {{- end }}

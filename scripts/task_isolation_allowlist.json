@@ -1451,12 +1451,28 @@
       "reason": "The answer is paid for even when the caller hangs up, so asking and charging run on a task root of their own that outlives the request (#1657)."
     },
     {
-      "path": "server/src/apps/execution/repositories/tools/script/completion.rs",
-      "site": "may_receive",
-      "kind": "tx-owner",
+      "path": "crates/aidash-integrations/src/preview/app.rs",
+      "site": "keep_pod_in_use",
+      "kind": "raw-spawn",
       "count": 1,
       "stage": "permanent",
-      "reason": "Checks the caller's current authority beside the completing transaction, admitted by native::beside (ADR 0220, #1657)."
+      "reason": "Periodic App Pod activity lease renewal aborted by `InFlightPodLease::drop`; calls `authority.app_touch`, which opens its own `run_root` (ADR 0234, #1658)."
+    },
+    {
+      "path": "crates/aidash-runtime/src/app_pods.rs",
+      "site": "output",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/tenant_apps/pod_runtime.rs",
+      "site": "run",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Idle wait between two App Pod sweeps racing the stop watch and a wake-up; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "enterprise/server/src/billing/store.rs",

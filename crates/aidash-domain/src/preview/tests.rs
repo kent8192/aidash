@@ -210,3 +210,38 @@ fn a_landing_path_stays_on_the_preview_origin() {
 		assert!(!landing_path_is_safe(next), "{next:?}");
 	}
 }
+
+#[test]
+fn app_preview_kind_and_csp_enforce_cdn_allowlist_and_fail_closed() {
+	assert_eq!(
+		PreviewKind::App {
+			placement_id: Uuid::nil()
+		}
+		.name(),
+		"app"
+	);
+	let allowlist = vec![
+		"cdn.jsdelivr.net".to_owned(),
+		"unpkg.com".to_owned(),
+		"https://evil.example; script-src *".to_owned(),
+	];
+	let csp = app_content_security_policy("https://dashboard.example", &allowlist);
+	assert!(csp.contains("script-src 'self' https://cdn.jsdelivr.net https://unpkg.com;"));
+	assert!(
+		csp.contains(
+			"style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com;"
+		)
+	);
+	assert!(csp.contains("connect-src 'self';"));
+	assert!(csp.contains("frame-ancestors https://dashboard.example;"));
+	assert!(csp.contains("base-uri 'self';"));
+	assert!(csp.contains("form-action 'self';"));
+	assert!(csp.contains("object-src 'none'"));
+	assert!(!csp.contains("evil.example"));
+	assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+
+	let closed = app_content_security_policy("https://dashboard.example/path", &[]);
+	assert!(closed.contains("script-src 'self';"));
+	assert!(closed.contains("style-src 'self' 'unsafe-inline';"));
+	assert!(closed.contains("frame-ancestors 'none';"));
+}

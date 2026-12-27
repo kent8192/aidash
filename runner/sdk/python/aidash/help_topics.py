@@ -19,6 +19,7 @@ Sub-namespaces:
 
 CLI:
   aidash data <tasks|runs|duties|decisions|spend> [--node NODE] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
+  aidash data tasks --coverage COMPLETE   every Task of the Tenant or a refusal (no --node, --filter or --sort)
   aidash data drive [--node NODE] [--version N] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
   aidash data <people|settings> [--node NODE] [--selection GQL]
   aidash data drive-content --path PATH [--node NODE] [--version N] [--out PATH]
@@ -53,6 +54,8 @@ Repeat a write with the same idempotency key and it happens once: the answer is 
 Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id.
 """,
     "events": """aidash events — Send, schedule, and cancel events (#1656, #1657)
+
+Effect: events:emit
 
 Python:
   aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None)
@@ -109,10 +112,10 @@ Declared Effect: notify
 There is no recipient parameter; notifications always go to the acting person's bell.
 
 Python:
-  aidash.notify(title, body, link=None)
+  aidash.notify(title, body, link=None, *, idempotency_key=None)
 
 CLI:
-  aidash notify --title TEXT --body TEXT [--link URL]
+  aidash notify --title TEXT --body TEXT [--link URL] [--idempotency-key KEY]
 """,
     "me": """aidash me — Inspect acting Tenant and subject
 
@@ -149,6 +152,7 @@ CLI:
   aidash:spend          Read spend and Budget usage in view
   aidash:settings       Read allowlisted viewer/Tenant/Node settings
   notify                Send notice to the acting person's bell
+  events:emit           Send, schedule, and cancel events
   external:<service>    Call an approved External service (disallowed in bundled apps)
   model:<name>          Call a named catalog-approved model via aidash.model.generate
   agent:<name|policy>   Run an approved Agent or Generation Policy (disallowed in bundled apps)
@@ -176,7 +180,7 @@ OVERVIEW = """aidash — Script SDK CLI and reference (#1657)
 Usage:
   aidash help [topic]
   aidash me
-  aidash notify --title TEXT --body TEXT [--link URL]
+  aidash notify --title TEXT --body TEXT [--link URL] [--idempotency-key KEY]
   aidash data records <query|get|versions|aggregate|insert|update|delete|restore|batch> ...
   aidash data <tasks|runs|drive|drive-content|people|duties|decisions|spend|settings> ...
   aidash events <send|send-later|cancel> ...

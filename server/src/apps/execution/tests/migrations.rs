@@ -162,6 +162,11 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -235,6 +240,11 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -348,6 +358,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
 	("execution", "0341_fold_verification_and_completion_reviews"),
+	("execution", "0342_app_previews"),
+	("execution", "0343_app_previews_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each

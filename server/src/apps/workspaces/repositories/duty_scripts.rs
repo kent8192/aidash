@@ -115,14 +115,17 @@ pub(crate) async fn save_versions(
 		)
 		.await?;
 	}
-	if let Some((watcher, every_seconds)) = definition.watcher_program()
-		&& before.and_then(Definition::watcher_program) != Some((watcher, every_seconds))
+	if let Some((program, watcher)) = definition.watcher_program()
+		&& before
+			.and_then(Definition::watcher_program)
+			.map(|(program, watcher)| (program, watcher.every_seconds))
+			!= Some((program, watcher.every_seconds))
 	{
 		insert_version(
 			tx,
 			tenant,
 			duty.id,
-			(Role::Watcher, watcher, Some(every_seconds)),
+			(Role::Watcher, program, Some(watcher.every_seconds)),
 			(author, now),
 		)
 		.await?;

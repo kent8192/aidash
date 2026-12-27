@@ -85,6 +85,8 @@ pub enum DeclaredEffect {
 	RecordsWrite,
 	Aidash(AidashDataKind),
 	Notify,
+	/// Send an event, now or later, and cancel one that waits (#1658 d45).
+	EventsEmit,
 	ExternalService(String),
 	Model(String),
 	Agent(String),
@@ -99,6 +101,7 @@ impl DeclaredEffect {
 			"records:read" => return Ok(Self::RecordsRead),
 			"records:write" => return Ok(Self::RecordsWrite),
 			"notify" => return Ok(Self::Notify),
+			"events:emit" => return Ok(Self::EventsEmit),
 			_ => {}
 		}
 		if let Some(kind) = raw.strip_prefix("aidash:") {
@@ -126,6 +129,7 @@ impl fmt::Display for DeclaredEffect {
 			Self::RecordsWrite => f.write_str("records:write"),
 			Self::Aidash(kind) => write!(f, "aidash:{}", kind.as_str()),
 			Self::Notify => f.write_str("notify"),
+			Self::EventsEmit => f.write_str("events:emit"),
 			Self::ExternalService(service) => write!(f, "external:{service}"),
 			Self::Model(model) => write!(f, "model:{model}"),
 			Self::Agent(agent) => write!(f, "agent:{agent}"),
@@ -188,6 +192,10 @@ impl DeclaredEffects {
 
 	pub fn allows_notify(&self) -> bool {
 		self.0.contains(&DeclaredEffect::Notify)
+	}
+
+	pub fn allows_events_emit(&self) -> bool {
+		self.0.contains(&DeclaredEffect::EventsEmit)
 	}
 
 	pub fn allows_external(&self, service: &str) -> bool {

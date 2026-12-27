@@ -4,6 +4,7 @@ pub mod agent_plugin;
 pub mod agent_result;
 pub mod app_api;
 pub mod approval_rules;
+pub mod apps;
 pub mod browser;
 pub mod budgets;
 pub mod capacity;

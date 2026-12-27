@@ -1,5 +1,6 @@
 //! Authorized use cases and the external capabilities they require.
 pub mod accounts;
+pub mod apps;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;

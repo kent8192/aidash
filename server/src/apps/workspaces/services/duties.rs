@@ -22,6 +22,7 @@ use aidash_application::duties::{self as app, DutyScope, Listing, Origin};
 use aidash_domain::{
 	approval_rules::{ApprovalMode, MODE_RESOURCE},
 	duties::{self, Claim, Definition, Duty, Halt, Patch, Tick, TickStatus},
+	nodes::NodeName,
 	policy::SubjectKind,
 	registry::{EntityRef, Search},
 	tenancy::TenantName,
@@ -414,6 +415,47 @@ impl DutyScope for Adapter<'_> {
 		Ok(self
 			.open_in(Uuid::new_v4(), &place, definition, None)
 			.await?)
+	}
+	async fn open_thread_in(
+		&mut self,
+		node: &NodeName,
+		definition: &Definition,
+	) -> aidash_application::Result<Uuid> {
+		let tenant = tenant(self.access);
+		let default_space = crate::apps::workspaces::repositories::scratch::default_space_id(
+			&mut **self.access.tx,
+			&tenant,
+			node.as_str(),
+		)
+		.await?;
+		// As a Thread a person starts there: they may use the Node and its space.
+		let mut services = NativeScratchServices {
+			policy: self.scratch_policy,
+		};
+		let mut scope = ScratchAdapter {
+			access: self.access,
+			services: &mut services,
+			person_override: None,
+		};
+		let scratch_space_id = aidash_application::scratch::select_for_thread(
+			&mut scope,
+			node,
+			Some(default_space),
+			self.now,
+		)
+		.await?;
+		let id = Uuid::new_v4();
+		let person = self.subject().to_owned();
+		let resource =
+			self.access
+				.resource("thread", id, json!({"owner": person, "thread_id": id}));
+		self.access.require(&resource, "thread.create").await?;
+		let place = ThreadPlace {
+			node: node.as_str().to_owned(),
+			scratch_space_id,
+			deleted_at: None,
+		};
+		Ok(self.open_in(id, &place, definition, None).await?)
 	}
 	async fn require_scratch_space(&mut self, duty: &Duty) -> aidash_application::Result<()> {
 		// The Duty already names this space, so a space that is gone, or that

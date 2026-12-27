@@ -146,6 +146,12 @@ async fn admit_install(
 			"a Duty template is installed as a Duty, from a Thread".into(),
 		));
 	}
+	// An app is taken in as an app version for approval (#1658 d35).
+	if source.kind == aidash_domain::apps::REGISTRY_KIND {
+		return Err(Error::Invalid(
+			"an app is taken in as a Tenant App, not installed as a definition".into(),
+		));
+	}
 	scope
 		.require(
 			&scope.registry_resource(
