@@ -125,6 +125,7 @@ impl MutationScope for Scope {
 			id,
 			title,
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: revision + 1,
 			created_at: self.task.created_at,
 		})

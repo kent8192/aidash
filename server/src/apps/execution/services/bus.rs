@@ -40,10 +40,11 @@ impl EventBus {
 							group.spawn(child, async move {
 								publisher_bus.publisher(publisher_f).await
 							});
-							group.spawn(
-								child,
-								async move { consumer_bus.consumer(consumer_f).await },
-							);
+							group.spawn_root(child, move |outside| {
+								Box::pin(crate::database::disposal::run_owner(async move {
+									consumer_bus.consumer(outside, consumer_f).await
+								}))
+							});
 							let outcome = group.join_first().await;
 							outcome.apply_refusal_note();
 							outcome.value
@@ -112,11 +113,15 @@ impl EventBus {
 			tokio::time::sleep(delay).await;
 		}
 	}
-	pub async fn consumer(&self, f: Federation) -> Result<()> {
+	pub async fn consumer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: Federation,
+	) -> Result<()> {
 		let inbox = crate::bootstrap::event_inbox(&f.store)?;
 		let mut subscription = self.transport.subscribe().await?;
 		loop {
-			aidash_application::events::receive(&inbox, &mut subscription, &f).await?;
+			aidash_application::events::receive(outside, &inbox, &mut subscription, &f).await?;
 		}
 	}
 }

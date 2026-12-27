@@ -1,7 +1,7 @@
 //! Read-only projections of Journal state and current dispatch/Run observations (ADR 0231).
 use super::{
-	DispatchAdmission, ProfileHoldRecord, QueueItemRecord, QueueItemStatus, SharedOutageHold,
-	SignInHold, WorkQueueState,
+	DispatchAdmission, InterventionHold, ProfileHoldRecord, QueueItemRecord, QueueItemStatus,
+	SharedOutageHold, SignInHold, WorkQueueState,
 	execution::{ItemExecution, ItemParticipant, ItemParticipantStatus, ItemPhase},
 };
 use crate::{
@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub enum QueueAdmissionWait {
 	QueueClosed,
 	CircuitBreakerOpen,
+	InterventionHold(InterventionHold),
 	SignInHold(SignInHold),
 	OutageHold(SharedOutageHold),
 	BudgetRefused,
@@ -46,6 +47,9 @@ impl WorkQueueState {
 		}
 		if self.circuit_breaker.hold.is_some() {
 			return Err(CircuitBreakerOpen);
+		}
+		if self.intervention_hold.held {
+			return Err(InterventionHold(self.intervention_hold.clone()));
 		}
 		if let Some(hold) = &self.sign_in_hold {
 			return Err(SignInHold(hold.clone()));
@@ -284,13 +288,18 @@ impl WorkQueueState {
 		let generation = exec.map_or(0, |e| e.judge_generation);
 		if item.judgment_hold {
 			return Suspended(Wait::JudgmentHold {
-				cause: exec.and_then(ItemExecution::hold_cause),
+				cause: exec
+					.and_then(ItemExecution::hold_cause)
+					.or(item.judgment_hold_cause),
 				judge_until: exec.and_then(|e| e.judge_until),
 				generation,
 			});
 		}
 		if item.awaiting_correction {
 			return Suspended(Wait::AwaitingCorrection);
+		}
+		if item.slot_parked && !item.resume_authorized {
+			return Suspended(Wait::AwaitingRecovery);
 		}
 		let admission_activity = || {
 			if item.status == Pending
@@ -326,7 +335,7 @@ impl WorkQueueState {
 			}),
 			ItemPhase::WaitingForCorrection => Suspended(Wait::AwaitingCorrection),
 			ItemPhase::JudgmentHold => Suspended(Wait::JudgmentHold {
-				cause: exec.hold_cause(),
+				cause: exec.hold_cause().or(item.judgment_hold_cause),
 				judge_until: exec.judge_until,
 				generation,
 			}),

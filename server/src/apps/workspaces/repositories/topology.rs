@@ -21,6 +21,9 @@ use uuid::Uuid;
 pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub outcome_summary: Option<aidash_domain::threads::kanban::CardOutcomeSummary>,
+	pub can_update: bool,
 	#[schemars(required)]
 	pub card_number: Option<i64>,
 	pub from_another_node: bool,
@@ -41,9 +44,15 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 	)
 	.fetch_one(&mut **access.tx)
 	.await?;
+	let card_number = row.try_get("card_number")?;
+	let outcome_summary = super::outcome::detail(access, snapshot.thread.id, card_number).await?;
 	Ok(ThreadDetail {
+		can_update: access
+			.allowed_shown(snapshot.thread.id, "thread.update")
+			.await?,
+		outcome_summary,
 		snapshot,
-		card_number: row.try_get("card_number")?,
+		card_number,
 		from_another_node: row.try_get("from_another_node")?,
 		conducted: row.try_get("conducted")?,
 	})
@@ -262,7 +271,15 @@ async fn state(access: &mut Access, run: Option<&RunMetadata>) -> Result<State> 
 					.expr(
 						Expr::col("pending_human_request_id")
 							.is_not_null()
-							.or(super::kanban::approval_wait()),
+							.or(super::kanban::approval_wait())
+							.or(Expr::exists(
+								Query::select()
+									.expr(Expr::value(1))
+									.from("execution_completion_reviews")
+									.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+									.and_where(Expr::col("status").is_in(super::outcome::OPEN))
+									.to_owned(),
+							)),
 					)
 					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("id").eq(Expr::value(run.id)))
@@ -1125,11 +1142,13 @@ mod tests {
 			})
 			.await;
 
-		let first = env
-			.store
-			.committed_event(&env.tenancy, first)
-			.await
-			.unwrap();
+		let first = crate::database::test_root(async |outside| {
+			env.store
+				.committed_event(outside, &env.tenancy, first)
+				.await
+		})
+		.await
+		.unwrap();
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
 			.await

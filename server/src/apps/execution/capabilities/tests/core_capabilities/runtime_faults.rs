@@ -1,4 +1,5 @@
 use super::*;
+use aidash_server::database::test_root;
 #[rstest::rstest]
 #[tokio::test]
 async fn sandbox_cpu_and_memory_limits_are_enforced_under_load(
@@ -75,11 +76,13 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 			.expect("runner profile");
 	let journal = runner.journal.as_ref().expect("runner journal");
 	let space = c.runtime_space.expect("runtime space");
-	let placements =
+	let placements = test_root(async |outside| {
 		c.f.store
-			.placements(Some(space), Some(run.id), None)
+			.placements(outside, Some(space), Some(run.id), None)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let [placement] = placements.as_slice() else {
 		panic!("the Run must have exactly one assigned Task Pod");
 	};
@@ -145,9 +148,9 @@ async fn idle_heap_is_physically_stopped_without_deleting_saved_files(
 				.is_some_and(|pods| pods.iter().any(|pod| pod.as_str() == Some(pod_uid)))
 			{
 				let current =
-					c.f.store
-						.placements(Some(space), Some(run.id), None)
-						.await
+					test_root(async |outside| c.f.store
+						.placements(outside, Some(space), Some(run.id), None)
+						.await).await
 						.unwrap();
 				if current.iter().any(|pod| {
 					pod.fence.pod_id == placement.fence.pod_id

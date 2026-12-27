@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, DatabaseFuture, database},
@@ -68,14 +69,20 @@ async fn setup_store_and_users(
 		.replace(tenant, 0, bundle, "fixture")
 		.await
 		.unwrap();
-	let alice_cred = authorization
-		.issue_credential(tenant, "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	let bob_cred = authorization
-		.issue_credential(tenant, "bob", 3600, "fixture")
-		.await
-		.unwrap();
+	let alice_cred = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob_cred = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, tenant, "bob", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = SubjectIdentity {
 		http_session: None,
 		credential_id: alice_cred.credential.id,
@@ -123,6 +130,7 @@ async fn create_card(
 				title,
 				scratch_space_id,
 				created_by: owner,
+				completion_review: None,
 			},
 		)
 		.await
@@ -288,6 +296,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		current_concurrency: 1,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -394,6 +403,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		current_concurrency: 2,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -737,6 +747,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 		current_concurrency: 1,
 		max_concurrency: Some(1),
 		circuit_broken: true,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -745,6 +756,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			reason: "quota window exhausted".into(),
 			reset_at: None,
 			metered_fallback_forbidden: true,
+			generation: 1,
 		}),
 		profile_holds: Vec::new(),
 		items: vec![ManifestEntry {
@@ -1021,6 +1033,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		current_concurrency: 1,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -1088,6 +1101,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -1388,6 +1402,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,
@@ -2028,6 +2043,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		current_concurrency: 0,
 		max_concurrency: Some(2),
 		circuit_broken: false,
+		intervention_hold: None,
 		breaker_hold: None,
 		pilot: None,
 		sign_in_hold: None,

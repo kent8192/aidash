@@ -1,3 +1,7 @@
+import { useQuery } from "@tanstack/react-query";
+import { threadGet } from "../generated/aidash";
+import { CardOutcome } from "../collaboration/card-outcome";
+import { ReviewActions } from "../collaboration/completion-review";
 import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import {
@@ -6,7 +10,10 @@ import {
   PopoverTrigger,
 } from "../components/ui/popover";
 import type { HumanRequest } from "../types";
-import type { ApprovalCard } from "../generated/models";
+import type {
+  ApprovalCard,
+  PendingCompletionReview,
+} from "../generated/models";
 import { ApprovalCardView } from "../capabilities/approvals";
 import { Badge, useI18n } from "../ui";
 import { shellCopy } from "./copy";
@@ -23,11 +30,13 @@ export type PendingDecision = {
 export type ApprovalInbox = {
   pending?: ApprovalCard[];
   grants?: ApprovalCard[];
+  reviews?: PendingCompletionReview[];
+  threadByRun?: ReadonlyMap<string, string>;
 };
 
 /**
  * Global queue of everything awaiting the signed-in person: human requests,
- * capability approvals they are asked to decide, and the Run grants they gave
+ * Completion Reviews, capability approvals, and the Run grants they gave
  * and may revoke. Hidden while empty.
  */
 export function DecisionQueue({
@@ -50,14 +59,15 @@ export function DecisionQueue({
   onOpenChange: (open: boolean) => void;
   select: (decision: PendingDecision) => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const copy = shellCopy[locale];
   const ja = locale === "ja-JP";
   // Ages are measured when the queue opens, keeping render pure.
   const [openedAt, setOpenedAt] = useState(0);
   const approvals = inbox.pending ?? [];
   const grants = inbox.grants ?? [];
-  const waiting = decisions.length + approvals.length;
+  const reviews = inbox.reviews ?? [];
+  const waiting = decisions.length + approvals.length + reviews.length;
   if (waiting === 0 && grants.length === 0 && !humanMore.available) return null;
   return (
     <Popover
@@ -122,6 +132,7 @@ export function DecisionQueue({
                     className="size-3.5 text-faint group-hover:text-foreground"
                   />
                 </button>
+                <DecisionOutcome threadId={decision.request.thread_id} />
               </li>
             );
           })}
@@ -143,6 +154,27 @@ export function DecisionQueue({
               : "Unable to load more requests."}
           </p>
         )}
+        {reviews.map((item) => {
+          const review = item.outcome_summary.completion_review;
+          return (
+            <section
+              key={item.review_id}
+              className="grid gap-2 border-t border-border p-2 text-sm"
+            >
+              <h3 className="break-words font-medium">
+                {t("completionReview")} · {item.node} / {item.title}
+              </h3>
+              <CardOutcome outcome={item.outcome_summary} />
+              {review && review.review_id === item.review_id && (
+                <ReviewActions
+                  key={review.status}
+                  review={review}
+                  threadId={item.thread_id}
+                />
+              )}
+            </section>
+          );
+        })}
         {approvals.length > 0 && (
           <section
             aria-label={ja ? "あなたの承認待ち" : "Approvals awaiting you"}
@@ -152,7 +184,12 @@ export function DecisionQueue({
               {ja ? "あなたの承認待ち" : "Approvals awaiting you"}
             </h3>
             {approvals.map((item) => (
-              <ApprovalCardView key={item.id} item={item} />
+              <div key={item.id}>
+                <ApprovalCardView item={item} />
+                <DecisionOutcome
+                  threadId={inbox.threadByRun?.get(item.run_id)}
+                />
+              </div>
             ))}
           </section>
         )}
@@ -165,11 +202,49 @@ export function DecisionQueue({
               {ja ? "あなたが出した Run grant" : "Run grants you gave"}
             </h3>
             {grants.map((item) => (
-              <ApprovalCardView key={item.id} item={item} />
+              <div key={item.id}>
+                <ApprovalCardView item={item} />
+                <DecisionOutcome
+                  threadId={inbox.threadByRun?.get(item.run_id)}
+                />
+              </div>
             ))}
           </section>
         )}
       </PopoverContent>
     </Popover>
+  );
+}
+
+// The viewer may decide an approval without being able to read its Thread.
+// Fetch a summary only when requested and never retain it after a denied read.
+function DecisionOutcome({ threadId }: { threadId?: string }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const query = useQuery({
+    queryKey: ["thread", threadId],
+    queryFn: ({ signal }) => threadGet(threadId ?? "", undefined, { signal }),
+    enabled: expanded && !!threadId,
+    retry: false,
+  });
+  if (!threadId) return null;
+  const outcome = query.isError ? null : query.data?.outcome_summary;
+  return (
+    <details
+      className="px-2 pb-2 text-xs"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer text-muted-foreground">
+        {t("outcomeSummary")}
+      </summary>
+      {expanded &&
+        (query.isPending ? (
+          t("loading")
+        ) : outcome ? (
+          <CardOutcome outcome={outcome} />
+        ) : (
+          t("outcomeUnavailable")
+        ))}
+    </details>
   );
 }

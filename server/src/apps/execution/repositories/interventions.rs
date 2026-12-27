@@ -487,6 +487,16 @@ pub(crate) async fn verify_wait_backing(
 		return Ok(());
 	};
 	match &wait.resolver(false) {
+		WaitResolver::CompletionReview { review_id } if local => {
+			if super::completion_reviews::read(tx, *review_id)
+				.await?
+				.run_id != run
+			{
+				return Err(Error::Conflict(
+					"Completion Review belongs to a different Run".into(),
+				));
+			}
+		}
 		WaitResolver::HumanRequest {
 			request_id,
 			human: HumanWaitKind::Question | HumanWaitKind::Reconciliation,

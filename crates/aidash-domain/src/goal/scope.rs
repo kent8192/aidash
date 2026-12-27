@@ -355,6 +355,7 @@ mod tests {
 			scaling: Some(QueueScaling::default()),
 			completion_criteria: criteria.into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "parallel work".into(),
 		}
 	}

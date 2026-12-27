@@ -167,7 +167,8 @@ A refusal is a `403` with a JSON body:
 ```
 
 `error` is one of `external_service_not_available` (the service is not on the
-Scratch Space, or does not exist), `external_service_not_approved` (no Catalog
+Scratch Space, or does not exist), `external_service_not_declared` (the Script
+tool that asked does not declare `external:<service>`), `external_service_not_approved` (no Catalog
 Approval covers it on the Node), `external_service_approval_limited` (the only
 approvals are limited to certain subjects or Agents) or
 `external_service_method_forbidden` (the service does not allow the method).

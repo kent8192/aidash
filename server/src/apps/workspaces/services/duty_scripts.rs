@@ -1,7 +1,9 @@
 //! Router and Watcher scripts of a Duty (#1011, ADR 0142). A script runs as a
 //! Run of the Duty's Agent for its Requester, so Egress, External services,
 //! approvals, cancel and purge apply as for any Run, but the harness makes the
-//! script's tool calls itself and no model is asked. Here a Duty starts those
+//! script's tool calls itself and no model is asked. A Duty may name a
+//! registered Script tool version instead, whose call is recorded like any other
+//! (#1657 d3). Here a Duty starts those
 //! Tasks, and the scheduler pass applies what they decided or found once they
 //! end: a Router's action for its event, a Watcher's events delivered like a
 //! webhook's.
@@ -20,24 +22,25 @@ use aidash_domain::{
 	duties::{
 		Duty, Halt, Tick, TickStatus,
 		events::{self, DutyEvent, EventOutcome, EventSource, TriggerKind},
-		scripts::{self, Invocation, Role, RouterAction, Script},
+		scripts::{self, Program, Role, RouterAction},
 	},
 };
 use chrono::{DateTime, Duration, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Script Tasks settled and Watchers run per pass; the rest wait for the next.
 const BATCH: u64 = 32;
 
 /// Opens a Card for the script as the lease's person. Records the invocation
-/// against the Entry Point Task and returns that Task's ID.
+/// against the Entry Point Task and returns that Task's ID. `input` reaches an
+/// inline script on stdin and a Script tool as its input.
 async fn start_script(
 	f: &Federation,
 	lease: &mut Lease<'_>,
 	duty: &Duty,
 	(role, event): (Role, Option<Uuid>),
-	invocation: &Invocation,
+	(program, input): (Program<'_>, Option<Value>),
 	now: DateTime<Utc>,
 ) -> Result<Uuid> {
 	let (title, description) = match role {
@@ -70,6 +73,22 @@ async fn start_script(
 		.handoff_task
 		.ok_or_else(|| Error::Conflict("Duty script has no Entry Point Task".into()))?;
 	let tenant = lease.access_mut().identity.tenant.clone();
+	let stdin = match program {
+		Program::Inline(_) => Some(input.map(|input| input.to_string()).unwrap_or_default()),
+		Program::Tool(tool) => {
+			let node = duty_repository::thread_node(lease.tx(), &tenant, duty.thread_id).await?;
+			crate::apps::registry::services::script_calls::start_for_duty(
+				f,
+				lease.access_mut(),
+				&aidash_domain::nodes::NodeName::parse(&node)?,
+				(duty.id, task),
+				&scripts::script_tool(tool)?,
+				&input.unwrap_or_else(|| json!({})),
+			)
+			.await?;
+			None
+		}
+	};
 	repository::insert_run(
 		lease.tx(),
 		&tenant,
@@ -78,7 +97,8 @@ async fn start_script(
 			duty: duty.id,
 			role,
 			event,
-			invocation,
+			program,
+			stdin,
 			now,
 		},
 	)
@@ -88,29 +108,24 @@ async fn start_script(
 
 /// Starts the Duty's Router on one event, which the caller records as
 /// `routing`. The Router reads the event, its trigger and the Duty's open
-/// Tasks on stdin.
+/// Tasks.
 pub(crate) async fn route(
 	f: &Federation,
 	lease: &mut Lease<'_>,
 	duty: &Duty,
-	router: &Script,
+	router: Program<'_>,
 	(kind, event): (&TriggerKind, &DutyEvent),
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let tenant = lease.access_mut().identity.tenant.clone();
 	let open = repository::open_tasks(lease.tx(), &tenant, duty.id).await?;
-	let stdin = scripts::router_stdin(&event.payload, (event.trigger_id, kind.as_str()), &open)?;
-	let invocation = Invocation {
-		language: router.language,
-		source: router.source.clone(),
-		stdin,
-	};
+	let input = scripts::router_input(&event.payload, (event.trigger_id, kind.as_str()), &open);
 	start_script(
 		f,
 		lease,
 		duty,
 		(Role::Router, Some(event.id)),
-		&invocation,
+		(router, Some(input)),
 		now,
 	)
 	.await?;
@@ -127,11 +142,16 @@ fn requester(tenant: &str, duty: &Duty) -> SubjectIdentity {
 	}
 }
 
-async fn load(f: &Federation, tenant: &str, id: Uuid) -> Result<Option<Duty>> {
+async fn load(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<Duty>> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	f.store
 		.pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			duty_repository::load(&mut **tx, tenant, id, false).await
 		})
 		.await
@@ -145,7 +165,7 @@ pub(crate) async fn run_watchers(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-	let due = match repository::due_watchers(&f.store.pool, now, BATCH).await {
+	let due = match repository::due_watchers(outside, &f.store.pool, now, BATCH).await {
 		Ok(due) => due,
 		Err(error) => {
 			tracing::warn!(%error, "due Watchers could not be read");
@@ -184,7 +204,7 @@ async fn watch(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<Uuid>> {
-	let Some(duty) = load(f, tenant, id).await? else {
+	let Some(duty) = load(outside, f, tenant, id).await? else {
 		return Ok(None);
 	};
 	let mut authorized = false;
@@ -198,30 +218,25 @@ async fn watch(
 			let Some(duty) = repository::claim_watcher(lease.tx(), tenant, id, now).await? else {
 				return Ok(None);
 			};
-			let Some(watcher) = duty.definition.watcher.clone() else {
+			let Some((watcher, every_seconds)) = duty.definition.watcher_program() else {
 				return Ok(None);
 			};
 			repository::advance_watcher(
 				lease.tx(),
 				tenant,
 				duty.id,
-				Some(now + Duration::seconds(watcher.every_seconds)),
+				Some(now + Duration::seconds(every_seconds)),
 			)
 			.await?;
 			if repository::watching(lease.tx(), tenant, duty.id).await? {
 				return Ok(None);
 			}
-			let invocation = Invocation {
-				language: watcher.script.language,
-				source: watcher.script.source,
-				stdin: String::new(),
-			};
 			start_script(
 				f,
 				&mut lease,
 				&duty,
 				(Role::Watcher, None),
-				&invocation,
+				(watcher, None),
 				now,
 			)
 			.await
@@ -257,14 +272,14 @@ async fn watcher_failed(
 			let Some(duty) = duty_repository::load(tx, tenant, id, true).await? else {
 				return Ok(());
 			};
-			let Some(watcher) = &duty.definition.watcher else {
+			let Some((_, every_seconds)) = duty.definition.watcher_program() else {
 				return Ok(());
 			};
 			repository::advance_watcher(
 				tx,
 				tenant,
 				id,
-				Some(now + Duration::seconds(watcher.every_seconds)),
+				Some(now + Duration::seconds(every_seconds)),
 			)
 			.await?;
 			let event = script_event(
@@ -356,7 +371,7 @@ pub(crate) async fn settle_all(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<usize> {
-	let ended = match repository::ended(&f.store.pool, BATCH).await {
+	let ended = match repository::ended(outside, &f.store.pool, BATCH).await {
 		Ok(ended) => ended,
 		Err(error) => {
 			tracing::warn!(%error, "ended Duty scripts could not be read");
@@ -385,7 +400,7 @@ async fn settle(
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let tenant = script.tenant.as_str();
-	let Some(duty) = load(f, tenant, script.duty).await? else {
+	let Some(duty) = load(outside, f, tenant, script.duty).await? else {
 		return Ok(false);
 	};
 	let mut authorized = false;

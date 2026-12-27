@@ -210,6 +210,20 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	for status in [400, 403, 404, 409] {
 		contracts.empty(document, views::management::setting_answer, status)?;
 	}
+	let review = views::management::decide_completion_review;
+	contracts.request::<_, aidash_domain::threads::kanban::CompletionReviewDecisionRequest>(
+		document, review,
+	)?;
+	contracts.response::<_, aidash_domain::threads::kanban::CardCompletionReview>(
+		document,
+		review,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, review, &["Uuid"])?;
+	for status in [400, 403, 409] {
+		contracts.empty(document, review, status)?;
+	}
 	contracts.request::<_, Value>(document, views::management::human_answer)?;
 	contracts.path(document, views::management::human_answer, &["Uuid"])?;
 	contracts.response::<_, EventPage>(

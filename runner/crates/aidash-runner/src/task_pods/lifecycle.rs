@@ -34,7 +34,7 @@ impl Controller {
 		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
 
 		let _lock = self.execution_lock.lock().await;
-		still_granted(lease_expires_at)?;
+		still_granted(&p, lease_expires_at)?;
 		body["placement"] = self.mountable(&p, &volume).await?;
 		self.renew_lease(&p, lease_expires_at.unsigned_abs())
 			.await?;
@@ -64,7 +64,7 @@ impl Controller {
 		// A generation has one Pod. A late resend must not start a second one.
 		if pod.is_none() && (self.stop_recorded(p)? || !self.space_record(p)?["pod_uid"].is_null())
 		{
-			return Err(stale());
+			return Err(stale_placement(p, "generation_ended"));
 		}
 		if pod.is_none() {
 			// A copy that still reads the volume would mix in what this Pod writes.

@@ -901,6 +901,7 @@ pub(in super::super) async fn migrate_item(
 			aidash_domain::topology::journal::AdmissionPolicy {
 				conductor_requests: true,
 				image_hold_recovery: f.store.image_hold_recovery_enabled(),
+				journal_outer_edges: f.store.journal_outer_edges_enabled(),
 			},
 		)
 		.await?;
