@@ -39,9 +39,9 @@ pub(crate) async fn decision(
 				.ok_or_else(|| Error::Internal("missing reviewer feedback".into()))?,
 		},
 		"retired" => Decision::ChangesRequested {
-			feedback: row
-				.detail
-				.unwrap_or_else(|| "Completion Review was superseded; re-evaluate before completing.".into()),
+			feedback: row.detail.unwrap_or_else(|| {
+				"Completion Review was superseded; re-evaluate before completing.".into()
+			}),
 		},
 		_ => Decision::Pending,
 	})
@@ -519,7 +519,9 @@ impl Gate<'_> {
 			);
 		}
 		if let (Some(policy), Some((row, replay_key))) = (
-			self.policy.as_ref().filter(|_| failure.is_none() && !replayed_pass),
+			self.policy
+				.as_ref()
+				.filter(|_| failure.is_none() && !replayed_pass),
 			attempt.as_mut(),
 		) {
 			let verification_id = row.id;
@@ -661,7 +663,9 @@ impl Gate<'_> {
 		let retry_lower = if candidate.parent_task.is_some()
 			&& candidate.folded.is_some()
 			&& failure.is_some()
-			&& attempt.as_ref().is_some_and(|(row, _)| row.attempt_count < 3)
+			&& attempt
+				.as_ref()
+				.is_some_and(|(row, _)| row.attempt_count < 3)
 		{
 			let version = draft.version(target)?;
 			let stage = draft

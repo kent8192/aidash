@@ -104,7 +104,10 @@ pub(super) async fn verify(
 				command_exit_code: Some(failure.exit_code),
 				verdict: None,
 				detail: failure.diagnostic,
-				public_summary: format!("Verification command exited with code {}", failure.exit_code),
+				public_summary: format!(
+					"Verification command exited with code {}",
+					failure.exit_code
+				),
 			});
 		}
 		Some(true)

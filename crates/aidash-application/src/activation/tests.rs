@@ -2111,9 +2111,14 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None, rewound.then_some(now))
-		.await
-		.unwrap();
+	let batch = discover(
+		&mut scope,
+		repository.node_id(),
+		None,
+		rewound.then_some(now),
+	)
+	.await
+	.unwrap();
 	assert!(batch.candidates.is_empty());
 	// Bounded lookahead reads at most 1 + DISCOVERY_LOOKAHEAD_PAGES = 2 full nonproductive pages.
 	assert_eq!(scope.calls, 1 + DISCOVERY_LOOKAHEAD_PAGES);

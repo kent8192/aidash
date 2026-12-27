@@ -413,9 +413,7 @@ async fn verification(
 			None => "Integration judge did not pass".into(),
 		}),
 		Some("merge_conflict") => Some("Parent merge conflict detected".into()),
-		Some("unknown_dispatch") => {
-			Some("Verification outcome is awaiting reconciliation".into())
-		}
+		Some("unknown_dispatch") => Some("Verification outcome is awaiting reconciliation".into()),
 		Some("infrastructure") => Some("Verification infrastructure unavailable".into()),
 		_ => (record.detail.is_some() && record.status != "passed")
 			.then(|| "Verification failed".into()),
@@ -655,23 +653,22 @@ async fn spend(
 			let can_read_node = match node_allowed.get(&run_charge.node) {
 				Some(&allowed) => allowed,
 				None => {
-					let allowed = if nodes.contains(&run_charge.node) {
-						true
-					} else {
-						let name = NodeName::parse(&run_charge.node)?;
-						match access.node_resource(&name).await {
-							Ok(resource) => {
-								access
+					let allowed =
+						if nodes.contains(&run_charge.node) {
+							true
+						} else {
+							let name = NodeName::parse(&run_charge.node)?;
+							match access.node_resource(&name).await {
+								Ok(resource) => access
 									.decide_hint(
 										&resource,
 										aidash_domain::identity::tenant_administration::NODE_READ,
 									)
-									.await?
+									.await?,
+								Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => false,
+								Err(error) => return Err(error),
 							}
-							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => false,
-							Err(error) => return Err(error),
-						}
-					};
+						};
 					node_allowed.insert(run_charge.node.clone(), allowed);
 					allowed
 				}

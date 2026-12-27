@@ -554,9 +554,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 									thread.scratch_space_id,
 								)
 								.await?;
-								let review_required = thread.completion_review.unwrap_or(
-									space.is_some_and(|s| s.settings.completion_review),
-								);
+								let review_required = thread
+									.completion_review
+									.unwrap_or(space.is_some_and(|s| s.settings.completion_review));
 								if review_required {
 									let approved =
 										crate::apps::execution::models::CompletionReviewRecord::objects()
