@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use futures_util::FutureExt;
 #[path = "../../execution/tests/support/catalog_wait.rs"]
 mod catalog_wait;
@@ -46,7 +47,11 @@ async fn policy(f: &Federation, tenant: &str, revision: i64, mut value: Value) {
 		common::tenant_root(f, tenant).await;
 		0
 	} else {
-		let current = authorization.snapshot(tenant).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, tenant).await
+		})
+		.await
+		.unwrap();
 		let existing = serde_json::to_value(&current.bundle).unwrap();
 		for (name, subject) in existing["subjects"].as_object().unwrap() {
 			if subject["kind"] == "agent" && value["subjects"].get(name).is_none() {
@@ -67,10 +72,13 @@ async fn policy(f: &Federation, tenant: &str, revision: i64, mut value: Value) {
 }
 async fn token(f: &Federation, tenant: &str, kind: &str) -> String {
 	policy(f, tenant, 0, bundle(tenant, kind)).await;
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential(tenant, "viewer", 3600, "deployment_administrator")
+	test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token
@@ -83,16 +91,27 @@ fn trace_errors() {
 }
 async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 	let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	if f.registry
-		.get(&name, &entry.id, &entry.version)
-		.await
-		.is_err()
+	if aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, &entry.id, &entry.version)
+			.await
+	})
+	.await
+	.is_err()
 	{
 		for source in ["a", "b", "c"] {
 			let source = aidash_domain::tenancy::TenantName::new(source).unwrap();
-			if let Ok(mut copy) = f.registry.get(&source, &entry.id, &entry.version).await {
+			if let Ok(mut copy) = aidash_server::database::test_root(async |outside| {
+				f.registry
+					.get(outside, &source, &entry.id, &entry.version)
+					.await
+			})
+			.await
+			{
 				copy.binding_normalization = None;
-				f.registry.register(&name, copy).await.unwrap();
+				test_root(async |outside| f.registry.register(outside, &name, copy).await)
+					.await
+					.unwrap();
 				break;
 			}
 		}
@@ -145,10 +164,13 @@ async fn activate(
 	catalog: i64,
 	enabled: bool,
 ) -> (u16, Value) {
-	let approver = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential(tenant, "viewer", 3600, "deployment_administrator")
+	let approver = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -177,20 +199,28 @@ async fn tenant_publication_pending_installation_and_revisions(
 	let a = token(&f, "a", kind).await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("source-a"),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("source-b"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("source-a"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("source-b"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("source-a")).await;
 	approve(&f, "b", &reference("source-b")).await;
 	let pa = publish(&app, &a, "source-a").await;
@@ -346,15 +376,18 @@ async fn tenant_publication_pending_installation_and_revisions(
 		changed
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap()
-			.config["transport"]["endpoint"],
+			.await)
+		.await
+		.unwrap()
+		.config["transport"]["endpoint"],
 		"https://tools.example/original"
 	);
 	let current = app.get_as(&a, "/api/registry").await;
@@ -446,10 +479,19 @@ async fn node_resources_do_not_acquire_subject_credentials(
 	// A Deployment Administrator holds no Tenant credential authority (#484):
 	// the host-side issuance refuses a Node name as a credential subject too.
 	let node = common::default_node(&f.store, "a").await;
-	let refused = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", node.node.as_str(), 3600, "deployment_administrator")
+	let refused = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(
+			outside,
+			"a",
+			node.node.as_str(),
+			3600,
+			"deployment_administrator",
+		)
+		.await
+	})
 	.await
 	.err()
 	.map(|error| error.to_string());
@@ -478,21 +520,29 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Visible agent"},"description":{"en":"Public summary"},"config":{"model":reference("hidden-model"),"instructions":"hello","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("hidden-model")).await;
 	approve(&f, "a", &reference("agent")).await;
 	let package = publish(&app, &a, "agent").await;
@@ -532,15 +582,18 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 		json!([])
 	);
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("b").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	approve(&f, "b", &reference("hidden-model")).await;
 	let mut wrong = input.clone();
@@ -587,13 +640,17 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("paged-source"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("paged-source"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("paged-source")).await;
 	let published = publish(&app, &a, "paged-source").await;
 	let source_key = published["key"].as_str().unwrap();
@@ -700,13 +757,17 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("original"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("original"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("original")).await;
 	let original = publish(&app, &a, "original").await;
 	let key = original["key"].as_str().unwrap();
@@ -946,13 +1007,17 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("racing"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("racing"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("racing")).await;
 	let package = publish(&app, &a, "racing").await;
 	let key = package["key"].as_str().unwrap();
@@ -1150,13 +1215,17 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("revocation"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("revocation"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("revocation")).await;
 	let package = publish(&app, &a, "revocation").await;
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
@@ -1201,19 +1270,21 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let denied = blocked.await.unwrap();
 	assert!(matches!(denied.0, 401 | 403), "{denied:?}");
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	assert!(
-		!f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		!test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -1245,21 +1316,29 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Original instructions","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("agent")).await;
 	approve(&f, "a", &reference("model")).await;
 	let package = publish(&app, &a, "agent").await;
@@ -1301,7 +1380,12 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		)
 		.await;
 	assert_eq!(claimed.0, 200, "{claimed:?}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.agent_id, old_ref.id);
 	let installed_id = original.1["installation"]["id"].as_str().unwrap();
 	let changed=app.post_as(&a, &format!("/api/marketplace/installations/{installed_id}"), json!({"expected_revision":1,"config":{"instructions":"Replacement instructions"},"idempotency_key":Uuid::new_v4()})).await;
@@ -1391,19 +1475,28 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		200
 	);
 	assert_eq!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().agent_id,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.agent_id,
 		old_ref.id
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&old_ref.id,
 				&old_ref.version
 			)
-			.await
-			.unwrap()
-			.config["instructions"],
+			.await)
+		.await
+		.unwrap()
+		.config["instructions"],
 		"Original instructions"
 	);
 	// A fresh harness resumes from durable rows, not a current active alias.
@@ -1416,12 +1509,14 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.unwrap()
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	assert_eq!(
@@ -1439,23 +1534,31 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 			.await
 			.unwrap()
 		);
-		if f.store.run(&TEST_FIXTURE, run.id).await.unwrap().control
-			== aidash_server::domain::RunControl::Paused
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.control == aidash_server::domain::RunControl::Paused
 		{
 			break;
 		}
 	}
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control, aidash_server::domain::RunControl::Paused);
 	assert_eq!(paused.agent_id, old_ref.id);
-	let active = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|current| current.agent_id == new_ref.id)
-		.unwrap();
+	let active = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|current| current.agent_id == new_ref.id)
+	.unwrap();
 	assert_eq!(active.control, aidash_server::domain::RunControl::Active);
 	common::cleanup(f, &url, &schema).await;
 }
@@ -1474,13 +1577,17 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "agent").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("policy-source"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("policy-source"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("policy-source")).await;
 	let package = publish(&app, &a, "policy-source").await;
 	let key = package["key"].as_str().unwrap();
@@ -1591,28 +1698,40 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("dependency"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("dependency"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let agent: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"dependency","version":"1.0.0"},"narrow":{}}],"remove_default":[],"instructions":"Use the exact tool"}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["model", "dependency", "agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -1801,13 +1920,17 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("handoff"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("handoff"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("handoff")).await;
 	let package = publish(&app, &a, "handoff").await;
 	let key = package["key"].as_str().unwrap();
@@ -1866,25 +1989,28 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 
 	// Disconnect in the middle of the recipient batch. The browser cursor
 	// must identify the first copy, even when other Tenants interleave.
-	let copies = f
-		.store
-		.events(
-			&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
-			0,
-			None,
-			1000,
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.data["key"] == key
-				&& matches!(
-					event.kind.as_str(),
-					"marketplace.published" | "marketplace.distribution_changed"
-				)
-		})
-		.collect::<Vec<_>>();
+	let copies = test_root(async |outside| {
+		f.store
+			.events(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
+				0,
+				None,
+				1000,
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.data["key"] == key
+			&& matches!(
+				event.kind.as_str(),
+				"marketplace.published" | "marketplace.distribution_changed"
+			)
+	})
+	.collect::<Vec<_>>();
 	assert_eq!(copies.len(), 2);
 	assert_eq!(cursor, copies[0].sequence);
 	assert!(frame.contains(&copies[0].id.to_string()), "{frame}");
@@ -1969,7 +2095,10 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 			.0,
 		403
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap();
 	let audit = events
 		.iter()
 		.find(|e| {
@@ -2030,27 +2159,40 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 	.await
 	.unwrap();
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("announced"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("announced"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("announced")).await;
 	let package = publish(&app, &a, "announced").await;
 	let key = package["key"].as_str().unwrap();
 	let marketplace_events = |tenant: &'static str| {
 		let store = &f.store;
 		async move {
-			store
-				.events(&TenancyScope::tenant(tenant).unwrap(), 0, None, 1000)
-				.await
-				.unwrap()
-				.into_iter()
-				.filter(|e| e.kind.starts_with("marketplace.") && e.data["key"] == key)
-				.map(|e| e.kind)
-				.collect::<Vec<_>>()
+			test_root(async |outside| {
+				store
+					.events(
+						outside,
+						&TenancyScope::tenant(tenant).unwrap(),
+						0,
+						None,
+						1000,
+					)
+					.await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|e| e.kind.starts_with("marketplace.") && e.data["key"] == key)
+			.map(|e| e.kind)
+			.collect::<Vec<_>>()
 		}
 	};
 	assert_eq!(marketplace_events("a").await, ["marketplace.published"]);
@@ -2118,20 +2260,28 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("race-root"),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("race-dependency"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("race-root"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("race-dependency"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for tenant in ["a", "c"] {
 		approve(&f, tenant, &reference("race-dependency")).await;
 	}
@@ -2331,14 +2481,13 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 		if installation_wins { 200 } else { 403 },
 		"{boundary}: {result:?}"
 	);
-	let successes = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|e| e.kind == "marketplace.installed" && e.data["tenant"] == "c")
-		.count();
+	let successes =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|e| e.kind == "marketplace.installed" && e.data["tenant"] == "c")
+			.count();
 	assert_eq!(successes, usize::from(installation_wins));
 	assert_eq!(
 		install(&app, &c, &package, &install_input(&package))
@@ -2381,21 +2530,29 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	let replay = executor.apply_migrations(&migrations).await.unwrap();
 	assert!(replay.applied.is_empty());
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("immutable-source"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("immutable-source"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("immutable-source")).await;
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("published-later"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("published-later"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("published-later")).await;
 	approve(&f, "b", &reference("published-later")).await;
 	let input = json!({"source":reference("immutable-source"),"package_id":"immutable","author":"A","dependencies":[reference("published-later")],"idempotency_key":Uuid::new_v4()});
@@ -2403,10 +2560,13 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 		.post_as(&a, "/api/marketplace/packages", input.clone())
 		.await;
 	assert_eq!(published.0, 200, "{published:?}");
-	let renewed = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", "viewer", 3600, "deployment_administrator")
+	let renewed = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "a", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -2423,8 +2583,7 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 		published
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -2454,13 +2613,17 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	);
 	let mut second = tool("immutable-source");
 	second.version = "2.0.0".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			second,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				second,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let second_ref = EntityRef {
 		id: "immutable-source".into(),
 		version: "2.0.0".into(),
@@ -2600,29 +2763,35 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("events"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("events"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("events")).await;
 	let package = publish(&app, &a, "events").await;
 	let installed = install(&app, &a, &package, &install_input(&package)).await;
 	assert_eq!(installed.0, 200, "{installed:?}");
-	let after = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
+	let after =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.sequence;
+	let identity = match aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, &a)
 		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.sequence;
-	let identity = match (Authorization {
-		pool: f.store.pool.clone(),
 	})
-	.authenticate(&a)
 	.await
 	.unwrap()
 	{
@@ -2685,12 +2854,14 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		}
 	}
 	tx.commit().await.unwrap();
-	let denied_cursor = f
-		.store
-		.committed_event(&scope_a, denied_id.unwrap())
-		.await
-		.unwrap()
-		.sequence;
+	let denied_cursor = test_root(async |outside| {
+		f.store
+			.committed_event(outside, &scope_a, denied_id.unwrap())
+			.await
+	})
+	.await
+	.unwrap()
+	.sequence;
 	// A state snapshot must release its authority lease after bounded work,
 	// even when older visible events exist behind thousands of denials.
 	let state = app.get_as(&a, "/api/state").await;
@@ -2708,7 +2879,10 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let visible = f.store.committed_event(&scope_a, visible).await.unwrap();
+	let visible =
+		test_root(async |outside| f.store.committed_event(outside, &scope_a, visible).await)
+			.await
+			.unwrap();
 	let response = app
 		.clone()
 		.native_oneshot(
@@ -2791,22 +2965,29 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("browser-source"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("browser-source"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("browser-source")).await;
 	let package = publish(&app, &a, "browser-source").await;
 	let identity = Uuid::new_v4();
 	let session = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
-	let issued = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", "viewer", 3600, "deployment_administrator")
+	let issued = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "a", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap();
 	{
@@ -2976,14 +3157,13 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 		}
 		_ => unreachable!(),
 	};
-	let before = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
-		.await
-		.unwrap()
-		.iter()
-		.filter(|e| e.kind == event_kind)
-		.count();
+	let before =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|e| e.kind == event_kind)
+			.count();
 	if revocation == "expiry" {
 		{
 			let query_bind_1 = session;
@@ -3157,8 +3337,7 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 		);
 	}
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -3169,10 +3348,11 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	// The separate durable credential stays valid after logout; the browser
 	// session does not become a lifetime requirement for an already admitted Run.
 	assert!(
-		Authorization {
+		aidash_server::database::test_root(async |outside| Authorization {
 			pool: f.store.pool.clone()
 		}
-		.authenticate(&issued.token)
+		.authenticate(outside, &issued.token)
+		.await)
 		.await
 		.is_ok()
 	);
@@ -3208,38 +3388,48 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 	let ws = thread.1["id"].as_str().unwrap().parse().unwrap();
 	let mut after = 0;
 	for i in 0..501 {
-		after = f
-			.store
+		after = test_root(async |outside| {
+			f.store
+				.emit(
+					outside,
+					&TEST_FIXTURE,
+					Some(ws),
+					"thread.updated",
+					json!({"id":ws,"number":i}),
+				)
+				.await
+		})
+		.await
+		.unwrap()
+		.sequence;
+	}
+	trace_errors();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("cursor-source"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	approve(&f, "a", &reference("cursor-source")).await;
+	let package = publish(&app, &a, "cursor-source").await;
+	let newest = test_root(async |outside| {
+		f.store
 			.emit(
+				outside,
 				&TEST_FIXTURE,
 				Some(ws),
 				"thread.updated",
-				json!({"id":ws,"number":i}),
+				json!({"id":ws,"number":502}),
 			)
 			.await
-			.unwrap()
-			.sequence;
-	}
-	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("cursor-source"),
-		)
-		.await
-		.unwrap();
-	approve(&f, "a", &reference("cursor-source")).await;
-	let package = publish(&app, &a, "cursor-source").await;
-	let newest = f
-		.store
-		.emit(
-			&TEST_FIXTURE,
-			Some(ws),
-			"thread.updated",
-			json!({"id":ws,"number":502}),
-		)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let result = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		app.get_as(&a, &format!("/api/events?after={after}&limit=1000")),
@@ -3304,47 +3494,70 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let agent:Entry=serde_json::from_value(json!({"id":"nested","version":"1.0.0","kind":"agent","name":{"en":"Nested"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Nested agent","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent.clone(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				agent.clone(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut replacement = agent.clone();
 	replacement.id = "replacement".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			replacement,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				replacement,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut bridge = tool("bridge");
 	bridge.config = json!({"registry_deployment":f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate","tier":"integration","transport":{"transport":"agent","node_id":f.config.deployment,"agent":reference("nested")}});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			bridge,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				bridge,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut root = agent;
 	root.id = "root".into();
 	root.binding_normalization = None;
 	root.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
-	f.registry
-		.register(&aidash_domain::tenancy::TenantName::new("a").unwrap(), root)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				root,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["model", "nested", "replacement", "bridge", "root"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3399,23 +3612,31 @@ async fn installation_rejects_missing_private_knowledge(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let documents = json!([{"name":"Note","media_type":"text/plain","text":"source"}]);
 	let digest = format!("{:x}", Sha256::digest(documents.to_string().as_bytes()));
 	let agent: Entry = serde_json::from_value(json!({"id":"private-agent","version":"1.0.0","kind":"source","name":{"en":"Private Source"},"description":{"en":"fixture"},"config":{"schema_version":1,"source":{"adapter":"private_references","digest":digest}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				agent,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["private-model", "private-agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3496,13 +3717,17 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	trace_errors();
 	for i in 0..5 {
 		let id = format!("page-{i}");
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool(&id),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+					tool(&id),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		approve(&f, "a", &reference(&id)).await;
 	}
 	let mut authority = bundle("a", "user");
@@ -3580,13 +3805,17 @@ async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("approval-set-tool"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("approval-set-tool"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("approval-set-tool")).await;
 	let package = publish(&app, &a, "approval-set-tool").await;
 	let (status, pending) = install(&app, &a, &package, &install_input(&package)).await;
@@ -3649,13 +3878,17 @@ async fn owner_can_reload_and_restore_a_withdrawn_audience(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("recover-audience"),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				tool("recover-audience"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	approve(&f, "a", &reference("recover-audience")).await;
 	let package = publish(&app, &a, "recover-audience").await;
 	let path = format!(
@@ -3800,7 +4033,9 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 
 	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
 	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
-	f.registry.register(&tenant, entry).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 	approve(&f, "a", &reference("books-to-skills")).await;
 	let (status, refused) = fixture
 		.application
@@ -3858,13 +4093,17 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	root.config["bindings"] = json!([{"kind":"tool","target":{
 		"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
 	for entry in [model_entry(), nested, bridge, root, playbook] {
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				entry,
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(
+					outside,
+					&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+					entry,
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 	for id in [
 		"writer-model",
@@ -3877,7 +4116,9 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	}
 	let b = token(&f, "b", "user").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
-	f.registry.register(&tenant, model_entry()).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, model_entry()).await)
+		.await
+		.unwrap();
 	approve(&f, "b", &reference("writer-model")).await;
 	let nested = publish_named(&app, &a, "nested", "nested-package").await;
 	let bridge = publish_named(&app, &a, "bridge", "bridge-package").await;
@@ -3982,27 +4223,39 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model_entry(),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			writer_agent(),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			one_seat_playbook(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				model_entry(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				writer_agent(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+				one_seat_playbook(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	for id in ["writer-model", "writer", "books-to-skills"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -4071,12 +4324,19 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 	trace_errors();
 	for tenant in ["a", "b"] {
 		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-		f.registry.register(&name, model_entry()).await.unwrap();
-		f.registry.register(&name, writer_agent()).await.unwrap();
-		f.registry
-			.register(&name, one_seat_playbook())
+		test_root(async |outside| f.registry.register(outside, &name, model_entry()).await)
 			.await
 			.unwrap();
+		test_root(async |outside| f.registry.register(outside, &name, writer_agent()).await)
+			.await
+			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(outside, &name, one_seat_playbook())
+				.await
+		})
+		.await
+		.unwrap();
 		for id in ["writer-model", "writer", "books-to-skills"] {
 			approve(&f, tenant, &reference(id)).await;
 		}

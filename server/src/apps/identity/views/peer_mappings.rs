@@ -25,7 +25,10 @@ pub async fn history(
 	Path(tenant): Path<String>,
 	Query(page): Query<HistoryPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.history(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.history(outside, actor, origin, tenant, page).await)
+	}))
+	.await
 }
 
 #[get(
@@ -40,7 +43,10 @@ pub async fn list(
 	Path(tenant): Path<String>,
 	Query(page): Query<MappingPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, origin, tenant, page).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.list(outside, actor, origin, tenant, page).await)
+	}))
+	.await
 }
 
 #[post(
@@ -55,7 +61,10 @@ pub async fn set(
 	Path(tenant): Path<String>,
 	Json(input): Json<PeerMappingInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.set(actor, origin, tenant, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.set(outside, actor, origin, tenant, input).await)
+	}))
+	.await
 }
 
 #[post(

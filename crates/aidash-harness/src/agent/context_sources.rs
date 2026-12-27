@@ -14,7 +14,7 @@ impl Executor<'_> {
 	) -> Result<(String, SkillRead)> {
 		let revision = self
 			.environment
-			.source_revision(&source.handle, run)
+			.source_revision(outside, &source.handle, run)
 			.await?;
 		let cached = match (revision, &run.context.source_observation) {
 			(Some(revision), Some(observation)) => {

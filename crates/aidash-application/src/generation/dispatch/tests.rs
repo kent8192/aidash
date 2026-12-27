@@ -160,7 +160,11 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl DispatchVisibility for Visibility {
-	async fn terminal_record(&mut self, _: Uuid) -> Result<Option<Record>> {
+	async fn terminal_record(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<Record>> {
 		point(&self.state, "terminal_record").await?;
 		Ok(self
 			.state
@@ -170,10 +174,10 @@ impl DispatchVisibility for Visibility {
 			.clone()
 			.filter(|r| matches!(r.state.as_str(), "ABORTED" | "SETTLED")))
 	}
-	async fn abort_stale_preparations(&mut self) -> Result<()> {
+	async fn abort_stale_preparations(&mut self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.state, "abort_stale").await
 	}
-	async fn pending(&mut self) -> Result<Vec<Uuid>> {
+	async fn pending(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Uuid>> {
 		point(&self.state, "pending").await?;
 		Ok(self.state.lock().unwrap().pending.clone())
 	}
@@ -212,17 +216,29 @@ impl GenerationDispatchRepository for Repository {
 		prep.committed = true;
 		Ok(())
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<Record>> {
+	async fn record(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
 		point(&self.0, "record").await?;
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		input: &Input,
+		receipts: &[Reserved],
+	) -> Result<u64> {
 		point(&self.0, "admit").await?;
 		assert!(receipts.is_empty());
 		assert_eq!(input.usage.attempt_id, Uuid::from_u128(2));
 		Ok(self.0.lock().unwrap().admit_rows)
 	}
-	async fn finalize(&self, _: Uuid, from: &str, state: &str, value: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		from: &str,
+		state: &str,
+		value: &Value,
+	) -> Result<u64> {
 		point(&self.0, "persist").await?;
 		let mut data = self.0.lock().unwrap();
 		data.writes.push((from.into(), state.into(), value.clone()));
@@ -233,14 +249,17 @@ impl GenerationDispatchRepository for Repository {
 		}
 		Ok(data.finalize_rows)
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		point(&self.0, "begin_visibility").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			state: self.0.clone(),
 		}))
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "acknowledge").await?;
 		self.0
@@ -255,7 +274,12 @@ impl GenerationDispatchRepository for Repository {
 }
 #[async_trait]
 impl GenerationDispatchSettlement for Repository {
-	async fn local(&self, usage: &Usage, result: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		usage: &Usage,
+		result: &Finalization,
+	) -> Result<()> {
 		{
 			let data = self.0.lock().unwrap();
 			assert_eq!(
@@ -271,7 +295,12 @@ impl GenerationDispatchSettlement for Repository {
 		}
 		point(&self.0, "local").await
 	}
-	async fn peer(&self, node: &str, input: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		node: &str,
+		input: &FinalizeInput,
+	) -> Result<bool> {
 		{
 			let data = self.0.lock().unwrap();
 			assert_eq!(
@@ -456,7 +485,8 @@ async fn bound_denies_missing_or_mismatched_admission(
 		repository.0.lock().unwrap().record = Some(previous);
 	}
 	assert!(matches!(
-		bound(&repository, &input).await,
+		crate::OutsideTx::test_root(async |outside| bound(outside, &repository, &input).await)
+			.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.calls(), ["record"]);
@@ -472,7 +502,10 @@ async fn bound_preserves_peer_and_state_for_caller_authorization(
 	previous.peer_node = "aidash://different".into();
 	previous.state = "ABORTED".into();
 	repository.0.lock().unwrap().record = Some(previous);
-	let actual = bound(&repository, &input).await.unwrap();
+	let actual =
+		crate::OutsideTx::test_root(async |outside| bound(outside, &repository, &input).await)
+			.await
+			.unwrap();
 	assert_eq!(actual.peer_node, "aidash://different");
 	assert_eq!(actual.state, "ABORTED");
 }
@@ -489,7 +522,10 @@ async fn admission_requires_exactly_one_atomic_update(
 	#[case] allowed: bool,
 ) {
 	repository.0.lock().unwrap().admit_rows = rows;
-	let result = admitted(&repository, &input, &[]).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		admitted(outside, &repository, &input, &[]).await
+	})
+	.await;
 	assert_eq!(result.is_ok(), allowed);
 	if !allowed {
 		assert!(matches!(
@@ -514,9 +550,11 @@ async fn finalization_persists_exact_transition_before_either_refund(
 	let mut previous = record(&input);
 	previous.state = from.into();
 	repository.0.lock().unwrap().record = Some(previous);
-	finish(&repository, &repository, &input, result.clone())
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		finish(outside, &repository, &repository, &input, result.clone()).await
+	})
+	.await
+	.unwrap();
 	let data = repository.0.lock().unwrap();
 	assert_eq!(data.writes, [(from.into(), to.into(), json!(result))]);
 	assert_eq!(
@@ -546,9 +584,11 @@ async fn exact_terminal_replay_can_redeliver_after_failed_cas(
 ) {
 	repository.terminal(&input, result.clone());
 	repository.0.lock().unwrap().finalize_rows = 0;
-	finish(&repository, &repository, &input, result)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		finish(outside, &repository, &repository, &input, result).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		repository
 			.0
@@ -581,7 +621,15 @@ async fn different_terminal_decision_cannot_issue_refunds(
 		data.finalize_rows = 0;
 	}
 	assert!(matches!(
-		finish(&repository, &repository, &input, Finalization::Aborted {}).await,
+		crate::OutsideTx::test_root(async |outside| finish(
+			outside,
+			&repository,
+			&repository,
+			&input,
+			Finalization::Aborted {}
+		)
+		.await)
+		.await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(repository.calls(), ["record", "persist"]);
@@ -608,7 +656,10 @@ async fn corrupt_terminal_payload_releases_lease_without_refund(
 			_ => unreachable!(),
 		}
 	}
-	let result = deliver(&repository, &repository, input.usage.attempt_id).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		deliver(outside, &repository, &repository, input.usage.attempt_id).await
+	})
+	.await;
 	if field == "missing_finalization" {
 		assert!(matches!(
 			result,
@@ -633,7 +684,14 @@ async fn local_failure_still_delivers_peer_decision_but_never_acknowledges(
 	repository.terminal(&input, Finalization::Aborted {});
 	repository.0.lock().unwrap().fail = Some(("local", Fault::Forbidden));
 	assert!(matches!(
-		deliver(&repository, &repository, input.usage.attempt_id).await,
+		crate::OutsideTx::test_root(async |outside| deliver(
+			outside,
+			&repository,
+			&repository,
+			input.usage.attempt_id
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
@@ -672,7 +730,14 @@ async fn provider_contract_failure_is_durable_and_acknowledged_but_still_returne
 	);
 	repository.0.lock().unwrap().fail = Some(("local", Fault::ProviderContract));
 	assert!(matches!(
-		deliver(&repository, &repository, input.usage.attempt_id).await,
+		crate::OutsideTx::test_root(async |outside| deliver(
+			outside,
+			&repository,
+			&repository,
+			input.usage.attempt_id
+		)
+		.await)
+		.await,
 		Err(Error::RemoteSemantic(Failure::ProviderContract))
 	));
 	assert!(
@@ -700,7 +765,14 @@ async fn delivery_failure_retains_pending_outbox(
 	repository.terminal(&input, Finalization::Aborted {});
 	repository.0.lock().unwrap().fail = Some((at, Fault::External));
 	assert!(matches!(
-		deliver(&repository, &repository, input.usage.attempt_id).await,
+		crate::OutsideTx::test_root(async |outside| deliver(
+			outside,
+			&repository,
+			&repository,
+			input.usage.attempt_id
+		)
+		.await)
+		.await,
 		Err(Error::Port(_))
 	));
 	let data = repository.0.lock().unwrap();
@@ -726,7 +798,13 @@ async fn cancelled_delivery_releases_visibility_without_acknowledging(
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(10),
-			deliver(&repository, &repository, input.usage.attempt_id)
+			crate::OutsideTx::test_root(async |outside| deliver(
+				outside,
+				&repository,
+				&repository,
+				input.usage.attempt_id
+			)
+			.await)
 		)
 		.await
 		.is_err()
@@ -744,9 +822,11 @@ async fn false_peer_wire_reply_retains_existing_acknowledgment_contract(
 ) {
 	repository.terminal(&input, Finalization::Aborted {});
 	repository.0.lock().unwrap().peer_ack = false;
-	deliver(&repository, &repository, input.usage.attempt_id)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		deliver(outside, &repository, &repository, input.usage.attempt_id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		repository
 			.0
@@ -774,9 +854,11 @@ async fn acknowledged_peer_is_skipped_but_local_settlement_is_retried(
 		.as_mut()
 		.unwrap()
 		.peer_finalized = true;
-	deliver(&repository, &repository, input.usage.attempt_id)
-		.await
-		.unwrap();
+	crate::OutsideTx::test_root(async |outside| {
+		deliver(outside, &repository, &repository, input.usage.attempt_id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		repository.calls(),
 		[
@@ -800,7 +882,9 @@ async fn recovery_scans_pending_attempts_and_continues_after_failed_delivery(
 		data.pending = vec![input.usage.attempt_id, Uuid::from_u128(5)];
 		data.fail = Some(("peer", Fault::External));
 	}
-	reconcile(&repository, &repository).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| reconcile(outside, &repository, &repository).await)
+		.await
+		.unwrap();
 	let data = repository.0.lock().unwrap();
 	assert_eq!(
 		&data.calls[..4],
@@ -826,7 +910,10 @@ async fn recovery_scan_failure_propagates_and_releases_visibility(
 ) {
 	repository.0.lock().unwrap().fail = Some((at, Fault::External));
 	assert!(matches!(
-		reconcile(&repository, &repository).await,
+		crate::OutsideTx::test_root(
+			async |outside| reconcile(outside, &repository, &repository).await
+		)
+		.await,
 		Err(Error::Port(_))
 	));
 	assert_eq!(repository.0.lock().unwrap().visibility, 0);

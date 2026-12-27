@@ -10,7 +10,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use uuid::Uuid;
 
 enum Tx<'s> {
-	Owned(Transaction),
+	Owned(crate::database::native::Open<'s, Transaction>),
 	Borrowed(&'s mut Transaction),
 }
 
@@ -27,12 +27,12 @@ pub(crate) struct Locked<'s> {
 impl<'s> Locked<'s> {
 	/// Acquire the Scratch Space lock on an owned transaction.
 	pub(crate) async fn space(
-		mut tx: Transaction,
+		mut tx: crate::database::native::Open<'s, Transaction>,
 		tenant: &str,
 		space: Uuid,
-	) -> Result<Locked<'static>> {
-		Self::slot_in(&mut *tx, tenant, space).await?;
-		Ok(Locked {
+	) -> Result<Self> {
+		Self::slot_in(&mut **tx, tenant, space).await?;
+		Ok(Self {
 			tx: Tx::Owned(tx),
 			deployment: None,
 			storage_profile: None,

@@ -35,5 +35,9 @@ pub trait ReceiverRepository: Send + Sync {
 	fn limits(&self) -> ManifestLimits;
 	fn node_id(&self) -> &str;
 	fn description(&self) -> &Description;
-	async fn begin(&self, source: &str) -> Result<Box<dyn ReceiverScope + '_>>;
+	async fn begin(
+		&self,
+		outside: &mut crate::OutsideTx,
+		source: &str,
+	) -> Result<Box<dyn ReceiverScope + '_>>;
 }

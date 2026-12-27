@@ -60,7 +60,11 @@ impl Observer {
 			commits,
 		}
 	}
-	pub(crate) async fn scan(&mut self, store: &Store) -> Result<()> {
+	pub(crate) async fn scan(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+	) -> Result<()> {
 		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
 		// can never acquire row or advisory locks on candidate rows (ADR 0257).
 		let mut ro = store.pool.begin_read_only(&MAINTENANCE).await?;
@@ -93,14 +97,18 @@ impl Observer {
 				} else {
 					let free = store
 						.pool
-						.scoped(&TenancyScope::tenant(&candidate.tenant)?, async |tx| {
-							super::super::task_pods::try_lock_space(
-								tx.as_mut(),
-								&candidate.tenant,
-								wait.space,
-							)
-							.await
-						})
+						.scoped_with(
+							outside,
+							&TenancyScope::tenant(&candidate.tenant)?,
+							async |tx| {
+								super::super::task_pods::try_lock_space(
+									tx.as_mut(),
+									&candidate.tenant,
+									wait.space,
+								)
+								.await
+							},
+						)
 						.await?;
 					spaces.insert(key, free);
 					free
@@ -112,7 +120,7 @@ impl Observer {
 				}
 			}
 			if release || wait.warning_due(now) {
-				let committed = signal(store, &candidate, now, release).await?;
+				let committed = signal(outside, store, &candidate, now, release).await?;
 				// A warning alone wakes nobody.
 				if committed && release {
 					self.commits.notify_waiters();
@@ -128,6 +136,7 @@ impl Observer {
 /// change a leased, cancelled, already resumed or superseded operation. Returns
 /// whether the change was committed.
 async fn signal(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	candidate: &Candidate,
 	now: DateTime<Utc>,
@@ -186,62 +195,66 @@ async fn signal(
 	}
 	let changed = store
 		.pool
-		.scoped(&TenancyScope::tenant(&candidate.tenant)?, async |tx| {
-			let resource = if candidate.generation.is_some() {
-				LockResource::CoreOperations
-			} else {
-				LockResource::TaskExecutions
-			};
-			let locked = lock_order::query_optional(
-				&mut **tx,
-				resource,
-				vec![LockKey::Uuid(candidate.id)],
-				LockMode::NoKeyUpdate,
-				Some(NonBlocking::SkipLocked),
-				Query::select()
-					.column("id")
-					.from(table)
-					.cond_where(matches.clone())
-					.to_owned(),
-				None,
-			)
-			.await?;
-			if locked.is_none() {
-				return Ok(false);
-			}
-			if candidate.generation.is_none() {
-				// The ordinary activation trigger publishes this transition. No
-				// separate notification transaction or execution event is needed.
-				RunRecord::worker_context(tx.as_mut()).await?;
-			}
-			let value = serde_json::to_value(&wait)?;
-			let changed = lock_order::execute_update_for_mode(
-				&mut **tx,
-				resource,
-				vec![LockKey::Uuid(candidate.id)],
-				LockMode::NoKeyUpdate,
-				true,
-				|update| {
-					update
-						.value_expr(
-							Alias::new(field),
-							SimpleExpr::CustomWithExpr(
-								path.into(),
-								vec![Expr::value(value).into()],
-							),
-						)
-						.cond_where(matches.clone());
-					if candidate.generation.is_none() {
-						update.value_expr(
-							Alias::new("revision"),
-							Expr::col("revision").add(Expr::value(1_i64)),
-						);
-					}
-				},
-			)
-			.await?;
-			Ok(changed == 1)
-		})
+		.scoped_with(
+			outside,
+			&TenancyScope::tenant(&candidate.tenant)?,
+			async |tx| {
+				let resource = if candidate.generation.is_some() {
+					LockResource::CoreOperations
+				} else {
+					LockResource::TaskExecutions
+				};
+				let locked = lock_order::query_optional(
+					&mut **tx,
+					resource,
+					vec![LockKey::Uuid(candidate.id)],
+					LockMode::NoKeyUpdate,
+					Some(NonBlocking::SkipLocked),
+					Query::select()
+						.column("id")
+						.from(table)
+						.cond_where(matches.clone())
+						.to_owned(),
+					None,
+				)
+				.await?;
+				if locked.is_none() {
+					return Ok(false);
+				}
+				if candidate.generation.is_none() {
+					// The ordinary activation trigger publishes this transition. No
+					// separate notification transaction or execution event is needed.
+					RunRecord::worker_context(tx.as_mut()).await?;
+				}
+				let value = serde_json::to_value(&wait)?;
+				let changed = lock_order::execute_update_for_mode(
+					&mut **tx,
+					resource,
+					vec![LockKey::Uuid(candidate.id)],
+					LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value_expr(
+								Alias::new(field),
+								SimpleExpr::CustomWithExpr(
+									path.into(),
+									vec![Expr::value(value).into()],
+								),
+							)
+							.cond_where(matches.clone());
+						if candidate.generation.is_none() {
+							update.value_expr(
+								Alias::new("revision"),
+								Expr::col("revision").add(Expr::value(1_i64)),
+							);
+						}
+					},
+				)
+				.await?;
+				Ok(changed == 1)
+			},
+		)
 		.await?;
 	if changed && warn {
 		tracing::warn!(operation = %wait.operation, space = %wait.space, skips = wait.collisions,
@@ -255,6 +268,7 @@ async fn signal(
 }
 
 pub(crate) async fn watch_releases(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	commits: Arc<Notify>,
 	mut stopping: watch::Receiver<bool>,
@@ -262,7 +276,7 @@ pub(crate) async fn watch_releases(
 	let mut observer = Observer::new(commits);
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		match observer.scan(store).await {
+		match observer.scan(outside, store).await {
 			Ok(()) => repeats.recover("placement"),
 			Err(error) => repeats.warn(
 				"placement",
@@ -271,6 +285,7 @@ pub(crate) async fn watch_releases(
 				"Task Pod placement observation failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let interval = if observer.busy.is_empty() {
 			Duration::from_secs(5)
 		} else {

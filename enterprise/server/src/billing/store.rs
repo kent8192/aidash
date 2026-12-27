@@ -87,7 +87,9 @@ pub async fn subscription(pool: &Pool, account: Uuid) -> Result<Option<Subscript
 	.and_where(Expr::col("account_id").eq(Expr::value(account)))
 	.to_owned();
 	let rows: Vec<SubscriptionRow> = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| fetch(tx, &query).await)
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch(&mut **tx, &query).await
+		})
 		.await?;
 	rows.into_iter()
 		.next()
@@ -104,6 +106,7 @@ pub async fn subscription(pool: &Pool, account: Uuid) -> Result<Option<Subscript
 /// Stores what the payment processor reported for `account`, replacing what
 /// was there. The processor's adapter calls this when it learns of a change.
 pub async fn record_subscription(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	account: Uuid,
 	subscription: &Subscription,
@@ -133,7 +136,7 @@ pub async fn record_subscription(
 				.to_owned(),
 		)
 		.to_owned();
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		// An attachment decided from the replaced Subscription must notice.
 		execute(
 			tx,
@@ -151,7 +154,12 @@ pub async fn record_subscription(
 
 // Accounts and attachments
 
-pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<BillingAccount> {
+pub async fn create_account(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	owner: Uuid,
+	label: &str,
+) -> Result<BillingAccount> {
 	let account = BillingAccount::build()
 		.id(Uuid::new_v4())
 		.owner_identity(owner)
@@ -174,7 +182,7 @@ pub async fn create_account(pool: &Pool, owner: Uuid, label: &str) -> Result<Bil
 			IntoValue::into_value(account.created_at),
 		])
 		.to_owned();
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		execute(tx, &statement).await?;
 		Ok(())
 	})
@@ -324,14 +332,20 @@ pub async fn end_tier_change(
 	.await
 }
 
-pub async fn accounts_of(pool: &Pool, owner: Uuid) -> Result<Vec<AccountRow>> {
+pub async fn accounts_of(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	owner: Uuid,
+) -> Result<Vec<AccountRow>> {
 	let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
 		.and_where(Expr::col("owner_identity").eq(Expr::value(owner)))
 		.order_by(Alias::new("created_at"), reinhardt::query::Order::Asc)
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 		.to_owned();
-	pool.atomic(&TenancyScope::NoTenant, async |tx| fetch(tx, &query).await)
-		.await
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
+		fetch(tx, &query).await
+	})
+	.await
 }
 
 /// The account `id`, held against concurrent attachments and Tier changes
@@ -347,12 +361,16 @@ pub async fn lock_account(
 	Ok(fetch::<AccountRow>(tx, &query).await?.into_iter().next())
 }
 
-pub async fn account(pool: &Pool, id: Uuid) -> Result<Option<AccountRow>> {
+pub async fn account(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	id: Uuid,
+) -> Result<Option<AccountRow>> {
 	let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.to_owned();
 	Ok(pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			fetch::<AccountRow>(tx, &query).await
 		})
 		.await?
@@ -663,16 +681,16 @@ pub async fn tenant_facts(pool: &Pool, tenant: &str) -> Result<Option<TenantFact
 	.and_where(Expr::col("name").eq(Expr::value(tenant)))
 	.to_owned();
 	let (root, account, pending_tier) = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
-			let root = fetch::<RootRow>(tx, &root).await?.into_iter().next();
-			let account = attached_account(tx, tenant).await?;
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			let root = fetch::<RootRow>(&mut **tx, &root).await?.into_iter().next();
+			let account = attached_account(&mut **tx, tenant).await?;
 			let pending_tier = match account {
 				Some(account) => {
 					let query = select(BillingAccount::table_name(), &ACCOUNT_COLUMNS)
 						.and_where(Expr::col("id").eq(Expr::value(account)))
 						.to_owned();
-					let now = database_now(tx).await?;
-					fetch::<AccountRow>(tx, &query)
+					let now = database_now(&mut **tx).await?;
+					fetch::<AccountRow>(&mut **tx, &query)
 						.await?
 						.first()
 						.and_then(|row| row.pending_tier(now).map(ToOwned::to_owned))
@@ -690,9 +708,11 @@ pub async fn tenant_facts(pool: &Pool, tenant: &str) -> Result<Option<TenantFact
 		.and_where(Expr::col("enabled").eq(Expr::value(true)))
 		.to_owned();
 	let mappings = pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
-			fetch::<MappingRow>(tx, &mappings).await
-		})
+		.scoped_beside(
+			"billing_state",
+			&TenancyScope::tenant(tenant)?,
+			async |tx| fetch::<MappingRow>(&mut **tx, &mappings).await,
+		)
 		.await?;
 	Ok(Some(TenantFacts {
 		personal: root.personal,
@@ -748,8 +768,8 @@ pub async fn pod_millis_since(pool: &Pool, tenant: &str, since: DateTime<Utc>) -
 		.and_where(Expr::col("ended_ns").gte(Expr::value(super::facts::nanos(since)?)))
 		.to_owned();
 	let rows = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
-			fetch::<PreciseTotal>(tx, &query).await
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch::<PreciseTotal>(&mut **tx, &query).await
 		})
 		.await?;
 	let nanos: u128 = rows.iter().map(|r| r.billable_ns as u128).sum();
@@ -776,8 +796,8 @@ pub async fn latest_storage_bytes(pool: &Pool, tenant: &str) -> Result<u64> {
 		.limit(1)
 		.to_owned();
 	let rows = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
-			fetch::<BytesRow>(tx, &query).await
+		.scoped_beside("billing_state", &TenancyScope::NoTenant, async |tx| {
+			fetch::<BytesRow>(&mut **tx, &query).await
 		})
 		.await?;
 	Ok(rows.first().map_or(0, |row| row.bytes.max(0) as u64))
@@ -809,7 +829,12 @@ struct DayStorage {
 }
 
 /// The usage of every Tenant from `from` to `to`, both included.
-pub async fn usage(pool: &Pool, from: NaiveDate, to: NaiveDate) -> Result<Vec<UsageRow>> {
+pub async fn usage(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	from: NaiveDate,
+	to: NaiveDate,
+) -> Result<Vec<UsageRow>> {
 	let (start, end) = (
 		from.and_hms_opt(0, 0, 0).expect("midnight").and_utc(),
 		to.succ_opt()
@@ -834,7 +859,7 @@ pub async fn usage(pool: &Pool, from: NaiveDate, to: NaiveDate) -> Result<Vec<Us
 	.and_where(Expr::col("sampled_on").lte(date(to)))
 	.to_owned();
 	let (pods, samples) = pool
-		.atomic(&TenancyScope::NoTenant, async |tx| {
+		.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			Ok((
 				fetch::<DayPods>(tx, &pods).await?,
 				fetch::<DayStorage>(tx, &samples).await?,
@@ -875,8 +900,13 @@ pub async fn usage(pool: &Pool, from: NaiveDate, to: NaiveDate) -> Result<Vec<Us
 /// Subscriptions that ended before `cutoff`, then the Accounts left with no
 /// Subscription, attachment, coverage or consent that were created before it.
 /// Closed coverage is retained while any frozen segment or sample refers to it. Open coverage survives purge: no authoritative end is known.
-pub async fn sweep(pool: &Pool, cutoff: DateTime<Utc>, now: DateTime<Utc>) -> Result<()> {
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+pub async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	cutoff: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		let prior = facts::retention(tx, true).await?;
 		let cutoff_ns = if cutoff.timestamp() < 0 {
 			0

@@ -49,28 +49,57 @@ impl GenerationDispatchRepository for NoEffects {
 	async fn prepare(&self, _: &Input, _: &str, _: &str) -> Result<()> {
 		panic!("unexpected prepare effect in disclosure scenario")
 	}
-	async fn record(&self, _: Uuid) -> Result<Option<DispatchRecord>> {
+	async fn record(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+	) -> Result<Option<DispatchRecord>> {
 		panic!("unexpected record effect in disclosure scenario")
 	}
-	async fn admit(&self, _: &Input, _: &[Reserved]) -> Result<u64> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Input,
+		_: &[Reserved],
+	) -> Result<u64> {
 		panic!("unexpected admit effect in disclosure scenario")
 	}
-	async fn finalize(&self, _: Uuid, _: &str, _: &str, _: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: &str,
+		_: &str,
+		_: &Value,
+	) -> Result<u64> {
 		panic!("unexpected finalize effect in disclosure scenario")
 	}
-	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
+	async fn begin_visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn DispatchVisibility>> {
 		panic!("unexpected begin_visibility effect in disclosure scenario")
 	}
-	async fn mark_peer_finalized(&self, _: Uuid) -> Result<()> {
+	async fn mark_peer_finalized(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<()> {
 		panic!("unexpected mark_peer_finalized effect in disclosure scenario")
 	}
 }
 #[async_trait]
 impl GenerationDispatchSettlement for NoEffects {
-	async fn local(&self, _: &Usage, _: &Finalization) -> Result<()> {
+	async fn local(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Usage,
+		_: &Finalization,
+	) -> Result<()> {
 		panic!("unexpected local effect in disclosure scenario")
 	}
-	async fn peer(&self, _: &str, _: &FinalizeInput) -> Result<bool> {
+	async fn peer(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &FinalizeInput,
+	) -> Result<bool> {
 		panic!("unexpected peer effect in disclosure scenario")
 	}
 }
@@ -130,6 +159,7 @@ impl VectorIndex for NoEffects {
 	}
 	async fn query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: &[f32],
@@ -140,6 +170,7 @@ impl VectorIndex for NoEffects {
 	}
 	async fn present(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::VectorConfig,
 		_: &str,
 		_: &str,
@@ -416,10 +447,15 @@ impl JournalRepository for Journal {
 			result
 		})
 	}
-	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
+	async fn bound(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
+	async fn expire_cached(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
@@ -686,17 +722,28 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn verify_operation(&self, node: &str, op: &Operation) -> Result<bool> {
+	async fn verify_operation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		node: &str,
+		op: &Operation,
+	) -> Result<bool> {
 		assert_eq!(node, "aidash://receiver");
 		assert_eq!(op.id, operation().id);
-		assert_eq!(self.authority.lock().unwrap().active, 1);
+		// The Receiver answers over the network, so no lease is open (ADR 0234).
+		assert_eq!(self.authority.lock().unwrap().active, 0);
 		self.trace.lock().unwrap().push("receiver");
 		if self.blocked {
 			std::future::pending::<()>().await;
 		}
 		Ok(self.denied != Some("receiver"))
 	}
-	async fn receiver_reservations(&self, _: &str, _: &Input) -> Result<Vec<Reserved>> {
+	async fn receiver_reservations(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &Input,
+	) -> Result<Vec<Reserved>> {
 		panic!("empty candidates must not reserve provider usage")
 	}
 }
@@ -779,7 +826,7 @@ impl SemanticSearchScope for Scope<'_> {
 	async fn finish_search(
 		&mut self,
 		_: retrieval::PreparedSearch,
-		_: &[f32],
+		_: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult> {
 		panic!("empty candidates must not query vectors")
 	}
@@ -928,8 +975,11 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let trace = repo.trace.lock().unwrap();
 	assert!(!trace.contains(&"journal"));
 	assert!(!trace.contains(&"claim"));
-	assert!(trace.contains(&"finish_denied"));
-	if denied != "receiver" {
+	if denied == "receiver" {
+		// Asked between two leases, so nothing is read after its answer.
+		assert_eq!(trace.last(), Some(&"receiver"));
+	} else {
+		assert!(trace.contains(&"finish_denied"));
 		assert!(!trace.contains(&"receiver"));
 	}
 }
@@ -980,14 +1030,20 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 	assert!(receipt.result.matches.is_empty());
 	assert!(receipt.sources.is_empty());
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
-	assert_eq!(repo.authority.lock().unwrap().opened, 3);
+	assert_eq!(repo.authority.lock().unwrap().opened, 4);
 	assert_eq!(
 		*repo.trace.lock().unwrap(),
 		vec![
 			"description",
 			"binding",
 			"worker",
+			"finish_ok",
+			"drop_lease",
+			// The Receiver is asked between two leases; the second checks again.
 			"receiver",
+			"description",
+			"binding",
+			"worker",
 			// Read before the candidates and recorded with the receipt: a corpus
 			// change in between leaves an older digest, so reuse fails closed.
 			"corpus",
@@ -1022,7 +1078,7 @@ async fn cached_receipt_replays_only_when_current_candidate_identity_still_match
 		.await
 		.unwrap();
 	assert_eq!(receipt.retrieved_at, Utc.timestamp_opt(0, 0).unwrap());
-	assert_eq!(repo.authority.lock().unwrap().opened, 2);
+	assert_eq!(repo.authority.lock().unwrap().opened, 3);
 	let trace = repo.trace.lock().unwrap();
 	assert!(!trace.contains(&"claim"));
 	assert!(!trace.contains(&"complete"));
@@ -1093,7 +1149,7 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 ) {
 	let mut repo = Repository::new();
 	// A new empty answer is confirmed in a lease of its own before it is saved.
-	repo.revoked_after = Some(if cached { 1 } else { 2 });
+	repo.revoked_after = Some(if cached { 2 } else { 3 });
 	if cached {
 		repo.cached(&digest(&json!([])));
 	}
@@ -1112,15 +1168,32 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 }
 #[rstest]
 #[tokio::test]
-async fn cancelling_receiver_verification_drops_the_original_credential_scope() {
+async fn a_revocation_while_the_receiver_answers_is_refused_before_any_read_or_journal_write() {
+	let mut repo = Repository::new();
+	repo.revoked_after = Some(1);
+	assert!(matches!(
+		run_search(&repo, "aidash://receiver", operation()).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+	assert_eq!(repo.authority.lock().unwrap().active, 0);
+	let trace = repo.trace.lock().unwrap();
+	assert_eq!(&trace[trace.len() - 2..], ["receiver", "description"]);
+	assert!(!trace.contains(&"corpus"));
+	assert!(!trace.contains(&"journal"));
+}
+#[rstest]
+#[tokio::test]
+async fn cancelling_receiver_verification_leaves_no_lease_and_no_journal_write() {
 	let mut repo = Repository::new();
 	repo.blocked = true;
 	let mut pending = Box::pin(run_search(&repo, "aidash://receiver", operation()));
 	assert!(futures_util::poll!(&mut pending).is_pending());
-	assert_eq!(repo.authority.lock().unwrap().active, 1);
+	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	drop(pending);
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();
-	assert_eq!(trace.last(), Some(&"drop_lease"));
+	assert_eq!(trace.last(), Some(&"receiver"));
 	assert!(!trace.contains(&"journal"));
 }

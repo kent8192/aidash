@@ -43,6 +43,7 @@ impl WorkerAuthority {
 	/// The Run's authority as it is now. The caller releases it again.
 	async fn hold_for_script(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 	) -> Result<(RwLockWriteGuard<'_, AuthoritySlot>, VisibilityEpoch)> {
@@ -57,7 +58,7 @@ impl WorkerAuthority {
 			outer.release().await?;
 		}
 		crate::database::authority_change::enter(&store.pool, &tenant).await;
-		let visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+		let visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
 		self.refresh_pod_file_authority(&mut outer, store, run)
 			.await?;
 		Self::remember_file_catalog(outer.active_mut()?, run, None).await?;
@@ -68,11 +69,12 @@ impl WorkerAuthority {
 	/// `UncertainConflict` is a call nobody may repeat.
 	pub(crate) async fn script_invocation(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		call: ScriptCall<'_>,
 	) -> Result<StartInvocationOutcome> {
-		let (mut outer, _visibility) = self.hold_for_script(store, run).await?;
+		let (mut outer, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let result = find(&mut access, run, call).await;
@@ -101,7 +103,7 @@ impl WorkerAuthority {
 		)
 		.await?;
 		pods::require_app_writable_storage(store, &record.tenant, run.task_id).await?;
-		let (mut outer, _visibility) = self.hold_for_script(store, run).await?;
+		let (mut outer, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			// A refused call places no Pod.
 			checked(outer.active_ref()?, run, record).await?;

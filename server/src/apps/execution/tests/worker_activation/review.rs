@@ -1,6 +1,7 @@
 use super::upstream_fixtures;
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::test_root;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
@@ -306,7 +307,11 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	let (f, url, schema) = runtime.parts();
 	let app = fixture.application.clone();
 	let (_, token, root) = bootstrap(&f, &app, "http://localhost:1").await;
-	let parent = f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, root).await
+	})
+	.await
+	.unwrap();
 	// A dependency on the parent would close a cycle through its child.
 	let (status, dependency) = request(
 		&app,
@@ -337,14 +342,14 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task.id)
-		.expect("claim admitted the dependent Task");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task.id)
+	.expect("claim admitted the dependent Task");
 	{
 		let query_bind_1 = [dependency];
 		sqlx::query(
@@ -381,7 +386,11 @@ async fn completed_dependencies_release_wait_without_expiring_timer(
 			break;
 		}
 		assert!(harness.worker_once().await.unwrap(), "{waiting:?}");
-		waiting = f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		waiting = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 	}
 	assert!(
 		matches!(
@@ -500,9 +509,7 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	std::fs::remove_file(pause).unwrap();
 	complete(&f, healthy).await;
 	tokio::time::timeout(Duration::from_secs(10), async {
-		while f
-			.store
-			.inspect_run(&TEST_FIXTURE, invalid)
+		while test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
 			.await
 			.unwrap()
 			.phase != aidash_server::domain::RunPhase::Failed
@@ -512,10 +519,19 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 	})
 	.await
 	.unwrap();
-	let inspected = f.store.inspect_run(&TEST_FIXTURE, invalid).await.unwrap();
+	let inspected =
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, invalid).await)
+			.await
+			.unwrap();
 	assert!(inspected.state_error.is_some());
 	assert_eq!(
-		f.store.task(&TEST_FIXTURE, task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Failed
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -527,7 +543,10 @@ async fn notification_claim_disposes_invalid_context_without_poisoning_healthy_w
 		)
 		.await > 0
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 500).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 500).await)
+			.await
+			.unwrap();
 	assert!(
 		events
 			.iter()
@@ -635,8 +654,7 @@ async fn notification_deferral_waits_for_its_authoritative_unblock(
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 0);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.lease_owner
@@ -698,15 +716,15 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap()
+	.id;
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
 			target: aidash_domain::FailureTarget::Failed,
@@ -730,7 +748,11 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 		federation: f.clone(),
 	};
 	harness.worker_once().await.unwrap();
-	let ended = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let ended = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(ended.status, aidash_domain::TaskStatus::Failed);
 	assert_eq!(
 		ended.outcome,
@@ -774,15 +796,15 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap()
-		.id;
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.unwrap()
+	.id;
 	sqlx::query(
 		&Query::update()
 			.table(a("task_executions"))
@@ -801,8 +823,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.is_none()
 	);
 	assert!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.state
@@ -835,20 +856,21 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	};
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
 		aidash_server::domain::RunControl::Paused
 	);
 	assert!(
-		!f.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.status
-			.is_terminal()
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status
+		.is_terminal()
 	);
 	// Its context is damaged, so only its Agent is checked, and that is withdrawn: resume says
 	// so and does not wake it (#769).
@@ -866,8 +888,7 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 		"{refused}"
 	);
 	assert_eq!(
-		f.store
-			.inspect_run(&TEST_FIXTURE, run)
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
 			.await
 			.unwrap()
 			.control,
@@ -902,18 +923,31 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 	)
 	.await;
 	assert_eq!(status, 200, "{resumed}");
-	let inspected =
-		serde_json::to_value(f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap()).unwrap();
+	let inspected = serde_json::to_value(
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap(),
+	)
+	.unwrap();
 	assert_eq!(inspected["state"]["data"]["reason"], "failure_delivery");
 	assert!(inspected["context"].is_null());
 	assert!(inspected["state_error"].is_string());
 	harness.worker_once().await.unwrap();
 	assert_eq!(
-		f.store.inspect_run(&TEST_FIXTURE, run).await.unwrap().phase,
+		test_root(async |outside| f.store.inspect_run(outside, &TEST_FIXTURE, run).await)
+			.await
+			.unwrap()
+			.phase,
 		aidash_server::domain::RunPhase::Failed
 	);
 	assert_eq!(
-		f.store.task(&TEST_FIXTURE, task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.task(outside, &TEST_FIXTURE, task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Failed
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 0);

@@ -68,14 +68,22 @@ impl AuthorityRepository for Repository {
 	fn seed(&self, manifest: &Manifest) -> Result<String> {
 		crate::apps::federation::transactions::services::seed(&self.runtime.config, manifest)
 	}
-	async fn origin(&self, id: Uuid) -> Result<Option<Origin>> {
-		persistence::binding::<dto::Origin>(&self.runtime, "atomic_subjects", id)
+	async fn origin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Option<Origin>> {
+		persistence::binding::<dto::Origin>(outside, &self.runtime, "atomic_subjects", id)
 			.await
 			.map(|origin| origin.map(|origin| (&origin).into()))
 			.map_err(Into::into)
 	}
-	async fn binding(&self, id: Uuid) -> Result<Option<Binding>> {
-		persistence::binding::<dto::Binding>(&self.runtime, "atomic_preflights", id)
+	async fn binding(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Option<Binding>> {
+		persistence::binding::<dto::Binding>(outside, &self.runtime, "atomic_preflights", id)
 			.await
 			.map(|binding| binding.map(|binding| (&binding).into()))
 			.map_err(Into::into)
