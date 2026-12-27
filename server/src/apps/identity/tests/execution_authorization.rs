@@ -10122,6 +10122,12 @@ async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_re
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
 	let files = LateFiles::new(&mut rig).await;
 	let member = files.late.member.id;
+	// Ordinary channel posts keep their original attachment metadata.
+	let read = json!({"kind":"attachment","id":files.attachment,"representation":"metadata"});
+	assert!(rig.script(member, "thread_read", read, "pixel-info").await);
+	let info = rig.result_of(member, "pixel-info").await.expect("a result");
+	assert_eq!(info["metadata"]["id"], json!(files.attachment), "{info}");
+	assert!(info["metadata"].get("sha256").is_none(), "{info}");
 	let arguments =
 		json!({"id":files.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()});
 	assert!(

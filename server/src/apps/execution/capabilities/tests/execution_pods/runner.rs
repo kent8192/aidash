@@ -212,6 +212,22 @@ fn task_route(path: &str) -> String {
 	}
 }
 
+/// As in conductor_e2e, the participant's own id precedes any quoted ones.
+pub(super) fn participant_id(body: &Value) -> Option<String> {
+	// A request body may nest the text in several layers of JSON strings.
+	let mut messages = body["messages"].to_string();
+	while messages.contains("\\\"") {
+		messages = messages.replace("\\\"", "\"");
+	}
+	let (_, tail) = [r#"{"participant_id":""#, "Participant ID: "]
+		.into_iter()
+		.filter_map(|marker| messages.split_once(marker))
+		.min_by_key(|(prefix, _)| prefix.len())?;
+	tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+		.next()
+		.map(str::to_owned)
+}
+
 impl FakeRunner {
 	pub fn new() -> Self {
 		let runner = Self {
@@ -394,22 +410,8 @@ impl FakeRunner {
 			{
 				state.script.pop_front()
 			} else {
-				// As in conductor_e2e, the participant's own id precedes any quoted ones.
-				// A request body may nest the text in several layers of JSON strings.
-				let mut messages = body["messages"].to_string();
-				while messages.contains("\\\"") {
-					messages = messages.replace("\\\"", "\"");
-				}
-				let seat = [r#"{"participant_id":""#, "Participant ID: "]
-					.into_iter()
-					.filter_map(|marker| messages.split_once(marker))
-					.min_by_key(|(prefix, _)| prefix.len())
-					.and_then(|(_, tail)| {
-						tail.split(|ch: char| {
-							!ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-')
-						})
-						.next()
-					});
+				let participant = participant_id(body);
+				let seat = participant.as_deref();
 				match seat.and_then(|id| state.participant_scripts.get_mut(id)) {
 					Some(queue) => queue.pop_front().or_else(|| {
 						// Let the spoke run. Delivery wakes the hub to import the file.

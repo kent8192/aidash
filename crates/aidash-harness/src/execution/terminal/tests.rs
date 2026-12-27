@@ -12,7 +12,9 @@ struct Scope {
 	metadata: RunMetadata,
 	calls: Vec<&'static str>,
 	grant: bool,
+	cancelled_declaration: bool,
 	denied: bool,
+	recovered: Option<TaskStatus>,
 	input_failed: bool,
 	status: TaskStatus,
 	target: TaskStatus,
@@ -47,7 +49,9 @@ fn scope() -> Scope {
 		metadata: metadata(),
 		calls: vec![],
 		grant: false,
+		cancelled_declaration: false,
 		denied: false,
+		recovered: None,
 		input_failed: false,
 		status: TaskStatus::Running,
 		target: TaskStatus::Failed,
@@ -88,6 +92,13 @@ impl FailureScope for Scope {
 		self.calls.push("grant");
 		Ok(self.grant)
 	}
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+		self.calls.push("declaration");
+		if self.cancelled_declaration {
+			self.finished = Some(TaskStatus::Cancelled);
+		}
+		Ok(self.cancelled_declaration)
+	}
 	async fn admit(&mut self) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
@@ -97,6 +108,12 @@ impl FailureScope for Scope {
 		} else {
 			Ok(())
 		}
+	}
+	async fn recover_terminal_transition(&mut self, _: &Error) -> Result<Option<TaskStatus>> {
+		if self.recovered.is_some() {
+			self.calls.push("recover_terminal_transition");
+		}
+		Ok(self.recovered)
 	}
 	async fn deliver_inputs(&mut self) -> Result<()> {
 		self.calls.push("inputs");
@@ -162,6 +179,37 @@ async fn local_cancellation_still_requires_live_admission(mut scope: Scope) {
 
 #[rstest]
 #[tokio::test]
+async fn cancelled_receiver_declaration_does_not_reenter_delivery(mut scope: Scope) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind};
+	scope.metadata.control = RunControl::Cancelled;
+	scope.metadata.causes.end(TerminalCause::failed(
+		TerminalKind::CouldNot,
+		"instrument offline",
+	));
+	scope.cancelled_declaration = true;
+	assert!(finish_cancelled(&mut scope).await.unwrap());
+	assert_eq!(scope.calls, ["declaration"]);
+	assert_eq!(scope.finished, Some(TaskStatus::Cancelled));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_declaration_without_a_receiver_stop_keeps_its_failed_target(mut scope: Scope) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind};
+	scope.metadata.control = RunControl::Cancelled;
+	scope.metadata.causes.end(TerminalCause::failed(
+		TerminalKind::CouldNot,
+		"instrument offline",
+	));
+	assert!(!finish_cancelled(&mut scope).await.unwrap());
+	assert_eq!(scope.calls, ["declaration"]);
+	let result = deliver(&mut scope).await;
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.finished, Some(TaskStatus::Failed));
+}
+
+#[rstest]
+#[tokio::test]
 async fn cancellation_does_not_replace_saved_failure_delivery(mut scope: Scope) {
 	scope.metadata.control = RunControl::Cancelled;
 	scope.grant = true;
@@ -213,6 +261,24 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 	assert_eq!(scope.calls, ["admit", "pause"]);
 	assert_eq!(scope.paused, Some(unnamed_failure()));
 	assert_eq!(scope.finished, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn denied_delivery_admission_can_reconcile_already_committed_terminal_transition(
+	mut scope: Scope,
+) {
+	scope.denied = true;
+	scope.recovered = Some(TaskStatus::Failed);
+	let result = deliver(&mut scope).await;
+	assert_eq!(result.as_ref().ok().copied(), Some(TaskStatus::Failed));
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(
+		scope.calls,
+		["admit", "recover_terminal_transition", "finish"]
+	);
+	assert_eq!(scope.paused, None);
+	assert_eq!(scope.finished, Some(TaskStatus::Failed));
 }
 
 #[rstest]
