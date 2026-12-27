@@ -30,18 +30,13 @@ async fn working_files_require_explicit_agent_settings(
 	let app = application.application;
 	let (mut policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let mut stripped = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut stripped = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	stripped.version = "1.0.1".into();
 	stripped.binding_normalization = None;
 	for name in ["file_read", "file_search"] {
@@ -50,17 +45,12 @@ async fn working_files_require_explicit_agent_settings(
 			removed.push(json!(name));
 		}
 	}
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				stripped,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		stripped,
+	)
+	.await;
 	policy["subjects"][aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
@@ -447,7 +437,7 @@ let (mut policy, token, task) = common::bootstrap_unassigned(&f, &app, &endpoint
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
-	let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await).await.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), "research", "1.0.0").await;
 	entry.version = "1.1.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"] = json!([]);

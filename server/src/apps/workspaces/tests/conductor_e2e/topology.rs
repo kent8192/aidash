@@ -116,11 +116,8 @@ async fn register_agents(scenario: &Scenario, extra: &[(&str, Value)]) {
 	}
 	common::replace_policy(&f.store, "acme", policy).await;
 	for (id, patch) in extra {
-		let mut entry = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut entry =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		entry.id = (*id).into();
 		entry.binding_normalization = None;
 		for (key, value) in patch.as_object().unwrap() {
@@ -667,7 +664,7 @@ async fn an_agent_with_plugins_cannot_be_a_conducted_participant(
 pub(super) async fn register_image_reader(scenario: &Scenario) {
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.id = "page-model".into();
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{
@@ -675,7 +672,7 @@ pub(super) async fn register_image_reader(scenario: &Scenario) {
 		"verified_at":chrono::Utc::now() - chrono::Duration::hours(1),
 		"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)
 	}]);
-	f.registry.register(&tenant, model).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 	let (status, approved) = common::post(
 		&scenario.app,
@@ -1091,11 +1088,8 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 			};
 			let f = &scenario.runtime;
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			let mut expired_model = f
-				.registry
-				.get(&tenant, "page-model", "1.0.0")
-				.await
-				.unwrap();
+			let mut expired_model =
+				crate::common::registry_entry(&f.registry, &tenant, "page-model", "1.0.0").await;
 			expired_model.config["media_routes"][0]["expires_at"] =
 				json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
 			let mut tx = begin_fixture_deployment(f.store.pool.fixture_driver())
@@ -1136,11 +1130,8 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 	{
 		let f = &scenario.runtime;
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut repaired_model = f
-			.registry
-			.get(&tenant, "page-model", "1.0.0")
-			.await
-			.unwrap();
+		let mut repaired_model =
+			crate::common::registry_entry(&f.registry, &tenant, "page-model", "1.0.0").await;
 		repaired_model.version = "2.0.0".into();
 		repaired_model.config["media_routes"] = json!([{
 			"tag": "fixture/verified-v2",
@@ -1149,7 +1140,7 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 			"verified_at": chrono::Utc::now() - chrono::Duration::hours(1),
 			"expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
 		}]);
-		f.registry.register(&tenant, repaired_model).await.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, repaired_model).await;
 		let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 		let (status, approved) = common::post(
 			&scenario.app,
@@ -1400,9 +1391,9 @@ async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
 	// has a Catalog restriction, so a refused plan is not a failed Root Run.
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.id = "child-model".into();
-	f.registry.register(&tenant, model).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let reference = json!({"id":"child-model","version":"1.0.0"});
 	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 	// Direct Agent approvals require their dependencies to be approved;
@@ -3538,15 +3529,9 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 	.await;
 	assert_eq!(status, 200, "{approval}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		scenario
-			.runtime
-			.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent =
+		crate::common::registry_entry(&scenario.runtime.registry, &tenant, "research", "1.0.0")
+			.await;
 	agent.binding_normalization = None;
 	for version in ["1.1.0", "1.2.0-rc.1"] {
 		agent.version = version.into();
@@ -3589,15 +3574,13 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		registered["config"]["bindings"][0]["target"]["version"],
 		"1.0.0"
 	);
-	let stored = aidash_server::database::test_root(async |outside| {
-		scenario
-			.runtime
-			.registry
-			.get(outside, &tenant, &binding.id, &binding.version)
-			.await
-	})
-	.await
-	.unwrap();
+	let stored = crate::common::registry_entry(
+		&scenario.runtime.registry,
+		&tenant,
+		&binding.id,
+		&binding.version,
+	)
+	.await;
 	assert_eq!(stored.config["bindings"][0]["target"]["version"], "1.0.0");
 
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;

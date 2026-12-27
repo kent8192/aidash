@@ -4546,13 +4546,7 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = aidash_server::database::test_root(async |outside| {
-		p.a.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let run = p.run().await;
 	for operation in ["agent_discover", "task_delegate"] {
@@ -4681,11 +4675,7 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research =
-		p.a.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let run = p.run().await;
 	let inherited = run
@@ -4805,13 +4795,7 @@ async fn a_hop_through_an_executor_the_home_does_not_know_is_refused(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = aidash_server::database::test_root(async |outside| {
-		p.a.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -4985,13 +4969,7 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = aidash_server::database::test_root(async |outside| {
-		p.a.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -5077,13 +5055,7 @@ async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_tar
 			.deployment
 			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = aidash_server::database::test_root(async |outside| {
-		p.a.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let research = crate::common::registry_entry(&p.a.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let home = Home::new(p.b.clone(), p.run().await);
 	let child =
@@ -5434,7 +5406,7 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 	// 2. Approve research@1.0.0 on Target C and verify proven pre-commit non-delivery
 	//    separately from post-commit reply loss.
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research_c = c.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let research_c = crate::common::registry_entry(&c.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&c, "acme", &research_c, &c_node_addr).await;
 
 	*target_drop.lock().await = Some(format!("execution.admissions.nondelivered:{}", node_of(&c)));

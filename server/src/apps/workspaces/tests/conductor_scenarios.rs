@@ -607,14 +607,12 @@ impl Scenario {
 				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
 					"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			test_root(async |outside| {
-				runtime
-					.registry
-					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-					.await
-			})
-			.await
-			.unwrap();
+			crate::common::register_entry(
+				&runtime.registry,
+				&tenant,
+				serde_json::from_value(entry).unwrap(),
+			)
+			.await;
 			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{result}");
@@ -1655,11 +1653,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut author = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	author.id = "skill-author".into();
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -6565,11 +6559,12 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		}
 	});
 	let tenant_name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	runtime
-		.registry
-		.register(&tenant_name, serde_json::from_value(model_entry).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&runtime.registry,
+		&tenant_name,
+		serde_json::from_value(model_entry).unwrap(),
+	)
+	.await;
 	let (status, approved) = common::post(
 		&app,
 		&token,
@@ -7411,11 +7406,7 @@ async fn register_shell_worker(scenario: &Scenario) {
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut worker = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut worker = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	worker.id = "shell-worker".into();
 	worker.binding_normalization = None;
 	// Shell comes with its poll and control operations: approve and bind the

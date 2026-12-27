@@ -20,17 +20,12 @@ async fn fixture_only_call_needs_no_identifiable_starter(#[future(awt)] workbenc
 	use std::collections::VecDeque;
 	let mut wb = workbench;
 	let tool = json!({"id":"simulated-unsafe","version":"1.0.0","kind":"tool","name":{"en":"Simulated"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	test_root(async |outside| {
-		wb.f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(tool).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&wb.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(tool).unwrap(),
+	)
+	.await;
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"simulated-unsafe","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb
@@ -74,17 +69,12 @@ async fn test_approval_belongs_to_its_starter_and_current_policy(
 	.await
 	.unwrap();
 	let tool = json!({"id":"approval-test-tool","version":"1.0.0","kind":"tool","name":{"en":"Approval fixture"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	test_root(async |outside| {
-		wb.f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(tool).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&wb.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(tool).unwrap(),
+	)
+	.await;
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb
@@ -401,17 +391,12 @@ async fn a_call_needing_approval_without_a_starter_is_denied_unasked(
 	use std::{collections::VecDeque, sync::atomic::Ordering, time::Duration};
 	let (mut wb, headers, _) = browser_workbench;
 	let tool = json!({"id":"approval-test-tool","version":"1.0.0","kind":"tool","name":{"en":"Approval fixture"},"description":{"en":"Fixture"},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"approval_tool","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{}/effect",wb.endpoint),"replay":"unsafe"}}});
-	test_root(async |outside| {
-		wb.f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(tool).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&wb.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(tool).unwrap(),
+	)
+	.await;
 	let mut entry = wb.draft["entry"].clone();
 	entry["config"]["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":wb.f.config.deployment,"id":"approval-test-tool","version":"1.0.0"},"alias":"approval_tool","narrow":{}}]);
 	wb.draft = wb

@@ -1205,18 +1205,13 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	let _calls = fixture.calls;
 	let (mut bundle, token, mut task) =
 		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	let default_node = common::default_node(&f.store, "acme").await.node;
 	let node = if named_node {
 		let node = f
@@ -1256,17 +1251,12 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	entry
 		.description
 		.insert("en".into(), "discovered-private-metadata".into());
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		entry,
+	)
+	.await;
 	assert_eq!(
 		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"discovered-only","version":"1.0.0"},"expected_revision":0,"enabled":true,"scope":"node"}))
 		.await

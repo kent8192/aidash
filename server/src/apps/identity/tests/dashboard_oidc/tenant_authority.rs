@@ -2573,9 +2573,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	test_root(async |outside| f.registry.register(outside, &tenant, entry).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry).await;
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3781,9 +3779,7 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry.clone()).await;
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3831,9 +3827,7 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	let context = t.d.context(&t.bob, other).await;
 	let node = t.d.nodes_of(&t.bob, &context, other).await[0]["name"].clone();
 	let other_tenant = aidash_domain::tenancy::TenantName::new(other).unwrap();
-	test_root(async |outside| f.registry.register(outside, &other_tenant, entry).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &other_tenant, entry).await;
 	let (status, approval) =
 		t.d.as_person(
 			&t.bob,
@@ -3906,11 +3900,7 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	server_f
-		.registry
-		.register(&tenant_name, model_entry)
-		.await
-		.unwrap();
+	crate::common::register_entry(&server_f.registry, &tenant_name, model_entry).await;
 
 	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
 	let worker_url = common::with_login(&t.d.url, "aidash_worker");
@@ -4144,11 +4134,7 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	replica_server_f
-		.registry
-		.register(&tenant_name, model_entry)
-		.await
-		.unwrap();
+	crate::common::register_entry(&replica_server_f.registry, &tenant_name, model_entry).await;
 
 	let seeded = Box::pin(configurator_context(
 		&replica_team,

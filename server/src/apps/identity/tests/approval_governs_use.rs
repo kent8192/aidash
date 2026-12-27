@@ -93,13 +93,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			test_root(async |outside| f.registry
-				.register(outside,
-					tenant,
-					serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, tenant, serde_json::from_value(json!({"id":id,"version":version,"kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	let mut runs = vec![];
@@ -773,11 +767,7 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 		.deployment
 		.node(common::second_node_in(f.store.pool.fixture_driver(), "acme").await);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &second).await;
 	let (status, thread) = common::post(
 		&app,
@@ -881,22 +871,12 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let (_, token, first) =
 		common::bootstrap_unassigned(&f, &app, "http://127.0.0.1:9", false, false).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let research = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let research = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	// A second Agent with its own Binding, so withdrawing `research` leaves it untouched.
-	let other = test_root(async |outside| f
-		.registry
-		.register(outside,
-			&tenant,
-			serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
+	let other = crate::common::register_entry(&f
+		.registry, &tenant, serde_json::from_value(json!({"id":"other","version":"1.0.0","kind":"agent","name":{"en":"other"},"description":{"en":"Reads"},"schema":{},
 				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Read","bindings":[],"remove_default":["file_search","file_read"]}}))
-			.unwrap(),
-		)
-		.await).await
-		.unwrap();
+			.unwrap()).await;
 	let first = aidash_server::database::test_root(async |outside| {
 		f.store.task(outside, &TEST_FIXTURE, first).await
 	})

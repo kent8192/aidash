@@ -165,32 +165,22 @@ async fn admit_streaming_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"model",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"model",
+		"1.0.0",
+	)
+	.await;
 	model.version = "1.0.1".into();
 	model.config["streaming"] = json!(true);
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");
@@ -570,10 +560,13 @@ async fn authority_revocation_during_streaming_disposes_blocked_progress_append_
 			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	let observer = aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("acme", "alice", 3600, "fixture")
+	let observer = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "acme", "alice", 3600, "fixture")
+		.await
+	})
 	.await
 	.unwrap();
 	assert_ne!(

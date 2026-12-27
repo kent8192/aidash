@@ -1529,14 +1529,7 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		),
 	] {
 		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
-		test_root(async |outside| {
-			d.federation
-				.registry
-				.register(outside, &name, entry.clone())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&d.federation.registry, &name, entry.clone()).await;
 		entries.push(entry);
 	}
 	{
