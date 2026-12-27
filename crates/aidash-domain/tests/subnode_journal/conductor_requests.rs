@@ -9,10 +9,12 @@ use aidash_domain::topology::team::Notice;
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: true,
 	image_hold_recovery: true,
+	journal_outer_edges: false,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
 	conductor_requests: false,
 	image_hold_recovery: false,
+	journal_outer_edges: false,
 };
 
 fn rid(key: &str) -> ConductorRequestId {
@@ -1847,6 +1849,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	let phase_one_writer = AdmissionPolicy {
 		conductor_requests: true,
 		image_hold_recovery: false,
+		journal_outer_edges: false,
 	};
 
 	// Phase-1 wire compatibility proof before ANY image-hold event is written:
