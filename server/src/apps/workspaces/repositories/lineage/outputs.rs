@@ -1394,21 +1394,32 @@ pub(crate) async fn hand_over_completion_in(
 	// A received manifest carries the producing identity. Its pinned
 	// location travels on the completion. Link only the exact pair.
 	let mut bindings = Vec::new();
+	let task_id = task.id.to_string();
 	for version in &completion.deliverable.outside_versions {
 		let output = Output::outside(version);
 		if let Some(prior) = output.prior_outside(&graph, task.id) {
 			handed.insert(prior);
 			continue;
 		}
-		let expected = output.produced(attempt, task.id)?;
-		let id = expected.id();
-		if graph.produced().get(&id) != Some(&expected) || !handed.insert(id) {
-			continue;
-		}
-		if let Some(binding) = output.binding(&expected, attempt)
-			&& !graph.bindings_for(id).contains(&binding)
-		{
-			bindings.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+		// A failed attempt can have a frozen output but no Completion
+		// carrying its location. Verify the whole original manifest entry
+		// against this version before giving it its first binding.
+		for made in graph.produced().values().filter(|made| {
+			made.kind() == DeliverableKind::OutsideReference
+				&& made.producer_task() == task_id
+				&& graph.bindings_for(made.id()).is_empty()
+		}) {
+			let producer = made.producer_attempt();
+			if &output.produced(producer, task.id)? != made {
+				continue;
+			}
+			let id = made.id();
+			if handed.insert(id)
+				&& let Some(binding) = output.binding(made, producer)
+			{
+				bindings.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+			}
+			break;
 		}
 	}
 	if !bindings.is_empty() {

@@ -157,7 +157,13 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 /// Outside Version evidence belongs to the qualified Home Task, not a bare
 /// UUID that another registered Home can independently use (ADR 0139/0253).
 #[rstest]
-fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, run: Record) {
+#[case::continued(false)]
+#[case::resumed_after_failure(true)]
+fn outside_versions_do_not_cross_home_task_identity(
+	database: DatabaseFuture,
+	run: Record,
+	#[case] first_failed: bool,
+) {
 	const STACK: usize = 64 * 1024 * 1024;
 	std::thread::Builder::new()
 		.stack_size(STACK)
@@ -168,14 +174,20 @@ fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, ru
 				.enable_all()
 				.build()
 				.unwrap()
-				.block_on(async move { outside_versions_home_scope(database.await, run).await });
+				.block_on(async move {
+					outside_versions_home_scope(database.await, run, first_failed).await
+				});
 		})
 		.unwrap()
 		.join()
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn outside_versions_home_scope(database: DatabaseFixture, template: Record) {
+async fn outside_versions_home_scope(
+	database: DatabaseFixture,
+	template: Record,
+	first_failed: bool,
+) {
 	use crate::apps::execution::repositories::deliverables;
 	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
 
@@ -316,19 +328,26 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 			completion.deliverable.outside_versions.len(),
 			index as usize + 1
 		);
+		let failed = first_failed && index == 0;
+		let failure = summary_rejected();
 		let ending = Ending {
 			evidence: AttemptEvidence {
-				completion: Some(&completion),
+				completion: (!failed).then_some(&completion),
+				causes: failed.then_some(&failure),
 				..Default::default()
 			},
-			message: Some(completion.message_id),
+			message: (!failed).then_some(completion.message_id),
 			..Default::default()
 		};
 		let mut tx = store.pool.begin(&acme).await.unwrap();
 		let frozen = terminal::freeze_in(
 			tx.as_mut(),
 			&remote.metadata(),
-			aidash_domain::RunPhase::Completed,
+			if failed {
+				aidash_domain::RunPhase::Failed
+			} else {
+				aidash_domain::RunPhase::Completed
+			},
 			&ending,
 			SettlementVersion::Frozen,
 		)
@@ -350,9 +369,11 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 		outputs::adopt_in(tx.as_mut(), "acme", &task, produced)
 			.await
 			.unwrap();
-		outputs::hand_over_completion_in(tx.as_mut(), "acme", &task, attempt, &completion)
-			.await
-			.unwrap();
+		if !failed {
+			outputs::hand_over_completion_in(tx.as_mut(), "acme", &task, attempt, &completion)
+				.await
+				.unwrap();
+		}
 		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
 			.await
 			.unwrap();
@@ -362,13 +383,27 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 				graph.handed_over(completion.message_id),
 				BTreeSet::from([previous, id])
 			);
+			assert_eq!(
+				graph.bindings_for(previous),
+				&[
+					aidash_domain::settlement::DeliverableBinding::OutsideVersion {
+						deliverable_id: previous,
+						version: foreign.clone()
+					}
+				]
+			);
 			assert!(graph.is_tainted(previous));
 			assert!(!graph.is_tainted(id));
 		} else {
-			assert_eq!(
-				graph.handed_over(completion.message_id),
-				BTreeSet::from([id])
-			);
+			if failed {
+				assert!(graph.bindings_for(id).is_empty());
+				assert!(graph.handed_over(completion.message_id).is_empty());
+			} else {
+				assert_eq!(
+					graph.handed_over(completion.message_id),
+					BTreeSet::from([id])
+				);
+			}
 			lineage::apply_replace_in(
 				tx.as_mut(),
 				"acme",
