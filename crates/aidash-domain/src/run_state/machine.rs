@@ -1141,7 +1141,12 @@ fn apply_observation(
 			node_retry,
 			track_outage_service,
 		} => {
-			if slot.control == RunControl::Cancelled && retry_kind != RetryKind::FailureDelivery {
+			let publishing = retry_kind == RetryKind::Generic
+				&& slot.state.tool().is_ok_and(|tool| tool.finalizing);
+			if slot.control == RunControl::Cancelled
+				&& retry_kind != RetryKind::FailureDelivery
+				&& !publishing
+			{
 				return Err(Error::Conflict(
 					"cancelled Run cannot schedule a step retry".into(),
 				));

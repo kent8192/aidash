@@ -9428,7 +9428,7 @@ async fn card_pass(
 		}
 		// An earlier delivery may need a busy receiver. The Journal retains
 		// that intent even if another ready item can finish in the meantime.
-		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) if outside.is_usable() && error.has_database_code("55P03") => Err(error),
 		Err(error) => return Err(error),
 	};
 	Box::pin(judge::drive_settlement(

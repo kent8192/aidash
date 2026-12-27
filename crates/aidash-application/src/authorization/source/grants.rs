@@ -268,6 +268,25 @@ pub async fn prepare<R: GrantRepository>(
 	task_id: Uuid,
 	input: PrepareInput,
 ) -> Result<Prepared> {
+	prepare_with_mode(repository, task_id, input, false).await
+}
+
+/// Like [`prepare`], but `input.task_model` is an inherited fallback that
+/// yields to any model already recorded on the Task.
+pub async fn prepare_inherited<R: GrantRepository>(
+	repository: &R,
+	task_id: Uuid,
+	input: PrepareInput,
+) -> Result<Prepared> {
+	prepare_with_mode(repository, task_id, input, true).await
+}
+
+async fn prepare_with_mode<R: GrantRepository>(
+	repository: &R,
+	task_id: Uuid,
+	mut input: PrepareInput,
+	inherited: bool,
+) -> Result<Prepared> {
 	let identity = repository
 		.source_identity()
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
@@ -281,6 +300,9 @@ pub async fn prepare<R: GrantRepository>(
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
   let task=scope.task_read(task_id).await?;
+  if inherited && task.task_model.is_some() {
+      input.task_model = None;
+  }
   let node_handoff = scope.node_handoff(task.id).await?;
   aidash_domain::federation::execution::node_handoff::require_target(
       node_handoff.as_ref(), &input.agent, &scope.home_address(), &input.node_id, task.goal.as_deref(),
@@ -301,12 +323,13 @@ pub async fn prepare<R: GrantRepository>(
   let inspection=inspect_new_grant(repository,&mut scope,&input.node_id,request).await?;
   scope.append_subject(executor);
   crate::generation::foreign::check_preparation(&task,inspection.generation.as_ref())?;
+  // Wait for the authorized Task only after the peer has replied. Both the Home
+  // index and a generated Agent's intent rank after the Task (ADR 0256).
+  let current=scope.locked_task(task_id, true).await?;
+  if current.revision!=task.revision || current.task_model!=task.task_model || current.status!=TaskStatus::Open {return Err(Error::Conflict("task changed during grant preparation".into()));}
   let semantic=serde_json::to_value(scope.semantic_binding(&task,&input.node_id,&inspection,&input.semantic).await?)?;
   super::authorize(&mut scope,&task,&input.node_id,&inspection).await?;
   let metadata=serde_json::to_value(&inspection)?;
-  // Keep the original task revision through persistence, after authorizing its read.
-  let current=scope.locked_task(task_id, true).await?;
-  if current.revision!=task.revision || current.task_model!=task.task_model || current.status!=TaskStatus::Open {return Err(Error::Conflict("task changed during grant preparation".into()));}
   let inserted=scope.insert_grant(&input,&task,&metadata).await?;
   if inserted==1 {scope.persist_semantic(input.id,&semantic).await?;}
   let grant=scope.current_grant(input.id).await?;

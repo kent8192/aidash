@@ -132,11 +132,17 @@ impl GrantRepository for SourceRepository {
 		&self,
 		_: &str,
 		_: &str,
-		_: &str,
-		_: &Value,
+		path: &str,
+		input: &Value,
 		_: &ExecutionPrincipal,
 	) -> Result<T> {
 		self.repository.call("source_rpc");
+		self.repository
+			.state
+			.lock()
+			.unwrap()
+			.requests
+			.push((path.into(), input.clone()));
 		if let Some(inspected) = &self.inspected {
 			return Ok(serde_json::from_value(json!(inspected))?);
 		}
@@ -846,4 +852,40 @@ fn a_receiver_reads_the_request_a_description_carries() {
 	.concat();
 	description.authorization_details = twice;
 	assert!(requested_tools(&description).is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn prepare_inherited_yields_to_existing_task_model() {
+	let chosen = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let mut repository = SourceRepository::new();
+	repository.task.status = TaskStatus::Open;
+	repository.task.task_model = Some(chosen.clone());
+	let mut request_input = input();
+	request_input.task_model = Some(inherited);
+	// Inspection stops at receiver unavailable after recording the outgoing inspect request.
+	assert!(
+		use_case::prepare_inherited(&repository, task().id, request_input)
+			.await
+			.is_err()
+	);
+	let requests = repository.repository.state.lock().unwrap().requests.clone();
+	let (_, inspect_body) = requests
+		.iter()
+		.find(|(path, _)| path == "/scoped/execution/inspect")
+		.expect("prepare_inherited must send inspection request");
+	assert_eq!(inspect_body["task_model"], json!(chosen));
 }
