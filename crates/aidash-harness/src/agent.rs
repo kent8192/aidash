@@ -7226,6 +7226,14 @@ async fn invoke_sequential(
 		guard.release().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
+	} else if matches!(contract.identity, ToolIdentity::AgentPlugin(_))
+		&& contract.disclosure == aidash_domain::tool::DisclosureBoundary::Local
+	{
+		// A stdio plugin runs in the Task Pod. Its host checks approval and
+		// the Run under fresh authority before contacting the Runner.
+		guard.release().await?;
+		visibility.suspend().await?;
+		invoke().await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.
