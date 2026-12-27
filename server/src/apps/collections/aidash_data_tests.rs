@@ -734,6 +734,207 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 
 #[rstest]
 #[tokio::test]
+async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_ticks(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::workspaces::repositories::{duties, duty_events};
+	use aidash_domain::duties::{
+		Tick, TickStatus,
+		events::{DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy},
+	};
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, full_policy(tenant, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, clock) = env.seed_run(tenant, &node, &alice).await;
+	let (_, manual) = env.seed_run(tenant, &node, &alice).await;
+	let (_, triggered) = env.seed_run(tenant, &node, &alice).await;
+	let duty_id = env
+		.seed_duty(tenant, thread, &alice, "Digest", "Summarize.")
+		.await;
+	let mut tx = env
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let trigger_id = Uuid::now_v7();
+	let trigger = DutyTrigger {
+		id: trigger_id,
+		duty_id,
+		kind: TriggerKind::Webhook,
+		while_busy: WhileBusy::All,
+		allow_own_events: false,
+		created_at: now - Duration::hours(1),
+		created_by: "alice".into(),
+	};
+	duty_events::insert_trigger(tx.as_mut(), tenant, thread, &trigger)
+		.await
+		.unwrap();
+
+	// A delivery can wake a Task that a genuine clock tick started.
+	let started = Uuid::now_v7();
+	let delivered = Uuid::now_v7();
+	for (id, outcome, run, minutes) in [
+		(started, EventOutcome::Started, &triggered, 3),
+		(delivered, EventOutcome::Delivered, &clock, 2),
+	] {
+		let event = DutyEvent {
+			id,
+			duty_id,
+			trigger_id,
+			seq: 0,
+			source: EventSource::Webhook,
+			topic: None,
+			event_key: None,
+			event_id: Uuid::now_v7(),
+			cause_task_id: None,
+			cause_duty_id: None,
+			chain_depth: 0,
+			redelivered_from: None,
+			attempts: 1,
+			next_retry_at: None,
+			received_at: now - Duration::minutes(minutes),
+			payload: json!({}),
+			payload_visible: true,
+			outcome,
+			reason: None,
+			task_id: Some(run.task_id),
+			router: None,
+		};
+		duty_events::insert_event(
+			tx.as_mut(),
+			tenant,
+			thread,
+			&event,
+			(outcome == EventOutcome::Delivered).then_some(run.id),
+			duty_events::StorageCheck::Unchecked,
+		)
+		.await
+		.unwrap();
+	}
+
+	// The internal tick for the event-started Task sorts ahead of its event.
+	let clock_tick = Uuid::now_v7();
+	let manual_tick = Uuid::now_v7();
+	for (id, task_id, minutes, started_by) in [
+		(clock_tick, clock.task_id, 4, None),
+		(manual_tick, manual.task_id, 1, Some("alice".to_owned())),
+		(Uuid::now_v7(), triggered.task_id, 0, None),
+	] {
+		let at = now - Duration::minutes(minutes);
+		let tick = Tick {
+			id,
+			duty_id,
+			scheduled_at: at,
+			recorded_at: at,
+			status: TickStatus::Started,
+			reason: None,
+			task_id: Some(task_id),
+			started_by,
+		};
+		duties::insert_tick(tx.as_mut(), tenant, thread, &tick)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+				recent: duties(firingLimit: 2) { items { firings { id source outcome } } }
+				older: duties(firingOffset: 2) { items { firings { id source taskId triggerId } } }
+			}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual", "outcome": "started"},
+			{"id": delivered, "source": "webhook", "outcome": "delivered"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
+
+	// A delivery failure still belongs to the Run it woke. Only the other
+	// event created a Task and owns its settlement tick.
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_update_for_mode};
+	use reinhardt::query::{Alias, Expr};
+	for (resource, id, column, value) in [
+		(LockResource::DutyEvents, delivered, "outcome", "failed"),
+		(LockResource::Tasks, triggered.task_id, "status", "FAILED"),
+	] {
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		execute_update_for_mode(
+			tx.as_mut(),
+			resource,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new(column), value)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(pass.settled, 3);
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+			recent: duties(firingLimit: 2) { items { firings { id source } } }
+			older: duties(firingOffset: 2) { items { firings { id source outcome taskId triggerId } } }
+		}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual"},
+			{"id": delivered, "source": "webhook"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "outcome":"failed", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "outcome":"completed", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	#[from(database)] database: DatabaseFuture,
 ) {
