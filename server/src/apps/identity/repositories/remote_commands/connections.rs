@@ -458,6 +458,14 @@ fn remote_refused(replay_safe: bool) -> Value {
 	)
 }
 
+/// Re-checks live grant, Run, target, and owner authority before starting a
+/// journal marker and again immediately before physical HTTP/MCP dispatch,
+/// without holding a database transaction across external I/O.
+#[async_trait::async_trait]
+pub(crate) trait DispatchFence: Send + Sync {
+	async fn recheck(&self, outside: &mut aidash_application::OutsideTx) -> Result<()>;
+}
+
 pub(crate) async fn execute(
 	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
@@ -465,12 +473,15 @@ pub(crate) async fn execute(
 	grant: Uuid,
 	admission: Uuid,
 	work: &ConnectionWork,
+	fence: &dyn DispatchFence,
 ) -> Result<Value> {
 	let ConnectionWork { owner, call, list } = work;
 	let list = *list;
 	let target = target(snapshot, call, list)?;
 	// Listing changes nothing.
 	let replay_safe = list || target.replay_safe();
+	// Refuse withdrawal before writing a started journal marker.
+	fence.recheck(outside).await?;
 	let journal = if list {
 		None
 	} else {
@@ -481,14 +492,29 @@ pub(crate) async fn execute(
 			journal::Start::Send(id) => Some(id),
 		}
 	};
-	let result = async {
+	let prepared = async {
 		let Some(auth) = auth(outside, store, owner, call, &target, admission).await? else {
 			return Ok(None);
 		};
 		if let Some(id) = journal {
 			journal::authentication(outside, store, owner, id, &auth).await?;
 		}
-		match target {
+		Ok(Some(auth))
+	}
+	.await;
+	let result = match prepared {
+		Ok(None) => Ok(None),
+		Err(error) => Err(error),
+		Ok(Some(auth)) => {
+			// Recheck again after credential resolution so withdrawal winning
+			// before physical dispatch abandons the unstarted marker and sends nothing.
+			if let Err(error) = fence.recheck(outside).await {
+				if let Some(id) = journal {
+					journal::abandon(outside, store, owner, id).await?;
+				}
+				return Err(error);
+			}
+			match target {
 			Target::Registry {
 				config,
 				preinstalled,
@@ -555,8 +581,8 @@ pub(crate) async fn execute(
 			}
 		}
 		.map(Some)
-	}
-	.await;
+		}
+	};
 	let (value, failed) = match result {
 		Ok(Some(value)) => (value, false),
 		Ok(None) => {

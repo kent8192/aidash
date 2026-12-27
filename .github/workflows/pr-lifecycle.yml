@@ -29,6 +29,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
           PR_ACTION: ${{ github.event.action }}
+          EVENT_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
           OLD_BASE_REF: ${{ github.event.changes.base.ref.from || '' }}
           EVENT_TIMESTAMP: ${{ github.event.action == 'closed' && (github.event.pull_request.closed_at || github.event.pull_request.updated_at) || github.event.pull_request.updated_at }}
@@ -38,6 +40,7 @@ jobs:
           import json
           import os
           import subprocess
+          from urllib.parse import quote
 
           def parse_ts(raw: str):
               try:
@@ -53,6 +56,8 @@ jobs:
           old_base_ref = os.environ.get("OLD_BASE_REF") or ""
           event_base_ref = os.environ.get("EVENT_BASE_REF") or ""
           event_ts = parse_ts(os.environ.get("EVENT_TIMESTAMP") or "")
+          event_head_ref = os.environ.get("EVENT_HEAD_REF")
+          event_head_sha = os.environ.get("EVENT_HEAD_SHA")
           target_workflows = {"CI", "Desktop"}
           active_states = ("queued", "pending", "in_progress", "waiting")
 
@@ -79,6 +84,28 @@ jobs:
                       break
                   page += 1
 
+          def unique_merged_head(live_pr: dict, run_ts: datetime) -> bool:
+              # Deleted head branches can leave both the run and its check
+              # suite without PR links. Never infer identity from a ref alone.
+              head = live_pr.get("head") or {}
+              opened = parse_ts(live_pr.get("created_at"))
+              merged = parse_ts(live_pr.get("merged_at"))
+              if not (
+                  live_pr.get("number") == pr_number and live_pr.get("state") == "closed"
+                  and opened and merged and opened <= run_ts < merged <= event_ts
+                  and parse_ts(live_pr.get("closed_at")) == event_ts
+                  and head.get("ref") == event_head_ref and head.get("sha") == event_head_sha
+                  and (head.get("repo") or {}).get("id") == head_repo_id
+                  and (live_pr.get("base") or {}).get("ref") == event_base_ref
+              ):
+                  return False
+              # Two results suffice to reject a reused branch or multiple bases.
+              key = quote(repo.split("/")[0] + ":" + event_head_ref, safe="")
+              matches = json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/pulls?state=all&head={key}&per_page=2"], text=True,
+              ))
+              return isinstance(matches, list) and len(matches) == 1 and matches[0].get("number") == pr_number
+
           def matching_generation(run: dict):
               # A workflow run can be associated with several PRs. Do not cancel
               # an ambiguous association on behalf of only one of those PRs.
@@ -93,8 +120,16 @@ jobs:
               run_ts = parse_ts(run.get("created_at"))
               if run_ts is None or run_ts >= event_ts:
                   return None
-              associations = run.get("pull_requests") or []
-              if len(associations) != 1:
+              associations = run.get("pull_requests")
+              if associations == [] and pr_action == "closed":
+                  if (
+                      event_head_ref and event_head_sha and event_base_ref
+                      and run.get("head_branch") == event_head_ref and run.get("head_sha") == event_head_sha
+                      and run.get("path") == f".github/workflows/{run['name'].lower()}.yml"
+                  ):
+                      return (run["id"], run["name"], run_ts, event_head_sha, None)
+                  return None
+              if not isinstance(associations, list) or len(associations) != 1:
                   return None
               assoc = associations[0]
               if (
@@ -155,6 +190,19 @@ jobs:
                   live_pr = json.loads(subprocess.check_output(
                       ["gh", "api", f"repos/{repo}/pulls/{pr_number}"], text=True,
                   ))
+                  if fresh_run.get("pull_requests") == []:
+                      if not unique_merged_head(live_pr, parse_ts(fresh_run["created_at"])):
+                          preserved += 1
+                          print(f"Preserved run {run['id']}: no unique merged PR")
+                          continue
+                      # The extra head lookup must not widen the rerun race.
+                      latest = json.loads(subprocess.check_output(
+                          ["gh", "api", f"repos/{repo}/actions/runs/{run['id']}"], text=True,
+                      ))
+                      if matching_generation(latest) != generation:
+                          preserved += 1
+                          print(f"Preserved run {run['id']}: changed during head lookup")
+                          continue
               except (subprocess.CalledProcessError, ValueError):
                   preserved += 1
                   print(f"Preserved run {run['id']}: could not confirm live identity")

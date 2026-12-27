@@ -403,8 +403,16 @@ struct ListedModel {
 	context_window: Option<u64>,
 	#[serde(default)]
 	max_context_window: Option<u64>,
-	#[serde(default)]
-	max_output_tokens: Option<u64>,
+	#[serde(default, deserialize_with = "reported_output_limit")]
+	max_output_tokens: Option<serde_json::Value>,
+}
+
+// Only an absent field is missing. Keep an explicit null or malformed limit
+// local to its own model so it cannot hide valid siblings in the same catalog.
+fn reported_output_limit<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+	serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 /// Counts only. Keep upstream model IDs, account data and response bodies out of logs.
@@ -440,7 +448,10 @@ fn listed(list: ModelList) -> (Vec<PlanModel>, CatalogExclusions) {
 				excluded.missing_output_limit += 1;
 				return None;
 			};
-			let Some(max_output_tokens) = u32::try_from(output).ok().filter(|tokens| *tokens > 0)
+			let Some(max_output_tokens) = output
+				.as_u64()
+				.and_then(|limit| u32::try_from(limit).ok())
+				.filter(|tokens| *tokens > 0)
 			else {
 				excluded.invalid_output_limit += 1;
 				return None;

@@ -990,6 +990,22 @@ impl Publication {
 async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
+	let metadata = f.run.metadata();
+	let poll = async || {
+		with_outside(async |outside| {
+			crate::apps::identity::services::execution::with_run_access(
+				outside,
+				&f.store,
+				&metadata,
+				false,
+				async |access| status(access, &f.run, f.id).await,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
+	};
 	let (first, first_token, until) = with_outside(async |outside| {
 		ownership::claim(outside, &f.store, TENANT, f.id)
 			.await
@@ -1016,6 +1032,10 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":0,"total":1})
+	);
 
 	expire(&database, f.id).await;
 	let (next, next_token, deadline) = with_outside(async |outside| {
@@ -1052,27 +1072,17 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
 	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":1,"total":1})
+	);
 
 	let receipt = f.publish(&staging, &mut active).await.unwrap();
 	assert_eq!(receipt["status"], "published");
 	assert_eq!(receipt["version"]["version"], 1);
 	assert_eq!(f.inspect().await, (1, vec![]));
 	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
-	let metadata = f.run.metadata();
-	let polled = with_outside(async |outside| {
-		crate::apps::identity::services::execution::with_run_access(
-			outside,
-			&f.store,
-			&metadata,
-			false,
-			async |access| status(access, &f.run, f.id).await,
-		)
-		.await
-	})
-	.await
-	.unwrap()
-	.unwrap();
-	assert_eq!(polled, receipt);
+	assert_eq!(poll().await, receipt);
 	assert_eq!(f.inspect().await, (1, vec![]));
 }
 
@@ -2102,4 +2112,125 @@ async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: Da
 	assert!(matches!(reserve(20, false).await, Err(Error::Conflict(_))));
 	assert!(f.staging_rows().await.is_empty());
 	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::approve(true)]
+#[case::request_changes(false)]
+#[tokio::test]
+async fn drive_job_review_keeps_staged_files_private_until_commit(
+	database: DatabaseFuture,
+	#[case] approve: bool,
+) {
+	use crate::apps::{
+		execution::{models::CompletionReviewRecord, repositories::completion_reviews},
+		workspaces::models::Thread,
+	};
+	use reinhardt::db::orm::Model;
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let mut thread = Thread::objects()
+		.filter(Thread::field_id().eq(f.run.thread_id))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	thread.completion_review = Some(true);
+	Thread::objects()
+		.save_with_executor(tx.as_mut(), &thread)
+		.await
+		.unwrap();
+	assert!(matches!(
+		review::ready(tx.as_mut(), TENANT, f.run.id).await,
+		Err(Error::TransactionPending)
+	));
+	tx.commit().await.unwrap();
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	f.adopt(&staging, &owner).await.unwrap();
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], review::HELD);
+	assert!(!receipt.to_string().contains(&f.digest));
+	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::ready(tx.as_mut(), TENANT, f.run.id).await.unwrap();
+	assert!(
+		review::has_held(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap()
+	);
+	if !approve {
+		review::withdraw(tx.as_mut(), TENANT, f.run.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(f.inspect().await, (0, vec![]));
+		assert_eq!(saved(&database, f.id).await.state, "superseded");
+		return;
+	}
+	let completion = aidash_domain::deliverable::Completion::new(
+		f.run.task_id,
+		&f.run.completion_key(),
+		"done".into(),
+		None,
+	);
+	let id = completion_reviews::open(
+		&mut tx,
+		TENANT,
+		&f.run,
+		&thread.into(),
+		&completion,
+		None,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		review::publish(&mut tx, &f.store, f.run.id, id).await,
+		Err(Error::Conflict(_))
+	));
+	let mut row = completion_reviews::read(tx.as_mut(), id).await.unwrap();
+	row.status = "approved".into();
+	CompletionReviewRecord::objects()
+		.save_with_executor(tx.as_mut(), &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// A changed proposal set must invalidate the existing approval.
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	review::withdraw(tx.as_mut(), TENANT, f.run.id)
+		.await
+		.unwrap();
+	assert!(
+		matches!(review::publish(&mut tx,&f.store,f.run.id,id).await,Err(Error::Conflict(message)) if message == review::PUBLICATION_CHANGED)
+	);
+	tx.rollback().await.unwrap();
+	for commit in [false, true] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let versions = review::publish(&mut tx, &f.store, f.run.id, id)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+		assert_eq!(versions[0].version, 1);
+		assert_eq!(versions[0].paths, vec!["page.txt"]);
+		if commit {
+			tx.commit().await.unwrap();
+			assert_eq!(f.inspect().await, (1, vec![]));
+		} else {
+			tx.rollback().await.unwrap();
+			assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+		}
+	}
 }

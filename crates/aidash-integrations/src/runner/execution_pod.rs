@@ -2,7 +2,7 @@ use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
 use aidash_runner_protocol::task::{
-	BackgroundEnded, OperationRequest, Stopped, ThreadWipe, ThreadWipePrecondition,
+	BackgroundEnded, OperationRequest, Released, Stopped, ThreadWipe, ThreadWipePrecondition,
 	ThreadWipeProbe, Usage,
 };
 use async_trait::async_trait;
@@ -32,6 +32,7 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
 		// These routes share the 60 s stop loop.
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
+		script::STOP_PATH => 75,
 		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
 		// Pod creation includes the 1800 s readiness wait (ADR 0113).
@@ -371,10 +372,9 @@ impl RunnerHttp {
 					"/v2/pods/delete"
 						| "/v2/pods/stop" | "/v2/files/clear-status"
 						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
-						| "/v2/background/ended"
+						| script::STOP_PATH | "/v2/background/ended"
 						| "/v2/layer/checkpoint"
-						| "/v2/layer/release"
-						| "/v2/layer/prune"
+						| "/v2/layer/release" | "/v2/layer/prune"
 						| "/v2/layer/prune-chunk"
 						| "/v2/files/usage"
 				);
@@ -691,6 +691,20 @@ impl ExecutionPodRuntime for RunnerHttp {
 			&json!({"operation_id":operation_id,"scratch_space_id":scratch_space_id,"run_id":run_id}),
 		)
 		.await
+	}
+	async fn script_run(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &script::ScriptRun,
+	) -> Result<script::ScriptReceipt> {
+		self.pod_call(outside, script::RUN_PATH, request).await
+	}
+	async fn script_stop(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &script::ScriptStop,
+	) -> Result<script::ScriptReceipt> {
+		self.pod_call(outside, script::STOP_PATH, request).await
 	}
 	async fn cancel_waiting(
 		&self,
@@ -1106,35 +1120,6 @@ impl RunnerHttp {
 		.await
 	}
 
-	/// Only the typed refusal confirms absence. A successful prune response is
-	/// insufficient, including from a Runner that does not support this check.
-	pub async fn confirm_missing_layer(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-	) -> Result<bool> {
-		match self
-			.at_placement(
-				outside,
-				"/v2/layer/prune",
-				&json!({"confirm_missing":true}),
-				binding,
-			)
-			.await
-		{
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::LayerGone,
-				..
-			}) => Ok(true),
-			Err(ExecutionPodError::Remote {
-				code:
-					ExecutionPodErrorCode::LayerPresent | ExecutionPodErrorCode::UnconfirmedLayerVolume,
-				..
-			}) => Ok(false),
-			result => result.map(|_| false),
-		}
-	}
-
 	/// A missing volume still needs preservation and a second check.
 	pub async fn prune_layer(
 		&self,
@@ -1191,7 +1176,19 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
-		self.at_placement(outside, path, body, binding).await
+		let receipt = self.at_placement(outside, path, body, binding).await?;
+		// The outbox relinquishes ownership of the volume on success.
+		if path == "/v2/layer/release"
+			&& !serde_json::from_value::<Released>(receipt.clone())
+				.is_ok_and(|r| r.gone ^ r.released)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+				message: "Runner did not confirm Task Layer release".into(),
+				call: None,
+			});
+		}
+		Ok(receipt)
 	}
 
 	/// `EnsurePod` at the bound placement (#1731): once the Space Base reached

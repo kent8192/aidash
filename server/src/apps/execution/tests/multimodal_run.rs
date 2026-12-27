@@ -808,10 +808,10 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true,"carry_over":false}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	// Reserve space at admission for capabilities this prefix-batching case
-	// never loads, leaving room at dispatch for the preceding Native evidence.
+	// Deferred exposure leaves unused capabilities out of the request head,
+	// leaving room at dispatch for the preceding Native evidence.
 	agent.version = "1.0.4".into();
-	agent.config["exposure"] = json!({"version":"deferred@1", "skill_bytes":12_288});
+	agent.config["exposure"] = json!({"version":"deferred@1"});
 	let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.4"},"expected_revision":0,"enabled":true,"carry_over":false}))

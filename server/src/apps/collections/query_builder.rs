@@ -2,6 +2,7 @@
 //! aggregates into parameterized Reinhardt `JsonKeyPath` ORM queries (#1655).
 //!
 //! No raw SQL is constructed here.
+use super::framework;
 use super::models::RecordRow;
 use crate::{Error, Result};
 use aidash_domain::collections::{
@@ -26,10 +27,6 @@ use reinhardt::query::{
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 /// Builds a `JsonKeyPath<RecordRow>` rooted at `RecordRow::field_data()`.
 pub(crate) fn json_key_path(path: &FieldPath) -> Result<JsonKeyPath<RecordRow>> {

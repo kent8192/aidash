@@ -36,11 +36,21 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 	drop(first_replica);
 	drop(second_replica);
 	let restarted = database.pool().await;
-	crate::database::test_root(async |outside| {
-		confirm(outside, &restarted, &deployment, winner).await
-	})
-	.await
-	.unwrap();
+	let (result, statements) = crate::egress_tests::statements::recorded(
+		crate::database::test_root(async |outside| {
+			confirm(outside, &restarted, &deployment, winner).await
+		}),
+	)
+	.await;
+	result.unwrap();
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|sql| sql.contains("runner_allocation_journals"))
+			.count(),
+		1,
+		"each poll must check the persisted pin in a single statement"
+	);
 	assert!(matches!(
 		crate::database::test_root(async |outside| confirm(
 			outside,
@@ -50,7 +60,7 @@ async fn two_native_replicas_and_a_restart_retain_the_first_trusted_runner_insta
 		)
 		.await)
 		.await,
-		Err(Error::Internal(_))
+		Err(Error::Internal(message)) if message.contains("allocation journal identity changed")
 	));
 	// A failure cannot mutate the first pin; it remains recoverable by restoring that journal.
 	crate::database::test_root(async |outside| {

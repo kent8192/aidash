@@ -19,7 +19,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::apps::workspaces::models::{
-	ScratchSpace as SpaceRecord, ScratchSpaceMember as MemberRecord,
+	ScratchSpace as SpaceRecord, ScratchSpaceHeartbeat, ScratchSpaceMember as MemberRecord,
 	ScratchSpaceSettings as SettingsRecord,
 };
 use crate::{
@@ -116,23 +116,18 @@ async fn load_with_lock(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	let row = if let Some(lock) = lock {
+		let resource = crate::database::lock_order::LockResource::ScratchSpaces;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
 		let behavior = if crate::database::sweep::active() {
 			Some(crate::database::lock_order::NonBlocking::Nowait)
 		} else {
-			// lock-wait: interactive edits serialize this required row through commit.
-			None
+			// The Item Judge discovers Spaces from participant bindings after
+			// authority checks. A late read must return 55P03 to the owner.
+			crate::database::lock_order::late_in(tx, resource, &keys).await?
 		};
-		crate::database::lock_order::query_optional(
-			tx,
-			crate::database::lock_order::LockResource::ScratchSpaces,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			lock,
-			behavior,
-			query,
-			None,
-		)
-		.await?
-		.map(crate::database::native::Row::into_inner)
+		crate::database::lock_order::query_optional(tx, resource, keys, lock, behavior, query, None)
+			.await?
+			.map(crate::database::native::Row::into_inner)
 	} else {
 		let (sql, values) = query.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values)).await?
@@ -481,10 +476,20 @@ async fn touch(
 			return Ok(());
 		}
 	}
-	// The first use inserts the row. Any heartbeat, fresh or held by
-	// another use, means there is nothing to insert, so only two first uses
-	// at once meet here; the later one would wait for the earlier Tool to
-	// finish. It may wait 1 ms, then skips, as a busy heartbeat above does.
+	// A fresh or busy heartbeat needs no insert. A plain read sees the
+	// committed row even when another Tool holds its update lock.
+	if !ScratchSpaceHeartbeat::objects()
+		.filter(ScratchSpaceHeartbeat::field_tenant().eq(tenant))
+		.filter(ScratchSpaceHeartbeat::field_space_id().eq(id))
+		.values(&["space_id"])
+		.rows_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.is_empty()
+	{
+		return Ok(());
+	}
+	// Another Tool's first insert may still be invisible. Wait at most 1 ms.
 	// The savepoint keeps the refusal from aborting the Tool's transaction,
 	// and rolling back to it also restores `lock_timeout`.
 	let existing = Query::select()

@@ -104,12 +104,30 @@ impl Executor<'_> {
 		};
 		let directory = scripts::directory(run.task_id);
 		let field = invocation.language.code_field();
-		let tool_calls = scripts::plan(invocation, &directory)
+		let mut invocation = invocation.clone();
+		let key_scope = if let Some(feedback) = completion_review::feedback(run) {
+			// Router stdin is a JSON object. A Watcher normally has empty stdin.
+			let mut input = if invocation.stdin.trim().is_empty() {
+				json!({})
+			} else {
+				serde_json::from_str(&invocation.stdin)?
+			};
+			input
+				.as_object_mut()
+				.ok_or_else(|| Error::Invalid("invalid Duty script input".into()))?
+				.insert("completion_feedback".into(), json!(feedback));
+			invocation.stdin = serde_json::to_string(&input)?;
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt)
+				.as_uuid()
+		} else {
+			run.id
+		};
+		let tool_calls = scripts::plan(&invocation, &directory)
 			.into_iter()
 			.enumerate()
 			.map(|(index, code)| {
 				let mut arguments = json!({
-					"idempotency_key": scripts::call_key(run.id, index),
+					"idempotency_key": scripts::call_key(key_scope, index),
 					"expected_revision": 0,
 				});
 				arguments[field] = json!(code);
@@ -317,9 +335,52 @@ impl Executor<'_> {
 			)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
+		self.complete_script(outside, run, token, home, guard, stdout)
+			.await
+	}
+
+	/// The one step of a Run made for a Script tool call (#1657 d9): it waits for
+	/// the command without holding authority and completes with its JSON output.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) async fn script_tool_step(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		visibility: &mut dyn ExecutionVisibility,
+		invocation: Uuid,
+	) -> Result<()> {
+		visibility.suspend().await?;
+		let output =
+			timings::tool(self.environment.run_script_tool(outside, run, invocation)).await;
+		if let Some(guard) = guard {
+			guard.release().await?;
+		}
+		let resumed = visibility.resume().await;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		resumed?;
+		let text = serde_json::to_string(&output?)?;
+		self.complete_script(outside, run, token, home, guard, text)
+			.await
+	}
+
+	/// Ends a Run without a model: `text` becomes its Task's completion.
+	async fn complete_script(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		text: String,
+	) -> Result<()> {
 		let key = run.completion_key();
 		let mut completion =
-			aidash_domain::deliverable::Completion::new(run.task_id, &key, stdout, None);
+			aidash_domain::deliverable::Completion::new(run.task_id, &key, text, None);
 		self.environment
 			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
@@ -328,13 +389,42 @@ impl Executor<'_> {
 				.action(outside, "task.complete", "task", run.task_id)
 				.await?;
 		}
+		if !self
+			.prepare_before_complete(outside, home, run, token, &completion)
+			.await?
+		{
+			return Ok(());
+		}
 		match home.complete(outside, &key, &completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
+			Err(Error::UnresolvedChildren) => {
+				if let Some(guard) = guard {
+					guard.action("human.request", "run", run.id).await?;
+				}
+				// Only a durable wait advances the request key. Replaying a lost
+				// response therefore finds the same request, even after restart.
+				let request_key = format!("{}:{}:script_children", run.id, run.step);
+				let request = home.human_request(run,"INFORMATION_REQUEST","Resolve outstanding subtasks and answer to retry completion of the existing script result, or cancel the parent Task.",&request_key).await?;
+				// Keep the settled operation receipt and its original invocation key.
+				// The answer authorizes another completion attempt, never a new script.
+				let mut resume = run.state.tool()?.clone();
+				resume.wait_result = Some(output);
+				run.state = RunState::Waiting(Box::new(WaitingState::Human {
+					request_id: request.id,
+					answer_by: None,
+					resume: ResumeState::ToolCall(Box::new(resume)),
+				}));
+				run.step += 1;
+				return store
+					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
+					.await;
+			}
 			result => result?,
 		};
 		run.state = RunState::Completed(TerminalState {});
-		store
+		self.environment
+			.store()
 			.save_run(
 				run,
 				token,

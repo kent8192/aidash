@@ -6,7 +6,7 @@ use super::tenant_administration::TenantAdministrations;
 use crate::apps::identity::{
 	models::{AdministrationActor, AdministrationEvent},
 	oidc::BrowserOrigin,
-	repositories::{manual_keys as records, node_recovery, node_registrations, nodes},
+	repositories::{manual_keys, node_recovery, node_registrations, nodes, receiving_keys},
 	serializers::manual_keys::{KeyChange, ReceivingKeyStatus},
 };
 use crate::authorization::identity::Actor;
@@ -59,7 +59,7 @@ impl ManualKeys {
 					nodes::lock_tenant(tx, &tenant).await?;
 					node_recovery::hold_name(tx, &tenant, node.as_str()).await?;
 					let locked = if change.is_some() {
-						Some(records::record(tx, &owner, true).await?)
+						Some(receiving_keys::record(tx, &owner, true).await?)
 					} else { None };
 					let snapshot = administrator.hold(tx, snapshot).await?;
 					let writing = change.is_some();
@@ -120,9 +120,9 @@ async fn apply(
 ) -> Result<ReceivingKeyStatus> {
 	let record = match locked {
 		Some(record) => record,
-		None => records::record(tx, owner, false).await?,
+		None => receiving_keys::record(tx, owner, false).await?,
 	};
-	let status = records::control(tx, owner, record, change).await?;
+	let status = manual_keys::control(tx, owner, record, change).await?;
 	if let Some(change) = change {
 		let ReceivingKeyOwner::Registration {
 			tenant,

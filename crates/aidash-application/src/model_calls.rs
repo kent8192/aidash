@@ -132,6 +132,15 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn losing_a_remote_attachment_before_sending_does_not_dispatch_the_request() {
+		let blocked = Err(Error::Port(Box::new(
+			crate::ports::execution::media::RemoteAttachmentChanged,
+		)));
+		assert_eq!(usage(&blocked), UsageOutcome::not_dispatched());
+		assert_eq!(outcome(&blocked), Outcome::Refused);
+	}
+
+	#[test]
 	fn only_a_wait_before_provider_io_is_a_known_non_dispatch() {
 		use crate::recovery::{DependencyWait, ProviderAdmissionWait};
 

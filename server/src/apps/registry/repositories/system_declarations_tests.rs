@@ -3,6 +3,7 @@ use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::authorization::{Authorization, catalog, identity::Actor};
 use crate::database::test_root;
+use crate::egress_tests::statements::recorded;
 use crate::store::Store;
 use aidash_domain::registry::EntityRef;
 use rstest::rstest;
@@ -112,7 +113,12 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 	let read = store
 		.pool
 		.scoped(&scope(&tenant), async |tx| {
-			bindings::system_definition(&mut **tx, DEPLOYMENT, &reference).await
+			let (result, statements) = recorded(bindings::system_definition(
+				&mut **tx, DEPLOYMENT, &reference,
+			))
+			.await;
+			assert_eq!(statements.len(), 1, "{statements:#?}");
+			result
 		})
 		.await
 		.unwrap();
@@ -138,4 +144,14 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 		.await
 		.unwrap();
 	assert_eq!(stored(&store, &tenant, &reference).await, built);
+
+	// A registration in another Tenant cannot make this build's entry visible.
+	let unseeded = database.tenant("unseeded").await;
+	let missing = store
+		.pool
+		.scoped(&unseeded, async |tx| {
+			bindings::system_definition(&mut **tx, DEPLOYMENT, &reference).await
+		})
+		.await;
+	assert!(matches!(missing, Err(crate::Error::NotFound(_))));
 }

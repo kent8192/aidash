@@ -1003,6 +1003,31 @@ impl HomeRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
+	async fn prepare_inherited(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		task: Uuid,
+		input: PrepareInput,
+	) -> Result<Prepared> {
+		if self.worker.is_some() {
+			return aidash_application::authorization::source::grants::prepare_inherited(
+				outside, self, task, input,
+			)
+			.await;
+		}
+		let Some(actor) = self.actor.clone() else {
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)
+			.into());
+		};
+		crate::authorization::remote::RemoteGrants {
+			runtime: self.runtime.clone(),
+		}
+		.prepare_inherited(outside, actor, task, input)
+		.await
+		.map_err(Into::into)
+	}
 	async fn semantic_status(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

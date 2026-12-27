@@ -128,7 +128,7 @@ impl Watch<Delivery> for RunContext {
 		Watch::<Event>::drains(&self.base)
 	}
 	async fn idle_authority(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
-		self.base.authority(outside, false).await
+		self.base.authority(outside, StreamCheck::Idle).await
 	}
 	async fn periodic_authority(
 		&self,
@@ -286,7 +286,7 @@ impl Service {
 			run: Arc::new(target),
 			tenancy: Arc::new(tenancy),
 		};
-		context.base.authority(outside, true).await?;
+		context.base.authority(outside, StreamCheck::Open).await?;
 		let cursor = {
 			let _visibility =
 				VisibilityEpoch::begin_for(outside, &context.base.f.store, "sse").await?;
@@ -358,8 +358,8 @@ async fn read_run(
 			let rows = store
 				.inference_page(outside, &context.tenancy, context.run.id, cursor, PAGE)
 				.await?;
-			let (_, pending) = store
-				.inference_bounds(outside, &context.tenancy, context.run.id)
+			let pending = store
+				.inference_pending(outside, &context.tenancy, context.run.id)
 				.await?;
 			Ok::<_, Error>((rows, pending))
 		}

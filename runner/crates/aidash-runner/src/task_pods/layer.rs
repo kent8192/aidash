@@ -140,7 +140,7 @@ impl Controller {
 			// A Pod may have bound the claim since it was read. An unbound one
 			// holds no files, and `stale` makes the server ask again.
 			let (_, held) = self.held(&p).await?;
-			still_granted(lease)?;
+			still_granted(&p, lease)?;
 			if !held
 				.is_some_and(|held| held.metadata.uid == claim.metadata.uid && never_bound(&held))
 			{
@@ -309,7 +309,7 @@ impl Controller {
 	) -> Reply<Reader> {
 		let reader = {
 			let _lock = self.execution_lock.lock().await;
-			still_granted(lease)?;
+			still_granted(p, lease)?;
 			let (pod, held) = self.held(p).await?;
 			if pod.is_some_and(|pod| !live::ended(&pod)) {
 				return Err(stale());
@@ -533,13 +533,18 @@ impl Controller {
 		lease: i64,
 	) -> Reply<Option<String>> {
 		let _lock = self.execution_lock.lock().await;
-		still_granted(lease)?;
+		still_granted(p, lease)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(p).await?;
 		let Some(claim) = self.kube.get_claim(name).await.map_err(|_| unavailable())? else {
 			return Ok(None);
 		};
-		let uid = claim.metadata.uid.clone().ok_or_else(unavailable)?;
+		let uid = claim
+			.metadata
+			.uid
+			.clone()
+			.filter(|uid| !uid.is_empty())
+			.ok_or_else(unavailable)?;
 		if named.is_some_and(|named| named != uid) {
 			return Ok(None);
 		}
@@ -574,7 +579,7 @@ impl Controller {
 		}
 		if claim.metadata.deletion_timestamp.is_none() {
 			// Removing the reader can outlast the lease.
-			still_granted(lease)?;
+			still_granted(p, lease)?;
 			// `execution_lock` is held, so an API that does not answer must not
 			// keep every other Pod waiting.
 			tokio::time::timeout(CLAIM_WAIT, self.kube.delete_claim(name, &uid))
@@ -597,7 +602,7 @@ impl Controller {
 		};
 		let _reading = self.use_reader(&p).await?;
 		let _lock = self.execution_lock.lock().await;
-		still_granted(request.lease_expires_at)?;
+		still_granted(&p, request.lease_expires_at)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(&p).await?;
 		let (_, claim) = self.held(&p).await?;

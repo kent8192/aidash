@@ -573,6 +573,34 @@ fn journal_tool_selection_uses_the_deployment_runner_configuration() {
 }
 
 #[rstest]
+#[case::ascii_at_limit("x".repeat(2048), Some(0))]
+#[case::ascii_too_long("x".repeat(2049), None)]
+// The end of line 3's prefix plus the start of İgamma takes 2048 bytes, then 2049 in lowercase.
+#[case::expands("東💡".repeat(292) + "İGA", Some(1))]
+#[case::shrinks("K".repeat(683), None)]
+#[tokio::test]
+async fn journal_search_limits_the_original_query_bytes(
+	fixture: Fixture,
+	#[case] query: String,
+	#[case] hits: Option<usize>,
+) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = invoke_builtin(&search, &ctx, json!({"query":query}), "").await;
+	if let Some(count) = hits {
+		assert_eq!(result.unwrap()["results"].as_array().unwrap().len(), count);
+	} else {
+		let Err(Error::ToolRefused(reason)) = result else {
+			panic!("expected an overlong query refusal, got {result:?}");
+		};
+		assert_eq!(reason, KnowledgeRefusal::JournalQueryTooLong.boxed());
+	}
+}
+
+#[rstest]
 #[tokio::test]
 async fn journal_hit_seeks_to_the_match_in_one_bounded_read(fixture: Fixture) {
 	let ctx = ToolContext {
@@ -1133,7 +1161,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
-		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 		(
 			VERSION,
 			"request_reply",
@@ -2475,11 +2503,10 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
-/// `uncertain_call` belongs to human_request 1.2.0, which only the current
-/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+/// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
-fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, REQUESTS_VERSION, VERSION};
 	let tools = builtins();
 	let tool = &tools["human_request"];
 	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
@@ -2487,6 +2514,7 @@ fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
 	lost_call["uncertain_call"] = json!("run:1:0");
 	for (agent, version, allowed) in [
 		(ID, VERSION, true),
+		(ID, REQUESTS_VERSION, true),
 		(ID, DECISIONS_VERSION, false),
 		("worker", VERSION, false),
 	] {
@@ -2538,6 +2566,88 @@ fn a_blank_or_null_participant_asks_the_requester() {
 	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
+#[test]
+fn queue_enqueue_distinguishes_admission_from_manifest_delivery() {
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	let declaration = tool.declaration();
+	assert_eq!(
+		declaration.description,
+		"Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item."
+	);
+	let description = tool.specification().description;
+	for guidance in [
+		"final=false (default), you keep your work and continue immediately",
+		"final=true, you hand off your work on admission and wait for a team notice",
+		"manifest arrives separately when all items finish",
+		"Other notices can wake you sooner",
+		"wave input is a display name",
+		"receipt's host-assigned wave ID for queue_wave_read",
+		"Not available inside a Work Queue Item",
+	] {
+		assert!(description.contains(guidance), "missing {guidance:?}");
+	}
+}
+
+#[test]
+fn queue_enqueue_renders_guidance_without_rewriting_the_saved_binding() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::registry::{
+		bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+		rules::digest,
+	};
+
+	let tool = builtins().remove("queue_enqueue").unwrap();
+	// The Feeder normally receives the intrinsic tool. Also exercise the
+	// saved-definition rendering path independently of today's seed list.
+	let legacy: std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> =
+		serde_json::from_str(include_str!(
+			"../registry/system/legacy/conducted_tool_specs.json"
+		))
+		.unwrap();
+	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+		let mut identity = QualifiedRef::builtin("aidash://local", "queue_enqueue");
+		identity.version = version.into();
+		let mut definition =
+			crate::test_support::entry(&identity.id, "tool", json!({"operation":"queue_enqueue"}));
+		definition.version = version.into();
+		let mut spec = tool.declaration();
+		if version == "1.0.0" {
+			spec = legacy["queue_enqueue"].clone();
+		} else if version == "1.1.0" {
+			spec.parameters["properties"]["items"]["items"]["oneOf"][1]["properties"]["inputs"]["items"] =
+				json!({"type":"string"});
+		}
+		definition
+			.description
+			.insert("en".into(), spec.description.clone());
+		definition.schema = spec.parameters.clone();
+		let saved = ResolvedBinding {
+			identity,
+			digest: digest(&json!(definition)),
+			definition,
+			origin: BindingOrigin::Explicit,
+			alias: Some("queue_enqueue".into()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let binding: ResolvedBinding = serde_json::from_value(json!(saved)).unwrap();
+		let rendered = bound_specification(&binding, tool.specification());
+		assert_eq!(rendered.parameters, spec.parameters);
+		assert_eq!(digest(&json!(binding.definition)), saved.digest);
+		assert_eq!(binding, saved);
+		if version == "1.0.0" {
+			assert_eq!(rendered.description, spec.description);
+		} else {
+			assert_eq!(rendered.description, tool.specification().description);
+			assert!(rendered.description.contains("final=false"));
+			assert!(rendered.description.contains("host-assigned wave ID"));
+		}
+	}
+}
+
 #[rstest]
 #[case::omitted(json!({"queue": "pages", "items": ["p1"]}), json!({"queue": "pages", "items": ["p1"]}))]
 #[case::final_false(json!({"queue": "pages", "items": ["p1"], "final": false}), json!({"queue": "pages", "items": ["p1"], "final": false}))]
@@ -2558,12 +2668,6 @@ async fn queue_enqueue_accepts_optional_final_default_false(
 			.unwrap()
 			.contains(&json!("final"))
 	);
-	assert!(tool.description.contains("default false"));
-	assert!(
-		tool.description
-			.contains("Not available inside a Work Queue Item")
-	);
-
 	let spec = tool.specification().parameters;
 	super::check_call_arguments("queue_enqueue", &spec, &input).unwrap();
 

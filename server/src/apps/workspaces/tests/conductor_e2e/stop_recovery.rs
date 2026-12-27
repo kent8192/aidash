@@ -74,9 +74,7 @@ where
 
 /// A transaction that reads every Tenant's rows.
 async fn deployment(s: &Scenario) -> sqlx::Transaction<'static, sqlx::Postgres> {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	tx
@@ -1355,19 +1353,20 @@ fn from_member(body: &Value) -> bool {
 }
 
 pub(super) fn script_restarting_worker(s: &Scenario) {
+	script_member_replies(
+		s,
+		VecDeque::from([
+			call("work_return", json!({"content":"First pass complete."})),
+			call("work_return", json!({"content":"Report checked."})),
+		]),
+	);
+}
+
+pub(super) fn script_member_replies(s: &Scenario, mut members: VecDeque<Value>) {
 	let mut read = std::collections::BTreeSet::new();
-	let mut returned = false;
 	s.respond_with(move |body| {
-		if let Some(reply) = catch_up_reply(&mut read, body) {
-			return Some(reply);
-		}
-		from_member(body).then(|| {
-			let content = if std::mem::replace(&mut returned, true) {
-				"Report checked."
-			} else {
-				"First pass complete."
-			};
-			call("work_return", json!({"content":content}))
+		catch_up_reply(&mut read, body).or_else(|| {
+			from_member(body).then(|| members.pop_front().expect("unexpected member turn"))
 		})
 	});
 }
@@ -1502,19 +1501,17 @@ async fn restarting_before_the_first_ask_keeps_only_undelivered_seat_instruction
 		Start::Playbook(book, true),
 	)
 	.await;
-	let mut read = std::collections::BTreeSet::new();
-	let mut members = VecDeque::from([
-		call("work_return", json!({"content":"First pass complete."})),
-		ask(first_question),
-		call("work_return", json!({"content":"Subtotal checked."})),
-		ask(second_question),
-		call("work_return", json!({"content":"Grand total checked."})),
-		call("work_return", json!({"content":"Report checked."})),
-	]);
-	scenario.respond_with(move |body| {
-		catch_up_reply(&mut read, body)
-			.or_else(|| from_member(body).then(|| members.pop_front()).flatten())
-	});
+	script_member_replies(
+		&scenario,
+		VecDeque::from([
+			call("work_return", json!({"content":"First pass complete."})),
+			ask(first_question),
+			call("work_return", json!({"content":"Subtotal checked."})),
+			ask(second_question),
+			call("work_return", json!({"content":"Grand total checked."})),
+			call("work_return", json!({"content":"Report checked."})),
+		]),
+	);
 	scenario.advance_until(|r| r.recovery.team_wait).await;
 	let card = scenario.card().await;
 	let worker = card["participants"]

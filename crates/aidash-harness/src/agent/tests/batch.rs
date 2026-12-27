@@ -1391,6 +1391,7 @@ impl ExecutionEnvironment for Bench {
 			tool_parallelism: self.0.parallelism,
 			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
+			prompt_cache_ttl: Default::default(),
 		})
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {

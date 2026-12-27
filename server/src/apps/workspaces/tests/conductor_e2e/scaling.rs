@@ -210,9 +210,7 @@ async fn open_gated_queue(
 // ---- database access -------------------------------------------------------
 
 async fn exec(s: &Scenario, sql: &str) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query(sql).execute(&mut *tx).await.unwrap();
@@ -252,9 +250,7 @@ async fn pod_capacity_wait(s: &Scenario, task: Uuid, kind: &str) {
 }
 
 async fn count(s: &Scenario, sql: &str) -> i64 {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let count = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap();
@@ -263,9 +259,7 @@ async fn count(s: &Scenario, sql: &str) -> i64 {
 }
 
 async fn text(s: &Scenario, sql: &str) -> Option<String> {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let found = sqlx::query_scalar(sql)

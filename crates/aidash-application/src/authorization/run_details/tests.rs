@@ -557,7 +557,7 @@ async fn visibility_alone_refuses_what_inspection_refuses(
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
 	assert!(!state.calls.contains(&"invocations".into()));
 }
-/// A scope for [`visible_many_in`]: Runs come only from the batched read.
+/// A scope for [`visible_many_counted_in`]: Runs come only from the batched read.
 struct Many {
 	raws: Vec<RawRun>,
 	denied: Uuid,
@@ -652,7 +652,7 @@ async fn many_runs_are_read_once_and_prepared_once_per_thread(repository: Reposi
 		calls: vec![],
 	};
 	let ids = [10, 11, 12, 13, 14, 15].map(id);
-	let visible = visible_many_in(&mut scope, &ids).await.unwrap();
+	let (visible, _) = visible_many_counted_in(&mut scope, &ids).await.unwrap();
 	let shown: Vec<_> = ids
 		.iter()
 		.map(|key| visible[key].as_ref().map(|run| run.id))

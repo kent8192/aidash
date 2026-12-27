@@ -7,8 +7,59 @@ use crate::apps::{
 use aidash_application::authorization::commands::effects;
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
+// Only the opt-in integration-test feature compiles this per-child, one-shot
+// barrier. No request input or production configuration can arm it.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod onward_model_regression {
+	use std::{
+		collections::HashMap,
+		sync::{LazyLock, Mutex},
+	};
+	use tokio::sync::oneshot;
+	use uuid::Uuid;
+
+	type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+	static GATES: LazyLock<Mutex<HashMap<Uuid, Gate>>> =
+		LazyLock::new(|| Mutex::new(HashMap::new()));
+
+	pub fn arm(child: Uuid) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+		let (entered, observed) = oneshot::channel();
+		let (resume, released) = oneshot::channel();
+		assert!(
+			GATES
+				.lock()
+				.unwrap()
+				.insert(child, (entered, released))
+				.is_none()
+		);
+		(observed, resume)
+	}
+
+	pub(super) async fn pause(child: Uuid) {
+		let gate = GATES.lock().unwrap().remove(&child);
+		if let Some((entered, released)) = gate {
+			let _ = entered.send(());
+			let _ = released.await;
+		}
+	}
+}
+
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	if input.operation == "run_message_cancelled_attempt" {
+		let attempt = serde_json::from_value(input.data["attempt_id"].clone())?;
+		return Ok(serde_json::Value::Bool(
+			crate::apps::identity::repositories::remote_commands::cancelled_attempt(
+				&f,
+				&admitted,
+				input.grant_id,
+				input.admission_id,
+				attempt,
+			)
+			.await?,
+		));
+	}
 	if matches!(
 		input.operation.as_str(),
 		"transition"
@@ -33,11 +84,23 @@ async fn handle_once(
 
 		let node = &admitted.sender.to_string();
 		let (mut access, description) =
-			crate::database::native::Open::lending(outside, async |outside| {
+			match crate::database::native::Open::lending(outside, async |outside| {
 				super::super::description_lease_mode(outside, f, node, input.grant_id, true).await
 			})
-			.await?
-			.split();
+			.await
+			{
+				Ok(lease) => lease.split(),
+				Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				)) if aidash_domain::identity::commands::is_terminal_ending(
+					&input.operation,
+					&input.data,
+				) =>
+				{
+					return reconcile_terminal_replay(outside, f, node, input).await;
+				}
+				Err(error) => return Err(error),
+			};
 		let supplied = (
 			input.causing_event,
 			input.dedup_key.as_deref(),
@@ -251,8 +314,49 @@ async fn handle_once(
 				}
 			};
 			// The call leaves this process, so it holds no lease (ADR 0234).
+			// Recheck live grant, Run, target, and owner authority before
+			// journaling and again immediately before dispatch.
+			struct ConnectionDispatchFence<'a> {
+				f: &'a Federation,
+				saved: &'a crate::semantic::native_memory::SavedLease,
+				bindings: &'a aidash_domain::registry::bindings::BindingSnapshot,
+				command: aidash_application::authorization::commands::Command<'a>,
+				owner: &'a aidash_application::oauth_connections::Owner,
+			}
+			#[async_trait::async_trait]
+			impl connections::DispatchFence for ConnectionDispatchFence<'_> {
+				async fn recheck(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+					let f = self.f;
+					let bindings = self.bindings;
+					let command = self.command;
+					let owner = self.owner;
+					self.saved
+						.scoped_boxed(outside, &f.store, Uuid::nil(), move |lease, _| {
+							Box::pin(async move {
+								let access = lease.access().ok_or_else(|| {
+									crate::Error::Internal(
+										"the saved lease holds no authority".into(),
+									)
+								})?;
+								let mut scope = crate::bootstrap::remote_command_scope(f, access);
+								scope.bindings = Some(bindings);
+								effects::recheck_connection(&mut scope, command, owner)
+									.await
+									.map_err(Into::into)
+							})
+						})
+						.await
+				}
+			}
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 			let bindings = &description.inspection.binding_snapshot;
+			let fence = ConnectionDispatchFence {
+				f,
+				saved: &saved,
+				bindings,
+				command,
+				owner: &work.owner,
+			};
 			let result = connections::execute(
 				outside,
 				&f.store,
@@ -260,6 +364,7 @@ async fn handle_once(
 				input.grant_id,
 				input.admission_id,
 				&work,
+				&fence,
 			)
 			.await?;
 			return saved
@@ -305,6 +410,8 @@ async fn handle_once(
 			return match access.finish(next).await? {
 				Next::Replay(result) => Ok(result),
 				Next::HandOn(onward, chain) => {
+					#[cfg(feature = "test-support")]
+					onward_model_regression::pause(onward.child).await;
 					let root = identity.subject.clone();
 					let home = HandOnHome {
 						federation: f.clone(),
@@ -325,6 +432,7 @@ async fn handle_once(
 				}
 			};
 		}
+		let tenant = access.identity.tenant.clone();
 		let result = effects::execute(&mut command_scope, command, agent)
 			.await
 			.map_err(Into::into);
@@ -336,9 +444,134 @@ async fn handle_once(
 		} else {
 			result
 		};
-		access.finish(result).await
+		let outcome = access.finish(result).await;
+		// Persist the Home-side Completion Review outside the rolled-back
+		// Effect::Complete transaction so a person can approve it and the remote
+		// Node's retry succeeds once approved without caching a false receipt.
+		if input.operation == "run_message_complete"
+			&& matches!(
+				&outcome,
+				Err(crate::Error::Conflict(msg))
+					if msg == "Completion Review required at Home before completing remote Root Task"
+			) && let (Ok(completion), Some(key)) = (
+			serde_json::from_value::<aidash_domain::deliverable::Completion>(
+				input.data["completion"].clone(),
+			),
+			input.data["key"].as_str(),
+		) {
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let admission = input.admission_id;
+			let key = key.to_owned();
+			let review_id = f
+				.store
+				.control_pool
+				.atomic_with(outside, &scope, async |tx| {
+					use reinhardt::db::orm::Model;
+					let task_id: Uuid =
+						crate::apps::execution::models::RunInput::read_run(tx.as_mut(), admission)
+							.await?
+							.task_id;
+					let thread_id: Option<Uuid> = crate::apps::workspaces::models::Task::objects()
+						.filter(crate::apps::workspaces::models::Task::field_id().eq(task_id))
+						.all_with_executor(tx.as_mut())
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?
+						.pop()
+						.map(|t| t.thread_id);
+					let Some(thread_id) = thread_id else {
+						return Ok(None);
+					};
+					let Some(thread) = crate::apps::workspaces::models::Thread::objects()
+						.filter(crate::apps::workspaces::models::Thread::field_id().eq(thread_id))
+						.all_with_executor(tx.as_mut())
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?
+						.pop()
+					else {
+						return Ok(None);
+					};
+					let domain_thread: aidash_domain::Thread = thread.into();
+					let id = crate::apps::execution::repositories::completion_reviews::open_remote(
+						tx.as_mut(),
+						&tenant,
+						admission,
+						task_id,
+						&domain_thread,
+						&completion,
+						&key,
+					)
+					.await?;
+					Ok(Some(id))
+				})
+				.await?;
+			if let Some(id) = review_id {
+				return Err(crate::Error::Conflict(format!(
+					"Completion Review required at Home before completing remote Root Task (review_id={id})"
+				)));
+			}
+		}
+		outcome
 	}))
 	.await
+}
+
+async fn reconcile_terminal_replay(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	node: &str,
+	input: &Input,
+) -> Result<Value> {
+	let (mut access, handoff) =
+		super::super::terminal_replay_lease(outside, f, node, input.grant_id, input.admission_id)
+			.await?;
+	let result = async {
+		let supplied = (
+			input.causing_event,
+			input.dedup_key.as_deref(),
+			input.trace_id,
+		);
+		if supplied != (None, None, None)
+			&& !handoff.as_ref().is_some_and(|route| {
+				supplied
+					== (
+						route.causing_event,
+						route.dedup_key.as_deref(),
+						route.trace_id,
+					)
+			}) {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		if let Some(run) = input.data.get("run_id")
+			&& *run != serde_json::json!(input.admission_id)
+		{
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
+		}
+		let metadata = aidash_domain::identity::commands::prepare(&input.operation, &input.data)?;
+		let Some((saved_digest, saved_result)) =
+			crate::apps::identity::repositories::remote_commands::previous_replay(
+				&mut access,
+				input.grant_id,
+				&metadata.request_key,
+			)
+			.await?
+		else {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			));
+		};
+		if saved_digest != metadata.digest {
+			return Err(crate::Error::Conflict(
+				"remote command key binds different input".into(),
+			));
+		}
+		Ok(saved_result)
+	}
+	.await;
+	access.finish(result).await
 }
 
 async fn require_mapped_record(
@@ -426,7 +659,7 @@ impl effects::HandOnRepository for HandOnHome {
 				worker: None,
 				chain: Some(chain),
 			};
-			aidash_application::authorization::home::delegate_with_model(
+			aidash_application::authorization::home::delegate_with_selection(
 				outside,
 				&repository,
 				onward.child,

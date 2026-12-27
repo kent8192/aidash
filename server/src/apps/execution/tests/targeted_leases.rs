@@ -601,6 +601,12 @@ async fn waiting_candidate_scan_does_not_block_nowait_queue_lock(
 		) -> aidash_application::Result<Option<RawRun>> {
 			self.inner.lock_candidate(candidate).await
 		}
+		async fn completion_review_decided(
+			&mut self,
+			id: Uuid,
+		) -> aidash_application::Result<bool> {
+			self.inner.completion_review_decided(id).await
+		}
 		async fn human_answered(&mut self, id: Uuid) -> aidash_application::Result<bool> {
 			self.inner.human_answered(id).await
 		}
@@ -848,7 +854,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 	database.tenant("acme").await;
 	let mut db = database.lease.handle();
 	let future = Record {
-		control,
+		control: control.clone(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -865,8 +871,13 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		.into(),
 		..run.clone()
 	};
+	let due_wake = if control == RunControl::Cancelled {
+		Utc::now() + Duration::hours(1)
+	} else {
+		Utc::now() - Duration::seconds(1)
+	};
 	let due = Record {
-		control,
+		control: control.clone(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		phase: RunPhase::Waiting,
@@ -874,11 +885,7 @@ async fn failure_delivery_scan_leaves_future_waits_unlocked_and_claims_due_deliv
 		pending: aidash_domain::run_state::encode(
 			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: FailureTarget::Failed,
-				wake_at: if control == RunControl::Cancelled {
-					Utc::now() + Duration::hours(1)
-				} else {
-					Utc::now() - Duration::seconds(1)
-				},
+				wake_at: due_wake,
 				last_delivery_error: None,
 			})),
 			&Default::default(),
@@ -1004,9 +1011,11 @@ async fn stopped_saved_failure_transport_error_persists_backoff_and_releases_lea
 	assert_eq!(persisted.control, RunControl::Cancelled);
 	assert_eq!(persisted.lease_owner, None);
 	assert_eq!(persisted.wake_kind, "timed");
-	let (RunState::Waiting(wait), _) =
-		aidash_domain::run_state::decode(persisted.phase, persisted.pending.0.clone()).unwrap()
-	else {
+	let (RunState::Waiting(wait), _) = aidash_domain::run_state::decode(
+		aidash_domain::RunPhase::Waiting,
+		persisted.pending.0.clone(),
+	)
+	.unwrap() else {
 		panic!("expected Waiting FailureDelivery after transport error");
 	};
 	let WaitingState::FailureDelivery {

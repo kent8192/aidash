@@ -36,23 +36,50 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 		credential_id: issued.credential.id,
 	};
 	let entry: crate::registry::Entry = serde_json::from_value(json!({"id":"first","version":"1.0.0","kind":"skill","name":{"en":"First"},"description":{"en":"Fixture"},"config":{"instructions":"Frozen"}})).unwrap();
+	let registry = crate::registry::Registry::new(pool.clone(), &deployment).unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut restricted = entry.clone();
+	restricted.version = "2.0.0".into();
 	test_root(async |outside| {
-		crate::registry::Registry::new(pool.clone(), &deployment)
-			.unwrap()
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry.clone(),
-			)
+		registry.seed(outside, &tenant).await.unwrap();
+		registry.register(outside, &tenant, entry.clone()).await.unwrap();
+		registry
+			.register(outside, &tenant, restricted.clone())
 			.await
+			.unwrap();
 	})
-	.await
-	.unwrap();
+	.await;
 	let reference = crate::registry::EntityRef {
 		id: entry.id.clone(),
 		version: entry.version.clone(),
 	};
 	let default = aidash_domain::nodes::NodeName::derived("acme");
+	let list = async || {
+		let mut access = Access::begin(&store, &identity).await.unwrap();
+		access.set_node(default.clone());
+		let (result, sql) =
+			crate::egress_tests::statements::recorded(crate::authorization::catalog::list_in(
+				&mut access,
+				&crate::registry::Search::default(),
+			))
+			.await;
+		let mut entries = access.finish(result).await.unwrap();
+		entries.retain(|candidate| candidate.id == entry.id);
+		let reads = sql
+			.iter()
+			.filter(|query| {
+				query.contains("authorization_catalog") && query.contains("restriction")
+			})
+			.count();
+		assert!(
+			reads > 0,
+			"the recorder must observe catalog restriction reads"
+		);
+		(entries, reads)
+	};
+	// Built-ins may require individual reads. Adding approved versions must not.
+	let (empty, baseline) = list().await;
+	assert!(empty.is_empty());
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
 			authorization
@@ -62,6 +89,39 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 	))
 	.await
 	.unwrap();
+	pool.scoped(&tenancy, async |tx| {
+		use aidash_application::authorization::catalog::{CatalogChange, set_in_with_restriction};
+		use aidash_domain::identity::catalog::{CatalogRestriction, RestrictionChange};
+		set_in_with_restriction(
+			&mut crate::bootstrap::catalog_mutation_scope(tx),
+			CatalogChange {
+				tenant: "acme",
+				node: &default,
+				reference: &crate::registry::EntityRef::from(&restricted),
+				expected_revision: 0,
+				enabled: true,
+				restriction: RestrictionChange::Replace(Some(CatalogRestriction {
+					subjects: BTreeSet::from(["bob".into()]),
+					groups: BTreeSet::new(),
+				})),
+				actor: "fixture",
+			},
+		)
+		.await?;
+		Ok(())
+	})
+	.await
+	.unwrap();
+	let (visible, reads) = list().await;
+	assert_eq!(
+		visible.as_slice(),
+		std::slice::from_ref(&entry),
+		"only the unrestricted version is visible"
+	);
+	assert_eq!(
+		reads, baseline,
+		"listing must reuse both locked restrictions"
+	);
 	let second = pool
 		.atomic(&tenancy, async |tx| {
 			crate::apps::identity::repositories::nodes::create(

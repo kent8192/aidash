@@ -615,7 +615,12 @@ function Dashboard({
     [everything, current, olderHumans],
   );
   // Capability approvals are addressed to tenant subjects, never to Deployment Administrators.
-  const inbox = useApprovalInbox(connected && subjectTenant !== null);
+  const inbox = {
+    ...useApprovalInbox(connected && subjectTenant !== null),
+    threadByRun: new Map(
+      everything?.runs.map((run) => [run.id, run.thread_id] as const),
+    ),
+  };
   // A person's first visit records the browser's zone (#1867).
   useCaptureTimeZone(subjectTenant);
   // Stopped Schedules and the Tasks Schedules started, for the bell (#557).
@@ -636,7 +641,7 @@ function Dashboard({
       : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
-    enabled: connected && !nodes.pending,
+    enabled: connected && !administratorContext && !nodes.pending,
     refetchInterval: 10000,
   });
   const go = (

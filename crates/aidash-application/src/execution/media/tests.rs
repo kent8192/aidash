@@ -66,6 +66,7 @@ fn model() -> ModelConfig {
 		cache_mode: None,
 
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 

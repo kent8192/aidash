@@ -76,7 +76,7 @@ pub struct DiscoveryBatch {
 	pub deadlines: WakeDeadlines,
 	pub next_cursor: RecoveryCursor,
 	/// When the walk over the line that offered these candidates began at its front.
-	/// A pass that resumes at a cursor takes it along (#1860).
+	/// A resumed pass keeps it even after a claim rewinds the cursor (#1860).
 	pub round: DateTime<Utc>,
 	/// The last page read was full, so candidates may follow it.
 	pub more: bool,
@@ -177,6 +177,7 @@ pub trait DiscoveryScope: Send {
 			"placement ordering unavailable".into(),
 		))
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// See [`SchedulingScope::input_after`].
 	async fn input_after(
@@ -266,6 +267,7 @@ pub trait SchedulingScope: Send {
 	/// while re-checking eligibility and `revision`. Returns `Ok(None)` when the
 	/// row is busy, changed, or no longer eligible.
 	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
 	async fn input_after(

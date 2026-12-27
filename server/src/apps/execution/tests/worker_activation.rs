@@ -1773,7 +1773,11 @@ async fn child_runtime(
 ) -> Federation {
 	let database = std::env::var("AIDASH_ACTIVATION_CHILD_DATABASE").unwrap();
 	let node = "aidash://execution-test";
-	let pool = sqlx::PgPool::connect(&database).await.unwrap();
+	let pool = aidash_server::database::runtime::connect(&database, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	let store = aidash_server::store::Store::from_pool(
 		pool,
 		aidash_domain::nodes::DeploymentId::parse(node).unwrap(),

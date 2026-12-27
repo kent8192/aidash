@@ -302,7 +302,7 @@ pub async fn simulate(
 		}
 		data["conversation"] = json!(conversation);
 		request.context = ModelContext::native_data(&data);
-		// Load/Unload results of this response shape the next request.
+		// Load results of this response shape the next request.
 		if let (Some(discoverable), Some(session)) = (&discoverable, exposure.as_mut()) {
 			session.state.activate();
 			let (text, tools) = discoverable.request(&snapshot, &session.state)?;

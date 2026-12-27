@@ -57,6 +57,8 @@ pub trait BrowserHost: Send + Sync {
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
 	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
+	/// Refresh the Run and tool authority without admitting usage a second time.
+	async fn recheck_call(&self, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a
 	/// person; such a Run never loads or saves a Saved Site Sign-in (ADR 0164).
@@ -119,8 +121,17 @@ impl BrowserSessions {
 		host.admit_call(outside, tool).await?;
 		let mut state = self.lock(run, &host).await;
 		state.host = host;
-		ensure_started(outside, &mut state, run).await?;
+		// Waiting for a prior call or a close can outlive admission.
+		if state
+			.browser
+			.as_ref()
+			.is_none_or(|browser| browser.handed_over)
+		{
+			state.host.recheck_call(tool).await?;
+		}
+		ensure_started(outside, &mut state, run, tool).await?;
 		save_after_handover(outside, &mut state, run).await;
+		state.host.recheck_call(tool).await?;
 		if tool == HANDOVER_TOOL {
 			return handover(&mut state, run, &input, key).await;
 		}
@@ -137,6 +148,15 @@ impl BrowserSessions {
 				},
 			)
 			.await;
+		// Withhold the reply after withdrawal. A dispatched action cannot
+		// become a pre-send refusal merely because its result is no longer readable.
+		if state.host.recheck_call(tool).await.is_err() {
+			return Err(Error::upstream(
+				crate::upstream::Service::Browser,
+				"call tool",
+				"browser authority unconfirmed after send",
+			));
+		}
 		match reply {
 			Ok(result) => Ok(call_result(result)),
 			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
@@ -282,6 +302,7 @@ async fn ensure_started(
 	outside: &mut crate::OutsideTx,
 	state: &mut RunBrowser,
 	run: Uuid,
+	tool: &str,
 ) -> Result<()> {
 	if state.browser.is_some() {
 		return Ok(());
@@ -317,6 +338,7 @@ async fn ensure_started(
 		}
 		other => not_delivered(other),
 	})?;
+	state.host.recheck_call(tool).await?;
 	let started = pod
 		.runtime
 		.browser_start(

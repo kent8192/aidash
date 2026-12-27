@@ -4,7 +4,7 @@ use super::{
 	files::Scope,
 };
 use crate::apps::execution::capabilities::{
-	serializers::{contracts::FileEntry, skills::Pinned as NativePinned},
+	serializers::contracts::FileEntry,
 	services::{records, sessions},
 };
 use crate::{Result as NativeResult, store::Store};
@@ -14,7 +14,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	RunMetadata,
-	capabilities::{operations::MountedFile, records::Record, skills::Pinned},
+	capabilities::{operations::MountedFile, records::Record},
 };
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
@@ -25,16 +25,6 @@ use serde_json::Value;
 use uuid::Uuid;
 fn missing() -> Error {
 	Error::Internal("skill repository scope invariant".into())
-}
-impl From<NativePinned> for Pinned {
-	fn from(v: NativePinned) -> Self {
-		Self {
-			metadata: v.metadata,
-			loaded: v.loaded,
-			instruction_json_len: v.instruction_json_len,
-			files: v.files.into_iter().map(Into::into).collect(),
-		}
-	}
 }
 #[async_trait]
 impl SkillScope for Scope<'_> {

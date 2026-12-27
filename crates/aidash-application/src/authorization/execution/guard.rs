@@ -95,7 +95,7 @@ pub async fn recheck(
 		let snapshot = scope.binding_snapshot(run).await?;
 		check_binding(scope, &snapshot, entry).await
 	} else {
-		let agent = AgentConfig::from_definition(serde_json::from_value(entry.config.clone())?);
+		let agent = AgentConfig::from_stored(entry.config.clone())?;
 		Ok(UseRecheck::Usable {
 			entry: Box::new(entry),
 			agent: Box::new(agent),
@@ -145,6 +145,17 @@ async fn check_binding(
 	let delegated = snapshot.delegated_users()?;
 	for saved in &snapshot.definitions {
 		if saved.identity.registry_deployment != scope.node_id() {
+			continue;
+		}
+		// Pre-0138 deferred Runs pinned `aidash.capability_unload@1.0.0`; dispatch
+		// and exposure skip it, so Use Recheck must not block resume on a Catalog
+		// Approval row for the retired builtin (ADR 0272).
+		if saved.identity.id == "aidash.capability_unload"
+			&& saved.identity.version == "1.0.0"
+			&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+				&saved.definition,
+				&saved.digest,
+			) {
 			continue;
 		}
 		let is_reference_embedding = agent

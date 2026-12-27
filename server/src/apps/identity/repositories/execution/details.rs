@@ -1,6 +1,8 @@
 //! Native Run inspection preserves its exact ordered SQL projection and borrowed transaction.
 use crate::{
 	Result as NativeResult,
+	apps::execution::models::context_journal::{LockedJournal, RunContextEvent},
+	apps::execution::repositories::context_journal,
 	apps::identity::services::{access::Access, identity::SubjectIdentity},
 	federation::Federation,
 	store::Invocation,
@@ -34,6 +36,7 @@ struct Scope<'a> {
 	federation: &'a Federation,
 	access: &'a mut Access,
 	state_preload: bool,
+	journal: Option<LockedJournal>,
 }
 impl Scope<'_> {
 	fn access_mut(&mut self) -> &mut Access {
@@ -74,6 +77,7 @@ impl RunDetailsRepository for Details<'_> {
 						federation,
 						access,
 						state_preload: false,
+						journal: None,
 					};
 					work(&mut scope, PhantomData)
 						.await
@@ -115,6 +119,7 @@ pub(crate) async fn visible_many_within_state(
 		federation,
 		access,
 		state_preload: true,
+		journal: None,
 	};
 	let result =
 		aidash_application::authorization::run_details::visible_many_counted_in(&mut scope, runs)
@@ -134,6 +139,7 @@ async fn visible_within_mode(
 		federation,
 		access,
 		state_preload,
+		journal: None,
 	};
 	let result = aidash_application::authorization::run_details::visible_in(&mut scope, run).await;
 	scope.access.context = context;
@@ -372,28 +378,26 @@ impl RunDetailsScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn memory_notice_received(&mut self, id: Uuid) -> Result<bool> {
-		crate::apps::execution::repositories::context_journal::has_memory_notice(
-			&mut **self.access_mut().tx,
-			id,
-		)
-		.await
+		let tx = self.access.tx.native_mut();
+		match self.journal.as_ref().filter(|row| row.current(tx, id)) {
+			Some(row) if row.kept_notice => Ok(true),
+			Some(_) => context_journal::has_notice_event(&mut **tx, id).await,
+			None => context_journal::has_memory_notice(&mut **tx, id).await,
+		}
 		.map_err(Into::into)
 	}
 	async fn journal_state(&mut self, id: Uuid) -> Result<Option<JournalState>> {
-		crate::apps::execution::repositories::context_journal::removed_state(
-			&mut **self.access_mut().tx,
-			id,
-		)
-		.await
-		.map_err(Into::into)
+		self.journal = LockedJournal::read(&mut self.access.tx, id).await?;
+		Ok(self.journal.as_ref().and_then(LockedJournal::removed_state))
 	}
 	async fn provider_tool_activity(
 		&mut self,
 		id: Uuid,
 		offset: u64,
 	) -> Result<Vec<aidash_domain::tool::provider_tools::Activity>> {
-		crate::apps::execution::models::context_journal::RunContextEvent::provider_activity_page(
-			&mut **self.access_mut().tx,
+		RunContextEvent::provider_activity_page(
+			&mut self.access.tx,
+			self.journal.as_ref(),
 			id,
 			offset,
 		)

@@ -128,6 +128,9 @@ impl Coordinator {
 					self.repository.fault(id, "coordinator.vote.after").await?;
 				}
 				Err(error) => {
+					// Only a reservation can be refused because another transaction
+					// owns the gate. Older peers also signal pending for a busy row
+					// during prepare. A lost reservation is an explicit conflict.
 					if state.decision.is_none()
 						&& (matches!(
 							error,
@@ -135,7 +138,8 @@ impl Coordinator {
 								| Error::Invalid(_) | Error::NotFound(_)
 								| Error::ForbiddenBecause(_)
 								| Error::Unauthorized
-						) || (matches!(error, Error::TransactionPending)
+						) || (operation == ParticipantOperation::Reserve
+							&& matches!(error, Error::TransactionPending)
 							&& self.repository.scoped(outside, id).await?))
 					{
 						self.repository

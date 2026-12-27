@@ -51,6 +51,7 @@ fn agent_lag(config: &Value) -> Vec<&'static str> {
 		projection_version,
 		harness_contract,
 		prompt_cache,
+		prompt_cache_ttl: _,
 		agent_plugins: _,
 		agent_plugin_settings: _,
 	} = serde_json::from_value(config.clone()).unwrap();
@@ -101,6 +102,7 @@ fn model_lag(config: &Value) -> Vec<&'static str> {
 		provider_route: _,
 		cost: _,
 		cache_mode,
+		model_family: _,
 	} = serde_json::from_value(config.clone()).unwrap();
 	lagging([
 		("wire_api", wire_api == Some(WireApi::Responses)),

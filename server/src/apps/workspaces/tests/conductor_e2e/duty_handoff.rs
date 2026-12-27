@@ -336,16 +336,7 @@ async fn team_with_a_request(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..120 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let request = sqlx::query_scalar::<_, Uuid>(
@@ -994,16 +985,7 @@ async fn a_duty_team_with_a_person_seat_starts_only_when_that_person_can_read_th
 
 /// How many human requests carry `prompt`, read outside any Tenant scope.
 async fn questions_with_prompt(scenario: &Scenario, prompt: &str) -> i64 {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE prompt = $1")

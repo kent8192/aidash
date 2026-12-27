@@ -1,3 +1,4 @@
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookAuthoringField } from "./topology/playbook-editor";
 import { PlaybookReading } from "./topology/playbook-view";
 import { startThread } from "./topology/api";
@@ -188,6 +189,7 @@ export function RequestForm({
       : "adapted";
   // A named Scratch Space keeps this request's files apart from the Node's
   // shared space; the Conductor cannot change it later (#1271 decision 44).
+  const [review, setReview] = useState<boolean | null>(null);
   const [scratchChoice, setScratchChoice] = useState<{
     node: string | undefined;
     id: string;
@@ -230,6 +232,9 @@ export function RequestForm({
                             playbook_use: useMode,
                           }
                         : {}),
+                      completion_review: configurator
+                        ? undefined
+                        : (review ?? undefined),
                       scratch_space_id:
                         !configurator && scratchId ? scratchId : undefined,
                     },
@@ -344,6 +349,7 @@ export function RequestForm({
                 ))}
             </NativeSelect>
           </Field>
+          <ReviewOverride value={review} change={setReview} />
           {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
           {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
           {spaces.isError && (
@@ -660,6 +666,7 @@ export function EntityForm({
             if (thresholdError) throw new Error(thresholdError);
             const modelConfigInput: {
               model_id: string;
+              model_family?: string;
               endpoint: string;
               reasoning_effort: string | null;
               context_window: number;
@@ -670,6 +677,9 @@ export function EntityForm({
               cost: unknown;
             } = {
               model_id: s("model_id"),
+              ...(modelSource === "keyless" && s("model_family")
+                ? { model_family: s("model_family") }
+                : {}),
               endpoint: s("endpoint"),
               reasoning_effort: s("reasoning_effort") || null,
               context_window: windowCheck.value,
@@ -705,6 +715,9 @@ export function EntityForm({
                     // Omitted follows the Run's model; only "off" is written.
                     ...(s("prompt_cache")
                       ? { prompt_cache: s("prompt_cache") }
+                      : {}),
+                    ...(s("prompt_cache") !== "off" && s("prompt_cache_ttl")
+                      ? { prompt_cache_ttl: s("prompt_cache_ttl") }
                       : {}),
                     ...core,
                     ...pluginConfig,
@@ -902,6 +915,14 @@ export function EntityForm({
               </NativeSelect>
             </Field>
             <Hint>{t("agentPromptCacheHelp")}</Hint>
+            <Field label={t("agentPromptCacheTtl")}>
+              <NativeSelect name="prompt_cache_ttl" defaultValue="">
+                <option value="">{t("agentPromptCacheTtlAuto")}</option>
+                <option value="5m">{t("agentPromptCacheTtl5m")}</option>
+                <option value="1h">{t("agentPromptCacheTtl1h")}</option>
+              </NativeSelect>
+            </Field>
+            <Hint>{t("agentPromptCacheTtlHelp")}</Hint>
             <CapabilityConfiguration
               value={core}
               change={setCore}
@@ -1043,6 +1064,10 @@ export function EntityForm({
                       onChange={(event) => setModelName(event.target.value)}
                     />
                   </Field>
+                  <Field label={t("modelFamily")}>
+                    <Input name="model_family" placeholder="qwen" />
+                  </Field>
+                  <Hint>{t("modelFamilyHelp")}</Hint>
                   <div className={pairClass}>
                     <Field label={t("contextWindow")}>
                       <Input

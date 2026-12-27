@@ -3,11 +3,7 @@ use super::{
 	capability_objects::NewObject,
 	capability_records::{domain, native},
 };
-use crate::apps::execution::capabilities::services::{
-	approvals,
-	records::{self, Record as NativeRecord},
-	sessions,
-};
+use crate::apps::execution::capabilities::services::{approvals, records};
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -99,28 +95,9 @@ impl OutboundRepository for Repository {
 		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 	) -> Result<Record> {
-		let result: NativeResult<Record> = async {
-			let snapshot: NativeRecord = {
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&sessions::select("core_records")
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(self.store.pool.in_scope_with(outside, &MAINTENANCE))
-				.await?
-			};
-			Ok(domain(snapshot))
-		}
-		.await;
-		result.map_err(Into::into)
+		super::capability_records::snapshot(outside, &self.store, id, &MAINTENANCE)
+			.await
+			.map_err(Into::into)
 	}
 	async fn check_withdrawn(&self, outside: &mut OutsideTx, record: &Record) -> Result<()> {
 		let identity = identity_for(record)?;

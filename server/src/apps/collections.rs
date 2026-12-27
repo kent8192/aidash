@@ -3,6 +3,7 @@
 pub mod aidash_audit;
 pub mod aidash_data;
 pub mod aidash_models;
+pub mod app_api_script;
 pub mod drive_content;
 pub mod graphql;
 pub mod maintenance;
@@ -15,7 +16,13 @@ pub mod service;
 pub mod tools;
 pub mod urls;
 
+fn framework(error: impl Into<reinhardt::core::exception::Error>) -> crate::Error {
+	crate::Error::from(error.into())
+}
+
 #[cfg(test)]
 mod aidash_data_tests;
+#[cfg(test)]
+mod script_dispatch_tests;
 #[cfg(test)]
 mod tests;

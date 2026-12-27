@@ -235,12 +235,20 @@ impl ExecutionStore for RunStore {
 		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		use crate::apps::registry::repositories::script_tools::invocation_of_task;
 		let task = run.task_id;
 		self.beside(outside, move |store, scope, outside| {
 			Box::pin(async move {
+				let tenant = scope.tenant_name().cloned();
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
+						if let Some(tenant) = tenant
+							&& let Some(call) =
+								invocation_of_task(&mut **tx, tenant.as_str(), task).await?
+						{
+							return Ok(aidash_domain::duties::scripts::TaskScript::Tool(call.id));
+						}
 						crate::apps::workspaces::repositories::duty_scripts::invocation(
 							&mut **tx, task,
 						)
@@ -455,6 +463,18 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -499,10 +519,28 @@ impl ExecutionStore for RunStore {
 	) -> Result<()> {
 		crate::database::contention::operation(
 			"save_run",
-			Store::save_run(&self.store, &self.scope, run, token, event),
+			Store::save_step_run(&self.store, &self.scope, run, token, event),
 		)
 		.await
 		.map(|_| ())
+		.map_err(Into::into)
+	}
+	async fn save_local_goal_progress(
+		&self,
+		candidate: &Run,
+		token: Uuid,
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		let save = super::store::RunSave::LocalGoal {
+			revision,
+			prompt: prompt.map(str::to_owned),
+		};
+		crate::database::contention::operation(
+			"save_local_goal_progress",
+			self.store.save_step(&self.scope, candidate, token, save),
+		)
+		.await
 		.map_err(Into::into)
 	}
 	async fn save_gated_wait(
@@ -625,6 +663,24 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 	) -> Result<()> {
 		Store::start_inference(&self.store, &self.scope, run.id, token, attempt)
+			.await
+			.map_err(Into::into)
+	}
+	async fn start_main_inference(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		included_input_seq: i64,
+	) -> Result<()> {
+		self.store
+			.start_inference_with_input(
+				&self.scope,
+				run.id,
+				token,
+				attempt,
+				Some(included_input_seq),
+			)
 			.await
 			.map_err(Into::into)
 	}
@@ -1166,7 +1222,8 @@ pub(in crate::apps) async fn output_beside_step<T: Send + 'static>(
 	Ok(output.value)
 }
 
-struct NativeHome(Arc<Home>);
+use super::task_pods::fold::gate;
+struct NativeHome(Arc<Home>, std::sync::Mutex<Option<Arc<gate::Prepared>>>);
 
 impl NativeHome {
 	/// Reach the Run's Home [beside the step](beside_step). What a local Run
@@ -1334,6 +1391,52 @@ impl ExecutionHome for NativeHome {
 		}
 		Ok(task)
 	}
+	async fn task_for_judgment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		if !self.0.local() {
+			let value: Value = self
+				.ask(outside, move |home, outside| {
+					Box::pin(async move {
+						home.command(
+							outside,
+							"task",
+							serde_json::json!({"with_goal_revision": true}),
+						)
+						.await
+					})
+				})
+				.await?;
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				value,
+			);
+		}
+		let mut task = self.task(outside).await?;
+		let task_id = task.id;
+		let (goal, revision) = if let Some(authority) = &self.0.authority {
+			authority.judgment_target(outside, task_id).await?
+		} else {
+			self.ask(outside, move |home, outside| {
+				Box::pin(async move {
+					let scope = home.tenancy(outside).await?;
+					home.federation
+						.store
+						.pool
+						.atomic_with(outside, &scope, async |tx| {
+							crate::apps::workspaces::repositories::goals::judgment_target(
+								tx, task_id,
+							)
+							.await
+						})
+						.await
+				})
+			})
+			.await?
+		};
+		task.goal = goal;
+		Ok((task, revision))
+	}
 	async fn claim(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1448,10 +1551,13 @@ impl ExecutionHome for NativeHome {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		let verdict = verdict.clone();
 		self.ask(outside, move |home, outside| {
-			Box::pin(async move { home.record_goal_verdict(outside, &verdict).await })
+			Box::pin(async move {
+				home.record_goal_verdict(outside, &verdict, revision).await
+			})
 		})
 		.await
 	}
@@ -1481,6 +1587,37 @@ impl ExecutionHome for NativeHome {
 		})
 		.await
 	}
+	async fn prepare_completion(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		let _ = outside;
+		let (home, run, completion) = (self.0.clone(), run.clone(), completion.clone());
+		let (outcome, prepared) = beside_step(move |outside| {
+			Box::pin(async move { gate::prepare(outside, &home, &run, &completion).await })
+		})
+		.await?;
+		*self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.map(Arc::new);
+		Ok(outcome)
+	}
+	async fn completion_review_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		let _ = outside;
+		let (home, run) = (self.0.clone(), run.clone());
+		beside_step(move |outside| {
+			Box::pin(async move { gate::decision(outside, &home, &run, id).await })
+		})
+		.await
+	}
 	async fn complete(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1488,19 +1625,36 @@ impl ExecutionHome for NativeHome {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
-		if self.0.local() {
+		let prepared = self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.take();
+		let result = if self.0.local() {
 			// A local completion gives the step's lease up itself where it has to.
-			return self
-				.0
-				.complete(outside, key, completion, abandon)
+			self.0
+				.complete_prepared(outside, key, completion, abandon, prepared.clone())
 				.await
-				.map_err(Into::into);
+				.map_err(Into::into)
+		} else {
+			let (key, completion, abandon, prepared) = (
+				key.to_owned(),
+				completion.clone(),
+				abandon.to_vec(),
+				prepared.clone(),
+			);
+			self.ask(outside, move |home, outside| {
+				Box::pin(async move {
+					home.complete_prepared(outside, &key, &completion, &abandon, prepared)
+						.await
+				})
+			})
+			.await
+		};
+		if let Some(prepared) = prepared.and_then(Arc::into_inner) {
+			prepared.release().await;
 		}
-		let (key, completion, abandon) = (key.to_owned(), completion.clone(), abandon.to_vec());
-		self.ask(outside, move |home, outside| {
-			Box::pin(async move { home.complete(outside, &key, &completion, &abandon).await })
-		})
-		.await
+		result
 	}
 	async fn abandon_unassigned(
 		&self,
@@ -1648,6 +1802,19 @@ impl Authority<'_> {
 			.next_generation(drained)
 			.expect("recheck drain supervisor advances once after draining");
 		*slot = next;
+	}
+	async fn release_if_held(&self) -> Result<bool> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard.release().await.map_err(Into::into)
+	}
+	async fn rejoin(&self) -> Result<()> {
+		self.drain_recheck().await;
+		let _idle = self.recheck.lock().await;
+		self.guard
+			.rejoin(&self.federation.store)
+			.await
+			.map_err(Into::into)
 	}
 }
 
@@ -1923,9 +2090,7 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn release(&self) -> Result<()> {
-		self.drain_recheck().await;
-		let _idle = self.recheck.lock().await;
-		self.guard.release().await.map(drop).map_err(Into::into)
+		self.release_if_held().await.map(drop)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
@@ -2218,7 +2383,8 @@ impl ExecutionEnvironment for Environment<'_> {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 		{
-			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			let config: AgentBindings =
+				AgentBindings::from_stored(agent.definition.config.clone())?;
 			if config.excludes_document_lookup(&snapshot.agent) {
 				return Ok(None);
 			}
@@ -2335,7 +2501,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			.map(|authority| authority as &dyn ExecutionAuthority)
 	}
 	fn home(&self, _run: &Run) -> Box<dyn ExecutionHome> {
-		Box::new(NativeHome(Arc::new(self.native_home())))
+		Box::new(NativeHome(Arc::new(self.native_home()), Default::default()))
 	}
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent> {
 		let _ = entry;
@@ -2364,6 +2530,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			)
 			.map_err(aidash_application::Error::ProjectionRetired)?,
 			prompt_cache: config.prompt_cache,
+			prompt_cache_ttl: config.prompt_cache_ttl,
 		})
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {
@@ -2377,16 +2544,23 @@ impl ExecutionEnvironment for Environment<'_> {
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
 		self.federation
 			.store
-			.stdio_sessions
-			.close(outside, run.id)
+			.close_run_sessions(outside, run.id)
 			.await;
 		let task = run.task_id;
+		let run_copy = run.clone();
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
 		completion.deliverable.outside_versions = self
 			.run_store
 			.beside(outside, move |store, scope, outside| {
-				Box::pin(async move { store.outside_versions(outside, &scope, task).await })
+				Box::pin(async move { store.outside_versions(outside, &scope, &run_copy).await })
 			})
 			.await?;
 		if run.is_local(self.federation.store.deployment.as_str()) {
@@ -2436,41 +2610,84 @@ impl ExecutionEnvironment for Environment<'_> {
 		goal: Option<&str>,
 		attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
-		super::goal_evidence::collect(
+		let held = match &self.authority {
+			Some(authority) => authority.release_if_held().await?,
+			None => false,
+		};
+		let collected = super::goal_evidence::collect_without_attachments(
 			outside,
 			&self.federation.store,
 			&self.run_store.scope,
-			self.authority
-				.as_ref()
-				.map(|authority| authority.guard.authority()),
 			run,
 			goal,
-			attachments,
 		)
-		.await
+		.await;
+		if held && let Some(authority) = &self.authority {
+			authority.rejoin().await?;
+		}
+		let mut evidence = collected?;
+		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+			(evidence.attachments, evidence.attachment_digests) = self
+				.authority
+				.as_ref()
+				.map(|authority| authority.guard.authority())
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
+				.goal_attachments(outside, &self.federation.store, run, attachments)
+				.await?;
+		}
+		Ok(evidence)
 	}
-	async fn goal_judge_model(
+	async fn goal_judge_config(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
-	) -> Result<Option<Entry>> {
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		use crate::apps::identity::repositories::goal_judge;
-		let scope = self.federation.store.run_tenancy(outside, run.id).await?;
-		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
-			return Ok(None);
-		};
+		let metadata = run.metadata();
 		let store = self.federation.store.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						match goal_judge::read(tx, &tenant).await? {
-							Some(reference) => goal_judge::registered(tx, &reference).await,
-							None => Ok(None),
+				let config = crate::authorization::execution::with_run_access(
+					outside,
+					&store,
+					&metadata,
+					true,
+					async |access| {
+						let tenant = access.identity.tenant.clone();
+						let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
+						let mut models = Vec::with_capacity(policy.models.len());
+						for reference in &policy.models {
+							// Enforce current Node catalog approval and `model.infer`
+							// authority before a candidate can receive a transcript.
+							match crate::authorization::catalog::entry(
+								access,
+								reference,
+								"model.infer",
+							)
+							.await
+							{
+								Ok(entry) => models.push(entry),
+								Err(
+									crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_),
+								) => {}
+								Err(error) => return Err(error),
+							}
 						}
-					})
-					.await
+						Ok(
+							aidash_application::ports::execution::TenantGoalJudgeConfig {
+								models,
+								require_distinct_judge_family: policy.require_distinct_judge_family,
+							},
+						)
+					},
+				)
+				.await?
+				.ok_or_else(|| {
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+				})?;
+				Ok::<_, crate::Error>(config)
 			})
 		})
 		.await
@@ -2584,6 +2801,40 @@ impl ExecutionEnvironment for Environment<'_> {
 			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
+	}
+	async fn run_script_tool(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		invocation: Uuid,
+	) -> Result<Value> {
+		use super::tools::script::command::{ScriptEnd, execute};
+		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_application::Error;
+		if run.id != self.step_run.id {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let home = self.native_home();
+		let authority = home.authority.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+		let call = ScriptCall::Own(invocation);
+		match execute(outside, &self.federation.store, authority, run, call)
+			.await
+			.map_err(Error::from)
+		{
+			Ok(ScriptEnd::Succeeded(output)) => Ok(output),
+			Ok(
+				ScriptEnd::Refused(reason)
+				| ScriptEnd::Failed(reason)
+				| ScriptEnd::Uncertain { reason, .. },
+			) => Err(Error::Invalid(reason)),
+			// The Pod could not be reached, so nothing ran and the step is retried.
+			Err(Error::ToolNotDelivered { message, .. }) => Err(Error::Unavailable(message)),
+			Err(error) => Err(error),
+		}
 	}
 	async fn deliverable_correction(
 		&self,
@@ -2790,29 +3041,13 @@ impl ExecutionEnvironment for Environment<'_> {
 		.map(Some)
 	}
 	async fn close_plugin_sessions(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
-		use aidash_application::ports::tools::PluginSessions;
-		let store = &self.federation.store;
-		let close = async |outside: &mut aidash_application::OutsideTx| {
-			// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
-			// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
-			// the browser's supervisor included, and its state could no longer be exported.
-			store.browser_sessions.close(outside, run).await;
-			store.plugin_sessions.close(outside, run).await;
-			store.stdio_sessions.close(outside, run).await;
-		};
-		let Some(authority) = &self.authority else {
-			return close(outside).await;
-		};
-		// A step whose MCP call fails closes them while it holds its authority
-		// lease. Ending a session is a request, so the lease is given up for it.
-		let closed = authority
-			.guard
-			.authority()
-			.outside_transaction(outside, close)
-			.await;
-		if let Err(error) = closed {
-			tracing::warn!(%run, %error, "authority was not taken back after closing sessions");
+		if let Some(authority) = &self.authority
+			&& let Err(error) = authority.guard.authority().release().await
+		{
+			tracing::warn!(%run, %error, "step authority release failed before session teardown");
+			return;
 		}
+		self.federation.store.close_run_sessions(outside, run).await;
 	}
 	async fn approval_decider(
 		&self,
@@ -3395,7 +3630,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(outside, &mut tools)
 			.await?
 		{
-			for name in &coordination {
+			for name in &coordination.tools {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {
@@ -3426,7 +3661,10 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 						)));
 					}
 				}
-				tools.insert((*name).to_owned(), providers.coordination_tool(run, name)?);
+				tools.insert(
+					(*name).to_owned(),
+					providers.coordination_tool(run, name, coordination.tool_shape)?,
+				);
 			}
 		}
 		if run.agent_id == aidash_domain::tool::conductor::ID {
@@ -3444,29 +3682,16 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 		}
 		// A Node executor acts as a recipient only for results in its own
 		// authenticated admission. The Home checks the Task and route on use.
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
-			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-				.record(outside, run.id)
-				.await?
-			{
-				let desc: aidash_domain::federation::execution::Description =
-					serde_json::from_value(record.description.clone())?;
-				if record.matches_run(&run.metadata(), &desc)
-					&& desc
-						.node_handoff
-						.is_some_and(|route| !route.delivery_refs.is_empty())
-				{
-					for name in ["queue_delivery_read", "queue_delivery_decide"] {
-						if tools.contains_key(name) {
-							return Err(aidash_application::Error::Conflict(format!(
-								"Delivery tool alias is already bound: {name}"
-							)));
-						}
-						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
-					}
-				}
+		for name in providers.remote_delivery_tools(outside, run).await? {
+			if tools.contains_key(*name) {
+				return Err(aidash_application::Error::Conflict(format!(
+					"Delivery tool alias is already bound: {name}"
+				)));
 			}
+			tools.insert(
+				(*name).to_owned(),
+				providers.coordination_tool(run, name, None)?,
+			);
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

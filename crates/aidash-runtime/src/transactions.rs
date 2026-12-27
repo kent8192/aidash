@@ -44,8 +44,20 @@ async fn recover(outside: &mut OutsideTx, coordinator: Coordinator, aborted: boo
 	};
 	loop {
 		// A failed pass keeps the transaction decisions it could not act on.
-		passes.run(coordinator.recover_kind(outside, aborted)).await;
-		outside.require_disposed("the next pass")?;
+		// Run each pass under a separately owned, drained token so an
+		// unconfirmed disposal ends only that pass rather than stopping recovery.
+		let pass_coordinator = coordinator.clone();
+		let outcome = aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			Box::pin(async move {
+				let result = pass_coordinator.recover_kind(child, aborted).await;
+				let _ = child.require_disposed("the next pass");
+				result
+			})
+		})
+		.join()
+		.await;
+		outcome.apply_refusal_note();
+		passes.run(async { outcome.value }).await;
 		passes.wait().await;
 	}
 }
@@ -55,8 +67,20 @@ pub async fn run_participant(outside: &mut OutsideTx, participant: Participant) 
 	let mut passes = Passes::new("transactions.participant", Duration::from_secs(1));
 	loop {
 		// A failed pass keeps the barriers it could not release.
-		passes.run(participant.recover_once(outside)).await;
-		outside.require_disposed("the next pass")?;
+		// Run each pass under a separately owned, drained token so an
+		// unconfirmed disposal ends only that pass rather than stopping recovery.
+		let pass_participant = participant.clone();
+		let outcome = aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			Box::pin(async move {
+				let result = pass_participant.recover_once(child).await;
+				let _ = child.require_disposed("the next pass");
+				result
+			})
+		})
+		.join()
+		.await;
+		outcome.apply_refusal_note();
+		passes.run(async { outcome.value }).await;
 		passes.wait().await;
 	}
 }

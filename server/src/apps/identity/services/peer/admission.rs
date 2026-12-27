@@ -214,6 +214,23 @@ pub(crate) async fn worker_lease<'o>(
 	}
 	Ok(Some((access, agent)))
 }
+pub(crate) async fn card_replay_lease(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &RunMetadata,
+) -> Result<Access> {
+	let scope =
+		app::card_replay_lease(outside, &crate::bootstrap::peer_admission_repository(f), run)
+			.await?;
+	let mut access = *scope.access;
+	let root = crate::apps::workspaces::repositories::conducted::received_root(&mut access, run.id)
+		.await?
+		.ok_or(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
+	access.context["thread_id"] = serde_json::json!(root.thread_id);
+	Ok(access)
+}
 
 pub(crate) async fn leaf_lease<'o>(
 	outside: &'o mut aidash_application::OutsideTx,

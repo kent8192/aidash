@@ -69,6 +69,7 @@ fn planned_task(id: &str, deps: Vec<TaskDependency>) -> PlannedTask {
 		duty_observation: None,
 		topology: None,
 		dependencies: deps,
+		fold_verification: None,
 	}
 }
 
@@ -1148,6 +1149,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 			&completion,
 			false,
 			&[],
+			None,
 		)
 		.await
 		.unwrap();

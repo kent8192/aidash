@@ -54,7 +54,7 @@ pub(super) fn ocr_topology() -> Value {
 }
 
 /// Feeder -> Queue `pages` (`reader` asks outside `expert`) -> Collector.
-fn consult_topology() -> Value {
+pub(super) fn consult_topology(completion_criteria: &str) -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages"},
@@ -70,7 +70,7 @@ fn consult_topology() -> Value {
 		"load_balancing": [{
 			"queue": PAGES_QUEUE,
 			"members": ["reader"],
-			"completion_criteria": "Consult expert and pass reviewed output to collector.",
+			"completion_criteria": completion_criteria,
 			"why": "Run each page independently while sharing an outside expert"
 		}],
 		"entry_points": ["feeder"],
@@ -113,19 +113,6 @@ impl RouterPlan {
 	}
 }
 
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
-}
-
 pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
@@ -160,7 +147,7 @@ pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
-fn judge_item_id(last_user_text: &str) -> Option<String> {
+pub(super) fn judge_item_id(last_user_text: &str) -> Option<String> {
 	let payload: Value = serde_json::from_str(last_user_text).ok()?;
 	let queue = payload.get("queue")?.as_str()?;
 	let item_id = payload.get("item_id")?.as_str()?;
@@ -1325,7 +1312,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(
@@ -3055,7 +3042,7 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 async fn parked_queue_for_cancellation(
 	fixture: &common::ApplicationFixture,
 ) -> (Scenario, SharedPlan, Value) {
-	let doc = consult_topology();
+	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
 	plan.conductor = VecDeque::from([
 		call(

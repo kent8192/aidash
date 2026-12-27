@@ -123,6 +123,7 @@ pub(crate) struct Pod {
 /// have the Execution Pod tools, and whose provider is the fake's script.
 #[rstest::fixture]
 fn pod(
+	#[default(false)] restrict_tools: bool,
 	fake_runner: Arc<FakeRunner>,
 	#[from(runner_endpoint)]
 	#[with(fake_runner.clone())]
@@ -176,7 +177,20 @@ fn pod(
 		let approvals: Vec<Value> = offered
 			.iter()
 			.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
-			.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
+			.map(|entry| {
+				let mut approval = json!({
+					"entry":{"id":entry.id,"version":entry.version},
+					"enabled":true,"expected_revision":0,"scope":"node"
+				});
+				if restrict_tools && entry.kind == "tool" {
+					let address = aidash_domain::nodes::NodeAddress::derived(
+						f.config.deployment.as_str(), "acme",
+					);
+					let subject = aidash_domain::qualified_agent(&address, "research", "1.1.0");
+					approval["restriction"] = json!({"subjects":[subject],"groups":[]});
+				}
+				approval
+			})
 			.collect();
 		let (status, approved) = request(
 			&app,

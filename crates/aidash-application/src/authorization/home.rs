@@ -639,24 +639,41 @@ pub async fn list<R: HomeRepository + 'static>(
 				.await;
 				// RPC and authority recheck share the original total two-second per-grant budget.
 				let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-				let mut status: Result<Option<Activation>> = tokio::time::timeout_at(
-					deadline,
-					repository.request(
-						child,
-						grant.thread_id,
-						&grant.node_id,
-						"/scoped/execution/status",
-						&json!({"grant_id":grant.id}),
-					),
-				)
-				.await
-				.unwrap_or_else(|_| {
-					Err(Error::upstream(
-						crate::upstream::Service::Federation,
-						"read remote status",
-						"remote status unavailable",
-					))
-				});
+				// Run the timed RPC on a separately owned, drained token so
+				// timeout cancellation cannot poison `child` before `semantic_status`.
+				let request_repository = Arc::clone(&repository);
+				let request_thread = grant.thread_id;
+				let request_node = grant.node_id.clone();
+				let request_grant = grant.id;
+				let mut request_task =
+					crate::task_group::spawn_isolated_root(child, move |req_outside| {
+						Box::pin(async move {
+							request_repository
+								.request(
+									req_outside,
+									request_thread,
+									&request_node,
+									"/scoped/execution/status",
+									&json!({"grant_id":request_grant}),
+								)
+								.await
+						})
+					});
+				let mut status: Result<Option<Activation>> =
+					match tokio::time::timeout_at(deadline, request_task.try_wait()).await {
+						Ok(Ok(output)) => {
+							output.apply_refusal_note();
+							output.value
+						}
+						Ok(Err(_)) | Err(_) => {
+							request_task.abort_and_join().await;
+							Err(Error::upstream(
+								crate::upstream::Service::Federation,
+								"read remote status",
+								"remote status unavailable",
+							))
+						}
+					};
 				// Keep terminal evidence even if a later semantic read is unavailable.
 				let ended = status
 					.as_ref()
@@ -1158,51 +1175,104 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	by_tool: bool,
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<Delegation> {
+	let selection = selection
+		.cloned()
+		.map(crate::ports::authorization::commands::effects::TaskModelSelection::Explicit);
+	delegate_with_selection(
+		outside,
+		repository,
+		task,
+		node,
+		agent,
+		by_tool,
+		selection.as_ref(),
+	)
+	.await
+}
+
+pub async fn delegate_with_selection<R: HomeRepository>(
+	outside: &mut crate::OutsideTx,
+	repository: &R,
+	task: Uuid,
+	node: &str,
+	agent: &EntityRef,
+	by_tool: bool,
+	selection: Option<&crate::ports::authorization::commands::effects::TaskModelSelection>,
+) -> Result<Delegation> {
+	use crate::ports::authorization::commands::effects::TaskModelSelection;
 	subject(repository)?;
-	let node_owned = node.to_owned();
-	let agent_owned = agent.clone();
-	let selection_owned = selection.cloned();
-	let prior = with_scope(repository, move |scope| {
-		Box::pin(async move {
-			// For the model, a missing task and one the Run may not see read the same.
-			let task = scope.task_read(task).await.map_err(|error| match error {
-				Error::ForbiddenBecause(_) if by_tool => super::worker_tasks::task_not_visible(),
-				error => error,
-			})?;
-			let resource = scope.task_resource(&task).await?;
-			scope.require(&resource, "task.delegate").await?;
-			let grants = scope.delegation_grants(&task, &node_owned).await?;
-			Ok(grants
-				.into_iter()
-				.find(|g| {
-					g.inspection["agent"]["id"] == agent_owned.id
-						&& g.inspection["agent"]["version"] == agent_owned.version
-						// Inspection attests the selection even when a fixed-model
-						// Agent's binding snapshot does not consume a Task Model.
-						&& selection_owned
-							.as_ref()
-							.is_none_or(|m| g.inspection["task_model"] == json!(m))
-				})
-				.map(|g| g.id))
+	let inherited = selection.is_some_and(TaskModelSelection::is_inherited);
+	let mut id = Uuid::nil();
+	for attempt in 0..2 {
+		let node_owned = node.to_owned();
+		let agent_owned = agent.clone();
+		let selection_owned = selection.cloned();
+		let (prior, prepare_model) = with_scope(repository, move |scope| {
+			Box::pin(async move {
+				// For the model, a missing task and one the Run may not see read the same.
+				let task = scope.task_read(task).await.map_err(|error| match error {
+					Error::ForbiddenBecause(_) if by_tool => {
+						super::worker_tasks::task_not_visible()
+					}
+					error => error,
+				})?;
+				let resource = scope.task_resource(&task).await?;
+				scope.require(&resource, "task.delegate").await?;
+				let expected_model = match selection_owned.as_ref() {
+					Some(selected) => Some(selected.resolve(task.task_model.as_ref()).clone()),
+					None => task.task_model.clone(),
+				};
+				let prepare_model = match selection_owned {
+					Some(TaskModelSelection::Explicit(model)) => Some(model),
+					Some(TaskModelSelection::Inherited(model)) => {
+						task.task_model.is_none().then_some(model)
+					}
+					None => None,
+				};
+				let grants = scope.delegation_grants(&task, &node_owned).await?;
+				let prior = grants
+					.into_iter()
+					.find(|g| {
+						g.inspection["agent"]["id"] == agent_owned.id
+							&& g.inspection["agent"]["version"] == agent_owned.version
+							// Inspection attests the selection even when a fixed-model
+							// Agent's binding snapshot does not consume a Task Model.
+							&& expected_model
+								.as_ref()
+								.is_none_or(|m| g.inspection["task_model"] == json!(m))
+					})
+					.map(|g| g.id);
+				Ok((prior, prepare_model))
+			})
 		})
-	})
-	.await?;
-	let id = prior.unwrap_or_else(Uuid::new_v4);
-	if prior.is_none() {
-		repository
-			.prepare(
-				outside,
-				task,
-				PrepareInput {
-					task_model: selection.cloned(),
-					id,
-					node_id: node.into(),
-					agent: agent.clone(),
-					ttl_seconds: 3600,
-					semantic: Request::Disabled {},
-				},
-			)
-			.await?;
+		.await?;
+		id = prior.unwrap_or_else(Uuid::new_v4);
+		if prior.is_some() {
+			break;
+		}
+		let input = PrepareInput {
+			task_model: prepare_model,
+			id,
+			node_id: node.into(),
+			agent: agent.clone(),
+			ttl_seconds: 3600,
+			semantic: Request::Disabled {},
+		};
+		let prepared = if inherited {
+			repository.prepare_inherited(outside, task, input).await
+		} else {
+			repository.prepare(outside, task, input).await
+		};
+		match prepared {
+			Ok(_) => break,
+			Err(Error::Conflict(ref message))
+				if inherited
+					&& attempt == 0 && message == "task changed during grant preparation" =>
+			{
+				continue;
+			}
+			Err(error) => return Err(error),
+		}
 	}
 	activate_as(outside, repository, task, id, by_tool).await?;
 	Ok(Delegation {

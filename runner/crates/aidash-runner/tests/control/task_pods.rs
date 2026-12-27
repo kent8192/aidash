@@ -486,12 +486,7 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	let (conflict_status, _) = send(&server, &legacy_mutated).await;
 	assert_eq!(conflict_status, 409);
 
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(legacy_op.clone());
-	cluster.finish(&legacy_op);
+	cluster.complete(&legacy_op, 0);
 	let legacy_done = accepted(&server, &result_req(&legacy_op)).await;
 	assert_eq!(legacy_done["status"], "completed");
 	let legacy_stdout = decode_stdout(&legacy_done);
@@ -515,12 +510,7 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	.unwrap();
 	assert_eq!(duty_journal["duty_thread_id"], json!(own_thread));
 
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(duty_op.clone());
-	cluster.finish(&duty_op);
+	cluster.complete(&duty_op, 0);
 	let duty_done = accepted(&server, &result_req(&duty_op)).await;
 	assert_eq!(duty_done["status"], "completed");
 	let foreign_path = format!("/work/threads/{foreign_thread}/");
@@ -552,17 +542,72 @@ async fn duty_shell_command_carries_thread_hint_and_warns_only_for_foreign_threa
 	let duty_op_2 = Uuid::new_v4().to_string();
 	let duty_submit_2 = submit_req(&duty_op_2, Some(own_thread));
 	assert_eq!(accepted(&server, &duty_submit_2).await["status"], "running");
-	cluster
-		.completed_ok_for
-		.lock()
-		.unwrap()
-		.insert(duty_op_2.clone());
-	cluster.finish(&duty_op_2);
+	cluster.complete(&duty_op_2, 0);
 	let duty_done_2 = accepted(&server, &result_req(&duty_op_2)).await;
 	let duty_stdout_2 = decode_stdout(&duty_done_2);
 	assert!(
 		!duty_stdout_2.contains(&foreign_path),
 		"already-warned path must not repeat on subsequent command: {duty_stdout_2}"
+	);
+
+	// 5. A final command can write outside the scope before exiting nonzero.
+	// Use its real exit code and layer listing for the signed Pod response.
+	let other = Uuid::new_v4();
+	let op = Uuid::new_v4().to_string();
+	let mut submit = submit_req(&op, Some(own_thread));
+	let code = format!(
+		"set -e; cd ../..; mkdir -p threads/{other} threads/{own_thread} shared; \
+		 echo data > threads/{other}/file; echo data > threads/{own_thread}/file; \
+		 echo data > shared/file; echo ok; exit 1"
+	);
+	submit["body"]["code"] = json!(code);
+	assert_eq!(accepted(&server, &submit).await["status"], "running");
+	let work = root.path().join("work");
+	fs::create_dir_all(work.join("duties/daily")).unwrap();
+	let output = std::process::Command::new("sh")
+		.current_dir(work.join("duties/daily"))
+		.args(["-c", &code])
+		.output()
+		.unwrap();
+	assert_eq!(output.stdout, b"ok\n");
+	assert_eq!(output.status.code(), Some(1));
+	let names = |dir: &str| {
+		fs::read_dir(work.join(dir))
+			.unwrap()
+			.map(|entry| {
+				let entry = entry.unwrap();
+				(
+					entry.file_name().into_string().unwrap(),
+					entry.file_type().unwrap().is_dir(),
+				)
+			})
+			.collect::<Vec<_>>()
+	};
+	*cluster.foldscope.lock().unwrap() = Some(json!({
+		"root": names(""), "threads": names("threads"), "duties": names("duties")
+	}));
+	cluster.complete(&op, output.status.code().unwrap());
+	let done = accepted(&server, &result_req(&op)).await;
+	assert_eq!(done["status"], "completed");
+	assert_eq!(done["exit_code"], 1);
+	let stdout = decode_stdout(&done);
+	assert_eq!(
+		stdout.matches("Not in the Fold Scope").count(),
+		1,
+		"{stdout}"
+	);
+	assert_eq!(
+		stdout.matches(&format!("/work/threads/{other}/")).count(),
+		1,
+		"{stdout}"
+	);
+	assert!(
+		!stdout.contains(&own_path) && !stdout.contains("/work/shared/"),
+		"{stdout}"
+	);
+	assert_eq!(
+		decode_stdout(&accepted(&server, &result_req(&op)).await),
+		stdout
 	);
 }
 
@@ -997,6 +1042,29 @@ async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	.await
 	.expect("the monitor did not reach the idle Pod");
 	assert_eq!(running().await, before);
+	// A sample of 500 MiB grows the reservation to 768 MiB on the same Pod.
+	let patch = timeout(Duration::from_secs(5), async {
+		loop {
+			if let Some((_, patch)) = cluster
+				.resizes
+				.lock()
+				.unwrap()
+				.iter()
+				.find(|(pod, _)| pod == &name)
+			{
+				return patch.clone();
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the monitor did not resize the Pod");
+	assert_eq!(patch["metadata"]["uid"], unready["uid"]);
+	assert!(patch["metadata"]["resourceVersion"].is_string());
+	assert_eq!(
+		patch["spec"],
+		json!({"resources":{"requests":{"cpu":"250m","memory":(768 << 20).to_string()}}})
+	);
 }
 
 #[tokio::test]
@@ -1034,5 +1102,86 @@ async fn capacity_routes_describe_live_pods_and_lease_routes_are_gone() {
 		for body in [None, Some(&json!({"boot":Uuid::new_v4(),"pods":[]}))] {
 			assert_eq!(server.exchange(path, body).await.0, 404, "{path}");
 		}
+	}
+}
+
+/// A spare without a storage slot must not consume another Task's lease.
+#[tokio::test]
+async fn an_unschedulable_spare_yields_to_a_task() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let task = request("pod_ensure");
+	let original = accepted(&server, &task).await;
+	cluster.unschedulable.store(true, Ordering::SeqCst);
+	let warm = request("warm_pod_ensure");
+	let (status, refusal) = tokio::time::timeout(Duration::from_secs(5), send(&server, &warm))
+		.await
+		.expect("a scheduling refusal must release the execution lock");
+	assert_eq!(status, 503, "{refusal}");
+	assert_eq!(refusal["code"], "pod_unavailable");
+	let again = accepted(&server, &task).await;
+	assert_eq!(again["pod"], original["pod"]);
+	assert_eq!(cluster.claim_names().len(), 2);
+	accepted(&server, &request("warm_pod_retire")).await;
+	assert_eq!(cluster.claim_names().len(), 1);
+}
+
+#[tokio::test]
+async fn locked_space_transfer_only_streams_on_demand_before_claim_task() {
+	use sha2::{Digest, Sha256};
+	let blob = vec![7u8; (2 << 20) + 5];
+	let digest = hex::encode(Sha256::digest(&blob));
+	let manifest = serde_json::to_vec(&json!({"input":digest})).unwrap();
+	let version = hex::encode(Sha256::digest(&manifest));
+	for (decision, accepted, send) in [
+		("hit\n", true, false),
+		("send\n", true, true),
+		("unknown\n", false, false),
+		("sen", false, false),
+		("", false, false),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		*cluster.cache_decision.lock().unwrap() = decision.into();
+		let server = Server::start(&cluster, root.path()).await;
+		let mut case = request("pod_ensure");
+		let placement = &mut case["body"]["placement"];
+		let dir = root
+			.path()
+			.join("task-pods/base-transfer")
+			.join(placement["scratch_space_id"].as_str().unwrap());
+		fs::create_dir_all(&dir).unwrap();
+		fs::write(dir.join(&version), &manifest).unwrap();
+		fs::write(dir.join(&digest), &blob).unwrap();
+		placement["base_manifest"] = json!(version);
+		placement["manifest_bytes"] = json!(manifest.len());
+		let (status, answer) = timeout(Duration::from_secs(10), self::send(&server, &case))
+			.await
+			.expect("blocked cache stream");
+		assert_eq!(status == 200, accepted, "{decision}: {answer}");
+		assert_eq!(
+			cluster
+				.commands
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|cmd| cmd.iter().any(|s| s == "claim-task")),
+			accepted,
+			"{decision}"
+		);
+		let body = cluster
+			.cache_body
+			.lock()
+			.unwrap()
+			.take()
+			.expect("cache exchange");
+		if send {
+			assert_eq!(&body[..8], &(blob.len() as u64).to_be_bytes());
+			assert_eq!(&body[8..], blob.as_slice());
+		} else {
+			assert!(body.is_empty(), "{decision}");
+		}
+		server.shutdown().await;
 	}
 }

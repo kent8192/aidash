@@ -172,7 +172,12 @@ impl Api<'_> {
 
 	async fn overview(&self, run: &Run) -> Result<Value> {
 		let tenant = self.caller.tenant();
-		let mut out = json!({"configurator":{"entry":{"id":run.agent_id,"version":run.agent_version},"node":run.node,"thread":run.thread_id}});
+		let mut out = json!({"configurator":{
+			"entry":{"id":run.agent_id,"version":run.agent_version},
+			"node":run.node,
+			"thread":run.thread_id,
+			"agent_groups":review::AGENT_GROUPS,
+		}});
 		for (name, path) in [
 			("nodes", format!("/api/tenants/{tenant}/nodes")),
 			("members", format!("/api/tenants/{tenant}/mappings")),
@@ -668,7 +673,7 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 /// [`aidash_application::tools::configurator::settle`] for this adapter's errors.
 fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
 	aidash_application::tools::configurator::settle(
-		result.map_err(super::kept_step_error),
+		result.map_err(super::operation_error),
 		unanswered,
 		applied,
 	)

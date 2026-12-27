@@ -614,52 +614,19 @@ async fn exchange(
 				format!("{REFRESH_PREFIX}{}", random_secret()),
 				lifetimes.access,
 			);
-			let insert = Query::insert()
-				.into_table(table("dashboard_sessions"))
-				.columns(
-					[
-						"id",
-						"identity_id",
-						"token_hash",
-						"csrf_hash",
-						"created_at",
-						"last_activity_at",
-						"expires_at",
-						"desktop",
-						"desktop_idle_seconds",
-						"access_expires_at",
-						"provider_sid",
-						"auth_time",
-					]
-					.map(table),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::cust("$1"))
-						.expr(Expr::cust("$2"))
-						.expr(Expr::cust("$3"))
-						.expr(Expr::cust("$4"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
-						.expr(Expr::val(true))
-						.expr(Expr::cust("$6"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
-						.expr(Expr::val(browser.provider_sid.clone()))
-						.expr(Expr::val(browser.auth_time))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			execute_query(&insert)
-				.bind(session_id)
-				.bind(identity_id)
-				.bind(digest(&tokens.access_token))
-				.bind(digest(&random_secret()))
-				.bind(lifetimes.absolute as f64)
-				.bind(lifetimes.idle)
-				.bind(lifetimes.access as f64)
-				.execute(&mut **tx)
-				.await?;
+			super::desktop::insert_native_session(
+				tx,
+				session_id,
+				&browser,
+				browser.provider_sid.clone(),
+				&tokens.access_token,
+				super::desktop::Policy {
+					absolute: lifetimes.absolute,
+					idle: lifetimes.idle,
+					access: lifetimes.access,
+				},
+			)
+			.await?;
 			let record = Query::insert()
 				.into_table(table("mcp_sessions"))
 				.columns(["id", "session_id", "client_id", "client_name", "created_at"].map(table))
@@ -813,7 +780,7 @@ async fn refresh(
 			if session.identity_id() != identity_id {
 				return Err(Error::Unauthorized);
 			}
-			valid_session(&session, false)?;
+			super::desktop::valid_session(&session, false)?;
 			let successor = Query::select()
 				.column(table("successor_hash"))
 				.from(table("mcp_refresh_credentials"))
@@ -968,21 +935,6 @@ pub(crate) async fn revoke_token(
 		.await
 }
 
-fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
-	let state = aidash_domain::identity::desktop::Session {
-		desktop: session.desktop,
-		revoked_at: session.revoked_at,
-		expires_at: session.expires_at,
-		last_activity_at: session.last_activity_at,
-		idle_seconds: session.desktop_idle_seconds,
-		access_expires_at: session.access_expires_at,
-	};
-	if !state.current(Utc::now(), access) {
-		return Err(Error::Unauthorized);
-	}
-	Ok(())
-}
-
 /// The session behind an MCP access token, with the client that holds it.
 /// Only MCP sessions qualify, so a Desktop or browser token never passes.
 pub(crate) async fn session_record(
@@ -1002,7 +954,7 @@ pub(crate) async fn session_record(
 		.fetch_optional(f.store.pool.in_scope_with(outside, &TenancyScope::NoTenant))
 		.await?
 		.ok_or(Error::Unauthorized)?;
-	valid_session(&session, true)?;
+	super::desktop::valid_session(&session, true)?;
 	let client = Query::select()
 		.columns(["client_id", "client_name"].map(table))
 		.from(table("mcp_sessions"))

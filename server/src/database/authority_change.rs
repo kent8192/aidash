@@ -429,11 +429,11 @@ enum InFlightKey {
 enum SentinelCommand {
 	TryAcquireAuthority {
 		tenant: String,
-		reply: tokio::sync::oneshot::Sender<Result<bool>>,
+		reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
 	},
 	AcquireSubnode {
 		subnode: Uuid,
-		reply: tokio::sync::oneshot::Sender<Result<bool>>,
+		reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
 	},
 	Release {
 		key: InFlightKey,
@@ -456,6 +456,11 @@ pub struct InFlightHoldGuard {
 }
 
 impl InFlightHoldGuard {
+	/// Disarm this guard when the sentinel releases the lock directly.
+	fn disarm(&mut self) {
+		self.locks = None;
+	}
+
 	/// Release the session advisory lock and wait until PostgreSQL confirms it.
 	pub async fn release(mut self) {
 		let Some(locks) = self.locks.take() else {
@@ -489,34 +494,22 @@ impl InFlightLocks {
 		self: &Arc<Self>,
 		tenant: &str,
 	) -> Result<Option<InFlightHoldGuard>> {
-		let acquired = self
-			.request(|reply| SentinelCommand::TryAcquireAuthority {
-				tenant: tenant.to_owned(),
-				reply,
-			})
-			.await?;
-		Ok(acquired.then(|| InFlightHoldGuard {
-			locks: Some(Arc::clone(self)),
-			key: InFlightKey::Authority(tenant.to_owned()),
-		}))
+		self.request(|reply| SentinelCommand::TryAcquireAuthority {
+			tenant: tenant.to_owned(),
+			reply,
+		})
+		.await
 	}
 
 	/// Acquire the shared Subnode in-flight session advisory lock while the
 	/// caller holds `Subnodes` `FOR SHARE`, so a concurrent Subnode end waits
 	/// for the Runner write and its settlement before dissolving the Subnode.
 	pub async fn acquire_subnode(self: &Arc<Self>, subnode: Uuid) -> Result<InFlightHoldGuard> {
-		let acquired = self
-			.request(|reply| SentinelCommand::AcquireSubnode { subnode, reply })
-			.await?;
-		if !acquired {
-			return Err(Error::ForbiddenBecause(
+		self.request(|reply| SentinelCommand::AcquireSubnode { subnode, reply })
+			.await?
+			.ok_or(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		Ok(InFlightHoldGuard {
-			locks: Some(Arc::clone(self)),
-			key: InFlightKey::Subnode(subnode),
-		})
+			))
 	}
 
 	/// Close any open sentinel connection when the owning `Pool` closes.
@@ -539,9 +532,9 @@ impl InFlightLocks {
 		}
 	}
 
-	async fn request<F>(self: &Arc<Self>, make: F) -> Result<bool>
+	async fn request<F>(self: &Arc<Self>, make: F) -> Result<Option<InFlightHoldGuard>>
 	where
-		F: Fn(tokio::sync::oneshot::Sender<Result<bool>>) -> SentinelCommand,
+		F: Fn(tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>) -> SentinelCommand,
 	{
 		for _ in 0..2 {
 			let tx = self.ensure_sentinel()?;
@@ -704,37 +697,28 @@ async fn run_in_flight_sentinel(
 
 		match command {
 			SentinelCommand::TryAcquireAuthority { tenant, reply } => {
-				let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
-					Box::pin(sentinel_try_acquire_authority(c, &tenant))
-				})
-				.await;
-				if matches!(acquired, Ok(true)) {
-					held_count += 1;
+				if !reply.is_closed() {
+					let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
+						Box::pin(sentinel_try_acquire_authority(c, &tenant))
+					})
+					.await;
+					let key = InFlightKey::Authority(tenant);
+					finish_acquire(&locks, &mut conn, &mut held_count, key, acquired, reply).await;
 				}
-				let _ = reply.send(acquired);
 			}
 			SentinelCommand::AcquireSubnode { subnode, reply } => {
-				let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
-					Box::pin(sentinel_acquire_subnode(c, subnode))
-				})
-				.await;
-				if matches!(acquired, Ok(true)) {
-					held_count += 1;
+				if !reply.is_closed() {
+					let acquired = execute_acquire(&locks.options, &mut conn, held_count, |c| {
+						Box::pin(sentinel_acquire_subnode(c, subnode))
+					})
+					.await;
+					let key = InFlightKey::Subnode(subnode);
+					finish_acquire(&locks, &mut conn, &mut held_count, key, acquired, reply).await;
 				}
-				let _ = reply.send(acquired);
 			}
 			SentinelCommand::Release { key, done } => {
 				release_reply = done;
-				if held_count > 0 {
-					held_count -= 1;
-					if let Some(active) = conn.as_mut()
-						&& let Err(error) = sentinel_unlock(active, &key).await
-					{
-						tracing::warn!(%error, ?key, "in-flight sentinel unlock failed; dropping connection");
-						conn = None;
-						held_count = 0;
-					}
-				}
+				release_held(&mut conn, &mut held_count, &key).await;
 			}
 			SentinelCommand::Close { done } => {
 				close_reply = Some(done);
@@ -805,6 +789,51 @@ async fn run_in_flight_sentinel(
 		} if *current == generation
 	) {
 		*guard = SentinelState::Idle;
+	}
+}
+
+/// Transfer an owned [`InFlightHoldGuard`] through `reply` so cancellation
+/// after send drops the guard and queues an unlock. If the receiver is already
+/// gone when sending, disarm the guard and unlock synchronously on `conn`.
+async fn finish_acquire(
+	locks: &Arc<InFlightLocks>,
+	conn: &mut Option<sqlx::PgConnection>,
+	held_count: &mut usize,
+	key: InFlightKey,
+	acquired: Result<bool>,
+	reply: tokio::sync::oneshot::Sender<Result<Option<InFlightHoldGuard>>>,
+) {
+	let response = match acquired {
+		Ok(true) => {
+			*held_count += 1;
+			Ok(Some(InFlightHoldGuard {
+				locks: Some(Arc::clone(locks)),
+				key: key.clone(),
+			}))
+		}
+		Ok(false) => Ok(None),
+		Err(error) => Err(error),
+	};
+	if let Err(Ok(Some(mut guard))) = reply.send(response) {
+		guard.disarm();
+		release_held(conn, held_count, &key).await;
+	}
+}
+
+async fn release_held(
+	conn: &mut Option<sqlx::PgConnection>,
+	held_count: &mut usize,
+	key: &InFlightKey,
+) {
+	if *held_count > 0 {
+		*held_count -= 1;
+		if let Some(active) = conn.as_mut()
+			&& let Err(error) = sentinel_unlock(active, key).await
+		{
+			tracing::warn!(%error, ?key, "in-flight sentinel unlock failed; dropping connection");
+			*conn = None;
+			*held_count = 0;
+		}
 	}
 }
 

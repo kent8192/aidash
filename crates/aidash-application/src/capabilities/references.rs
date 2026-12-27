@@ -637,20 +637,6 @@ pub async fn drive(
 		return scope.update(outside, &mut record).await;
 	}
 	let path = extraction::path(operation);
-	if record.data["instance"] != health["instance"] {
-		// Only an extraction that was sent can be lost. This Runner may also be
-		// the one that accepted it, when the reply did not arrive.
-		let unsent =
-			record.data["dispatch_pending"] == true && record.data["extraction_sent"] != true;
-		let kept = unsent
-			|| record.data["document_job"].is_object()
-				&& scope.request(outside, "GET", &path, None).await?["status"] != "absent";
-		if !kept {
-			lifecycle::lose_extraction(&mut record, limits.admission);
-			return scope.update(outside, &mut record).await;
-		}
-		record.data["instance"] = health["instance"].clone();
-	}
 	if !record.data["document_job"].is_object() {
 		// This row names no Document job, so no Runner route can start it (ADR
 		// 0237). An absence the Runner verifies means the extraction is lost and
@@ -660,6 +646,17 @@ pub async fn drive(
 		}
 		lifecycle::lose_extraction(&mut record, limits.admission);
 		return scope.update(outside, &mut record).await;
+	}
+	if record.data["instance"] != health["instance"] {
+		// Only an extraction that was sent can be lost. This Runner may also be
+		// the one that accepted it, when the reply did not arrive.
+		let unsent =
+			record.data["dispatch_pending"] == true && record.data["extraction_sent"] != true;
+		if !unsent && scope.request(outside, "GET", &path, None).await?["status"] == "absent" {
+			lifecycle::lose_extraction(&mut record, limits.admission);
+			return scope.update(outside, &mut record).await;
+		}
+		record.data["instance"] = health["instance"].clone();
 	}
 	let observed = if !limits.admission {
 		scope

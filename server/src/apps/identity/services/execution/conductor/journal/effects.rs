@@ -402,74 +402,12 @@ async fn close_open_node_task(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use aidash_domain::{nodes::DeploymentId, tenancy::TenantName};
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::seed_agent;
+	use aidash_domain::nodes::DeploymentId;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
-	use serde_json::{Value, json};
-
-	fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
-
-	async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
-		let acme = TenantName::new("acme").unwrap();
-		let registry =
-			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		crate::database::test_root(async |outside| {
-			registry
-				.register(
-					outside,
-					&acme,
-					test_entry(
-						"model",
-						"model",
-						json!({
-							"provider": "openai_compatible",
-							"model_id": "fixture",
-							"endpoint": "http://127.0.0.1:9999/v1",
-							"context_window": 128000,
-							"provider_max_output_tokens": 4096,
-							"modalities": ["text"],
-							"cost": {}
-						}),
-					),
-				)
-				.await
-		})
-		.await
-		.unwrap();
-		crate::database::test_root(async |outside| {
-			registry
-				.register(
-					outside,
-					&acme,
-					test_entry(
-						"agent",
-						"worker",
-						json!({
-							"model": {"id": "model", "version": "1.0.0"},
-							"instructions": "Work",
-							"bindings": [],
-							"remove_default": []
-						}),
-					),
-				)
-				.await
-		})
-		.await
-		.unwrap()
-	}
+	use serde_json::json;
 
 	#[rstest::rstest]
 	#[tokio::test]

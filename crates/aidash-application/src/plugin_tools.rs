@@ -34,7 +34,7 @@ pub fn agent_bindings(snapshot: &BindingSnapshot) -> Result<AgentBindings> {
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	Ok(serde_json::from_value(agent.definition.config.clone())?)
+	Ok(AgentBindings::from_stored(agent.definition.config.clone())?)
 }
 
 /// What each server of an Agent's plugins answered when it was listed.

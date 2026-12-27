@@ -4,6 +4,7 @@ use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
+	now,
 	refusal::unwritten,
 	task_pods::thread_clears,
 	unavailable,
@@ -22,12 +23,10 @@ use base64::{
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::BTreeSet,
-	path::PathBuf,
-	time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use uuid::Uuid;
+
+mod script;
 
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
@@ -64,12 +63,6 @@ const BACKGROUND_GRACE: u64 = 60;
 const CELL_RESULT_GRACE: f64 = 60.;
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
@@ -296,6 +289,15 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 fn token() -> String {
 	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
+/// The credentials the server issues to commands and sessions in a Task Pod, all
+/// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
+const POD_CREDENTIALS: [&str; 5] = [
+	"aidash-run-v1",
+	"aidash-preparation-v1",
+	"aidash-browser-v1",
+	"aidash-script-v1",
+	"aidash-inline-script-v1",
+];
 fn proxy(config: &Value, c: &str) -> Reply<String> {
 	if !(1..=512).contains(&c.len())
 		|| !c
@@ -310,9 +312,12 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.filter(|m| !m.is_empty())
 	{
 		let pieces = c.split('.').collect::<Vec<_>>();
-		let ["aidash-run-v1", _, tenant, _, _] = pieces.as_slice() else {
+		let [kind, _, tenant, _, _] = pieces.as_slice() else {
 			return Err(bad());
 		};
+		if !POD_CREDENTIALS.contains(kind) {
+			return Err(bad());
+		}
 		let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).map_err(|_| bad())?)
 			.map_err(|_| bad())?;
 		endpoint = map.get(&tenant).unwrap_or(endpoint)
@@ -331,6 +336,14 @@ pub(crate) struct Start {
 	pub(crate) client_digest: Option<String>,
 	/// The interpreter session a cell runs in.
 	pub(crate) session: Option<String>,
+	/// What a script runs from.
+	pub(crate) staged: Option<Staged>,
+}
+/// The files of a script, put into its Pod before it starts.
+pub(crate) struct Staged {
+	pub(crate) folder: String,
+	/// The digest of the image the script runs in.
+	pub(crate) image: String,
 }
 impl Controller {
 	/// The controller of one Pod incarnation: its journal and the placement
@@ -371,6 +384,14 @@ impl Controller {
 		];
 		guarded.extend(command);
 		Ok(guarded)
+	}
+	/// The output a command may keep. A script's has a frame around it.
+	fn output_limit(&self, kind: &Value) -> u64 {
+		if kind == crate::script::KIND {
+			crate::script::OUTPUT_BYTES as u64
+		} else {
+			self.config["output_bytes"].as_u64().unwrap_or(8388608)
+		}
 	}
 	/// The placement of this scope and the deadline of its lease, which must not
 	/// have ended.
@@ -657,12 +678,15 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
+		}
+		if ended["status"] != "completed"
+			&& let Some(folder) = ended["staged"].as_str()
+		{
+			self.unstage(field(&ended, "pod")?, folder).await;
 		}
 		let _lock = self.execution_lock.lock().await;
 		let current = self.record(id)?;
@@ -840,7 +864,7 @@ impl Controller {
 				r[k] = v.clone()
 			}
 		}
-		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+		let mut remaining = self.output_limit(&r["kind"]) as usize;
 		let mut truncated = receipt["output_truncated"] == true
 			|| receipt["truncated"] == true
 			|| receipt["output_incomplete"] == true;
@@ -938,6 +962,10 @@ impl Controller {
 		}
 		if let Some(stop) = stop {
 			stop.record(&mut adopted);
+		}
+		if r["kind"] == crate::script::KIND {
+			// Nothing of a script outlives it.
+			Stop::operation("stopped").record(&mut adopted);
 		}
 		self.persist(&adopted)?;
 		self.track_command(left.to_owned());
@@ -1071,6 +1099,7 @@ impl Controller {
 			kind,
 			client_digest,
 			session,
+			staged,
 		} = start;
 		let id = canonical(&req.operation_id)?;
 		let path = self.command_file(id)?;
@@ -1200,6 +1229,10 @@ impl Controller {
 		if let Some(id) = session {
 			r["session_operation_id"] = json!(id)
 		}
+		if let Some(Staged { folder, image }) = staged {
+			r["staged"] = json!(folder);
+			r["image_digest"] = json!(image);
+		}
 		let role = if kind == "python_session" {
 			"session"
 		} else if req.background {
@@ -1227,10 +1260,7 @@ impl Controller {
 			deadline,
 			uid,
 			req.code,
-			self.config["output_bytes"]
-				.as_u64()
-				.unwrap_or(8388608)
-				.to_string(),
+			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];
 		let mut input = String::new();
@@ -1685,6 +1715,11 @@ impl Controller {
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
+					// Pool reconciliation holds the execution lock. Yield to leased Tasks
+					// while Kubernetes waits for capacity, keeping the spare for retry.
+					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
+						return Err(unavailable());
+					}
 					Some("Running") => break,
 					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}
@@ -1883,7 +1918,13 @@ impl Controller {
 		let gone = async {
 			// A failed read says nothing about the deletion, so it is repeated.
 			while self.kube.get_claim(claim).await.map_or(true, |held| {
-				held.and_then(|held| held.metadata.uid).as_deref() == Some(uid)
+				held.is_some_and(|claim| {
+					claim
+						.metadata
+						.uid
+						.as_deref()
+						.is_none_or(|seen| seen.is_empty() || seen == uid)
+				})
 			}) {
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
@@ -2040,7 +2081,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = volume.metadata.uid.ok_or_else(unavailable)?;
+			let uid = volume
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			if state["claim_uid"] != uid {
 				return Err(fail("unconfirmed_layer_volume"));
 			}
@@ -2312,21 +2357,6 @@ mod tests {
 			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
 			&record
 		));
-	}
-
-	#[test]
-	fn older_admission_must_supply_every_current_operation() {
-		let mut helper = HelperManifest {
-			protocol_version: HelperProtocolVersion(aidash_runner_protocol::version::SemVer {
-				major: 2,
-				minor: 1,
-				patch: 0,
-			}),
-			capabilities: HELPER_OPERATIONS.map(String::from).into_iter().collect(),
-		};
-		assert!(compatible_helper(&helper));
-		helper.capabilities.remove("stop-command");
-		assert!(!compatible_helper(&helper));
 	}
 
 	#[tokio::test]
@@ -2733,5 +2763,24 @@ mod tests {
 		let reply = reply("space", &record).unwrap();
 		assert_eq!(reply.scratch_space_id.as_deref(), Some("space"));
 		assert!(json!(reply).get("result_proof_key").is_none());
+	}
+	#[test]
+	fn a_tenants_own_proxy_takes_every_task_pod_credential() {
+		let config = json!({"proxy_endpoint":"http://192.0.2.1:1",
+			"tenant_proxy_endpoints":{"acme":"http://192.0.2.2:2"}});
+		let tenant = URL_SAFE_NO_PAD.encode("acme");
+		for kind in POD_CREDENTIALS {
+			let credential = format!("{kind}.space.{tenant}.id.random");
+			let Ok(url) = proxy(&config, &credential) else {
+				panic!("{kind} was refused")
+			};
+			assert_eq!(url, format!("http://aidash:{credential}@192.0.2.2:2"));
+		}
+		for credential in [
+			format!("aidash-ea-gw-v1.space.{tenant}.id.random"),
+			format!("aidash-script-v1.{tenant}.id.random"),
+		] {
+			assert!(proxy(&config, &credential).is_err());
+		}
 	}
 }

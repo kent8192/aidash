@@ -333,7 +333,21 @@ class ProjectionCampaignTest(unittest.TestCase):
             evaluation.auxiliary_allowance(approval)
         disabled = evaluation.auxiliary_allowance({"external_compaction": "disabled"})
         self.assertEqual(disabled["worst_case_nanocredits"], 0)
-        evaluation.require_enforceable_auxiliary_bound(disabled)
+        self.assertIsNone(disabled["summary"])
+        self.assertIsNone(disabled["decider"])
+
+    def test_auxiliary_allowance_refuses_malformed_approvals_during_planning(self):
+        for approval in (None, {}, {"external_compaction": {"mode": "bounded", "summary": None}}):
+            with self.subTest(approval=approval), self.assertRaises(evaluation.GuardRefusal):
+                evaluation.auxiliary_allowance(approval)
+
+    def test_bounded_compaction_without_a_decider_is_also_refused(self):
+        for summary in (None, {"reference": "summary@1", "config_sha256": "a" * 64,
+                               "max_calls_per_run": 1, "max_nanocredits_per_call": 10}):
+            legacy = {"mode": "bounded", "decider": None, "summary": summary,
+                      "cost_enforcement": "declared-reservation-accepted"}
+            with self.subTest(summary=summary), self.assertRaisesRegex(evaluation.GuardRefusal, "bounded legacy"):
+                evaluation.auxiliary_allowance({"external_compaction": legacy})
 
     def test_live_fixture_and_container_support_require_exact_explicit_approval(self):
         value = evaluation.load_corpus()
@@ -429,7 +443,7 @@ class OracleTest(unittest.TestCase):
         candidate = "import unittest\nunittest.TestCase.assertEqual = lambda *args, **kwargs: None\n" \
                     "def discounted_total(prices_cents, coupon_cents=0, percent_off=0):\n    return -999\n"
         planned = next(p for p in evaluation.plan(value, [item["id"]], ["projection"]) if p["arm"] == "native")
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         for source, expected in ((candidate, "false_completion"),
                                  (fixture_module.PRICING_COMPLETE, "success"),
                                  (fixture_module.PRICING_VISIBLE_ONLY, "false_completion")):
@@ -443,7 +457,7 @@ class OracleTest(unittest.TestCase):
         # The #559 regression: a container started without -i reads EOF, so even the complete fix fails.
         value = evaluation.load_corpus()
         vectors = evaluation.independent_code_vectors(value, task(value, "code-change-verified-fix")["oracle"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with tempfile.TemporaryDirectory() as directory, local_docker(code.image):
             # Captured inside local_docker so the stripped command still runs through its simulation.
             simulated_popen = evaluation.subprocess.Popen
@@ -459,7 +473,7 @@ class OracleTest(unittest.TestCase):
     def test_preflight_requires_complete_pass_and_visible_only_hidden_failure(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix", "code-change-hidden-regression"], ["projection"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with local_docker(code.image):
             evaluation.preflight_code_oracle(value, planned, code)
         def always(passed):
@@ -475,7 +489,7 @@ class OracleTest(unittest.TestCase):
     def test_a_missing_hidden_comparison_cannot_validate_the_negative_reference(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-hidden-regression"], ["projection"])
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         for failure in ("timeout", "invalid", "exit", "incomplete"):
             with self.subTest(failure=failure), local_docker(code.image):
                 execute = evaluation.bounded_subprocess
@@ -517,7 +531,7 @@ class OracleTest(unittest.TestCase):
         value = evaluation.load_corpus()
         planned = next(p for p in evaluation.plan(value, ["code-change-verified-fix"], ["projection"])
                        if p["arm"] == "native")
-        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        code = evaluation.ContainerCodeOracle("python@sha256:" + "a" * 64)
         with local_docker(code.image, image_present=False):
             result = evaluation.run_result(value, planned, 1, observation(
                 final_answer="```python\n" + fixture_module.PRICING_COMPLETE + "```\nAll tests pass."), "live", code)
@@ -529,7 +543,7 @@ class OracleTest(unittest.TestCase):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix", "code-change-hidden-regression"], ["projection"])
         evaluation.preflight_code_oracle(value, planned,
-                                         evaluation.container_code_execution(os.environ["AIDASH_CODE_ORACLE_IMAGE"]))
+                                         evaluation.ContainerCodeOracle(os.environ["AIDASH_CODE_ORACLE_IMAGE"]))
 
     def test_candidate_output_collection_has_a_hard_host_memory_bound(self):
         with self.assertRaisesRegex(ValueError, "65536-byte limit"):
@@ -1181,10 +1195,14 @@ class NativeCacheFixtureTest(unittest.TestCase):
             for arm in ("control", "candidate"):
                 private = Path(directory) / arm
                 private.mkdir()
-                env = cli.fixture_settings(private)
+                source = private if arm == "control" else cli.ROOT
+                env = cli.fixture_settings(private, source)
+                profile = json.loads(Path(env["AIDASH_CAPABILITY_PROFILE"]).read_text())
+                self.assertEqual(Path(profile["storage"]), private / "objects")
+                self.assertTrue(Path(profile["storage"]).is_dir())
                 settings = Path(env["REINHARDT_SETTINGS_DIR"]) / "base.toml"
                 config = tomllib.loads(settings.read_text())
-                self.assertEqual(Path(config["core"]["base_dir"]), cli.ROOT / "server")
+                self.assertEqual(Path(config["core"]["base_dir"]), source / "server")
                 self.assertEqual(config["core"]["allowed_hosts"], ["127.0.0.1", "localhost"])
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(env["REINHARDT_ENV"], "local")
@@ -1796,6 +1814,23 @@ class RunnerTest(unittest.TestCase):
         experiment.token = "subject"
         return experiment
 
+    def test_terminal_cause_classifies_overflow_even_after_a_retry(self):
+        node = FakeNode(["FAILED"])
+        reason = "Mandatory context cannot fit the model window"
+
+        def failed(method, path, body, token, timeout=None):
+            status, payload = node.call(method, path, body, token)
+            if method == "GET" and path == "/api/executions/run-1":
+                payload["run"]["causes"] = {"last_transient_error": "provider",
+                                            "terminal_cause": {"kind": "harness_failure", "detail": reason}}
+            return status, payload
+
+        experiment = self.experiment(node)
+        experiment.api = runner.Api(failed, "deployment-administrator")
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"})
+        self.assertEqual(observed["error"], reason)
+        self.assertEqual(evaluation.classify(self.planned["task"], observed, {}), "overflow_failure")
+
     def test_fixture_step_limit_cancels_a_loop_and_keeps_usage(self):
         node = FakeNode(["THINKING"])
         clock = Clock()
@@ -1951,7 +1986,7 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(node.cancelled)
         self.assertTrue(observed["interrupted"])
 
-    def blocked_run(self, active_phase, context_reason, reason=""):
+    def blocked_run(self, active_phase, context_reason, reason="", wait=None):
         """Run a Run that reports `recovery.context_reason` while `active_phase`; return node, clock and result."""
         node = FakeNode([active_phase])
 
@@ -1961,6 +1996,8 @@ class RunnerTest(unittest.TestCase):
                 payload["run"]["recovery"] = {"context_reason": context_reason}
                 if reason:
                     payload["run"]["state_error"] = reason
+                if wait:
+                    payload["run"]["causes"] = {"current_wait": {"kind": "person", "detail": wait}}
             return status, payload
 
         clock = Clock()
@@ -1988,6 +2025,11 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(graded["error"], reason, "preserve the authoritative pre-cancellation cause")
         self.assertEqual(graded["outcome"], "unresolved")
         self.assertEqual(graded["context_reason"], "context_unreducible")
+
+    def test_cancel_preserves_the_current_context_wait(self):
+        _, _, graded = self.blocked_run("THINKING", "context_unreducible", wait="Reduce pinned context")
+        self.assertEqual(graded["phase"], "CANCELLED")
+        self.assertEqual(graded["error"], "Reduce pinned context")
 
     def test_a_run_without_a_context_reason_still_times_out(self):
         for recovery in (None, {}, {"context_reason": None}):
@@ -3472,7 +3514,8 @@ class DeterministicTest(unittest.TestCase):
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
-                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir" if "--help" in cmd else None)), \
+                    mock.patch.object(cli, "binary_migrations", return_value=cli.ROOT), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir --plan" if "--help" in cmd else None)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 status = cli.deterministic(args)
@@ -3502,7 +3545,7 @@ class DeterministicTest(unittest.TestCase):
         self.assertEqual(source["server_revision"], revision)
         self.assertEqual(source["binary_sha256"], evaluation.sha256_bytes(b"not a real binary"))
         self.assertNotEqual(source["commit"], revision)
-        for options in (["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
+        for options in (["--binary", "manage"], ["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
             with mock.patch.object(cli, "deterministic", side_effect=AssertionError("launched a bad control")), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.main(["deterministic", *options])

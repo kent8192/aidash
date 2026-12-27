@@ -1329,6 +1329,7 @@ mod preservation;
 mod publication;
 #[cfg(test)]
 pub(crate) use publication::fixtures as version_fixtures;
+pub(crate) use publication::seed_saved_layer;
 mod snapshot;
 pub(crate) mod stint;
 mod unchanged;

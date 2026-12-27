@@ -1,3 +1,4 @@
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookPreview } from "./topology/playbook-view";
 import { editablePlaybook, openSeats } from "./topology/playbook";
 import { useTaskModel } from "./task-model-fields";
@@ -42,7 +43,7 @@ import {
   type DutyDetail,
   type DutyEvent,
   type DutyForm,
-  type ScriptLanguage,
+  type ScriptProgram,
   type WhileBusy,
 } from "./duties-model";
 import { DutyTemplateLine, PublishDutyTemplate } from "./duty-templates";
@@ -52,7 +53,7 @@ const copy = {
     title: "職務",
     mine: "自分の職務",
     tenant: "Tenant のすべての職務",
-    hint: "職務は、設定した人（依頼者）として実行されます。その人の承認モード・承認ルール・接続が適用されます。職務の仕事は職務専用のスレッドで行われます。",
+    hint: "職務は、設定した人（依頼者）として実行されます。その人の承認モード・承認ルール・接続が適用されます。実行ごとに新しいカードとスレッドが作成されます。",
     empty: "職務はありません。",
     create: "職務を設定",
     edit: "変更",
@@ -81,7 +82,7 @@ const copy = {
     timeZone: "タイムゾーン",
     everyMinutes: "間隔（分）",
     pauseAfterFailures: "何回続けて失敗したら一時停止するか（0 なら止めない）",
-    thread: "職務のスレッド",
+    thread: "職務の登録用スレッド",
     mode: "承認モード",
     defaultMode: "自分の既定",
     lateness: "許容する遅れ（分）",
@@ -101,6 +102,8 @@ const copy = {
       router: "ルーターのコードを入力してください（64 KiB以内）",
       watcher: "ウォッチャーのコードを入力してください（64 KiB以内）",
       watcher_interval: "ウォッチャーの間隔は1分から1年までです",
+      script_tool:
+        "Script tool は id@1.2.0 のように正確なバージョンで、重複なく指定してください",
     } satisfies Record<FormProblem, string>,
     status: { active: "有効", paused: "一時停止", stopped: "停止" },
     byAgent: "Agent が登録",
@@ -109,6 +112,9 @@ const copy = {
     scriptHint:
       'スクリプトはモデルを使わずに職務の Agent の実行環境で動きます。Python なら code_interpreter、シェルなら shell をこのノードでカタログ承認し、Agent に結び付けてください。ルーターは標準入力でイベントを読み、{"action":"drop"|"act"|"task"|"deliver"} を1つ出力します。ウォッチャーはイベントの JSON 配列を出力します（1回32件まで）。',
     language: "言語",
+    scriptTool: "登録済みの Script tool",
+    toolVersion: "Script tool（id@バージョン）",
+    allowedTools: "コードから呼べる Script tool（id@バージョン、1行に1つ）",
     source: "コード",
     watcherEvery: "ウォッチャーの間隔（分）",
     watcherWhileBusy: "仕事が実行中のウォッチャーイベント",
@@ -119,7 +125,7 @@ const copy = {
     title: "Duties",
     mine: "My Duties",
     tenant: "All Duties of the Tenant",
-    hint: "A Duty runs as the person who set it up, its Requester, with their Approval Mode, Approval Rules and connections. Its Tasks work in the Duty's own Thread.",
+    hint: "A Duty runs as the person who set it up, its Requester, with their Approval Mode, Approval Rules and connections. Each invocation opens a new Card and Thread.",
     empty: "No Duties.",
     create: "Register a Duty",
     edit: "Edit",
@@ -149,7 +155,7 @@ const copy = {
     everyMinutes: "Every (minutes)",
     pauseAfterFailures:
       "Pause after this many failed Tasks in a row (0: never)",
-    thread: "The Duty's Thread",
+    thread: "Registration Thread",
     mode: "Approval Mode",
     defaultMode: "My default",
     lateness: "Maximum lateness (minutes)",
@@ -169,6 +175,8 @@ const copy = {
       router: "Enter the Router's code (at most 64 KiB)",
       watcher: "Enter the Watcher's code (at most 64 KiB)",
       watcher_interval: "A Watcher runs every minute to once a year",
+      script_tool:
+        "Name each Script tool once, by an exact version such as id@1.2.0",
     } satisfies Record<FormProblem, string>,
     status: { active: "Active", paused: "Paused", stopped: "Stopped" },
     byAgent: "Registered by an Agent",
@@ -177,6 +185,9 @@ const copy = {
     scriptHint:
       'Scripts run without a model, in the Duty\'s Agent\'s execution environment. Approve code_interpreter (Python) or shell for this Node in the Catalog and bind it to the Agent. A Router reads the event on stdin and prints one {"action":"drop"|"act"|"task"|"deliver"}; a Watcher prints a JSON array of events (32 per run at most).',
     language: "Language",
+    scriptTool: "Registered Script tool",
+    toolVersion: "Script tool (id@version)",
+    allowedTools: "Script tools the code may call (id@version, one per line)",
     source: "Code",
     watcherEvery: "Watcher every (minutes)",
     watcherWhileBusy: "While a Task is open (Watcher events)",
@@ -538,14 +549,15 @@ function DutyHistory({
           </Button>
         </form>
       )}
-      {duty.router && (
+      {(duty.router_tool || duty.router) && (
         <Hint>
-          {words.router}: {duty.router.language}
+          {words.router}: {duty.router_tool ?? duty.router?.language}
         </Hint>
       )}
       {duty.watcher && (
         <Hint>
-          {words.watcher}: {duty.watcher.script.language} ·{" "}
+          {words.watcher}: {duty.watcher_tool ?? duty.watcher.script?.language}{" "}
+          ·{" "}
           {triggerSummary(
             { kind: "interval", every_seconds: duty.watcher.every_seconds },
             ja,
@@ -576,7 +588,7 @@ function DutyHistory({
                   {version.role === "router" ? words.router : words.watcher}
                 </Badge>
                 <span>
-                  {version.language} · {version.author}
+                  {version.tool ?? version.language} · {version.author}
                 </span>
               </li>
             ))}
@@ -1379,6 +1391,10 @@ function DutyEditor({
             )}
         </NativeSelect>
       </Field>
+      <ReviewOverride
+        value={form.completionReview}
+        change={(value) => set("completionReview", value)}
+      />
       {spaces.isError && <Alert>{t("scratchLoadError")}</Alert>}
       <Hint>{words.scriptHint}</Hint>
       <ScriptFields
@@ -1386,18 +1402,22 @@ function DutyEditor({
         on={form.routerOn}
         language={form.routerLanguage}
         source={form.routerSource}
+        tool={form.routerTool}
         onOn={(on) => set("routerOn", on)}
         onLanguage={(language) => set("routerLanguage", language)}
         onSource={(source) => set("routerSource", source)}
+        onTool={(tool) => set("routerTool", tool)}
       />
       <ScriptFields
         label={words.watcher}
         on={form.watcherOn}
         language={form.watcherLanguage}
         source={form.watcherSource}
+        tool={form.watcherTool}
         onOn={(on) => set("watcherOn", on)}
         onLanguage={(language) => set("watcherLanguage", language)}
         onSource={(source) => set("watcherSource", source)}
+        onTool={(tool) => set("watcherTool", tool)}
       >
         <Field label={words.watcherEvery}>
           <Input
@@ -1419,6 +1439,19 @@ function DutyEditor({
           </NativeSelect>
         </Field>
       </ScriptFields>
+      {((form.routerOn && form.routerLanguage !== "tool") ||
+        (form.watcherOn && form.watcherLanguage !== "tool") ||
+        form.allowedScriptTools) && (
+        <Field label={words.allowedTools}>
+          <Textarea
+            className="font-mono"
+            rows={2}
+            spellCheck={false}
+            value={form.allowedScriptTools}
+            onChange={(event) => set("allowedScriptTools", event.target.value)}
+          />
+        </Field>
+      )}
       {tried && problems.length > 0 && (
         <Alert>
           {problems.map((problem) => words.problems[problem]).join(" / ")}
@@ -1436,24 +1469,29 @@ function DutyEditor({
   );
 }
 
-/** A Router's or Watcher's code in the Duty editor (#1011). */
+/** A Router's or Watcher's code, or the Script tool version that takes its
+ *  place, in the Duty editor (#1011, #1657). */
 function ScriptFields({
   label,
   on,
   language,
   source,
+  tool,
   onOn,
   onLanguage,
   onSource,
+  onTool,
   children,
 }: {
   label: string;
   on: boolean;
-  language: ScriptLanguage;
+  language: ScriptProgram;
   source: string;
+  tool: string;
   onOn: (on: boolean) => void;
-  onLanguage: (language: ScriptLanguage) => void;
+  onLanguage: (language: ScriptProgram) => void;
   onSource: (source: string) => void;
+  onTool: (tool: string) => void;
   children?: ReactNode;
 }) {
   const { locale } = useI18n();
@@ -1475,24 +1513,37 @@ function ScriptFields({
               <NativeSelect
                 value={language}
                 onChange={(event) =>
-                  onLanguage(event.target.value as ScriptLanguage)
+                  onLanguage(event.target.value as ScriptProgram)
                 }
               >
                 <option value="python">Python</option>
                 <option value="shell">Shell</option>
+                <option value="typescript">TypeScript</option>
+                <option value="tool">{words.scriptTool}</option>
               </NativeSelect>
             </Field>
             {children}
           </div>
-          <Field label={words.source}>
-            <Textarea
-              className="font-mono"
-              rows={8}
-              spellCheck={false}
-              value={source}
-              onChange={(event) => onSource(event.target.value)}
-            />
-          </Field>
+          {language === "tool" ? (
+            <Field label={words.toolVersion}>
+              <Input
+                className="font-mono"
+                spellCheck={false}
+                value={tool}
+                onChange={(event) => onTool(event.target.value)}
+              />
+            </Field>
+          ) : (
+            <Field label={words.source}>
+              <Textarea
+                className="font-mono"
+                rows={8}
+                spellCheck={false}
+                value={source}
+                onChange={(event) => onSource(event.target.value)}
+              />
+            </Field>
+          )}
         </>
       )}
     </fieldset>

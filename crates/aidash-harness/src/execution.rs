@@ -482,25 +482,6 @@ pub async fn deliver_terminal_until(
 
 const TERMINAL_IDLE: Duration = Duration::from_millis(250);
 
-/// A failed committed-state observation never cancels an inference request.
-pub async fn wait_for_cancellation(
-	outside: &mut aidash_application::OutsideTx,
-	leases: &dyn WorkerLeases,
-	run: Uuid,
-) -> Result<()> {
-	loop {
-		match worker::cancellation_requested(outside, leases, run).await {
-			Ok(true) => return Ok(()),
-			Ok(false) => {}
-			Err(error) => {
-				tracing::warn!(run_id = %run, %error, "inference cancellation poll failed; retrying");
-				outside.continue_after(error)?;
-			}
-		}
-		tokio::time::sleep(Duration::from_millis(250)).await;
-	}
-}
-
 /// Own all background tasks and the worker slot under distinct surviving
 /// `DrainSupervisor` slots while physical database cleanup drains on shutdown.
 pub async fn run_worker(
