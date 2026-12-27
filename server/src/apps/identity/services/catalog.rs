@@ -311,6 +311,14 @@ pub(crate) fn resource(access: &Access, entry: &Entry) -> super::policy::Resourc
 	)
 }
 
+pub(crate) async fn pin_for_delegation(access: &mut Access) -> Result<()> {
+	aidash_application::authorization::catalog::pin_for_delegation(
+		&mut crate::bootstrap::catalog_scope(access),
+	)
+	.await
+	.map_err(Into::into)
+}
+
 pub(crate) async fn list_in(access: &mut Access, search: &Search) -> Result<Vec<Entry>> {
 	aidash_application::authorization::catalog::list(
 		&mut crate::bootstrap::catalog_scope(access),
