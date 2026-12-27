@@ -2026,7 +2026,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
-			.outside_versions(&self.run_store.scope, run.task_id)
+			.outside_versions(&self.run_store.scope, run)
 			.await?;
 		if run.is_local(self.federation.store.deployment.as_str()) {
 			let tenant =
