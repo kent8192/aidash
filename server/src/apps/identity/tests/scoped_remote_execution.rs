@@ -4104,6 +4104,130 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	p.close().await;
 }
 
+/// An inherited model is a fallback, not authority to overwrite a person's
+/// selection made after the original command lease has committed.
+#[cfg(feature = "test-support")]
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let run = p.run().await;
+	let inherited = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	let mut selected = inherited.clone();
+	selected.reasoning_effort = Some(
+		if inherited.reasoning_effort == Some(aidash_domain::model::ReasoningEffort::Low) {
+			aidash_domain::model::ReasoningEffort::High
+		} else {
+			aidash_domain::model::ReasoningEffort::Low
+		},
+	);
+	assert_ne!(selected, inherited);
+	let home = Home::new(p.b.clone(), run);
+	let child = home
+		.create_task(
+			"model-race-child",
+			&NewTask {
+				task_model: None,
+				title: "Child with concurrent model selection".into(),
+				description: "Onward model selection race".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	assert!(child.task_model.is_none());
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let node = third.to_string();
+	let (entered, resume) = aidash_server::onward_model_regression::arm(child.id);
+	let delegate = home.delegate_with_key("model-race", child.id, &node, &agent);
+	let select = async {
+		tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+			.await
+			.unwrap()
+			.unwrap();
+		// Commit a competing selection independently. A refused Generation
+		// assignment rolls back its selection and cannot model this race.
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(json!(selected)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+					.and_where(Expr::col("task_model").is_null())
+					.and_where(Expr::col("id").eq(Expr::value(child.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
+		let (current, status): (Option<Value>, String) =
+			sqlx::query_as("SELECT task_model, status::text FROM tasks WHERE id = $1")
+				.bind(child.id)
+				.fetch_one(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(status, "OPEN");
+		assert_eq!(current, Some(json!(selected)));
+		resume.send(()).unwrap();
+	};
+	let (delegation, ()) = tokio::join!(delegate, select);
+	assert_eq!(delegation.unwrap().task_id, child.id);
+	assert_eq!(
+		home.delegate_with_key("model-race", child.id, &node, &agent)
+			.await
+			.unwrap()
+			.task_id,
+		child.id
+	);
+	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
+		.bind(child.id)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let inspections: Vec<Value> = sqlx::query_scalar(
+		"SELECT inspection->'task_model' FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	).bind(child.id).bind(&node).fetch_all(p.a.store.pool.fixture_driver()).await.unwrap();
+	// This fixture's fixed-model Agent attests the Task selection, while its
+	// own model binding remains fixed. Check persisted selection and inspection.
+	assert_eq!(
+		(current, inspections),
+		(Some(json!(selected)), vec![json!(selected)])
+	);
+	p.close().await;
+}
+
 /// An earlier hop's executor sits mid-chain at the next hop. The Home judges
 /// the whole chain by its own policy, so one it does not know refuses the
 /// hop (#654, fail closed), as it refuses to admit a Task that executor made.
