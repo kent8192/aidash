@@ -1,4 +1,5 @@
 //! Incident commands retain current identity and row locks until the record and history commit together.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
@@ -12,7 +13,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait IncidentScope: Send {
@@ -85,24 +85,17 @@ pub async fn with_incident<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("incident scope slot", "incident scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("incident scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("incident scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("incident scope lost its value".into()))
+	result.take()
 }
 
 pub async fn with_retention<'o, T: Send + 'static>(
@@ -115,22 +108,18 @@ pub async fn with_retention<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new(
+		"incident retention slot",
+		"incident retention scope lost its value",
+	);
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("incident retention slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("incident retention slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("incident retention scope lost its value".into()))
+	result.take()
 }

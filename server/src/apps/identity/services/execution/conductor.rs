@@ -1,5 +1,66 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[cfg(test)]
+mod registry_fixtures {
+	use aidash_domain::tenancy::TenantName;
+	use serde_json::{Value, json};
+
+	pub(super) fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	pub(super) async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
+		let acme = TenantName::new("acme").unwrap();
+		let registry =
+			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible",
+						"model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9999/v1",
+						"context_window": 128000,
+						"provider_max_output_tokens": 4096,
+						"modalities": ["text"],
+						"cost": {}
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap()
+	}
+}
+
 #[path = "conductor/entry_inputs.rs"]
 mod entry_inputs;
 #[path = "conductor/journal.rs"]

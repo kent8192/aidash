@@ -13,7 +13,7 @@ use crate::{
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Run,
-	federation::execution::Description,
+	federation::execution::{Definition, Description},
 	generation::{
 		dispatch::{FinalizeInput, Input, StepBoundary},
 		remote::{Finalization, Purpose, Reserved, Usage, verify_receipts},
@@ -28,6 +28,30 @@ use aidash_domain::{
 };
 use serde_json::json;
 use uuid::Uuid;
+
+fn model_definition(description: &Description) -> Result<&Definition> {
+	let agent = aidash_domain::registry::AgentConfig::from_stored(
+		description.inspection.agent.config.clone(),
+	)?;
+	let model = agent
+		.model
+		.as_ref()
+		.or_else(|| {
+			description
+				.inspection
+				.binding_snapshot
+				.task_model
+				.as_ref()
+				.map(|selection| &selection.model)
+		})
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+	description
+		.inspection
+		.definitions
+		.iter()
+		.find(|d| d.kind == "model" && d.entry == *model)
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+}
 
 fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 	match usage.purpose {
@@ -59,30 +83,10 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 			}
 		}
 		Purpose::Inference | Purpose::Summary => {
-			let agent = aidash_domain::registry::AgentConfig::from_stored(
-				description.inspection.agent.config.clone(),
-			)?;
-			let model = agent
-				.model
-				.as_ref()
-				.or_else(|| {
-					description
-						.inspection
-						.binding_snapshot
-						.task_model
-						.as_ref()
-						.map(|selection| &selection.model)
-				})
-				.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
-			let definition = description
-				.inspection
-				.definitions
-				.iter()
-				.find(|d| d.kind == "model" && d.entry == *model)
-				.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+			let definition = model_definition(description)?;
 			if usage.provider.node_id
 				!= aidash_domain::nodes::deployment_of(&description.target_node)
-				|| usage.provider.entry != *model
+				|| usage.provider.entry != definition.entry
 				|| usage.provider.digest != definition.digest
 				|| usage.provider.configuration_digest
 					!= aidash_domain::registry::rules::digest(&definition.metadata.config)
@@ -271,30 +275,10 @@ pub async fn admit(
 	let description = repository.description(run.id, &run.home_node).await?;
 	let provider = match request.purpose {
 		Purpose::Inference | Purpose::Summary => {
-			let agent = aidash_domain::registry::AgentConfig::from_stored(
-				description.inspection.agent.config.clone(),
-			)?;
-			let model = agent
-				.model
-				.as_ref()
-				.or_else(|| {
-					description
-						.inspection
-						.binding_snapshot
-						.task_model
-						.as_ref()
-						.map(|selection| &selection.model)
-				})
-				.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
-			let definition = description
-				.inspection
-				.definitions
-				.iter()
-				.find(|definition| definition.kind == "model" && definition.entry == *model)
-				.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?;
+			let definition = model_definition(&description)?;
 			aidash_domain::semantic::remote::Provider {
 				node_id: authority.node_id().into(),
-				entry: model.clone(),
+				entry: definition.entry.clone(),
 				digest: definition.digest.clone(),
 				configuration_digest: aidash_domain::registry::rules::digest(
 					&definition.metadata.config,

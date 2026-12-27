@@ -955,11 +955,9 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 		.await;
 		assert_eq!(status, 200, "{cached_blob}");
 
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-			scenario.runtime.store.pool.fixture_driver(),
-		)
-		.await
-		.unwrap();
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
 		// orm-query-exception: test fixture looks up uploaded Drive entry_id for PageImageOrigin assertion.
 		let entry_sql = Query::select()
 			.column(Alias::new("id"))
@@ -1089,11 +1087,9 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 				.unwrap();
 			expired_model.config["media_routes"][0]["expires_at"] =
 				json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
-			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-				f.store.pool.fixture_driver(),
-			)
-			.await
-			.unwrap();
+			let mut tx = begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
 			// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
 			let expire_sql = Query::update()
 				.table(Alias::new("registry"))
@@ -2073,16 +2069,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 			)
 		)
 	));
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let messages: Vec<String> =
@@ -3495,16 +3482,7 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		"research@1.0.0"
 	);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
@@ -3816,9 +3794,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
-			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *receiver_tx)
+			let mut receiver_tx = begin_fixture_deployment(c.store.pool.fixture_driver())
 				.await
 				.unwrap();
 			let handoff: Value = sqlx::query_scalar(
@@ -3830,18 +3806,10 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			.unwrap();
 			receiver_tx.commit().await.unwrap();
 			assert_eq!(handoff["trace_id"], json!(scenario.thread));
-			let mut home_tx = scenario
-				.runtime
-				.store
-				.pool
-				.fixture_driver()
-				.begin()
-				.await
-				.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *home_tx)
-				.await
-				.unwrap();
+			let mut home_tx =
+				begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+					.await
+					.unwrap();
 			let cause: Value = sqlx::query_scalar(
 				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
 			)
@@ -5935,8 +5903,7 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 				let text = request["messages"].to_string();
 				participant_id(&text).as_deref() == Some("lead-a")
 					&& told(&text, "work_queue_wave_settled", wave, "reviews")
-			})
-		{
+			}) {
 			return;
 		}
 		tick(&worker).await;
@@ -7196,16 +7163,7 @@ async fn run_ids_with_plan_input(
 	seat_prefix: &str,
 	expected_key: &str,
 ) -> (usize, usize) {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -7352,16 +7310,7 @@ async fn a_script_starts_in_the_persistent_entry_point(
 		.unwrap();
 	drop(authority);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let feeder: Uuid = sqlx::query_scalar(

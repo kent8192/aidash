@@ -316,23 +316,9 @@ pub fn render_wav_to_spool(
 	}
 	let size = u32::try_from(pcm_bytes).map_err(|_| Refusal::TooLarge)?;
 	let mut file = writer.into_inner().map_err(|_| Refusal::Undecodable)?;
-	let mut riff_header = [0u8; 44];
-	riff_header[..4].copy_from_slice(b"RIFF");
-	riff_header[4..8].copy_from_slice(&(36 + size).to_le_bytes());
-	riff_header[8..12].copy_from_slice(b"WAVE");
-	riff_header[12..16].copy_from_slice(b"fmt ");
-	riff_header[16..20].copy_from_slice(&16_u32.to_le_bytes());
-	riff_header[20..22].copy_from_slice(&1_u16.to_le_bytes());
-	riff_header[22..24].copy_from_slice(&1_u16.to_le_bytes());
-	riff_header[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
-	riff_header[28..32].copy_from_slice(&32_000_u32.to_le_bytes());
-	riff_header[32..34].copy_from_slice(&2_u16.to_le_bytes());
-	riff_header[34..36].copy_from_slice(&16_u16.to_le_bytes());
-	riff_header[36..40].copy_from_slice(b"data");
-	riff_header[40..44].copy_from_slice(&size.to_le_bytes());
 	file.seek(SeekFrom::Start(0))
 		.map_err(|_| Refusal::Undecodable)?;
-	file.write_all(&riff_header)
+	file.write_all(&wav_header(size))
 		.map_err(|_| Refusal::Undecodable)?;
 	file.sync_all().map_err(|_| Refusal::Undecodable)?;
 	file.seek(SeekFrom::Start(0))
@@ -353,6 +339,24 @@ pub fn render_wav_to_spool(
 		sha256: format!("{:x}", hasher.finalize()),
 		duration_ms: nanos.div_ceil(1_000_000) as i64,
 	})
+}
+
+fn wav_header(size: u32) -> [u8; 44] {
+	let mut riff_header = [0u8; 44];
+	riff_header[..4].copy_from_slice(b"RIFF");
+	riff_header[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+	riff_header[8..12].copy_from_slice(b"WAVE");
+	riff_header[12..16].copy_from_slice(b"fmt ");
+	riff_header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+	riff_header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+	riff_header[22..24].copy_from_slice(&1_u16.to_le_bytes());
+	riff_header[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+	riff_header[28..32].copy_from_slice(&32_000_u32.to_le_bytes());
+	riff_header[32..34].copy_from_slice(&2_u16.to_le_bytes());
+	riff_header[34..36].copy_from_slice(&16_u16.to_le_bytes());
+	riff_header[36..40].copy_from_slice(b"data");
+	riff_header[40..44].copy_from_slice(&size.to_le_bytes());
+	riff_header
 }
 
 fn audio_extension(media_type: &str) -> Result<&'static str, Refusal> {
@@ -395,16 +399,7 @@ fn audio(
 			return Err(Refusal::Undecodable);
 		}
 	}
-	let extension = match media_type {
-		"audio/wav" | "audio/x-wav" => "wav",
-		"audio/mpeg" => "mp3",
-		"audio/mp4" | "audio/x-m4a" => "m4a",
-		"audio/aac" => "aac",
-		"audio/ogg" => "ogg",
-		"audio/webm" => "webm",
-		"audio/flac" | "audio/x-flac" => "flac",
-		_ => return Err(Refusal::Undecodable),
-	};
+	let extension = audio_extension(media_type)?;
 	let source = MediaSourceStream::new(
 		Box::new(Cursor::new(bytes.to_vec())),
 		MediaSourceStreamOptions::default(),
@@ -478,18 +473,7 @@ fn audio(
 	let wav = if render {
 		let size = u32::try_from(pcm.len()).map_err(|_| Refusal::TooLarge)?;
 		let mut output = Vec::with_capacity(44 + pcm.len());
-		output.extend_from_slice(b"RIFF");
-		output.extend_from_slice(&(36 + size).to_le_bytes());
-		output.extend_from_slice(b"WAVEfmt ");
-		output.extend_from_slice(&16_u32.to_le_bytes());
-		output.extend_from_slice(&1_u16.to_le_bytes());
-		output.extend_from_slice(&1_u16.to_le_bytes());
-		output.extend_from_slice(&16_000_u32.to_le_bytes());
-		output.extend_from_slice(&32_000_u32.to_le_bytes());
-		output.extend_from_slice(&2_u16.to_le_bytes());
-		output.extend_from_slice(&16_u16.to_le_bytes());
-		output.extend_from_slice(b"data");
-		output.extend_from_slice(&size.to_le_bytes());
+		output.extend_from_slice(&wav_header(size));
 		output.extend_from_slice(&pcm);
 		Some(output)
 	} else {

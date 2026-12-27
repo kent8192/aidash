@@ -9,11 +9,7 @@
 //!   recomputation integrated with [`super::retry::Attempts`].
 //! - Durable unpaid-release reconciliation and Intervention escalation hooks.
 //! - Structured `metrics` and `tracing` telemetry.
-//!
-//! Workflow callers (`work_queues/judge.rs`, `reference_documents.rs`,
-//! `drives/index/staging.rs`, `engine_jobs.rs`, `remote_journal.rs`,
-//! `remote_memory_reads.rs`, `capability_objects.rs`) migrate in PRs 8–10.
-#![allow(dead_code)] // PRs 8–10 migrate leased workflow callers onto this module (#2016).
+#![allow(dead_code)] // Some protocol states and transitions are only exercised by the model tests.
 
 use crate::{Error, Result};
 use aidash_application::repeats::{Repeats, Report};
@@ -93,13 +89,6 @@ impl AttemptState {
 	/// obtaining a [`PreDispatchProof`] via atomic fenced revocation.
 	pub(crate) const fn allows_release(self) -> bool {
 		matches!(self, Self::ReservedNeverDispatched)
-	}
-
-	/// In-place re-dispatch of an existing attempt is always forbidden.
-	/// A never-dispatched attempt may only run under a new reservation after
-	/// fenced revocation; a settled attempt requires a new business attempt.
-	pub(crate) const fn allows_redispatch(self) -> bool {
-		false
 	}
 
 	/// Whether a fresh reservation may be opened once this attempt's dispatch

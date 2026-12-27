@@ -1,5 +1,4 @@
 /** UI projections only. Server policy remains the authority for every operation. */
-export const primaryDestinations = ["collaboration", "kanban"] as const;
 export const settingsSections = [
   "agents",
   "workingFiles",
@@ -169,32 +168,6 @@ export function resolveLocation(pathname: string, search = ""): Location {
     };
   }
   return { ...common, section: "collaboration", legacy: true };
-}
-export function destination(
-  section: Destination,
-  context: {
-    channel?: string;
-    focus?: string;
-    settings?: string;
-    integration?: IntegratedView;
-  } = {},
-): string {
-  return `/${section}${stringifyQuery({
-    channel: context.channel,
-    focus:
-      section === "creator" ||
-      section === "trust" ||
-      context.integration === "semantic"
-        ? context.focus
-        : undefined,
-    view:
-      context.integration && context.integration !== "semantic"
-        ? context.integration
-        : section === "settings" &&
-            settingsSections.includes(context.settings as SettingsSection)
-          ? context.settings
-          : undefined,
-  })}`;
 }
 export type ThreadRef = { id: string; title: string };
 export type TaskRef = {
