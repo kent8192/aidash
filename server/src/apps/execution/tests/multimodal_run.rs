@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::ExprTrait as _;
@@ -700,9 +701,7 @@ async fn verify_separate_format_routes(
 #[rstest::rstest]
 #[tokio::test]
 async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	media_requests: MediaRequests,
 	#[from(empty_media_observation)] _empty_media: Arc<AtomicBool>,
 	#[from(media_router)]
@@ -1443,9 +1442,7 @@ async fn register_image_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn drive_model_input_reaches_inference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	media_requests: MediaRequests,
 	#[from(media_router)]
 	#[with(media_requests.clone())]
@@ -1723,9 +1720,7 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_thread_attachment_is_replayed_at_its_tool_result(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	selected_thread_requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
 	#[with(selected_thread_requests.clone())]
@@ -2210,9 +2205,7 @@ async fn hide_from_alice(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agents_message_with_files_is_sent_by_the_agent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[from(selected_thread_requests)] _requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
 	#[with(_requests.clone())]
@@ -2696,9 +2689,7 @@ fn attachment_search_router(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	attachment_search_requests: AttachmentSearchRequests,
 	#[from(attachment_search_router)]
 	#[with(attachment_search_requests.clone())]

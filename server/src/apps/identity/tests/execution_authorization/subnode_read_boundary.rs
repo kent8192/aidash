@@ -4,6 +4,7 @@
 //! The creator here starts from a conversation, and agents hold what a Tenant's
 //! members hold, not the fixture's `*`.
 use super::*;
+use common::native_application as fixture;
 
 const MEMBERS: [&str; 3] = ["subnode-leader", "subnode-second", "delegate-target"];
 
@@ -220,9 +221,7 @@ async fn set_policy(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_task_persists_journal_handover_and_records_creator_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -288,9 +287,7 @@ async fn subnode_task_persists_journal_handover_and_records_creator_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_member_can_export_only_the_handed_creator_range(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::ports::journal_export::JournalSource;
 	let (f, url, schema) = fixture.runtime.parts();
@@ -544,9 +541,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_giving_its_subnode_a_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -565,9 +560,7 @@ async fn creator_delegates_after_giving_its_subnode_a_task(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -674,9 +667,7 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_its_subnode_ended(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -700,9 +691,7 @@ async fn creator_delegates_after_its_subnode_ended(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subnode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -751,9 +740,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 #[rstest::rstest]
 #[tokio::test]
 async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_thread(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -769,9 +756,7 @@ async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_th
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_runs_cannot_delegate_to_a_federation_peer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -847,9 +832,7 @@ async fn subnode_runs_cannot_delegate_to_a_federation_peer(
 #[rstest::rstest]
 #[tokio::test]
 async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnodes_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -946,9 +929,7 @@ async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
 #[rstest::rstest]
 #[tokio::test]
 async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -972,9 +953,7 @@ async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_the_creator_stops_members_that_outlived_its_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1025,9 +1004,7 @@ async fn creator_reads_a_members_output_and_then_delegates(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_reads_the_output_of_a_member_that_discovered_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	creator_reads_a_members_output_and_then_delegates(f.clone(), &fixture.application, false).await;
@@ -1038,9 +1015,7 @@ async fn creator_reads_the_output_of_a_member_that_discovered_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_reads_the_output_of_a_member_that_discovered_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	creator_reads_a_members_output_and_then_delegates(f.clone(), &fixture.application, true).await;
@@ -1052,9 +1027,7 @@ async fn creator_reads_the_output_of_a_member_that_discovered_other_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn parent_delegates_after_reading_a_child_that_discovered_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1084,9 +1057,7 @@ async fn parent_delegates_after_reading_a_child_that_discovered_other_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn parent_depends_on_a_task_its_child_created_after_discovering_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1184,9 +1155,7 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 #[rstest::rstest]
 #[tokio::test]
 async fn member_message_stays_visible_while_what_the_member_read_stays_readable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1200,9 +1169,7 @@ async fn member_message_stays_visible_while_what_the_member_read_stays_readable(
 #[rstest::rstest]
 #[tokio::test]
 async fn withdrawing_what_a_member_read_hides_its_message_and_stops_the_creating_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1219,9 +1186,7 @@ async fn withdrawing_what_a_member_read_hides_its_message_and_stops_the_creating
 #[rstest::rstest]
 #[tokio::test]
 async fn member_journal_query_rechecks_the_creator_journal_it_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut rig = SubnodeRig::from_conversation(&f, &fixture.application).await;

@@ -4,6 +4,7 @@
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::federation::Federation;
+use common::native_application as fixture;
 use common::{bootstrap, cleanup};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -139,9 +140,7 @@ use federation_clock::Clock;
 #[rstest::rstest]
 #[tokio::test]
 async fn receiving_rollover_survives_discovery_outage_restart(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -339,9 +338,7 @@ async fn receiving_rollover_survives_discovery_outage_restart(
 #[rstest::rstest]
 #[tokio::test]
 async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

@@ -4,6 +4,7 @@
 //! and the Run. These tests run with the lock order enforced.
 use super::*;
 use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 
 const MEMBERS: [&str; 2] = ["subnode-leader", "subnode-second"];
@@ -194,9 +195,7 @@ impl OpenTask {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_hands_out_a_task_of_an_active_subnode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 ) {
 	// Arrange
@@ -221,9 +220,7 @@ async fn a_person_hands_out_a_task_of_an_active_subnode(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_handover_that_waited_for_a_subnode_change_writes_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 	#[values(Change::Dissolve, Change::RemoveMember)] change: Change,
 ) {
@@ -306,9 +303,7 @@ async fn a_handover_that_waited_for_a_subnode_change_writes_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_dissolved_subnode_refuses_the_handover_of_its_open_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values(Handover::Claim, Handover::Delegate, Handover::ExternalSeat)] handover: Handover,
 ) {
 	// Arrange

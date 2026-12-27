@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 
 pub(super) fn manifest(node: &str, thread: Uuid) -> Value {
@@ -12,9 +13,7 @@ pub(super) fn manifest(node: &str, thread: Uuid) -> Value {
 #[case("participants")]
 #[tokio::test]
 async fn abort_honors_manifest_attribute_denies(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] attribute: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -73,9 +72,7 @@ async fn abort_honors_manifest_attribute_denies(
 #[rstest::rstest]
 #[tokio::test]
 async fn authorization_submission_and_abort_work_with_one_control_connection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -231,9 +228,7 @@ async fn transaction_visibility_scans_past_hidden_rows_without_poll_audits(
 #[rstest::rstest]
 #[tokio::test]
 async fn peer_mapping_writes_work_with_one_control_connection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -267,9 +262,7 @@ async fn peer_mapping_writes_work_with_one_control_connection(
 #[rstest::rstest]
 #[tokio::test]
 async fn subject_transaction_errors_do_not_reveal_other_owners(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -388,9 +381,7 @@ use reinhardt::query::SimpleExpr;
 #[case::run("finish_run")]
 #[tokio::test]
 async fn transaction_targets_must_belong_to_the_exact_participant_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] kind: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();

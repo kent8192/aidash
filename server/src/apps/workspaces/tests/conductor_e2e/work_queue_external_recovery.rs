@@ -16,6 +16,7 @@ use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use aidash_server::database::native::{query, query_scalar};
+use common::native_application as fixture;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -471,9 +472,7 @@ async fn warmup_returned(s: &Scenario) -> bool {
 #[rstest::rstest]
 #[tokio::test]
 async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sibling_continues_and_recovers_idempotently(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = parallel_queues_topology("sibling_collector");
 	let state = Arc::new(Mutex::new(CollectorRecoveryState::default()));
@@ -990,9 +989,7 @@ struct MissingCollectorState {
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_other_seat(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = parallel_queues_topology("other_collector");
 	// Keep the Pass valid but give it a new destination. This change must
@@ -1518,9 +1515,7 @@ fn expert_wait_is_recorded(item: &Value, expert: &str) -> bool {
 #[rstest::rstest]
 #[tokio::test]
 async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_without_synthesizing_reply(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let state = install_outside_expert(
@@ -1723,9 +1718,7 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 #[rstest::rstest]
 #[tokio::test]
 async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_restart(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let state = install_outside_expert(
@@ -1923,9 +1916,7 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 #[rstest::rstest]
 #[tokio::test]
 async fn outside_expert_terminal_after_live_lease_recovery_flags_open_ask_without_rejudging_delivered_item(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
 	let state = install_outside_expert(

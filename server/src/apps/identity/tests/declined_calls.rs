@@ -7,6 +7,7 @@ use aidash_domain::{
 	tool::RefusalKind,
 };
 use aidash_server::{federation::Federation, harness::Harness};
+use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -157,9 +158,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_condition_gives_the_screen_and_decline_route_the_same_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -442,9 +441,7 @@ fn declined(kind: RefusalKind) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	w.pause(true).await;
@@ -499,9 +496,7 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_new_child_run_does_not_inherit_the_parent_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	w.pause(true).await;
@@ -604,9 +599,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 #[case::refused_row(true)]
 #[tokio::test]
 async fn the_runs_person_declines_the_call_and_the_run_goes_on(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] refused: bool,
 ) {
 	let w = world(fixture).await;
@@ -662,9 +655,7 @@ async fn the_runs_person_declines_the_call_and_the_run_goes_on(
 #[case::completed("COMPLETED")]
 #[tokio::test]
 async fn a_call_that_may_have_run_is_not_offered_and_answers_conflict(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] status: &str,
 ) {
 	let w = world(fixture).await;
@@ -684,9 +675,7 @@ async fn a_call_that_may_have_run_is_not_offered_and_answers_conflict(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -702,9 +691,7 @@ async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stale_call_key_answers_conflict_and_changes_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -741,9 +728,7 @@ async fn a_stale_call_key_answers_conflict_and_changes_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_blocked_by_what_it_read_answers_like_resuming(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -761,9 +746,7 @@ async fn a_run_blocked_by_what_it_read_answers_like_resuming(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -848,9 +831,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -881,9 +862,7 @@ async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_member_who_may_see_the_run_but_not_decline_is_refused_for_that_action_alone(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let bob = w.add_member_denied_decline("bob").await;
@@ -915,9 +894,7 @@ async fn a_member_who_may_see_the_run_but_not_decline_is_refused_for_that_action
 #[rstest::rstest]
 #[tokio::test]
 async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_read_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -989,9 +966,7 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 #[rstest::rstest]
 #[tokio::test]
 async fn what_the_run_read_still_stops_someone_else_with_the_same_reason(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;

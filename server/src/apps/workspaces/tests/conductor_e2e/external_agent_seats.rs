@@ -34,6 +34,7 @@ use aidash_server::authorization::services::execution::{
 	use_recheck_blocks,
 };
 use aidash_server::database::native::{query, query_scalar};
+use common::native_application as fixture;
 use futures_util::FutureExt as _;
 use pod_runner::FakeRunner;
 use reinhardt::query::{
@@ -162,9 +163,7 @@ async fn request_topology(
 #[rstest::rstest]
 #[tokio::test]
 async fn standalone_external_agent_topology_admits_without_synthetic_subject_and_rechecks_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -1743,9 +1742,7 @@ async fn sweep(s: &Scenario, after: Span) {
 #[rstest::rstest]
 #[tokio::test]
 async fn every_due_account_is_checked_however_many_are_due(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let subjects: Vec<String> = (0..65).map(|n| format!("person-{n}")).collect();
@@ -1778,9 +1775,7 @@ async fn every_due_account_is_checked_however_many_are_due(
 #[rstest::rstest]
 #[tokio::test]
 async fn two_runs_share_one_sign_in_and_one_waiter_takes_it_over(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use ExternalAgentSeatHoldState::{Open, Released};
 	let s = Scenario::open(&fixture, false, vec![]).await;
@@ -1864,9 +1859,7 @@ async fn two_runs_share_one_sign_in_and_one_waiter_takes_it_over(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_expired_sign_in_waits_for_a_person_and_a_decline_reaches_every_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let runs = [s.run, another_run(&s).await];
@@ -1932,9 +1925,7 @@ async fn an_expired_sign_in_waits_for_a_person_and_a_decline_reaches_every_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_key_saved_around_the_wait_releases_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use ExternalAgentSeatHoldState::{Open, Released};
 	use aidash_application::tenant_secrets::{Put, Service};
@@ -1992,9 +1983,7 @@ async fn a_key_saved_around_the_wait_releases_it(
 #[rstest::rstest]
 #[tokio::test]
 async fn delegated_operations_wait_for_one_sign_in_and_one_of_them_takes_it_over(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let account = account(&s, "alice");
@@ -2073,9 +2062,7 @@ async fn delegated_operations_wait_for_one_sign_in_and_one_of_them_takes_it_over
 #[case::give_up("decline")]
 #[tokio::test]
 async fn a_finished_delegation_shares_the_outage_but_never_tries_the_account(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] choice: &str,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
@@ -2129,9 +2116,7 @@ async fn a_finished_delegation_shares_the_outage_but_never_tries_the_account(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_refused_operation_finds_its_hold_also_after_the_answer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let account = account(&s, "alice");
@@ -2169,9 +2154,7 @@ async fn a_refused_operation_finds_its_hold_also_after_the_answer(
 #[case::still_open(None)]
 #[tokio::test]
 async fn an_answer_before_the_card_writer_takes_over_is_not_lost(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] end: Option<SignInEnd>,
 ) {
 	use aidash_domain::external_agent::ProfileHoldResolution::{Declined, Released};
@@ -2205,9 +2188,7 @@ async fn an_answer_before_the_card_writer_takes_over_is_not_lost(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_item_that_waits_calls_the_card_writer_and_a_cancelled_one_frees_the_account(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let carol = account(&s, "carol");

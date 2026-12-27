@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::sync::{
@@ -19,9 +20,7 @@ use serde_json::{Value, json};
 #[rstest::rstest]
 #[tokio::test]
 async fn guarded_child_summary_pages_minimal_visible_rows(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -174,9 +173,7 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 #[rstest::rstest]
 #[tokio::test]
 async fn task_and_message_denials_filter_aggregate_events_and_run_details(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -331,9 +328,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 #[rstest::rstest]
 #[tokio::test]
 async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -585,9 +580,7 @@ async fn retained_snapshot_revocation(
 #[rstest::rstest]
 #[tokio::test]
 async fn stored_message_author_controls_visibility_and_forged_authorship_is_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -669,9 +662,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 #[rstest::rstest]
 #[tokio::test]
 async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -735,9 +726,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 #[rstest::rstest]
 #[tokio::test]
 async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
