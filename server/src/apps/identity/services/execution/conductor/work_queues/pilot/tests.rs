@@ -465,10 +465,33 @@ impl PilotCard {
 	async fn rebind_collector(&self, run: Option<Uuid>) {
 		let mut tx = self.env.begin().await;
 		let mut state = read(&mut tx, self.thread).await;
-		state.runtime.members.get_mut("collector").unwrap().run = run;
-		persist_state_in_tx(tx.as_mut(), self.thread, &mut state)
-			.await
-			.unwrap();
+		let member = &state.runtime.members["collector"];
+		let previous = member.run.unwrap();
+		let ended = Change::RunEnded {
+			run: previous,
+			task: member.task,
+			phase: aidash_domain::RunPhase::Completed,
+		};
+		let change = match run {
+			Some(run) => Change::RunBound {
+				participant: "collector".into(),
+				run,
+			},
+			None => Change::ParticipantLeft {
+				participant: "collector".into(),
+			},
+		};
+		for (key, change) in [("end", ended), ("replace", change)] {
+			state
+				.change_in(
+					&self.env.store,
+					tx.as_mut(),
+					change,
+					format!("{key}:{previous}"),
+				)
+				.await
+				.unwrap();
+		}
 		tx.commit().await.unwrap();
 	}
 
@@ -1129,7 +1152,19 @@ fn two_hosts_that_read_together_conclude_once(
 			..scripted(answer)
 		};
 		let now = Utc::now();
-		tokio::join!(card.step(now, &reader), card.step(now, &reader));
+		// Each host owns its transaction scope, even on this single-thread runtime.
+		let card = Arc::new(card);
+		let reader = Arc::new(reader);
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let peer = card.clone();
+				let other = reader.clone();
+				let second =
+					tokio::task::spawn_local(async move { peer.step(now, other.as_ref()).await });
+				card.step(now, reader.as_ref()).await;
+				second.await.unwrap();
+			})
+			.await;
 		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
 		let events = card.gate_events().await;
 		let failed = events
@@ -1191,7 +1226,14 @@ fn a_waiver_needs_the_gate_state_the_person_saw(#[from(database)] database: Data
 		assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
 		assert!(!card.admitted(2).await);
 		// Of two persons who saw the same gate, one decides.
-		let (first, second) = tokio::join!(waive(&card, epoch), waive(&card, epoch));
+		let card = Arc::new(card);
+		let (first, second) = tokio::task::LocalSet::new()
+			.run_until(async {
+				let peer = card.clone();
+				let second = tokio::task::spawn_local(async move { waive(&peer, epoch).await });
+				(waive(&card, epoch).await, second.await.unwrap())
+			})
+			.await;
 		assert_eq!(
 			usize::from(first.is_ok()) + usize::from(second.is_ok()),
 			1,
@@ -1772,9 +1814,20 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 				},
 				..output(space_id, 1, "out/a.txt", content)
 			};
-			lineage::outputs::record_in(tx.as_mut(), &card.env.tenant, worked, None, &[folded])
-				.await
-				.unwrap();
+			let producer = card
+				.env
+				.seed_agent_run(&mut tx, card.thread, worked, "research")
+				.await;
+			let recorded = lineage::outputs::record_in(
+				tx.as_mut(),
+				&card.env.tenant,
+				worked,
+				Some(producer.id),
+				&[folded],
+			)
+			.await
+			.unwrap();
+			assert_eq!(recorded.len(), 1);
 		}
 		let now = base_read(&card, &mut tx, space_id, read.version.as_str()).await;
 		assert!(now.position > read.position);
