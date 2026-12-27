@@ -642,6 +642,8 @@ impl StdioPluginSessions for RunStdio {
 			.error()
 			.into());
 		}
+		// The warm-session lock and cold startup can both outlive admission.
+		self.host.recheck_call().await?;
 		let message = session.request("tools/call", json!({"name": tool, "arguments": arguments}));
 		let reply = opened
 			.pod
@@ -656,7 +658,16 @@ impl StdioPluginSessions for RunStdio {
 			)
 			.await;
 		match reply {
-			Ok(reply) => call_result(reply.message, replay_safe),
+			Ok(reply) => {
+				self.host.recheck_call().await.map_err(|_| {
+					Error::upstream(
+						Service::Plugin,
+						"call tool",
+						"stdio authority unconfirmed after send",
+					)
+				})?;
+				call_result(reply.message, replay_safe)
+			}
 			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
@@ -827,6 +838,7 @@ async fn prepare_start(
 			}
 		}
 	}
+	state.host.recheck_call().await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
@@ -853,6 +865,7 @@ async fn prepare_start(
 	if restore {
 		state.restored.insert(server.plugin.clone());
 	}
+	state.host.recheck_call().await?;
 	let owner = Arc::new(());
 	let process = Process {
 		plugin_root: launch.plugin_root,

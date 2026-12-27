@@ -27,6 +27,27 @@ impl SessionHost {
 		}
 	}
 
+	/// A retained session can outlive the worker that admitted the call.
+	/// Teardown still has to work after a stop, so only live calls check this.
+	pub(super) async fn require_session_worker(&self, access: &mut Access) -> Result<()> {
+		use crate::apps::execution::models::Run as RunRecord;
+		let tx = access.tx.native_mut();
+		if let Some(worker) = self.run.lease_owner
+			&& !RunRecord::hold_worker_lease(tx, self.run.id, worker).await?
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		if RunRecord::committed_control(tx, self.run.id).await? != aidash_domain::RunControl::Active
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
+		}
+		Ok(())
+	}
+
 	pub(super) fn tenant(&self) -> Result<&str> {
 		self.tenancy
 			.tenant_name()

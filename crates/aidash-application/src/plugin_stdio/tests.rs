@@ -27,6 +27,8 @@ struct Pod {
 	files: Mutex<PodFiles>,
 	starts: Mutex<Vec<McpStartRequest>>,
 	messages: Mutex<Vec<Value>>,
+	withdraw_on_send: Mutex<bool>,
+	withdrawn: Mutex<bool>,
 	/// Answers to `tools/call`, in order; anything else answers from `tools`.
 	call_answers: Mutex<VecDeque<PodResult<Value>>>,
 	/// The listed tools, as the server would send them.
@@ -328,6 +330,9 @@ impl ExecutionPodRuntime for Pod {
 			}
 			Some("tools/call") => {
 				assert_eq!(request.timeout_seconds, CALL_SECONDS);
+				if *self.withdraw_on_send.lock().unwrap() {
+					*self.withdrawn.lock().unwrap() = true;
+				}
 				match self.call_answers.lock().unwrap().pop_front() {
 					Some(Ok(result)) => result,
 					Some(Err(error)) => return Err(error),
@@ -453,7 +458,13 @@ impl StdioPluginHost for Host {
 		}))
 	}
 	async fn approved(&self) -> Result<bool> {
-		Ok(*self.approved.lock().unwrap())
+		Ok(*self.approved.lock().unwrap() && !*self.pod.withdrawn.lock().unwrap())
+	}
+	async fn recheck_call(&self) -> Result<()> {
+		if !self.approved().await? {
+			return Err(OutsideRefusal::StdioNotApproved.error().into());
+		}
+		self.admit_call().await
 	}
 	async fn admit_call(&self) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
@@ -1327,6 +1338,72 @@ async fn a_principal_refused_tool_invoke_cannot_make_a_stdio_call() {
 		"{result:?}"
 	);
 	assert!(!pod.methods().contains(&"tools/call".to_owned()));
+}
+
+#[rstest::rstest]
+#[case::catalog(true)]
+#[case::principal(false)]
+#[tokio::test]
+async fn a_warm_stdio_session_rechecks_authority_after_waiting(#[case] catalog: bool) {
+	let (pod, host, sessions, bound) = setup();
+	let (server, config, digest) = (server(), node(), digest());
+	list_of(bound.as_ref(), run(), &server, &config)
+		.await
+		.unwrap();
+	let entry = sessions.runs.lock().unwrap()[&run()].clone();
+	let held = entry.activity.write().await;
+	let queued = call_of(
+		bound.as_ref(),
+		run(),
+		&server,
+		&config,
+		"search",
+		&digest,
+		json!({}),
+		"k1",
+	);
+	tokio::pin!(queued);
+	tokio::select! {
+		biased;
+		_ = &mut queued => panic!("call bypassed the session lock"),
+		_ = tokio::task::yield_now() => {}
+	}
+	*host.approved.lock().unwrap() = !catalog;
+	*host.forbidden.lock().unwrap() = !catalog;
+	drop(held);
+	let result = queued.await;
+	if catalog {
+		assert_refused(&result, &OutsideRefusal::StdioNotApproved);
+	} else {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		));
+	}
+	assert!(!pod.methods().contains(&"tools/call".to_owned()));
+	*host.approved.lock().unwrap() = true;
+	*host.forbidden.lock().unwrap() = false;
+	*pod.withdraw_on_send.lock().unwrap() = true;
+	let sent = call_of(
+		bound.as_ref(),
+		run(),
+		&server,
+		&config,
+		"search",
+		&digest,
+		json!({}),
+		"k2",
+	)
+	.await;
+	assert!(matches!(sent, Err(Error::Upstream(_))));
+	assert_eq!(
+		pod.methods()
+			.iter()
+			.filter(|method| *method == "tools/call")
+			.count(),
+		1
+	);
+	assert_eq!(pod.starts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

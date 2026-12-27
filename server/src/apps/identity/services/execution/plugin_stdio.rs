@@ -141,6 +141,24 @@ impl StdioPluginHost for SessionHost {
 		.await
 	}
 
+	async fn recheck_call(&self) -> Result<()> {
+		let mut access = self.access().await?;
+		let tenant = access.identity.tenant.clone();
+		let result = async {
+			crate::apps::identity::repositories::catalog_approvals::require_current(
+				&mut access.tx,
+				&tenant,
+				&self.run.node,
+				&mcp_stdio_bundle(),
+			)
+			.await?;
+			self.gate(&mut access).await?;
+			self.require_session_worker(&mut access).await
+		}
+		.await;
+		Ok(access.finish(result).await?)
+	}
+
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
 		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();

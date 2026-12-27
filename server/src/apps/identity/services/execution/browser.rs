@@ -101,6 +101,17 @@ impl BrowserHost for SessionHost {
 		.await
 	}
 
+	async fn recheck_call(&self, tool: &str) -> Result<()> {
+		let mut access = self.access().await?;
+		let result = async {
+			super::invoke_run_tool(&mut access, &self.run, tool).await?;
+			self.browser_gate(&mut access, tool).await?;
+			self.require_session_worker(&mut access).await
+		}
+		.await;
+		Ok(access.finish(result).await?)
+	}
+
 	async fn acting_person(&self) -> Result<Option<ActingPerson>> {
 		if self.remote.is_some() || !self.run.is_local(self.store.deployment.as_str()) {
 			return Ok(None);
