@@ -2882,6 +2882,23 @@ pub(super) async fn post_to_thread(
 	Ok((message, inserted))
 }
 
+/// Publishing the source message and scheduling its Drive copy take a shared
+/// Subnode lock. Pending item delivery then needs the creator Run and the same
+/// Subnode for update. Take that pair first, since even NOWAIT cannot upgrade
+/// a shared lock in this transaction (ADR 0256).
+async fn prelock_item_publication(access: &mut Access, state: &Saved) -> Result<()> {
+	let subnode = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	crate::apps::identity::repositories::subnodes::lock_for_queue(
+		&mut **access.tx,
+		&access.identity.tenant,
+		subnode,
+	)
+	.await?;
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn participate_external_item_reply(
 	access: &mut Access,
@@ -2943,6 +2960,7 @@ async fn participate_external_item_reply(
 		.executor_subject(f.config.deployment.as_str());
 
 	if file_exchange.is_some() || named_result.is_some() {
+		prelock_item_publication(access, state).await?;
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
 				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
@@ -3568,6 +3586,9 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if in_queue_item {
+		if file_exchange.is_some() {
+			prelock_item_publication(access, &state).await?;
+		}
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
 			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;

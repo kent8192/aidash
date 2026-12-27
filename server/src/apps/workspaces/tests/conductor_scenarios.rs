@@ -6604,7 +6604,6 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 #[cfg(feature = "capability-runtime-tests")]
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1425: the handed-over Layer's Pod ended lost and its pending checkpoint never settles"]
 async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -6625,15 +6624,24 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
-				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
-			),
-			call("work_return",json!({"content":"The file is ready."})),
-			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
 			),
 			call("work_handoff", json!({"instruction":"Read the file."})),
+			say("The restarted worker found the file."),
+			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
+		],
+	)
+	.await;
+	// Catch-up turns must not consume either worker's shell command (#1425).
+	stop_recovery::script_member_replies(
+		&scenario,
+		VecDeque::from([
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true,"timeout_seconds":600}),
+			),
+			call("work_return", json!({"content":"The file is ready."})),
 			call(
 				"shell",
 				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
@@ -6642,11 +6650,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 				"work_return",
 				json!({"content":"The file was still there."}),
 			),
-			say("The restarted worker found the file."),
-			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
-		],
-	)
-	.await;
+		]),
+	);
 	let store = &scenario.runtime.store;
 	register_shell_worker(&scenario).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -6824,6 +6829,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			state.as_str(),
 			"completed" | "failed" | "cancelled" | "uncertain"
 		) {
+			assert_eq!(state, "completed", "{result}");
 			break result;
 		}
 		if tokio::time::Instant::now() >= deadline {

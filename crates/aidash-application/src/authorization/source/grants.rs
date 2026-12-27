@@ -323,12 +323,13 @@ async fn prepare_with_mode<R: GrantRepository>(
   let inspection=inspect_new_grant(repository,&mut scope,&input.node_id,request).await?;
   scope.append_subject(executor);
   crate::generation::foreign::check_preparation(&task,inspection.generation.as_ref())?;
+  // Wait for the authorized Task only after the peer has replied. Both the Home
+  // index and a generated Agent's intent rank after the Task (ADR 0256).
+  let current=scope.locked_task(task_id, true).await?;
+  if current.revision!=task.revision || current.task_model!=task.task_model || current.status!=TaskStatus::Open {return Err(Error::Conflict("task changed during grant preparation".into()));}
   let semantic=serde_json::to_value(scope.semantic_binding(&task,&input.node_id,&inspection,&input.semantic).await?)?;
   super::authorize(&mut scope,&task,&input.node_id,&inspection).await?;
   let metadata=serde_json::to_value(&inspection)?;
-  // Keep the original task revision through persistence, after authorizing its read.
-  let current=scope.locked_task(task_id, true).await?;
-  if current.revision!=task.revision || current.task_model!=task.task_model || current.status!=TaskStatus::Open {return Err(Error::Conflict("task changed during grant preparation".into()));}
   let inserted=scope.insert_grant(&input,&task,&metadata).await?;
   if inserted==1 {scope.persist_semantic(input.id,&semantic).await?;}
   let grant=scope.current_grant(input.id).await?;

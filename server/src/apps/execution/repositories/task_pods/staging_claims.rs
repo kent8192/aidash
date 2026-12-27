@@ -34,7 +34,7 @@ fn clock_deadline(seconds: i32) -> SimpleExpr {
 }
 
 fn clock_now() -> SimpleExpr {
-	Expr::cust("clock_timestamp()")
+	Expr::cust("clock_timestamp()").into()
 }
 
 async fn lock_claim_row(
