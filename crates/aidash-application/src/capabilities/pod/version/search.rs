@@ -209,6 +209,7 @@ impl StoredTree {
 			{
 				continue;
 			}
+			let file = file.as_ref().ok_or_else(super::unavailable_metadata)?;
 			let skip = after
 				.filter(|after| after.path == *path)
 				.map_or(0, |after| after.line);

@@ -60,7 +60,7 @@ pub struct StoredFile {
 pub struct StoredTree {
 	blobs: Arc<dyn BlobStore>,
 	tenant: String,
-	files: BTreeMap<String, StoredFile>,
+	files: BTreeMap<String, Option<StoredFile>>,
 }
 
 fn refused(message: &str) -> ExecutionPodError {
@@ -79,6 +79,12 @@ fn path_error(path: &str, code: ExecutionPodErrorCode) -> ExecutionPodError {
 	}
 }
 
+fn unavailable_metadata() -> ExecutionPodError {
+	transport(crate::Error::Unavailable(
+		"stored file metadata unavailable".into(),
+	))
+}
+
 fn transport(error: crate::Error) -> ExecutionPodError {
 	ExecutionPodError::Transport(error)
 }
@@ -95,6 +101,23 @@ impl StoredTree {
 		blobs: Arc<dyn BlobStore>,
 		tenant: impl Into<String>,
 		files: BTreeMap<String, StoredFile>,
+	) -> Self {
+		Self::from_catalogue(
+			blobs,
+			tenant,
+			files
+				.into_iter()
+				.map(|(path, file)| (path, Some(file)))
+				.collect(),
+		)
+	}
+
+	/// Every manifest path has an entry. None denotes unavailable metadata,
+	/// even for an optional listing; absence means no manifest entry at all.
+	pub fn from_catalogue(
+		blobs: Arc<dyn BlobStore>,
+		tenant: impl Into<String>,
+		files: BTreeMap<String, Option<StoredFile>>,
 	) -> Self {
 		Self {
 			blobs,
@@ -118,7 +141,7 @@ impl StoredTree {
 	}
 
 	/// Only files are stored. A directory exists when some file lies below it.
-	fn descendants(&self, root: &str) -> impl Iterator<Item = (&String, &StoredFile)> {
+	fn descendants(&self, root: &str) -> impl Iterator<Item = (&String, &Option<StoredFile>)> {
 		let prefix = format!("{root}/");
 		self.files
 			.range(prefix.clone()..)
@@ -126,7 +149,7 @@ impl StoredTree {
 	}
 
 	/// Resolve the root before filters or a cursor can hide every entry in it.
-	fn entries(&self, root: &str, missing_ok: bool) -> Result<Vec<(&String, &StoredFile)>> {
+	fn entries(&self, root: &str, missing_ok: bool) -> Result<Vec<(&String, &Option<StoredFile>)>> {
 		if matches!(root, "" | ".") {
 			return Ok(self.files.iter().collect());
 		}
@@ -173,6 +196,7 @@ impl StoredTree {
 			};
 			return Err(path_error(&request.path, code));
 		};
+		let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 		let offset = request.offset.unwrap_or(0).min(file.size);
 		let bytes = self.bytes(file, offset, u64::from(request.limit)).await?;
 		let next_offset = offset + bytes.len() as u64;
@@ -235,6 +259,7 @@ impl StoredTree {
 			let Some(file) = self.files.get(&path) else {
 				continue;
 			};
+			let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 			if file.size > 1 << 20 {
 				return Err(refused("ignore file exceeds limit"));
 			}
@@ -308,6 +333,7 @@ impl StoredTree {
 				truncated = true;
 				break;
 			}
+			let file = file.as_ref().ok_or_else(unavailable_metadata)?;
 			files.push(ManifestFile {
 				path: path.clone(),
 				size: file.size,
