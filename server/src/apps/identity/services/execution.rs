@@ -432,11 +432,13 @@ async fn access_for_run_with_mode(
 		return Ok(None);
 	};
 	let identity = grant.identity();
-	let mut access = if audit == RunAudit::Proof {
-		Access::begin_proof(store, &identity).await?
-	} else {
-		Access::begin(store, &identity).await?
-	};
+	let mut access = Access::begin_checked(
+		store,
+		&identity,
+		Some((run.id, card.map(|(root, _)| root))),
+		audit == RunAudit::Proof,
+	)
+	.await?;
 	access.conductor_requests = store.conductor_requests.clone();
 	if audit == RunAudit::AtEnd {
 		access.defer_audit();

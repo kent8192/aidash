@@ -1316,7 +1316,7 @@
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::begin_proof",
+      "site": "impl Access::begin_checked",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1406,7 +1406,7 @@
       "path": "server/src/apps/identity/services/execution.rs",
       "site": "access_for_run_with_mode",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "PR 8",
       "reason": "PR 8d kept boundary: returns live Access leases to PR 8e execution/ callers (access_for_run, proof_for_run) (ADR 0234)."
     },

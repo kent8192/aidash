@@ -48,10 +48,12 @@ impl Caller {
 			subject: grant.root_subject,
 		};
 		identity.check_binding(&f.store.pool).await?;
-		let checks = super::identity::OriginChecks::prepare(
+		let checks = super::identity::OriginChecks::for_run(
 			&f.store.pool,
 			&identity.tenancy()?,
 			&identity.subject,
+			run.id,
+			None,
 		)
 		.await?;
 		let (identity_id, mapping) = f

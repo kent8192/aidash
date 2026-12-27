@@ -131,6 +131,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			Ok(())
 		})
 		.await;
+	let shared_thread = Uuid::new_v4();
 	let mut tx = database.begin_in(&scope).await;
 	crate::database::lock_order::execute_insert_for_mode(
 		tx.as_mut(),
@@ -159,7 +160,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 					reinhardt::query::IntoValue::into_value(run),
 					"acme".into(),
 					Uuid::new_v4().into(),
-					Uuid::new_v4().into(),
+					shared_thread.into(),
 					aidash_domain::nodes::NodeName::derived("acme")
 						.to_string()
 						.into(),
@@ -435,7 +436,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 						reinhardt::query::IntoValue::into_value(id),
 						"acme".into(),
 						Uuid::new_v4().into(),
-						Uuid::new_v4().into(),
+						shared_thread.into(),
 						aidash_domain::nodes::NodeName::derived("acme")
 							.to_string()
 							.into(),
@@ -501,7 +502,30 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.unwrap()
 		.unwrap();
 	assert!(resumed.has_origin(outage));
-	assert!(!resumed.has_origin(run));
+	assert!(resumed.has_origin(run));
+	assert!(!resumed.has_origin(terminal) && !resumed.has_origin(cancelled));
+	assert_eq!(
+		resumed.source(source, mapping, 1).unwrap(),
+		*online.current.lock().unwrap()
+	);
+	// The creator may have finished before the next pass. A different
+	// caller still needs the recipient mapping, not a new admission epoch.
+	let pass = OriginChecks::for_run(&pool, &scope, "unrelated", terminal, Some(shared_thread))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(pass.has_origin(terminal) && pass.has_origin(outage));
+	assert!(!pass.has_origin(cancelled));
+	pass.require_mapping(source, mapping, 1).unwrap();
+	let mut proof = pool.begin(&scope).await.unwrap();
+	proof.origins = Some(pass);
+	DashboardExecutionOrigin::require_current(&mut proof, terminal)
+		.await
+		.unwrap();
+	DashboardExecutionOrigin::require_current(&mut proof, outage)
+		.await
+		.unwrap();
+	proof.rollback().await.unwrap();
 	database
 		.fixture(async |tx| {
 			DashboardIdentity::objects()

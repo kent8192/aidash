@@ -145,21 +145,94 @@ impl DashboardExecutionOrigin {
 			.await
 	}
 
+	/// A named Run may already be terminal (e.g. the creator of a queue).
+	/// Only other live Runs on its Card can receive a delivery. Resolve the
+	/// Card before locking, including a nested Thread or a handed-off Task.
+	pub(crate) async fn coordination_ids(
+		db: &mut dyn TransactionExecutor,
+		tenant: &str,
+		run: Uuid,
+		root: Option<Uuid>,
+	) -> Result<Vec<Uuid>> {
+		use crate::database::native::query_scalar;
+		let mut cards = vec![];
+		if let Some(root) = root {
+			cards.push(root);
+		}
+		let location = Query::select()
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "node_handoff_card_id")).into(),
+				Expr::col(("threads", "card_thread_id")).into(),
+				Expr::col(("task_executions", "thread_id")).into(),
+			]))
+			.from("task_executions")
+			.left_join(
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
+			)
+			.left_join(
+				"threads",
+				Expr::col(("threads", "id")).equals(("task_executions", "thread_id")),
+			)
+			.and_where(Expr::col(("task_executions", "tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder);
+		if let Some(card) = query_scalar::<Uuid>(&location)
+			.scalar_optional(&mut *db)
+			.await?
+		{
+			cards.push(card);
+		}
+		let mut ids = vec![run];
+		if cards.is_empty() {
+			return Ok(ids);
+		}
+		// orm-query-exception: Nested Threads form a subquery of the recipient Run selection.
+		let nested = Query::select()
+			.column(Alias::new("id"))
+			.from("threads")
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("card_thread_id").is_in(cards.iter().copied().map(Expr::value)))
+			.to_owned();
+		// orm-query-exception: Include Tasks handed off from these Cards in the same selection.
+		let handed = Query::select()
+			.column(Alias::new("id"))
+			.from("tasks")
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(
+				Expr::col("node_handoff_card_id").is_in(cards.iter().copied().map(Expr::value)),
+			)
+			.to_owned();
+		let recipients = Self::unfinished(tenant)
+			.and_where(Expr::col("id").ne(Expr::value(run)))
+			.and_where(
+				Expr::col("thread_id")
+					.is_in(cards.into_iter().map(Expr::value))
+					.or(Expr::col("thread_id").in_subquery(nested))
+					.or(Expr::col("task_id").in_subquery(handed)),
+			)
+			.to_string(PostgresQueryBuilder);
+		ids.extend(query_scalar::<Uuid>(&recipients).scalar_all(db).await?);
+		Ok(ids)
+	}
+
 	/// Read only real legacy grants. Do not probe missing epochs for unrelated identities.
 	pub(crate) async fn legacy_bindings(
 		db: &mut dyn TransactionExecutor,
 		tenant: &str,
 		subject: &str,
-		run: Option<Uuid>,
+		runs: Option<&[Uuid]>,
 	) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
 		let mut query = Self::legacy_runs();
 		query
 			.column((Alias::new("m"), Alias::new("id")))
 			.column((Alias::new("m"), Alias::new("identity_id")))
 			.and_where(Expr::col((Alias::new("e"), Alias::new("tenant"))).eq(Expr::value(tenant)));
-		if let Some(run) = run {
-			query
-				.and_where(Expr::col((Alias::new("e"), Alias::new("run_id"))).eq(Expr::value(run)));
+		if let Some(ids) = runs {
+			query.and_where(
+				Expr::col((Alias::new("e"), Alias::new("run_id")))
+					.is_in(ids.iter().copied().map(Expr::value)),
+			);
 		} else {
 			query
 				.and_where(

@@ -68,14 +68,31 @@ fn changed() -> Error {
 	Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged)
 }
 
+#[derive(Clone, Copy)]
+enum Boundary {
+	Ordinary,
+	Run(Uuid, Option<Uuid>),
+	Refresh(Uuid),
+}
+
 impl OriginChecks {
+	pub(crate) async fn for_run(
+		pool: &Pool,
+		scope: &TenancyScope,
+		subject: &str,
+		run: Uuid,
+		card: Option<Uuid>,
+	) -> Result<Option<Arc<Self>>> {
+		Self::load(pool, scope, Some(subject), Boundary::Run(run, card)).await
+	}
+
 	pub(crate) async fn for_worker(
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: &str,
 		run: Uuid,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, Some(subject), Some(run)).await
+		Self::load(pool, scope, Some(subject), Boundary::Refresh(run)).await
 	}
 
 	pub(crate) async fn prepare(
@@ -83,14 +100,14 @@ impl OriginChecks {
 		scope: &TenancyScope,
 		subject: &str,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, Some(subject), None).await
+		Self::load(pool, scope, Some(subject), Boundary::Ordinary).await
 	}
 
 	pub(crate) async fn credentials(
 		pool: &Pool,
 		scope: &TenancyScope,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, None, None).await
+		Self::load(pool, scope, None, Boundary::Ordinary).await
 	}
 
 	pub(crate) async fn candidate_subjects(
@@ -130,7 +147,7 @@ impl OriginChecks {
 		pool: &Pool,
 		scope: &TenancyScope,
 		subject: Option<&str>,
-		worker: Option<Uuid>,
+		boundary: Boundary,
 	) -> Result<Option<Arc<Self>>> {
 		let Some(authority) = pool.dashboard_policy().and_then(|p| p.authority) else {
 			return Ok(None);
@@ -144,45 +161,81 @@ impl OriginChecks {
 		let mut checks = pool
 			.atomic(scope, async |db| {
 				let mut checks = Self::default();
-				let mut mappings = DashboardMapping::objects()
-					.filter(DashboardMapping::field_tenant().eq(tenant))
-					.filter(DashboardMapping::field_enabled().eq(true));
 				if let Some(subject) = subject {
-					let subjects = Self::candidate_subjects(db, tenant, subject).await?;
-					mappings = mappings.filter(DashboardMapping::field_subject().is_in(subjects));
-				}
-				for row in mappings.all_with_db(db).await? {
-					checks.mappings.insert(
-						row.id,
-						(row.identity_id(), row.credential_id(), row.revision),
-					);
-				}
-				if let Some(subject) = subject {
-					for (run, mapping, source) in
-						DashboardExecutionOrigin::legacy_bindings(db, tenant, subject, worker)
-							.await?
-					{
-						checks.legacy.insert(run, (mapping, source));
-					}
-					let ids = match worker {
-						Some(run) => vec![run],
+					let focus = match boundary {
+						Boundary::Ordinary => None,
+						Boundary::Run(id, card) => Some((id, card)),
+						Boundary::Refresh(id) => Some((id, None)),
+					};
+					let ids = match focus {
+						Some((id, card)) => {
+							DashboardExecutionOrigin::coordination_ids(db, tenant, id, card).await?
+						}
 						None => {
 							DashboardExecutionOrigin::candidate_ids(db, tenant, subject).await?
 						}
 					};
-					if ids.is_empty() {
-						return Ok(checks);
+					for (run, mapping, source) in DashboardExecutionOrigin::legacy_bindings(
+						db,
+						tenant,
+						subject,
+						focus.map(|_| ids.as_slice()),
+					)
+					.await?
+					{
+						checks.legacy.insert(run, (mapping, source));
 					}
-					let origins = DashboardExecutionOrigin::objects()
-						.filter(DashboardExecutionOrigin::field_run_id().is_in(ids))
-						.filter(DashboardExecutionOrigin::field_tenant().eq(tenant));
-					for row in origins.all_with_db(db).await? {
-						if let Ok(bound) = row.bound() {
-							checks
-								.saved
-								.insert(row.run_id(), (row.mapping_id(), key(&bound)));
+					if !ids.is_empty() {
+						let origins = DashboardExecutionOrigin::objects()
+							.filter(DashboardExecutionOrigin::field_run_id().is_in(ids))
+							.filter(DashboardExecutionOrigin::field_tenant().eq(tenant));
+						for row in origins.all_with_db(db).await? {
+							if let Ok(bound) = row.bound() {
+								checks
+									.saved
+									.insert(row.run_id(), (row.mapping_id(), key(&bound)));
+							}
 						}
 					}
+				}
+				let enabled = || {
+					DashboardMapping::objects()
+						.filter(DashboardMapping::field_tenant().eq(tenant))
+						.filter(DashboardMapping::field_enabled().eq(true))
+				};
+				let mut mappings = enabled();
+				if let Some(subject) = subject {
+					let subjects = Self::candidate_subjects(db, tenant, subject).await?;
+					mappings = mappings.filter(DashboardMapping::field_subject().is_in(subjects));
+				}
+				let mut rows = mappings.all_with_db(db).await?;
+				if !matches!(boundary, Boundary::Ordinary) {
+					let mut needed = checks
+						.saved
+						.values()
+						.map(|v| v.0)
+						.chain(checks.legacy.values().map(|v| v.0))
+						.collect::<std::collections::BTreeSet<_>>();
+					for row in &rows {
+						needed.remove(&row.id);
+					}
+					if !needed.is_empty() {
+						rows.extend(
+							enabled()
+								.filter(
+									DashboardMapping::field_id()
+										.is_in(needed.into_iter().collect::<Vec<_>>()),
+								)
+								.all_with_db(db)
+								.await?,
+						);
+					}
+				}
+				for row in rows {
+					checks.mappings.insert(
+						row.id,
+						(row.identity_id(), row.credential_id(), row.revision),
+					);
 				}
 				Ok(checks)
 			})
@@ -191,7 +244,9 @@ impl OriginChecks {
 			return Ok(Some(Arc::new(checks)));
 		}
 		let runs = subject.is_some();
-		let within_t = worker.is_some();
+		// Recipient proof requires online validation even if it shares the worker binding.
+		let within_t = matches!(boundary, Boundary::Refresh(id)
+            if checks.saved.keys().chain(checks.legacy.keys()).all(|other| *other == id));
 		crate::database::provider_io::require_no_transaction("credential preflight");
 		crate::database::provider_io::try_isolated_root(move |outside| {
 			Box::pin(async move {
@@ -214,7 +269,9 @@ impl OriginChecks {
 	) {
 		for &(id, _, _) in self.mappings.values() {
 			if let std::collections::btree_map::Entry::Vacant(entry) = self.sources.entry(id) {
-				if !runs || within_t {
+				// A refreshed worker can delegate. Its fresh admission binding must
+				// remain separate from the saved epochs validated below.
+				if !runs {
 					let validated = outside
 						.exclusive(async || authority.validate_origin(id).await)
 						.await;

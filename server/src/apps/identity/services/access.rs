@@ -1357,10 +1357,37 @@ impl Access {
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		identity.check_binding_read_only(&store.pool).await?;
+		Self::begin_checked(store, identity, None, true).await
+	}
+
+	pub(in crate::apps::identity) async fn begin_checked(
+		store: &Store,
+		identity: &SubjectIdentity,
+		focus: Option<(Uuid, Option<Uuid>)>,
+		proof: bool,
+	) -> Result<Self> {
+		if proof {
+			identity.check_binding_read_only(&store.pool).await?;
+		} else {
+			identity.check_binding(&store.pool).await?;
+		}
 		let scope = identity.tenancy()?;
-		let checks =
-			super::identity::OriginChecks::prepare(&store.pool, &scope, &identity.subject).await?;
+		let checks = match focus {
+			Some((run, card)) => {
+				super::identity::OriginChecks::for_run(
+					&store.pool,
+					&scope,
+					&identity.subject,
+					run,
+					card,
+				)
+				.await?
+			}
+			None => {
+				super::identity::OriginChecks::prepare(&store.pool, &scope, &identity.subject)
+					.await?
+			}
+		};
 		let mut tx = store.pool.begin(&scope).await?;
 		tx.origins = checks;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
@@ -1375,7 +1402,9 @@ impl Access {
 			identity,
 			snapshot,
 		);
-		access.audit = false;
+		if proof {
+			access.audit = false;
+		}
 		Ok(access)
 	}
 
