@@ -67,6 +67,58 @@ async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict
 }
 
 #[tokio::test]
+async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() {
+	for prior in [0, 2] {
+		let mut fixture = goal_fixture();
+		let backend = fixture.backend.clone();
+		backend
+			.0
+			.goal_replies
+			.lock()
+			.unwrap()
+			.extend((0..prior).map(|_| r#"{"verdict":"not_yet","reason":"Earlier"}"#.into()));
+		for _ in 0..prior * 2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		let original = backend.0.task.lock().unwrap().goal.clone().unwrap();
+		backend
+			.0
+			.edits_after_record
+			.lock()
+			.unwrap()
+			.extend(["Other goal".into(), original]);
+		backend.0.goal_replies.lock().unwrap().extend([
+			r#"{"verdict":"not_yet","reason":"Obsolete feedback"}"#.into(),
+			r#"{"verdict":"not_yet","reason":"Fresh feedback"}"#.into(),
+		]);
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+		assert!(backend.0.human.lock().unwrap().is_none());
+		assert!(fixture.run.context.goal_judging.last.is_none());
+		assert!(fixture.run.context.goal_judging.budget.is_none());
+		assert_eq!(backend.0.goal_verdicts.lock().unwrap().len(), prior + 1);
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		let budget = fixture.run.context.goal_judging.budget.as_ref().unwrap();
+		assert_eq!(budget.total(), 1);
+		assert_eq!(
+			budget.goal_revision(),
+			aidash_domain::goal::scope::GoalRevision::new(3)
+		);
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), (prior + 2) * 2);
+		assert!(
+			!step_state(&requests[requests.len() - 2])
+				.to_string()
+				.contains("Obsolete feedback")
+		);
+	}
+}
+
+#[tokio::test]
 async fn goal_must_be_judged_before_a_task_completes() {
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([

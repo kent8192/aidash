@@ -467,6 +467,24 @@ impl ExecutionStore for RunStore {
 		.map(|_| ())
 		.map_err(Into::into)
 	}
+	async fn save_local_goal_progress(
+		&self,
+		candidate: &Run,
+		token: Uuid,
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		let save = super::store::RunSave::LocalGoal {
+			revision,
+			prompt: prompt.map(str::to_owned),
+		};
+		crate::database::contention::operation(
+			"save_local_goal_progress",
+			self.store.save_step(&self.scope, candidate, token, save),
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn save_gated_wait(
 		&self,
 		run: &mut Run,

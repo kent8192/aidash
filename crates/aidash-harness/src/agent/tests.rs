@@ -271,6 +271,7 @@ struct State {
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
 	edits_during_judgment: Mutex<Vec<String>>,
+	edits_after_record: Mutex<Vec<String>>,
 	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
@@ -380,6 +381,15 @@ impl Backend {
 			reference_only: false,
 			is_data: false,
 		});
+	}
+	fn apply_goal_edits(&self, edits: &Mutex<Vec<String>>) {
+		for goal in edits.lock().unwrap().drain(..) {
+			let mut task = self.0.task.lock().unwrap();
+			task.goal = Some(goal);
+			task.revision += 1;
+			let mut revision = self.0.goal_revision.lock().unwrap();
+			*revision = revision.checked_next().unwrap();
+		}
 	}
 	fn task_value(&self) -> Task {
 		self.0.task.lock().unwrap().clone()
@@ -565,6 +575,39 @@ impl ExecutionStore for Backend {
 		let (expected, state) = ended.expect("the test runs no allowance wait");
 		assert_eq!(operation, expected);
 		Ok(state)
+	}
+	async fn save_local_goal_progress(
+		&self,
+		candidate: &Run,
+		token: Uuid,
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		if revision != *self.0.goal_revision.lock().unwrap() {
+			return Ok(None);
+		}
+		let mut run = candidate.clone();
+		let request = if let Some(prompt) = prompt {
+			let epoch = run.state.tool()?.response_epoch;
+			Some(
+				ExecutionHome::human_request(
+					self,
+					&run,
+					"INFORMATION_REQUEST",
+					prompt,
+					&format!("{}:{epoch}:goal", run.id),
+				)
+				.await?
+				.id,
+			)
+		} else {
+			None
+		};
+		let event = aidash_application::ports::execution::completion::advance_goal_progress(
+			&mut run, request,
+		);
+		self.save_run(&run, token, event).await?;
+		Ok(Some(run))
 	}
 	async fn save_run(
 		&self,
@@ -1290,6 +1333,7 @@ impl ExecutionHome for Backend {
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		assert_eq!(revision, *self.0.goal_revision.lock().unwrap());
 		self.0.goal_verdicts.lock().unwrap().push(verdict.clone());
+		self.apply_goal_edits(&self.0.edits_after_record);
 		Ok(verdict.clone())
 	}
 	async fn complete(
@@ -2097,13 +2141,7 @@ impl ModelProvider for Backend {
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
-			for goal in self.0.edits_during_judgment.lock().unwrap().drain(..) {
-				let mut task = self.0.task.lock().unwrap();
-				task.goal = Some(goal);
-				task.revision += 1;
-				let mut revision = self.0.goal_revision.lock().unwrap();
-				*revision = revision.checked_next().unwrap();
-			}
+			self.apply_goal_edits(&self.0.edits_during_judgment);
 			let text = self
 				.0
 				.goal_replies
@@ -2444,6 +2482,7 @@ fn fixture() -> Fixture {
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
 		edits_during_judgment: Mutex::new(Vec::new()),
+		edits_after_record: Mutex::new(Vec::new()),
 		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),

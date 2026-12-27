@@ -175,6 +175,7 @@ impl Executor<'_> {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
+		let mut candidate;
 		let prompt = if let Some(record) = record {
 			let record = match home.record_goal_verdict(&record, revision).await {
 				Ok(record) => record,
@@ -205,6 +206,9 @@ impl Executor<'_> {
 				run.context.goal_judging.last = Some(Box::new(record.clone()));
 				return Ok(Some(Some(record.judgment)));
 			}
+			// Do not leak a rejected correction into a later save of the live Run.
+			candidate = run.clone();
+			let run = &mut candidate;
 			let progress = &mut run.context.goal_judging;
 			let previous = progress
 				.budget
@@ -278,56 +282,66 @@ impl Executor<'_> {
 				},
 			});
 			if !stalled && !total_exhausted {
-				run.step += 1;
-				run.state = RunState::Thinking(ThinkingState::default());
-				store
-					.save_run(
-						run,
-						token,
-						aidash_domain::run_state::RunEventKind::GoalNotYet,
-					)
-					.await?;
-				return Ok(None);
-			}
-			let message = if total_exhausted {
-				"The Goal has reached its total limit for not yet met verdicts."
+				None
 			} else {
-				"The Goal was judged not yet met three times without a change in the recorded evidence."
-			};
-			format!("{message} {reason}\nPlease clarify the Goal or advise how to proceed.")
+				let message = if total_exhausted {
+					"The Goal has reached its total limit for not yet met verdicts."
+				} else {
+					"The Goal was judged not yet met three times without a change in the recorded evidence."
+				};
+				Some(format!(
+					"{message} {reason}\nPlease clarify the Goal or advise how to proceed."
+				))
+			}
 		} else {
+			candidate = run.clone();
 			let detail = last_error
 				.map(|error| error.to_string())
 				.unwrap_or_default();
-			format!(
+			Some(format!(
 				"The Goal judge could not give a verdict after retrying. {detail}\nPlease advise how to proceed."
-			)
+			))
 		};
-		if let Some(guard) = guard {
+		if prompt.is_some()
+			&& let Some(guard) = guard
+		{
 			guard.action("human.request", "run", run.id).await?;
 		}
-		let request = home
-			.human_request(
-				run,
-				"INFORMATION_REQUEST",
-				&prompt,
-				&format!("{}:{epoch}:goal", run.id),
-			)
-			.await?;
-		run.context.goal_judging.pending_goal_request = Some(request.id);
-		run.step += 1;
-		run.state = RunState::Waiting(Box::new(WaitingState::Human {
-			request_id: request.id,
-			answer_by: None,
-			resume: ResumeState::Thinking(ThinkingState::default()),
-		}));
-		store
-			.save_run(
-				run,
-				token,
-				aidash_domain::run_state::RunEventKind::GoalWaiting,
-			)
-			.await?;
+		if home.local() {
+			match store
+				.save_local_goal_progress(&candidate, token, revision, prompt.as_deref())
+				.await?
+			{
+				Some(saved) => *run = saved,
+				None => self.restart_after_goal_edit(run, token).await?,
+			}
+		} else {
+			// The remote Home fences its commands with the grant's Task revision.
+			if goal_changed(home, &goal, revision).await? {
+				self.restart_after_goal_edit(run, token).await?;
+				return Ok(None);
+			}
+			let request = if let Some(prompt) = prompt {
+				Some(
+					home.human_request(
+						&candidate,
+						"INFORMATION_REQUEST",
+						&prompt,
+						&format!("{}:{epoch}:goal", run.id),
+					)
+					.await?
+					.id,
+				)
+			} else {
+				None
+			};
+			let event = aidash_application::ports::execution::completion::advance_goal_progress(
+				&mut candidate,
+				request,
+			);
+			store.save_run(&candidate, token, event).await?;
+			*run = candidate;
+		}
 		Ok(None)
 	}
 
