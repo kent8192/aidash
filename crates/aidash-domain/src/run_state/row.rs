@@ -256,7 +256,7 @@ impl RunMetadata {
 #[derive(Debug, Default)]
 pub struct ResumeUpdate {
 	pub pending: Option<Value>,
-	pub clear_current_wait: bool,
+	pub wait: ResumeWait,
 	pub semantic_retry: Option<crate::semantic::Failure>,
 }
 
@@ -309,13 +309,13 @@ impl RawRun {
 			return Ok(ResumeUpdate::default());
 		}
 		let semantic_retry = recovery.semantic_reason;
-		let released = recovery.release_pause(&state, &self.causes);
+		let released = recovery.release_pause(&state, &self.causes, self.control_source);
 		Ok(ResumeUpdate {
 			pending: released
 				.rewrite_pending
 				.then(|| encode(&state, &recovery))
 				.transpose()?,
-			clear_current_wait: released.clear_current_wait,
+			wait: released.wait,
 			semantic_retry,
 		})
 	}
@@ -324,12 +324,17 @@ impl RawRun {
 #[derive(Default)]
 pub(super) struct ReleasedPause {
 	pub rewrite_pending: bool,
-	pub clear_current_wait: bool,
+	pub wait: ResumeWait,
 }
 
 impl RecoveryState {
 	/// Apply the recovery changes shared by the control writer and state machine.
-	pub(super) fn release_pause(&mut self, state: &RunState, causes: &RunCauses) -> ReleasedPause {
+	pub(super) fn release_pause(
+		&mut self,
+		state: &RunState,
+		causes: &RunCauses,
+		source: crate::ControlSource,
+	) -> ReleasedPause {
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
 		let egress = std::mem::take(&mut self.egress_budget_paused);
@@ -357,25 +362,22 @@ impl RecoveryState {
 		} else {
 			egress || repeated || had_call || had_outage || had_suspension
 		};
-		// A manual pause can overlay an independent wait, including a retry
-		// in THINKING. Consult its resolver after applying any retry reset.
-		let clear_current_wait = causes
-			.current_wait
-			.as_ref()
-			.is_some_and(|wait| match wait.kind {
-				WaitKind::IdentityStatus | WaitKind::AccountSuspended => true,
-				WaitKind::Budget if egress => true,
-				_ => matches!(
-					RunActivity::derive(state, self, RunControlState::Active, None),
-					RunActivity::Runnable
-				),
-			});
 		ReleasedPause {
 			rewrite_pending,
-			clear_current_wait,
+			wait: causes.resumed_wait(state, self, source, egress),
 		}
 	}
 }
+
+/// Change only the current diagnostic. Never overwrite the Run's history.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ResumeWait {
+	#[default]
+	Keep,
+	Clear,
+	Restore(CurrentWait),
+}
+
 impl RawRun {
 	/// The semantic pause an authorized manual retry of this Run clears, if
 	/// any. Clearing one opens the Run's next Retry Cycle (ADR 0057); a context

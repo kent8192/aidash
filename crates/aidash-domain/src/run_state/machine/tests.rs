@@ -731,11 +731,97 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		},
 	] {
 		let mut held = initial_slot();
-		held.causes.wait(WaitKind::Person, wait.reason(), None);
+		let kind = if matches!(wait, WaitingState::Timer { .. }) {
+			WaitKind::Service
+		} else {
+			WaitKind::Person
+		};
+		held.causes.wait(kind, wait.reason(), None);
 		held.state = RunState::Waiting(Box::new(wait));
 		let resumed = resume(held.clone());
 		assert!(!resumed.effects.clear_current_wait);
 		assert_eq!(resumed.slot.causes, held.causes);
+	}
+}
+
+#[test]
+fn authority_pause_releases_its_diagnostic_before_the_next_worker_step() {
+	let mut delivery = initial_slot();
+	delivery.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: now(),
+		last_delivery_error: Some("unreachable".into()),
+	}));
+	delivery.causes.wait(
+		WaitKind::Delivery,
+		"delivering failure",
+		Some(TransientError::Delivery),
+	);
+	delivery.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::CouldNot));
+	let mut retry = initial_slot();
+	retry.recovery.retry = Some(RetryState {
+		count: 3,
+		at: now(),
+		waits: 1,
+	});
+	retry.causes.wait(
+		WaitKind::Provider,
+		"backoff",
+		Some(TransientError::ProviderThrottle),
+	);
+	let mut timer = initial_slot();
+	timer.state = RunState::Waiting(Box::new(WaitingState::Timer {
+		wake_at: now(),
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	timer.causes.wait(WaitKind::Service, "timer", None);
+	for original in [delivery, retry, timer] {
+		let paused = next(
+			original.clone(),
+			RunEvent::Observed(StepObservation::PauseRequested {
+				kind: intervention::Kind::AuthorityPause,
+				event_kind: RunEventKind::AuthorizationBlocked,
+				source: ControlSource::System,
+				detail: "authority withdrawn".into(),
+				identity_refresh_scheduled: false,
+				account_suspension_epoch: None,
+				semantic_reason: None,
+				context_reason: None,
+			}),
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
+		let resumed = next(
+			paused,
+			RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+		.slot;
+		assert_eq!(resumed.control, RunControl::Active);
+		assert_eq!(
+			resumed.causes.current_wait.unwrap().kind,
+			original.causes.current_wait.unwrap().kind
+		);
+		assert_eq!(
+			resumed.causes.last_transient_error,
+			original.causes.last_transient_error
+		);
+		assert_eq!(
+			resumed.causes.terminal_cause,
+			original.causes.terminal_cause
+		);
+		assert_eq!(
+			json!(resumed.recovery.retry),
+			json!(original.recovery.retry)
+		);
+		assert_eq!(json!(resumed.state), json!(original.state));
 	}
 }
 

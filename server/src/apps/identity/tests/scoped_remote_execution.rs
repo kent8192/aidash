@@ -666,22 +666,46 @@ mod scoped_pair_composition {
 use scoped_pair_composition::scoped_pair;
 
 #[rstest::rstest]
+#[case::plain(false)]
+#[case::provider_retry(true)]
 #[tokio::test]
 async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 	#[future(awt)] scoped_pair: Pair,
+	#[case] retry: bool,
 ) {
 	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
 	use aidash_server::apps::execution::repositories::RecoveryRepository;
 
 	let p = scoped_pair;
 	p.step().await;
-	let lease = Uuid::new_v4();
-	let run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	let mut lease = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
 	assert_eq!(run.id, p.admission);
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let recovery = RecoveryRepository {
 		store: p.b.store.clone(),
 	};
+	if retry {
+		use aidash_domain::run_state::{RetryState, RunEventKind, TransientError, WaitKind};
+		run.recovery.retry = Some(RetryState {
+			count: 2,
+			at: run.updated_at,
+			waits: 0,
+		});
+		run.causes.wait(
+			WaitKind::Provider,
+			"provider backoff",
+			Some(TransientError::ProviderThrottle),
+		);
+		recovery
+			.save(&run, lease, RunEventKind::Retrying)
+			.await
+			.unwrap();
+		lease = Uuid::new_v4();
+		run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+		assert_eq!(run.id, p.admission);
+		assert_eq!(run.recovery.retry.as_ref().unwrap().count, 2);
+	}
 	recovery
 		.pause(
 			&run,
@@ -718,11 +742,31 @@ async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 	for execution in [&resumed, &listed[0]["execution"]] {
 		assert_eq!(execution["control"], "ACTIVE", "{execution}");
 		assert_eq!(execution["phase"], "THINKING", "{execution}");
-		assert!(execution["causes"]["current_wait"].is_null(), "{execution}");
+		let wait = &execution["causes"]["current_wait"];
+		if retry {
+			assert_eq!(wait["kind"], "provider", "{execution}");
+			assert_eq!(execution["wait_resolver"]["kind"], "timer", "{execution}");
+			assert!(!execution.to_string().contains("no verified media route"));
+		} else {
+			assert!(wait.is_null(), "{execution}");
+		}
 	}
 	let stored = p.run().await;
 	assert_eq!(stored.control.as_str(), "ACTIVE");
-	assert!(stored.causes.current_wait.is_none());
+	if retry {
+		assert_eq!(
+			stored.causes.current_wait.as_ref().unwrap().kind,
+			aidash_domain::run_state::WaitKind::Provider
+		);
+		assert_ne!(stored.causes.wait_detail(), Some("no verified media route"));
+		assert_eq!(
+			stored.causes.last_transient_error,
+			run.causes.last_transient_error
+		);
+		assert_eq!(json!(stored.recovery.retry), json!(run.recovery.retry));
+	} else {
+		assert!(stored.causes.current_wait.is_none());
+	}
 	assert_eq!(
 		stored.stored_pending().unwrap(),
 		paused.stored_pending().unwrap()

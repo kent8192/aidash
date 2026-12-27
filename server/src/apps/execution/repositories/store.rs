@@ -6223,6 +6223,18 @@ tx.as_mut(),
 				));
 			}
 		}
+		use aidash_domain::run_state::ResumeWait;
+		let causes = match resume.wait {
+			ResumeWait::Clear => Expr::cust("causes - 'current_wait'"),
+			ResumeWait::Restore(wait) => SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+				vec![Expr::value(serde_json::to_value(wait)?).into()],
+			),
+			ResumeWait::Keep if control == RunControl::Paused => Expr::cust(
+				"CASE WHEN causes->'current_wait'->>'kind' = 'identity_status' THEN causes - 'current_wait' ELSE causes END",
+			),
+			ResumeWait::Keep => Expr::col(Alias::new("causes")).into(),
+		};
 		// Control-plane updates are emitted by upgraded code and must remain
 		// available while a pre-upgrade worker lease is fenced by run_inputs.
 		crate::database::native::query_scalar::<String>(
@@ -6243,9 +6255,7 @@ tx.as_mut(),
 						),
 					).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(control.as_str()).into()],
 						),
-					).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ? OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(resume.clear_current_wait).into(), Expr::value(control.as_str()).into(),
-							],
-						),
+					).value_expr(reinhardt::query::Alias::new("causes"), causes,
 					).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(source.as_str()).into()],
