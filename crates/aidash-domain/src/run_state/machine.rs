@@ -53,6 +53,7 @@ pub enum RunEventKind {
 	ContextSummaryRevoked,
 	ExposureFallback,
 	AnswerInvalid,
+	GoalCheckpoint,
 	GoalChanged,
 	GoalNotYet,
 	GoalWaiting,
@@ -155,6 +156,7 @@ impl RunEventKind {
 			Self::ContextSummaryRevoked => "context.summary_revoked",
 			Self::ExposureFallback => "exposure.fallback",
 			Self::AnswerInvalid => "execution.answer_invalid",
+			Self::GoalCheckpoint => "execution.goal_checkpoint",
 			Self::GoalChanged => "execution.goal_changed",
 			Self::GoalNotYet => "execution.goal_not_yet",
 			Self::GoalWaiting => "execution.goal_waiting",
@@ -241,6 +243,7 @@ impl RunEventKind {
 				| Self::SemanticRecovered
 				| Self::SkillRenderingPinned
 				| Self::PluginToolsPinned
+				| Self::GoalCheckpoint
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
 				| Self::MemoryRecallPinned

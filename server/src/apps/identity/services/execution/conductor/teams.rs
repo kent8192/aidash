@@ -1836,6 +1836,15 @@ async fn complete_member_tasks(
 		let Some(owner) = task.owner.clone() else {
 			continue;
 		};
+		// Once the Home refused, the original Run owns the retry after the
+		// person answers. Another settlement must not cancel that continuation.
+		if let Some(run) = run
+			&& crate::store::Store::member_review(&mut **tx, run)
+				.await?
+				.is_some()
+		{
+			continue;
+		}
 		let key = format!("team-settled:{id}");
 		let completion = aidash_domain::deliverable::Completion::new(
 			id,
@@ -1867,6 +1876,13 @@ async fn complete_member_tasks(
 			}
 			tx.rollback_to_savepoint(savepoint).await?;
 			tx.release_savepoint(savepoint).await?;
+			if matches!(error, Error::UnresolvedChildren)
+				&& let Some(run) = run
+			{
+				// The failed completion (including its Fold) is gone. Record
+				// the refusal in the outer Card transaction before releasing it.
+				Box::pin(store.request_member_review(tx, id, run)).await?;
+			}
 			continue;
 		}
 		tx.release_savepoint(savepoint).await?;

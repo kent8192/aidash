@@ -4734,7 +4734,8 @@ impl<'a> Executor<'a> {
 							store.save_run(run, token, RunEventKind::HeldWorkNotice).await?;
 							return Ok(());
 						}
-						let task = home.task().await?;
+						let judge = !could_not && !holding;
+						let (task, goal_revision) = completion::completion_target(home.as_ref(), judge).await?;
 						let judged_goal = task.goal;
 						let declaration = run.context.task_outcome.clone();
 						// A Conductor whose Task Plan still has work running waits for its team
@@ -4826,13 +4827,13 @@ impl<'a> Executor<'a> {
 						} else {
 							None
 						};
-						let verdict = if could_not || holding {
-							None
-						} else {
-							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
+						let verdict = if let Some(goal_revision) = goal_revision {
+							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, &answer.attachments, judged_goal.clone(), goal_revision)).await? else {
 								return Ok(());
 							};
 							verdict
+						} else {
+							None
 						};
 						// The Home names the abandoned subtasks when it completes the
 						// Task: it alone knows which ones this attempt gave up (#1952).
@@ -4894,7 +4895,8 @@ impl<'a> Executor<'a> {
 							}
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
-									if home.task().await?.goal != judged_goal {
+									let (current, revision) = completion::completion_target(home.as_ref(), judge).await?;
+									if current.goal != judged_goal || revision != goal_revision {
 										return self.restart_after_goal_edit(run, token).await;
 									}
 									// A child created or handed over since the check: the

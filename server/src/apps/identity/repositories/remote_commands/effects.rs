@@ -100,6 +100,15 @@ impl Scope<'_> {
 
 #[async_trait]
 impl RemoteCommandEffects for Scope<'_> {
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		crate::apps::workspaces::repositories::goals::judgment_target(&mut **self.access.tx, task)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn connection_target(
 		&mut self,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
@@ -454,11 +463,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					.await?;
 					(json!({"saved":true}), None)
 				}
-				Effect::GoalVerdict { verdict } => {
-					let recorded = crate::apps::workspaces::repositories::goals::record(
+				Effect::GoalVerdict { verdict, revision } => {
+					let recorded = crate::apps::workspaces::repositories::goals::record_at(
 						&mut **self.access.tx,
 						task.id,
 						verdict,
+						revision,
 					)
 					.await?;
 					(json!(recorded), None)
