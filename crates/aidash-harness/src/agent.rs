@@ -3778,7 +3778,7 @@ impl<'a> Executor<'a> {
 					// Recording the attempt locks the Run row, which the authority scope
 					// can hold until it is released.
 					let started = match dispatched {
-						Ok(()) => store.start_inference(run, token, attempt).await,
+						Ok(()) => store.start_main_inference(run, token, attempt, input_seq).await,
 						Err(error) => Err(error),
 					};
 					if let Err(error) = started {

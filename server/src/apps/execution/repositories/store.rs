@@ -15,6 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
+use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, SettlingPrepared};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -38,6 +39,18 @@ use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::future::Future;
 use uuid::Uuid;
+
+// A complete provider response can carry a large Context. Use the same
+// bounded retry window as for an already obtained Judge receipt.
+const RESPONSE_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: crate::database::retry::Bounded {
+		max_attempts: 8,
+		first: std::time::Duration::from_millis(25),
+		cap: std::time::Duration::from_millis(250),
+		budget: std::time::Duration::from_secs(5),
+	},
+	..DEFAULT_POLICY
+};
 
 /// The Store as one Run's executor sees it: every transaction opens in the
 /// Run's Tenant scope, learned from its authority when the step began.
@@ -4996,26 +5009,64 @@ impl Store {
 		let mut run_cloned = run.clone();
 		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				match store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						crate::authorization::execution::conductor::requests::observe_replies(
-							&store,
-							&mut **tx,
-							&run_cloned,
-						)
-						.await?;
-						let Some(kind) = store.prepare_step_in(tx, &mut run_cloned, save).await?
-						else {
-							return Ok(None);
+				let mut attempt = async |outside: &mut aidash_application::OutsideTx,
+				                         save: RunSave| {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							crate::authorization::execution::conductor::requests::observe_replies(
+								&store,
+								&mut **tx,
+								&run_cloned,
+							)
+							.await?;
+							let Some(kind) =
+								store.prepare_step_in(tx, &mut run_cloned, save).await?
+							else {
+								return Ok(None);
+							};
+							store
+								.save_run_in(tx, &run_cloned, worker, kind)
+								.await
+								.map(Some)
+						})
+						.await
+				};
+				use aidash_domain::run_state::RunEventKind::ModelCompleted;
+				let result = if matches!(save, RunSave::Step(ModelCompleted)) {
+					// Usage is already recorded. Retry only a rolled-back save of this
+					// reply. Each fresh transaction checks the lease and inbox again.
+					let mut pass =
+						SettlingPrepared::new("model_response_save", RESPONSE_SAVE_POLICY);
+					let mut first = true;
+					loop {
+						let clock = pass.next();
+						// The first save keeps its ordinary database deadline.
+						// Only retries share the short window after a refusal.
+						let write = attempt(outside, RunSave::Step(ModelCompleted));
+						let result = if first {
+							first = false;
+							write.await
+						} else {
+							clock.start();
+							clock.cover(write).await
 						};
-						store
-							.save_run_in(tx, &run_cloned, worker, kind)
-							.await
-							.map(Some)
-					})
-					.await
-				{
+						match result {
+							Err(error)
+								if error.has_database_code("55P03") && outside.is_usable() =>
+							{
+								if let Some(end) = pass.failed(&clock, error).await {
+									break Err(end.into_error());
+								}
+							}
+							Err(error) => break Err(error),
+							Ok(saved) => break Ok(pass.settled(saved)),
+						}
+					}
+				} else {
+					attempt(outside, save).await
+				};
+				match result {
 					// The stale response's attempt closes as discarded once the save
 					// that would have accepted it is rolled back.
 					Err(Error::StaleInference) => {
@@ -5346,6 +5397,9 @@ impl Store {
 		{
 			slot.state = terminal_port::ended_state(end.phase())?;
 			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
+		}
+		if effects.accept_sources {
+			slot.recovery.main_inference = None;
 		}
 		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;
 		// Only the row knows what this Node froze for the Home. A Run that is
@@ -5699,6 +5753,78 @@ impl Store {
 			.await?;
 		super::outages::turn(row, run, now)
 	}
+	/// A previous worker obtained a response but could not commit acceptance.
+	/// A sweep may have closed its display stream as lease_lost. Neither that
+	/// bookkeeping nor a database retry authorizes another charge (ADR 0233).
+	pub(super) async fn hold_unaccepted_response(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		worker: Uuid,
+		attempt: Uuid,
+		included: i64,
+	) -> Result<bool> {
+		use aidash_application::recovery::Pause;
+		let scope = self.run_tenancy_with(outside, run.id).await?;
+		let safe_to_retry = self
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				if InputRecord::newer_than(tx.as_mut(), run.id, included).await? {
+					return Ok(true);
+				}
+				// A replacement lease can turn dispatched usage into unknown
+				// before the original worker reports its bill. Require affirmative
+				// evidence that this attempt no longer needs response settlement.
+				let released = Query::select()
+					.expr(Expr::value(1_i64))
+					.from("inference_usage")
+					.inner_join(
+						"inference_attempts",
+						Expr::col(("inference_attempts", "id"))
+							.equals(("inference_usage", "attempt_id")),
+					)
+					.and_where(Expr::col(("inference_usage", "run_id")).eq(Expr::value(run.id)))
+					.and_where(
+						Expr::col(("inference_usage", "attempt_id")).eq(Expr::value(attempt)),
+					)
+					.and_where(Expr::col(("inference_usage", "purpose")).eq("main"))
+					.and_where(
+						Expr::col(("inference_usage", "outcome"))
+							.eq("rejected")
+							.or(Expr::col(("inference_attempts", "outcome")).eq("discarded"))
+							.or(Expr::col(("inference_attempts", "outcome"))
+								.eq("interrupted")
+								.and(Expr::col(("inference_attempts", "reason")).ne("lease_lost"))),
+					)
+					.to_owned();
+				crate::database::native::query_scalar::<bool>(
+					&Query::select()
+						.expr(Expr::exists(released))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(tx.as_mut())
+				.await
+			})
+			.await?;
+		if safe_to_retry {
+			return Ok(false);
+		}
+		let pause = Pause::OperatorNeeded;
+		// Consume the fence only when the Intervention commits under the new lease.
+		// An explicit Resume can then authorize another attempt.
+		let reason = "A model request has no saved response. Check its usage before resuming, as another request may incur a second charge.";
+		self.pause_for_execution_reason(
+			run,
+			worker,
+			reason,
+			(pause.kind(), pause.event()),
+			None,
+			Some(PauseAction::UnacceptedResponse),
+		)
+		.await?;
+		Ok(true)
+	}
+
 	pub(crate) async fn pause_for_execution(
 		&self,
 		run: impl Into<RunMetadata>,
@@ -8786,6 +8912,7 @@ use reinhardt::query::{ArrayType, Value as SqlValue};
 
 #[derive(Clone)]
 enum PauseAction<'a> {
+	UnacceptedResponse,
 	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
 	ContextRetry(ContextRetryIntervention),
 }
@@ -9025,10 +9152,11 @@ impl Store {
 		mut recovery_reason: Option<Value>,
 		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
+		let unaccepted = matches!(action, Some(PauseAction::UnacceptedResponse));
 		let (refusal, context_retry) = match action {
 			Some(PauseAction::Refusal(refusal)) => (Some(refusal.clone()), None),
 			Some(PauseAction::ContextRetry(details)) => (None, Some(details)),
-			None => (None, None),
+			Some(PauseAction::UnacceptedResponse) | None => (None, None),
 		};
 		let store = self.clone();
 		let reason = reason.to_owned();
@@ -9114,6 +9242,12 @@ await? == "ACTIVE";
 		// Patch only the worker's diagnostics. Control and input processing
 		// may have changed unrelated pending fields since the worker read them.
 		let pending = match recovery_reason {
+			None if unaccepted => Expr::cust(concat!(
+				"CASE WHEN control = 'ACTIVE' THEN jsonb_set(",
+				"pending #- '{recovery,main_inference}' #- '{recovery,retry}', ",
+				"'{requires}', COALESCE(pending->'requires', '[]'::jsonb) - 'main_inference', true) ",
+				"ELSE pending END"
+			)).into(),
 			Some(fields) => SimpleExpr::CustomWithExpr(
 				"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
 				vec![Expr::value(fields).into()],
