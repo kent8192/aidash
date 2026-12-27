@@ -1587,7 +1587,7 @@ impl Home {
 		crate::apps::execution::models::Run::worker_context(&mut *tx).await?;
 		let frozen = terminal::freeze_in(
 			&mut *tx,
-			self.run.id,
+			&self.run,
 			phase,
 			&ending,
 			SettlementVersion::advertised(&capability),
