@@ -1543,19 +1543,34 @@ export function evaluateCertification(params: {
         compareIsoTimestamps(b.createdAt, a.createdAt),
     );
 
+  const marketplace =
+    kind === "kgi"
+      ? marketplaceCertification(
+          target as RecordEntry<KgiData>,
+          params.measurements,
+          tenantAdminOnly,
+          peopleById,
+        )
+      : null;
+
   if (!newest) {
-    if (kind === "kgi") {
-      const marketplace = marketplaceCertification(
-        target as RecordEntry<KgiData>,
-        params.measurements,
-        tenantAdminOnly,
-        peopleById,
-      );
-      if (marketplace) return marketplace;
-    }
+    if (marketplace) return marketplace;
     return uncertified(
       naming.length > 0 ? { code: "authority_unknown" } : null,
     );
+  }
+
+  // A newer authorized Marketplace selection supersedes an older explicit
+  // Certification instead of being permanently shadowed by it.
+  if (
+    marketplace &&
+    marketplace.certifiedVersion !== null &&
+    (marketplace.certifiedVersion > newest.data.certifiedVersion ||
+      (marketplace.certifiedVersion === newest.data.certifiedVersion &&
+        compareIsoTimestamps(marketplace.certifiedAt ?? "", newest.createdAt) >
+          0))
+  ) {
+    return marketplace;
   }
 
   const certifiedVersion = newest.data.certifiedVersion;

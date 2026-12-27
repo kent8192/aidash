@@ -438,7 +438,38 @@ def scripted(
             yield record
 
 
-def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime) -> None:
+def protected_cumulative_ids(
+    client: AppClient, node: str, primary: Collection, primary_kind: str
+) -> set[str] | None:
+    """IDs of cumulative incremental indicators whose live Records form their total.
+
+    Returns None when the sibling indicator Collection exists but is not Reports'
+    own, so expiry fails closed instead of deleting contributions it cannot check.
+    """
+    collections = [primary]
+    other_kind = "kpi" if primary_kind == "kgi" else "kgi"
+    try:
+        collections.append(own_collection(client, node, other_kind))
+    except Refused as err:
+        if "has no " not in str(err):
+            return None
+    protected: set[str] = set()
+    for collection in collections:
+        for record in collection.query():
+            data = record.get("data") or {}
+            if data.get("recordKind") == MARKER_RECORD_KIND:
+                continue
+            if data.get("period") == "cumulative" and data.get("aggregation") != "latest":
+                protected.add(record["id"])
+    return protected
+
+
+def expire(
+    collection: Collection,
+    existing: list[dict[str, Any]],
+    now: datetime,
+    protected_ids: set[str] | None = None,
+) -> None:
     """Soft-deletes measurements past the Collection's own retention period."""
     if not collection.retention_days:
         return
@@ -446,7 +477,9 @@ def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime
     old = [
         record
         for record in existing
-        if parse_time(record["data"]["measuredAt"]) < cutoff and parse_time(record["createdAt"]) < cutoff
+        if (not protected_ids or record["data"].get("indicatorId") not in protected_ids)
+        and parse_time(record["data"]["measuredAt"]) < cutoff
+        and parse_time(record["createdAt"]) < cutoff
     ]
     for at in range(0, len(old), DELETE_BATCH):
         collection.batch(
@@ -577,7 +610,9 @@ def measure_once(
         ]
     )
     try:
-        expire(measurements, everything, now)
+        protected = protected_cumulative_ids(client, node, indicators, kind)
+        if protected is not None:
+            expire(measurements, everything, now, protected)
     except AidashError:
         pass  # The value is stored already; the next run tries the old ones again.
 

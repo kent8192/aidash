@@ -82,10 +82,23 @@ async function expireMeasurements(
     "measurement",
   );
   if (!collection) return 0;
+  // Cumulative incremental totals depend on every live measurement Record, so
+  // expiring them without a rollup would silently subtract past contributions.
+  const protectedIds = new Set(
+    [...page.state.report.kgis, ...page.state.report.kpis]
+      .filter(
+        (indicator) =>
+          indicator.node === node &&
+          indicator.period === "cumulative" &&
+          indicator.aggregation !== "latest",
+      )
+      .map((indicator) => indicator.id),
+  );
   const cutoff = page.now.getTime() - page.retentionDays * 86_400_000;
   const old = (await readRecords(page.client, node, collection.id)).filter(
     (r) =>
       isMeasurement(r.data) &&
+      !protectedIds.has(String(r.data.indicatorId)) &&
       Date.parse(String(r.data.measuredAt)) < cutoff &&
       Date.parse(r.createdAt) < cutoff,
   );

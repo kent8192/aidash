@@ -299,6 +299,71 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "expiry preserves incremental measurements of cumulative sum indicators",
+  async () => {
+    const api = createFakeTenant();
+    const kgi = addKgi(api, "eng", {
+      period: "cumulative",
+      aggregation: "sum",
+      deadline: "2027-12-31T00:00:00.000Z",
+    });
+    const older = addMeasurement(
+      api,
+      "eng",
+      kgi,
+      100,
+      script("bob"),
+      "2025-01-01T00:00:00.000Z",
+    );
+    addMeasurement(api, "eng", kgi, 2, script("bob"));
+    const { html } = await visit(api, "bob").post("/retention/sync");
+    assertIncludes(html, "102");
+    assert(
+      api.live("eng", "measurement").some((r) => r.id === older),
+      "cumulative sum contribution must not expire",
+    );
+  },
+);
+
+Deno.test(
+  "a newer authorized Marketplace selection supersedes an older explicit Certification",
+  async () => {
+    const api = createFakeTenant();
+    const kgi = addKgi(api, "eng", {
+      measurementMethod: "certified_script",
+      scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+    });
+    const alice = visit(api, "alice");
+    assertEquals(
+      (await alice.post(`/kgis/${kgi}/certify`, { expected_version: 1 }))
+        .status,
+      200,
+    );
+    api.update(
+      kgi,
+      {
+        measurementMethod: "marketplace_measurement",
+        scriptToolVersion: null,
+        marketplaceVersion: "acme.sales@2.0.0",
+      },
+      viaReports("alice"),
+      "2026-12-10T00:00:00.000Z",
+    );
+    addMeasurement(
+      api,
+      "eng",
+      kgi,
+      42,
+      { subject: "alice", scriptToolVersion: "acme.sales@2.0.0" },
+      "2026-12-11T00:00:00.000Z",
+    );
+    const { html } = await alice.get("/view");
+    assert(!html.includes("certification lapsed"), "should be certified");
+    assertIncludes(html, "acme.sales@2.0.0");
+  },
+);
+
 // --- F3: who wrote a number ---
 
 Deno.test(

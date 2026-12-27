@@ -190,5 +190,24 @@ class InputTest(unittest.TestCase):
                 tool.measure(payload, client=None, now=utc(2026, 12, 16))
 
 
+class ExpireTest(unittest.TestCase):
+    def test_expire_preserves_protected_cumulative_measurements(self) -> None:
+        batches: list[list[dict[str, object]]] = []
+
+        class FakeCollection:
+            retention_days = 30
+
+            def batch(self, ops: list[dict[str, object]]) -> None:
+                batches.append(ops)
+
+        old_at = "2026-01-01T00:00:00.000Z"
+        existing = [
+            {"id": "cum-1", "version": 1, "createdAt": old_at, "data": {"indicatorId": "k-cum", "measuredAt": old_at}},
+            {"id": "mon-1", "version": 2, "createdAt": old_at, "data": {"indicatorId": "k-mon", "measuredAt": old_at}},
+        ]
+        tool.expire(FakeCollection(), existing, utc(2026, 12, 16), {"k-cum"})
+        self.assertEqual(batches, [[{"op": "delete", "id": "mon-1", "expected_version": 2}]])
+
+
 if __name__ == "__main__":
     unittest.main()
