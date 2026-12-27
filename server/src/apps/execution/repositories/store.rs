@@ -61,6 +61,14 @@ pub(crate) struct ThreadInsert<'a> {
 	pub created_by: &'a str,
 }
 
+pub(crate) enum RunSave {
+	Step(aidash_domain::run_state::RunEventKind),
+	LocalGoal {
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<String>,
+	},
+}
+
 pub(crate) enum DutyTaskStart {
 	Automatic(Uuid),
 	Manual(Uuid),
@@ -4885,40 +4893,123 @@ impl Store {
 		worker: Uuid,
 		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
+		self.save_step(scope, run, worker, RunSave::Step(kind))
+			.await?
+			.ok_or_else(|| Error::Internal("Unconditional Run save was skipped".into()))
+	}
+
+	async fn prepare_step_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &mut Run,
+		save: RunSave,
+	) -> Result<Option<aidash_domain::run_state::RunEventKind>> {
+		match save {
+			RunSave::Step(kind) => Ok(Some(kind)),
+			RunSave::LocalGoal { revision, prompt } => {
+				use crate::apps::workspaces::repositories::goals;
+				if !run.is_local(self.deployment.as_str()) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					));
+				}
+				// Serialize adoption with Goal edits even if the verdict response
+				// was delayed after the historical verdict committed.
+				let task = goals::locked_task(tx.as_mut(), run.task_id).await?;
+				if task.status != TaskStatus::Running || task.thread_id != run.thread_id {
+					return Err(Error::Conflict(
+						"Goal execution is no longer current".into(),
+					));
+				}
+				let (_, current) = goals::judgment_target(tx.as_mut(), task.id).await?;
+				if current != revision {
+					return Ok(None);
+				}
+				let request = if let Some(prompt) = prompt {
+					if super::operations::remote_tools::is_remote_member(tx.as_mut(), run.id)
+						.await?
+					{
+						return Err(Error::ToolRefused(
+							aidash_domain::coordination::Refusal::Subnode(
+								aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+							)
+							.refused(),
+						));
+					}
+					let epoch = run.state.tool()?.response_epoch;
+					Some(
+						self.local_human_request_in(
+							tx.as_mut(),
+							run,
+							"INFORMATION_REQUEST",
+							&prompt,
+							&format!("{}:{epoch}:goal", run.id),
+						)
+						.await?
+						.id,
+					)
+				} else {
+					None
+				};
+				Ok(Some(
+					aidash_application::ports::execution::completion::advance_goal_progress(
+						run, request,
+					),
+				))
+			}
+		}
+	}
+
+	pub(crate) async fn save_step(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		worker: Uuid,
+		save: RunSave,
+	) -> Result<Option<Run>> {
 		let store = self.clone();
 		let scope = scope.clone();
-		let run_cloned = run.clone();
-		let (saved, closed, wakes) =
-			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-				Box::pin(async move {
-					match store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							crate::authorization::execution::conductor::requests::observe_replies(
-								&store,
-								&mut **tx,
-								&run_cloned,
-							)
-							.await?;
-							store.save_run_in(tx, &run_cloned, worker, kind).await
-						})
-						.await
-					{
-						// The stale response's attempt closes as discarded once the save
-						// that would have accepted it is rolled back.
-						Err(Error::StaleInference) => {
-							store
-								.discard_stale_inference(outside, &scope, run_cloned.id, worker)
-								.await;
-							Err(Error::StaleInference)
-						}
-						result => result,
+		let mut run_cloned = run.clone();
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				match store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::authorization::execution::conductor::requests::observe_replies(
+							&store,
+							&mut **tx,
+							&run_cloned,
+						)
+						.await?;
+						let Some(kind) = store.prepare_step_in(tx, &mut run_cloned, save).await?
+						else {
+							return Ok(None);
+						};
+						store
+							.save_run_in(tx, &run_cloned, worker, kind)
+							.await
+							.map(Some)
+					})
+					.await
+				{
+					// The stale response's attempt closes as discarded once the save
+					// that would have accepted it is rolled back.
+					Err(Error::StaleInference) => {
+						store
+							.discard_stale_inference(outside, &scope, run_cloned.id, worker)
+							.await;
+						Err(Error::StaleInference)
 					}
-				})
+					result => result,
+				}
 			})
-			.await
-			.map_err(|_| Error::Conflict("node is draining".into()))?
-			.value?;
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		let Some((saved, closed, wakes)) = result else {
+			return Ok(None);
+		};
 		wakes.deliver(self);
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
@@ -4929,7 +5020,7 @@ impl Store {
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,
 		);
-		Ok(saved)
+		Ok(Some(saved))
 	}
 	/// Save a wait the Card Writer verifies first, in the same transaction
 	/// (ADR 0240 §6, §2). The Card's head is taken before the Run row, so a
@@ -6550,6 +6641,24 @@ tx.as_mut(),
 		.map_err(Into::into)
 	}
 
+	async fn local_human_request_in(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		run: &Run,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		// The Run comes before its Subnode (ADR 0256), but an ended Subnode
+		// refuses as Forbidden ahead of the Run's own end.
+		let active = HumanRequestRecord::require_active_run(&mut *tx, run.id).await;
+		if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
+			super::subnodes::require_writable(&mut *tx, run.thread_id).await?;
+		}
+		active?;
+		self.human_request_in(&mut *tx, run, kind, prompt, key)
+			.await
+	}
 	pub async fn human_request(
 		&self,
 		scope: &TenancyScope,
@@ -6569,16 +6678,8 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						// The Run comes before its Subnode (ADR 0256), but an ended Subnode
-						// refuses as Forbidden ahead of the Run's own end.
-						let active =
-							HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await;
-						if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
-							super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-						}
-						active?;
 						store
-							.human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
+							.local_human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
 							.await
 					})
 					.await
