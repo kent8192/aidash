@@ -395,6 +395,7 @@ impl Error {
 	pub fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::NotFound(_) => aidash_domain::forbidden::not_found().message().to_string(),
 			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
 				.message()
 				.to_string(),
@@ -602,6 +603,7 @@ impl Error {
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
 			|| source.is::<ports::cache::PrefixViolation>())
 	}
 

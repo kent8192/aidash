@@ -1,5 +1,8 @@
 use crate::Error;
-use aidash_domain::context::ContextEvent;
+use aidash_domain::{
+	context::{ContextEvent, HistoryEntry},
+	tool::{ResultFitting, ToolUseMode, builtin_contract},
+};
 use serde_json::json;
 use uuid::Uuid;
 fn typed_event(value: serde_json::Value) -> ContextEvent {
@@ -79,10 +82,10 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 		"selected_media":[second]
 	}));
 	let mut legacy = aidash_domain::context::Context::default();
-	let retry = super::stale_media_pending(&mut legacy, &pending, &mut observed_input_seq);
+	let retry = pending.stale(&mut legacy, &mut observed_input_seq);
 	assert_eq!(json!(retry.selected_media), json!([first, second]));
 	observed_input_seq = 5;
-	let next = super::stale_media_pending(&mut context, &pending, &mut observed_input_seq);
+	let next = pending.stale(&mut context, &mut observed_input_seq);
 	assert_eq!(context.media_inferred_seq, 3);
 	assert_eq!(context.media_replay.left_out_through.unwrap().seq, 4);
 	assert_eq!(observed_input_seq, 3);
@@ -267,23 +270,29 @@ fn selected_files_must_share_one_current_route() {
 #[rstest::rstest]
 
 fn selected_media_defers_thread_mutations_until_the_next_inference() {
+	let permitted = |name| {
+		builtin_contract(name)
+			.unwrap()
+			.behavior
+			.permits(ToolUseMode::MediaPending)
+	};
 	for name in [
 		"file_read",
 		"file_search",
 		"workspace_read",
 		"skill_asset_read",
 	] {
-		assert!(super::read_only_after_model_media_selection(name));
+		assert!(permitted(name), "{name}");
 	}
 	for name in [
 		"capability_load",
 		"apply_patch",
 		"shell",
 		"code_interpreter",
-		"plugin_0",
 	] {
-		assert!(!super::read_only_after_model_media_selection(name));
+		assert!(!permitted(name), "{name}");
 	}
+	assert!(builtin_contract("plugin_0").is_none());
 }
 
 #[rstest::rstest]
@@ -295,10 +304,7 @@ fn deferred_tool_transitions_keep_selected_media() {
 		"deferred_selected_media":[first],
 		"selected_media":[second]
 	}));
-	assert_eq!(
-		json!(super::pending_selected_media(&pending)),
-		json!([first, second])
-	);
+	assert_eq!(json!(pending.selected_media()), json!([first, second]));
 }
 
 #[rstest::rstest]
@@ -333,7 +339,9 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		name: "workspace_read".into(),
 		arguments: json!({"kind":"message","id":id}),
 	};
-	assert!(super::is_required_message_read(
+	let contract = builtin_contract(&read_required.name).unwrap();
+	assert!(super::is_required_message_read_for(
+		&contract,
 		&read_required,
 		&required,
 		&context
@@ -342,7 +350,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":unrelated_id}),
 		..read_required.clone()
 	};
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&unrelated_read,
 		&required,
 		&context
@@ -352,8 +361,11 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"content":"change the thread"}),
 		..read_required.clone()
 	};
-	assert!(!super::is_required_message_read(
-		&mutation, &required, &context
+	assert!(!super::is_required_message_read_for(
+		&builtin_contract(&mutation.name).unwrap(),
+		&mutation,
+		&required,
+		&context
 	));
 	let mut read_context = context;
 	read_context.message_read_coverage.insert(
@@ -363,7 +375,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 			ranges: vec![[0, 4]],
 		},
 	);
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&read_required,
 		&required,
 		&read_context
@@ -372,7 +385,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":id,"offset":4}),
 		..read_required.clone()
 	};
-	assert!(super::is_required_message_read(
+	assert!(super::is_required_message_read_for(
+		&contract,
 		&next_chunk,
 		&required,
 		&read_context
@@ -381,7 +395,8 @@ fn uninformed_responses_may_only_read_required_unread_messages() {
 		arguments: json!({"kind":"message","id":id,"offset":0}),
 		..read_required
 	};
-	assert!(!super::is_required_message_read(
+	assert!(!super::is_required_message_read_for(
+		&contract,
 		&redundant_chunk,
 		&required,
 		&read_context
@@ -634,21 +649,21 @@ fn cached_thread_read_plans_still_validate_the_original_call() {
 		arguments: serde_json::json!({"kind":"event","id":"event-id","offset":-1}),
 	};
 	assert!(matches!(
-		super::thread_read_plan_result(&call, 4, 0, &pending),
+		super::tool_result_plan(&pending, ResultFitting::ThreadRecord, &call, 4, 0),
 		Err(crate::Error::Invalid(message)) if message.contains("offset")
 	));
 
 	call.arguments["offset"] = serde_json::json!(0);
 	call.arguments["max_chars"] = serde_json::json!(16001);
 	assert!(matches!(
-		super::thread_read_plan_result(&call, 4, 0, &pending),
+		super::tool_result_plan(&pending, ResultFitting::ThreadRecord, &call, 4, 0),
 		Err(crate::Error::Invalid(message)) if message.contains("16000")
 	));
 }
 
 #[rstest::rstest]
 fn prepared_result_views_share_fences_and_deferral() {
-	use aidash_domain::{ReadPlan, ToolCallState, tool::ResultFitting};
+	use aidash_domain::{ReadPlan, ToolCallState};
 	let call = aidash_domain::provider::ToolCall {
 		id: "read".into(),
 		name: "arbitrary_alias".into(),
@@ -824,28 +839,34 @@ fn referenced_run_message_requires_every_record_chunk() {
 			"result":{"status":"done","data":{"kind":"message","id":id,"encoding":"json","offset":offset,"total_chars":6,"content":content,"next_offset":next}}
 		}))
 	};
+	let contract = builtin_contract("workspace_read").unwrap();
+	let record = |history: &[HistoryEntry], coverage: &mut _| {
+		for entry in history {
+			super::record_message_read_for(coverage, &contract, &entry.event);
+		}
+	};
 	let mut context = aidash_domain::context::Context::default();
 	context.push(event(0, "abc", Some(3)));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(!super::referenced_message_read(&context, id));
 	context.push(event(4, "ef", None));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(!super::referenced_message_read(&context, id));
 	context.push(event(3, "def", None));
-	super::capture_message_read_coverage(&mut context);
+	record(&context.history, &mut context.message_read_coverage);
 	assert!(super::referenced_message_read(&context, id));
 	context.history.clear();
 	assert!(super::referenced_message_read(&context, id));
 	// Completed reads alone are not evidence that compaction left their
 	// content in a provider request.
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(!super::referenced_message_inferred(&context, id));
 	context.push(event(0, "abc", Some(3)));
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(!super::referenced_message_inferred(&context, id));
 	context.history.clear();
 	context.push(event(3, "def", None));
-	super::capture_message_inference_coverage(&mut context);
+	record(&context.history, &mut context.message_inference_coverage);
 	assert!(super::referenced_message_inferred(&context, id));
 	context.history.clear();
 	assert!(super::referenced_message_inferred(&context, id));

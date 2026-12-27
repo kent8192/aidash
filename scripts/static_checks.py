@@ -5952,7 +5952,7 @@ COMPUTED_LIFECYCLE_WRITES = {
     # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
     ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
     ("server/src/apps/execution/repositories/store.rs", "save_run_transition"),
-    ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    ("server/src/apps/execution/repositories/store/run_state.rs", "resolve_failure_delivery"),
     # Puts back the ResumeState that the Settle Wait kept, which is never an end.
     ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
     # Admits a tool call of a Run that is about to make it.

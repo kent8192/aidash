@@ -6,7 +6,7 @@ use aidash_domain::{
 	agent_plugin::PluginTools,
 	agent_result::{AgentResult, Means},
 	capabilities::faults::PodFault,
-	exposure::{self, Capability, CapabilityIdentity, DeferredBudgets, ExposureState},
+	exposure::{self, Capability, CapabilityIdentity, ExposureState},
 	provider::{ToolCall, ToolSpec},
 	registry::{
 		AgentConfig,
@@ -25,15 +25,18 @@ pub const EVALUATED: &str = "evaluated";
 /// The plugin tools a session pinned are Discoverable like a Run's.
 pub struct Deferred {
 	config: AgentConfig,
-	budgets: DeferredBudgets,
 	catalog: Vec<Capability>,
 	specifications: BTreeMap<String, ToolSpec>,
+	search_digest: bool,
+	describe_digest: bool,
 }
 
 impl Deferred {
 	pub fn new(snapshot: &BindingSnapshot, plugin_tools: Option<&PluginTools>) -> Result<Self> {
 		let config = AgentConfig::from_snapshot(snapshot)?;
-		let budgets = *config.exposure_policy()?.budgets();
+		let _ = config.exposure_policy()?;
+		let search_digest = exposure::snapshot_includes_digest(snapshot, "capability_search");
+		let describe_digest = exposure::snapshot_includes_digest(snapshot, "capability_describe");
 		let mut specifications =
 			crate::registry::bindings::execution::bound_specifications(snapshot, |binding, _| {
 				Ok(crate::tools::plugin_specification(
@@ -52,9 +55,10 @@ impl Deferred {
 		let catalog = exposure::catalog(snapshot, &specifications, &attachments, plugin_tools)?;
 		Ok(Self {
 			config,
-			budgets,
 			catalog,
 			specifications,
+			search_digest,
+			describe_digest,
 		})
 	}
 
@@ -65,7 +69,7 @@ impl Deferred {
 		snapshot: &BindingSnapshot,
 		state: &ExposureState,
 	) -> Result<(String, Vec<ToolSpec>)> {
-		let selection = exposure::select(&self.budgets, &self.catalog, state)?;
+		let selection = exposure::select(&self.catalog, state);
 		let mut text = String::new();
 		for alias in &selection.skills {
 			let capability = self
@@ -106,7 +110,7 @@ impl Deferred {
 
 	/// The result of a call this session answers itself: a capability its
 	/// request did not advertise, or a pure exposure tool. Every call of a
-	/// response is decided against its own request's Exposure set; Load/Unload
+	/// response is decided against its own request's Exposure set; Load
 	/// results are staged into `state` for the next request. `None` leaves the
 	/// call to its fixture or real dispatch. A pinned plugin tool has no
 	/// `binding`; it is answered only when its request did not advertise it.
@@ -125,14 +129,14 @@ impl Deferred {
 		step: i32,
 		fits: &dyn Fn(&Value, usize) -> bool,
 	) -> Result<Option<Evaluated>> {
-		let exposed = |state: &ExposureState| -> Result<bool> {
-			Ok(exposure::select(&self.budgets, &self.catalog, state)?
+		let exposed = |state: &ExposureState| -> bool {
+			exposure::select(&self.catalog, state)
 				.tools
-				.contains(&call.name))
+				.contains(&call.name)
 		};
-		if !exposed(state)? {
+		if !exposed(state) {
 			let alias = call.name.clone();
-			return Ok(Some(if exposed(&state.effective())? {
+			return Ok(Some(if exposed(&state.effective()) {
 				refused(PodFault::CapabilityLoadedThisResponse { alias })
 			} else {
 				let load = Means::bound(BuiltinTool::CapabilityLoad.name(), &self.specifications);
@@ -154,15 +158,21 @@ impl Deferred {
 		let effective = state.effective();
 		let input = &call.arguments;
 		let output = match operation.as_str() {
-			"capability_search" => exposure::search(
+			"capability_search" => exposure::search_with_digest(
 				&self.catalog,
 				&effective,
 				input["query"].as_str().unwrap_or_default(),
 				input["cursor"].as_str(),
+				self.search_digest,
 			)
 			.map_err(Error::from),
-			"capability_describe" => required(input, "alias")
-				.and_then(|alias| Ok(exposure::describe(&self.catalog, &self.budgets, alias)?)),
+			"capability_describe" => required(input, "alias").and_then(|alias| {
+				Ok(exposure::describe_with_digest(
+					&self.catalog,
+					alias,
+					self.describe_digest,
+				)?)
+			}),
 			"capability_load" => required(input, "alias").and_then(|alias| {
 				let digest = match input.get("digest") {
 					None | Some(Value::Null) => None,
@@ -173,7 +183,6 @@ impl Deferred {
 					),
 				};
 				Ok(exposure::load(
-					&self.budgets,
 					&self.catalog,
 					&effective,
 					alias,
@@ -181,8 +190,6 @@ impl Deferred {
 					step,
 				)?)
 			}),
-			_ => required(input, "alias")
-				.and_then(|alias| Ok(exposure::unload(&self.catalog, &effective, alias)?)),
 		};
 		let output = match output {
 			Ok(output) if operation == "capability_search" => {
@@ -254,7 +261,7 @@ fn fit_description(output: Value, fits: &dyn Fn(&Value, usize) -> bool) -> Optio
 	fits(&omitted, 0).then_some(omitted)
 }
 
-/// The Exposure set a continued session ended with: the evaluated Load/Unload
+/// The Exposure set a continued session ended with: the evaluated Load
 /// results of its conversation, in order. A completed session activated them
 /// all before its final request.
 pub fn replayed(conversation: &[Value]) -> Result<ExposureState> {
@@ -266,7 +273,7 @@ pub fn replayed(conversation: &[Value]) -> Result<ExposureState> {
 		.filter(|content| content["outcome"] == EVALUATED)
 	{
 		if let Some(update) = content["result"].get("exposure_update") {
-			state.apply(&serde_json::from_value(update.clone())?);
+			state.apply_stored_update(update.clone())?;
 		}
 	}
 	Ok(state)

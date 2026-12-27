@@ -355,9 +355,10 @@ async fn an_external_seat_owns_its_task_without_joining_the_subject_chain() {
 			topology_revision: 1,
 		},
 	};
-	let task = admit_external_seat(&mut s, Uuid::from_u128(1), None, &seat, false)
+	let (task, exact) = admit_external_pinned(&mut s, Uuid::from_u128(1), None, &seat, false)
 		.await
 		.unwrap();
+	assert_eq!(exact, seat.entry);
 	let executor = qualified_agent(&node(), "claude-ext", "1.0.0");
 	assert_eq!(task.owner.as_deref(), Some(executor.as_str()));
 	assert_eq!(s.claim_args, Some((7, executor)));

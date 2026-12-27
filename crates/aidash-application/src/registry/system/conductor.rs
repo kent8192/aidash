@@ -318,54 +318,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let mut exposure: Option<ExposurePolicy> = None;
 	let mut plan_tools: &[&str] = &[];
 	if aidash_domain::tool::conductor::is_intake_version(version) {
-		exposure =
-			Some(ExposurePolicy::Deferred(
-				aidash_domain::exposure::DeferredBudgets {
-					// Keep the schema-bearing tools eager and leave room for a
-					// discoverable tool beside the Conductor's initial tool set.
-					schema_bytes: if version == VERSION {
-						48_000
-					} else if version == REQUESTS_VERSION {
-						62_000
-					} else if version == DECISIONS_VERSION {
-						60_000
-					} else if matches!(
-						version,
-						BREAKER_HOLD_VERSION
-							| MEDIA_EVIDENCE_VERSION
-							| SETTLEMENT_VERSION | MIGRATION_VERSION
-							| ASK_VERIFICATION_VERSION
-					) {
-						56_000
-					} else if matches!(
-						version,
-						WORK_QUEUE_ITEMS_VERSION
-							| DISCOVERY_VERSION | REGISTRY_VERSION
-							| PLAYBOOK_VERSION | THREADS_VERSION
-					) {
-						54_000
-					} else {
-						aidash_domain::exposure::DeferredBudgets::default().schema_bytes
-					},
-					skill_bytes: if version == VERSION {
-						32_768
-					} else if matches!(version, REQUESTS_VERSION | DECISIONS_VERSION) {
-						60_000
-					} else if matches!(
-						version,
-						BREAKER_HOLD_VERSION
-							| MEDIA_EVIDENCE_VERSION
-							| SETTLEMENT_VERSION | MIGRATION_VERSION
-							| ASK_VERIFICATION_VERSION
-							| WORK_QUEUE_ITEMS_VERSION
-					) {
-						56_000
-					} else {
-						50_000
-					},
-					..Default::default()
-				},
-			));
+		exposure = Some(ExposurePolicy::Deferred);
 		plan_tools = TASK_PLAN_TOOLS;
 		bindings[0]["exposure"] = json!("eager");
 		bindings.push(json!({"kind":"tool","target":builtin_agents::page_target(node)}));
@@ -873,10 +826,6 @@ mod tests {
 		// 0.1.16 adds the decisions about taints and Pilot Gates.
 		let mut expected = breaker_hold_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(DECISIONS_VERSION);
-		for budget in ["schema_bytes", "skill_bytes"] {
-			assert_eq!(expected["exposure"][budget], 56_000, "{budget}");
-			expected["exposure"][budget] = json!(60_000);
-		}
 		for name in DECISION_TOOLS {
 			expected["bindings"].as_array_mut().unwrap().push(json!({
 				"kind":"tool","target":QualifiedRef::builtin(node, name),
@@ -897,7 +846,6 @@ mod tests {
 		// human_request can name a lost call.
 		let mut expected = decisions_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(REQUESTS_VERSION);
-		expected["exposure"]["schema_bytes"] = json!(62_000);
 		for binding in expected["bindings"].as_array_mut().unwrap() {
 			let changed = match binding["alias"].as_str() {
 				Some("topology_apply") => "1.5.0",

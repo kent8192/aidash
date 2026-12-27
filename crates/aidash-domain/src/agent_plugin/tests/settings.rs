@@ -36,7 +36,7 @@ fn agent(settings: PluginSettings, deferred: bool) -> AgentBindings {
 	agent.agent_plugin_settings = settings;
 	if deferred {
 		agent.exposure = Some(crate::exposure::ExposurePin::Active(
-			ExposurePolicy::Deferred(Default::default()),
+			ExposurePolicy::Deferred,
 		));
 	}
 	agent

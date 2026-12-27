@@ -296,7 +296,7 @@ pub async fn simulate(
 		}
 		data["conversation"] = deferred::model_conversation(&conversation);
 		request.context = ModelContext::native_data(&data);
-		// Load/Unload results of this response shape the next request.
+		// Load results of this response shape the next request.
 		{
 			session.state.activate();
 			let (text, tools) = discoverable.request(&snapshot, &session.state)?;

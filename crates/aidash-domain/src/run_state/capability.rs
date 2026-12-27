@@ -63,6 +63,8 @@ pub enum PersistedCapability {
 	/// A provider saw this Run's Skill source envelopes without their integrity
 	/// pins (#2014), so a Worker that renders them pinned must not resume it.
 	PublicSkillRendering,
+	/// Reconcile a billed main attempt before another dispatch.
+	MainInference,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -83,6 +85,7 @@ impl PersistedCapability {
 		Self::ConductorRequests,
 		Self::ProfileHoldWait,
 		Self::PublicSkillRendering,
+		Self::MainInference,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -108,6 +111,7 @@ impl PersistedCapability {
 			Self::ConductorRequests => "conductor_requests",
 			Self::ProfileHoldWait => "profile_hold_wait",
 			Self::PublicSkillRendering => "public_skill_rendering",
+			Self::MainInference => "main_inference",
 		}
 	}
 }
@@ -194,6 +198,11 @@ impl RecoveryState {
 			.chain(
 				(self.conductor_request.is_some() || self.conductor_refusals.is_some())
 					.then_some(PersistedCapability::ConductorRequests),
+			)
+			.chain(
+				self.main_inference
+					.is_some()
+					.then_some(PersistedCapability::MainInference),
 			)
 			.chain(
 				self.public_skill_rendering

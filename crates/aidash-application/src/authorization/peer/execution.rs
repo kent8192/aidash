@@ -152,7 +152,7 @@ async fn inspect_in(
 		"agent",
 		"agent.execute",
 		&[],
-		None,
+		pinned.map(|p| &p.agent),
 		&mut definitions,
 	)
 	.await?;
@@ -232,6 +232,26 @@ async fn inspect_in(
 			return Err(Error::RemoteExecutionRefused(
 				aidash_domain::federation::execution::Refusal::ExecutorMismatch,
 			));
+		}
+		if pinned.identity.id == "aidash.capability_unload"
+			&& pinned.identity.version == "1.0.0"
+			&& aidash_domain::registry::bindings::is_retired_capability_unload_pinned(
+				&pinned.definition,
+				&pinned.digest,
+			) {
+			definitions.insert(
+				(
+					pinned.definition.id.clone(),
+					pinned.definition.version.clone(),
+				),
+				Definition {
+					entry: pinned.identity.local(),
+					kind: pinned.definition.kind.clone(),
+					digest: pinned.digest.clone(),
+					metadata: pinned.definition.clone(),
+				},
+			);
+			continue;
 		}
 		let action = match pinned.definition.kind.as_str() {
 			"agent" => "agent.execute",

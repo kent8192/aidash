@@ -228,6 +228,8 @@ pub struct AgentConfig {
 	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
 	/// As written in the definition; `None` means enabled (ADR 0115).
 	pub prompt_cache: Option<crate::projection::PromptCache>,
+	/// As written in the definition; `None` means `auto` (ADR 0267).
+	pub prompt_cache_ttl: Option<crate::projection::PromptCacheTtl>,
 	pub agent_plugins: Vec<crate::agent_plugin::AgentPluginRef>,
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 	pub core_capabilities: crate::capabilities::CoreCapabilities,
@@ -239,6 +241,17 @@ pub struct AgentConfig {
 	/// Builtin operations admitted by the Binding snapshot.
 	pub operations: std::collections::BTreeSet<String>,
 	pub skills: Vec<EntityRef>,
+}
+impl AgentConfig {
+	/// Decode an already-stored or snapshotted Agent configuration, ignoring
+	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
+	/// validating the rest of the definition. New registrations must use strict
+	/// `serde_json::from_value::<AgentConfig>`.
+	pub fn from_stored(value: Value) -> crate::Result<Self> {
+		let input = bindings::AgentBindings::from_stored(value)?;
+		input.validate()?;
+		Ok(Self::from_definition(input))
+	}
 }
 impl<'de> Deserialize<'de> for AgentConfig {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

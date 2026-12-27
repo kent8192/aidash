@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::OutsideTx;
 use aidash_application::{Error, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
-use aidash_domain::{Run, RunMetadata, RunPhase};
+use aidash_domain::{Run, RunControl, RunMetadata, RunPhase};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 
@@ -9,6 +9,7 @@ struct Scope {
 	calls: Vec<&'static str>,
 	cancelled: bool,
 	denied: bool,
+	recovered: bool,
 	failed: bool,
 }
 #[fixture]
@@ -17,6 +18,7 @@ fn scope() -> Scope {
 		calls: vec![],
 		cancelled: false,
 		denied: false,
+		recovered: false,
 		failed: false,
 	}
 }
@@ -104,6 +106,12 @@ impl WorkerStep for Scope {
 			Ok(())
 		}
 	}
+	async fn recover_terminal_completion(&mut self, _: Uuid, _: &Error) -> Result<bool> {
+		if self.recovered {
+			self.calls.push("recover_terminal_completion");
+		}
+		Ok(self.recovered)
+	}
 	async fn invoke(&mut self, _outside: &mut OutsideTx, _: Uuid) -> Result<()> {
 		self.calls.push("invoke");
 		if self.failed {
@@ -153,6 +161,23 @@ async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 		))
 	));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn denied_admission_can_reconcile_already_committed_terminal_completion(mut scope: Scope) {
+	scope.denied = true;
+	scope.recovered = true;
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		scope.calls,
+		["cancel", "admit", "recover_terminal_completion"]
+	);
 }
 
 #[rstest]

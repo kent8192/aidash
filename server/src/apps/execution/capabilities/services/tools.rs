@@ -79,17 +79,16 @@ impl CoreTool {
 					aidash_domain::ForbiddenReason::LocalRunOnly,
 				));
 			}
-			return ctx
-				.store
-				.browser_sessions
-				.invoke(
-					outside,
-					ctx.run.id,
-					authority.browser_host(&ctx.store, &ctx.run),
-					self.name,
-					input,
-					key,
-				)
+			let call = ctx.store.browser_sessions.invoke(
+				outside,
+				ctx.run.id,
+				authority.browser_host(&ctx.store, &ctx.run, &ctx.scope),
+				self.name,
+				input,
+				key,
+			);
+			return authority
+				.with_lease_released(&ctx.store, &ctx.run, Box::pin(call))
 				.await
 				.map_err(Into::into);
 		}

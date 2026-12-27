@@ -235,7 +235,7 @@ impl KubeTransport for RaceKube {
 	async fn exec(&self, r: Exec) -> Execution {
 		let cmd = r.command.join(" ");
 		let payload = if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
-			json!({"protocol_version":"1.0.0","capabilities":["limits","freeze","read","terminate","v2_limits","v2_ready","node-cache"]})
+			json!({"protocol_version":"1.0.0","capabilities":["limits","freeze","read","terminate","v2_limits","v2_ready","node-cache","space-stream"]})
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["render","overlay","browser"]})
 		} else if cmd.contains("aidash-node-guard") {

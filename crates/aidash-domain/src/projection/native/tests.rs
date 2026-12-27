@@ -1739,9 +1739,10 @@ fn exposure_entry(generation: u32, name: &str) -> ContextEvent {
 		entry: crate::exposure::ExposureEntry {
 			generation,
 			tools: vec![],
-			skills: vec![],
-			withdrawn: vec![name.into()],
-			available_again: vec![],
+			skills: vec![crate::exposure::EntrySkill {
+				alias: name.into(),
+				text: format!("Skill {name}"),
+			}],
 		},
 	}
 }
@@ -1751,7 +1752,14 @@ fn exposure_messages(context: &Context) -> Vec<String> {
 		.history
 		.iter()
 		.filter_map(|message| match message {
-			NativeMessage::Exposure { entry } => Some(entry.withdrawn.join(",")),
+			NativeMessage::Exposure { entry } => Some(
+				entry
+					.skills
+					.iter()
+					.map(|skill| skill.alias.as_str())
+					.collect::<Vec<_>>()
+					.join(","),
+			),
 			_ => None,
 		})
 		.collect()
@@ -1799,9 +1807,10 @@ fn exposure_entries_render_only_for_the_current_head() {
 		entry: crate::exposure::ExposureEntry {
 			generation: 1,
 			tools: vec![],
-			skills: vec![],
-			withdrawn: vec!["x".into()],
-			available_again: vec![],
+			skills: vec![crate::exposure::EntrySkill {
+				alias: "x".into(),
+				text: "Skill x".into(),
+			}],
 		},
 	}
 	.chat();
@@ -1941,11 +1950,12 @@ fn summary_continuation_prefix_matches_grouped_history() {
 	run.push(tool("b"));
 	let through_seq = run.history[3].seq;
 	let pinned = json!({"task": {"id": "t"}});
-	let main = native_context(&run, &pinned).chat_messages(
+	let main = native_context(&run, &pinned).chat_messages_with_ttl(
 		std::iter::empty(),
 		&Default::default(),
 		false,
 		false,
+		None,
 	);
 	let continuation = summary_continuation(
 		&run,
@@ -1954,7 +1964,7 @@ fn summary_continuation_prefix_matches_grouped_history() {
 		json!({"call_ids": ["a"]}),
 		"Summarize",
 	)
-	.chat_messages(std::iter::empty(), &Default::default(), false, false);
+	.chat_messages_with_ttl(std::iter::empty(), &Default::default(), false, false, None);
 	assert_eq!(
 		&continuation[..continuation.len() - 1],
 		&main[..continuation.len() - 1]

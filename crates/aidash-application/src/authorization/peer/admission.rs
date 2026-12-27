@@ -14,7 +14,7 @@ use aidash_domain::{
 		Described, Description,
 		admission::{
 			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
-			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			Record, RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
 			ToolAskTarget,
 		},
 	},
@@ -72,6 +72,26 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	repository: &R,
 	run: &RunMetadata,
 ) -> Result<Option<Uuid>> {
+	Ok(run_record(repository, run)
+		.await?
+		.map(|record| record.grant_id))
+}
+
+/// A permanent receiver stop for this Run. A revoked or unreachable grant
+/// alone does not establish that Home instructed the receiver to stop.
+pub async fn run_cancelled<R: PeerAdmissionRecords + ?Sized>(
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<bool> {
+	Ok(run_record(repository, run)
+		.await?
+		.is_some_and(|record| record.cancelled))
+}
+
+async fn run_record<R: PeerAdmissionRecords + ?Sized>(
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<Option<Record>> {
 	let Some(record) = repository.record(run.id).await? else {
 		return Ok(None);
 	};
@@ -79,7 +99,7 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	if !record.matches_run(run, &description) {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	Ok(Some(record.grant_id))
+	Ok(Some(record))
 }
 pub fn validate_receiver(
 	deployment: &str,
@@ -362,6 +382,33 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 	scope.corpus_digest(corpus_digest);
 	scope.tool_request(super::tool_request::requested_tools(description)?);
 	Ok(agent)
+}
+
+/// Recheck the pinned receiving admission for a frozen Card only. A closed
+/// Home Task cannot be described again. The caller must still obtain the
+/// matching Home receipt before committing the private Card transaction.
+pub async fn card_replay_lease<R: PeerAdmissionRepository>(
+	repository: &R,
+	run: &RunMetadata,
+) -> Result<R::Scope> {
+	let denied = || Error::ForbiddenBecause(ForbiddenReason::NotGranted);
+	let record = repository.record(run.id).await?.ok_or_else(denied)?;
+	let description: Description = serde_json::from_value(record.description.clone())?;
+	if run.agent_id != aidash_domain::tool::conductor::ID
+		|| record.cancelled
+		|| !record.matches_run(run, &description)
+		|| record.grant_id != description.grant_id
+		|| description.source_node != run.home_node
+		|| description.target_node != format!("{}/{}", repository.node_id(), record.node)
+	{
+		return Err(denied());
+	}
+	let (mut scope, description) =
+		receiver_lease(repository, &record.node, &run.home_node, description).await?;
+	if let Err(error) = bind_receiver_worker(&mut scope, run, &description, None).await {
+		return finish(scope, Err(error)).await;
+	}
+	Ok(scope)
 }
 
 pub async fn worker_lease<R: PeerAdmissionRepository>(

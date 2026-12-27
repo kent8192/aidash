@@ -670,10 +670,7 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.collect()
 	};
 	let entries = crate::test_support::builtin_entries(node);
-	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	))
-	.unwrap();
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred).unwrap();
 	let mut default_agent = agent("agent");
 	default_agent.config["exposure"] = deferred.clone();
 	let saved = resolve(node, &default_agent, false, entries.clone());
@@ -1134,7 +1131,7 @@ async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
 	));
 	let mut config = agent_config();
 	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
-		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default()),
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
 	config.bindings.push(Binding {
 		kind: BindingKind::Source,
@@ -1297,7 +1294,7 @@ async fn explicit_member_exposure_overrides_an_eager_bundle_member() {
 	let bundle = catalog.bundle("editing", vec![patch.clone(), share.clone()]);
 	let mut config = agent_config();
 	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
-		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default()),
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
 	config.bindings.push(Binding {
 		kind: BindingKind::Bundle,
@@ -2912,7 +2909,7 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	let mut config = agent_config();
 	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
-		aidash_domain::exposure::ExposurePolicy::Deferred(Default::default()),
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
 	let mut catalog = Catalog::new();
 	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
@@ -2943,7 +2940,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
 	let mut config = agent_config();
 	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
-		ExposurePolicy::Deferred(Default::default()),
+		ExposurePolicy::Deferred,
 	));
 	let mut catalog = Catalog::new();
 	let mut aliased = Binding::tool(catalog.core("memory_read"));

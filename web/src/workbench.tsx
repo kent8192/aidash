@@ -108,11 +108,11 @@ type Draft = {
   archived: boolean;
   updated_at: string;
 };
-async function loadDraftPages(): Promise<Draft[]> {
+async function loadDraftPages(signal: AbortSignal): Promise<Draft[]> {
   const drafts: Draft[] = [];
   let path = "/api/workbench/drafts";
   for (;;) {
-    const page = await apiFetch<Draft[]>(path);
+    const page = await apiFetch<Draft[]>(path, { signal });
     drafts.push(...page);
     if (page.length < 100) return drafts;
     const last = page[page.length - 1];
@@ -509,6 +509,7 @@ export function Workbench({
   const t = text[locale];
   const [coordinator, setCoordinator] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [draftAttempt, setDraftAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -626,50 +627,41 @@ export function Workbench({
   const models = data.registry.filter((entry) => entry.kind === "model");
   const agents = data.registry.filter((entry) => entry.kind === "agent");
 
-  const reload = async () => {
+  const reload = () => {
     setLoading(true);
-    try {
-      setDrafts(await loadDraftPages());
-      setError("");
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setLoading(false);
-    }
+    setDraftAttempt((attempt) => attempt + 1);
   };
   useEffect(() => {
-    let active = true;
-    void loadDraftPages()
-      .then((value) => {
-        if (active) {
-          setDrafts(value);
-          setError("");
-        }
-      })
-      .catch((cause) => {
-        if (active) {
-          setError(String(cause));
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (mode !== "creator") {
+      // Re-enter Creator with a fresh selection, even for the same focus.
+      queueMicrotask(() => {
+        if (signal.aborted) return;
+        setDrafts([]);
+        setLoading(true);
       });
-    const timer = window.setInterval(() => {
-      void loadDraftPages()
-        .then((value) => {
-          if (active) setDrafts(value);
-        })
-        .catch((cause) => {
-          if (active) {
-            setError(String(cause));
-          }
-        });
-    }, 10000);
+      return () => controller.abort();
+    }
+    const read = async (foreground: boolean) => {
+      try {
+        const value = await loadDraftPages(signal);
+        if (signal.aborted) return;
+        setDrafts(value);
+        if (foreground) setError("");
+      } catch (cause) {
+        if (!signal.aborted) setError(String(cause));
+      } finally {
+        if (foreground && !signal.aborted) setLoading(false);
+      }
+    };
+    void read(true);
+    const timer = window.setInterval(() => void read(false), 10000);
     return () => {
-      active = false;
+      controller.abort();
       window.clearInterval(timer);
     };
-  }, []);
+  }, [mode, draftAttempt]);
   const current = useMemo(
     () =>
       drafts.find(
@@ -3310,7 +3302,7 @@ export function Workbench({
           retryLabel={t.refresh}
           retry={
             mode === "creator"
-              ? () => void reload()
+              ? reload
               : () => setInspectionAttempt((attempt) => attempt + 1)
           }
           className="shrink-0 rounded-none border-x-0 border-t-0 px-4 md:px-6"
@@ -3510,7 +3502,7 @@ export function Workbench({
             type="button"
             aria-label={t.refresh}
             title={t.refresh}
-            onClick={() => void reload()}
+            onClick={reload}
           >
             <RefreshCw aria-hidden />
           </Button>

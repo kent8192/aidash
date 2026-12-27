@@ -85,14 +85,18 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	.await
 	.expect("a touch must not block a foreign-key check")
 	.unwrap();
-	touch(
+	let (result, statements) = crate::egress_tests::statements::recorded(touch(
 		&mut *runner,
 		"scratch-a",
 		space.id,
 		later + chrono::Duration::seconds(30),
-	)
-	.await
-	.unwrap();
+	))
+	.await;
+	result.unwrap();
+	assert!(
+		(1..=2).contains(&statements.len()) && statements.iter().all(|sql| !sql.contains("INSERT")),
+		"a fresh heartbeat should need at most two reads: {statements:?}"
+	);
 	let touched = read(&mut *runner, "scratch-a", space.id)
 		.await
 		.unwrap()
@@ -1519,4 +1523,70 @@ async fn heartbeat_gateway_and_rollback_preserve_wipe_order(#[future] database: 
 		);
 	}
 	check.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn late_space_reads_refuse_a_writer_and_retry_in_participant_order(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let tenant_a = database.tenant("scratch-a").await;
+	let now = Utc::now();
+	let space = ScratchSpace {
+		is_default: false,
+		id: Uuid::from_u128(1),
+		node: NodeName::derived("scratch-a"),
+		name: "Project".into(),
+		creator: "alice".into(),
+		state: ScratchState::Active,
+		revision: 4,
+		wipe_generation: 3,
+		wipe_completed_generation: 3,
+		settings: ScratchSettings::default(),
+		members: BTreeSet::from(["bob".into()]),
+		created_at: now,
+		last_used_at: now,
+	};
+	let mut tx = database.begin_in(&tenant_a).await;
+	insert(&mut *tx, "scratch-a", &space).await.unwrap();
+	let later = ScratchSpace {
+		id: Uuid::from_u128(2),
+		name: "Other".into(),
+		..space.clone()
+	};
+	insert(&mut *tx, "scratch-a", &later).await.unwrap();
+	tx.commit().await.unwrap();
+	let mut writer = database.begin_in(&tenant_a).await;
+	load(&mut *writer, "scratch-a", space.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut probe = database.begin_in(&tenant_a).await;
+	hold_for_use(&mut *probe, "scratch-a", later.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let busy = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		hold_for_use(&mut *probe, "scratch-a", space.id),
+	)
+	.await
+	.expect("a late evidence read must not wait for the writer")
+	.expect_err("a busy space is not missing");
+	assert!(busy.has_database_code("55P03"));
+	probe.rollback().await.unwrap();
+	writer.rollback().await.unwrap();
+	let mut retry = database.begin_in(&tenant_a).await;
+	hold_for_use(&mut *retry, "scratch-a", later.id)
+		.await
+		.unwrap()
+		.unwrap();
+	let found = hold_for_use(&mut *retry, "scratch-a", space.id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(found.members, space.members);
+	assert_eq!(found.revision, space.revision);
+	retry.commit().await.unwrap();
 }

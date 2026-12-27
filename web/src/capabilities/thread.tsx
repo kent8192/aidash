@@ -408,9 +408,7 @@ export function ThreadCapabilities({
       areaIds.has(item.area_id),
   );
   const inlineIds = new Set(inlineApprovals.map((item) => item.id));
-  const agents = data.registry.filter(
-    (e) => e.kind === "agent" && e.config?.schema_version === 1,
-  );
+  const agents = data.registry.filter((e) => e.kind === "agent");
   const refresh = () =>
     Promise.all([query.refetch(), ...(area ? [session.refetch()] : [])]);
   const act = async (f: () => Promise<unknown>) => {

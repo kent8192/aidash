@@ -1,3 +1,4 @@
+import { hasPluginSkills, type AgentPluginRef } from "./agent-plugins";
 import {
   ProviderToolFields,
   providerTool,
@@ -36,9 +37,6 @@ export type Binding = {
 export type BindingConfiguration = {
   exposure?: {
     version: string;
-    metadata_bytes?: number;
-    schema_bytes?: number;
-    skill_bytes?: number;
   };
   bindings: Binding[];
   remove_default: string[];
@@ -65,6 +63,35 @@ export function hasInstructionalBinding(
     return binding.kind === "skill" && binding.exposure === "eager";
   });
 }
+export function hasSkillBinding(
+  bindings: Binding[],
+  entries: {
+    id: string;
+    version: string;
+    kind: string;
+    config: Record<string, unknown>;
+  }[],
+  node: string,
+  plugins: readonly AgentPluginRef[] = [],
+): boolean {
+  if (hasPluginSkills(plugins)) return true;
+  return bindings.some((binding) => {
+    if (binding.target.registry_deployment !== node) return false;
+    const entry = entries.find(
+      (entry) =>
+        entry.id === binding.target.id &&
+        entry.version === binding.target.version &&
+        entry.kind === binding.kind,
+    );
+    if (!entry) return false;
+    if (binding.kind === "skill") return true;
+    const source = entry.config.source as { adapter?: string } | undefined;
+    return (
+      binding.kind === "source" &&
+      ["skill_attachments", "skill_roots"].includes(source?.adapter ?? "")
+    );
+  });
+}
 /** The removable tools of `DEFAULT_TOOLS` in aidash-domain, in its order.
  * `scripts/static_checks.py registry-policies` compares the two. */
 export const defaults = [
@@ -89,6 +116,17 @@ export const defaults = [
   "duty_delete",
   "skill_asset_read",
 ];
+const legacySkillTools = ["skill_list", "skill_load", "skill_read"];
+const deferredDefaults = [
+  ...defaults.filter((name) => !legacySkillTools.includes(name)),
+  "skill_asset_read",
+];
+
+export type BindingPolicy = {
+  exposure?: { version: string };
+  agent_plugins?: AgentPluginRef[];
+};
+
 /** The Preinstalled Memory tools an Agent can remove (ADR 0241). */
 const memoryTools = ["memory_lookup", "memory_edit"];
 /** Saved Agents can name a removed tool as it was called before #1008. */
@@ -151,11 +189,13 @@ export function AgentBindings({
   node = "",
   entries = [],
   coordinator = false,
+  policy,
 }: {
   value: BindingConfiguration;
   change: (v: BindingConfiguration) => void;
   node?: string;
   coordinator?: boolean;
+  policy?: BindingPolicy;
   generated?: boolean;
   entries?: {
     id: string;
@@ -186,30 +226,20 @@ export function AgentBindings({
       : undefined) ?? `${t("unavailableEntity")} · ${binding.target.version}`;
   const bindings = value.bindings ?? [];
   const removed = removedTools(value.remove_default);
+  const deferred = policy?.exposure?.version === "deferred@1";
+  const tools = deferred ? deferredDefaults : defaults;
+  const skillTools = deferred ? ["skill_asset_read"] : legacySkillTools;
   const requiredDefaults = (selected: Binding[]) => [
-    ...(selected.some(
-      (binding) =>
-        binding.kind === "skill" ||
-        (binding.kind === "source" &&
-          entries.some(
-            (entry) =>
-              entry.id === binding.target.id &&
-              entry.version === binding.target.version &&
-              ["skill_roots", "skill_attachments"].includes(
-                String(
-                  entry.config?.source &&
-                    typeof entry.config.source === "object" &&
-                    "adapter" in entry.config.source &&
-                    entry.config.source.adapter,
-                ),
-              ),
-          )),
+    ...(hasSkillBinding(
+      selected,
+      entries.map((entry) => ({ ...entry, config: entry.config ?? {} })),
+      node,
+      policy?.agent_plugins,
     )
-      ? ["skill_asset_read"]
+      ? skillTools
       : []),
     ...(coordinator ? coordinatorDefaults : []),
   ];
-  const exposure = value.exposure;
   const required = requiredDefaults(bindings);
   const save = (next: BindingConfiguration) =>
     change({
@@ -227,71 +257,6 @@ export function AgentBindings({
     });
   return (
     <Group legend={ja ? "ツールとデータの追加" : "Added tools and data"}>
-      <details>
-        <summary>
-          {ja
-            ? "詳細設定（deferred@1）"
-            : "Advanced exposure settings (deferred@1)"}
-        </summary>
-        <Field label={ja ? "読み込み予算" : "Exposure budgets"}>
-          <NativeSelect
-            value={value.exposure?.version ?? ""}
-            onChange={(event) => {
-              const version = event.target.value;
-              change({ ...value, exposure: version ? { version } : undefined });
-            }}
-          >
-            <option value="">
-              {ja ? "登録時の既定値" : "Registration defaults"}
-            </option>
-            <option value="deferred@1">
-              {ja ? "予算を指定" : "Customize budgets"}
-            </option>
-          </NativeSelect>
-        </Field>
-        {exposure &&
-          (
-            [
-              [
-                "metadata_bytes",
-                4096,
-                512,
-                65536,
-                ja ? "メタデータ" : "Metadata",
-              ],
-              [
-                "schema_bytes",
-                16384,
-                1024,
-                262144,
-                ja ? "スキーマ" : "Schemas",
-              ],
-              ["skill_bytes", 32768, 1024, 262144, "Skill"],
-            ] as const
-          ).map(([key, initial, min, max, label]) => (
-            <Field key={key} label={label + (ja ? "（バイト）" : " (bytes)")}>
-              <Input
-                type="number"
-                min={min}
-                max={max}
-                placeholder={String(initial)}
-                value={exposure[key] ?? ""}
-                onChange={(event) =>
-                  change({
-                    ...value,
-                    exposure: {
-                      ...exposure,
-                      [key]:
-                        event.target.value === ""
-                          ? undefined
-                          : event.target.valueAsNumber,
-                    },
-                  })
-                }
-              />
-            </Field>
-          ))}
-      </details>
       <Hint>
         {ja
           ? "Registryに登録したツール、バンドル、スキル、メモリー、ソースのうち、このエージェントにだけ使わせるものを選びます。すべてのエージェントが最初から持つツールは、下の「組み込みツール」で外せます。メモリーを読むには、メモリーかソースをここで追加してください。実行には現在の権限とProviderが必要です。"
@@ -499,7 +464,7 @@ export function AgentBindings({
             : "Every Agent starts with these tools. Clear one to remove it from this Agent. thread_read and human_request are always included. Grayed-out tools are required by the current setup."}
         </Hint>
         <div className="grid min-w-0 gap-x-4 gap-y-1.5 sm:grid-cols-2">
-          {[...defaults, ...memoryTools].map((name) => (
+          {[...tools, ...memoryTools].map((name) => (
             <Check
               key={name}
               className="font-mono text-xs"

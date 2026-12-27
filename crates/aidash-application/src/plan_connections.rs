@@ -882,6 +882,14 @@ enum Unpinned {
 	Kept,
 }
 
+enum RecoverySource {
+	Uncertain {
+		generation: i64,
+		intent_version: Option<String>,
+	},
+	StoreOnly(Option<i64>),
+}
+
 enum RecoveryOutcome {
 	Clean,
 	Recovered,
@@ -2340,10 +2348,18 @@ impl Service {
 			| Some(RefreshClaimState::Dispatched { .. })
 			| Some(RefreshClaimState::Ending { .. }) => Ok(RecoveryOutcome::Clean),
 			Some(RefreshClaimState::Idle { generation }) => {
-				self.reconcile_store_only(boundary, owner, row, Some(*generation))
+				self.reconcile_store(
+					boundary,
+					owner,
+					row,
+					RecoverySource::StoreOnly(Some(*generation)),
+				)
+				.await
+			}
+			None => {
+				self.reconcile_store(boundary, owner, row, RecoverySource::StoreOnly(None))
 					.await
 			}
-			None => self.reconcile_store_only(boundary, owner, row, None).await,
 		}
 	}
 
@@ -2422,103 +2438,67 @@ impl Service {
 		if row.revision != base_revision {
 			return Ok(RecoveryOutcome::Reload);
 		}
-		let expected_revision = row.revision;
-		let (pinned_exists, intents, mut replacements) = self.scan_recovery(boundary, row).await?;
-		// Adopt a replacement only when the old pin still survives and there is
-		// an exact single matching intent/replacement pair.
-		if pinned_exists
-			&& intents.len() == 1
-			&& replacements.len() == 1
-			&& replacements[0].1.intent_version == intents[0]
-		{
-			let (version, replacement) = replacements.pop().expect("one replacement");
-			row.pinned_version = Some(version);
-			row.access_expires_at = replacement.access_expires_at;
-			row.earliest_refresh_at = replacement.earliest_refresh_at;
-			row.refresh_expires_at = replacement.refresh_expires_at;
-			row.refreshed_at = Some(replacement.refreshed_at);
-			row.revision += 1;
-			return if boundary
-				.commit_recovered(
-					self.repository.as_ref(),
-					owner,
-					expected_revision,
-					Some(generation),
-					row,
-					"plan_connection.refreshed",
-					SYSTEM_ACTOR,
-				)
-				.await?
-			{
-				Ok(RecoveryOutcome::Recovered)
-			} else {
-				Ok(RecoveryOutcome::Reload)
-			};
-		}
-		// Only a claim that expired before `mark_refresh_dispatched` committed
-		// AND has zero intent/replacement records in the Secret Store is proven
-		// undispatched and safe to return to `idle`.
-		if pinned_exists
-			&& intents.is_empty()
-			&& replacements.is_empty()
-			&& intent_version.is_none()
-		{
-			return if boundary
-				.release_undispatched_expired_claim(
-					self.repository.as_ref(),
-					owner,
-					generation,
-					expected_revision,
-				)
-				.await?
-			{
-				Ok(RecoveryOutcome::Clean)
-			} else {
-				Ok(RecoveryOutcome::Reload)
-			};
-		}
-		row.state = State::NeedsReconnection;
-		row.revision += 1;
-		let update = StateUpdate {
-			row: row.clone(),
-			event: "plan_connection.needs_reconnection",
-			actor: SYSTEM_ACTOR.to_owned(),
-		};
-		if boundary
-			.mark_refresh_uncertain(
-				self.repository.as_ref(),
-				owner,
-				None,
-				expected_revision,
-				Some(generation),
+		self.reconcile_store(
+			boundary,
+			owner,
+			row,
+			RecoverySource::Uncertain {
+				generation,
 				intent_version,
-				Some(update),
-			)
-			.await?
-		{
-			Ok(RecoveryOutcome::NeedsReconnection)
-		} else {
-			Ok(RecoveryOutcome::Reload)
-		}
+			},
+		)
+		.await
 	}
 
-	async fn reconcile_store_only(
+	async fn reconcile_store(
 		&self,
 		boundary: &mut TxBoundary<'_>,
 		owner: &Owner,
 		row: &mut PlanConnection,
-		expected_generation: Option<i64>,
+		source: RecoverySource,
 	) -> Result<RecoveryOutcome> {
 		let expected_revision = row.revision;
 		let (pinned_exists, intents, mut replacements) = self.scan_recovery(boundary, row).await?;
-		if intents.is_empty() && replacements.is_empty() && pinned_exists {
-			return Ok(RecoveryOutcome::Clean);
-		}
-		if pinned_exists
+		let clean = pinned_exists && intents.is_empty() && replacements.is_empty();
+		// Adopt a replacement only when the old pin still survives and there is
+		// an exact single matching intent/replacement pair.
+		let single_pair = pinned_exists
 			&& intents.len() == 1
 			&& replacements.len() == 1
-			&& replacements[0].1.intent_version == intents[0]
-		{
+			&& replacements[0].1.intent_version == intents[0];
+		let (expected_generation, intent_version) = match source {
+			RecoverySource::StoreOnly(expected_generation) => {
+				if clean {
+					return Ok(RecoveryOutcome::Clean);
+				}
+				(expected_generation, intents.into_iter().next())
+			}
+			RecoverySource::Uncertain {
+				generation,
+				intent_version,
+			} => {
+				// Only a claim that expired before `mark_refresh_dispatched` committed
+				// AND has zero intent/replacement records in the Secret Store is proven
+				// undispatched and safe to return to `idle`.
+				if clean && intent_version.is_none() {
+					return if boundary
+						.release_undispatched_expired_claim(
+							self.repository.as_ref(),
+							owner,
+							generation,
+							expected_revision,
+						)
+						.await?
+					{
+						Ok(RecoveryOutcome::Clean)
+					} else {
+						Ok(RecoveryOutcome::Reload)
+					};
+				}
+				(Some(generation), intent_version)
+			}
+		};
+		if single_pair {
 			let (version, replacement) = replacements.pop().expect("one replacement");
 			row.pinned_version = Some(version);
 			row.access_expires_at = replacement.access_expires_at;
@@ -2543,7 +2523,6 @@ impl Service {
 				Ok(RecoveryOutcome::Reload)
 			};
 		}
-		let intent_version = intents.into_iter().next();
 		row.state = State::NeedsReconnection;
 		row.revision += 1;
 		let update = StateUpdate {

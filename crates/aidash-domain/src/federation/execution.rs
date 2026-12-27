@@ -489,12 +489,15 @@ impl Described {
 }
 
 impl Inspection {
-	/// This fresh inspection naming the built-in Memory by the bytes `saved` pins. A
-	/// receiver serves the running release's bytes under the version earlier releases
-	/// used (ADR 0202), so a continuing Grant compares its own canonical bytes instead.
-	/// Every other difference stays, an altered built-in Memory included.
+	/// This fresh inspection naming the built-in Memory by the bytes `saved` pins
+	/// (ADR 0202) and narrowly reconciling the migration-0138 deferred exposure
+	/// upgrade (`capability_describe`/`capability_load` `1.1.0 -> 1.0.0`, retired
+	/// canonical `capability_unload@1.0.0`, and exact 0138 Agent rewrite, ADR 0272).
+	/// Every other difference stays, including any altered/revoked real tool or
+	/// tampered builtin metadata.
 	pub fn pinned_by(mut self, saved: &Self) -> Self {
 		use crate::registry::{bindings::memory_defaults::as_pinned, rules::digest};
+		self.agent = as_pinned(self.agent, &saved.agent);
 		let align = |current: &mut Entry, current_digest: &mut String, saved: &Entry| {
 			if current == saved {
 				return;
@@ -542,7 +545,213 @@ impl Inspection {
 				align(&mut current.metadata, &mut current.digest, &saved.metadata);
 			}
 		}
+		self.reconcile_exposure_0138(saved);
 		self
+	}
+
+	fn reconcile_exposure_0138(&mut self, saved: &Self) {
+		use crate::registry::{
+			bindings::{
+				AgentBindings, BindingOrigin, QualifiedRef, canonical_exposure_entry,
+				is_retired_capability_unload_pinned, retired_capability_unload_contract_digest,
+			},
+			rules::digest,
+		};
+		if self.binding_snapshot.agent != saved.binding_snapshot.agent
+			|| saved.binding_snapshot.validate().is_err()
+		{
+			return;
+		}
+		if !AgentBindings::from_stored(saved.agent.config.clone())
+			.is_ok_and(|config| config.exposure_policy().is_ok_and(|p| p.is_deferred()))
+		{
+			return;
+		}
+		let node = self.binding_snapshot.agent.registry_deployment.clone();
+		let has_active_exposure = |id: &str| {
+			self.binding_snapshot.bindings.iter().any(|binding| {
+				binding.identity.registry_deployment == node
+					&& binding.identity.id == id
+					&& binding.excluded_reason.is_none()
+			})
+		};
+		if !has_active_exposure("aidash.capability_search")
+			|| !has_active_exposure("aidash.capability_describe")
+			|| !has_active_exposure("aidash.capability_load")
+		{
+			return;
+		}
+
+		let mut changed = false;
+		for operation in ["capability_describe", "capability_load"] {
+			let Some(canon_1_1) = canonical_exposure_entry(&node, operation, "1.1.0") else {
+				continue;
+			};
+			let Some(canon_1_0) = canonical_exposure_entry(&node, operation, "1.0.0") else {
+				continue;
+			};
+			let digest_1_1 = digest(&serde_json::json!(canon_1_1));
+			let digest_1_0 = digest(&serde_json::json!(canon_1_0));
+			let id_1_1 = QualifiedRef {
+				registry_deployment: node.clone(),
+				id: format!("aidash.{operation}"),
+				version: "1.1.0".into(),
+			};
+			let id_1_0 = QualifiedRef {
+				registry_deployment: node.clone(),
+				id: format!("aidash.{operation}"),
+				version: "1.0.0".into(),
+			};
+			let (
+				Some(fresh_def_i),
+				Some(saved_def),
+				Some(fresh_bind_i),
+				Some(saved_bind),
+				Some(fresh_top_i),
+				Some(saved_top),
+			) = (
+				self.binding_snapshot
+					.definitions
+					.iter()
+					.position(|d| d.identity == id_1_1),
+				saved
+					.binding_snapshot
+					.definitions
+					.iter()
+					.find(|d| d.identity == id_1_0),
+				self.binding_snapshot
+					.bindings
+					.iter()
+					.position(|b| b.identity == id_1_1),
+				saved
+					.binding_snapshot
+					.bindings
+					.iter()
+					.find(|b| b.identity == id_1_0),
+				self.definitions
+					.iter()
+					.position(|d| d.entry == id_1_1.local()),
+				saved.definitions.iter().find(|d| d.entry == id_1_0.local()),
+			)
+			else {
+				continue;
+			};
+			let Ok(descriptor) = crate::tool::providers::core_descriptor(&node, operation) else {
+				continue;
+			};
+			let (Ok(contract_1_1), Ok(contract_1_0)) = (
+				descriptor
+					.declared_contract(id_1_1.clone())
+					.and_then(|c| c.digest()),
+				descriptor
+					.declared_contract(id_1_0.clone())
+					.and_then(|c| c.digest()),
+			) else {
+				continue;
+			};
+			let fresh_def = &self.binding_snapshot.definitions[fresh_def_i];
+			let fresh_bind = &self.binding_snapshot.bindings[fresh_bind_i];
+			let fresh_top = &self.definitions[fresh_top_i];
+			let exact_canonical = fresh_def.definition == canon_1_1
+				&& fresh_def.digest == digest_1_1
+				&& saved_def.definition == canon_1_0
+				&& saved_def.digest == digest_1_0
+				&& fresh_top.kind == "tool"
+				&& fresh_top.metadata == canon_1_1
+				&& fresh_top.digest == digest_1_1
+				&& saved_top.kind == "tool"
+				&& saved_top.metadata == canon_1_0
+				&& saved_top.digest == digest_1_0
+				&& fresh_bind.definition == canon_1_1
+				&& fresh_bind.digest == digest_1_1
+				&& saved_bind.definition == canon_1_0
+				&& saved_bind.digest == digest_1_0
+				&& fresh_bind.origin == saved_bind.origin
+				&& fresh_bind.alias == saved_bind.alias
+				&& fresh_bind.narrow == saved_bind.narrow
+				&& fresh_bind.provider_contract_digest.as_deref() == Some(contract_1_1.as_str())
+				&& saved_bind.provider_contract_digest.as_deref() == Some(contract_1_0.as_str())
+				&& fresh_bind.provider_implementation == saved_bind.provider_implementation
+				&& fresh_bind.excluded_reason == saved_bind.excluded_reason
+				&& fresh_bind.installation == saved_bind.installation;
+			if exact_canonical {
+				self.binding_snapshot.definitions[fresh_def_i] = saved_def.clone();
+				self.binding_snapshot.bindings[fresh_bind_i] = saved_bind.clone();
+				self.definitions[fresh_top_i] = saved_top.clone();
+				changed = true;
+			}
+		}
+
+		let unload_id = QualifiedRef {
+			registry_deployment: node.clone(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		};
+		let fresh_lacks_unload = !self
+			.binding_snapshot
+			.definitions
+			.iter()
+			.any(|d| d.identity.id == "aidash.capability_unload")
+			&& !self
+				.binding_snapshot
+				.bindings
+				.iter()
+				.any(|b| b.identity.id == "aidash.capability_unload")
+			&& !self
+				.definitions
+				.iter()
+				.any(|d| d.entry.id == "aidash.capability_unload");
+		if fresh_lacks_unload
+			&& let (Some(saved_def), Some(saved_bind), Some(saved_top)) = (
+				saved
+					.binding_snapshot
+					.definitions
+					.iter()
+					.find(|d| d.identity == unload_id),
+				saved
+					.binding_snapshot
+					.bindings
+					.iter()
+					.find(|b| b.identity == unload_id),
+				saved
+					.definitions
+					.iter()
+					.find(|d| d.entry == unload_id.local()),
+			) {
+			let unload_contract_digest = retired_capability_unload_contract_digest(&node);
+			let exact_unload =
+				is_retired_capability_unload_pinned(&saved_def.definition, &saved_def.digest)
+					&& saved_bind.origin == BindingOrigin::Required
+					&& saved_bind.excluded_reason.is_none()
+					&& saved_bind.installation.is_none()
+					&& is_retired_capability_unload_pinned(
+						&saved_bind.definition,
+						&saved_bind.digest,
+					) && saved_bind.digest == saved_def.digest
+					&& saved_bind.provider_contract_digest.as_deref()
+						== Some(unload_contract_digest.as_str())
+					&& saved_top.kind == "tool"
+					&& is_retired_capability_unload_pinned(&saved_top.metadata, &saved_top.digest)
+					&& saved_top.digest == saved_def.digest;
+			if exact_unload {
+				self.binding_snapshot.definitions.push(saved_def.clone());
+				self.binding_snapshot.bindings.push(saved_bind.clone());
+				self.definitions.push(saved_top.clone());
+				changed = true;
+			}
+		}
+
+		if changed {
+			self.binding_snapshot
+				.definitions
+				.sort_by(|a, b| a.identity.cmp(&b.identity));
+			self.binding_snapshot
+				.bindings
+				.sort_by(|a, b| a.identity.cmp(&b.identity));
+			self.definitions.sort_by(|a, b| {
+				(&a.entry.id, &a.entry.version).cmp(&(&b.entry.id, &b.entry.version))
+			});
+		}
 	}
 	pub fn satisfies(&self, pinned: &Self) -> bool {
 		self.task_model == pinned.task_model

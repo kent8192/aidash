@@ -89,21 +89,9 @@ fn exposure_tools_are_evaluated_and_staged_while_other_calls_follow_their_reques
 	);
 	state.activate();
 	assert_eq!(evaluate("thread_observe", json!({}), &mut state), None);
-	assert_eq!(
-		evaluate(
-			"capability_unload",
-			json!({"alias":"thread_observe"}),
-			&mut state
-		)
-		.unwrap()["status"],
-		"unloaded"
-	);
-	// The unload applies to the next request only.
-	assert_eq!(evaluate("thread_observe", json!({}), &mut state), None);
-	state.activate();
 	let (text, tools) = deferred.request(&snapshot, &state).unwrap();
-	assert!(!tools.iter().any(|tool| tool.name == "thread_observe"));
-	assert!(text.contains("thread_observe [tool]"));
+	assert!(tools.iter().any(|tool| tool.name == "thread_observe"));
+	assert!(!text.contains("thread_observe [tool]"));
 }
 
 #[test]
@@ -184,7 +172,6 @@ fn replay_uses_only_results_the_session_evaluated() {
 		json!({"role":"user","content":"start"}),
 		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("evaluated")}}}),
 		json!({"role":"tool","content":{"outcome":"simulated","fixture":{"response":{"exposure_update":update("fixture")}}}}),
-		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"evaluated"}}}}}),
 		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("again")}}}),
 	];
 	// Act
@@ -202,10 +189,33 @@ fn replay_uses_only_results_the_session_evaluated() {
 			.iter()
 			.map(|loaded| loaded.alias.as_str())
 			.collect::<Vec<_>>(),
-		["again"]
+		["evaluated", "again"]
 	);
-	assert!(state.unloaded_eager.contains("evaluated"));
 	assert!(state.pending.is_empty());
+
+	// Pre-0138 sessions that called retired `capability_unload` remain continuable:
+	// unloading a previously loaded dynamic alias removes it from `loaded`, while
+	// unloading an eager/untracked alias is a no-op; unknown variants still error.
+	let with_historical_unloads = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("evaluated")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":update("kept")}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"evaluated"}}}}}),
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"unload":{"alias":"eager_tool"}}}}}),
+	];
+	let replayed_after_unload = replayed(&with_historical_unloads).unwrap();
+	assert_eq!(
+		replayed_after_unload
+			.loaded
+			.iter()
+			.map(|loaded| loaded.alias.as_str())
+			.collect::<Vec<_>>(),
+		["kept"]
+	);
+
+	let bogus = [
+		json!({"role":"tool","content":{"outcome":EVALUATED,"result":{"exposure_update":{"bogus":{"alias":"x"}}}}}),
+	];
+	assert!(replayed(&bogus).is_err());
 }
 
 #[test]

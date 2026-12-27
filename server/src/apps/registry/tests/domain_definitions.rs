@@ -312,7 +312,7 @@ async fn definition_rules_name_their_refusal_and_store_nothing(
 	refused(
 		&registrar,
 		&definition("agent", "domain-agent-invalid", "1.0.0", budgets),
-		"deferred exposure budgets are out of range",
+		"metadata_bytes",
 	)
 	.await;
 

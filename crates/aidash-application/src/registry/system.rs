@@ -517,38 +517,58 @@ pub fn legacy_task_model_entries(
 	Ok(legacy)
 }
 
-fn legacy_exposure_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+pub fn legacy_exposure_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
 	let mut legacy = Vec::new();
 	for entry in entries(validation, node)? {
-		// Pre-#1856 deferred exposure declarations required `digest` from the model.
-		let (version, description, schema) = match entry.id.as_str() {
-			"aidash.capability_search" => (
+		// Pre-0138 (1.0.0) and ADR 0272 (1.1.0) exposure declarations required
+		// `digest` from the model on load/asset_read and described it on search/describe.
+		let versions: &[(&str, &str, Value)] = match entry.id.as_str() {
+			"aidash.capability_search" => &[(
 				"1.0.0",
 				"Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
 				entry.schema.clone(),
-			),
-			"aidash.capability_describe" => (
-				"1.0.0",
-				"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
-				entry.schema.clone(),
-			),
-			"aidash.capability_load" => (
-				"1.0.0",
-				"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
-				json!({"type":"object","required":["alias","digest"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"}},"additionalProperties":false}),
-			),
-			"aidash.skill_asset_read" => (
+			)],
+			"aidash.capability_describe" => &[
+				(
+					"1.0.0",
+					"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+					entry.schema.clone(),
+				),
+				(
+					"1.1.0",
+					"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+					entry.schema.clone(),
+				),
+			],
+			"aidash.capability_load" => &[
+				(
+					"1.0.0",
+					"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
+					json!({"type":"object","required":["alias","digest"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"}},"additionalProperties":false}),
+				),
+				(
+					"1.1.0",
+					"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+					json!({"type":"object","required":["alias","digest"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"}},"additionalProperties":false}),
+				),
+			],
+			"aidash.skill_asset_read" => &[(
 				"1.0.0",
 				"Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
 				json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
-			),
+			)],
 			_ => continue,
 		};
-		let mut old = entry.clone();
-		old.version = version.into();
-		old.description.insert("en".into(), description.into());
-		old.schema = schema;
-		legacy.push(old);
+		for (version, description, schema) in versions {
+			let mut old = entry.clone();
+			old.version = (*version).into();
+			old.description.insert("en".into(), (*description).into());
+			old.schema = schema.clone();
+			legacy.push(old);
+		}
 	}
 	Ok(legacy)
 }
