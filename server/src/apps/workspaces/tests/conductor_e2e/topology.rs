@@ -2223,14 +2223,219 @@ fn script_is_consumed(scenario: &Scenario) -> bool {
 	scenario.responses.lock().unwrap().is_empty()
 }
 
+/// Seed the pre-upgrade reduction of the actual forwarded Pass, preserving
+/// its committed anchor and all fields except the old eligibility flag.
+async fn check_pass_cache_upgrade(scenario: &Scenario, worker: &Harness, sender: Uuid) {
+	use aidash_server::cache::{
+		CachedSubnodeJournal, JournalIdentity, LatestJournalPointer,
+		SUBNODE_JOURNAL_FORMAT_VERSION as CURRENT, journal_latest_key, journal_versioned_key,
+	};
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let card = scenario.card().await;
+	let subnode: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["review"].clone()).unwrap();
+	let store = &scenario.runtime.store;
+	let mut tx =
+		aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	// orm-query-exception: project the local stream's placement and Card trace with the same database functions as the cache reader.
+	let sql = Query::select()
+		.column(Alias::new("tenant"))
+		.column(Alias::new("node"))
+		.expr(Expr::cust("COALESCE(card_thread_id, id)"))
+		.expr(Expr::cust("public.aidash_cache_placement(tenant, node)"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(subnode)))
+		.to_string(PostgresQueryBuilder);
+	let (tenant, node, card_trace, placement): (String, String, Uuid, String) =
+		sqlx::query_as(&sql).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let identity = JournalIdentity {
+		deployment: scenario.runtime.config.deployment.as_str().to_owned(),
+		tenant,
+		node,
+		card_trace,
+		placement,
+		subnode,
+	};
+	let cache = store.journal_cache();
+	let generation = cache.history_generation();
+	let latest = journal_latest_key(&identity, generation, CURRENT);
+	let head: LatestJournalPointer = cache
+		.inspect_raw(&latest)
+		.await
+		.expect("plan warmed the Pass stream");
+	let exact = journal_versioned_key(&identity, generation, CURRENT, head.sequence);
+	let mut old: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	let member = old.state.members.get_mut("b").unwrap();
+	assert_eq!(member.run, Some(sender));
+	assert!(member.returned);
+	member.returned = false;
+	old.format_version = 3;
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	cache
+		.seed_raw(
+			&journal_versioned_key(&identity, generation, 3, head.sequence),
+			&old,
+		)
+		.await;
+	let legacy_pointer = journal_latest_key(&identity, generation, 3);
+	cache
+		.seed_raw(
+			&legacy_pointer,
+			&LatestJournalPointer {
+				format_version: 3,
+				..head.clone()
+			},
+		)
+		.await;
+	// Same committed head. Reading the old exact hit would restore false.
+	scenario.card().await;
+	let rebuilt: CachedSubnodeJournal = cache.inspect_raw(&exact).await.unwrap();
+	assert!(rebuilt.state.members["b"].returned);
+	// Leave only v3 as a possible anchor. C's reply advances the stream
+	// before A returns, while B is still parked.
+	cache.safe_delete(&latest).await;
+	cache.safe_delete(&exact).await;
+	for _ in 0..80 {
+		tick(worker).await;
+		scenario.card().await;
+		let current: LatestJournalPointer = cache.inspect_raw(&latest).await.unwrap();
+		if current.sequence > head.sequence {
+			let entry: CachedSubnodeJournal = cache
+				.inspect_raw(&journal_versioned_key(
+					&identity,
+					generation,
+					CURRENT,
+					current.sequence,
+				))
+				.await
+				.unwrap();
+			assert!(entry.state.members["b"].returned);
+			assert_eq!(
+				cache
+					.inspect_raw::<LatestJournalPointer>(&legacy_pointer)
+					.await
+					.unwrap()
+					.sequence,
+				head.sequence
+			);
+			return;
+		}
+		// An intermediate poll at the old head must not warm the suffix case.
+		cache.safe_delete(&latest).await;
+		cache.safe_delete(&exact).await;
+	}
+	panic!("the forwarded Ask did not advance");
+}
+
+async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run) {
+	let store = &scenario.runtime.store;
+	let (status, child) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/tasks", sender.thread_id),
+		json!({"parent_id":sender.task_id,"title":"private-pass-child","description":"Person review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let request = loop {
+		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
+		if let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			break *request_id;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no intervention for B"
+		);
+		tick(worker).await;
+	};
+	assert_eq!(
+		scenario.card().await["task_plan"]["plan"]["entries"]["review"]["execution"],
+		"finished"
+	);
+	assert_eq!(
+		store
+			.task(&TEST_FIXTURE, sender.task_id)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Running
+	);
+	assert_eq!(
+		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_domain::TaskStatus::Open
+	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", sender.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(!prompt.contains("private-pass-child") && !prompt.contains(&id.to_string()));
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let (status, result) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer":"Continue with the existing result."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	loop {
+		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		if run.phase().is_terminal() {
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "B never finished");
+		tick(worker).await;
+	}
+	assert!(scenario.requests.lock().unwrap().iter().all(|request| {
+		let text = request["messages"].to_string();
+		participant_id(&text).as_deref() != Some("b")
+			|| (!text.contains("private-pass-child") && !text.contains(&id.to_string()))
+	}));
+}
+
 /// A Pass parks its sender until the team settles, including when it forwards
-/// another Participant's Ask. A Finished plan entry must leave no such Run waiting.
+/// another Participant's Ask. A child refusal keeps the sender alive until
+/// a person resolves the child and answers its request.
 #[rstest::rstest]
-#[case::handoff(false)]
-#[case::forwarded_ask(true)]
+#[case::handoff(false, false)]
+#[case::forwarded_ask(true, false)]
+#[case::hidden_child(true, true)]
 #[tokio::test]
 async fn a_settled_plan_ends_members_that_passed_their_work(
 	#[case] asked: bool,
+	#[case] hidden_child: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2276,16 +2481,54 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 		vec![],
 	);
 
+	let store = &scenario.runtime.store;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	// A suspended tool's receipt is not in history until it resumes. The
+	// committed cursor proves which operation parked B, including on a
+	// normal settlement that ends the Run without another worker turn.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let sender = loop {
+		let mut parked = None;
+		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+			if run.recovery.team_wait
+				&& let aidash_domain::RunState::Waiting(wait) = &run.state
+				&& let aidash_domain::WaitingState::TaskWait {
+					resume: aidash_domain::ResumeState::ToolCall(tool),
+					..
+				} = wait.as_ref()
+				&& tool
+					.response
+					.tool_calls
+					.get(tool.cursor)
+					.is_some_and(|call| call.name == "pass")
+				&& store.task(&TEST_FIXTURE, run.task_id).await.unwrap().title == "b"
+			{
+				parked = Some(run);
+				break;
+			}
+		}
+		if let Some(run) = parked {
+			break run;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"B never parked on Pass"
+		);
+		tick(&worker).await;
+	};
+	if hidden_child {
+		resolve_pass_child(&scenario, &worker, &sender).await;
+	} else if asked {
+		check_pass_cache_upgrade(&scenario, &worker, sender.id).await;
+	}
 	until_phase(&scenario, RunPhase::Completed).await;
 	let card = scenario.card().await;
 	assert_eq!(
 		card["task_plan"]["plan"]["entries"]["review"]["execution"],
 		"finished"
 	);
-	let store = &scenario.runtime.store;
-	let worker = Harness {
-		federation: scenario.runtime.clone(),
-	};
 	let mut completed = BTreeSet::new();
 	for _ in 0..50 {
 		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
@@ -2299,7 +2542,23 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 				"{task:?}"
 			);
 			if task.title == "b" {
-				assert!(root_tool_result(&run, "pass").is_some());
+				assert_eq!(run.id, sender.id);
+				if hidden_child {
+					assert_eq!(run.phase(), RunPhase::Completed);
+					assert!(root_tool_result(&run, "pass").is_some());
+				}
+				let snapshot = store.snapshot(&TEST_FIXTURE, run.thread_id).await.unwrap();
+				assert_eq!(
+					snapshot
+						.messages
+						.iter()
+						.filter(|m| m
+							.completion
+							.as_ref()
+							.is_some_and(|c| c.task_id == sender.task_id))
+						.count(),
+					1
+				);
 			}
 			completed.insert(task.title);
 		}
