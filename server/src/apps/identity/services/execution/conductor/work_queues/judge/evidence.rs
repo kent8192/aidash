@@ -386,6 +386,8 @@ pub(super) async fn prefetch(
 	c: &JudgeCandidate,
 ) -> Result<storage::FetchedFiles> {
 	let mut runs = BTreeMap::new();
+	let mut shared = Vec::new();
+	let exits = c.final_submitters();
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
@@ -512,6 +514,16 @@ pub(super) async fn assemble(
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
 			));
+		}
+		if exec.investigate {
+			super::investigation::verify(access, &f.store, &run).await?;
+			if exits.contains(name) {
+				let context = aidash_domain::provider::ModelContext::Native(
+					aidash_domain::projection::native::native_context(&run.context, &json!({})),
+				);
+				shared.push(json!({"participant":name,"run":run.id,"attempt":source.attempt,
+                    "context":aidash_application::ports::execution::investigation::conversation(&context)}));
+			}
 		}
 		let commands: Vec<_> = exec
 			.evidence_requirements()
@@ -940,6 +952,16 @@ pub(super) async fn assemble(
 		let task = goals::task(&mut **access.tx, c.item_task_id, false).await?;
 		let revision = goals::detail(&mut **access.tx, &task).await?.revision();
 		data["goal_scope"] = super::item_goal_scope(queue, spec, goal, revision)?;
+	}
+	if exec.investigate {
+		data["transcript"]["shared"] = Value::Array(shared);
+		data["journal_sources"] = Value::Array(
+			runs.iter()
+				.map(
+					|(name, run)| json!({"participant":name,"run":run.id,"journal_head":run.context.journal.head}),
+				)
+				.collect(),
+		);
 	}
 	let fingerprint = digest(&json!([
 		by_content(&data),

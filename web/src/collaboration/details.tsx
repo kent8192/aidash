@@ -1,3 +1,4 @@
+import { JudgmentDetails } from "../judgment-activity";
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { ExternalAgentHistory } from "./external-agent-history";
@@ -1150,6 +1151,7 @@ function RunPanel({
           }
         />
       )}
+      <JudgmentDetails activity={run.context?.judgment_run} />
       <ProviderToolActivity
         context={run.context}
         journal={query.data?.pages.flatMap(

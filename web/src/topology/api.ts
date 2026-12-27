@@ -7,6 +7,7 @@ import {
 } from "../generated/aidash";
 import type {
   InterventionSummary,
+  JudgmentActivity,
   RegistryCreateResult,
   Task,
   RequestSaveTopology,
@@ -58,6 +59,7 @@ export type QueueItemParticipant = {
   wait_reason?: string | null;
 };
 export type QueueItemHistoryEntry = {
+  judgment_run?: JudgmentActivity | null;
   seq: number;
   operation: string;
   from?: string | null;

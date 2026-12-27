@@ -375,6 +375,9 @@ pub enum Change {
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
+		/// Missing on historic events. Replaying a dispatch must preserve its policy.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		investigate: bool,
 		queue: String,
 		item: String,
 		task: Uuid,

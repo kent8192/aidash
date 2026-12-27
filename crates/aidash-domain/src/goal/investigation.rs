@@ -17,6 +17,7 @@ pub enum Policy {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "JudgmentLimits")]
 pub struct Limits {
 	pub dispatches: u32,
 	pub active_seconds: u32,
@@ -33,6 +34,7 @@ impl Default for Limits {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
+#[schemars(rename = "JudgmentSettings")]
 pub struct Settings {
 	pub defaults: Limits,
 	pub ceilings: Limits,
@@ -125,7 +127,52 @@ pub struct Investigation {
 	pub incomplete: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct JudgmentActivity {
+	pub id: Uuid,
+	pub dispatches: u32,
+	pub active_ms: u64,
+	pub costs: Vec<Option<i64>>,
+	pub tools: Vec<JudgmentToolActivity>,
+	pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct JudgmentToolActivity {
+	pub turn: u32,
+	pub operation: String,
+	pub source_run: Option<Uuid>,
+	pub target: Option<Uuid>,
+	pub denied: bool,
+}
+
 impl Investigation {
+	pub fn activity(&self) -> JudgmentActivity {
+		JudgmentActivity {
+			id: self.id,
+			dispatches: self.spent,
+			active_ms: self.active_ms,
+			costs: self
+				.attempts
+				.iter()
+				.filter(|a| a.outcome != Outcome::NotSent)
+				.map(|a| a.cost_nanocredits)
+				.collect(),
+			tools: self
+				.observations
+				.iter()
+				.map(|o| JudgmentToolActivity {
+					turn: o.turn,
+					operation: o.operation.clone(),
+					source_run: o.source_run,
+					target: o.target,
+					denied: o.result.get("refused").is_some(),
+				})
+				.collect(),
+			incomplete: self.incomplete,
+		}
+	}
+
 	pub fn new(id: Uuid, fingerprint: String, allowance: Limits) -> Self {
 		Self {
 			id,

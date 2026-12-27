@@ -792,7 +792,7 @@ impl Context {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct InspectionContext<'a> {
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub judgment_run: Option<Value>,
+	pub judgment_run: Option<crate::goal::investigation::JudgmentActivity>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<&'a crate::registry::bindings::BindingSnapshot>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -823,7 +823,14 @@ pub struct InspectionContext<'a> {
 impl Context {
 	pub fn inspection(&self) -> InspectionContext<'_> {
 		InspectionContext {
-			judgment_run: self.investigation.as_deref().map(|i| i.report()),
+			judgment_run: self.investigation.as_deref().map(|i| {
+				let mut activity = i.activity();
+				// Inspection is Run-scoped. Drive references need separate source authority.
+				for tool in &mut activity.tools {
+					tool.target = None;
+				}
+				activity
+			}),
 			binding_snapshot: self.binding_snapshot.as_deref(),
 			execution_summary: self.execution_summary.as_deref(),
 			run_message_summary: &self.run_message_summary,

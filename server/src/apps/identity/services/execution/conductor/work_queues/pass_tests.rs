@@ -179,6 +179,7 @@ pub(crate) async fn dispatched_item(
 				queue: "pages".into(),
 				item: item.clone(),
 				task,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},
@@ -350,6 +351,7 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		queue: "pages".into(),
 		item: item.clone(),
 		task,
+		investigate: false,
 		budget_refused: false,
 		thread: None,
 	};
@@ -555,6 +557,7 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 				queue: "pages".into(),
 				item: (*item).into(),
 				task: *task,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			}),

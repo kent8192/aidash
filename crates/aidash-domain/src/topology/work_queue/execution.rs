@@ -333,6 +333,8 @@ impl PreservedOrigins {
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub investigate: bool,
 	/// References are scoped to this execution, including when a notice batches results.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
@@ -576,6 +578,7 @@ impl ItemExecution {
 
 	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
+			investigate: false,
 			held_image_reader: None,
 			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),
@@ -915,6 +918,7 @@ impl ItemExecution {
 			_ => reason,
 		};
 		self.history.push(QueueEvent {
+			judgment_run: None,
 			seq: self.next_seq,
 			operation,
 			from,

@@ -10,7 +10,11 @@ import {
   tenantGoalJudgeModel,
   tenantGoalJudgeModelUpdate,
 } from "./generated/aidash";
-import type { TenantExecutionSettings } from "./generated/models";
+import type {
+  JudgmentLimits,
+  JudgmentSettings,
+  TenantExecutionSettings,
+} from "./generated/models";
 import { Alert, Hint, Loading } from "./components/patterns";
 import { ApiError } from "./transport";
 import { Field, Panel, useI18n } from "./ui";
@@ -20,6 +24,7 @@ import {
   TASK_POD_RESOURCE_FIELDS,
   effectiveTaskPodField,
   parseTaskPodForm,
+  judgmentSettings,
   type TaskPodRawInput,
   type TaskPodStateSnapshot,
 } from "./execution-settings-model";
@@ -384,7 +389,7 @@ function GoalJudgeSettings({
     );
   return (
     <form
-      key={model ? `${model.id}@${model.version}` : "default"}
+      key={JSON.stringify(settings.data)}
       className="mt-4 grid gap-3 border-t border-border pt-4"
       onSubmit={(event) => {
         event.preventDefault();
@@ -400,9 +405,19 @@ function GoalJudgeSettings({
           );
           return;
         }
+        const investigation = judgmentSettings(values);
+        if (!investigation) {
+          setError(
+            ja
+              ? "タスク ID、対象の重複、正の整数とテナント上限を確認してください。"
+              : "Check Task IDs, duplicate overrides and positive integer allowances within the Tenant ceilings.",
+          );
+          return;
+        }
         setBusy(true);
         setError("");
         void tenantGoalJudgeModelUpdate(path, {
+          investigation,
           model: id && version ? { id, version } : null,
         })
           .then(() => settings.refetch())
@@ -414,8 +429,8 @@ function GoalJudgeSettings({
     >
       <Hint>
         {ja
-          ? "未設定の場合、タスクを実行する Agent と同じモデルで判定します。"
-          : "Leaving both fields empty uses the working Agent’s model for Goal judgments."}
+          ? "未設定の場合は実行 Agent または唯一の最終提出者のモデルを使用します。最終提出者が複数の場合はキューを作成した Conductor のモデルを使用します。"
+          : "Leave both fields empty to use the worker’s or sole submitter’s model. With multiple submitters the queue creator’s model applies."}
       </Hint>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label={ja ? "ゴール判定モデル ID" : "Goal judge model ID"}>
@@ -435,6 +450,11 @@ function GoalJudgeSettings({
           />
         </Field>
       </div>
+      <AllowanceFields
+        policy={settings.data.investigation}
+        readOnly={!canUpdate}
+        ja={ja}
+      />
       {error && <Alert>{error}</Alert>}
       {canUpdate && (
         <Button className="justify-self-end" disabled={busy}>
@@ -442,5 +462,133 @@ function GoalJudgeSettings({
         </Button>
       )}
     </form>
+  );
+}
+
+function AllowanceFields({
+  policy,
+  readOnly,
+  ja,
+}: {
+  policy?: JudgmentSettings | null;
+  readOnly: boolean;
+  ja: boolean;
+}) {
+  const defaults = policy?.defaults ?? { dispatches: 40, active_seconds: 900 };
+  const [rows, setRows] = useState(() => [
+    ...Object.entries(policy?.tasks ?? {}).map(([task, value]) => ({
+      task,
+      queue: "",
+      value,
+      key: task,
+    })),
+    ...Object.entries(policy?.queues ?? {}).flatMap(([task, queues]) =>
+      Object.entries(queues).map(([queue, value]) => ({
+        task,
+        queue,
+        value,
+        key: task + "/" + queue,
+      })),
+    ),
+  ]);
+  function fields(name: string, limits: JudgmentLimits) {
+    return (
+      <div className="grid gap-2 sm:grid-cols-2">
+        <Field label={ja ? "モデル呼び出し回数" : "Model dispatches"}>
+          <Input
+            type="number"
+            min={1}
+            required
+            readOnly={readOnly}
+            name={name + "_dispatches"}
+            defaultValue={limits.dispatches}
+          />
+        </Field>
+        <Field label={ja ? "稼働時間（秒）" : "Active time (seconds)"}>
+          <Input
+            type="number"
+            min={1}
+            required
+            readOnly={readOnly}
+            name={name + "_active_seconds"}
+            defaultValue={limits.active_seconds}
+          />
+        </Field>
+      </div>
+    );
+  }
+  return (
+    <fieldset className="grid gap-3">
+      <legend>
+        {ja ? "判定ごとの既定値" : "Default allowance per judgment"}
+      </legend>
+      {fields("defaults", defaults)}
+      <p>
+        {ja
+          ? "人による延長を含むテナント上限"
+          : "Tenant ceilings including human extensions"}
+      </p>
+      {fields("ceilings", policy?.ceilings ?? defaults)}
+      {rows.map((row) => (
+        <fieldset key={row.key} className="grid gap-2 rounded border p-2">
+          <Field
+            label={
+              ja
+                ? "タスク ID（キューの場合はルートタスク）"
+                : "Task ID (root Task for a queue)"
+            }
+          >
+            <Input
+              required
+              name="scope_task"
+              readOnly={readOnly}
+              defaultValue={row.task}
+            />
+          </Field>
+          <Field
+            label={
+              ja
+                ? "キュー名（タスク単位の場合は空欄）"
+                : "Queue name (leave blank for a Task)"
+            }
+          >
+            <Input
+              name="scope_queue"
+              readOnly={readOnly}
+              defaultValue={row.queue}
+            />
+          </Field>
+          {fields("scope", row.value)}
+          {!readOnly && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setRows(rows.filter((r) => r.key !== row.key))}
+            >
+              {ja ? "削除" : "Remove"}
+            </Button>
+          )}
+        </fieldset>
+      ))}
+      {!readOnly && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() =>
+            setRows([
+              ...rows,
+              {
+                task: "",
+                queue: "",
+                value: defaults,
+                key: crypto.randomUUID(),
+              },
+            ])
+          }
+        >
+          {ja ? "タスクまたはキューの設定を追加" : "Add Task or queue override"}
+        </Button>
+      )}
+    </fieldset>
   );
 }

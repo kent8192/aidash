@@ -189,3 +189,32 @@ test("Deployment bounds disallow Tenant enable when disabled and enforce numeric
     { ok: false, error: "taskPodAdaptiveRequiredByDeployment" },
   );
 });
+
+test("Judgment limits preserve distinct Task and queue scopes within the Tenant ceiling", async () => {
+  const { judgmentSettings } = await import(
+    "../src/execution-settings-model.ts"
+  );
+  const id = "12345678-1234-4321-abcd-123456789012";
+  const form = new FormData();
+  for (const [key, value] of Object.entries({
+    defaults_dispatches: 40,
+    defaults_active_seconds: 900,
+    ceilings_dispatches: 45,
+    ceilings_active_seconds: 900,
+  }))
+    form.set(key, String(value));
+  for (const queue of ["", "review"]) {
+    form.append("scope_task", id);
+    form.append("scope_queue", queue);
+    form.append("scope_dispatches", queue ? "45" : "24");
+    form.append("scope_active_seconds", "600");
+  }
+  const result = judgmentSettings(form);
+  assert.equal(result.tasks[id].dispatches, 24);
+  assert.equal(result.queues[id].review.dispatches, 45);
+  form.set("ceilings_dispatches", "44");
+  assert.equal(judgmentSettings(form), null);
+  form.set("ceilings_dispatches", "45");
+  form.set("defaults_active_seconds", "0");
+  assert.equal(judgmentSettings(form), null);
+});

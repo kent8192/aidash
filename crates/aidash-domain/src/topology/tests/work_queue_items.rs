@@ -1308,6 +1308,7 @@ fn only_current_routed_answers_follow_the_result_across_restart() {
 			(method, "reviewer", "reader"),
 		] {
 			history.push(QueueEvent {
+				judgment_run: None,
 				seq: history.len() as u64 + 1,
 				operation: operation.into(),
 				from: Some(from.into()),

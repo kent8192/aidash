@@ -298,6 +298,7 @@ impl State {
 				}
 			}
 			ItemDispatched {
+				investigate,
 				item,
 				task,
 				budget_refused,
@@ -363,6 +364,10 @@ impl State {
 					exec.last_error = None;
 				}
 				start_attempt(q, item, pin);
+				q.executions
+					.get_mut(item)
+					.ok_or(Refusal::UnknownItem)?
+					.investigate = *investigate;
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Readmitted {

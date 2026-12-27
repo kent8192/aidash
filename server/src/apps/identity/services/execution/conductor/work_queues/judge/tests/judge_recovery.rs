@@ -2697,6 +2697,7 @@ async fn seed_sibling_card_ready_for_judgment(
 				queue: "pages".into(),
 				item: "p1".into(),
 				task: t1.id,
+				investigate: false,
 				budget_refused: false,
 				thread: None,
 			},
@@ -4315,4 +4316,127 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	assert!(used.is_paid && used.applied && !used.failed);
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
+}
+
+struct InvestigatingJudge(AtomicUsize);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::ModelProvider for InvestigatingJudge {
+	async fn infer(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		_: &dyn aidash_application::ports::InferenceProgressSink,
+	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
+		let n = self.0.fetch_add(1, Ordering::SeqCst);
+		assert!(request.tools.iter().any(|t| t.name == "journal_read"));
+		assert!(!request.tools.iter().any(|t| t.name == "file_write"));
+		let ModelContext::Native(context) = request.context else {
+			panic!("expected quoted native context")
+		};
+		let packet: Value = serde_json::from_str(&context.volatile).unwrap();
+		let progress = &packet["investigation"];
+		assert_eq!(progress["remaining_dispatches"], 40 - n);
+		let mut reply = model_text_response(r#"{"verdict":"met","reason":"criteria_satisfied"}"#);
+		if n == 0 {
+			reply.tool_calls.push(aidash_domain::provider::ToolCall {
+				id: "out-of-scope".into(),
+				name: "journal_read".into(),
+				arguments: json!({"run":Uuid::nil(),"from":1,"through":1}),
+			});
+		} else {
+			assert_eq!(n, 1);
+			assert_eq!(progress["turn"], 1);
+			assert!(progress["observations"][0]["result"]["refused"].is_string());
+		}
+		reply.reported.cost = Some(aidash_domain::provider::usage::ProviderCost {
+			nanocredits: 17,
+			upstream_nanocredits: None,
+		});
+		Ok(reply)
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair_with_policy(
+		&database,
+		Some("Verify the synthetic result."),
+		vec![],
+		true,
+	)
+	.await;
+	insert_conductor_stint(access.tx.native_mut(), creator).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	assert!(candidate.exec.investigate);
+	access.finish(Ok(())).await.unwrap();
+	cancel_task_for_test(&fed.store, &scope, second_task).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	let stub = Arc::new(InvestigatingJudge(AtomicUsize::new(0)));
+	rooted(async |outside| {
+		let snapshot = evidence::collect(outside, &fed, &scope, &candidate, false).await?;
+		let initial = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
+			.await?
+			.unwrap();
+		let step = judge_step(
+			outside,
+			&fed,
+			&scope,
+			&candidate,
+			&snapshot,
+			false,
+			&|_| Ok(stub.clone()),
+			0,
+			Some(initial),
+		)
+		.await?;
+		assert!(step.is_none());
+		let saved = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
+			.await?
+			.unwrap();
+		assert_eq!(saved.state.observations.len(), 1);
+		assert_eq!(saved.state.spent, 1);
+		Ok::<_, Error>(())
+	})
+	.await
+	.unwrap();
+	assert!(only_request(&fed.store, &scope, first).await.is_none());
+	let restarted = Federation::fixture(fed.store.clone());
+	for _ in 0..2 {
+		rooted(async |outside| {
+			drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		})
+		.await
+		.unwrap();
+	}
+	assert_eq!(stub.0.load(Ordering::SeqCst), 2);
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let attempts = durable_judge_attempts(&mut *tx, &candidate, creator)
+		.await
+		.unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_ne!(attempts[0].attempt_id, attempts[1].attempt_id);
+	let saved = candidate.checkpoint(&mut *tx).await.unwrap().unwrap();
+	assert_eq!(saved.state.activity().costs, vec![Some(17), Some(17)]);
+	assert_eq!(saved.state.observations.len(), 1);
+	tx.rollback().await.unwrap();
+	let request = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(request.is_paid && request.applied && !request.failed);
 }

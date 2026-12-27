@@ -1166,6 +1166,7 @@ mod tests {
 			("deliver", "", "collector", None),
 		] {
 			exec.history.push(QueueEvent {
+				judgment_run: None,
 				seq: exec.history.len() as u64 + 1,
 				operation: operation.into(),
 				from: Some(from.into()),
