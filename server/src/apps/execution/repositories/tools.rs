@@ -586,11 +586,7 @@ impl ToolOperations for Operations {
 		} else {
 			None
 		};
-		let (record, delivered) = self
-			.0
-			.home
-			.read_tool_attachment(outside, id)
-			.await?;
+		let (record, delivered) = self.0.home.read_tool_attachment(outside, id).await?;
 		let mut metadata = record["attachment"].clone();
 		if !model_input {
 			// A confirmed Task result can refer to the original message,

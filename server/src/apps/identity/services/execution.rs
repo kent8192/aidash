@@ -1324,14 +1324,11 @@ impl WorkerAuthority {
 		task: Uuid,
 	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
 		let mut phase = self.phase(outside).await?;
-		let target = crate::apps::workspaces::repositories::goals::judgment_target(
-			&mut **phase.tx,
-			task,
-		)
-		.await;
+		let target =
+			crate::apps::workspaces::repositories::goals::judgment_target(&mut **phase.tx, task)
+				.await;
 		phase.finish(target).await
 	}
-
 
 	pub(crate) async fn conductor_context(
 		&self,
@@ -1467,7 +1464,6 @@ impl WorkerAuthority {
 			.map_err(authority_gone_after_effect)?;
 		call.end(result).await
 	}
-
 
 	pub(crate) async fn thread_search(
 		&self,
@@ -7487,8 +7483,13 @@ impl WorkerAuthority {
 			if !home.local() {
 				// The Home checks its Grant, but only the receiver can verify the
 				// Pod that supplied these files after the Runner wait.
-				pods::recheck_attachment_space(store, call.access_mut()?, &run.metadata(), &staged.pod)
-					.await?;
+				pods::recheck_attachment_space(
+					store,
+					call.access_mut()?,
+					&run.metadata(),
+					&staged.pod,
+				)
+				.await?;
 				let tenant = call.identity().tenant.clone();
 				return Ok(Attached::ForHome { tenant, staged });
 			}
@@ -7609,11 +7610,18 @@ impl StagedAttachments {
 				crate::apps::workspaces::models::ChannelAttachment::stage_completion(
 					&mut **access.tx,
 					crate::apps::workspaces::models::channel_attachments::CompletionAttachment {
-						id: attachment.id, thread: run.thread_id, sender: &sender, message,
-						filename: &attachment.filename, media_type: &attachment.media_type,
-						digest, size: attachment.size, object,
-					}
-				).await?;
+						id: attachment.id,
+						thread: run.thread_id,
+						sender: &sender,
+						message,
+						filename: &attachment.filename,
+						media_type: &attachment.media_type,
+						digest,
+						size: attachment.size,
+						object,
+					},
+				)
+				.await?;
 				lineage::outputs::record_attached_in(
 					&mut **access.tx,
 					&tenant,
