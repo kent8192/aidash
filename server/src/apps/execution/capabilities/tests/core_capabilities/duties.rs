@@ -1796,6 +1796,7 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	let mut waited = false;
 	let mut child = None;
+	let mut first_wait = None;
 	let mut resolved_after_submits = None;
 	let finished = loop {
 		harness.worker_once().await.unwrap();
@@ -1854,6 +1855,22 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 					.is_none_or(|details| details.task_id != task)
 			}));
 			let submits = runner.calls_to("/v3/tasks/:task/commands/submit").count();
+			if let Some((prior, count)) = first_wait {
+				assert_ne!(prior, *request_id);
+				assert_eq!(count, submits);
+			} else {
+				first_wait = Some((*request_id, submits));
+				let (status, result) = request(
+					&c.app,
+					&c.token,
+					"POST",
+					&format!("/api/human-requests/{request_id}/answer"),
+					json!({"answer":"Check again"}),
+				)
+				.await;
+				assert_eq!(status, 200, "{result}");
+				continue;
+			}
 			let (status, result) = request(
 				&c.app,
 				&c.token,
