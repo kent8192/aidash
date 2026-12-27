@@ -556,7 +556,10 @@ async fn concurrent_promotions_replay_only_the_same_active_episode(
 	assert!(!winner.reused);
 	let pid: i32 = crate::database::native::query_scalar(
 		&Query::select()
-			.expr(SimpleExpr::FunctionCall("pg_backend_pid".into_iden(), vec![]))
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut *tx)

@@ -2203,6 +2203,11 @@ impl<'a> Executor<'a> {
 				draft.harness_failure = Some(reason.clone());
 				draft.outcome_reason = Some(reason.clone());
 			}
+			// A lost acknowledgement can leave the original answer only in
+			// the checkpoint. Adopt it before replacing the pending state.
+			if task.status == TaskStatus::Completed && run.context.final_completion.is_some() {
+				record_final_turn(run)?;
+			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2308,6 +2313,51 @@ impl<'a> Executor<'a> {
 			.await?;
 		}
 		if run.control == RunControl::Cancelled {
+			// Scoped revocation has already been handled before admission.
+			// Replay only the exact fenced publication, never another model turn.
+			if let Ok(tool) = run.state.tool()
+				&& tool.finalizing
+				&& let Some(completion) = run.context.final_completion.clone()
+			{
+				let abandon = tool
+					.abandoning
+					.iter()
+					.map(|task| task.id)
+					.collect::<Vec<_>>();
+				match home
+					.complete(&run.completion_key(), &completion, &abandon)
+					.await
+				{
+					Ok(message) => {
+						let failed = message.failed();
+						record_final_turn(run)?;
+						run.context.final_completion = Some(Box::new(message));
+						run.context.goal_transcript = None;
+						run.state = if failed {
+							RunState::Failed(TerminalState {})
+						} else {
+							RunState::Completed(TerminalState {})
+						};
+						run.end_from_completion(None);
+						return store
+							.save_run(
+								run,
+								token,
+								if failed {
+									RunEventKind::Failed
+								} else {
+									RunEventKind::Completed
+								},
+							)
+							.await;
+					}
+					Err(Error::Settling) => return Ok(()),
+					// A definitive rejection leaves no accepted outcome to preserve.
+					Err(Error::UnresolvedChildren | Error::ConductorWaitDenied(_)) => {}
+					Err(error) => return Err(error),
+				}
+			}
+
 			self.environment
 				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 				.await?;
@@ -4313,6 +4363,7 @@ impl<'a> Executor<'a> {
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
+							record_final_turn(run)?;
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
@@ -6613,6 +6664,7 @@ fn record_model_turn(
 	calls: &[aidash_domain::provider::ToolCall],
 ) -> Result<()> {
 	let pending = answering(run)?;
+	let finalizing = pending.finalizing;
 	let provider_activity = pending.response.provider_activity.clone();
 	let reasoning = pending.response.reasoning.clone();
 	let epoch = pending.response_epoch;
@@ -6620,9 +6672,30 @@ fn record_model_turn(
 		|entry| matches!(entry.event, ContextEvent::Assistant { epoch: recorded, .. } if recorded == epoch),
 	);
 	if let Some(index) = recorded {
-		// A Provider turn opened before the citation gate holds no text; add
-		// the text the gate kept. Its journal entry stays textless, as journal
-		// entries of superseded repair diagnostics keep their originals.
+		// An activity-only entry can already be durable. Give the adopted
+		// answer its own sequence without copying activity or reasoning.
+		// On recovery rposition finds that answer, never the earlier opening.
+		if (finalizing || run.context.final_completion.is_some())
+			&& calls.is_empty()
+			&& !text.is_empty()
+			&& matches!(&run.context.history[index].event,
+				ContextEvent::Assistant { text, calls, provider_activity, .. }
+					if text.is_empty() && calls.is_empty() && !provider_activity.is_empty())
+		{
+			let answer = ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch,
+				text: text.to_owned(),
+				calls: vec![],
+				reasoning: None,
+			};
+			let growth = context::tool_event_growth(&run.context, &answer);
+			run.context.push(answer);
+			let pending = answering(run)?;
+			pending.request_tokens = pending.request_tokens.saturating_add(growth);
+			return Ok(());
+		}
+		// Non-final turns keep the original activity in the Journal.
 		if text.is_empty() {
 			return Ok(());
 		}

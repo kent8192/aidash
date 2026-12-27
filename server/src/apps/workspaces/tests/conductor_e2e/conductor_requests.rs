@@ -1954,7 +1954,11 @@ async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
 	let result = refusal.nothing_ran();
 	let reason = result.explanation().unwrap();
 	assert_eq!(reason.code().as_str(), "plan_wait_missing_progress_owner");
-	assert!(reason.quotes()[0].text().contains("Awaited work cannot move"));
+	assert!(
+		reason.quotes()[0]
+			.text()
+			.contains("Awaited work cannot move")
+	);
 	assert!(!refusal.words().contains("Open Conductor Requests"));
 }
 

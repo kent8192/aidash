@@ -558,7 +558,23 @@ async fn check(
 				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+					// A pinned Model is a dependency of the named Agent. A
+					// caller-selected Model still requires the caller's own approval.
+					let consumer = entry
+						.as_ref()
+						.filter(|_| pinned.is_some())
+						.map(EntityRef::from);
+					let resolved: Result<_> =
+						aidash_application::authorization::catalog::resolve_for(
+							&mut crate::bootstrap::catalog_scope(access),
+							&model_ref,
+							"model",
+							"registry.read",
+							consumer.as_slice(),
+						)
+						.await
+						.map_err(Into::into);
+					match resolved {
 						Ok(entry) if pinned.is_none() => {
 							let reference = EntityRef::from(&entry);
 							*model = Some(format_reference(&reference));

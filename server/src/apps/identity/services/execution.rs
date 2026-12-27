@@ -755,6 +755,33 @@ pub async fn delegate_with_model(
 	}
 }
 
+/// Called under the assignment Task lock. The receiver may already be
+/// queued even when its activation acknowledgement never reached Home.
+pub(crate) async fn select_generation_model(
+	access: &mut Access,
+	task: &aidash_domain::Task,
+	model: &aidash_domain::TaskModel,
+) -> Result<()> {
+	use aidash_application::ports::authorization::commands::effects::TaskModelSelection;
+	if crate::apps::identity::repositories::remote_grants::has_execution_for_revision(
+		&mut **access.tx,
+		task.id,
+		task.revision,
+	)
+	.await?
+	{
+		return Err(Error::Conflict(
+			"Remote execution pins the Task Model".into(),
+		));
+	}
+	set_task_model(
+		access,
+		task.id,
+		Some(&TaskModelSelection::Inherited(model.clone())),
+	)
+	.await
+}
+
 pub(crate) async fn set_task_model(
 	access: &mut Access,
 	task: Uuid,

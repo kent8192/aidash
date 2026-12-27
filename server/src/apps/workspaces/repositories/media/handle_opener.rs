@@ -150,6 +150,52 @@ impl StoreMediaOpener {
 		file.map_err(|refusal| aidash_application::Error::from(refusal).into())
 	}
 
+	async fn spool_remote(
+		&self,
+		handle: &MediaHandle,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<OpenedMedia> {
+		let MediaSource::RemoteAttachment { selection } = &handle.source else {
+			unreachable!()
+		};
+		let home = self
+			.home
+			.as_ref()
+			.ok_or_else(|| Error::Internal("remote attachment requires a Run Home".into()))?;
+		if selection.expected_digest != handle.sha256 {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let mut spool = self
+			.spool_file(handle, "remote_attachment_verify", reservation)
+			.await?;
+		let mut writer = tokio::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(spool.path())
+			.await
+			.map_err(|e| spool.map_io_error(e))?;
+		home.write_thread_attachment(
+			selection.attachment_id,
+			selection.message_id,
+			&selection.expected_digest,
+			Some((&handle.media_type, handle.size_bytes)),
+			&mut writer,
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("attachment unavailable".into()))?;
+		writer.flush().await.map_err(|e| spool.map_io_error(e))?;
+		drop(writer);
+		spool.set_written_bytes(handle.size_bytes);
+		let file = tokio::fs::File::open(spool.path())
+			.await
+			.map_err(|e| spool.map_io_error(e))?;
+		Ok(OpenedMedia {
+			reader: Box::pin(file),
+			size_bytes: handle.size_bytes,
+			sha256: handle.sha256.clone(),
+			_guard: Some(Box::new(spool)),
+		})
+	}
 	async fn spool_and_verify(
 		&self,
 		handle: &MediaHandle,
@@ -278,25 +324,8 @@ impl StoreMediaOpener {
 			MediaSource::ScratchSpace { .. } => {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
 			}
-			MediaSource::RemoteAttachment { selection } => {
-				let home = self.home.as_ref().ok_or(Error::Internal(
-					"a remote attachment handle was opened without a Run Home".into(),
-				))?;
-				let Some((_filename, fetched_media_type, bytes)) = home
-					.thread_attachment(
-						selection.attachment_id,
-						selection.message_id,
-						&selection.expected_digest,
-					)
-					.await?
-				else {
-					return Err(Error::NotFound("attachment unavailable".into()));
-				};
-				if fetched_media_type != handle.media_type {
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-				}
-				aidash_domain::provider::validate_media_header(&handle.media_type, &bytes)?;
-				Ok(Box::pin(std::io::Cursor::new(bytes)))
+			MediaSource::RemoteAttachment { .. } => {
+				unreachable!("remote attachments stream directly into the reserved spool")
 			}
 		}
 	}
@@ -791,6 +820,12 @@ impl StoreMediaOpener {
 		if let MediaSource::ScratchSpace { scratch_path } = &handle.source {
 			return self
 				.spool_scratch_and_verify(handle, scratch_path, reservation)
+				.await
+				.map_err(Into::into);
+		}
+		if matches!(&handle.source, MediaSource::RemoteAttachment { .. }) {
+			return self
+				.spool_remote(handle, reservation)
 				.await
 				.map_err(Into::into);
 		}
