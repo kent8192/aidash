@@ -32,7 +32,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::subnodes::{
-			Creation, Management, binding_authority, usable_tool_bindings,
+			BindingUser, Creation, Management, binding_authority, usable_tool_bindings,
 		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
@@ -657,7 +657,14 @@ async fn check(
 							"Choose an Agent whose bindings can be limited by a Subnode.",
 						);
 					}
-					let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+					let node = store.deployment.node(access.catalog_node().await?);
+					let usable = usable_tool_bindings(
+						access,
+						&snapshot,
+						&config,
+						BindingUser::Participant(&node),
+					)
+					.await?;
 					let mut granted = binding_authority(&usable, &config)?;
 					granted
 						.tools
@@ -1246,9 +1253,8 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
-		// As for task_assign, pin the requester-visible Catalog before the
-		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(lease, &Default::default()).await?;
+		// The nested transaction admits each Participant under its own restrictions.
+		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = batch::retry!(async {
 			let mut access = Access::under_lease(slot.active_ref()?).await?;

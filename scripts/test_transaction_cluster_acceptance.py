@@ -1,5 +1,6 @@
 """Regression tests for the cluster driver's transport and recovery oracles."""
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest.mock import Mock, call, patch
 from urllib.parse import urlsplit
 
@@ -121,6 +123,55 @@ class TransactionPartitionTests(unittest.TestCase):
 
 
 class MemoryNodeContractTests(unittest.TestCase):
+    def test_remote_recovery_requires_one_home_result_for_the_exact_task(self):
+        message = {"id": "result", "completion": {"task_id": "child"},
+                   "content": "Remote result: ochre falcon from the approved Home receipt."}
+        sibling = {**message, "id": "sibling", "completion": {"task_id": "other"}}
+
+        def snapshot(status, *messages):
+            return 200, {"tasks": [{"id": "child", "status": status}],
+                         "messages": [sibling, *messages]}
+
+        def recover(*reads):
+            driver = object.__new__(RemoteMemory)
+            driver.evidence = {"cases": []}
+            driver.thread = Mock(return_value=({"id": "home", "task": {"id": "child"}}, []))
+            driver.activate = Mock(return_value=("grant", "run"))
+            driver.expect_receipt = driver.provider = driver.scale = driver.kill = Mock()
+            driver.snapshot = Mock(return_value={})
+            driver.captured = Mock(side_effect=[[], [{}], [{"body": {}}], [{}], [{}, {}], [{"body": {}}]])
+            receipt = {"sources": ["shared", "scoped"]}
+            driver.db = Mock(side_effect=lambda node, key, task, run:
+                             [{"id": run, "phase": "COMPLETED", "control": "ACTIVE"}] if key == "runs" else [{"receipt": receipt}])
+            driver.user = Mock(side_effect=reads)
+            driver.until = lambda predicate, label, **kw: self.assertTrue(predicate() or predicate(), label)
+            with patch("remote_memory_cluster_acceptance.native_context", return_value=(None, receipt)):
+                driver.ordinary()
+            return driver
+
+        complete = snapshot("COMPLETED", message)
+        for invalid in (snapshot("RUNNING", message), snapshot("COMPLETED"),
+                        snapshot("COMPLETED", {**message, "content": "unrelated"}),
+                        snapshot("COMPLETED", message, {**message, "id": "duplicate"})):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                recover(invalid, invalid)
+        with self.assertRaises(AssertionError):
+            recover(complete, snapshot("COMPLETED", {**message, "id": "replacement"}))
+        driver = recover(snapshot("RUNNING"), complete, complete)
+        self.assertEqual(driver.user.call_args_list, [call(0, "/api/threads/home")] * 3)
+        self.assertEqual(driver.evidence["cases"][0]["home_completion"], message)
+
+    def test_memory_setup_reports_plain_text_contract_failures(self):
+        fixture = object.__new__(RemoteMemory)
+        fixture.tokens = ["alice"]
+        fixture.forward = Mock(return_value="http://home")
+        reason = "spec.embedding: unknown field embedding"
+        failure = urllib.error.HTTPError("http://home", 422, "Unprocessable Entity",
+                                         http.client.HTTPMessage(), io.BytesIO(reason.encode()))
+        with patch("urllib.request.urlopen", side_effect=failure):
+            response = fixture.user(0, "/api/threads/thread/semantic/index", {})
+        self.assertEqual(response, (422, reason))
+
     def test_memory_setup_keeps_the_registered_tenants_nodes_and_subjects(self):
         for driver in (RemoteMemory,):
             with self.subTest(driver=driver.__name__):
@@ -130,7 +181,14 @@ class MemoryNodeContractTests(unittest.TestCase):
                     1: {"tenant": "worker-tenant", "node": "worker-abcdef12", "address": "aidash://tx-01/worker-abcdef12"},
                 }
                 fixture.tokens = []
-                fixture.register = Mock()
+                fixture.register = Mock(side_effect=lambda node, kind, name, config: {"id": name, "version": "1.0.0"})
+                home_embedding = {"id": "home-embedding", "version": "1.0.0"}
+                administrator = Mock()
+                administrator.call.side_effect = [
+                    (200, {"settings": {"revision": 3}}),
+                    (200, {"settings": {"active": home_embedding, "pending": None, "revision": 4}}),
+                ]
+                fixture.administrator = Mock(return_value=administrator)
                 def api(node, path, body=None):
                     if path == "/api/tenants":
                         return 201, {"name": "unregistered-new-tenant"}
@@ -154,6 +212,24 @@ class MemoryNodeContractTests(unittest.TestCase):
                     call(0, "home-tenant", "alice"), call(0, "home-tenant", PEER_SUBJECT),
                     call(1, "worker-tenant", "alice"), call(1, "worker-tenant", PEER_SUBJECT)])
                 self.assertEqual(fixture.tokens, ["alice-token", "alice-token"])
+                fixture.administrator.assert_called_once_with(0)
+                settings = "/api/tenants/home-tenant/embedding-settings"
+                self.assertEqual(administrator.call.call_args_list, [
+                    call("GET", settings),
+                    call("PUT", settings, {"embedding": home_embedding, "expected_revision": 3, "confirm": True}),
+                ])
+                definitions = {(c.args[0], c.args[1]): c.args[2:] for c in fixture.register.call_args_list}
+                self.assertEqual(definitions[0, "embedding"][0], "home-embedding")
+                self.assertNotIn((1, "embedding"), definitions)
+                for node in range(2):
+                    self.assertNotIn((node, "memory"), definitions)
+                    name, source = definitions[node, "source"]
+                    self.assertEqual(source["source"]["adapter"], "workspace_retrieval")
+                    _, agent = definitions[node, "agent"]
+                    self.assertEqual(agent["bindings"], [{
+                        "kind": "source", "target": {"registry_deployment": f"aidash://tx-{node:02}",
+                                                     "id": name, "version": "1.0.0"}, "narrow": {},
+                    }])
                 # Compaction Deciders were removed (#850), so no Agent waits on a Decider approval.
                 for node in range(2):
                     self.assertFalse(any(c.args[1] == f"/api/authorization/{fixture.tenants[node]}/catalog/approvals"
@@ -183,18 +259,102 @@ class MemoryNodeContractTests(unittest.TestCase):
                         "source_subject": "alice", "credential_id": f"{PEER_SUBJECT}-credential-{node}", "enabled": True, "expected_revision": 0,
                     })
 
-    def test_memory_registration_approves_the_receiving_node(self):
+    def test_retrieval_registration_approves_the_receiving_node(self):
         fixture = object.__new__(RemoteMemory)
         fixture.nodes = {0: {"node": "home-12345678"}}
         fixture.tenants = ["home-tenant"]
         fixture.entries = [{}]
-        fixture.user = Mock(side_effect=[(200, {}), (200, {}), (200, {"id": "memory", "version": "1.0.0"})])
+        fixture.user = Mock(side_effect=[(200, {}), (200, {}), (200, {"id": "retrieval", "version": "1.0.0"})])
 
-        fixture.register(0, "memory", "memory", {"schema_version": 1})
+        fixture.register(0, "source", "retrieval", {"schema_version": 1, "source": {"adapter": "workspace_retrieval"}})
 
         approval = fixture.user.call_args_list[1]
         self.assertEqual(approval.args[1], "/api/authorization/home-tenant/catalog")
-        self.assertEqual(approval.args[2], {"node": "home-12345678", "entry": {"id": "memory", "version": "1.0.0"}, "enabled": True, "expected_revision": 0})
+        self.assertEqual(approval.args[2], {"node": "home-12345678", "entry": {"id": "retrieval", "version": "1.0.0"}, "enabled": True, "expected_revision": 0})
+
+    def test_home_indexes_thread_messages_and_grants_the_selected_embedding(self):
+        fixture = object.__new__(RemoteMemory)
+        fixture.nodes = [{"address": "aidash://home/node-a", "node": "node-a"},
+                         {"address": "aidash://receiver/node-b", "node": "node-b"}]
+        fixture.embedding = {"id": "home-embedding", "version": "1.0.0"}
+        opened = {"id": "thread", "task": {"id": "task"}}
+        entries = []
+        messages = {}
+        empty = True
+
+        def user(node, path, body=None):
+            nonlocal empty
+            self.assertEqual(node, 0)
+            if path == "/api/threads":
+                self.assertEqual(body["target_kind"], "node")
+                self.assertEqual(body["target"], {"id": "node-a", "version": "1"})
+                return 200, opened
+            if path == "/api/threads/thread/semantic/index":
+                self.assertNotIn("embedding", body["spec"])
+                self.assertTrue(body["spec"]["auto_context"])
+                return 200, {}
+            if path == "/api/threads/thread/channel-messages":
+                key = body["idempotency_key"]
+                self.assertNotIn(key, messages)
+                messages[key] = body["content"]
+                return 200, {"message": {"id": f"record-{len(messages)}"}}
+            if path == "/api/threads/thread/semantic/entries":
+                if body is None:
+                    if empty:
+                        empty = False
+                        return 200, {"entries": []}
+                    return 200, {"entries": entries}
+                self.assertEqual(body["source"], {"kind": "message", "id": f"record-{len(entries) + 1}"})
+                entries.append({**body, "id": body["key"], "state": "READY", "revision": len(entries) + 1})
+                return 200, entries[-1]
+            if path == "/api/tasks/task/remote-grants":
+                self.assertEqual(body["node_id"], "aidash://receiver/node-b")
+                self.assertEqual(body["semantic"], {"mode": "required_home", "embedding": fixture.embedding})
+                return 200, {}
+            self.assertTrue(path.endswith("/activate"), path)
+            return 200, {"admission_id": "run", "run_id": "run"}
+
+        def await_index(predicate, label):
+            self.assertFalse(predicate(), "An empty index has not indexed the four messages")
+            self.assertTrue(predicate(), label)
+
+        fixture.user = user
+        fixture.until = await_index
+        thread, indexed = fixture.thread()
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(indexed[0]["id"], "shared")
+        self.assertEqual(indexed, entries)
+        self.assertEqual([entry["agent"] for entry in entries], [
+            None, "aidash://receiver/node-b/agents/research@1.0.0",
+            "aidash://home/node-a/agents/research@1.0.0", "aidash://receiver/node-b/agents/research@1.0.1",
+        ])
+        agent = {"id": "research", "version": "1.0.0"}
+        grant, run = fixture.activate(thread["task"]["id"], agent)
+        fixture.provider = Mock()
+        fixture.expect_receipt(thread["task"]["id"], agent, thread["id"], indexed, grant, run)
+        fixture.provider.assert_called_once_with({"expect": {"task": "task", "receipt": {
+            "kind": "inference", "executor": "aidash://receiver/node-b/agents/research@1.0.0",
+            "thread_id": "thread", "grant_id": grant, "admission_id": "run", "entries": [
+                {"entry_id": "shared", "revision": 1, "agent": None, "marker": "ochre falcon"},
+                {"entry_id": "exact", "revision": 2, "agent": "aidash://receiver/node-b/agents/research@1.0.0", "marker": "silver fern"},
+            ],
+        }}})
+        fixture.provider.reset_mock()
+        fixture.expect_receipt("generated", {"id": "generated-child", "version": "1.0.0"}, "thread", indexed, "gen-grant", "gen-run")
+        fixture.provider.assert_called_once_with({"expect": {"task": "generated", "receipt": {
+            "kind": "inference", "executor": "aidash://receiver/node-b/agents/generated-child@1.0.0",
+            "thread_id": "thread", "grant_id": "gen-grant", "admission_id": "gen-run",
+            "entries": [{"entry_id": "shared", "revision": 1, "agent": None, "marker": "ochre falcon"}],
+        }}})
+
+    def test_generation_approvals_use_the_provider_deployment(self):
+        fixture = object.__new__(RemoteMemory)
+        fixture.nodes = [{"node": "node-a", "address": "aidash://home/node-a"},
+                         {"node": "node-b", "address": "aidash://receiver/node-b"}]
+        fixture.entries = [{"home-embedding": {"id": "home-embedding", "version": "1.0.0", "config": {}}},
+                           {"model": {"id": "model", "version": "1.0.0", "config": {}}}]
+        self.assertEqual(fixture.descriptor(0, "home-embedding")["node_id"], "aidash://home")
+        self.assertEqual(fixture.descriptor(1, "model")["node_id"], "aidash://receiver")
 
 
 class TenantAdministratorTests(unittest.TestCase):
