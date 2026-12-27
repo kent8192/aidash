@@ -160,6 +160,25 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 	)));
 	assert!(eligible_ranges(&before, &Coverage::default()).is_empty());
 
+	// A worker restoring the fenced response may revisit finalization.
+	let mut restored = fixture.run.clone();
+	restored.state.tool_mut().unwrap().finalizing = true;
+	for _ in 0..2 {
+		assert_eq!(
+			record_final_turn(&mut restored).unwrap(),
+			FinalTurn::Recorded
+		);
+	}
+	let appended: Vec<_> = restored
+		.context
+		.unjournaled(before.last().unwrap().seq)
+		.collect();
+	assert_eq!(appended.len(), 1);
+	assert!(
+		matches!(&appended[0].event, ContextEvent::Assistant { text, provider_activity, .. }
+		if text == "Completed task" && provider_activity.is_empty())
+	);
+
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
 	assert_eq!(
