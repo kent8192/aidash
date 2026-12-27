@@ -304,6 +304,7 @@ async fn subnode(store: &Store, scope: &TenancyScope, card: &Thread) -> Thread {
 				title: "Queue Subnode",
 				scratch_space_id: card.scratch_space_id,
 				created_by: "alice",
+				completion_review: None,
 			},
 		)
 		.await
@@ -473,6 +474,30 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	let retained = layer.retained_version_id.unwrap();
 	assert!(layer.retained_bytes.unwrap() > 0);
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let stored_message =
+		crate::apps::workspaces::models::Message::objects()
+			.filter(crate::apps::workspaces::models::Message::field_id().eq(
+				Completion::message_id(f.parent.id, &format!("complete-{}", f.parent.id)),
+			))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+	let receipt = stored_message.completion.unwrap().0;
+	let delta = &receipt["card_file_deltas"];
+	assert_eq!(delta["added"], 2);
+	assert_eq!(delta["deleted"], 0);
+	assert_eq!(delta["modified"], 0);
+	assert_eq!(delta["top_paths"].as_array().unwrap().len(), 2);
+	assert!(
+		delta["top_paths"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|file| file["path"] != conflict)
+	);
+	assert!(receipt["prior_space_base_version_id"].is_string());
 	let version = stint::version(&mut tx, retained).await.unwrap();
 	tx.commit().await.unwrap();
 	let files = fold::load_base(
@@ -1297,4 +1322,73 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	assert_eq!(f.current_files().await["shared/first"], digest);
 	assert_eq!(received(&complete().await.unwrap().1), reported);
 	assert_eq!(f.complete(last).await.matches(&conflict).count(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn verified_union_rechecks_the_base_and_keeps_every_child_file(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let paths = [
+		"shared/report.md",
+		"shared/totals.csv",
+		"shared/appendix.bin",
+	];
+	let (child, digest) = f.child(b"original", &paths, 100).await;
+	let original = f.layer(child).await.unwrap().result_version_id;
+	let space = f.thread.scratch_space_id;
+	let prepare = || {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				fold::gate::build(outside, &f.store, &f.scope, "acme", space, &f.parent)
+					.await
+					.unwrap()
+			},
+		))
+	};
+	// A rejected candidate cannot make an output visible or consume the child.
+	for _ in 0..3 {
+		prepare().await.release().await;
+		assert!(f.current_files().await.is_empty());
+		assert_eq!(f.layer(child).await.unwrap().result_version_id, original);
+	}
+	let candidate = prepare().await;
+	let other = fixtures::store_blobs(&f.store, "acme", [b"newer".to_vec()]).await[0];
+	fixtures::store_version(
+		&f.store,
+		"acme",
+		space,
+		BTreeMap::from([("shared/other".into(), other)]),
+		true,
+	)
+	.await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	candidate.lock(&mut tx).await.unwrap();
+	f.complete_in(&mut tx, f.parent.id).await;
+	let mut completion = Completion::new(f.parent.id, "review", "done".into(), None);
+	assert!(matches!(
+		candidate
+			.commit(&f.store, &mut tx, &f.parent, &mut completion)
+			.await,
+		Err(Error::TransactionPending)
+	));
+	tx.rollback().await.unwrap();
+	candidate.release().await;
+	assert_eq!(f.layer(child).await.unwrap().result_version_id, original);
+	let next = prepare().await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	next.lock(&mut tx).await.unwrap();
+	f.complete_in(&mut tx, f.parent.id).await;
+	next.commit(&f.store, &mut tx, &f.parent, &mut completion)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	next.release().await;
+	let files = f.current_files().await;
+	assert_eq!(files["shared/other"], other);
+	for path in paths {
+		assert_eq!(files[path], digest)
+	}
 }

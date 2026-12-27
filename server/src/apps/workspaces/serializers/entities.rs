@@ -46,6 +46,7 @@ impl From<ThreadRecord> for Thread {
 			node: aidash_domain::nodes::NodeName::parse(&record.node).expect("stored Node name"),
 			title: record.title,
 			created_by: record.created_by,
+			completion_review: record.completion_review,
 			revision: record.revision,
 			created_at: record.created_at,
 		}

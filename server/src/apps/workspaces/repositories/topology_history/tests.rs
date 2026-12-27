@@ -118,6 +118,7 @@ async fn create_card(
 				title,
 				scratch_space_id,
 				created_by: owner,
+				completion_review: None,
 			},
 		)
 		.await

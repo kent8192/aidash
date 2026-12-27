@@ -37,6 +37,8 @@ use crate::database::{
 };
 use aidash_domain::agent_result::{CompletionNotice, PodNotice, RetryBase};
 pub(super) mod final_children;
+pub(crate) mod gate;
+pub(crate) mod verification;
 use aidash_application::{
 	ports::blob_store::BlobStore, scratch::space_base::LayerPatch, tenancy::TenancyScope,
 };
@@ -310,6 +312,8 @@ fn changes(
 
 /// What a Fold reads, as one transaction saw it.
 struct Inputs {
+	/// Reviewed or verified candidates must never silently overwrite a concurrent edit.
+	strict_merge: bool,
 	task: Task,
 	layer: Uuid,
 	source: Source,
@@ -407,8 +411,18 @@ struct Folded {
 	staged: Option<Staged>,
 }
 
+impl Folded {
+	fn outcome_delta(&self) -> aidash_domain::threads::kanban::CardFileDeltaSummary {
+		self.published
+			.as_ref()
+			.map(|p| p.delta.clone())
+			.unwrap_or_default()
+	}
+}
+
 /// The files after a Fold: the next Space Base, or a child's result.
 struct Published {
+	delta: aidash_domain::threads::kanban::CardFileDeltaSummary,
 	version: NewVersion,
 	/// The physical bytes each accepted path was read from.
 	receipt: serde_json::Value,
@@ -506,6 +520,7 @@ async fn publish(
 		None => None,
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
+	let mut delta = aidash_domain::threads::kanban::CardFileDeltaSummary::default();
 	let mut accepted = BTreeSet::new();
 	// Files the Task wrote with the content they had before. Nobody published those of
 	// the first set meanwhile; those of the second are files of others now, maybe with
@@ -551,7 +566,8 @@ async fn publish(
 			}
 		};
 		let mut loaded = Loaded(BTreeMap::new());
-		let last_writer = p.starts_with("shared/") || scope.plugin_data(&p);
+		let last_writer =
+			!inputs.strict_merge && (p.starts_with("shared/") || scope.plugin_data(&p));
 		if ours == base {
 			if theirs == base && !inputs.published_since.contains(&p) {
 				kept.insert(p.clone());
@@ -602,24 +618,33 @@ async fn publish(
 				);
 			}
 		}
-		match result {
-			Resolution::TakeOurs => {
-				if let Some(d) = ours {
-					current.insert(p, d);
-				} else {
-					current.remove(&p);
-				}
-			}
-			Resolution::Merged(bytes) => {
-				current.insert(p, draft.add(bytes));
-			}
+		// Compare the actual merged bytes to the target this Fold saw. A
+		// conflict, a retained target and an identical write change nothing.
+		let after = match result {
+			Resolution::TakeOurs => ours,
+			Resolution::Merged(bytes) => Some(draft.add(bytes)),
 			Resolution::Conflict(c) => {
 				conflicts.push(format!(
 					"{p} ({})",
 					serde_json::to_value(c.kind)?.as_str().unwrap()
 				));
+				continue;
 			}
-			_ => {}
+			_ => continue,
+		};
+		if after != theirs {
+			crate::apps::workspaces::repositories::outcome::add_delta(
+				&mut delta,
+				&p,
+				None,
+				theirs.is_some(),
+				after.is_some(),
+			);
+			if let Some(digest) = after {
+				current.insert(p, digest);
+			} else {
+				current.remove(&p);
+			}
 		}
 	}
 	let outputs = accepted
@@ -651,6 +676,7 @@ async fn publish(
 	);
 	Ok(Merged::Files {
 		published: Published {
+			delta,
 			version,
 			receipt: serde_json::to_value(receipt)?,
 			outputs,
@@ -1375,6 +1401,61 @@ enum Step {
 	Fold(Box<Inputs>),
 }
 
+async fn capture(
+	tx: &mut Transaction,
+	task: Task,
+	layer: &TaskLayer,
+	source: Source,
+	prior: SpaceBaseVersion,
+	waiting: &[TaskLayer],
+	forfeited: Option<Forfeit>,
+) -> Result<Inputs> {
+	let space = layer.scratch_space_id;
+	let tenant = layer.tenant.as_str();
+	let space_ancestor = match layer.space_ancestor_id {
+		Some(id) if task.parent_id.is_none() && id != layer.base_version_id => {
+			Some(stint::version(tx, id).await?)
+		}
+		_ => None,
+	};
+	let published_since = if task.parent_id.is_none() {
+		outputs::space_files_since(&mut **tx, tenant, space, layer.space_ancestor_seq).await?
+	} else {
+		BTreeSet::new()
+	};
+	let inherited = match layer.inherited_version_id {
+		Some(id) => Some(stint::version(tx, id).await?),
+		None => None,
+	};
+	let agents = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.distinct()
+			.column("agent_id")
+			.from("task_executions")
+			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?
+	.into_iter()
+	.collect();
+	Ok(Inputs {
+		strict_merge: false,
+		layer: layer.id,
+		source,
+		lower: stint::version(tx, layer.base_version_id).await?,
+		prior,
+		space_ancestor,
+		rests_on: unchanged::space_base_at(layer),
+		published_since,
+		inherited,
+		children: stint::child_inputs(tx, waiting).await?,
+		agents,
+		task,
+		forfeited,
+	})
+}
+
 async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) -> Result<Step> {
 	let tenant = initial.tenant.as_str();
 	let space = initial.scratch_space_id;
@@ -1486,47 +1567,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 	let Some(prior) = bases::current_version(&mut **tx, space).await? else {
 		return Ok(Step::NoBase);
 	};
-	let space_ancestor = match layer.space_ancestor_id {
-		Some(id) if task.parent_id.is_none() && id != layer.base_version_id => {
-			Some(stint::version(tx, id).await?)
-		}
-		_ => None,
-	};
-	let published_since = if task.parent_id.is_none() {
-		outputs::space_files_since(&mut **tx, tenant, space, layer.space_ancestor_seq).await?
-	} else {
-		BTreeSet::new()
-	};
-	let inherited = match layer.inherited_version_id {
-		Some(id) => Some(stint::version(tx, id).await?),
-		None => None,
-	};
-	let agents = crate::database::native::query_scalar::<String>(
-		&Query::select()
-			.distinct()
-			.column("agent_id")
-			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut **tx)
-	.await?
-	.into_iter()
-	.collect();
-	let inputs = Inputs {
-		layer: layer.id,
-		source,
-		lower: stint::version(tx, layer.base_version_id).await?,
-		prior,
-		space_ancestor,
-		rests_on: unchanged::space_base_at(layer),
-		published_since,
-		inherited,
-		children: stint::child_inputs(tx, &waiting).await?,
-		agents,
-		task,
-		forfeited,
-	};
+	let inputs = capture(tx, task, layer, source, prior, &waiting, forfeited).await?;
 	let Some(folded) = folded.filter(|folded| folded.inputs.same(&inputs)) else {
 		return Ok(Step::Fold(Box::new(inputs)));
 	};
@@ -1679,6 +1720,17 @@ async fn record(
 	if let Some(published) = &folded.published {
 		let message = completion_message(tx, task.id).await?;
 		outputs::record_published_in(&mut **tx, tenant, task, message, &published.outputs).await?;
+		if task.parent_id.is_none()
+			&& let Some(message) = message
+		{
+			Message::record_card_delta(
+				&mut **tx,
+				message,
+				&folded.outcome_delta(),
+				folded.inputs.prior.id,
+			)
+			.await?;
+		}
 	}
 	// A Layer row a Pod row still names stays; the machines release it. One
 	// whose work is gone stays too, so that a read of it can say so.

@@ -1,6 +1,7 @@
 //! Scratch Space publication plans and resumable, digest-addressed transfers.
 mod ownership;
 mod reconcile;
+pub(crate) mod review;
 mod staging;
 #[cfg(test)]
 mod tests;
@@ -827,11 +828,11 @@ async fn report_exchange_issue(
 async fn publish_exchange(
 	access: &mut Access,
 	run: &Run,
-	owner: &Claim<'_>,
+	job: &Job,
+	owner: Option<&Claim<'_>>,
 	exchange: &Exchange,
 	node: &NodeName,
 ) -> Result<db::Publication> {
-	let job = owner.job;
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope,
@@ -854,7 +855,7 @@ async fn publish_exchange(
 			aidash_domain::ForbiddenReason::DriveAccessDenied,
 		));
 	}
-	owner.require(access.tx.as_mut()).await?;
+	review::require_owner(access.tx.as_mut(), job, owner).await?;
 	let sources = exchange
 		.attachments
 		.iter()
@@ -971,6 +972,9 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 	use super::models::DriveJobBlobsRow;
 	use reinhardt::db::orm::Model;
 
+	if job.state == review::HELD {
+		return Ok(review::receipt(job));
+	}
 	if let Some(result) = &job.result {
 		let value: Value = serde_json::from_str(result)?;
 		if let Some(evidence) = value.get("evidence") {
@@ -1228,8 +1232,14 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 				}
 				let node = authorize(access, &run, job).await?;
 				if let Some(exchange) = &job.plan.exchange {
+					if review::enabled(access, &run).await? {
+						owner.require(access.tx.as_mut()).await?;
+						return review::hold(access, store, owner, None)
+							.await
+							.map(Admission::Exchange);
+					}
 					let publication =
-						publish_exchange(access, &run, owner, exchange, &node).await?;
+						publish_exchange(access, &run, job, Some(owner), exchange, &node).await?;
 					if matches!(publication, db::Publication::Conflict { .. }) {
 						report_exchange_issue(store.deployment.as_str(), access.tx.as_mut(), job)
 							.await?;
@@ -1323,6 +1333,24 @@ async fn publish_prepared(
 	prepared: &mut reconcile::Prepared,
 ) -> Result<Value> {
 	let job = owner.job;
+	if review::enabled(access, run).await? {
+		hold_publishing_run(access.tx.as_mut(), job).await?;
+		authorize(access, run, job).await?;
+		lock_source(access.tx.as_mut(), job).await?;
+		owner.require(access.tx.as_mut()).await?;
+		return review::hold(access, store, owner, Some(prepared)).await;
+	}
+	let result = publish_changes(access, run, job, Some(owner), prepared).await?;
+	owner.published(access.tx.native_mut(), store, result).await
+}
+
+async fn publish_changes(
+	access: &mut Access,
+	run: &Run,
+	job: &Job,
+	owner: Option<&Claim<'_>>,
+	prepared: &mut reconcile::Prepared,
+) -> Result<db::Publication> {
 	// The Task, the Run and the Subnode of the publishing Node, in lock order.
 	prepared.recheck_goal(access, run).await?;
 	hold_publishing_run(access.tx.as_mut(), job).await?;
@@ -1332,7 +1360,11 @@ async fn publish_prepared(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
 		));
 	}
-	lock_source(access.tx.as_mut(), job).await?;
+	// Held proposals were already fenced and adopted into drive_job_blobs.
+	// Their original Task Pod may have stopped during the review.
+	if owner.is_some() {
+		lock_source(access.tx.as_mut(), job).await?;
+	}
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
@@ -1340,7 +1372,7 @@ async fn publish_prepared(
 			aidash_domain::ForbiddenReason::DriveAccessDenied,
 		));
 	}
-	owner.require(access.tx.as_mut()).await?;
+	review::require_owner(access.tx.as_mut(), job, owner).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;
 	evidence.append(&mut prepared.evidence);
 	let sources = job.plan.sources();
@@ -1365,7 +1397,7 @@ async fn publish_prepared(
 	if matches!(result, db::Publication::Published { .. }) {
 		reconcile::save_keys(access.tx.as_mut(), &drive, &grant, &job.plan.csv_keys).await?;
 	}
-	owner.published(access.tx.native_mut(), store, result).await
+	Ok(result)
 }
 
 async fn stage_batch(
@@ -1734,7 +1766,7 @@ pub(crate) async fn publication_attempts(
 		.from(Alias::new("drive_jobs"))
 		.and_where(db::col("tenant").eq(tenant))
 		.and_where(db::col("task_id").eq(Expr::value(task_id)))
-		.and_where(db::col("state").is_in(["failed", "finished"]))
+		.and_where(db::col("state").is_in(["failed", "finished", review::HELD]))
 		.order_by(Alias::new("created_at"), Order::Desc);
 	db::rows::<Attempt>(tx, &query)
 		.await?
@@ -1752,6 +1784,7 @@ pub(crate) async fn publication_attempts(
 				at,
 				failure: match result["status"].as_str() {
 					Some("published") => None,
+					_ if attempt.state == review::HELD => None,
 					Some("conflict") => Some(PublishFailure {
 						code: "conflict".into(),
 						message: format!("Drive base version conflicts at {}", result["paths"])

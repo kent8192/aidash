@@ -2930,6 +2930,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/management.rs", "run_message"): 1,
     ("server/src/apps/execution/services/management.rs", "setting_answer"): 1,
     ("server/src/apps/execution/services/management.rs", "state"): 1,
+    ("server/src/apps/execution/views/management.rs", "decide_completion_review"): 1,
+    ("server/src/apps/workspaces/views/management.rs", "completion_reviews"): 1,
     ("server/src/apps/execution/views/management.rs", "run_control"): 1,
     ("server/src/apps/execution/views/management.rs", "run_subnodes"): 1,
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
