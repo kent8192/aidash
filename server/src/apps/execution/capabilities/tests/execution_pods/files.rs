@@ -1066,6 +1066,91 @@ async fn participant_tool_result(
 	}
 }
 
+/// Exercise a restricted Participant with a Deployment that actually offers the sandbox.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_participant_keeps_its_restricted_tools(
+	#[with(true)]
+	#[future]
+	pod: Pod,
+) {
+	let p = pod.await;
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let doc = json!({
+		"participants":[{"id":"worker","agent":"research@1.1.0","why":"standard"}],
+		"threads":[],
+		"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"
+	});
+	let (status, opened) = p
+		.post(
+			"/api/threads",
+			json!({
+				"request":"Check the tools available to the worker.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{opened}");
+	p.runner.script([
+		call("agent_discover", json!({})),
+		call(
+			"goal_propose",
+			json!({"goal":"Check the tools available to the worker."}),
+		),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Report the available tools."}),
+		),
+		call(
+			"work_return",
+			json!({"content":"The sandbox tools are present."}),
+		),
+	]);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+
+	let has = |request: &Value, name: &str| {
+		request["tools"]
+			.as_array()
+			.is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+	};
+	// A handoff may park both Runs without a work_return tool receipt.
+	// The request itself is the boundary at which the allowance must hold.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	let requests = loop {
+		let requests = p.runner.lock().model_requests.clone();
+		if requests.iter().any(|r| has(r, "work_return")) {
+			break requests;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no Participant inference among {} requests",
+			requests.len()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	};
+	let member = requests.iter().find(|r| has(r, "work_return")).unwrap();
+	let conductor = requests.iter().find(|r| has(r, "work_handoff")).unwrap();
+	for name in [
+		"shell",
+		"shell_poll",
+		"shell_cancel",
+		"code_interpreter",
+		"python_poll",
+		"python_cancel",
+		"apply_patch",
+	] {
+		assert!(has(member, name), "Participant lost {name}");
+		assert!(!has(conductor, name), "Conductor received {name}");
+	}
+}
+
 /// Run a conducted Skill-authoring Participant whose Agent version binds Shell,
 /// file reads and (when `bind_skill`) one Registry Skill, then drive its
 /// capability search (#1339). Returns the harness.

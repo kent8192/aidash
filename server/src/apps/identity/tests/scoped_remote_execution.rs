@@ -3768,20 +3768,36 @@ async fn review_receiver_only_executor_activates_required_home(
 		)
 		.await
 		.unwrap();
-	let grant = Uuid::new_v4();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}})).await;
+	// Preparation locks the open Task and the Home index. Replaying it also
+	// has to read the existing grant while both locks are still held.
+	let path = format!("/api/tasks/{}/remote-grants", p.task);
+	let input = json!({
+		"id": p.grant,
+		"node_id": node_of(&p.b),
+		"agent": {"id":"research","version":"1.0.0"},
+		"ttl_seconds": 3600,
+		"semantic": {"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}
+	});
+	let (status, prepared) = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	assert_eq!(status, 200, "{prepared}");
+	assert_eq!(prepared["id"], p.grant.to_string());
+	assert_eq!(prepared["semantic"]["mode"], "required_home");
+	assert_eq!(
+		prepared["semantic"]["embedding"]["entry"],
+		input["semantic"]["embedding"]
+	);
+	assert!(prepared["semantic"]["index_revision"].as_i64().unwrap() > 0);
+	let (status, replay) = request(&p.aa, &p.token, "POST", &path, input).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay, prepared);
+
+	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
-		json!({}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	p.grant = grant;
 	p.admission = serde_json::from_value(body["admission_id"].clone()).unwrap();
+	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["admission_id"], p.admission.to_string());
+	assert_eq!(replay["run_id"], p.admission.to_string());
 	for _ in 0..10 {
 		if p.run().await.phase().as_str() == "COMPLETED" {
 			break;

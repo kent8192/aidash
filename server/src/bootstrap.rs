@@ -2378,13 +2378,17 @@ pub(crate) fn run_visibility_scope(
 ) -> crate::apps::identity::repositories::visibility::Reads<'_> {
 	crate::apps::identity::repositories::visibility::Reads {
 		access,
+		pins: Default::default(),
 		tool_thread: None,
 	}
 }
 pub(crate) fn native_run_visibility_scope(
 	access: &mut crate::authorization::access::NativeAccess,
 ) -> crate::apps::identity::repositories::visibility::NativeReads<'_> {
-	crate::apps::identity::repositories::visibility::NativeReads { access }
+	crate::apps::identity::repositories::visibility::NativeReads {
+		access,
+		pins: Default::default(),
+	}
 }
 
 pub(crate) fn native_generation_visibility_scope(
