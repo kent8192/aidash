@@ -1087,6 +1087,9 @@ pub(crate) async fn abandon_in(
 /// ends its Run the same way.
 #[must_use]
 pub(crate) struct RunEnd {
+	current_phase: RunPhase,
+	revision: i64,
+	owner: Option<Uuid>,
 	attempt: Attempt,
 	phase: RunPhase,
 	stored: Option<SettlementRecord>,
@@ -1108,6 +1111,9 @@ pub(crate) async fn run_end_in(
 		Query::select()
 			.columns(
 				[
+					"phase",
+					"revision",
+					"lease_owner",
 					"tenant",
 					"task_id",
 					"node",
@@ -1133,6 +1139,9 @@ pub(crate) async fn run_end_in(
 		None => phase,
 	};
 	Ok(RunEnd {
+		current_phase: row.try_get("phase")?,
+		revision: row.try_get("revision")?,
+		owner: row.try_get("lease_owner")?,
 		attempt: Attempt {
 			tenant,
 			task: row.try_get("task_id")?,
@@ -1229,17 +1238,30 @@ pub(crate) async fn frozen_in(
 /// carries the same.
 pub(crate) async fn freeze_in(
 	tx: &mut dyn TransactionExecutor,
-	run: Uuid,
+	writer: &aidash_domain::run_state::RunMetadata,
 	phase: RunPhase,
 	ending: &Ending<'_>,
 	version: SettlementVersion,
 ) -> Result<FrozenSettlement> {
+	let run = writer.id;
 	let end = run_end_in(&mut *tx, run, phase).await?;
 	let earlier = end.attempt.frozen();
 	if let Some(frozen) = earlier
 		&& settled_phase(&frozen.record)? == Some(phase)
 	{
 		return Ok(frozen.clone());
+	}
+	// Capability negotiation ran outside this transaction. Check the original
+	// claim under the Run lock before recovering calls or mutating context.
+	// Identical frozen replays above remain read-only after terminal commit.
+	if end.stored.is_some()
+		|| end.current_phase.is_terminal()
+		|| end.revision != writer.revision
+		|| end.owner != writer.lease_owner
+	{
+		return Err(Error::Conflict(
+			"settlement writer is no longer current".into(),
+		));
 	}
 	let ending = Ending {
 		received: earlier.map(|frozen| &frozen.record),
@@ -1250,7 +1272,7 @@ pub(crate) async fn freeze_in(
 		.into_parts();
 	let frozen = FrozenSettlement { version, record };
 	let saved = serde_json::to_value(&frozen)?;
-	lock_order::execute_update_for_mode(
+	let changed = lock_order::execute_update_for_mode(
 		tx,
 		LockResource::TaskExecutions,
 		vec![LockKey::Uuid(run)],
@@ -1265,10 +1287,14 @@ pub(crate) async fn freeze_in(
 						[Expr::value(saved)],
 					),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(run)));
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("revision").eq(Expr::value(writer.revision)));
 		},
 	)
 	.await?;
+	if changed != 1 {
+		return Err(Error::Conflict("settlement writer lost its claim".into()));
+	}
 	Ok(frozen)
 }
 
