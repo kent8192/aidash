@@ -206,6 +206,11 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 			assert_eq!(body["items"][0]["id"], json!(reader));
 		} else {
 			assert_eq!(body["run"]["id"], json!(reader));
+			let journal_reads = sql
+				.iter()
+				.filter(|statement| statement.contains("run_context_journals"))
+				.count();
+			assert_eq!(journal_reads, 1, "detail should read the journal row once");
 		}
 		assert!(!sql.is_empty());
 		sql.len()

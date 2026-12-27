@@ -464,30 +464,6 @@ impl<E> IndexingSpec<E> {
 	}
 }
 
-impl IndexingSpec {
-	/// The index a conversation creates for its target's memory provider
-	/// (#647): only what the memory bank needs, so no automatic Thread
-	/// context, and the limits the dashboard offers by default.
-	pub fn for_memory(embedding: EmbeddingConfig) -> Self {
-		Self {
-			embedding,
-			vector: VectorConfig {
-				provider: "postgres".into(),
-				endpoint: "local".into(),
-				credential_env: None,
-			},
-			enabled: true,
-			auto_context: false,
-			max_sources: 256,
-			max_results: 10,
-			max_result_tokens: 4096,
-			max_input_bytes: 8192,
-			max_image_bytes: default_max_image_bytes(),
-			max_images: default_max_images(),
-		}
-	}
-}
-
 #[derive(
 	Clone,
 	Copy,

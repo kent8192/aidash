@@ -411,16 +411,33 @@ pub(crate) async fn serving(
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			let mut ids = vec![];
-			for state in [State::Running, State::Stale] {
-				let rows = Row::objects()
-					.filter(Row::field_state().eq(LivePreviewState::from(state)))
-					.all_with_executor(&mut **tx)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)
-					.map_err(NativeError::from)?;
-				ids.extend(rows.into_iter().map(|row| row.id));
+			#[derive(serde::Deserialize)]
+			struct Candidate {
+				id: Uuid,
+				state: State,
 			}
+
+			let rows = Row::objects()
+				.filter(
+					Row::field_state().is_in([LivePreviewState::Running, LivePreviewState::Stale]),
+				)
+				.values(&["id", "state"])
+				.rows_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)
+				.map_err(NativeError::from)?;
+			// Check running previews before legacy stale ones, as in the separate scans.
+			let mut ids = Vec::with_capacity(rows.len());
+			let mut stale = Vec::new();
+			for row in rows {
+				let Candidate { id, state } = serde_json::from_value(row.data)?;
+				if state == State::Running {
+					ids.push(id);
+				} else {
+					stale.push(id);
+				}
+			}
+			ids.extend(stale);
 			Ok(ids)
 		})
 		.await

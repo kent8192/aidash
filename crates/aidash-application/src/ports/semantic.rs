@@ -1,5 +1,6 @@
 //! A restored indexing scope owns its transaction and rolls back when cancelled.
 use crate::Result;
+use crate::ports::ScopeValue;
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source, VectorConfig,
 	indexing::{IndexingEntry, IndexingPlan, UnsupportedReason},
@@ -247,26 +248,19 @@ pub async fn with_indexing_restore<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
-	let slot_for_work = std::sync::Arc::clone(&slot);
+	let result = ScopeValue::new("indexing scope slot", "indexing scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_restore(
 			outside,
 			thread,
 			authority,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("indexing scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("indexing scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("indexing scope lost its value".into()))
+	result.take()
 }
 
 pub async fn with_indexing_cleanup<'o, T: Send + 'static>(
@@ -279,24 +273,17 @@ pub async fn with_indexing_cleanup<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
-	let slot_for_work = std::sync::Arc::clone(&slot);
+	let result = ScopeValue::new("cleanup scope slot", "cleanup scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_cleanup(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("cleanup scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("cleanup scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("cleanup scope lost its value".into()))
+	result.take()
 }
 
 pub mod mutations;

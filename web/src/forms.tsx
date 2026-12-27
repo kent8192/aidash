@@ -706,6 +706,9 @@ export function EntityForm({
                     ...(s("prompt_cache")
                       ? { prompt_cache: s("prompt_cache") }
                       : {}),
+                    ...(s("prompt_cache") !== "off" && s("prompt_cache_ttl")
+                      ? { prompt_cache_ttl: s("prompt_cache_ttl") }
+                      : {}),
                     ...core,
                     ...pluginConfig,
                   }
@@ -902,6 +905,14 @@ export function EntityForm({
               </NativeSelect>
             </Field>
             <Hint>{t("agentPromptCacheHelp")}</Hint>
+            <Field label={t("agentPromptCacheTtl")}>
+              <NativeSelect name="prompt_cache_ttl" defaultValue="">
+                <option value="">{t("agentPromptCacheTtlAuto")}</option>
+                <option value="5m">{t("agentPromptCacheTtl5m")}</option>
+                <option value="1h">{t("agentPromptCacheTtl1h")}</option>
+              </NativeSelect>
+            </Field>
+            <Hint>{t("agentPromptCacheTtlHelp")}</Hint>
             <CapabilityConfiguration
               value={core}
               change={setCore}

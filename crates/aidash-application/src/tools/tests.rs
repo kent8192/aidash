@@ -519,6 +519,34 @@ fn journal_tool_selection_uses_the_deployment_runner_configuration() {
 }
 
 #[rstest]
+#[case::ascii_at_limit("x".repeat(2048), Some(0))]
+#[case::ascii_too_long("x".repeat(2049), None)]
+// The end of line 3's prefix plus the start of İgamma takes 2048 bytes, then 2049 in lowercase.
+#[case::expands("東💡".repeat(292) + "İGA", Some(1))]
+#[case::shrinks("K".repeat(683), None)]
+#[tokio::test]
+async fn journal_search_limits_the_original_query_bytes(
+	fixture: Fixture,
+	#[case] query: String,
+	#[case] hits: Option<usize>,
+) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = invoke_builtin(&search, &ctx, json!({"query":query}), "").await;
+	if let Some(count) = hits {
+		assert_eq!(result.unwrap()["results"].as_array().unwrap().len(), count);
+	} else {
+		let Err(Error::ToolRefused(reason)) = result else {
+			panic!("expected an overlong query refusal, got {result:?}");
+		};
+		assert_eq!(reason, KnowledgeRefusal::JournalQueryTooLong.boxed());
+	}
+}
+
+#[rstest]
 #[tokio::test]
 async fn journal_hit_seeks_to_the_match_in_one_bounded_read(fixture: Fixture) {
 	let ctx = ToolContext {

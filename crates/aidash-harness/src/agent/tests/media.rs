@@ -187,7 +187,7 @@ async fn correction_after_a_second_read_gives_the_new_image_priority() {
 		selected_media: vec![attachment(3)],
 		..Default::default()
 	};
-	let next = stale_media_pending(&mut context, &pending, &mut 0);
+	let next = pending.stale(&mut context, &mut 0);
 	let messages = inference(&mut context, &model, &next.selected_media, resolve)
 		.await
 		.unwrap();

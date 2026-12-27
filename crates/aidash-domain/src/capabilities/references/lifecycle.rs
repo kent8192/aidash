@@ -235,9 +235,5 @@ pub fn next_receipt_cursor(receipts: &[(Uuid, Value)]) -> Uuid {
 	receipts.last().map_or_else(Uuid::nil, |(id, _)| *id)
 }
 
-/// Whether an extraction state is one a Reference file settles in.
-pub fn extraction_state_supported(state: &str) -> bool {
-	crate::capabilities::extraction::state_supported(state)
-}
 #[cfg(test)]
 mod tests;

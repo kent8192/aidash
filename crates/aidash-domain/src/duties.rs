@@ -624,6 +624,7 @@ pub struct Tick {
 	pub status: TickStatus,
 	/// Why it was skipped or failed.
 	pub reason: Option<String>,
+	/// The Root Task on this tick's Card, if a Task started.
 	pub task_id: Option<Uuid>,
 	/// The person who clicked "Run now"; None for a scheduled tick.
 	pub started_by: Option<String>,

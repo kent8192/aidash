@@ -491,6 +491,8 @@ pub async fn cleanup(
 }
 
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;
 
 pub mod mutations;

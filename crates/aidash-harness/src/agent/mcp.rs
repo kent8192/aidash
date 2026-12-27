@@ -973,6 +973,9 @@ impl Executor<'_> {
 				CacheDecision {
 					resolution: model.resolve_prompt_cache(call.agent.prompt_cache),
 					breakpoints: request.cache_breakpoints,
+					cache_ttl: model
+						.resolve_standalone_prompt_cache_ttl(call.agent.prompt_cache)
+						.filter(|_| request.cache_breakpoints),
 				},
 			)
 			.await;

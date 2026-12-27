@@ -965,6 +965,22 @@ impl Publication {
 async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
+	let metadata = f.run.metadata();
+	let poll = async || {
+		with_outside(async |outside| {
+			crate::apps::identity::services::execution::with_run_access(
+				outside,
+				&f.store,
+				&metadata,
+				false,
+				async |access| status(access, &f.run, f.id).await,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.unwrap()
+	};
 	let (first, first_token, until) = with_outside(async |outside| {
 		ownership::claim(outside, &f.store, TENANT, f.id)
 			.await
@@ -991,6 +1007,10 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":0,"total":1})
+	);
 
 	expire(&database, f.id).await;
 	let (next, next_token, deadline) = with_outside(async |outside| {
@@ -1027,27 +1047,17 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
 	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
+	assert_eq!(
+		poll().await,
+		json!({"status":"pending","job_id":f.id,"copied":1,"total":1})
+	);
 
 	let receipt = f.publish(&staging, &mut active).await.unwrap();
 	assert_eq!(receipt["status"], "published");
 	assert_eq!(receipt["version"]["version"], 1);
 	assert_eq!(f.inspect().await, (1, vec![]));
 	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
-	let metadata = f.run.metadata();
-	let polled = with_outside(async |outside| {
-		crate::apps::identity::services::execution::with_run_access(
-			outside,
-			&f.store,
-			&metadata,
-			false,
-			async |access| status(access, &f.run, f.id).await,
-		)
-		.await
-	})
-	.await
-	.unwrap()
-	.unwrap();
-	assert_eq!(polled, receipt);
+	assert_eq!(poll().await, receipt);
 	assert_eq!(f.inspect().await, (1, vec![]));
 }
 

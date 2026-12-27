@@ -3462,7 +3462,8 @@ class NoAccessSuspendTests(unittest.TestCase):
             self.assertIn("AccessTransaction.transaction must be non-optional", joined)
             self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
 
-class TxOwnerAndDaRevocationTests(unittest.TestCase):
+
+class TxOwnerTests(unittest.TestCase):
     def test_tx_owner_regex_catches_prefixed_pools_self_connection_and_multiline(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3487,70 +3488,6 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
         self.assertIn("owners.rs:5: forbidden tx-owner (connection.begin()", joined)
         self.assertIn("owners.rs:6: forbidden tx-owner (pool .begin()", joined)
         self.assertNotIn("owners.rs:9:", joined)
-
-    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
-        tree = Tree()
-        self.addCleanup(tree.cleanup)
-        tree.write(
-            "server/src/apps/demo/urls.rs",
-            "pub fn url_patterns() -> UnifiedRouter {\n"
-            "  UnifiedRouter::new().server(|server| {\n"
-            "    server\n"
-            "      .endpoint(super::views::demo::read)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::write)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::missing)\n"
-            "      .with_route_middleware(AccessBoundary::administered())\n"
-            "  })\n"
-            "}\n",
-        )
-        tree.write(
-            "server/src/apps/demo/views/demo.rs",
-            '#[get("/api/demo")]\npub async fn read() {}\n'
-            '#[put("/api/demo")]\npub async fn write() {}\n'
-            '#[post("/api/demo")]\npub async fn missing() {}\n',
-        )
-        tree.write(
-            "server/src/apps/demo/service.rs",
-            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
-            "  origin.prove_deployment_administrator(tx, true).await?;\n"
-            "}\n"
-            "pub async fn unchecked() {}\n",
-        )
-        route_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "checked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=route_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
-        self.assertNotIn("demo::read", joined)
-        self.assertNotIn("demo::write", joined)
-
-        broken_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
-                "rejects-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=broken_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
-        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
