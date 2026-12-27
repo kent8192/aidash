@@ -14,7 +14,7 @@ mod manage;
 mod native_database;
 #[path = "offering.rs"]
 mod offering;
-#[path = "support/otlp.rs"]
+#[path = "otlp.rs"]
 mod otlp;
 #[path = "row_level_security.rs"]
 mod row_level_security;
