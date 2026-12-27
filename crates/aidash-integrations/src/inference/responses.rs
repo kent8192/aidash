@@ -46,6 +46,7 @@ impl ResponsesProvider {
 		&self,
 		max_output_tokens: Option<u32>,
 		cache_breakpoints: bool,
+		extended_cache_ttl: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -55,6 +56,7 @@ impl ResponsesProvider {
 			operations: vec![Operation::Chat],
 			max_output_tokens,
 			cache_breakpoints,
+			extended_cache_ttl,
 			call: None,
 			hosts: vec![],
 		});
@@ -351,6 +353,15 @@ impl ModelProvider for ResponsesProvider {
 						self.config.model_id
 					)));
 				}
+				if request.cache_ttl
+					== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour)
+					&& (self.is_plan() || !self.config.supports_extended_cache_ttl())
+				{
+					return Err(Error::Invalid(format!(
+						"model {} does not support 1h prompt cache TTL",
+						self.config.model_id
+					)));
+				}
 				if self.is_plan() {
 					aidash_application::provider_tools::admit_request(
 						&self.config,
@@ -439,6 +450,7 @@ impl ResponsesProvider {
 			.unwrap_or_else(|| session.clone());
 		let context = self.call_context(
 			request.max_output_tokens,
+			false,
 			false,
 			request.provider_tools.clone(),
 		);
@@ -643,6 +655,9 @@ impl ResponsesProvider {
 			&self.call_context(
 				request.max_output_tokens,
 				request.cache_breakpoints,
+				request.cache_breakpoints
+					&& request.cache_ttl
+						== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
 				request.provider_tools.clone(),
 			),
 		)
@@ -718,11 +733,9 @@ impl ResponsesProvider {
 				// A captured prefix keeps the markers it was sent with, so
 				// this call needs the authority to send them again. It is only
 				// replayed when this model accepts them.
-				context
-					.inference
-					.as_mut()
-					.expect("inference context")
-					.cache_breakpoints |= input::has_breakpoints(&body);
+				let inference = context.inference.as_mut().expect("inference context");
+				inference.cache_breakpoints |= input::has_breakpoints(&body);
+				inference.extended_cache_ttl |= input::has_extended_cache_ttl(&body);
 				(
 					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
 					replay_session,

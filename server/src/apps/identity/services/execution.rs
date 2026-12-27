@@ -1159,6 +1159,18 @@ pub(crate) struct WorkerAuthority {
 }
 
 impl WorkerAuthority {
+	/// Lend the step's lease to children that work under it. The slot itself is
+	/// what a child keeps alive, so a cancelled step does not end the lease while
+	/// a child's transaction is still rolling back.
+	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		use aidash_application::task_group::{LentLease, SharedLease};
+		let slot = self.access.read().await;
+		LentLease::new(
+			SharedLease::new(slot.uses.clone(), self.access.clone()),
+			slot.is_active()
+				.then(crate::database::provider_io::lend_lease),
+		)
+	}
 	/// The lease this authority refreshes.
 	pub(crate) fn lease(&self) -> Arc<RwLock<AuthoritySlot>> {
 		self.access.clone()
@@ -4040,64 +4052,6 @@ impl WorkerAuthority {
 		Ok(())
 	}
 
-	/// Browser and stdio Pod sessions register under the Run's lease so a
-	/// Read Recheck can stop either session on withdrawal. Drop the read
-	/// guard before settling placement outside the transaction.
-	async fn session_pod(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		store: &Store,
-		run: &Run,
-	) -> aidash_application::Result<(
-		String,
-		Option<aidash_application::ports::capabilities::pod_operations::PodContext>,
-	)> {
-		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		let tenant = self.access.read().await.identity().tenant.clone();
-		pods::require_app_writable_storage(store, &tenant, run.metadata().task_id).await?;
-		let mut rounds = OutsideRounds::default();
-		let attempted = loop {
-			let placed = rounds.take();
-			let attempt = async {
-				let outer = self.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
-				let result = async {
-					// `register_stdio` writes the Run, which comes before its
-					// Scratch Space (ADR 0256).
-					crate::apps::execution::models::RunInput::hold_run(&mut **access.tx, run.id)
-						.await?;
-					let context = pods::context_under_lease(
-						store,
-						&mut access,
-						&run.metadata(),
-						placed.as_ref(),
-						pods::space_refused,
-					)
-					.await?;
-					if let Some(context) = &context {
-						pod_sessions::register_stdio(
-							&mut access,
-							run.id,
-							context.scratch_space_id(),
-						)
-						.await?;
-					}
-					Ok(context)
-				}
-				.await;
-				access.finish(result).await
-			}
-			.await;
-			if let std::ops::ControlFlow::Break(attempted) = self
-				.settle_outside(outside, &mut rounds, store, run, None, attempt)
-				.await
-			{
-				break attempted;
-			}
-		};
-		Ok((tenant, attempted?))
-	}
-
 	/// The Task Pod of `run`, reached through the lease `outer` this authority
 	/// holds: placed with the lease released (ADR 0255 §4) and checked again
 	/// under the lease refreshed as a Pod file call's return refreshes it,
@@ -6193,17 +6147,8 @@ impl Guard {
 		}
 		rechecked
 	}
-	/// Lend the step's lease to children that work under it. The slot itself is
-	/// what a child keeps alive, so a cancelled step does not end the lease while
-	/// a child's transaction is still rolling back.
 	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
-		use aidash_application::task_group::{LentLease, SharedLease};
-		let slot = self.access.read().await;
-		LentLease::new(
-			SharedLease::new(slot.uses.clone(), self.access.clone()),
-			slot.is_active()
-				.then(crate::database::provider_io::lend_lease),
-		)
+		self.authority().share_lease().await
 	}
 	/// Who the Run acts for, to hold again where work done with its lease
 	/// released is recorded (ADR 0255 §4).
@@ -7074,6 +7019,8 @@ pub(crate) mod safety_stop;
 mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
+#[path = "execution/session_host.rs"]
+mod session_host;
 #[path = "execution/subnodes.rs"]
 pub(crate) mod subnodes;
 

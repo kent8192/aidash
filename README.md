@@ -175,12 +175,13 @@ Re-run `cargo make dev` to rebuild after source changes. The example credentials
 and localhost bindings are for local development. Configure unique credentials
 and an HTTPS endpoint for a deployed Deployment.
 
-The Compose backend is a debug build. Debug builds of the server binaries give
-their Tokio worker threads a 16 MiB stack, because unoptimized frames on a
-Run's memory recall path overflow Tokio's 2 MiB default ([#597](https://github.com/kent8192/aidash/issues/597)).
-Release builds keep Tokio's default. Setting `RUST_MIN_STACK` turns this
-default off and sizes every thread, the workers included; the test scripts and
-CI export `RUST_MIN_STACK=8388608`, so their workers run with 8 MiB.
+The `aidash` and `manage` binaries give Tokio worker threads an 8 MiB stack
+in release builds. A claimed or delegated Run can overflow Tokio's 2 MiB
+default. Debug builds, including the Compose development backend, use 16 MiB
+for workers and the startup thread to accommodate unoptimized frames
+([#597](https://github.com/kent8192/aidash/issues/597)).
+Set `RUST_MIN_STACK` in bytes to override these defaults. For example,
+`RUST_MIN_STACK=8388608` selects an 8 MiB stack in either build.
 
 Compose waits for JetStream readiness and provisions the activation stream and
 durable consumer before starting the backend. The stream is recreated after
@@ -473,6 +474,8 @@ Golden Path also requires subject-scoped remote execution on these real Node pro
 Use `scripts/test-acceptance.sh` to build the current checkout's binary and frontend before running the full gate. The report includes the Git revision, dirty status, source fingerprint and binary digest; changing the source or binary while the gate runs fails verification. The browser authentication fixture exercises real Bearer-authenticated APIs; it does not establish an OIDC provider login flow.
 
 The script's default run keeps only the browser specs tagged `@golden-path`, which need the state its scenarios create. `scripts/test-acceptance.sh --browser-suite` runs every other browser spec after the Node setup alone, so a Golden Path failure does not hide the browser suite. CI runs the two modes as separate jobs.
+
+The default acceptance run first tests the release Worker with two Tokio threads. Two Agents race to claim one Task, then a coordinator delegates a child. Both cases run with `RUST_MIN_STACK` unset and again with an explicit 32 MiB stack. To run only these checks against an existing release build, use `python3 scripts/e2e_worker_stack.py --binary /path/to/release/aidash` with `manage` in the same directory and Docker Compose available.
 
 The Golden Path starts its own disposable PostgreSQL and NATS Compose services and provisions Workload Certificates for its servers, workers, and migrations.
 

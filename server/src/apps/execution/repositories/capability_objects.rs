@@ -966,18 +966,17 @@ impl Runtime {
 		// Serialize the capacity check with commits that charge retained bytes.
 		// The lock is released with this short reservation transaction, before
 		// any bytes are sent to the object store.
-		self.adjust_quota_tx(tx, tenant, 0, "used_bytes", false, 0)
+		let sql = Self::prepare_quota_adjustment(tx, tenant, 0, "used_bytes", false, 0)
+			.await?
+			.returning(["used_bytes", "reserved_bytes"].map(Alias::new))
+			.to_string(PostgresQueryBuilder);
+		let usage: Option<(i64, i64)> = crate::database::native::query_as(&sql)
+			.columns(&["used_bytes", "reserved_bytes"])
+			.fetch_optional(&mut **tx)
 			.await?;
-		let (used, reserved): (i64, i64) = crate::database::native::query_as(
-			&Query::select()
-				.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-				.from(Alias::new("core_quotas"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["used_bytes", "reserved_bytes"])
-		.fetch_one(&mut **tx)
-		.await?;
+		let Some((used, reserved)) = usage else {
+			return Err(quota_refusal(tx, tenant, 0, false).await);
+		};
 		if conversion_credit < 0 || conversion_credit > reserved {
 			return Err(Error::Conflict("TRANSFER_RESERVATION_CHANGED".into()));
 		}
@@ -2161,8 +2160,38 @@ impl Runtime {
 		grandfather_existing: bool,
 		conversion_credit: i64,
 	) -> Result<()> {
+		let sql = Self::prepare_quota_adjustment(
+			tx,
+			tenant,
+			bytes,
+			column,
+			grandfather_existing,
+			conversion_credit,
+		)
+		.await?
+		.to_string(PostgresQueryBuilder);
+		let changed = crate::database::native::query(&sql)
+			.execute(&mut **tx)
+			.await?
+			.rows_affected();
+		if changed != 1 {
+			return Err(quota_refusal(tx, tenant, bytes, grandfather_existing).await);
+		}
+		Ok(())
+	}
+
+	/// Ensure the ledger exists. Only upload checks need the counters returned.
+	async fn prepare_quota_adjustment(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		bytes: i64,
+		column: &str,
+		grandfather_existing: bool,
+		conversion_credit: i64,
+	) -> Result<reinhardt::query::UpdateStatement> {
 		{
 			let query_bind_1 = tenant;
+			// orm-query-exception: creating the ledger needs ON CONFLICT DO NOTHING.
 			crate::database::native::query(
 				&Query::insert()
 					.into_table(Alias::new("core_quotas"))
@@ -2182,67 +2211,59 @@ impl Runtime {
 			.execute(&mut **tx)
 			.await?
 		};
-		let changed = {
-			let query_bind_1 = tenant;
-			let query_bind_2 = bytes;
-			let query_bind_3 = if grandfather_existing {
-				i64::MAX
-			} else {
-				retained_limit(tx, tenant).await?.unwrap_or(i64::MAX)
-			};
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("core_quotas"))
-					.value_expr(
-						Alias::new(column),
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(column))).add(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							),
-						),
-					)
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.and_where(
-						Expr::col(Alias::new(column))
-							.add(Expr::value(query_bind_2))
-							.between(0, query_bind_3),
-					)
-					// A new transfer reservation must fit alongside retained bytes.
-					.and_where(if column == "reserved_bytes" && bytes > 0 {
-						Expr::col(Alias::new("used_bytes"))
-							.add(Expr::col(Alias::new("reserved_bytes")))
-							.add(Expr::value(bytes))
-							.lte(query_bind_3)
-					} else {
-						Expr::value(true).eq(true)
-					})
-					.and_where(if column == "used_bytes" && bytes > 0 && !grandfather_existing {
-						Expr::col(Alias::new("used_bytes"))
-							.add(Expr::col(Alias::new("reserved_bytes")))
-							.sub(Expr::value(conversion_credit))
-							.add(Expr::value(bytes))
-							.lte(query_bind_3)
-					} else { Expr::value(true).eq(true) })
-					.and_where(Expr::col(Alias::new("reserved_bytes")).gte(conversion_credit))
-					.to_string(PostgresQueryBuilder),
+		let limit = if grandfather_existing {
+			i64::MAX
+		} else {
+			retained_limit(tx, tenant).await?.unwrap_or(i64::MAX)
+		};
+		// orm-query-exception: guard the increment against the combined usage in one update.
+		let mut update = Query::update();
+		update
+			.table(Alias::new("core_quotas"))
+			.value_expr(
+				Alias::new(column),
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(column))).add(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(bytes).into()],
+					),
+				),
 			)
-			.execute(&mut **tx)
-			.await?
-		}
-		.rows_affected();
-		if changed != 1 {
-			return Err(quota_refusal(tx, tenant, bytes, grandfather_existing).await);
-		}
-		Ok(())
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(tenant.to_owned()).into()],
+					),
+				),
+			)
+			.and_where(
+				Expr::col(Alias::new(column))
+					.add(Expr::value(bytes))
+					.between(0, limit),
+			)
+			// A new transfer reservation must fit alongside retained bytes.
+			.and_where(if column == "reserved_bytes" && bytes > 0 {
+				Expr::col(Alias::new("used_bytes"))
+					.add(Expr::col(Alias::new("reserved_bytes")))
+					.add(Expr::value(bytes))
+					.lte(limit)
+			} else {
+				Expr::value(true).eq(true)
+			})
+			.and_where(if column == "used_bytes" && bytes > 0 && !grandfather_existing {
+				Expr::col(Alias::new("used_bytes"))
+					.add(Expr::col(Alias::new("reserved_bytes")))
+					.sub(Expr::value(conversion_credit))
+					.add(Expr::value(bytes))
+					.lte(limit)
+			} else {
+				Expr::value(true).eq(true)
+			})
+			.and_where(Expr::col(Alias::new("reserved_bytes")).gte(conversion_credit));
+		Ok(update)
 	}
+
 	/// Remove logical ownership; a later sweep reclaims unreferenced bytes.
 	/// The caller must lock and validate the relevant cleanup or expiry record.
 	pub(crate) async fn erase_committed(

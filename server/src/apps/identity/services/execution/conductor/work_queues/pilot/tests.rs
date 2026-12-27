@@ -2241,16 +2241,23 @@ async fn conducted_hub_near_budget_stores_reference_only_idempotently_and_maps_r
 	let near_limit = ref_tokens;
 
 	// First delivery falls back to reference_only without creating any Thread Attachment spillover.
-	RunInput::team_message(
+	let (result, statements) = crate::egress_tests::statements::recorded(RunInput::team_message(
 		tx.as_mut(),
 		env.node.as_str(),
 		hub_run.id,
 		&message,
 		"team:spoke-note-1",
 		near_limit,
-	)
-	.await
-	.unwrap();
+	))
+	.await;
+	result.unwrap();
+	let writes = statements.iter().filter(|sql| {
+		sql.contains("run_inputs") && (sql.contains("INSERT INTO") || sql.contains("UPDATE "))
+	});
+	assert_eq!(writes.count(), 1, "a fresh input needs only one write");
+	// Check before redelivery, which can repair a missing message ID.
+	let first = RunInput::for_run(tx.as_mut(), hub_run.id).await.unwrap();
+	assert_eq!(first[0].message_id, Some(message.id));
 
 	// Idempotent redelivery succeeds without duplicating rows.
 	RunInput::team_message(

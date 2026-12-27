@@ -22,7 +22,7 @@ use aidash_domain::{
 	lost_call::{NothingCommitted, UnknownOutcome},
 	media::ModelMedia,
 	model::ModelConfig,
-	provider::cache::{CacheDecision, CacheResolution},
+	provider::cache::{CacheDecision, CacheResolution, ResolvedCacheTtl},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
 	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
@@ -44,6 +44,22 @@ fn descriptor_config<'a>(context: &'a Context, identity: &QualifiedRef) -> Optio
 		.iter()
 		.find(|binding| binding.identity == *identity)
 		.map(|binding| &binding.definition.config)
+}
+
+/// Whether this Run's role expects cross-Stint waits under `prompt_cache_ttl: auto` (ADR 0267).
+fn expects_cross_stint_waits(run: &Run, tools: &Tools) -> bool {
+	run.agent_id == aidash_domain::tool::conductor::ID
+		|| run
+			.context
+			.role_prompt
+			.as_ref()
+			.is_some_and(aidash_domain::role_prompts::Pinned::expects_cross_stint_waits)
+		|| tools.values().any(|tool| {
+			matches!(
+				&tool.contract().identity,
+				ToolIdentity::Builtin(id) if id == "builtin:ask"
+			)
+		})
 }
 
 /// Resolve a receipt's authority from the admitted binding, never the call alias.
@@ -1495,6 +1511,9 @@ impl<'a> Executor<'a> {
 			rendered_dependencies = Some(rendered);
 			request.routing_run = Some(run.id);
 			request.cache_breakpoints = prompt_cache == CacheResolution::Markers;
+			request.cache_ttl = request
+				.cache_breakpoints
+				.then_some(ResolvedCacheTtl::FiveMinutes);
 
 			request
 		} else {
@@ -1751,6 +1770,7 @@ impl<'a> Executor<'a> {
 				CacheDecision {
 					resolution: prompt_cache,
 					breakpoints: request.cache_breakpoints,
+					cache_ttl: request.cache_ttl,
 				},
 			)
 			.await;
@@ -2508,6 +2528,11 @@ impl<'a> Executor<'a> {
 				let mut policy = context::policy::Effective::of(agent.context_policy.as_ref());
 				let model = self.environment.provider(model_cfg.clone())?;
 				let tools = self.environment.binding_resolver().tools(run).await?;
+				let main_cache_ttl = model_cfg.resolve_prompt_cache_ttl(
+					agent.prompt_cache,
+					agent.prompt_cache_ttl,
+					expects_cross_stint_waits(run, &tools),
+				);
 				let task = home.task().await?;
 				if task.status == aidash_domain::TaskStatus::Completed {
 					run.state = RunState::Completed(TerminalState {});
@@ -3660,6 +3685,7 @@ impl<'a> Executor<'a> {
 				request.cache_breakpoints = prompt_cache == CacheResolution::Markers
 					&& (fixed_tools
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
+				request.cache_ttl = main_cache_ttl.filter(|_| request.cache_breakpoints);
 				request.routing_run = Some(run.id);
 				drop(building);
 				let isolated_delivery_context = isolated_replay.as_ref().unwrap_or(&context);
@@ -3746,7 +3772,7 @@ impl<'a> Executor<'a> {
 					// Recording the attempt locks the Run row, which the authority scope
 					// can hold until it is released.
 					let started = match dispatched {
-						Ok(()) => store.start_inference(run, token, attempt).await,
+						Ok(()) => store.start_main_inference(run, token, attempt, input_seq).await,
 						Err(error) => Err(error),
 					};
 					if let Err(error) = started {
@@ -3765,7 +3791,11 @@ impl<'a> Executor<'a> {
 						.unwrap_or_default();
 					let mut progress = progress::ProgressBuffer::withholding_text(started, false)
 						.with_spool_capture(capture, self.environment.worker_spool(), capture_tenant);
-					let decision = CacheDecision { resolution: prompt_cache, breakpoints: request.cache_breakpoints };
+					let decision = CacheDecision {
+						resolution: prompt_cache,
+						breakpoints: request.cache_breakpoints,
+						cache_ttl: request.cache_ttl,
+					};
 					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None, decision).await;
 					if let Some(probe) = &mut progress.cache {
 						probe.fixed_instruction_bytes = floor;
@@ -6160,6 +6190,7 @@ impl<'a> Executor<'a> {
 						// A Conductor wait the Card Writer refused to re-enter wakes the
 						// Run instead of trying the next way to wait (ADR 0240 §6).
 						let mut refused_wait = false;
+						let is_conductor = run.agent_id == aidash_domain::tool::conductor::ID;
 						let team_was_out = matches!(filter, WaitFilter::TeamTasks { .. });
 						if filter.tasks().is_some()
 							&& !continuing
@@ -6207,6 +6238,11 @@ impl<'a> Executor<'a> {
 								returned = home.handoff_answer(child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
+						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
+						if !home.local() {
+							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
+						}
 						if team_was_out && !has_more {
 							// A hand-over alone leaves the team outstanding, just as a
 							// member result alone leaves the hand-over outstanding.
@@ -6214,8 +6250,7 @@ impl<'a> Executor<'a> {
 								&& events.iter().all(|event| {
 									event.duty_event.is_none() && Some(event.task_id) == ended_handoff
 								});
-							let person_or_request_only = run.agent_id
-								== aidash_domain::tool::conductor::ID
+							let person_or_request_only = is_conductor
 								&& events.is_empty()
 								&& input && waking().all(|msg| {
 									!msg.is_data
@@ -6223,17 +6258,20 @@ impl<'a> Executor<'a> {
 											aidash_domain::run_input::CONDUCTOR_REQUEST_PREFIX,
 										)
 								});
+							// A quiet waiting Conductor must not discard its team wait at
+							// the 1-hour timer (ADR 0267); it re-enters via the gate below.
+							let quiet_conductor = is_conductor
+								&& !refused_wait
+								&& !continuing
+								&& !input
+								&& events.is_empty()
+								&& !remote_changed;
 							let keep_team_wait =
-								!continuing && (handoff_only || person_or_request_only);
+								!continuing && (handoff_only || person_or_request_only || quiet_conductor);
 							if !keep_team_wait {
 								run.recovery.team_wait = false;
 								run.recovery.team_tasks.clear();
 							}
-						}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
-						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
-						if !home.local() {
-							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
 						}
 						if !refused_wait && !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
 							if let Some(summary) = & remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
@@ -6246,6 +6284,63 @@ impl<'a> Executor<'a> {
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
 									refused_wait = true;
+								}
+							}
+						}
+						// Waiting Conductors do not perform quiet `reason: ceiling` LLM
+						// wakes while awaited work remains open (ADR 0267): re-enter
+						// TaskWait through the Card Writer gate, waking only when the gate
+						// denies the wait or nothing awaited remains running.
+						if is_conductor && !refused_wait && !continuing && !input && events.is_empty() && !remote_changed {
+							let awaiting_work = run.recovery.team_wait
+								|| run.recovery.handoff_task.is_some()
+								|| if matches!(resume, ResumeState::ToolCall(_)) {
+									if let Some(summary) = &remote {
+										summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) > 0
+									} else {
+										store.unfinished_owned_tasks(run).await? > 0
+									}
+								} else {
+									false
+								};
+							if awaiting_work {
+								let scanned = inputs.last().map_or(observed, |msg| msg.seq.max(observed));
+								if let ResumeState::ToolCall(state) = &mut resume {
+									state.included_input_seq = scanned;
+								}
+								run.observed_input_seq = run.observed_input_seq.max(scanned);
+								if let Some(summary) = &remote {
+									run.recovery.remote_task_fingerprint = Some(summary.fingerprint());
+								}
+								let wake_at = chrono::Utc::now()
+									+ children_ceiling(store, home.as_ref(), run).await?;
+								let cause = if run.recovery.team_wait {
+									TaskWaitCause::TeamStillOut
+								} else if run.recovery.handoff_task.is_some() {
+									TaskWaitCause::HandoffStillOut
+								} else {
+									TaskWaitCause::ChildrenStillRunning
+								};
+								let before = run.clone();
+								let event = enter_task_wait(
+									run,
+									TaskWaitEntry {
+										wake_at,
+										cursor,
+										resume: resume.clone(),
+										cause,
+									},
+								)?;
+								match conductor_gate::save_reentry(store, run, token, event).await? {
+									None => return Ok(()),
+									Some(denial) => {
+										conductor_gate::wake_refused(run, before, &denial);
+										refused_wait = true;
+										if team_was_out {
+											run.recovery.team_wait = false;
+											run.recovery.team_tasks.clear();
+										}
+									}
 								}
 							}
 						}
@@ -7167,6 +7262,14 @@ async fn invoke_sequential(
 		guard.release().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
+	} else if matches!(contract.identity, ToolIdentity::AgentPlugin(_))
+		&& contract.disclosure == aidash_domain::tool::DisclosureBoundary::Local
+	{
+		// A stdio plugin runs in the Task Pod. Its host checks approval and
+		// the Run under fresh authority before contacting the Runner.
+		guard.release().await?;
+		visibility.suspend().await?;
+		invoke().await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.

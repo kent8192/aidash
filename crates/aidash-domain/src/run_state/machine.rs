@@ -1192,6 +1192,10 @@ fn apply_observation(
 				slot.recovery.account_suspension_epoch = Some(epoch);
 			}
 			let mut effects = RunEffects::base(event_kind);
+			// A pause overlays the same pending state as the locked control writer.
+			effects.clear_current_wait = false;
+			effects.clear_retry = event_kind == RunEventKind::NodeUnreachable;
+			effects.clear_lease_recoveries_and_placement = false;
 			if !keep_existing_protection {
 				slot.causes.wait(WaitKind::Person, detail.clone(), None);
 				if slot.control != RunControl::Paused || slot.control_source != source {
@@ -1367,6 +1371,12 @@ fn apply_control(
 		action,
 		source,
 	)?;
+	let resuming = action == RunControlAction::Resume && slot.control == RunControl::Paused;
+	let released = if resuming {
+		slot.recovery.release_pause(&slot.state, &slot.causes)
+	} else {
+		Default::default()
+	};
 	let to = action.control();
 	slot.control = to;
 	slot.control_source = source;
@@ -1379,23 +1389,11 @@ fn apply_control(
 			ControlSource::System => intervention::Kind::BudgetStop,
 		}),
 		RunControlAction::Resume => {
-			slot.recovery.repeated_refusal = None;
-			slot.recovery.paused_call = None;
-			slot.recovery.outage = None;
-			slot.recovery.account_suspension_epoch = None;
-			if slot.recovery.semantic_reason.is_some() || slot.recovery.context_reason.is_some() {
-				slot.recovery.retry = None;
-				slot.recovery.semantic_reason = None;
-				slot.recovery.context_reason = None;
-				slot.recovery.summary_exhaustion = None;
-				slot.recovery.decision_cycle = slot.recovery.decision_cycle.saturating_add(1);
-				slot.recovery.decider_retry = 0;
-				slot.recovery.node_retry = 0;
-			} else if slot.recovery.node_retry > 0 {
-				slot.recovery.retry = None;
-				slot.recovery.node_retry = 0;
+			match &released.wait {
+				super::ResumeWait::Keep => {}
+				super::ResumeWait::Clear => slot.causes.current_wait = None,
+				super::ResumeWait::Restore(wait) => slot.causes.current_wait = Some(wait.clone()),
 			}
-			slot.causes.current_wait = None;
 			intervention::Recovery::waiting(&slot.state)
 		}
 		RunControlAction::Cancel => {
@@ -1411,12 +1409,12 @@ fn apply_control(
 	};
 	let effects = RunEffects {
 		lease: LeaseEffect::Keep,
-		clear_retry: action == RunControlAction::Resume,
+		clear_retry: resuming && slot.recovery.retry.is_none(),
 		clear_decider_retry: false,
 		clear_node_retry: false,
-		clear_outage: action == RunControlAction::Resume,
+		clear_outage: resuming,
 		clear_lease_recoveries_and_placement: false,
-		clear_current_wait: action == RunControlAction::Resume,
+		clear_current_wait: released.wait == super::ResumeWait::Clear,
 		control: ControlEffect::Change {
 			to,
 			source,

@@ -474,9 +474,9 @@ impl RuntimeTasks {
 			);
 		}
 		tasks.spawn_worker("sandbox", federation.sandbox.clone().run(receiver.clone()));
-		tasks.spawn_service(
-			"metrics",
-			runtime_task(crate::apps::execution::services::metrics::run(
+		spawn_metrics(
+			&mut tasks,
+			crate::apps::execution::services::metrics::run(
 				Some(federation.store.pool.clone()),
 				operation_runner(&federation.store).ok(),
 				coordinator.clone(),
@@ -492,7 +492,7 @@ impl RuntimeTasks {
 				.into_iter()
 				.flatten()
 				.collect(),
-			)),
+			),
 		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
@@ -1383,6 +1383,20 @@ pub(crate) async fn await_runtime_drains(
 	run_drains.drain_all().await;
 }
 
+// A service that returns before shutdown stops the whole supervisor, so
+// decide whether to register the sampler before spawning it.
+fn spawn_metrics(
+	tasks: &mut aidash_runtime::Supervisor,
+	work: impl Future<Output = Result<()>> + Send + 'static,
+) {
+	if crate::telemetry::should_sample_metrics() {
+		tasks.spawn_service("metrics", runtime_task(work));
+	}
+}
+
+#[cfg(test)]
+mod metrics_tests;
+
 async fn runtime_task(
 	work: impl std::future::Future<Output = Result<()>>,
 ) -> aidash_application::Result<()> {
@@ -1966,7 +1980,7 @@ pub(crate) fn marketplace_provenance_scope<'a>(
 pub(crate) fn catalog_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::catalog::NativeCatalog<'_> {
-	crate::apps::identity::repositories::catalog::NativeCatalog(access)
+	crate::apps::identity::repositories::catalog::NativeCatalog::new(access)
 }
 
 pub(crate) fn catalog_mutation_scope<'a>(
@@ -2420,8 +2434,9 @@ pub(crate) fn registry_verification_scope<'a>(
 
 pub(crate) fn stream_authority_store(
 	threads: &crate::apps::identity::services::thread::Threads,
+	check: crate::apps::identity::services::thread::StreamCheck,
 ) -> crate::apps::identity::repositories::visibility::stream::Authority<'_> {
-	crate::apps::identity::repositories::visibility::stream::Authority { threads }
+	crate::apps::identity::repositories::visibility::stream::Authority { threads, check }
 }
 
 /// Thread policies and atomic writes share the caller's existing authority transaction.

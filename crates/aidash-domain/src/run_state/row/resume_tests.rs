@@ -18,9 +18,59 @@ fn raw() -> RawRun {
     })).unwrap()
 }
 #[rstest]
+fn a_plain_pause_releases_its_wait_without_rewriting_pending(mut raw: RawRun) {
+	raw.pending["recovery"] = json!({"retry":null});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Person, "route unavailable", None);
+	let update = raw.resume_update(None).unwrap();
+	assert!(update.pending.is_none());
+	assert_eq!(update.wait, ResumeWait::Clear);
+
+	raw.metadata.control = RunControl::Active;
+	assert_eq!(raw.resume_update(None).unwrap().wait, ResumeWait::Keep);
+}
+
+#[rstest]
+fn a_recovery_rewrite_preserves_a_live_timer_wait(mut raw: RawRun) {
+	raw.metadata.phase = RunPhase::Waiting;
+	raw.pending["data"] = json!({
+		"reason":"timer","wake_at":"2030-01-01T00:00:00Z","resume":{"phase":"READY","data":{}}
+	});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Service, "waiting for a timer", None);
+	let update = raw.resume_update(None).unwrap();
+	assert_eq!(update.pending.unwrap()["data"], raw.pending["data"]);
+	assert_eq!(update.wait, ResumeWait::Keep);
+}
+
+#[rstest]
+fn a_system_pause_over_a_timer_restores_the_timer_in_the_locked_update(mut raw: RawRun) {
+	raw.metadata.phase = RunPhase::Waiting;
+	raw.metadata.control_source = crate::ControlSource::System;
+	raw.pending["data"] = json!({
+		"reason":"timer","wake_at":"2030-01-01T00:00:00Z","resume":{"phase":"READY","data":{}}
+	});
+	raw.pending["recovery"] = json!({"retry":null});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Person, "authority withdrawn", None);
+	let update = raw.resume_update(None).unwrap();
+	assert!(update.pending.is_none());
+	assert!(matches!(
+		update.wait,
+		ResumeWait::Restore(CurrentWait {
+			kind: WaitKind::Service,
+			..
+		})
+	));
+}
+
+#[rstest]
 fn queue_hold_fenced_run_refuses_ordinary_resume(mut raw: RawRun) {
 	raw.pending["recovery"]["queue_hold_fenced"] = json!(true);
-	let err = raw.resumed_pending().unwrap_err();
+	let err = raw.resumed_pending(None).unwrap_err();
 	assert!(
 		matches!(err, crate::Error::Conflict(_)),
 		"expected Conflict for queue_hold_fenced resume, got {err:?}"
