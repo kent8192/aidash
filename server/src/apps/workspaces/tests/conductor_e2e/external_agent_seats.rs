@@ -1261,7 +1261,7 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 				let current = seat().await.unwrap();
 				assert!(!current.phase().is_terminal(), "{:?}", current.causes);
 				matches!(&current.state, aidash_domain::RunState::Waiting(wait)
-				if matches!(wait.as_ref(), aidash_domain::WaitingState::Human {answer_by: None, ..}))
+				if matches!(wait.as_ref(), aidash_domain::WaitingState::Human {answer_by: None,resume:aidash_domain::run_state::ResumeState::ToolCall(_), ..}))
 			},
 		)
 		.await;
