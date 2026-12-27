@@ -117,6 +117,20 @@ pub async fn tool_entry(
 	admit(scope, reference, action, Some(tool), &[]).await
 }
 
+/// Plan a conducted Participant's tool allowance. Only the Catalog restriction
+/// names the Participant (ADR 0095). The requester still needs tool.invoke under
+/// the current policy (ADR 0174) and the Run checks the grant again on use.
+pub async fn participant_tool_entry(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	tool: &str,
+	node: &aidash_domain::nodes::NodeAddress,
+	participant: &EntityRef,
+) -> Result<Entry> {
+	let subject = aidash_domain::qualified_agent(node, &participant.id, &participant.version);
+	admit_for(scope, reference, "tool.invoke", Some(tool), &[subject]).await
+}
+
 /// Why a Run may not go on using `reference`, one of its Binding's definitions. `entry` is
 /// its raw definition, approved or not; the version is named only to a holder of
 /// `registry.read` on it. A definition that is still approved is not named at all.
@@ -148,6 +162,22 @@ async fn admit(
 	tool: Option<&str>,
 	users: &[EntityRef],
 ) -> Result<Entry> {
+	let delegated = users
+		.iter()
+		.map(|agent| scope.agent_subject(agent))
+		.collect::<Option<Vec<_>>>()
+		.filter(|subjects| !subjects.is_empty());
+	let direct_users = delegated.unwrap_or_else(|| vec![scope.direct_user(reference)]);
+	admit_for(scope, reference, action, tool, &direct_users).await
+}
+
+async fn admit_for(
+	scope: &mut dyn CatalogScope,
+	reference: &EntityRef,
+	action: &str,
+	tool: Option<&str>,
+	direct_users: &[String],
+) -> Result<Entry> {
 	use crate::registry::system::{can_admit_without_catalog_approval, may_have_implicit_approval};
 
 	let requires_implicit_approval = scope.inherited_lease() && !scope.approved(reference);
@@ -163,13 +193,7 @@ async fn admit(
 	// The restriction is checked on every use, including a cached or inherited
 	// admission: an agent's approved closure does not make a dependency usable
 	// by another agent that a delegated Run adds to the subject chain.
-	let delegated = users
-		.iter()
-		.map(|agent| scope.agent_subject(agent))
-		.collect::<Option<Vec<_>>>()
-		.filter(|subjects| !subjects.is_empty());
-	let direct_users = delegated.unwrap_or_else(|| vec![scope.direct_user(reference)]);
-	for direct_user in &direct_users {
+	for direct_user in direct_users {
 		if !scope.permits_restriction(reference, direct_user).await? {
 			// A restriction narrows the Tenant policy; refuse exactly as an
 			// unapproved version does, without disclosing the restriction.

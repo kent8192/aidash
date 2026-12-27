@@ -719,3 +719,71 @@ async fn the_child_still_needs_the_current_approval_after_a_delegation_pin() {
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
+
+/// A conducted seat's tools are used by its exact Agent on that Node. A
+/// warm Catalog lookup must not let the requester or a different seat use it.
+#[rstest]
+#[tokio::test]
+async fn a_participant_tool_uses_the_seat_restriction_and_requester_policy() {
+	use aidash_domain::nodes::{DeploymentId, NodeName};
+	let deployment = DeploymentId::parse("aidash://local").unwrap();
+	let node = deployment.node(NodeName::derived("acme"));
+	let elsewhere = deployment.node(NodeName::derived("elsewhere"));
+	let participant = reference("specialist");
+	let tool = reference("first");
+	let mut scope = Fixture::new();
+	scope.documents[0]["kind"] = json!("tool");
+	scope.restricted_ids.insert(tool.id.clone());
+	scope
+		.restriction_admits
+		.insert(aidash_domain::qualified_agent(
+			&node,
+			&participant.id,
+			&participant.version,
+		));
+	pin_for_delegation(&mut scope).await.unwrap();
+	scope.inherited = true;
+
+	let admitted = participant_tool_entry(&mut scope, &tool, "shell", &node, &participant)
+		.await
+		.unwrap();
+	assert_eq!(admitted.id, tool.id);
+	assert!(
+		scope
+			.calls
+			.iter()
+			.any(|call| call == "require:first:tool.invoke")
+	);
+	let another_version = EntityRef {
+		version: "2.0.0".into(),
+		..participant.clone()
+	};
+	for (address, agent) in [
+		(&elsewhere, &participant),
+		(&node, &another_version),
+		(&node, &reference("other")),
+	] {
+		assert!(matches!(
+			participant_tool_entry(&mut scope, &tool, "shell", address, agent).await,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+		));
+	}
+	assert!(matches!(
+		tool_entry(&mut scope, &tool, "tool.invoke", "shell").await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+
+	// In another transaction the eligible Agent cannot override the requester.
+	scope.admissions.clear();
+	scope.denied = Some("tool.invoke".into());
+	assert!(matches!(
+		participant_tool_entry(&mut scope, &tool, "shell", &node, &participant).await,
+		Err(Error::AuthorityRefused(_))
+	));
+	scope.denied = None;
+	scope.approved.clear();
+	assert!(matches!(
+		participant_tool_entry(&mut scope, &tool, "shell", &node, &participant).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+}
