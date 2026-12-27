@@ -5,7 +5,8 @@ use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
 use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
-		Judgment, JudgmentOutcome, OutcomeDeclaration, PendingJudgment, Verdict, VerdictRecord,
+		JudgeCandidateModel, JudgeSelection, Judgment, JudgmentOutcome, OutcomeDeclaration,
+		PendingJudgment, Verdict, VerdictRecord,
 		budget::NotYetBudget,
 		evidence::{
 			Evidence, JudgmentValidityFingerprint, ProgressEvidenceFingerprint,
@@ -13,6 +14,7 @@ use aidash_domain::{
 		},
 		judge_input_digest,
 		scope::GoalRevision,
+		select_goal_judge,
 		settlement::{DEFAULT_MAX_PARSE_ATTEMPTS, JudgmentSubject, LogicalJudgmentKey},
 	},
 	model_call::Purpose,
@@ -66,6 +68,35 @@ impl Executor<'_> {
 			.await
 	}
 
+	/// The Task refused the form of the final answer (#1657 d21). The Agent
+	/// reads why and answers again; keep the current Goal revision's judging
+	/// budget and evidence intact because the Goal itself did not change.
+	pub(super) async fn correct_answer(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		let text = run.state.tool()?.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+		run.context.push(ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused {
+				reason: reason.to_owned(),
+			},
+		});
+		clear_completion_draft(&mut run.context);
+		run.step += 1;
+		run.state = RunState::Thinking(ThinkingState::default());
+		self.environment
+			.store()
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::AnswerInvalid,
+			)
+			.await
+	}
+
 	/// Outer `None` means this step saved a continuation. Inner `None`
 	/// means the Task has no Goal and may complete.
 	#[allow(clippy::too_many_arguments)]
@@ -84,6 +115,7 @@ impl Executor<'_> {
 		revision: GoalRevision,
 	) -> Result<Option<Option<Judgment>>> {
 		let epoch = run.state.tool()?.response_epoch;
+		let mut hold_reason = None;
 		let mut record = run
 			.context
 			.goal_judging
@@ -159,6 +191,7 @@ impl Executor<'_> {
 							reason,
 						},
 						model: None,
+						same_family_judge: false,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
 						input_digest: Some(judge_input_digest(evidence, answer, revision)?),
@@ -181,38 +214,52 @@ impl Executor<'_> {
 					attempt_index,
 					outcome: JudgmentOutcome::InFlightUnknown,
 				};
-				let (parsed, model, cost_nanocredits) = self
+				match self
 					.call_goal_judge(
 						outside, run, token, agent, visibility, &goal, answer, evidence, pending,
 					)
-					.await?;
-				let outcome = if let Some(judgment) = parsed {
-					let paid = VerdictRecord {
-						run_id: run.id,
-						response_epoch: epoch,
-						goal: goal.clone(),
+					.await?
+				{
+					JudgeCallOutcome::Verdict {
 						judgment,
-						model: Some(model),
+						model,
+						same_family_judge,
 						cost_nanocredits,
-						judged_at: chrono::Utc::now(),
-						input_digest: Some(digest.clone()),
-						identity: None,
-					};
-					record = Some(paid.clone());
-					JudgmentOutcome::Recorded(Box::new(paid))
-				} else {
-					JudgmentOutcome::Malformed
-				};
-				run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
-					key: key.clone(),
-					attempt_index,
-					outcome,
-				}));
-				// Never contact Home with a paid result until another worker can recover it.
-				store.checkpoint_goal(run, token).await?;
-				if goal_changed(home, &goal, revision).await? {
-					self.restart_after_goal_edit(run, token).await?;
-					return Ok(None);
+					} => {
+						let outcome = if let Some(judgment) = judgment {
+							let paid = VerdictRecord {
+								run_id: run.id,
+								response_epoch: epoch,
+								goal: goal.clone(),
+								judgment,
+								model: Some(model),
+								same_family_judge,
+								cost_nanocredits,
+								judged_at: chrono::Utc::now(),
+								input_digest: Some(digest.clone()),
+								identity: None,
+							};
+							record = Some(paid.clone());
+							JudgmentOutcome::Recorded(Box::new(paid))
+						} else {
+							JudgmentOutcome::Malformed
+						};
+						run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+							key: key.clone(),
+							attempt_index,
+							outcome,
+						}));
+						// Never contact Home with a paid result until another worker can recover it.
+						store.checkpoint_goal(run, token).await?;
+						if goal_changed(home, &goal, revision).await? {
+							self.restart_after_goal_edit(run, token).await?;
+							return Ok(None);
+						}
+					}
+					JudgeCallOutcome::Hold(reason) => {
+						hold_reason = Some(reason);
+						break;
+					}
 				}
 				let fresh = self
 					.environment
@@ -226,7 +273,7 @@ impl Executor<'_> {
 				}
 				attempt_index += 1;
 			}
-			if record.is_none() {
+			if record.is_none() && hold_reason.is_none() {
 				last_error = Some(Error::Invalid(
 					"The Goal judge returned invalid JSON".into(),
 				));
@@ -363,6 +410,11 @@ impl Executor<'_> {
 					"{message} {reason}\nPlease clarify the Goal or advise how to proceed."
 				))
 			}
+		} else if let Some(reason) = hold_reason {
+			candidate = run.clone();
+			Some(format!(
+				"Goal judgment is on hold: {reason}\nPlease update the Tenant Goal judge settings or advise how to proceed."
+			))
 		} else {
 			candidate = run.clone();
 			let detail = last_error
@@ -436,35 +488,38 @@ impl Executor<'_> {
 		Ok(None)
 	}
 
-	async fn judge_model(
-		&self,
-		run: &Run,
-		agent: &ExecutionAgent,
-	) -> Result<(EntityRef, ModelConfig)> {
-		let remote = self
+	async fn judge_model(&self, run: &Run, agent: &ExecutionAgent) -> Result<JudgeSelection> {
+		let working_entry = self
 			.environment
-			.authority()
-			.is_some_and(|authority| authority.is_remote());
-		let judge = if remote {
-			None
-		} else {
-			self.environment.goal_judge_model(run).await?
+			.catalog()
+			.get_for_run(run, &agent.model.id, &agent.model.version)
+			.await?;
+		let working_candidate = JudgeCandidateModel {
+			reference: EntityRef {
+				id: working_entry.id,
+				version: working_entry.version,
+			},
+			config: ModelConfig::from_stored(working_entry.config)?,
 		};
-		let definition = match judge {
-			Some(definition) => definition,
-			None => {
-				self.environment
-					.catalog()
-					.get_for_run(run, &agent.model.id, &agent.model.version)
-					.await?
-			}
-		};
-		let reference = EntityRef {
-			id: definition.id,
-			version: definition.version,
-		};
-		let config = ModelConfig::from_stored(definition.config)?;
-		Ok((reference, config))
+		let working_family = working_candidate.config.model_family();
+		// Resolve in the executing Tenant for both local and remote Runs (ADR 0270).
+		let policy = self.environment.goal_judge_config(run).await?;
+		let mut candidates = Vec::with_capacity(policy.models.len());
+		for definition in policy.models {
+			let reference = EntityRef {
+				id: definition.id,
+				version: definition.version,
+			};
+			let config = ModelConfig::from_stored(definition.config)?;
+			candidates.push(JudgeCandidateModel { reference, config });
+		}
+		select_goal_judge(
+			&[working_family],
+			&candidates,
+			Some(&working_candidate),
+			policy.require_distinct_judge_family,
+		)
+		.ok_or_else(|| Error::Invalid("No Goal judge model available".into()))
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -479,8 +534,15 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 		pending: PendingJudgment,
-	) -> Result<(Option<Judgment>, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent).await?;
+	) -> Result<JudgeCallOutcome> {
+		let (reference, config, same_family_judge) = match self.judge_model(run, agent).await? {
+			JudgeSelection::Selected {
+				reference,
+				config,
+				same_family_judge,
+			} => (reference, config, same_family_judge),
+			JudgeSelection::Hold { reason } => return Ok(JudgeCallOutcome::Hold(reason)),
+		};
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
@@ -522,8 +584,23 @@ impl Executor<'_> {
 				|text| Judgment::parse(text).ok(),
 			)
 			.await?;
-		Ok((judgment, reference, cost_nanocredits))
+		Ok(JudgeCallOutcome::Verdict {
+			judgment,
+			model: reference,
+			same_family_judge,
+			cost_nanocredits,
+		})
 	}
+}
+
+enum JudgeCallOutcome {
+	Verdict {
+		judgment: Option<Judgment>,
+		model: EntityRef,
+		same_family_judge: bool,
+		cost_nanocredits: Option<i64>,
+	},
+	Hold(&'static str),
 }
 
 /// Counts the exact UTF-8 byte length a JSON string acquires when serialized

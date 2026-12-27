@@ -637,6 +637,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	capabilities.stop().await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let jobs = DriveJobsRow::objects()
+		.all()
 		.all_with_executor(&mut *tx)
 		.await
 		.unwrap();
@@ -658,9 +659,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
-	#[future] pod: Pod,
-) {
+async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(#[future] pod: Pod) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
@@ -701,9 +700,15 @@ async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
 		federation: p.f.clone(),
 	};
 	p.runner.script([
-		call("goal_propose", json!({"goal":"Find the instrument reading."})),
+		call(
+			"goal_propose",
+			json!({"goal":"Find the instrument reading."}),
+		),
 		call("topology_apply", json!({"document":doc.to_string()})),
-		call("work_handoff", json!({"instruction":"Ask for the reading."})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Ask for the reading."}),
+		),
 	]);
 	p.runner.script_for(
 		"hub",

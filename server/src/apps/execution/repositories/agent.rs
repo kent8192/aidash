@@ -212,11 +212,18 @@ async fn read_wait_events(
 #[async_trait]
 impl ExecutionStore for RunStore {
 	async fn duty_script(&self, run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		use crate::apps::registry::repositories::script_tools::invocation_of_task;
 		let task = run.task_id;
+		let tenant = self.scope.tenant_name();
 		Ok(self
 			.store
 			.pool
 			.scoped(&self.scope, async |tx| {
+				if let Some(tenant) = tenant
+					&& let Some(call) = invocation_of_task(&mut **tx, tenant.as_str(), task).await?
+				{
+					return Ok(aidash_domain::duties::scripts::TaskScript::Tool(call.id));
+				}
 				crate::apps::workspaces::repositories::duty_scripts::invocation(&mut **tx, task)
 					.await
 			})
@@ -1087,7 +1094,8 @@ async fn beside_step<T: Send + 'static>(
 	output.value.map_err(Into::into)
 }
 
-struct NativeHome(Home);
+use super::task_pods::fold::gate;
+struct NativeHome(Home, std::sync::Mutex<Option<Arc<gate::Prepared>>>);
 
 #[async_trait]
 impl ExecutionHome for NativeHome {
@@ -1314,15 +1322,54 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
+	async fn prepare_completion(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		let _ = outside;
+		let (home, run, completion) = (self.0.clone(), run.clone(), completion.clone());
+		let (outcome, prepared) = beside_step(move |outside| {
+			Box::pin(async move { gate::prepare(outside, &home, &run, &completion).await })
+		})
+		.await?;
+		*self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.map(Arc::new);
+		Ok(outcome)
+	}
+	async fn completion_review_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		let _ = outside;
+		let (home, run) = (self.0.clone(), run.clone());
+		beside_step(move |outside| {
+			Box::pin(async move { gate::decision(outside, &home, &run, id).await })
+		})
+		.await
+	}
 	async fn complete(
 		&self,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
-		Home::complete(&self.0, key, completion, abandon)
-			.await
-			.map_err(Into::into)
+		let prepared = self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.take();
+		let result =
+			Home::complete_prepared(&self.0, key, completion, abandon, prepared.clone()).await;
+		if let Some(prepared) = prepared.and_then(Arc::into_inner) {
+			prepared.release().await;
+		}
+		result.map_err(Into::into)
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		Home::abandon_unassigned(&self.0, parent, ids)
@@ -2088,7 +2135,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			.map(|authority| authority as &dyn ExecutionAuthority)
 	}
 	fn home(&self, _run: &Run) -> Box<dyn ExecutionHome> {
-		Box::new(NativeHome(self.native_home()))
+		Box::new(NativeHome(self.native_home(), Default::default()))
 	}
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent> {
 		let _ = entry;
@@ -2219,24 +2266,54 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
-	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_config(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		use crate::apps::identity::repositories::goal_judge;
-		let scope = self.federation.store.run_tenancy(run.id).await?;
-		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
-			return Ok(None);
-		};
+		let metadata = run.metadata();
 		let store = self.federation.store.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						match goal_judge::read(tx, &tenant).await? {
-							Some(reference) => goal_judge::registered(tx, &reference).await,
-							None => Ok(None),
+				let config = crate::authorization::execution::with_run_access(
+					outside,
+					&store,
+					&metadata,
+					true,
+					async |access| {
+						let tenant = access.identity.tenant.clone();
+						let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
+						let mut models = Vec::with_capacity(policy.models.len());
+						for reference in &policy.models {
+							// Enforce current Node catalog approval and `model.infer`
+							// authority before a candidate can receive a transcript.
+							match crate::authorization::catalog::entry(
+								access,
+								reference,
+								"model.infer",
+							)
+							.await
+							{
+								Ok(entry) => models.push(entry),
+								Err(
+									crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_),
+								) => {}
+								Err(error) => return Err(error),
+							}
 						}
-					})
-					.await
+						Ok(
+							aidash_application::ports::execution::TenantGoalJudgeConfig {
+								models,
+								require_distinct_judge_family: policy.require_distinct_judge_family,
+							},
+						)
+					},
+				)
+				.await?
+				.ok_or_else(|| {
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+				})?;
+				Ok::<_, crate::Error>(config)
 			})
 		})
 		.await
@@ -2345,6 +2422,40 @@ impl ExecutionEnvironment for Environment<'_> {
 			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
+	}
+	async fn run_script_tool(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		invocation: Uuid,
+	) -> Result<Value> {
+		use super::tools::script::command::{ScriptEnd, execute};
+		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_application::Error;
+		if run.id != self.step_run.id {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let home = self.native_home();
+		let authority = home.authority.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+		let call = ScriptCall::Own(invocation);
+		match execute(outside, &self.federation.store, authority, run, call)
+			.await
+			.map_err(Error::from)
+		{
+			Ok(ScriptEnd::Succeeded(output)) => Ok(output),
+			Ok(
+				ScriptEnd::Refused(reason)
+				| ScriptEnd::Failed(reason)
+				| ScriptEnd::Uncertain { reason, .. },
+			) => Err(Error::Invalid(reason)),
+			// The Pod could not be reached, so nothing ran and the step is retried.
+			Err(Error::ToolNotDelivered { message, .. }) => Err(Error::Unavailable(message)),
+			Err(error) => Err(error),
+		}
 	}
 	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
 		if task.id != run.task_id || run.id != self.step_run.id {

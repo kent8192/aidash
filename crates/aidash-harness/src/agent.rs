@@ -2465,6 +2465,20 @@ impl<'a> Executor<'a> {
 						timings::outcome("duty_script");
 						return self.start_duty_script(run, token, &invocation).await;
 					}
+					TaskScript::Tool(invocation) => {
+						timings::outcome("script_tool");
+						return self
+							.script_tool_step(
+								outside,
+								run,
+								token,
+								home.as_ref(),
+								guard,
+								visibility,
+								invocation,
+							)
+							.await;
+					}
 					TaskScript::Gone => return Err(duty_script::gone()),
 					TaskScript::Model => {}
 				}
@@ -2498,6 +2512,11 @@ impl<'a> Executor<'a> {
 					TaskScript::Script(_) => {
 						return Err(Error::Invalid(
 							"a Duty script Run never calls a model".into(),
+						));
+					}
+					TaskScript::Tool(_) => {
+						return Err(Error::Invalid(
+							"a Script tool Run never calls a model".into(),
 						));
 					}
 					TaskScript::Gone => return Err(duty_script::gone()),
@@ -4462,6 +4481,18 @@ impl<'a> Executor<'a> {
 					&& run.state.tool()?.finalizing
 					&& let Some(completion) = run.context.final_completion.clone()
 				{
+					let _ = record_final_turn(run)?;
+					if !self.prepare_before_complete(
+						outside,
+						home.as_ref(),
+						run,
+						token,
+						&completion,
+					)
+					.await?
+					{
+						return Ok(());
+					}
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
@@ -4482,6 +4513,9 @@ impl<'a> Executor<'a> {
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
+						Err(Error::Unprocessable(reason)) => {
+							return self.correct_answer(run, token, &reason).await;
+						}
 						// A Conductor Request opened while the completion was in flight
 						// (ADR 0240 §6): the model was already heard, so think again.
 						Err(Error::ConductorWaitDenied(denial)) => {
@@ -4930,12 +4964,26 @@ impl<'a> Executor<'a> {
 							store.save_run(run, token, RunEventKind::MessageReceived).await?;
 							return Ok(());
 						}
+						// The database fence sets this on its own copy. A review or
+						// retry must retain the same fence in the saved continuation.
+						run.state.tool_mut()?.finalizing = true;
 						// The final answer is a Model Turn without calls.
 						record_model_turn(
 							run,
 							&result.text,
 							&result.tool_calls,
 						)?;
+						if !self.prepare_before_complete(
+							outside,
+							home.as_ref(),
+							run,
+							token,
+							&completion,
+						)
+						.await?
+						{
+							return Ok(());
+						}
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
 						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
 							Ok(published) => {
@@ -4948,6 +4996,9 @@ impl<'a> Executor<'a> {
 							}
 							// The Card Writer ends this Run; the worker no longer holds it.
 							Err(Error::Settling) => return Ok(()),
+							Err(Error::Unprocessable(reason)) => {
+								return self.correct_answer(run, token, &reason).await;
+							}
 							// A Conductor Request opened since the check above (ADR 0240
 							// §6). The answer is in the Model Turn; think again.
 							Err(Error::ConductorWaitDenied(denial)) => {
@@ -6544,6 +6595,11 @@ impl<'a> Executor<'a> {
 					}
 					WaitingState::Approval { resume, .. }
 					| WaitingState::Reconciliation { resume, .. } => RunState::ToolCall(resume),
+					WaitingState::CompletionReview { review_id, resume } => {
+						return Box::pin(self.resume_completion_review(
+							outside, home.as_ref(), run, token, review_id, resume,
+						)).await;
+					}
 					// Only a direct External Agent seat waits for its account's hold.
 					WaitingState::ProfileHold { .. } => {
 						return Err(Error::Invalid(
@@ -7270,7 +7326,10 @@ async fn invoke_sequential(
 		guard.release().await?;
 		visibility.suspend().await?;
 		invoke().await
-	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
+	} else if contract.is_web_request()
+		|| pod_file_call(run, &contract.identity, &call.arguments)
+		|| script_tool_call(run, &contract.identity)
+	{
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.
 		visibility.suspend().await?;
@@ -7316,6 +7375,22 @@ fn validate_call_arguments(
 			})?;
 	}
 	Ok(())
+}
+
+/// Whether the call runs a registered Script tool, which works in the Pod for
+/// up to its whole time limit.
+fn script_tool_call(run: &Run, identity: &ToolIdentity) -> bool {
+	run.context
+		.binding_snapshot
+		.as_ref()
+		.and_then(|snapshot| {
+			snapshot.bindings.iter().find(|binding| match identity {
+				ToolIdentity::Registry(reference) => binding.identity.local() == *reference,
+				ToolIdentity::Descriptor(identity) => binding.identity == *identity,
+				ToolIdentity::Builtin(_) | ToolIdentity::AgentPlugin(_) => false,
+			})
+		})
+		.is_some_and(|binding| binding.definition.config["transport"]["transport"] == "script")
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
@@ -7798,6 +7873,7 @@ mod approval;
 mod auxiliary;
 mod cache;
 mod completion;
+mod completion_review;
 mod conductor_gate;
 mod duty_script;
 mod external_agent;

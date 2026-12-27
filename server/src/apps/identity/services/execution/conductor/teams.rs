@@ -415,6 +415,7 @@ pub(super) async fn link(
 				scratch_space_id: scratch,
 				created_by: &subject,
 				card_thread_id: Some(subnode),
+				completion_review: None,
 			},
 		)
 		.await?;

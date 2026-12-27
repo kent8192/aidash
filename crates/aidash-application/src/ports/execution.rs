@@ -94,6 +94,13 @@ pub struct InvocationOutcome {
 	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
+/// Tenant-configured Goal judge models and cross-family policy (ADR 0270).
+#[derive(Debug, Clone, Default)]
+pub struct TenantGoalJudgeConfig {
+	pub models: Vec<Entry>,
+	pub require_distinct_judge_family: bool,
+}
+
 /// One call journaled by Tool Batch admission.
 pub struct BatchInvocation<'a> {
 	pub key: &'a str,
@@ -836,6 +843,38 @@ pub trait ExecutionCatalog: Send + Sync {
 	fn skill_instructions(&self, entry: &Entry) -> Result<String>;
 	fn content_digest(&self, content: &str) -> String;
 }
+/// Result of running serial Fold Verification and Completion Review gate
+/// evaluation before completing a Task (ADR 0271).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreCompletionOutcome {
+	/// Proceed immediately to `home.complete` (and commit Fold + Drive).
+	Proceed,
+	/// Fold Verification failed on attempt 1 or 2; all Task Layer files were
+	/// preserved and rebased into a new Stint. Deliver `feedback` to the Run
+	/// and continue in `Thinking`.
+	Reconcile { feedback: String },
+	/// Fold Verification failed on the 3rd consecutive attempt; all Task Layer
+	/// files were preserved and an Intervention was opened on the Run.
+	Escalated { detail: String },
+	/// Root Task has `completion_review == true`; hold before committing Fold or
+	/// Drive publications until an authorized person decides.
+	CompletionReview { review_id: Uuid },
+}
+
+/// Current state of a Completion Review wait read by the Run wake handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionReviewDecisionState {
+	/// Still awaiting an authorized person's decision (or blocked by concurrent
+	/// Space Base conflict / verification failure). Keep the Run parked.
+	Pending,
+	/// Authorized person approved and concurrent Space Base recheck passed;
+	/// proceed to complete the Task and commit Fold + Drive publications.
+	Approved,
+	/// Authorized person requested changes; all Task Layer files remain intact
+	/// and `feedback` must be delivered to a follow-up Stint in `Thinking`.
+	ChangesRequested { feedback: String },
+}
+
 /// The receiving Node's view of a handoff. The Goal comes from the admitted
 /// grant and remains authoritative even when the sending Tenant is different.
 #[derive(Clone)]
@@ -961,6 +1000,26 @@ pub trait ExecutionHome: Send + Sync {
 	/// created by a Run of it, without completing the parent. Returns only
 	/// the Task IDs changed by this operation.
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>>;
+	/// Run serial Fold Verification (when configured) and evaluate the opt-in
+	/// Completion Review gate before `complete` (ADR 0271).
+	async fn prepare_completion(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		Ok(PreCompletionOutcome::Proceed)
+	}
+	/// Read the current decision state for a Run parked in
+	/// `WaitingState::CompletionReview` (ADR 0271).
+	async fn completion_review_status(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_review_id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		Ok(CompletionReviewDecisionState::Pending)
+	}
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
 	async fn response_message(
 		&self,
@@ -1461,8 +1520,8 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
-		Ok(None)
+	async fn goal_judge_config(&self, _run: &Run) -> Result<TenantGoalJudgeConfig> {
+		Ok(TenantGoalJudgeConfig::default())
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.
@@ -1491,6 +1550,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
+		))
+	}
+	/// Runs the Script tool call this Run was made for and returns its output
+	/// (#1657 d9). A repeated step gets the same call's answer. The caller holds
+	/// no authority transaction while it waits.
+	async fn run_script_tool(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Script tools are unavailable to this Run".into(),
 		))
 	}
 	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {

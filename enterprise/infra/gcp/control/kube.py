@@ -742,7 +742,10 @@ def materialize(cluster, identity, project, output, runtime):
                    "metadata": {"name": "app-workload-trust", "namespace": namespace},
                    "data": {"ca.pem": root["certificate_pem"]}})
     tokens = identity_tokens(cluster, namespace)
-    values = dict(external, REINHARDT_SECRET_KEY=tokens["framework"])
+    values = dict(external, REINHARDT_SECRET_KEY=tokens["framework"],
+                  # The gateways get this one and never the framework key.
+                  AIDASH_APP_API_TOKEN_KEY=hashlib.sha256(
+                      f"aidash-app-api-tokens:{tokens['framework']}".encode()).hexdigest())
     if identity != PRODUCTION:
         # Every non-production pod reads this Secret through `envFrom`, and the
         # migration Job copies the server template. Enabling it here reaches

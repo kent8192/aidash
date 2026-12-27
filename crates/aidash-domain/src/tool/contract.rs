@@ -644,6 +644,31 @@ impl ToolContract {
 				false,
 				DisclosureBoundary::Home,
 			),
+			// What an author's program did before it was lost, only a person can find out.
+			ToolConfig::Script {
+				replay,
+				declared_effects,
+				..
+			} => (
+				match replay {
+					crate::tool::script::ScriptReplay::ReadOnly => ToolEffect::ReadOnly,
+					crate::tool::script::ScriptReplay::Idempotent => {
+						ToolEffect::Idempotent(Settles::Person)
+					}
+					crate::tool::script::ScriptReplay::Unsafe => {
+						ToolEffect::Unsafe(Settles::Person)
+					}
+				},
+				!replay.is_read_only(),
+				if declared_effects
+					.iter()
+					.any(|effect| effect.starts_with("external:"))
+				{
+					DisclosureBoundary::External
+				} else {
+					DisclosureBoundary::Local
+				},
+			),
 			ToolConfig::Native { operation, .. } => (
 				ToolEffect::ReadOnly,
 				false,

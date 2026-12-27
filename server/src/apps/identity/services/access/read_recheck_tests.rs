@@ -2427,10 +2427,62 @@ async fn bind_common_account(fixture: &mut Fixture, suspended: bool) -> Uuid {
 async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_lease(
 	#[future] database: DatabaseFixture,
 ) {
+	use std::sync::{Arc, Mutex};
+	use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+	#[derive(Clone, Default)]
+	struct Trace(Arc<Mutex<Vec<u8>>>);
+
+	impl std::io::Write for Trace {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	let fixture = fixture(database.await, 1).await;
+	let trace = Trace::default();
+	let writer = trace.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::DEBUG)
+		.with_writer(move || writer.clone())
+		.finish();
+	async {
+		sign_in_under_lease(fixture)
+			.instrument(tracing::info_span!(
+				"http.request",
+				request_id = "sign-in-test"
+			))
+			.await
+	}
+	.with_subscriber(subscriber)
+	.await;
+
+	let log = trace.0.lock().unwrap();
+	let log = String::from_utf8_lossy(&log);
+	for mode in ["KeyShare", "NoKeyUpdate", "Share"] {
+		assert!(
+			log.lines().any(|line| {
+				line.contains("sign-in-test")
+					&& line.contains("dashboard identity lock")
+					&& line.contains(&format!("mode={mode}"))
+					&& line.contains("wait_us=")
+					&& line.contains("held_us=")
+			}),
+			"missing request timing for {mode}"
+		);
+	}
+}
+
+async fn sign_in_under_lease(mut fixture: Fixture) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
 	use aidash_domain::identity::dashboard::SignIn;
 
-	let mut fixture = fixture(database.await, 1).await;
 	let identity = bind_common_account(&mut fixture, false).await;
 	let mut access = fixture.access().await;
 	let run: Uuid = crate::database::native::query_scalar(

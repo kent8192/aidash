@@ -190,6 +190,7 @@ pub(crate) mod capability_records;
 pub(crate) mod references;
 
 pub(crate) mod approvals;
+pub(crate) mod completion_reviews;
 
 pub(crate) mod blob_fencing;
 pub(crate) mod placement;
@@ -227,6 +228,7 @@ pub(crate) mod previews;
 
 pub(crate) mod interventions;
 pub(crate) mod node_cancellations;
+pub(crate) mod run_stops;
 pub(crate) mod settle;
 pub mod settlement;
 

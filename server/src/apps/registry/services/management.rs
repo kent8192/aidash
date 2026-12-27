@@ -9,16 +9,120 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::services::agent_plugin_import;
 use crate::{
 	Error, Result,
-	apps::registry::repositories::{requests::TenantRegistration, sql::SqlScope},
-	authorization::{access::Access, catalog, identity::Actor},
+	apps::execution::repositories::capability_objects::{NewObject, SealedObject},
+	apps::registry::repositories::{
+		requests::TenantRegistration,
+		script_tools::{ScriptToolDependency, record_dependency},
+		sql::SqlScope,
+	},
+	authorization::{
+		access::Access,
+		catalog,
+		identity::{Actor, SubjectIdentity},
+	},
 	federation::Federation,
 	registry::{EntityRef, Entry, Search},
+	store::Store,
 };
 use aidash_application::ports::registry::DefinitionLookup as _;
 use aidash_application::tenant_secrets::readiness::{Fact, Kind, Target};
 use http::HeaderMap;
 use reinhardt::injectable;
 use uuid::Uuid;
+
+/// Whether this person may register `entry`, decided before any slow or outside
+/// work for it. Registration decides again in its own transaction.
+async fn authorize_create(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	identity: &SubjectIdentity,
+	entry: &Entry,
+) -> Result<()> {
+	let id = if entry.id.is_empty() {
+		aidash_domain::identity::tenant_administration::COLLECTION
+	} else {
+		&entry.id
+	};
+	let target = format!("{}/{id}", entry.kind);
+	let attributes =
+		serde_json::json!({"kind": entry.kind, "id": entry.id, "version": entry.version});
+	Access::scoped(outside, store, identity, async |access| {
+		let resource = access.resource("registry", target, attributes);
+		access.require(&resource, "registry.create").await
+	})
+	.await
+}
+
+/// What a Script tool version brings to its registration: the packages fetched
+/// for it, stored already, and what its examples answered. The objects keep the
+/// packages from collection until the version that names them is committed.
+struct ScriptGate {
+	bundles: Vec<(super::script_deps::Bundle, SealedObject)>,
+	report: super::script_tests::ExampleTestReport,
+}
+
+/// Stores the dependency bundles with no transaction open (ADR 0234).
+async fn store_bundles(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	bundles: Vec<super::script_deps::Bundle>,
+) -> Result<Vec<(super::script_deps::Bundle, SealedObject)>> {
+	let mut stored = Vec::with_capacity(bundles.len());
+	for bundle in bundles {
+		let object = store
+			.capabilities
+			.stage_bytes(
+				outside,
+				&store.pool,
+				tenant,
+				NewObject {
+					area: None,
+					kind: "script_dependencies",
+					size: bundle.bytes.len() as u64,
+					grandfather_existing: false,
+				},
+				&bundle.bytes,
+				Some(&bundle.digest),
+			)
+			.await?;
+		stored.push((bundle, object));
+	}
+	Ok(stored)
+}
+
+/// Records the dependency bundles and test receipts of a version registered in
+/// this transaction.
+async fn record_script_version(
+	access: &mut Access,
+	version: &EntityRef,
+	gate: &mut ScriptGate,
+) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	// Registration may have given the entry its ID after the examples ran.
+	for receipt in &mut gate.report.receipts {
+		receipt.tool_id.clone_from(&version.id);
+		receipt.tool_version.clone_from(&version.version);
+	}
+	super::script_tests::enforce_registration_gate(&mut **access.tx, &gate.report).await?;
+	for (bundle, object) in &gate.bundles {
+		object.hold_for_owner(&mut **access.tx, &tenant).await?;
+		record_dependency(
+			&mut **access.tx,
+			&ScriptToolDependency {
+				tenant: tenant.clone(),
+				tool_id: version.id.clone(),
+				tool_version: version.version.clone(),
+				ecosystem: bundle.ecosystem.clone(),
+				lock_digest: bundle.lock_digest.clone(),
+				digest: bundle.digest.clone(),
+				created_at: chrono::Utc::now(),
+			},
+		)
+		.await?;
+	}
+	Ok(())
+}
 
 #[derive(Clone)]
 pub struct RegistryManagement {
@@ -131,6 +235,7 @@ impl RegistryManagement {
 			f: &Federation,
 			entry: Entry,
 			key: Option<Uuid>,
+			script_gate: Option<&mut ScriptGate>,
 		) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 			let mut scope = TenantRegistration {
 				access,
@@ -146,10 +251,18 @@ impl RegistryManagement {
 				f.config.deployment.as_str(),
 			)
 			.await?;
+			let carry_results = scope.carry_results;
+			if let Some(gate) = script_gate {
+				let version = EntityRef {
+					id: entry.id.clone(),
+					version: entry.version.clone(),
+				};
+				record_script_version(access, &version, gate).await?;
+			}
 			Ok(
 				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
 					entry,
-					scope.carry_results,
+					carry_results,
 				),
 			)
 		}
@@ -179,24 +292,7 @@ impl RegistryManagement {
 					&& model.uses_plan_connection()
 				{
 					f.registry.validation().validate_in(&entry, true)?;
-					let target = if entry.id.is_empty() {
-						format!(
-							"model/{}",
-							aidash_domain::identity::tenant_administration::COLLECTION
-						)
-					} else {
-						format!("model/{}", entry.id)
-					};
-					let attributes = serde_json::json!({
-						"kind": "model",
-						"id": entry.id,
-						"version": entry.version
-					});
-					Access::scoped(outside, &f.store, &identity, async |access| {
-						let resource = access.resource("registry", target, attributes);
-						access.require(&resource, "registry.create").await
-					})
-					.await?;
+					authorize_create(outside, &f.store, &identity, &entry).await?;
 					let owner = aidash_application::plan_connections::Owner {
 						tenant: identity.tenant.clone(),
 						subject: identity.subject.clone(),
@@ -223,6 +319,47 @@ impl RegistryManagement {
 						}
 					}
 				}
+				// Fetching and testing take minutes and reach other services, so
+				// only a person who may register the version starts them.
+				let mut script_gate = if entry.kind == "tool"
+					&& let Ok(Some(config)) =
+						aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+				{
+					f.registry.validation().validate_in(&entry, true)?;
+					authorize_create(outside, &f.store, &identity, &entry).await?;
+					crate::http::waiting::admit(&identity.tenant)?;
+					let locks = super::script_deps::validate_dependencies(
+						config.language,
+						&config.dependencies,
+					)?;
+					let bundles = super::script_deps::fetch_bundles(
+						outside,
+						&*crate::bootstrap::script_packages(),
+						locks,
+					)
+					.await?;
+					let artifacts: Vec<_> = bundles
+						.iter()
+						.flat_map(|bundle| bundle.artifacts.iter().cloned())
+						.collect();
+					let report = super::script_tests::run_example_tests(
+						outside,
+						&crate::bootstrap::runner_transport(&f.store),
+						&config,
+						&artifacts,
+						super::script_tests::Subject {
+							tenant: &identity.tenant,
+							tool_id: &entry.id,
+							tool_version: &entry.version,
+						},
+					)
+					.await?;
+					let bundles =
+						store_bundles(outside, &f.store, &identity.tenant, bundles).await?;
+					Some(ScriptGate { bundles, report })
+				} else {
+					None
+				};
 				let mut entry = Some(entry);
 				let registered = Access::scoped(outside, &f.store, &identity, async |access| {
 					let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
@@ -234,9 +371,15 @@ impl RegistryManagement {
 					if has_source {
 						return Ok(None);
 					}
-					register_in(access, &f, entry.take().expect("entry present"), key)
-						.await
-						.map(Some)
+					register_in(
+						access,
+						&f,
+						entry.take().expect("entry present"),
+						key,
+						script_gate.as_mut(),
+					)
+					.await
+					.map(Some)
 				})
 				.await?;
 				match registered {
@@ -249,8 +392,14 @@ impl RegistryManagement {
 							&identity,
 							&["registry.create"],
 							async |access| {
-								register_in(access, &f, entry.take().expect("entry present"), key)
-									.await
+								register_in(
+									access,
+									&f,
+									entry.take().expect("entry present"),
+									key,
+									script_gate.as_mut(),
+								)
+								.await
 							},
 						)
 						.await

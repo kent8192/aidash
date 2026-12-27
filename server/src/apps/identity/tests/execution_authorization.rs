@@ -712,7 +712,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.len(),
-		1 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
+		2 + aidash_domain::registry::bindings::builtin_agents::IDS.len()
 	);
 	let mut other = policy.clone();
 	other["tenant"] = json!("other");
@@ -1897,6 +1897,15 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.find(|definition| definition["definition"]["kind"] == "agent")
 		.expect("the admitted Run pins its Agent");
 	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	// A historical snapshot also embeds full Registry entries on resolved
+	// bindings. The inspection projection must handle both copies.
+	let binding = context["binding_snapshot"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["alias"] == "plugin_0")
+		.expect("the admitted Run pins the HTTP tool");
+	binding["definition"]["skills"] = json!([]);
 	{
 		use reinhardt::query::{Alias, Expr, ExprTrait as _};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();

@@ -291,6 +291,10 @@ _Avoid_: lock timeout, transaction pending
 An External Identity mapped to a subject that its Tenant's policy permits to decide Registration Requests addressed to that Tenant, issue its Invitations, create user subjects for approved requests, place user and agent subjects in Assignable Groups, disable that Tenant's Mappings, and read and replace that Tenant's policy. It needs no Tenant Binding, and it remains an ordinary user of the Tenant through the same Mapping. Aidash refuses any change by a Tenant's own members that would leave it without a Tenant Administrator.
 _Avoid_: tenant admin, tenant operator, owner, scoped Deployment Administrator
 
+**Initial Policy**:
+The policy Aidash gives a new Tenant. It includes the Assignable Groups `administrators` and `members` and the policies that grant them access. A whole-policy replacement can remove these entries. The Tenant's current policy determines who can administer it.
+_Avoid_: standard groups, default policy, built-in groups
+
 **Assignable Group**:
 A group that a Tenant's policy marks as one Tenant Administrators may add user and agent subjects to or remove them from without replacing the policy. It is the only authority a Tenant Administrator can confer without permission to replace the policy.
 _Avoid_: admin group, delegable role
@@ -1377,8 +1381,8 @@ _Avoid_: priority, override order, trust order
 The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
-**Goal judge** (ADRs 0161 and 0211):
-The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+**Goal judge** (ADRs 0161, 0211 and 0273):
+An independent Agent that assesses whether a Goal is met, not yet met or impossible once Aidash's required checks pass. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review.
 _Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
@@ -1505,6 +1509,18 @@ _Avoid_: Breaker Hold, revoked queue, cancelled queue
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
 
+**Judgment Run** (ADR 0273):
+The Goal judge's independent investigation of one Goal. It can verify the submitted work and report defects, but cannot repair or publish the work or require judgment of its own.
+_Avoid_: correction Run, Participant Run
+
+**Investigation Turn** (ADR 0273):
+One step in a Judgment Run in which the judge seeks evidence or returns a verdict. Retrying the same step keeps its identity. Continuing after a tool result starts a new step.
+_Avoid_: Inference Attempt, correction round
+
+**Shared Conversation Context** (ADR 0273):
+The parts of the working Agent's latest compacted conversation, or those of an item's final submitters, that the Goal judge may use to assess the Goal. Each shared record requires current access for both the judge and the Agent under review.
+_Avoid_: shared permissions, agent clone
+
 **Item Evidence** (ADR 0211):
 The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
 _Avoid_: Decision Evidence, Participant transcript
@@ -1517,8 +1533,8 @@ _Avoid_: Completion Gate, model verdict
 A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
 _Avoid_: Judgment Hold, stale manifest, retry backoff
 
-**Judgment Hold** (ADRs 0211 and 0238):
-A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, or a failure retry ceiling was reached. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+**Judgment Hold** (ADRs 0211, 0238 and 0273):
+A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, a failure retry ceiling was reached, or the judge needs approval for more investigation time or dispatches. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
 _Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
 
 **Independent Reading** (ADR 0211):
@@ -1651,6 +1667,28 @@ _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agen
 **Replay** (ADRs 0175, 0209 and 0212):
 The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
 _Avoid_: rerun, retry
+
+### Script tools and Apps
+
+**Script tool** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+A versioned Tool written in Python, Shell, or TypeScript (Deno) that runs inside a sandboxed Execution Pod and declares its Declared Effects up front. A Script tool must pass every deterministic example test before registration.
+_Avoid_: inline script (a Duty Router or Watcher script restricted to Records), macro, plugin
+
+**Script SDK** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+The `aidash` client library (Python, TypeScript, and Shell CLI) inside Execution Pods that calls the App API over `http://api.aidash.internal` using per-command credentials.
+_Avoid_: agent SDK, direct database client
+
+**Script Runner** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+The model-less built-in agent (`aidash.script-runner`) that executes direct Script tool invocations ("try it" and API runs) under the caller's own authority.
+_Avoid_: Configurator, default agent
+
+**Declared Effect** (#1657, #1866; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+An explicit capability declared by a Script tool or App version (`records:read`, `records:write`, `aidash:<kind>:read`, `notify`, `events:emit`, `external:<service>`, `model:<id>@<version>`, `agent:<id>@<version>`, or `agent:generate`). The App API enforces the declared set as an upper bound alongside the caller's permissions and Placement scope.
+_Avoid_: permission (permissions belong to People and Roles; Declared Effects bound code), scope (unqualified)
+
+**Generated Agent** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+A transient Agent drafted inside a Tenant's Generation Policy by a Script tool calling `aidash.agent.run` or `start` with a `policyId` and `reason`.
+_Avoid_: anonymous agent, subagent
 
 ### Reports
 

@@ -135,6 +135,8 @@ impl TenantAdministrations {
 		update: Option<super::super::serializers::execution_settings::GoalJudgeModel>,
 	) -> Result<super::super::serializers::execution_settings::GoalJudgeModel> {
 		use super::super::repositories::goal_judge;
+		use super::super::serializers::execution_settings::GoalJudgeModel;
+		let policy_update = update.map(GoalJudgeModel::into_policy).transpose()?;
 		let home = self.home_for(&actor, &tenant).await?;
 		let administrator = home.administrator(actor, origin, &tenant).await?;
 		let result = home
@@ -142,7 +144,7 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				let audit = if let Some(update) = update {
+				let audit = if let Some(policy) = policy_update {
 					let (_, audit) = administrator
 						.locked_authorized(tx, TENANT_UPDATE, true)
 						.await?;
@@ -150,7 +152,7 @@ impl TenantAdministrations {
 						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
 							.await?;
 					}
-					goal_judge::set(tx, &tenant, update.model.as_ref()).await?;
+					goal_judge::set(tx, &tenant, &policy).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
 						tx,
@@ -169,7 +171,7 @@ impl TenantAdministrations {
 				} else {
 					None
 				};
-				let model = goal_judge::read(tx, &tenant).await?;
+				let policy = goal_judge::read_policy(tx, &tenant).await?;
 				if let Some((evaluation, decision)) = audit {
 					crate::apps::identity::models::AuthorizationDecision::append(
 						tx,
@@ -179,7 +181,7 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				Ok(super::super::serializers::execution_settings::GoalJudgeModel { model })
+				Ok(GoalJudgeModel::from_policy(policy))
 			})
 			.await;
 		home.finish(&administrator, result).await

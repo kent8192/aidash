@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -336,6 +336,62 @@ RUNNER_SHARED_DEPENDENCIES = {
     "aidash-runner-protocol": {"serde", "serde_json", "uuid", "thiserror"},
     "aidash-runner-proof": {"aidash-runner-protocol", "sha2", "hmac", "serde_json"},
 }
+
+
+def _manifest_dependencies(data):
+    """The names a manifest needs in every build. Optional and dev ones may be left out of another workspace's lock."""
+    tables = [data.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    for target in data.get("target", {}).values():
+        tables += [target.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    return {
+        (key, isinstance(spec, dict) and bool(spec.get("workspace")), spec.get("package") if isinstance(spec, dict) else None)
+        for table in tables
+        for key, spec in table.items()
+        if not (isinstance(spec, dict) and spec.get("optional"))
+    }
+
+
+def check_cargo_locks(root):
+    """A crate that several workspaces build by path needs its dependencies in the lock file of each one."""
+    manifests = {}
+    for name in tracked(root, "*Cargo.toml"):
+        data = tomllib.loads((root / name).read_text())
+        if package := data.get("package", {}).get("name"):
+            manifests.setdefault(package, []).append((name, data))
+    errors = []
+    for lock in tracked(root, "*Cargo.lock"):
+        for package in tomllib.loads((root / lock).read_text()).get("package", []):
+            found = manifests.get(package["name"], [])
+            if "source" in package or len(found) != 1:
+                continue
+            [(name, data)] = found
+            locked = {entry.split()[0] for entry in package.get("dependencies", [])}
+            aliases = {}
+            directory = (root / name).parent
+            workspace = data["package"].get("workspace")
+            # Cargo uses an explicit package.workspace before walking up from
+            # the manifest's own directory (which may itself be a workspace).
+            if workspace is not None:
+                candidates = ((directory / workspace).resolve(),)
+            else:
+                candidates = (directory, *directory.parents)
+            for parent in candidates:
+                # Resolve both sides: the root may itself be reached through a symlink.
+                if not parent.resolve().is_relative_to(root.resolve()):
+                    break
+                shared = parent / "Cargo.toml"
+                if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
+                    aliases = table["workspace"].get("dependencies", {})
+                    break
+            for key, inherited, real in sorted(_manifest_dependencies(data), key=lambda entry: entry[0]):
+                if inherited and isinstance(aliases.get(key), dict):
+                    real = aliases[key].get("package")
+                if (real or key) not in locked:
+                    errors.append(
+                        f"{lock}: {package['name']} needs {real or key} ({name}); run `cargo metadata` in "
+                        f"{pathlib.PurePath(lock).parent} and commit the lock file"
+                    )
+    return errors
 
 
 def dependencies_of(manifest, workspace):
@@ -2673,6 +2729,13 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
+    ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
     ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
@@ -2834,6 +2897,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/management.rs", "run_message"): 1,
     ("server/src/apps/execution/services/management.rs", "setting_answer"): 1,
     ("server/src/apps/execution/services/management.rs", "state"): 1,
+    ("server/src/apps/execution/views/management.rs", "decide_completion_review"): 1,
+    ("server/src/apps/workspaces/views/management.rs", "completion_reviews"): 1,
     ("server/src/apps/execution/views/management.rs", "run_control"): 1,
     ("server/src/apps/execution/views/management.rs", "run_subnodes"): 1,
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
@@ -5453,7 +5518,30 @@ def check_lock_order(root, allowlist=None):
     for site, unused in allowed.items():
         if unused:
             errors.append(f"remove {unused} stale lock-order allowance(s) for {site}")
-    return errors
+    return errors + tables_without_lock_resource(root)
+
+
+def tables_without_lock_resource(root):
+    """The purges delete by table name through LockResource, so a table it misses stops every purge."""
+    resources = root / "server/src/database/lock_order/resources.rs"
+    if not resources.exists():
+        return []
+    ranked = set(re.findall(r'=> "([^"@]+)"', resources.read_text()))
+    required = []
+    for name in ("server/src/database/classification.rs", "enterprise/server/src/classification.rs"):
+        classification = root / name
+        if not classification.exists():
+            continue
+        source = strip_rust_comments(classification.read_text())
+        tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', source)
+        required.extend(table for table, owner in tables if owner != "DeploymentWide")
+        # Table::purged also includes Deployment-wide tables with names_tenant.
+        required.extend(re.findall(r'\bnamed\(\s*"\w+",\s*"(\w+)"', source))
+    return [
+        f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
+        for table in required
+        if table not in ranked
+    ]
 
 
 def check_runtime_tables(root):
@@ -5632,6 +5720,97 @@ def check_run_fsm_guards(root):
                 errors.append(
                     f"{rel}:{line}: do not gate on WaitKind::Settle outside Run machine/causes; "
                     "use ExecutionLifecycle / InputAdmission / SchedulingContract / SettlementContract (ADR 0227 §1–2)"
+                )
+    return errors
+
+
+def check_journal_outer_edges(root):
+    """Enforce PR 4 outer-edge invariants (ADR 0227 §6): no ACP string heuristics, no PAUSED-as-terminal, no blanket migration refusal, no Intervention->circuit_breaker coupling."""
+    errors = []
+    wq = root / "server/src/apps/identity/services/execution/conductor/work_queues.rs"
+    if wq.is_file():
+        cleaned = _strip_comments(_without_test_module(wq.read_text()))
+        for token in (
+            "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED",
+            "EXTERNAL_AGENT_SIGN_IN",
+            "EXTERNAL_AGENT_UNKNOWN_DISCONNECT",
+        ):
+            for match in re.finditer(re.escape(token), cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues.rs:{line}: "
+                    f"do not sniff {token} in Completion strings; drive SharedOutageHold from typed "
+                    "WaitingState::ExternalAgentAllowance transitions (ADR 0227 §6)"
+                )
+    expert = root / "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs"
+    if expert.is_file():
+        cleaned = _strip_comments(_without_test_module(expert.read_text()))
+        for match in re.finditer(r"\bfn\s+run_is_terminal\s*\(", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/work_queues/expert.rs:{line}: "
+                "do not use raw-string run_is_terminal; classify seats with six-axis ExecutionLifecycle / "
+                "InputAdmission / ProgressContract (ADR 0227 §2, §6)"
+            )
+    outbox = root / "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs"
+    if outbox.is_file():
+        cleaned = _strip_comments(_without_test_module(outbox.read_text()))
+        for pattern, message in (
+            (
+                r"\brun\.phase\(\)\.is_terminal\(\)|\brun\.control\s*==\s*RunControl::Cancelled|\brun\.state\.failure_delivery\(\)|\binput_ledger::closing\(&run\)",
+                "use six-axis run.input_admission(...) / derive_progress(...) instead of raw phase/control checks (ADR 0227 §2, §6)",
+            ),
+            (
+                r"RunControl::Paused[^;]{0,80}BLOCKER_ENDED",
+                "do not classify PAUSED as BLOCKER_ENDED in outbox.rs (ADR 0227 §6)",
+            ),
+        ):
+            for match in re.finditer(pattern, cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs:{line}: {message}"
+                )
+    migration = root / "server/src/apps/identity/services/execution/conductor/migration.rs"
+    if migration.is_file():
+        cleaned = _strip_comments(_without_test_module(migration.read_text()))
+        # A positive predicate gating the whole handoff on Active excludes
+        # eligible system pauses just like an early rejection of non-Active.
+        for match in re.finditer(
+            r"\bsource\.control\s*(?:!=\s*RunControl::Active\b|"
+            r"==\s*RunControl::Active\s*&&\s*source\.lease_owner\.is_none\(\))",
+            cleaned,
+        ):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/migration.rs:{line}: "
+                "do not refuse local migration with a blanket Active-only gate; "
+                "use typed derive_handoff_readiness (ADR 0227 §6)"
+            )
+    domain_wq = root / "crates/aidash-domain/src/topology/work_queue.rs"
+    if domain_wq.is_file():
+        cleaned = _strip_comments(_without_test_module(domain_wq.read_text()))
+        for fn_name in ("park_for_intervention", "record_acp_allowance_exhausted"):
+            m = re.search(rf"\bpub\s+fn\s+{fn_name}\s*\(", cleaned)
+            if not m:
+                continue
+            body_start = cleaned.find("{", m.end())
+            if body_start == -1:
+                continue
+            depth, i = 0, body_start
+            while i < len(cleaned):
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            body = cleaned[body_start : i + 1]
+            if "circuit_breaker" in body:
+                line = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"crates/aidash-domain/src/topology/work_queue.rs:{line}: "
+                    f"{fn_name} must not feed into circuit_breaker; use separate InterventionHold (ADR 0227 §6)"
                 )
     return errors
 
@@ -6787,14 +6966,141 @@ def check_gateway_grants(root):
     return errors
 
 
+def _brace_block(lexed, start_brace):
+    """Return slice inside balanced `{ ... }` starting at `start_brace`, or None."""
+    if start_brace < 0 or start_brace >= len(lexed) or lexed[start_brace] != "{":
+        return None
+    depth = 0
+    for idx in range(start_brace, len(lexed)):
+        ch = lexed[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return lexed[start_brace + 1 : idx]
+    return None
+
+
+def _extract_async_fns(block):
+    return set(re.findall(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]", block))
+
+
+def check_egress_scope_forwarding(root):
+    """Every EgressScopes and Meter method must be forwarded by its own-task wrapper.
+
+    DurableScopes and ScopedMeter delegate every method onto an isolated Tokio task
+    (ADR 0234). Because EgressScopes and Meter carry default methods for test mocks,
+    omitting one silently routes production gateway calls to the deny-all default.
+    """
+    trait_path = "crates/aidash-application/src/egress.rs"
+    own_task_path = "server/src/apps/execution/repositories/scope_egress/own_task.rs"
+    scope_egress_path = "server/src/apps/execution/repositories/scope_egress.rs"
+    errors = []
+
+    def body_of(rel_path, header_re, label):
+        path = root / rel_path
+        if not path.exists():
+            errors.append(f"{rel_path}: missing file for {label}")
+            return None
+        _, lexed = _scan_rust_lex(path.read_text())
+        match = re.search(header_re, lexed)
+        if not match:
+            errors.append(f"{rel_path}: missing `{label}`")
+            return None
+        brace = lexed.find("{", match.end() - 1)
+        body = _brace_block(lexed, brace)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `{label}`")
+        return body
+
+    pairs = [
+        (
+            r"\bpub\s+trait\s+EgressScopes\b[^{]*\{",
+            "pub trait EgressScopes",
+            [
+                (own_task_path, r"\bimpl\s+EgressScopes\s+for\s+DurableScopes\s*\{", "impl EgressScopes for DurableScopes"),
+                (scope_egress_path, r"\bimpl\s+EgressScopes\s+for\s+CallerTask\s*\{", "impl EgressScopes for CallerTask"),
+            ],
+        ),
+        (
+            r"\bpub\s+trait\s+Meter\b[^{]*\{",
+            "pub trait Meter",
+            [
+                (scope_egress_path, r"\bimpl\s+Meter\s+for\s+ScopedMeter\s*\{", "impl Meter for ScopedMeter"),
+            ],
+        ),
+    ]
+    for trait_re, trait_label, impls in pairs:
+        trait_body = body_of(trait_path, trait_re, trait_label)
+        if trait_body is None:
+            continue
+        expected = _extract_async_fns(trait_body)
+        if not expected:
+            errors.append(f"{trait_path}: found no async methods in `{trait_label}`")
+            continue
+        for impl_path, impl_re, impl_label in impls:
+            impl_body = body_of(impl_path, impl_re, impl_label)
+            if impl_body is None:
+                continue
+            missing = sorted(expected - _extract_async_fns(impl_body))
+            for method in missing:
+                errors.append(
+                    f"{impl_path}: `{impl_label}` omits `{method}`; forward it explicitly "
+                    f"instead of inheriting `{trait_label}`'s default"
+                )
+    return errors
+
+
+def check_graphql_serial_resolvers(root):
+    """App API GraphQL resolvers must not open concurrent DB transactions on one task (#1853).
+
+    QueryRoot must use `#[Object(serial)]` so multi-alias queries execute sequentially,
+    and every async method inside a `#[ComplexObject]` impl must acquire `db_serial.lock()`
+    so list-element fan-out cannot overlap database transactions on the same Tokio task.
+    """
+    rel_path = "server/src/apps/collections/graphql.rs"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing GraphQL schema file"]
+    _, lexed = _scan_rust_lex(path.read_text())
+    errors = []
+    if not re.search(r"#\[\s*Object\s*\(\s*[^]]*\bserial\b[^]]*\)\s*\]\s*impl\s+QueryRoot\b", lexed):
+        errors.append(
+            f"{rel_path}: `impl QueryRoot` must use `#[Object(serial)]` so multi-alias queries "
+            "cannot nest database transactions on one Tokio task (#1853)"
+        )
+    for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
+        struct_name = match.group(1)
+        body = _brace_block(lexed, match.end() - 1)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `#[ComplexObject] impl {struct_name}`")
+            continue
+        for fn_match in re.finditer(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", body):
+            fn_name = fn_match.group(1)
+            brace = body.find("{", fn_match.end())
+            fn_body = _brace_block(body, brace)
+            if fn_body is None:
+                continue
+            if not re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body):
+                errors.append(
+                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
+                    "`gql.db_serial.lock().await` before database I/O (#1853)"
+                )
+    return errors
+
+
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "egress-scope-forwarding": check_egress_scope_forwarding,
+    "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "run-fsm-guards": check_run_fsm_guards,
+    "journal-outer-edges": check_journal_outer_edges,
     "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
@@ -6838,6 +7144,7 @@ CHECKS = {
     "runner-identity": check_runner_identity,
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,
+    "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
     "runner-python-imports": check_runner_python_imports,

@@ -1,6 +1,60 @@
 use super::*;
 use crate::topology::team::queued_slots;
 
+/// Evaluate all four ADR 0227 §6 safety invariants for returning a Work Queue Slot
+/// when an Item Run pauses.
+pub fn evaluate_slot_parking_safety(
+	run: &crate::Run,
+	item: &QueueItemRecord,
+	attempt: Option<&AttemptRecord>,
+	external_operation_pending: bool,
+	side_effects_fenced: bool,
+) -> SlotParkingSafety {
+	let attempt_uniquely_identified = attempt.is_some_and(|rec| {
+		rec.attempt == item.attempts
+			&& item.child_task_id == Some(rec.item_task)
+			&& !rec.item_task_ended
+			&& (rec.item_task == run.task_id
+				|| rec.participants.values().any(|p| p.task == run.task_id))
+	});
+	// Every other participant and Run bound to this attempt must be ended/fenced
+	// before returning the entire item's concurrency slot (ADR 0227 §6).
+	let other_writers_fenced = attempt.is_some_and(|rec| {
+		let no_other_live_run = rec
+			.runs
+			.values()
+			.all(|other| other.run == run.id || !other.is_live());
+		let no_other_active_participant = rec
+			.participants
+			.values()
+			.all(|p| p.task == run.task_id || p.ended || p.status.is_terminal());
+		no_other_live_run && no_other_active_participant
+	});
+	let writer_fenced = run.lease_owner.is_none()
+		&& run.control == crate::RunControl::Paused
+		&& other_writers_fenced;
+	let side_effects_settled_or_fenced = !external_operation_pending
+		&& side_effects_fenced
+		&& !matches!(
+			&run.state,
+			crate::RunState::Waiting(wait)
+				if matches!(
+					wait.as_ref(),
+					crate::WaitingState::Operation { .. }
+						| crate::WaitingState::Reconciliation { .. }
+						| crate::WaitingState::Approval { .. }
+				)
+		);
+	let cannot_double_count =
+		item.status == QueueItemStatus::Running && !item.slot_parked && !item.resume_authorized;
+	SlotParkingSafety {
+		attempt_uniquely_identified,
+		writer_fenced,
+		side_effects_settled_or_fenced,
+		cannot_double_count,
+	}
+}
+
 impl State {
 	pub(super) fn queue_item(&self, queue: &str, item: &str) -> Result<&QueueItemRecord, Refusal> {
 		self.queues
@@ -30,6 +84,9 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| InterventionParked { queue, .. }
+			| InterventionResumeAuthorized { queue, .. }
+			| InterventionHoldCleared { queue, .. }
 			| ProfileHoldOpened { queue, .. }
 			| ProfileHoldResolved { queue, .. }
 			| ItemReconciliationOpened { queue, .. }
@@ -232,7 +289,11 @@ impl State {
 				return Ok((pass.notices, vec![]));
 			}
 			JudgmentHold {
-				item, task, held, ..
+				item,
+				task,
+				held,
+				cause,
+				..
 			} => {
 				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
 					return Err(Refusal::StaleHolder);
@@ -274,6 +335,7 @@ impl State {
 					}
 				}
 				i.judgment_hold = *held;
+				i.judgment_hold_cause = if *held { *cause } else { None };
 				i.status = if *held {
 					QueueItemStatus::Pending
 				} else {
@@ -295,6 +357,7 @@ impl State {
 					} else {
 						execution::ItemPhase::ReadyToJudge
 					};
+					exec.judgment_hold_cause = if *held { *cause } else { None };
 				}
 			}
 			ItemDispatched {
@@ -382,19 +445,33 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
+				if row.slot_parked && !row.resume_authorized {
+					return Err(Refusal::Invalid(
+						"Parked item requires Resume authorization before re-admission".into(),
+					));
+				}
+				let admission = DispatchAdmission {
+					budget_refused: false,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				};
+				let allow_during_outage = row.outage_continuation
+					== Some(OutageContinuation::NewTaskInput)
+					&& q.state.outage_hold.is_some();
+				let slots = if row.outage_continuation == Some(OutageContinuation::NewTaskInput) {
+					q.state.available_slots_for_new_task_input(admission)
+				} else {
+					q.state.available_slots(admission)
+				};
 				// Readmission uses the same recorded window and unified admission
 				// decision as a fresh start. The host brings the item back, so a
 				// correction needs no reply to be its own candidate.
-				let next = q
-					.state
-					.next_runnable(|id| id == item || q.correction_ready(id), now);
-				if next != Some(item.as_str())
-					|| q.state.available_slots(DispatchAdmission {
-						budget_refused: false,
-						capacity_waiting: q.capacity_waiting,
-						now,
-					}) == 0
-				{
+				let next = q.state.next_runnable_with_outage(
+					|id| id == item || q.correction_ready(id),
+					now,
+					allow_during_outage,
+				);
+				if next != Some(item.as_str()) || slots == 0 {
 					return Err(Refusal::Invalid(
 						"Readmission must take the first eligible slot".into(),
 					));
@@ -413,10 +490,101 @@ impl State {
 				let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
 				row.status = QueueItemStatus::Running;
 				row.awaiting_correction = false;
+				row.slot_parked = false;
+				row.resume_authorized = false;
+				row.parked_intervention_id = None;
+				row.parked_intervention_generation = None;
+				row.parked_intervention_kind = None;
+				row.outage_continuation = None;
 				if let Some(exec) = q.executions.get_mut(item) {
 					exec.phase = execution::ItemPhase::Running;
 				}
 				q.last_evaluated_at.get_or_insert(now);
+			}
+			InterventionParked {
+				item,
+				attempt,
+				task,
+				intervention_id,
+				generation,
+				kind,
+				reason,
+				safety,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt || row.child_task_id != Some(*task) {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if attempt_rec.item_task != *task || attempt_rec.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				let returned = q
+					.state
+					.park_for_intervention(
+						item,
+						*kind,
+						*intervention_id,
+						*generation,
+						reason.clone(),
+						*safety,
+					)
+					.map_err(|code| match code {
+						"unknown_item" => Refusal::UnknownItem,
+						"ended" => Refusal::Ended,
+						_ => Refusal::StaleHolder,
+					})?;
+				if let Some(exec) = q.executions.get_mut(item) {
+					exec.last_error = Some(reason.clone());
+					if returned {
+						exec.phase = execution::ItemPhase::WaitingForRecovery;
+					}
+				}
+				self.last_change_at = Some(now);
+			}
+			InterventionResumeAuthorized {
+				item,
+				attempt,
+				task,
+				intervention_id,
+				generation,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt || row.child_task_id != Some(*task) {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if attempt_rec.item_task != *task || attempt_rec.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				q.state
+					.authorize_parked_resume(item, *intervention_id, *generation)
+					.map_err(|code| match code {
+						"unknown_item" => Refusal::UnknownItem,
+						"ended" => Refusal::Ended,
+						_ => Refusal::StaleHolder,
+					})?;
+				self.last_change_at = Some(now);
+			}
+			InterventionHoldCleared { .. } => {
+				q.state.clear_intervention_hold();
+				self.last_change_at = Some(now);
 			}
 			JudgeLease {
 				item,
@@ -565,10 +733,14 @@ impl State {
 					attempt_rec.judge_retry_at = None;
 					let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
 					row.judgment_hold = true;
+					row.judgment_hold_cause =
+						Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 					row.status = QueueItemStatus::Pending;
 					row.error = Some(error.clone());
 					if let Some(exec) = q.executions.get_mut(item) {
 						exec.phase = execution::ItemPhase::JudgmentHold;
+						exec.judgment_hold_cause =
+							Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 						exec.last_error = Some(error.clone());
 					}
 					return Ok((
@@ -881,9 +1053,39 @@ impl State {
 				q.settled_trees
 					.retain(|(_, at)| now - *at < chrono::Duration::seconds(30));
 			}
-			HoldReleased { sign_in, .. } => {
+			HoldReleased {
+				sign_in,
+				dependency_scope,
+				item,
+				attempt,
+				generation,
+				continuation,
+				..
+			} => {
 				if *sign_in {
 					q.state.resume_after_sign_in();
+				} else if dependency_scope.is_some()
+					|| item.is_some()
+					|| attempt.is_some()
+					|| generation.is_some()
+					|| continuation.is_some()
+				{
+					let (Some(scope), Some(item_id), Some(attempt_num), Some(hold_gen)) =
+						(dependency_scope, item, attempt, generation)
+					else {
+						return Err(Refusal::Invalid(
+							"Scoped HoldReleased requires dependency_scope, item, attempt, and generation"
+								.into(),
+						));
+					};
+					let mode = continuation.unwrap_or(OutageContinuation::Reset);
+					q.state
+						.resume_after_outage_scoped(scope, item_id, *attempt_num, *hold_gen, mode)
+						.map_err(|code| match code {
+							"unknown_item" => Refusal::UnknownItem,
+							"ended" => Refusal::Ended,
+							_ => Refusal::StaleHolder,
+						})?;
 				} else {
 					q.state.resume_after_outage();
 				}
@@ -1256,6 +1458,7 @@ impl State {
 		if let Some(row) = q.state.items.get_mut(item) {
 			if recovering {
 				row.judgment_hold = false;
+				row.judgment_hold_cause = None;
 				row.status = QueueItemStatus::Running;
 				row.error = None;
 			}
@@ -1657,8 +1860,8 @@ impl Queue {
 		})
 	}
 
-	/// Corrections become runnable when the pending delivery reaches the
-	/// Journal, and compete with the other items in the queue's one order.
+	/// Corrections and resumed parked items become runnable when ready,
+	/// competing with the other items in the queue's one order.
 	fn next_runnable(&self, now: DateTime<Utc>) -> Option<&str> {
 		self.state
 			.next_runnable(|id| self.correction_ready(id), now)

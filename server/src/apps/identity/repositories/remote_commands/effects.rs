@@ -523,6 +523,67 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						.ok_or(crate::Error::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::NotGranted,
 						))?;
+					// Enforce Completion Review policy authoritatively at Home for
+					// remote Root Tasks so a remote Node cannot bypass `your_turn`
+					// or publish before an authenticated human approval (ADR 0271).
+					if !completion.failed()
+						&& completion.outcome != Some(aidash_domain::goal::TaskOutcome::CouldNot)
+						&& task.parent_id.is_none()
+					{
+						use reinhardt::db::orm::Model;
+						let is_queue_item =
+							crate::apps::execution::repositories::work_queue_signals::queue_item_root(
+								self.access.tx.native_mut(),
+								task.id,
+							)
+							.await? == Some(task.id);
+						if !is_queue_item {
+							let thread = crate::apps::workspaces::models::Thread::objects()
+								.filter(
+									crate::apps::workspaces::models::Thread::field_id()
+										.eq(task.thread_id),
+								)
+								.all_with_executor(self.access.tx.as_mut())
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?
+								.pop();
+							if let Some(thread) = thread {
+								let space = crate::apps::workspaces::repositories::scratch::read(
+									self.access.tx.as_mut(),
+									&thread.tenant,
+									thread.scratch_space_id,
+								)
+								.await?;
+								let review_required = thread
+									.completion_review
+									.unwrap_or(space.is_some_and(|s| s.settings.completion_review));
+								if review_required {
+									let existing =
+										crate::apps::execution::models::CompletionReviewRecord::objects()
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_run_id()
+													.eq(admission),
+											)
+											.filter(
+												crate::apps::execution::models::CompletionReviewRecord::field_completion_key()
+													.eq(key.to_owned()),
+											)
+											.all_with_executor(self.access.tx.as_mut())
+											.await
+											.map_err(reinhardt::core::exception::Error::from)?
+											.pop();
+									let approved =
+										existing.as_ref().is_some_and(|r| r.status == "approved");
+									if !approved {
+										return Err(crate::Error::Conflict(
+											"Completion Review required at Home before completing remote Root Task"
+												.into(),
+										));
+									}
+								}
+							}
+						}
+					}
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
 						.complete_remote_in(
