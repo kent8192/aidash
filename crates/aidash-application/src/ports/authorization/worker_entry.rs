@@ -6,8 +6,17 @@ use aidash_domain::{
 use async_trait::async_trait;
 #[async_trait]
 pub trait WorkerEntryRepository<S: Send>: Send + Sync {
-	async fn receiver_lease(&self, run: &RunMetadata) -> Result<Option<(S, AgentConfig)>>;
-	async fn local_lease(&self, run: &RunMetadata, durable_audit: bool) -> Result<Option<S>>;
+	async fn receiver_lease(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Option<(S, AgentConfig)>>;
+	async fn local_lease(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+		durable_audit: bool,
+	) -> Result<Option<S>>;
 	async fn authorize(
 		&self,
 		scope: &mut S,

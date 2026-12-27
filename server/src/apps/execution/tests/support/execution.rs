@@ -87,11 +87,14 @@ pub fn execution(
 			),
 		] {
 			let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-			app.runtime
-				.registry
-				.register(&tenant, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				app.runtime
+					.registry
+					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			aidash_server::database::run_owner(aidash_server::database::run_root(
 				async |outside| {
 					authorization

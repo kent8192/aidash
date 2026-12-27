@@ -1,5 +1,5 @@
 # Frozen synthetic tool sets for scripts/evaluate-capability-exposure.py.
-# Each case runs once under a legacy Agent and once under a deferred@1 Agent
+# Each case runs once under default and once under tuned deferred@1 settings
 # with the same tools and Skills. Results are measurements, not grades.
 version = "capability-exposure-v1"
 instructions = """Complete the Task with the bound tools. Call the single most appropriate tool once with complete arguments. \

@@ -1900,6 +1900,32 @@ mod tests {
 		let overflow = observe(&budget, &request, &body);
 		assert_eq!(overflow.evidence.cause, Cause::ImageCompaction);
 		assert_eq!(overflow.evidence.preserved_bytes, Some(stable + before));
+		// A replacement worker restores the committed diagnostic, including
+		// the eviction epoch. Retrying the omission must protect all the bytes
+		// again, even the text that followed the evicted page.
+		let saved = serde_json::to_vec(&overflow.snapshot).unwrap();
+		let mut resumed = probe("tenant-a", 1, Some(serde_json::from_slice(&saved).unwrap()));
+		resumed.media_epoch = 1;
+		resumed.strict = true;
+		let retry = observe(&resumed, &request, &body);
+		assert!(retry.evidence.identical_input);
+		assert_eq!(retry.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			retry.evidence.preserved_bytes,
+			Some(stable + overflow.snapshot.history.bytes)
+		);
+		let mut mutated = body.clone();
+		mutated[array][4]["content"] = json!("changed after eviction");
+		let result = encode_fixture(&resumed, &request, &mutated);
+		if cfg!(debug_assertions) {
+			assert!(result.unwrap_err().provider_dispatch_blocked());
+		} else {
+			assert_eq!(result.unwrap(), serde_json::to_vec(&mutated).unwrap());
+		}
+		let witness = resumed.take().unwrap().evidence;
+		assert!(witness.violation);
+		assert_eq!(witness.cause, Cause::UnexpectedHistory);
+
 		body[array][2]["content"] = json!("changed before the image");
 		for policy in [&drop, &route, &budget] {
 			let mismatch = observe(policy, &request, &body);

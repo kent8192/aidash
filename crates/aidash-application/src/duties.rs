@@ -25,15 +25,29 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 	fn resource(&self, trigger: Uuid) -> String;
 	async fn add_version(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		secret: &secrecy::SecretString,
 	) -> Result<String>;
-	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn disable(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()>;
 	/// Destroys one version for good, whose publication was refused.
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn destroy(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()>;
 	async fn retire_older(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		version: &str,
@@ -47,7 +61,12 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 		body: &[u8],
 		signature: Option<&str>,
 	) -> Result<bool>;
-	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()>;
+	async fn delete(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+	) -> Result<()>;
 }
 
 /// Which Duties a list shows.
@@ -436,7 +455,8 @@ async fn change(scope: &mut dyn DutyScope, duty: &mut Duty, patch: &Patch) -> Re
 	replace_deleted_thread(scope, duty, &definition).await?;
 	scope.require_thread(duty.thread_id, duties::CREATE).await?;
 	check_definition(scope, duty.thread_id, &definition).await?;
-	let rewatched = definition.watcher != duty.definition.watcher;
+	let rewatched = definition.watcher != duty.definition.watcher
+		|| definition.watcher_tool != duty.definition.watcher_tool;
 	duty.definition = definition;
 	let now = scope.now();
 	if retimed && duty.halt.is_none() {

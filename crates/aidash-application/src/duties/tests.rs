@@ -252,6 +252,7 @@ impl DutyScope for Fake {
 fn definition() -> Definition {
 	Definition {
 		scratch_space_id: None,
+		completion_review: None,
 		playbook: None,
 		task_model: None,
 		title: "Weekly dependency check".into(),
@@ -271,6 +272,9 @@ fn definition() -> Definition {
 		pause_after_failures: 3,
 		router: None,
 		watcher: None,
+		router_tool: None,
+		watcher_tool: None,
+		allowed_script_tools: vec![],
 	}
 }
 
@@ -665,6 +669,19 @@ async fn a_watcher_runs_at_the_next_pass_once_set_and_never_once_removed() {
 	assert_eq!(watched.watcher_next_at, Some(fake.now));
 	assert_eq!(watched.next_scheduled_at, duty.next_scheduled_at);
 	assert_eq!(unwatched.watcher_next_at, None);
+	// Act: a Watcher that names a Script tool version has the same clock.
+	fake.now += chrono::Duration::seconds(30);
+	let named: aidash_domain::duties::Patch = serde_json::from_value(serde_json::json!({
+		"watcher": {"every_seconds": 300}, "watcher_tool": "find-invoices@1.0.0",
+	}))
+	.unwrap();
+	let named = update(&mut fake, duty.id, named).await.unwrap();
+	assert_eq!(named.watcher_next_at, Some(fake.now));
+	fake.now += chrono::Duration::seconds(30);
+	let switched: aidash_domain::duties::Patch =
+		serde_json::from_value(serde_json::json!({"watcher_tool": "find-invoices@1.1.0"})).unwrap();
+	let switched = update(&mut fake, duty.id, switched).await.unwrap();
+	assert_eq!(switched.watcher_next_at, Some(fake.now));
 }
 
 mod templates {

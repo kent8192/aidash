@@ -26,7 +26,11 @@ impl Fixture {
 		let (tenant, alice_context) = d.tenant_of(&alice, "Team").await;
 		let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
 		let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
-		d.federation.registry.seed(&name).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			d.federation.registry.seed(outside, &name).await
+		})
+		.await
+		.unwrap();
 		let mut agent = None;
 		for (kind, key, config) in [
 			(
@@ -41,11 +45,14 @@ impl Fixture {
 			),
 		] {
 			let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Duty template fixture"},"schema":{},"config":config})).unwrap();
-			d.federation
-				.registry
-				.register(&name, entry.clone())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				d.federation
+					.registry
+					.register(outside, &name, entry.clone())
+					.await
+			})
+			.await
+			.unwrap();
 			agent = Some(entry);
 		}
 		common::approve_agent(&d.federation, &tenant, &agent.unwrap()).await;

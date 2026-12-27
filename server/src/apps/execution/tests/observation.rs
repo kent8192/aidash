@@ -7,6 +7,7 @@ mod native_database;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::workspaces::models::Message;
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{NewTask, Task, Thread},
 	federation::Home,
@@ -52,11 +53,13 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		)
 		.await
 		.unwrap();
-	let lead = f
-		.registry
-		.get(scope.tenant_name().unwrap(), "lead", "1.0.0")
-		.await
-		.unwrap();
+	let lead = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(outside, scope.tenant_name().unwrap(), "lead", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	endpoint_fixtures::local_run(&f.store, &scope, &task, &lead).await;
 	let worker = Uuid::new_v4();
 	let run = f.store.lease_run(worker, 120).await.unwrap().unwrap();
@@ -99,7 +102,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			.await
 			.unwrap();
 		// Assert
-		let audit = f.store.snapshot(&scope, thread.id).await.unwrap();
+		let audit = aidash_server::database::test_root(async |outside| {
+			f.store.snapshot(outside, &scope, thread.id).await
+		})
+		.await
+		.unwrap();
 		assert!(
 			audit
 				.events
@@ -123,7 +130,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			"observation grew recursively: {size}"
 		);
 	}
-	let snapshot = f.store.snapshot(&scope, thread.id).await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &scope, thread.id).await
+	})
+	.await
+	.unwrap();
 	let event = snapshot
 		.events
 		.iter()
@@ -229,11 +240,13 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 				.unwrap();
 		}
 	}
-	let children = f
-		.store
-		.child_task_summary(&scope, thread.id, task.id)
-		.await
-		.unwrap();
+	let children = test_root(async |outside| {
+		f.store
+			.child_task_summary(outside, &scope, thread.id, task.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(children.has_pending && children.has_failed);
 	// The summary names each Unassigned child by id and title (#772), but
 	// never carries a description, so it grows only by a short entry per child.
@@ -241,16 +254,19 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 	let encoded = serde_json::to_string(&children).unwrap();
 	assert!(!encoded.contains("large child description"));
 	assert!(encoded.len() < 128 + children.unassigned.len() * 160);
-	let old_event = f
-		.store
-		.emit(
-			&scope,
-			Some(thread.id),
-			"old-record-regression",
-			json!({"marker":"beyond the recent event snapshot"}),
-		)
-		.await
-		.unwrap();
+	let old_event = test_root(async |outside| {
+		f.store
+			.emit(
+				outside,
+				&scope,
+				Some(thread.id),
+				"old-record-regression",
+				json!({"marker":"beyond the recent event snapshot"}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	f.store
 		.message(
 			&scope,
@@ -283,23 +299,29 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		("message", old_message, "old message"),
 		("event", old_event.id, "beyond the recent event snapshot"),
 	] {
-		let record = f
-			.store
-			.thread_record(&scope, thread.id, kind, id)
-			.await
-			.unwrap();
+		let record = test_root(async |outside| {
+			f.store
+				.thread_record(outside, &scope, thread.id, kind, id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert!(record.to_string().contains(expected));
 	}
 	for index in 0..105 {
-		f.store
-			.emit(
-				&scope,
-				Some(thread.id),
-				"newer-record",
-				json!({"index":index}),
-			)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.store
+				.emit(
+					outside,
+					&scope,
+					Some(thread.id),
+					"newer-record",
+					json!({"index":index}),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		f.store
 			.message(
 				&scope,
@@ -311,7 +333,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			.await
 			.unwrap();
 	}
-	let recent = f.store.snapshot(&scope, thread.id).await.unwrap();
+	let recent = aidash_server::database::test_root(async |outside| {
+		f.store.snapshot(outside, &scope, thread.id).await
+	})
+	.await
+	.unwrap();
 	assert!(!recent.events.iter().any(|event| event.id == old_event.id));
 	assert!(
 		!recent
@@ -363,7 +389,11 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		)
 		.await
 		.unwrap();
-	let recovered = f.store.run(&scope, run.id).await.unwrap();
+	let recovered = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &scope, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		serde_json::to_value(&recovered.state).unwrap()["data"],
 		serde_json::to_value(&prepared_run.state).unwrap()["data"]

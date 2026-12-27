@@ -390,7 +390,7 @@ pub(super) async fn prefetch(
 		let source = p.source().ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
-		let run = f.store.run(scope, source.run).await?;
+		let run = f.store.run(outside, scope, source.run).await?;
 		if run.task_id != source.task || run.id != source.run {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -417,10 +417,10 @@ pub(super) async fn prefetch(
 			}
 		}
 	}
-	if paths_by_run.is_empty() {
+	if paths_by_run.is_empty() && runs.is_empty() {
 		return Ok(storage::FetchedFiles::default());
 	}
-	let creator = f.store.run(scope, c.creator_run_id).await?;
+	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 	let targets = crate::authorization::execution::with_run_access(
 		outside,
 		&f.store,
@@ -431,6 +431,11 @@ pub(super) async fn prefetch(
 			for (name, paths) in &paths_by_run {
 				if let Some(run) = runs.get(name) {
 					targets.extend(storage::plan_files(f, access, run, paths).await?);
+				}
+			}
+			for run in runs.values() {
+				if let Some(diff) = storage::plan_run_diff(f, access, run).await? {
+					targets.push(diff);
 				}
 			}
 			Ok(targets)
@@ -453,17 +458,25 @@ pub(super) async fn collect(
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
 	let files = prefetch(outside, f, scope, c).await?;
-	let creator = f.store.run(scope, c.creator_run_id).await?;
+	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 	// This reads the evidence and writes nothing, so it leaves the Card free.
 	let metadata = creator.metadata();
+	let grant = crate::authorization::execution::grant(outside, &f.store, &metadata)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	Access::scoped_with_setup(
 		outside,
 		async || {
 			super::super::during_pass(
 				nonblocking_lock,
-				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+				crate::authorization::execution::access_under_grant(
+					&f.store, &metadata, grant, true,
+				),
 			)
 			.await
+			.map(Some)
 		},
 		async |access| {
 			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await
@@ -529,8 +542,24 @@ pub(super) async fn assemble(
 				_ => None,
 			})
 			.collect();
-		let (record, positions) =
+		let (mut record, positions) =
 			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
+		match storage::check_run_diff(f, access, &run, files).await? {
+			storage::DiffCheck::Found(diff) => {
+				record.changed_paths = diff.paths;
+				record.omitted_changed_paths = diff.omitted;
+				record.changed_path_digests = diff.digests;
+			}
+			storage::DiffCheck::Empty => {}
+			storage::DiffCheck::Unavailable => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
+			}
+			storage::DiffCheck::Stale => {
+				return Err(Error::Conflict(STALE_MANIFEST.into()));
+			}
+		}
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);

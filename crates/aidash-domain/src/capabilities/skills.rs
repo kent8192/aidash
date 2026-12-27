@@ -5,13 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use uuid::Uuid;
-mod outcomes;
-pub use outcomes::*;
-
-pub fn release_skill_id(source: &crate::registry::bindings::QualifiedRef) -> Uuid {
-	Uuid::new_v5(&Uuid::NAMESPACE_URL, source.resource_id().as_bytes())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SkillMetadata {
 	pub skill_id: Uuid,
@@ -114,38 +107,11 @@ pub fn validate_config(config: &AgentConfig) -> Result<()> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pinned {
-	#[serde(default)]
-	pub loaded: bool,
 	pub metadata: SkillMetadata,
 	pub files: Vec<super::operations::MountedFile>,
 	/// Escaped SKILL.md length when embedded in a JSON system message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instruction_json_len: Option<usize>,
-}
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SkillList {
-	pub cursor: Option<usize>,
-	pub limit: Option<usize>,
-}
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "SkillLoad")]
-pub struct SkillLoadCall {
-	pub skill_id: Uuid,
-	/// Leave this out: skill_id selects the Skill this Run pinned. A given digest must match it exactly.
-	pub expected_digest: Option<String>,
-}
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SkillRead {
-	pub skill_id: Uuid,
-	pub digest: Option<String>,
-	pub path: String,
-	/// Zero-based Unicode scalar-value position in the text file.
-	pub offset: Option<usize>,
-	/// Maximum scalar values; encoded-byte resource limits apply independently.
-	pub max_chars: Option<usize>,
 }
 /// Import assigns a fresh immutable identity and canonicalizes file order before validation.
 pub fn imported(
@@ -164,4 +130,13 @@ pub fn imported(
 	attachment.digest = content_digest(&attachment);
 	validate(&attachment)?;
 	Ok(attachment)
+}
+
+/// Projection of historical source detail arguments.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SkillDetailArguments {
+	pub skill_id: Uuid,
+	pub path: String,
+	pub offset: Option<usize>,
+	pub max_chars: Option<usize>,
 }

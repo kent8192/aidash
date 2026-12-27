@@ -49,6 +49,7 @@ pub struct Pool {
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	journal_cache: Arc<crate::cache::JournalCache>,
+	in_flight: Arc<super::authority_change::InFlightLocks>,
 	#[cfg(debug_assertions)]
 	fixture_driver: Arc<std::sync::OnceLock<sqlx::PgPool>>,
 }
@@ -61,6 +62,7 @@ impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
 		let size = driver.options().get_max_connections() as usize;
 		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
+		let in_flight = super::authority_change::InFlightLocks::new(driver.connect_options());
 		Self {
 			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
@@ -74,6 +76,7 @@ impl Pool {
 			memory_recovery: None,
 			dashboard_policy: None,
 			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
+			in_flight,
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
@@ -151,6 +154,11 @@ impl Pool {
 	pub fn driver(&self) -> &sqlx::PgPool {
 		&self.driver
 	}
+	/// Session-level advisory locks for admitted external calls and Runner
+	/// writes that run without an open database transaction (ADR 0010, ADR 0234).
+	pub fn in_flight(&self) -> &Arc<super::authority_change::InFlightLocks> {
+		&self.in_flight
+	}
 	/// How many connections the pool holds, how many of them are idle, and the
 	/// most it may hold. It reaches no database.
 	pub fn usage(&self) -> PoolUsage {
@@ -164,6 +172,18 @@ impl Pool {
 	/// of one pool return the same semaphore.
 	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
 		&self.cross_cell
+	}
+	/// A transaction that a rival of the test holds. It counts for a task of its
+	/// own, so the test may go on to call what needs its task free of transactions.
+	#[cfg(debug_assertions)]
+	pub async fn begin_elsewhere(
+		&self,
+		scope: &aidash_application::tenancy::TenancyScope,
+	) -> Result<Transaction> {
+		let (pool, scope) = (self.clone(), scope.clone());
+		tokio::spawn(async move { pool.begin(&scope).await })
+			.await
+			.expect("the rival's task")
 	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
@@ -564,6 +584,7 @@ impl Pool {
 		}
 	}
 	pub async fn close(&self) {
+		self.in_flight.close().await;
 		self.driver.close().await;
 		#[cfg(debug_assertions)]
 		if let Some(fixture) = self.fixture_driver.get() {
@@ -983,7 +1004,8 @@ pub(crate) async fn with_disposal_fence<T>(
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
 ) -> Result<T> {
 	outside
-		.require_disposed(operation)
+		.settle()
+		.await
 		.map_err(super::limits::refused_after_unconfirmed)?;
 	let fence = outside.disposal_fence(operation);
 	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
@@ -1299,6 +1321,9 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+mod open;
+pub use open::Open;
+pub(crate) use open::ended;
 /// A transaction [`beside`] a held one found no connection in time. The
 /// caller ends its own transaction before it tries again (ADR 0220).
 fn beside_admission_refused() -> Error {

@@ -12,7 +12,7 @@ No cluster-wide quota or automatic request retry is introduced.
 
 | Variable                               | Default | Meaning                                                                                                     |
 | -------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
-| `AIDASH_HTTP_TIMEOUT_SECONDS`          | `30`    | Deadline for body reception and response headers, except Federation composite reads (1–3600 seconds)        |
+| `AIDASH_HTTP_TIMEOUT_SECONDS`          | `30`    | Deadline for body reception and response headers, except as described below the table (1–3600 seconds)      |
 | `AIDASH_POLICY_WAIT_SECONDS`           | `10`    | Longest wait of an Authority Change (1–3600 seconds); must be under half of `AIDASH_HTTP_TIMEOUT_SECONDS`   |
 | `AIDASH_HTTP_CONCURRENCY`              | `128`   | Shared admitted requests, including body reception and responses (1–65536)                                  |
 | `AIDASH_SSE_CONNECTIONS`               | `128`   | Active SSE response bodies (1–65536)                                                                        |
@@ -37,6 +37,14 @@ shorter. A peer discovery read (`/federation/v0.1/scoped/discover`) lists the
 receiver's catalog and decides every entry, so the sender allows it the
 25-second composite-read budget and the receiver's response deadline is never
 shorter. Every other route keeps the configured deadline.
+
+An App API call that waits for a Script tool, an Agent or a model, and the
+registration of a Script tool, which runs its example tests, may answer up to
+630 seconds after the request; the request body must still arrive within
+`AIDASH_HTTP_TIMEOUT_SECONDS`. Such calls may hold half of
+`AIDASH_HTTP_CONCURRENCY`, and those of one Tenant an eighth. Beyond that they
+are refused before they start any work: the App API reports the error code
+`UNAVAILABLE`, and the Registry answers **503**.
 
 The native listener acquires an application admission permit before collecting a
 request body. It rejects bodies above 1 MiB by default, 6 MiB for the scoped

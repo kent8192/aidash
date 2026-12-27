@@ -637,6 +637,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 	capabilities.stop().await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let jobs = DriveJobsRow::objects()
+		.all()
 		.all_with_executor(&mut *tx)
 		.await
 		.unwrap();
@@ -658,9 +659,7 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
-	#[future] pod: Pod,
-) {
+async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(#[future] pod: Pod) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
@@ -701,9 +700,15 @@ async fn a_refused_reply_leaves_no_attachment_when_the_reader_answers_in_text(
 		federation: p.f.clone(),
 	};
 	p.runner.script([
-		call("goal_propose", json!({"goal":"Find the instrument reading."})),
+		call(
+			"goal_propose",
+			json!({"goal":"Find the instrument reading."}),
+		),
 		call("topology_apply", json!({"document":doc.to_string()})),
-		call("work_handoff", json!({"instruction":"Ask for the reading."})),
+		call(
+			"work_handoff",
+			json!({"instruction":"Ask for the reading."}),
+		),
 	]);
 	p.runner.script_for(
 		"hub",
@@ -898,7 +903,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		async move {
 			let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			loop {
-				let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+				let runs = aidash_server::database::test_root(async |outside| {
+					store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap();
 				if test(&runs) {
 					return;
 				}
@@ -928,14 +937,14 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.any(|run| run.recovery.team_wait && run.agent_id == aidash_domain::tool::conductor::ID)
 	})
 	.await;
-	let conductor =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.thread_id == root && run.agent_id == aidash_domain::tool::conductor::ID)
-			.expect("root Conductor");
+	let conductor = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == root && run.agent_id == aidash_domain::tool::conductor::ID)
+	.expect("root Conductor");
 	let discovered: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM authorization_run_remote_reads WHERE run_id = $1 AND same_tenant",
 	)
@@ -1007,7 +1016,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 				deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 			}
 			if tokio::time::Instant::now() >= deadline {
-				let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+				let runs = aidash_server::database::test_root(async |outside| {
+					p.f.store.runs(outside, &TEST_FIXTURE).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"The hub did not receive {filename} ({pending} replies left): {:?}",
 					runs.iter()
@@ -1084,7 +1097,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
 			if tokio::time::Instant::now() >= deadline {
-				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+				let run = aidash_server::database::test_root(async |outside| {
+					p.f.store.run(outside, &TEST_FIXTURE, hub_run).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"The hub did not import {filename}. Phase: {:?}. Tools: {:?}",
 					run.phase(),
@@ -1136,7 +1153,11 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		revoked, 0,
 		"the compatible worker's Shell was revoked after the handoff"
 	);
-	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let root = runs
 		.iter()
 		.find(|run| run.thread_id == root)
@@ -1270,7 +1291,11 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 	let placement = p.runner.bodies("/v2/files/read").pop().unwrap()["placement"].clone();
 	wait_until_running(&p, &placement).await;
 	capabilities.stop().await;
-	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let lead = runs
 		.iter()
 		.find(|run| run.thread_id == root && run.agent_id == conductor)
@@ -1416,7 +1441,11 @@ async fn participant_tool_result(
 ) -> Value {
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	loop {
-		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == agent)
 			&& let Some((_, result)) = tool_results(run)
 				.into_iter()
@@ -1555,11 +1584,13 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	};
 	let guide = skill("author-guide", "Author guide");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author =
+	let mut author = aidash_server::database::test_root(async |outside| {
 		p.f.registry
-			.get(&tenant, "research", "1.0.0")
+			.get(outside, &tenant, "research", "1.0.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	author.id = "skill-author".into();
 	author.version = "1.0.0".into();
 	author.binding_normalization = None;
@@ -1643,7 +1674,11 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	};
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	loop {
-		let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			p.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if runs
 			.iter()
 			.any(|run| run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.team_wait)

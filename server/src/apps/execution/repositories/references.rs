@@ -146,8 +146,12 @@ impl ReferenceRepository for Repository<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
-		super::capability_records::snapshot(self.store, id, &MAINTENANCE)
+	async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Record> {
+		super::capability_records::snapshot(outside, self.store, id, &MAINTENANCE)
 			.await
 			.map_err(Into::into)
 	}
@@ -256,7 +260,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			let ids: Vec<Uuid> = {
 				let query_bind_1 = after;
@@ -279,7 +287,7 @@ impl ReferenceRepository for Repository<'_> {
 						.limit(8)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+				.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(ids)
@@ -287,7 +295,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn receipts(&self, after: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<(Uuid, Value)>> {
 		let result: NativeResult<Vec<(Uuid, Value)>> = async {
 			let receipts: Vec<(Uuid, Value)> = {
 				let query_bind_1 = after;
@@ -308,7 +320,7 @@ impl ReferenceRepository for Repository<'_> {
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["id", "data"])
-				.fetch_all(self.store.pool.in_scope(&MAINTENANCE))
+				.fetch_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(receipts)
@@ -316,7 +328,11 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+	async fn acknowledge(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -337,7 +353,7 @@ impl ReferenceRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())

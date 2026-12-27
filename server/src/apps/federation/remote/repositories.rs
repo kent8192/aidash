@@ -18,9 +18,9 @@ impl FederationRepository for Repository {
 			.await
 			.map_err(Into::into)
 	}
-	async fn routes(&self) -> Result<Vec<Route>> {
+	async fn routes(&self, outside: &mut aidash_application::OutsideTx) -> Result<Vec<Route>> {
 		self.federation
-			.routes(&self.sender)
+			.routes(outside, &self.sender)
 			.await
 			.map_err(Into::into)
 	}

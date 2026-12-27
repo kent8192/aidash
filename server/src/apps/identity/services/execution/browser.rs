@@ -78,11 +78,15 @@ impl BrowserHost for SessionHost {
 		};
 		// Only the browser needs this credential, so only it is issued one (#1822).
 		context.browser_credential =
-			pods::browser_credential(&self.store, tenant, &context, self.run.id).await?;
+			pods::browser_credential(outside, &self.store, tenant, &context, self.run.id).await?;
 		Ok(Some(context))
 	}
 
-	async fn admit_call(&self, tool: &str) -> Result<()> {
+	async fn admit_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tool: &str,
+	) -> Result<()> {
 		if !aidash_domain::browser::is_browser_tool(tool) {
 			return Err(Error::Invalid(format!("{tool} is not a browser tool")));
 		}
