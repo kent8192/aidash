@@ -787,6 +787,30 @@ pub fn legacy_fixed_goal_entries(
 	Ok(old)
 }
 
+/// Keep the 1.0.0 exposure tool declarations (before ADR 0272 retired
+/// exposure budgets) available to upgraded Tenant Registries byte for byte.
+pub fn legacy_exposure_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let description = match entry.id.as_str() {
+			"aidash.capability_describe" => {
+				"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget."
+			}
+			"aidash.capability_load" => {
+				"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first."
+			}
+			_ => continue,
+		};
+		entry.version = "1.0.0".into();
+		entry.description.insert("en".into(), description.into());
+		old.push(entry);
+	}
+	Ok(old)
+}
+
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -808,6 +832,7 @@ fn legacy_tool_entries(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(legacy_workspace_entries(validation, node)?
 		.into_iter()
+		.chain(legacy_exposure_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)

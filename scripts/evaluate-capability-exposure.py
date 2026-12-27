@@ -198,7 +198,7 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
             "requests": per_request,
             "tool_calls": calls,
             "capability_calls": {name: sum(item["name"] == name for item in calls) for name in (
-                "capability_search", "capability_describe", "capability_load", "capability_unload",
+                "capability_search", "capability_describe", "capability_load",
                 "skill_asset_read")},
             "selection": {"expected_tool": case["expected_tool"], "called": bool(expected),
                           "selected": bool(selected), "first_call_index": expected[0] if expected else None,

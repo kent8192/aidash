@@ -35,3 +35,5 @@ On routes that support it, a Run now keeps its **Request Head** fixed: everythin
 - A Run's history carries Exposure Entries, so the Run keeps its bytes across Loads, and a head rewrite is the only event that rebuilds them.
 
 Amends ADR 0011 and ADR 0016.
+
+Amended by [ADR 0272](0272-retire-deferred-exposure-budgets-and-unload.md) (2026-12-26, #2299): `schema_bytes`, `skill_bytes`, and `capability_unload` are retired. Exposure Entries carry only Loads (`tools` and `skills`), and Head Rebase occurs only on provider-owned tool Loads, Mandatory tool set or schema changes across Topology Migrations, or emergency overflow eviction.
