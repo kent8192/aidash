@@ -105,17 +105,14 @@ impl LentLease {
 }
 
 tokio::task_local! {
-	static CURRENT: SharedLease;
+	static CURRENT: Option<SharedLease>;
 }
 
 /// The lease the current task works under, for the database adapter.
 pub fn current_shared_lease() -> Option<SharedLease> {
-	CURRENT.try_with(Clone::clone).ok()
+	CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
 pub(super) async fn under<F: Future>(lease: Option<SharedLease>, work: F) -> F::Output {
-	match lease {
-		Some(lease) => CURRENT.scope(lease, work).await,
-		None => work.await,
-	}
+	CURRENT.scope(lease, work).await
 }

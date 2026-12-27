@@ -3568,7 +3568,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "report_invalid_input" {
-		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		let result = Box::pin(taint::report_invalid_input(
+			access, &f.store, run, &input, &key,
+		))
+		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -3581,8 +3584,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
-		let result =
-			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;
+		let result = Box::pin(work_queues::deliveries::decide(
+			access, f, &mut state, run, &who, &input,
+		))
+		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3632,7 +3637,7 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_enqueue" {
-		let output = work_queues::enqueue(
+		let output = Box::pin(work_queues::enqueue(
 			access,
 			f,
 			&mut state,
@@ -3642,7 +3647,7 @@ async fn participate_inner(
 			&input,
 			submitted.items.clone(),
 			&key,
-		)
+		))
 		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
@@ -3666,7 +3671,7 @@ async fn participate_inner(
 				.await?
 				.is_some())
 	{
-		let output = super::requests::intake::participant_request(
+		let output = Box::pin(super::requests::intake::participant_request(
 			access,
 			f,
 			&mut state,
@@ -3680,7 +3685,7 @@ async fn participate_inner(
 				input: &input,
 				key: &key,
 			},
-		)
+		))
 		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,

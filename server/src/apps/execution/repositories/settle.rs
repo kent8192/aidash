@@ -791,18 +791,22 @@ async fn run_turn_with_start(
 				let mut selected = None;
 				let result = if let Some((outside, _)) = &mut federation {
 					let outside: &mut aidash_application::OutsideTx = outside;
-					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
-						outside,
-						&store.pool,
-						scope,
-						async |tx| step(store, tx, card, &mut selected).await,
+					Box::pin(
+						crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+							outside,
+							&store.pool,
+							scope,
+							async |tx| step(store, tx, card, &mut selected).await,
+						),
 					)
 					.await
 				} else {
-					crate::apps::execution::models::subnode_journal::batch::transaction!(
-						&store.pool,
-						scope,
-						async |tx| step(store, tx, card, &mut selected).await,
+					Box::pin(
+						crate::apps::execution::models::subnode_journal::batch::transaction!(
+							&store.pool,
+							scope,
+							async |tx| step(store, tx, card, &mut selected).await,
+						),
 					)
 					.await
 				};
@@ -851,13 +855,13 @@ async fn run_turn_with_start(
 								.await
 								{
 									Ok(true) => {
-										if let Err(error) = give_up_with(
+										if let Err(error) = Box::pin(give_up_with(
 											store,
 											federation.as_mut().map(|(outside, _)| &mut **outside),
 											scope,
 											card,
 											attempt,
-										)
+										))
 										.await
 										{
 											if let Some((outside, _)) = &federation
@@ -909,12 +913,12 @@ async fn run_turn_with_start(
 				}
 			}
 			QueueKind::Effect => {
-				let (result, attempted) = try_effect(
+				let (result, attempted) = Box::pin(try_effect(
 					store,
 					federation.as_mut().map(|(outside, _)| &mut **outside),
 					scope,
 					card,
-				)
+				))
 				.await;
 				crate::database::sweep::record("settle_card_effect", card, &result);
 				match result {
@@ -987,12 +991,12 @@ async fn run_turn_with_start(
 				}
 			}
 			QueueKind::Intervention if notices_due => {
-				match interventions::turn(
+				match Box::pin(interventions::turn(
 					store,
 					federation.as_mut().map(|(outside, _)| &mut **outside),
 					scope,
 					card,
-				)
+				))
 				.await
 				{
 					Ok(()) | Err(Error::TenantDeleted) => {
@@ -1060,9 +1064,10 @@ async fn run_turn_with_start(
 						continue;
 					}
 				};
-				let routed =
-					route_paid_judge_failure_to_intervention(outside, fed, scope, card, request)
-						.await;
+				let routed = Box::pin(route_paid_judge_failure_to_intervention(
+					outside, fed, scope, card, request,
+				))
+				.await;
 				let error = match routed {
 					Ok(InterventionRoute::Unreceived) => {
 						outside
@@ -1104,8 +1109,14 @@ async fn run_turn_with_start(
 				use crate::authorization::execution::conductor::work_queues::judge::{
 					JudgeStepOutcome, apply_next_card_judge_request,
 				};
-				match apply_next_card_judge_request(outside, fed, scope, card, &awaiting_slot.ids)
-					.await
+				match Box::pin(apply_next_card_judge_request(
+					outside,
+					fed,
+					scope,
+					card,
+					&awaiting_slot.ids,
+				))
+				.await
 				{
 					Ok(JudgeStepOutcome::Idle) => {
 						outside

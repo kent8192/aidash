@@ -422,15 +422,18 @@ impl OutsideTx {
 
 	/// Run `work` inside an owner lifetime scope bound to the current task or
 	/// thread. Moving the suspended future onto another task panics on resume.
-	pub async fn with_owner<T>(work: impl Future<Output = T>) -> T {
-		let scope = Self::owner_scope();
-		let owner = scope.owner;
-		OwnerPoll {
-			owner,
-			_scope: scope,
-			future: Box::pin(work),
+	pub fn with_owner<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+		let future = Box::pin(work);
+		async move {
+			let scope = Self::owner_scope();
+			let owner = scope.owner;
+			OwnerPoll {
+				owner,
+				_scope: scope,
+				future,
+			}
+			.await
 		}
-		.await
 	}
 
 	/// Create an inactive disposal fence bound to this root's owner.

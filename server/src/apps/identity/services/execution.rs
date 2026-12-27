@@ -2474,16 +2474,11 @@ impl WorkerAuthority {
 		}
 
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
-			return self
-				.live_preview_tool(outside, store, run, name, input)
-				.await;
+			return Box::pin(self.live_preview_tool(outside, store, run, name, input)).await;
 		}
 		use crate::capabilities::service::Invocation;
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
-			return match self
-				.pod_file_tool(outside, store, run, name, input, key)
-				.await
-			{
+			return match Box::pin(self.pod_file_tool(outside, store, run, name, input, key)).await {
 				Ok(result) => Ok(result),
 				Err(Error::ForbiddenBecause(_)) => blocked_in_work(
 					name,
@@ -2495,7 +2490,7 @@ impl WorkerAuthority {
 			};
 		}
 		let outer = self.access.read().await;
-		let prepared = Self::prepare_core_tool(
+		let prepared = Box::pin(Self::prepare_core_tool(
 			outer.active_ref()?,
 			store,
 			run,
@@ -2504,7 +2499,7 @@ impl WorkerAuthority {
 			key,
 			shared_read,
 			None,
-		)
+		))
 		.await;
 		match prepared {
 			Ok(Invocation::Outside(work)) => {
@@ -2516,7 +2511,7 @@ impl WorkerAuthority {
 						aidash_domain::ForbiddenReason::ReadRecheckFailed,
 					));
 				}
-				let result = async {
+				let result = Box::pin(async {
 					let mut work = work;
 					for _ in 0..OUTSIDE_ROUNDS {
 						let (drawn, _visibility) = self
@@ -2533,7 +2528,7 @@ impl WorkerAuthority {
 							)
 							.await?;
 						Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
-						match Self::prepare_core_tool(
+						match Box::pin(Self::prepare_core_tool(
 							outer.active_ref()?,
 							store,
 							run,
@@ -2542,7 +2537,7 @@ impl WorkerAuthority {
 							key,
 							shared_read,
 							Some(drawn),
-						)
+						))
 						.await?
 						{
 							Invocation::Complete(output) => return Ok(json!(output)),
@@ -2555,7 +2550,7 @@ impl WorkerAuthority {
 						}
 					}
 					Err(Error::Conflict("FILE_CHANGED".into()))
-				}
+				})
 				.await;
 				result.or_else(|error| blocked_in_work(name, key, error))
 			}
@@ -4425,7 +4420,7 @@ impl WorkerAuthority {
 			access.finish(result.map_err(Into::into)).await?
 		};
 		let input: aidash_application::preview::live::Start = serde_json::from_value(input)?;
-		let started = self.live_preview_start(outside, store, run, input).await?;
+		let started = Box::pin(self.live_preview_start(outside, store, run, input)).await?;
 		Ok(answered_start(started))
 	}
 
@@ -7123,8 +7118,13 @@ impl WorkerAuthority {
 		if !home.local() {
 			// The Home checks its Grant, but only the receiver can verify the
 			// Pod that supplied these files after the Runner wait.
-			pods::recheck_attachment_space(store, outer.active_mut()?, &run.metadata(), &staged.pod)
-				.await?;
+			pods::recheck_attachment_space(
+				store,
+				outer.active_mut()?,
+				&run.metadata(),
+				&staged.pod,
+			)
+			.await?;
 			let tenant = outer.identity().tenant.clone();
 			drop(outer);
 			return home
@@ -7240,11 +7240,18 @@ impl StagedAttachments {
 				crate::apps::workspaces::models::ChannelAttachment::stage_completion(
 					&mut **access.tx,
 					crate::apps::workspaces::models::channel_attachments::CompletionAttachment {
-						id: attachment.id, thread: run.thread_id, sender: &sender, message,
-						filename: &attachment.filename, media_type: &attachment.media_type,
-						digest, size: attachment.size, object,
-					}
-				).await?;
+						id: attachment.id,
+						thread: run.thread_id,
+						sender: &sender,
+						message,
+						filename: &attachment.filename,
+						media_type: &attachment.media_type,
+						digest,
+						size: attachment.size,
+						object,
+					},
+				)
+				.await?;
 				lineage::outputs::record_attached_in(
 					&mut **access.tx,
 					&tenant,

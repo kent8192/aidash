@@ -1095,11 +1095,13 @@ fn update_flag(map: &HashMap<StorageKey, Entry>) {
 }
 
 pub(crate) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
-	if ACTIVE_OWNER.try_with(|_| ()).is_ok() {
-		return work.await;
-	}
-	let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
-	let _guard = OwnerGuard(owner_id);
+	let (owner_id, _guard) = match ACTIVE_OWNER.try_with(|&id| id) {
+		Ok(existing) => (existing, None),
+		Err(_) => {
+			let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+			(owner_id, Some(OwnerGuard(owner_id)))
+		}
+	};
 	ACTIVE_OWNER.scope(owner_id, work).await
 }
 

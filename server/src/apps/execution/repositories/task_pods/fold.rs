@@ -1219,7 +1219,7 @@ async fn settle_now(store: &Store, scope: &TenancyScope, task: Uuid) -> Result<(
 		.map_err(DbError::from)?;
 	tx.commit().await?;
 	for layer in pending {
-		crate::database::sweep::bounded(complete_pending(store, layer.id)).await?;
+		crate::database::sweep::bounded(Box::pin(complete_pending(store, layer.id))).await?;
 	}
 	Ok(())
 }
@@ -1344,7 +1344,7 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 	let tenant = initial.tenant.as_str();
 	let mut folded: Option<Folded> = None;
 	for _ in 0..=FOLDS {
-		let step = attempt(store, &initial, folded.as_ref()).await;
+		let step = Box::pin(attempt(store, &initial, folded.as_ref())).await;
 		let computed = folded.take();
 		let retry = computed.is_some();
 		if let Some(staged) = computed.and_then(|folded| folded.staged) {
@@ -1355,7 +1355,9 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 			Ok(Step::NoBase) => {
 				bases::ensure(store, tenant, initial.scratch_space_id).await?;
 			}
-			Ok(Step::Fold(inputs)) => folded = Some(compute(store, tenant, *inputs).await?),
+			Ok(Step::Fold(inputs)) => {
+				folded = Some(Box::pin(compute(store, tenant, *inputs)).await?)
+			}
 			Err(error) if retry && (contended(&error) || batch::conflicted(&error)) => {}
 			Err(error) => return Err(error),
 		}

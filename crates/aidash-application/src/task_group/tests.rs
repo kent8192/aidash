@@ -1066,3 +1066,33 @@ async fn a_shared_lease_outlasts_a_transaction_that_still_ends_after_the_join() 
 	.await;
 	assert!(current_shared_lease().is_none());
 }
+
+#[tokio::test]
+async fn child_context_wrapper_does_not_multiply_large_future_size() {
+	let payload = [42u8; 64 * 1024];
+	let (_, cancel_signal) = CancelSignal::pair();
+	let child = ChildStart::Future(Box::pin(async move { payload[0] }));
+	let wrapped = drain::with_active_context(
+		Some(DrainSupervisor::new(1)),
+		None,
+		run_child_body(Inherited::default(), child, cancel_signal),
+	);
+	let size = std::mem::size_of_val(&wrapped);
+	assert!(
+		size <= 4096,
+		"expected erased child context future <= 4096 bytes, got {size}"
+	);
+	let output = wrapped.await;
+	assert_eq!(output.value, 42);
+
+	let spawned = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let payload = [7u8; 64 * 1024];
+			let handle = spawn_isolated(outside, async move { payload[payload.len() - 1] });
+			handle.join().await.value
+		},
+	))
+	.await;
+	assert_eq!(spawned, 7);
+}
