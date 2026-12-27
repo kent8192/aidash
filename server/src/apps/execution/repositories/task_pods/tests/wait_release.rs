@@ -758,6 +758,7 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 					title: "Task Plan Card",
 					scratch_space_id: rig.space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -792,6 +793,7 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 					title: "Queue Subnode",
 					scratch_space_id: rig.space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await
@@ -934,6 +936,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 					title: "Other Space Thread",
 					scratch_space_id: other_space,
 					created_by: "alice",
+					completion_review: None,
 				},
 			)
 			.await

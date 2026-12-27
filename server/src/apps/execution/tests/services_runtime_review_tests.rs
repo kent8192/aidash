@@ -118,6 +118,7 @@ async fn interruption_store(
 	crate::store::Store {
 		cells: Default::default(),
 		image_hold_recovery: Default::default(),
+		journal_outer_edges: Default::default(),
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),
@@ -170,6 +171,7 @@ async fn interruption_store(
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		image_hold_recovery: Default::default(),
+		journal_outer_edges: Default::default(),
 		journal_cache: Default::default(),
 	}
 }

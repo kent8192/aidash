@@ -11,8 +11,8 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
-from bruno_catalog import object_without_duplicates, pack, unpack
-from bruno_contracts import inventory
+from bruno_catalog import object_without_duplicates, pack, read_json, unpack
+from bruno_contracts import CATALOG, inventory
 from workload_fixture import prepare_services, issuer_environment
 
 # The executable script uses a hyphen, so load its public evidence reducer explicitly.
@@ -169,6 +169,29 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         self.assertNotIn("expected_status", route)
         with self.assertRaisesRegex(ValueError, "unannotated"):
             EXPORT.project(saved.replace("tenant-node-default", "unknown-default"), document, metadata)
+
+    def test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata(self):
+        committed = {(r["method"], r["path"]): r for r in unpack(read_json(CATALOG))}
+        for (method, path), (name, source) in EXPORT.MEMORY_TYPED.items():
+            with self.subTest(path=path, method=method):
+                actual = committed[method, path]
+                self.assertEqual((actual["name"], actual["source"]), (name, source))
+                self.assertTrue(actual["responses"]["200"]["schema"])
+                saved = f"[INFO] {path} {method} {name} -\n"
+                reviewed = [{"method": method, "path": path, "name": name, "source": source,
+                             "json": False, "uuid_parameters": [], "query_parameters": []}]
+                for metadata in ([], reviewed):
+                    with self.assertRaisesRegex(ValueError, "typed Memory operation missing"):
+                        EXPORT.project(saved, {"paths": {}}, metadata)
+                    doc = {"paths": {path: {method.lower(): {"operationId": name, "responses": {}}}}}
+                    with self.assertRaisesRegex(ValueError, "typed Memory response missing"):
+                        EXPORT.project(saved, doc, metadata)
+                    doc["paths"][path][method.lower()]["responses"]["200"] = {
+                        "content": {"application/json": {"schema": {"type": "object"}}}
+                    }
+                    route, = EXPORT.project(saved, doc, metadata)
+                    self.assertEqual(route["source"], source)
+                    self.assertIn("200", route["responses"])
 
     def test_thread_list_is_owned_by_the_workspaces_app(self):
         path = "/api/threads"

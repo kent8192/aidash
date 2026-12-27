@@ -29,6 +29,28 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 	}
 }
 
+#[test]
+fn fold_and_review_migrations_preserve_tenant_scope() {
+	let forward = include_str!(
+		"../../../migrations/execution/sql/forward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	let backward = include_str!(
+		"../../../migrations/execution/sql/backward/0341_fold_verification_and_completion_reviews.sql"
+	);
+	for table in [
+		"execution_fold_verifications",
+		"execution_completion_reviews",
+	] {
+		assert!(forward.contains(&format!(
+			"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
+		)));
+		assert!(forward.contains(&format!(
+			"CREATE POLICY tenant_isolation ON public.{table} "
+		)));
+		assert!(backward.contains(&format!("DROP POLICY tenant_isolation ON public.{table};")));
+	}
+}
+
 /// Only the code that opens transactions writes the scope settings, so no
 /// statement can widen or switch a transaction's scope after it began.
 #[test]

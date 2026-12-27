@@ -635,11 +635,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.query::<_, CatalogReviewQuery>(document, views::policies::catalog_review)?;
 	contracts.path(document, views::policies::catalog_review, &["String"])?;
 	contracts
-		.response::<_, aidash_application::authorization::catalog::withdrawal::WithdrawalImpact>(
+		.json_ok::<_, aidash_application::authorization::catalog::withdrawal::WithdrawalImpact>(
 			document,
 			views::policies::catalog_impact,
-			200,
-			"application/json",
 		)?;
 	contracts.query::<_, CatalogImpactQuery>(document, views::policies::catalog_impact)?;
 	contracts.path(document, views::policies::catalog_impact, &["String"])?;
@@ -851,11 +849,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		&["Uuid", "Uuid"],
 	)?;
 	contracts
-		.response::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
+		.json_ok::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
 			document,
 			views::remote_execution::control,
-			200,
-			"application/json",
 		)?;
 	contracts
 		.request::<_, crate::apps::identity::serializers::peer_admission::RemoteExecutionControlInput>(
@@ -868,11 +864,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		&["Uuid", "Uuid"],
 	)?;
 	contracts
-		.response::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
+		.json_ok::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
 			document,
 			views::remote_execution::decline_call,
-			200,
-			"application/json",
 		)?;
 	contracts
 		.request::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionDeclineInput>(
@@ -885,11 +879,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		&["Uuid", "Uuid"],
 	)?;
 	contracts
-		.response::<_, Vec<crate::apps::identity::serializers::remote_execution::RemoteExecutionStatus>>(
+		.json_ok::<_, Vec<crate::apps::identity::serializers::remote_execution::RemoteExecutionStatus>>(
 			document,
 			views::remote_execution::list,
-			200,
-			"application/json",
 		)?;
 	contracts.path(document, views::remote_execution::list, &["Uuid"])?;
 	contracts.json_ok::<_, aidash_domain::HumanRequest>(
@@ -907,11 +899,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		&["Uuid", "Uuid"],
 	)?;
 	contracts
-		.response::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
+		.json_ok::<_, crate::apps::identity::serializers::remote_execution::RemoteExecutionActivation>(
 			document,
 			views::remote_execution::activate,
-			200,
-			"application/json",
 		)?;
 	contracts.path(
 		document,
@@ -992,11 +982,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::remote_commands::handle,
 	)?;
 	contracts
-		.response::<_, crate::apps::identity::serializers::remote_execution_commands::AttachmentResponse>(
+		.json_ok::<_, crate::apps::identity::serializers::remote_execution_commands::AttachmentResponse>(
 			document,
 			views::remote_commands::thread_attachment,
-			200,
-			"application/json",
 		)?;
 	contracts
 		.request::<_, crate::apps::identity::serializers::remote_execution_commands::AttachmentInput>(

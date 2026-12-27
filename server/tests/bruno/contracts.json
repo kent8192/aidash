@@ -79,6 +79,14 @@
     "CapacityLimitsList": "0ab2e144273521bc63eb5f1717328f022ff5ff9277ccf7b61906d585e7e9977e",
     "CapacityLimitsRemoved": "1e8b3e297bedb7589a1703bba81a56a4c67b3c4136e5f19ef2f7dc7edbf1d2c6",
     "CapacityLimitsRow": "91f2942de59fea127161bd659a82e36fb5f511b57f2c5232bf4f73a65c13bc48",
+    "CardCompletionReview": "02383095340dcf18fc074d019eef53d6794ebaa636c02cc822c0aa4d0ae2ce2b",
+    "CardEvidenceSummary": "c01b0ac26c5680ebd71361f804cf099ae1847cfadac898a1131e4da65de22c8b",
+    "CardFileDelta": "0b6d896445b70eb6cc97b6e1fa9945d71bfb3ec5e45a469ffaf0261890878191",
+    "CardFileDeltaSummary": "2919a84dd477eaac5a1b456f3c52824ad7b45663dcc0b2edb76e7e84d670106c",
+    "CardFoldStatus": "3a1f17b3e037ea83ff69c92cd7d4811224a813751319f9683ce6758f193a6785",
+    "CardFoldVerificationSummary": "25bd6cfc4fd82339067d716fa4994ac05dc746b47c74489b0c7141208a651486",
+    "CardGoalVerdict": "ad0f42863edfa115be96840eee6d1ce904ba061e09d5a253154b0fe4c24891c9",
+    "CardOutcomeSummary": "7845069df0756b380c1c5c06d96821182de041e91766364155af4b4948029016",
     "CardParticipantActivity": "b0b30cd065d55c2c7228a19a24547b4f8d46f14482a4335cc594146df5ba3d48",
     "CatalogApprovalRequestPage": "0032431e8ad40bcfc01b8cb88ab93b76175ff2834b08c203e7f0098aa2ce363b",
     "CatalogApprovalRequestState": "0910cee6b646441cd815dba969997a01b9ceab48c9bb513f89d710095e3e8073",
@@ -104,6 +112,7 @@
     "Command": "2dfc8d5488845b371cd850d1c7bfc680aa5ed5e15d6c7dc4a6e625069d1ee1cb",
     "CompletionDetails": "8ddd9da9589746f3b224312a232b1f9bca52d1ed3906e88dd0aee8ab5985209e",
     "CompletionNotice": "d78bb979a86043a2ae69353b1c10b2d51a37e536efd1982728151cf9f8054691",
+    "CompletionReviewStatus": "14043c56f1e1977ab139ebaff9eac60e9501bb23f8d1ec44d593f81c92025b33",
     "Component": "fa81b41a55cf48bb875f8b22a3801a24bc9fe4b901eabb907b7ede0292626212",
     "Concurrency": "eea32bc42408cb47d39a8531b3bab35ad82fdc199c7b6cd86c8d7b894bc51149",
     "Condition": "4245c552cdc6adafeef2c8fa30908361ada9dfb6478f73589c26eac20231d765",
@@ -196,7 +205,7 @@
     "DutyTemplateInstalled": "0cee5b1ac11501051b8568869219f3ae14a245cc8218c0f7825df301762b81b4",
     "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
     "DutyTemplateTrigger": "b1c1c8528289b1b51bf31bfc3fb88b6844acfab2d1eb322773def0a87d86f52b",
-    "DutyView": "80f00f22daa74e25595d3e4a51aeab1565281de715de0ce3d972e06dde131384",
+    "DutyView": "dbb3949cb913a369c43d92ce8bf92a143f071c8acc5bc1c26a3d9e209ba33d63",
     "Edit": "3d28356c919e2ab4ba3dd4a0ecabbb70af02710f606dc1fed368855a16c1720d",
     "Effect": "4094de294376f2fa8a7cd5ad4639b0a4c3475e3b848a4fb72368a11cb2f538ef",
     "EffectivePodCapacity": "120cbae915556c324ffe5b01f16950fc65a10d1b8b4df18b8b0eee32445c0d1e",
@@ -241,6 +250,7 @@
     "FieldCondition": "1bddfd6a62db5ab9b0c2e33ef5a723446d020eff33e2da3b3c55ceee08a45774",
     "FieldPath": "ae33b47a7bd64678189f1d42c66082e197cdeeba9a4b058643a774bf19fa8131",
     "FieldValueType": "30cb28ac3068cf9f3a32ca7b11d496d2a33d2fd564901db88c4ba87ac26b4d3e",
+    "FileDeltaKind": "6f6608880e25a59d6019d0ff96f09c6b567bb05524c33a090b82f6939319030b",
     "FileDigest": "ef240ac538bb53291eb8012ea245b8051c18d05bfdaf09ba93e275597c844a7f",
     "FileEntry": "d28ded43e8d267495b79e032b8fc57af0bd50912a66ad348eae7e1263a3eb41c",
     "FileEvidence": "5dfb4c7e86692b8792a46c6589788bce560e36ac171da83270955b36ac1122f7",
@@ -255,6 +265,7 @@
     "FlowNode": "a32ab7cff7237375d92bbf10d09b67ed0de35fd282677392bf1fb46f9c0487cd",
     "FlowStopped": "2899823b7063f0d5b6c6959722487691e693bd94308ea94ae9d1a44e4bfc5ee2",
     "FoldFailureCode": "51db1d9c2269220c8b3abb37ce2b4547587b7964c2cbe9eeef83cd030fa70cbb",
+    "FoldVerificationPolicy": "b029614beeaba563630e6ab28c43d2b5f30bb72118e0ae771916d2560fc925fd",
     "ForbiddenReason": "2fa329364691062a348aac1ebbe76b0942e822e763d156574ec2740a27474131",
     "GenerationAncestor": "ca7634ae09dbb049ecff2c06fa9c23ae0bad09a8deddaf1fd511b8119c467653",
     "GenerationAssignment": "6242fb37e1c5489b7305f2e1520c549ab0aef9fb503f6a056783c62ca297cf1d",
@@ -271,7 +282,7 @@
     "GenerationUsage": "142350c79e4f47e733e60ddaabc4ecfa50837a89e71484e2a314ee49102e61e7",
     "GoalJudgeFailureCode": "111cc7273cbf34cfb3f20b1f965069ecdedde5b88fe193a29b25e92e44e7bb8a",
     "GoalJudgeModel": "75ab1432891b29e01399c54dae4e327e609eee7539f6db0ebf065c3ed8eeb7f5",
-    "GoalNotice": "a7ba5e6b0ef0578d2a5ee67ff150e8305944844dc5e296eceed1a9ff9aac3746",
+    "GoalNotice": "432932143c351e47b71a056fd745192aaa6bfe22bac75afef73a2ac88d090294",
     "GoalRevision": "bdd237a0cc28c15f863eb57bd9bd2aa4fcc709b0399ac74f680cb70b6cf45ec9",
     "GrantListResponse": "e36eabe59e6004a855cad6cd865bde13d2871300e125ac59da96baf7979a01bc",
     "Group": "b1c193f7b2b78d0954bb3c3b637e9737172a79aea09060e40823c367ceb8fe10",
@@ -299,7 +310,7 @@
     "InputRequest": "8ebecd2c4c8937fe969fd2c77f75c5c542b508ff2a2a93e839747a4ff603649a",
     "Inspection": "d69fa0b9d8e4bc8edd2f78f7ccbbe4f07e56cafdf43cfcc64d1f8be3bfc9a040",
     "InspectionContext": "706c1e1bcbc7973972af3ddfc35420ff78bcc77a4085351d1f01ade0a5b70a66",
-    "InterventionKind": "7bf4b38f845a187755caf019a65a92db40f403b336d64ac7ecba8e36fc2aff2a",
+    "InterventionKind": "1aa3996b4a41802c2f5553975dbba05a5eb1d85da759e64f73dad2b3a10c30ed",
     "InterventionProtection": "6581b6a5ff874c9583b4e669151bc159adb0537cf304e2ca3421b1fde6436ebe",
     "InterventionResolver": "11247d397e58a22bfb180602c839e12b0c2f78d7178249492f989f7ed7a967b7",
     "InterventionSummary": "7326473ea3ba32f02454c9a87fcfac66c2ac01ec673ce386e2a68cb40d82b80c",
@@ -317,7 +328,7 @@
     "Judgment": "0ac4c6d1c5f6cfbc107bdfd93560a842a70feaf657893bc9d27bf1e449a6acfc",
     "JudgmentRef": "1aaa32de85e1049e795f2e46089a2a6e318dafa9af5f4c593a1fec35b9ba2436",
     "Kanban": "676896ccc5220032734182ed15e1cd0d4c0d77deea942fda6613b7509c310ee7",
-    "KanbanCard": "c3356977afbb930af8c0322bcf453609b80116a5a17e07a4b2ddd34e31c9e897",
+    "KanbanCard": "c035280911c8c30d9bb0686e2a79ec487b89ac368404303e528b4119163ce557",
     "KanbanColumn": "a04e2871af457f12b6e00abc566aa7976553918f2ee76aafeabce64aa35b91c1",
     "KanbanColumnCounts": "9f89e979054ab1807f17290585346485b1bb539ff17b66ad1195911eaa373c88",
     "KanbanPage": "41a4a9190320d37920cebbf16101759e04bce3c5937d1c3269d36351b38280a6",
@@ -335,7 +346,7 @@
     "Live": "f38d41d03bbed071e8d9b4b84a4abf3eb36563d3275a1c410e6a92d9fa9d18c6",
     "LivePreview": "ffe5969d7a5ac0d976bd4e8c226996147be9644a53ac231b9e96b2a98e10caa6",
     "LivePreviewStatus": "fc1b7be6cc79be183cedcf104aa564ef5d242759331c833aef5a851c851d57f6",
-    "LoadBalancing": "c50f6b15d5e1cc360b8c8c642d1dbf8a29326ef14e60f8638ed563b5a6012699",
+    "LoadBalancing": "91ae287f1c42233e483192b47b595a4dde254b7abd16121f993feae9e1f70484",
     "Loaded": "ea690e33a41a1d8f244b055ce3e492576ce3bf14d222162448193d2f7bf06164",
     "LookupOp": "39f093857eab7a866159c3af2c1410fc4ae76492bf4844163fffd032708ea7d8",
     "LoopControl": "561c23fe79e94479139a05e5fe87a16af1219c182a7dafcb54b3973410542e4a",
@@ -418,6 +429,7 @@
     "PausedCall": "58b82472bd8c4dc877bd5937bf516816ab9892482f5a2d3d61f108b57a5c26ee",
     "PeerError": "305d5c17bfe916b888232244fc030f621b53ea358392ab15e48939b4b1b40149",
     "PeerMapping": "7eb9422719a6d3a2fb26369c2ad1a3aaec5a716c0e68fe5a4a66290e621c63a4",
+    "PendingCompletionReview": "8d8e9ea7591d097436981b894909cec9f9d592c46b30923554bad144a5a73943",
     "PendingTask": "0ddc5a24c41e2b3fb1fd01f263ac6395a886861026177988fd811a76a247b1a6",
     "PendingTaskStatus": "9bdba1a45918840eac605c3892ca460a335c3d80ec8d7673c6b4e9cb074bd636",
     "PermissionContext": "7386273168b205b284fca60fdbd62048c317079ce1ccce9c0f56be1a7060b12d",
@@ -470,6 +482,7 @@
     "PreviewAvailability": "c35249ca0f127981a0be8fa7b4311fc18dcbf656090dbae559c8b4eaf3bd72de",
     "PreviewTicket": "cda52c6dc4d8e8f68985d1a13ecf75d3491c1a73b678e323d219b28836714566",
     "Pricing": "69e0a046d52e5020b00cda86a7f411f70206b0885ef3a9bdc77a07eb6ee4fbde",
+    "PriorDriveVersionRef": "de934fa2067972bf9f0986e3e77d3c423c48bc5c8deff05e897c8cffdeaf94e8",
     "ProfileHoldKind": "bf66a18c43da07297346d00154d9bd225333842ff7f9be5a230b948b95883daa",
     "ProfileHoldRecord": "59f1e33e8abd5f7ca0b2af31ae23a9887ca859c3e39fa530ff5a4e177cdfd79f",
     "ProfileSummary": "da1dee6d136a1afe0231df8b7f6007da03f983718423ed8f2c50c4eeec88638f",
@@ -509,7 +522,7 @@
     "Reasoning": "6c95e62443091065dd67a1b2d567cdcad62853b046c1dc6b816f9c53fb39ab11",
     "ReasoningOptions": "8464231257b6c04eae635e85cd2d41b61d02b335e4ac281a815825259bfc2b2d",
     "ReceivingKeyStatus": "e03d49f657b76c26ab2c7a6537c05bc86e47155fbd5fc321538c1a60b5e4a2ae",
-    "RecoveryState": "6599e688b6c5f11280d84321105dbc3aa4e1be8102e5158a8ac3488d647ae420",
+    "RecoveryState": "472ecfdb7bde9f66f50b43ac626590bd3f5532a3bbf5163e5b62290abd1d7e60",
     "RedactedCode": "c20bd42db6a0e81d0a012697d3bfd737854e8d67a4289ad8e8c16f6fee7cd73a",
     "Reference": "91199e35387d4dbcba6f65a7c49ca77f5039c9c16fb6a0ad971de8b402b9ce20",
     "ReferenceAdded": "bd8dbb350b8f7ac1464010fed502e5ac14fd25eadeb67e5be1da0372679b0ade",
@@ -597,13 +610,13 @@
     "ScratchDuties": "c3432e5bf3cfc0a46e3284f452e4f94a0676e1fa92297573d5bc610a78e92d81",
     "ScratchImageSelection": "a43793708fd5b9dc00e0ed0643d9791f9ffd7aa93d67838acdc10a65886011f0",
     "ScratchLimits": "4456a4ef9c5388766a9db699c5a11badfbadc86b730c8e64cc3c8a37afb4ced4",
-    "ScratchSettings": "999618e375a520a861c3b21d9e7305f4549067d03fe03f0dae820fe1ff36d479",
+    "ScratchSettings": "49d50c286f7ab920799fdbe8ffd6d7cf9c3c051e1a397d55395a26ff4e0debbb",
     "ScratchSettingsError": "6fd03b6f7817efc9dac1db5905fb8077308776430c18fc9aecc5f0b9e171d14b",
     "ScratchSettingsErrorCode": "83c9163c0b74e2667a7aae5b10213cc3f8cbafa7070ff0fbfcd65a88e4ac4608",
     "ScratchSettingsRefusal": "659cc6e52f1b78c667207467a9f3941a52fb35f0319612ed9fa21ca888ac0e05",
-    "ScratchSettingsViolation": "b2988eb146dde0e370486c4ccfdaedaee2cd7fd569fe9efce43c267f29350007",
+    "ScratchSettingsViolation": "657f873e915da54c452510af427884d9b32b3c6da1ae894e46db7aedef61137f",
     "ScratchState": "0e459f8c6fd433c8d8432a2aa91625935ca903216eebf6ded4cd2168da17c6a9",
-    "ScratchThreadCard": "a6d3c788ab129ec7a02bd711a008911872bab9a0e2d3b061d418513074d4a00e",
+    "ScratchThreadCard": "16cf6d4c3ec834f9877b5f11d763fcd016c871d5beaf061eb1ba12ac8c1ef5a6",
     "ScratchThreads": "d26f39f925b391237fa163a64c1b77b43d0d1983dd3bac3b9720e78d850855dc",
     "ScratchView": "621883df0ddde0984168de55b3504dbe1e1f0886bd0f3ac3ff7bfe21b72f93c5",
     "Script": "ba943c3a9485ef3c0a9a83da4c9a214345a7cbbf7ac1b9f40e7fd81dcbb47b2b",
@@ -743,14 +756,14 @@
     "TestProfile": "7d7110990307cfa1100b4f6700f45798b0b8077612b1ee9a571886066f150e11",
     "TestSession": "fef118a05221958533f68e58f2150fe5cfe1bcfeccab95ad0c4a708f23d7dad0",
     "ThinkingState": "b60603e1147d95ef29cdd5b6a0df5c6f8fc799d64980ec2a8b00c4ad6d052449",
-    "Thread": "a4d77bf54fdb8d67eb903ede561eab53161f281c593108a720cfd743e666541d",
+    "Thread": "89793dc45c28bde395ec4877e5afef2eef033f76cbc55fafd32389f3d6041a1d",
     "ThreadApprovalModeView": "d2f809953bbdf417742750c78c6c07076344dbe60144a84e1da1f33b64f584d2",
     "ThreadAttachmentSelection": "150865e77f26fcbfb0d722f34c88b2ee036316e07ea0a051ef66a3df417436f4",
     "ThreadCardTopology": "7116e084ebd6266fc41b9f2b68c56f39e36dee87220bb6f0ae19e3c37e92cf61",
     "ThreadConductor": "d2683612c575a487e170f020ee44a0456775e35175683c3c66972455c4907976",
-    "ThreadDetail": "f73168bffa7891071d8f122f027a6d9d71283362ecd29fa9a99eba83108f3109",
+    "ThreadDetail": "12a4f58ba176dc7b477c51c6e858c1d656d8d12002ff2cc0c8dad6d8746fa561",
     "ThreadEnding": "548a460bfb56ffb69b7afbac48d82be9d21d885f2ef9eb82772dfce2c24ec126",
-    "ThreadOpened": "afc21f73881b8cbb2abb3db65b89d7054325026f40533911d84389a4f517b4ea",
+    "ThreadOpened": "01c5bfa4d111829dee342ffa67b441c8d3241e283746862d14536683a4f4acdc",
     "ThreadPage": "74f848076f53a9a2db1e18309b9124aec0a9c8e4c740a3f843462042e30a4657",
     "ThreadParticipant": "9b68b9c4406a52dbab6d83f79f047d575053492b9a2cdef182437acebb9c964e",
     "ThreadParticipantState": "12ee55a3bd780cb381b7d4a79bfd6dce82caa5aa7cee031fed0bde0a9a00af08",
@@ -824,8 +837,8 @@
     "WaitContinuation": "8475f11ba618a7b123069c9c4576e432c0fc9a454151f19131e08aefbd7cad46",
     "WaitFilter": "6fa7f51ba8c80411de30ee21164085058270bbbf4dd486fc84102ecfb3c770ac",
     "WaitKind": "54ecc9e518f4473b6be5fb91d6d683fdc90ca6e96049d515f9c0a7fdc319e00a",
-    "WaitResolverSummary": "b025f7cfbe00da6d88b998102888bef27aeaec2c7e3f6a19f16d5755b5339a42",
-    "WaitingState": "db0e215704192be5c33eb98db648bdc88cb9fa2a2db24e0a5655d85a4a95e5e6",
+    "WaitResolverSummary": "e6bd60c4412881d68ba75668f3278b51ab5b5ae61b9704eda55853c6876dfacf",
+    "WaitingState": "af821a5596df9246317559fb15e318719120e4420173791fa9f4f522e02c3091",
     "Wake": "2e184d0adc41ae54137b4b3d382a75640bb9502b68ce2c8a3fba3370192c6a45",
     "Watcher": "92cbf3c3e718ba609a2232cc3743c6076d00f356e2b0620f558f90b0a4e88fbb",
     "WhileBusy": "be270ebd6f9d705074c64b6480a1301710ef5c65be364114190a0a3275ef18c9",
@@ -835,6 +848,7 @@
     "WorkbenchContractsRegistration": "4b165f81f9e329ead5b2b922d68cb6417e221293ed9bd1668d50a1405cb5b269",
     "WorkbenchRegistrationCarryResult": "ffbf081ddc96427fd8e76452c10f0d2c2c29f6395fe022415e17ca4dd001fc23",
     "WorkbenchTrustInspection": "15f534c839d31a6c9ddda3a0f73204d401ed57138a71aae2181ff5987146167e",
+    "YourTurnReason": "08e536df128724a9b8eaa69b8303bba34e29f8a5196b4e5b1c431fbcc6afb23d",
     "ZdrRoutes": "2f8fcdf25f8eebba1fba9efc01bf5652505f4c47a9d8524d2404dfd859d58d21"
   },
   "definitions": {
@@ -951,6 +965,56 @@
       ],
       "type": "string"
     },
+    "01c5bfa4d111829dee342ffa67b441c8d3241e283746862d14536683a4f4acdc": {
+      "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
+      "properties": {
+        "completion_review": {
+          "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+          "type": ["boolean", "null"]
+        },
+        "conversation": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Conversation" },
+            { "type": "null" }
+          ]
+        },
+        "created_at": { "format": "date-time", "type": "string" },
+        "created_by": {
+          "description": "The person (or the Duty's requester) who opened it.",
+          "type": "string"
+        },
+        "delegation": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Delegation" },
+            { "type": "null" }
+          ]
+        },
+        "id": { "format": "uuid", "type": "string" },
+        "node": {
+          "$ref": "#/components/schemas/NodeName",
+          "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+        },
+        "revision": { "format": "int64", "type": "integer" },
+        "scratch_space_id": { "format": "uuid", "type": "string" },
+        "task": {
+          "anyOf": [{ "$ref": "#/components/schemas/Task" }, { "type": "null" }]
+        },
+        "title": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "scratch_space_id",
+        "node",
+        "title",
+        "created_by",
+        "revision",
+        "created_at",
+        "conversation",
+        "task",
+        "delegation"
+      ],
+      "type": "object"
+    },
     "01ff3e8cad1a13c13365c7ca5ca79c3aca27c1fdb29b0854c4068a8366be07c6": {
       "description": "One Context Projection event with its durable Context Journal sequence.\nThe journal keeps the original event; the projection may later truncate it.",
       "properties": {
@@ -1014,6 +1078,22 @@
         "call",
         "paused_since"
       ],
+      "type": "object"
+    },
+    "02383095340dcf18fc074d019eef53d6794ebaa636c02cc822c0aa4d0ae2ce2b": {
+      "properties": {
+        "decided_at": { "format": "date-time", "type": ["string", "null"] },
+        "decided_by": { "type": ["string", "null"] },
+        "detail": { "type": ["string", "null"] },
+        "expected_space_base_version_id": {
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "review_id": { "format": "uuid", "type": "string" },
+        "status": { "$ref": "#/components/schemas/CompletionReviewStatus" },
+        "thread_revision": { "format": "int64", "type": "integer" }
+      },
+      "required": ["review_id", "status", "thread_revision"],
       "type": "object"
     },
     "0274710d9c9f56c5f902b394e547844903ee676846fee7c332525384eece32aa": {
@@ -1291,6 +1371,16 @@
         }
       ]
     },
+    "08e536df128724a9b8eaa69b8303bba34e29f8a5196b4e5b1c431fbcc6afb23d": {
+      "enum": [
+        "completion_review",
+        "human_request",
+        "approval",
+        "intervention",
+        "work_queue_hold"
+      ],
+      "type": "string"
+    },
     "0910cee6b646441cd815dba969997a01b9ceab48c9bb513f89d710095e3e8073": {
       "description": "The lifecycle of one Catalog Approval Request. Only `Open` may move, and\nevery other state is final.",
       "enum": ["open", "fulfilled", "declined", "stale", "withdrawn"],
@@ -1487,6 +1577,16 @@
           "type": "object"
         }
       ]
+    },
+    "0b6d896445b70eb6cc97b6e1fa9945d71bfb3ec5e45a469ffaf0261890878191": {
+      "properties": {
+        "drive": { "type": ["string", "null"] },
+        "kind": { "$ref": "#/components/schemas/FileDeltaKind" },
+        "path": { "type": "string" },
+        "summary": { "type": ["string", "null"] }
+      },
+      "required": ["path", "kind"],
+      "type": "object"
     },
     "0bf5c345908698d3cce839457180ed4d9d15ab8d191971b55e08ad4d619ac91d": {
       "additionalProperties": false,
@@ -2056,6 +2156,58 @@
       "enum": ["undecided", "on_hold", "accepted", "rejected"],
       "type": "string"
     },
+    "12a4f58ba176dc7b477c51c6e858c1d656d8d12002ff2cc0c8dad6d8746fa561": {
+      "properties": {
+        "can_update": { "type": "boolean" },
+        "card_number": { "format": "int64", "type": "integer" },
+        "conducted": { "type": "boolean" },
+        "events": {
+          "items": { "$ref": "#/components/schemas/Event" },
+          "type": "array"
+        },
+        "from_another_node": { "type": "boolean" },
+        "messages": {
+          "items": { "$ref": "#/components/schemas/Message" },
+          "type": "array"
+        },
+        "next_event_cursor": {
+          "description": "Exclusive sequence boundary for older events, when the page is partial.",
+          "type": ["string", "null"]
+        },
+        "outcome_summary": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardOutcomeSummary" },
+            { "type": "null" }
+          ]
+        },
+        "partial": { "default": false, "type": "boolean" },
+        "tasks": {
+          "items": { "$ref": "#/components/schemas/Task" },
+          "type": "array"
+        },
+        "thread": { "$ref": "#/components/schemas/Thread" },
+        "unconfirmed": {
+          "default": [],
+          "description": "Rows this read scanned and could not confirm because a Node did not\nanswer (#770). Peers on an older build omit it.",
+          "items": { "$ref": "#/components/schemas/Unconfirmed" },
+          "type": "array"
+        }
+      },
+      "required": [
+        "thread",
+        "tasks",
+        "events",
+        "next_event_cursor",
+        "partial",
+        "messages",
+        "unconfirmed",
+        "can_update",
+        "card_number",
+        "from_another_node",
+        "conducted"
+      ],
+      "type": "object"
+    },
     "12df16c12e113d8820703025f84cf4d8d7973f7364b1173bd80c0fddcb25805d": {
       "properties": {
         "pin_id": { "format": "uuid", "type": "string" },
@@ -2148,6 +2300,16 @@
       },
       "required": ["tenant", "subjects", "groups", "roles", "policies"],
       "type": "object"
+    },
+    "14043c56f1e1977ab139ebaff9eac60e9501bb23f8d1ec44d593f81c92025b33": {
+      "enum": [
+        "pending",
+        "approved",
+        "changes_requested",
+        "conflict",
+        "verification_failed"
+      ],
+      "type": "string"
     },
     "142350c79e4f47e733e60ddaabc4ecfa50837a89e71484e2a314ee49102e61e7": {
       "properties": {
@@ -2444,6 +2606,139 @@
           "type": "string"
         }
       ]
+    },
+    "16cf6d4c3ec834f9877b5f11d763fcd016c871d5beaf061eb1ba12ac8c1ef5a6": {
+      "description": "A Card that works in the Scratch Space.",
+      "properties": {
+        "budget_limit_nanocredits": {
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "capacity_wait": {
+          "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
+          "type": ["string", "null"]
+        },
+        "changed_file_count": {
+          "description": "Tier 1 content-free outcome badges (ADR 0271).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "closed_at": { "format": "date-time", "type": ["string", "null"] },
+        "closes_at": {
+          "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "column": { "$ref": "#/components/schemas/KanbanColumn" },
+        "conducted": { "type": "boolean" },
+        "duty": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ScratchCardDuty" },
+            { "type": "null" }
+          ]
+        },
+        "ending": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ThreadEnding" },
+            { "type": "null" }
+          ]
+        },
+        "flow_spend_nanocredits": {
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "fold_status": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardFoldStatus" },
+            { "type": "null" }
+          ]
+        },
+        "from_another_node": { "default": false, "type": "boolean" },
+        "goal_verdict": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardGoalVerdict" },
+            { "type": "null" }
+          ]
+        },
+        "has_tainted_deliverables": {
+          "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
+          "type": "boolean"
+        },
+        "interventions": {
+          "description": "Only content-free summaries cross the Card boundary.",
+          "items": { "$ref": "#/components/schemas/InterventionSummary" },
+          "type": "array"
+        },
+        "last_changed_at": { "format": "date-time", "type": "string" },
+        "number": {
+          "description": "Node-local Card number, displayed as T-<number>.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "open_approvals": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_questions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "participant_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "playbooks": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/PlaybookView" },
+            { "type": "null" }
+          ],
+          "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+        },
+        "requester": { "type": "string" },
+        "same_family_judge": {
+          "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
+          "type": ["boolean", "null"]
+        },
+        "tasks_by_status": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "thread_id": { "format": "uuid", "type": "string" },
+        "title": { "type": "string" },
+        "why": { "type": ["string", "null"] },
+        "your_turn_reason": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/YourTurnReason" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": [
+        "thread_id",
+        "number",
+        "from_another_node",
+        "title",
+        "conducted",
+        "requester",
+        "column",
+        "ending",
+        "open_questions",
+        "open_approvals",
+        "tasks_by_status",
+        "last_changed_at",
+        "closed_at",
+        "playbooks",
+        "duty"
+      ],
+      "type": "object"
     },
     "1715538a37735476893a26366e235f13614d65c2e6ab43ae6d15b115e025abcf": {
       "properties": {
@@ -3108,6 +3403,40 @@
       "required": ["changed_paths", "preimages", "digest"],
       "type": "object"
     },
+    "1aa3996b4a41802c2f5553975dbba05a5eb1d85da759e64f73dad2b3a10c30ed": {
+      "oneOf": [
+        {
+          "enum": [
+            "context_unreducible",
+            "summary_allowance_exhausted",
+            "context_recovery",
+            "repeat_pause",
+            "authority_pause",
+            "media_route",
+            "outage_exhausted",
+            "external_agent_allowance",
+            "semantic_recovery",
+            "manual_pause",
+            "safety_stop",
+            "budget_stop",
+            "account_suspended",
+            "identity_status_unavailable",
+            "identity_disabled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+          "enum": ["conductor_requests_unresolved"],
+          "type": "string"
+        },
+        {
+          "description": "Serial Fold Verification failed 3 consecutive times after up to 2\nreconciliation Stints (ADR 0271). All Task Layer files are preserved.",
+          "enum": ["fold_verification_failed"],
+          "type": "string"
+        }
+      ]
+    },
     "1aa7ffd640d3fd6c58adc514d6f5ef1af6eeaf079b2a9efd91c65cf7b6b7d05d": {
       "properties": {
         "next_offset": {
@@ -3599,6 +3928,22 @@
       "enum": ["readable", "absent", "unconfirmed"],
       "type": "string"
     },
+    "25bd6cfc4fd82339067d716fa4994ac05dc746b47c74489b0c7141208a651486": {
+      "properties": {
+        "attempt_count": { "format": "int32", "type": "integer" },
+        "command_passed": { "type": ["boolean", "null"] },
+        "detail": { "type": ["string", "null"] },
+        "integration_verdict": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Verdict" },
+            { "type": "null" }
+          ]
+        },
+        "status": { "type": "string" }
+      },
+      "required": ["status", "attempt_count"],
+      "type": "object"
+    },
     "261917886559e0d8b9a0e716bacb0637a8eabd620fb3a0dd1c8fc1b86e40ca71": {
       "description": "One awake stretch and its auxiliary requests in execution inspection.",
       "properties": {
@@ -3740,6 +4085,25 @@
         "embedding_call_limit",
         "embedding_calls"
       ],
+      "type": "object"
+    },
+    "2919a84dd477eaac5a1b456f3c52824ad7b45663dcc0b2edb76e7e84d670106c": {
+      "properties": {
+        "added": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "deleted": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "fold_status": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardFoldStatus" },
+            { "type": "null" }
+          ]
+        },
+        "modified": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "top_paths": {
+          "items": { "$ref": "#/components/schemas/CardFileDelta" },
+          "type": "array"
+        }
+      },
+      "required": ["added", "modified", "deleted"],
       "type": "object"
     },
     "295d0408f01fc8755ff4c4991122bb2ed2e87f29fa1b8655b4890c80a3e6da0f": {
@@ -5116,6 +5480,17 @@
       "required": ["count", "at"],
       "type": "object"
     },
+    "3a1f17b3e037ea83ff69c92cd7d4811224a813751319f9683ce6758f193a6785": {
+      "enum": [
+        "published",
+        "pending_review",
+        "verifying",
+        "conflict",
+        "refused",
+        "participant_failed"
+      ],
+      "type": "string"
+    },
     "3a386de3be620d9b838bcb737fec27aa1abe098a4ae4d6b689292ecfe1627c87": {
       "properties": {
         "matches": {
@@ -5637,6 +6012,123 @@
       ],
       "type": "string"
     },
+    "432932143c351e47b71a056fd745192aaa6bfe22bac75afef73a2ac88d090294": {
+      "description": "`tools` are the names of the Run's tools that lead on from here.",
+      "oneOf": [
+        {
+          "description": "The final answer's attachment list was not valid.",
+          "properties": {
+            "error": { "type": "string" },
+            "goal": { "enum": ["answer_invalid"], "type": "string" }
+          },
+          "required": ["goal", "error"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["holding_work"], "type": "string" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "tools"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["tasks_not_started"], "type": "string" },
+            "tasks": { "items": { "type": "string" }, "type": "array" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "tasks", "tools"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "goal": { "enum": ["playbook_reasons_owed"], "type": "string" },
+            "keys": { "items": { "type": "string" }, "type": "array" },
+            "tools": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "keys", "tools"],
+          "type": "object"
+        },
+        {
+          "description": "A wait was refused because nothing awaited is still out.",
+          "properties": {
+            "goal": { "enum": ["nothing_awaited"], "type": "string" }
+          },
+          "required": ["goal"],
+          "type": "object"
+        },
+        {
+          "description": "The Card Writer's gate refused the Conductor's wait or turn end.",
+          "properties": {
+            "findings": { "type": "string" },
+            "goal": { "enum": ["conductor_refused"], "type": "string" }
+          },
+          "required": ["goal", "findings"],
+          "type": "object"
+        },
+        {
+          "description": "The Goal judgment found the Goal not yet met.",
+          "properties": {
+            "goal": { "enum": ["not_yet_met"], "type": "string" },
+            "reason": { "type": "string" },
+            "source": { "type": "string" }
+          },
+          "required": ["goal", "source", "reason"],
+          "type": "object"
+        },
+        {
+          "description": "Required readers have not committed every page.",
+          "properties": {
+            "goal": { "enum": ["independent_reading_held"], "type": "string" }
+          },
+          "required": ["goal"],
+          "type": "object"
+        },
+        {
+          "description": "The final answer cited evidence this Run never received.",
+          "properties": {
+            "goal": { "enum": ["citations_not_received"], "type": "string" },
+            "invalid": { "items": { "type": "string" }, "type": "array" }
+          },
+          "required": ["goal", "invalid"],
+          "type": "object"
+        },
+        {
+          "description": "The only open subtasks are ones nobody will run.",
+          "properties": {
+            "goal": { "enum": ["tasks_unassigned"], "type": "string" },
+            "tasks": {
+              "items": { "$ref": "#/components/schemas/ToldTask" },
+              "type": "array"
+            }
+          },
+          "required": ["goal", "tasks"],
+          "type": "object"
+        },
+        {
+          "description": "Serial Fold Verification failed; Task Layer files remain intact for reconciliation.",
+          "properties": {
+            "details": { "type": "string" },
+            "goal": { "enum": ["fold_verification_failed"], "type": "string" }
+          },
+          "required": ["goal", "details"],
+          "type": "object"
+        },
+        {
+          "description": "A person requested changes at Completion Review; Task Layer files remain intact.",
+          "properties": {
+            "feedback": { "type": "string" },
+            "goal": {
+              "enum": ["completion_review_changes_requested"],
+              "type": "string"
+            }
+          },
+          "required": ["goal", "feedback"],
+          "type": "object"
+        }
+      ]
+    },
     "432d604a5e6e93308737eb98753fbf9070452ef4c78eec76f916a1969933b999": {
       "properties": {
         "task_id": {
@@ -5942,6 +6434,223 @@
       "required": ["seconds"],
       "type": "object"
     },
+    "472ecfdb7bde9f66f50b43ac626590bd3f5532a3bbf5163e5b62290abd1d7e60": {
+      "additionalProperties": false,
+      "properties": {
+        "account_suspension_epoch": {
+          "description": "The common Account suspension that paused this Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "completion_feedback": {
+          "description": "The history contains ADR 0271 Goal feedback. Older Workers cannot\ndecode those notices, even after the Run leaves its review wait.",
+          "type": "boolean"
+        },
+        "conductor_refusals": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ConductorRefusals" },
+            { "type": "null" }
+          ],
+          "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
+        },
+        "conductor_request": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ConductorRequestGate" },
+            { "type": "null" }
+          ],
+          "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
+        },
+        "connection_refusals": {
+          "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
+          "items": { "$ref": "#/components/schemas/ConnectionRefusal" },
+          "type": "array"
+        },
+        "connection_wait": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ConnectionWait" },
+            { "type": "null" }
+          ]
+        },
+        "connection_waited": {
+          "description": "Survives context compaction and prevents repeated failure deferrals.",
+          "items": { "type": "string" },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "context_reason": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ContextRecoveryFailure" },
+            { "type": "null" }
+          ],
+          "description": "Typed context-recovery reason for a paused Run; cleared on resume."
+        },
+        "context_retry_intervention": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ContextRetryIntervention" },
+            { "type": "null" }
+          ]
+        },
+        "decider_retry": {
+          "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decision_cycle": {
+          "description": "How many times a person resumed this Run from a pause. A decision\ncommits to it, so a resume starts a new decision while a\nrecovered lease continues the same one (#108).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "declined_calls": {
+          "description": "Calls a person declined, kept until the worker has answered them. Separate from\n`paused_call`: an earlier sibling of a Tool Batch can pause the Run again first.",
+          "items": { "$ref": "#/components/schemas/DeclinedCall" },
+          "type": "array"
+        },
+        "degraded": {
+          "$ref": "#/components/schemas/DegradedContext",
+          "description": "Steps that ran with Degraded context (ADR 0059). Kept across resumes."
+        },
+        "early_abandoned_tasks": {
+          "description": "Unassigned Tasks this attempt abandoned before it could finish, as people\nsee them on the Run. The Home's own rows decide what the settlement and\nthe published answer name (#1952).",
+          "items": { "$ref": "#/components/schemas/UnassignedTask" },
+          "type": "array"
+        },
+        "egress_budget_paused": {
+          "description": "Only an Egress hard limit stops background traffic during a pause.",
+          "type": "boolean"
+        },
+        "handoff_task": {
+          "description": "The single Entry Point Task whose return may wake this Conductor.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "held_work_notices": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "held_work_revision": {
+          "description": "A new delivery or movement of held work starts a new notice count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "home_poll": { "$ref": "#/components/schemas/HomePollBackoff" },
+        "lease_recoveries": {
+          "description": "Consecutive Lease Recoveries of the current step.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manual_summary": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/SummaryExhaustion" },
+            { "type": "null" }
+          ],
+          "description": "One person-authorized dispatch, fenced by the consumption count."
+        },
+        "node_retry": {
+          "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outage": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/OutageTracking" },
+            { "type": "null" }
+          ],
+          "description": "Start of the current external-service outage, retained across wake-ups."
+        },
+        "paused_call": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/PausedCall" },
+            { "type": "null" }
+          ],
+          "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+        },
+        "placement": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/PlacementWait" },
+            { "type": "null" }
+          ],
+          "description": "No change to the Run phase or its admitted Queue slot."
+        },
+        "plan_not_started_told": {
+          "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+          "type": "boolean"
+        },
+        "public_skill_rendering": {
+          "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
+          "type": "boolean"
+        },
+        "remote_task_fingerprint": {
+          "description": "Fingerprint of remote terminal child Tasks observed before inference.",
+          "type": ["string", "null"]
+        },
+        "repeated_refusal": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/RepeatedRefusal" },
+            { "type": "null" }
+          ]
+        },
+        "retry": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/RetryState" },
+            { "type": "null" }
+          ]
+        },
+        "semantic_reason": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/RemoteSemanticFailure" },
+            { "type": "null" }
+          ]
+        },
+        "standing_declines": {
+          "description": "Refusals a person declined for the rest of this Run.",
+          "items": { "$ref": "#/components/schemas/StandingDecline" },
+          "type": "array"
+        },
+        "summary_exhaustion": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/SummaryExhaustion" },
+            { "type": "null" }
+          ]
+        },
+        "summary_retry_through": {
+          "description": "End of a whole-turn prefix after a truncated summary.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "task_layer_stint": {
+          "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "team_tasks": {
+          "description": "The active team's Task failures also wake its Conductor.",
+          "items": { "format": "uuid", "type": "string" },
+          "type": "array"
+        },
+        "team_wait": { "type": "boolean" },
+        "thread_event_cursor": {
+          "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "wait_continuation": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/WaitContinuation" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": ["retry"],
+      "type": "object"
+    },
     "47505605928f774759030dd2e3ceaa95c0bc71ded8d785f12a80cf4bd13e4ef5": {
       "description": "What one review submission wrote, in the caller's transaction.",
       "properties": {
@@ -6026,6 +6735,72 @@
         }
       },
       "required": ["digest", "skills"],
+      "type": "object"
+    },
+    "49d50c286f7ab920799fdbe8ffd6d7cf9c3c051e1a397d55395a26ff4e0debbb": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_hosts": { "$ref": "#/components/schemas/HostAllowlist" },
+        "capacity_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completion_review": {
+          "default": false,
+          "description": "Opt-in Completion Review gate holding Root Tasks before Fold / Drive\npublication until an authorized person approves or requests changes.",
+          "type": "boolean"
+        },
+        "cpu_millis": {
+          "description": "Budget in millicores for Task Pods' starting CPU requests.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "daily_received_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "daily_sent_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "docker_enabled": { "type": "boolean" },
+        "execution_image": { "type": ["string", "null"] },
+        "external_services": {
+          "description": "Registry identifiers of External services available to users of the space.",
+          "items": { "type": "string" },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "fold_verification": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/FoldVerificationPolicy" },
+            { "type": "null" }
+          ],
+          "description": "Serial Fold Verification run before committing a Fold into this Named\nScratch Space's Space Base. Forbidden on a Node's Default Scratch Space."
+        },
+        "memory_bytes": {
+          "description": "Budget in bytes for Task Pods' starting memory requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shared_pod": { "default": false, "type": "boolean" }
+      },
+      "required": [
+        "capacity_bytes",
+        "allowed_hosts",
+        "execution_image",
+        "external_services",
+        "cpu_millis",
+        "memory_bytes",
+        "docker_enabled",
+        "shared_pod",
+        "completion_review"
+      ],
       "type": "object"
     },
     "4a22e3c4cb9ce62be293c9142f48d357ff6372cef5f0e519771b1fc7632749d5": {
@@ -7502,6 +8277,105 @@
       ],
       "type": "object"
     },
+    "657f873e915da54c452510af427884d9b32b3c6da1ae894e46db7aedef61137f": {
+      "oneOf": [
+        {
+          "properties": {
+            "hosts": {
+              "items": { "type": "string" },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "kind": { "enum": ["outside_tenant_hosts"], "type": "string" }
+          },
+          "required": ["kind", "hosts"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hosts": {
+              "items": { "type": "string" },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "kind": { "enum": ["invalid_hosts"], "type": "string" }
+          },
+          "required": ["kind", "hosts"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "deployment_all_hosts_allowed": { "type": "boolean" },
+            "kind": { "enum": ["all_hosts_not_allowed"], "type": "string" },
+            "tenant_policy_allows_all_hosts": { "type": "boolean" }
+          },
+          "required": [
+            "kind",
+            "deployment_all_hosts_allowed",
+            "tenant_policy_allows_all_hosts"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "deployment_admin_can_raise": { "type": "boolean" },
+            "field": { "type": "string" },
+            "kind": { "enum": ["numeric_limit"], "type": "string" },
+            "max": { "format": "uint64", "minimum": 0, "type": "integer" },
+            "min": { "format": "uint64", "minimum": 0, "type": "integer" },
+            "value": { "format": "uint64", "minimum": 0, "type": "integer" }
+          },
+          "required": [
+            "kind",
+            "field",
+            "value",
+            "min",
+            "max",
+            "deployment_admin_can_raise"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["shared_pod_unavailable"], "type": "string" },
+            "reason": { "$ref": "#/components/schemas/SharedPodRefusal" }
+          },
+          "required": ["kind", "reason"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["docker_not_allowed"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["invalid_execution_image"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["invalid_fold_verification"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": ["fold_verification_on_default_space"],
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ]
+    },
     "65808efaf9806e7268c754caaec45fdfe8243ad563ab4a532a53073a58162869": {
       "additionalProperties": false,
       "properties": {
@@ -7548,219 +8422,6 @@
     "6581b6a5ff874c9583b4e669151bc159adb0537cf304e2ca3421b1fde6436ebe": {
       "enum": ["none", "human", "safety", "budget"],
       "type": "string"
-    },
-    "6599e688b6c5f11280d84321105dbc3aa4e1be8102e5158a8ac3488d647ae420": {
-      "additionalProperties": false,
-      "properties": {
-        "account_suspension_epoch": {
-          "description": "The common Account suspension that paused this Run.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "conductor_refusals": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ConductorRefusals" },
-            { "type": "null" }
-          ],
-          "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
-        },
-        "conductor_request": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ConductorRequestGate" },
-            { "type": "null" }
-          ],
-          "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
-        },
-        "connection_refusals": {
-          "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
-          "items": { "$ref": "#/components/schemas/ConnectionRefusal" },
-          "type": "array"
-        },
-        "connection_wait": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ConnectionWait" },
-            { "type": "null" }
-          ]
-        },
-        "connection_waited": {
-          "description": "Survives context compaction and prevents repeated failure deferrals.",
-          "items": { "type": "string" },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "context_reason": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ContextRecoveryFailure" },
-            { "type": "null" }
-          ],
-          "description": "Typed context-recovery reason for a paused Run; cleared on resume."
-        },
-        "context_retry_intervention": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ContextRetryIntervention" },
-            { "type": "null" }
-          ]
-        },
-        "decider_retry": {
-          "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "decision_cycle": {
-          "description": "How many times a person resumed this Run from a pause. A decision\ncommits to it, so a resume starts a new decision while a\nrecovered lease continues the same one (#108).",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "declined_calls": {
-          "description": "Calls a person declined, kept until the worker has answered them. Separate from\n`paused_call`: an earlier sibling of a Tool Batch can pause the Run again first.",
-          "items": { "$ref": "#/components/schemas/DeclinedCall" },
-          "type": "array"
-        },
-        "degraded": {
-          "$ref": "#/components/schemas/DegradedContext",
-          "description": "Steps that ran with Degraded context (ADR 0059). Kept across resumes."
-        },
-        "early_abandoned_tasks": {
-          "description": "Unassigned Tasks this attempt abandoned before it could finish, as people\nsee them on the Run. The Home's own rows decide what the settlement and\nthe published answer name (#1952).",
-          "items": { "$ref": "#/components/schemas/UnassignedTask" },
-          "type": "array"
-        },
-        "egress_budget_paused": {
-          "description": "Only an Egress hard limit stops background traffic during a pause.",
-          "type": "boolean"
-        },
-        "handoff_task": {
-          "description": "The single Entry Point Task whose return may wake this Conductor.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "held_work_notices": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "held_work_revision": {
-          "description": "A new delivery or movement of held work starts a new notice count.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "home_poll": { "$ref": "#/components/schemas/HomePollBackoff" },
-        "lease_recoveries": {
-          "description": "Consecutive Lease Recoveries of the current step.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "manual_summary": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/SummaryExhaustion" },
-            { "type": "null" }
-          ],
-          "description": "One person-authorized dispatch, fenced by the consumption count."
-        },
-        "node_retry": {
-          "description": "Retries of the current step after another Node did not answer a check\n(#751). A retry asks again, so it is reset once the step saves anything\nelse.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "outage": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/OutageTracking" },
-            { "type": "null" }
-          ],
-          "description": "Start of the current external-service outage, retained across wake-ups."
-        },
-        "paused_call": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/PausedCall" },
-            { "type": "null" }
-          ],
-          "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
-        },
-        "placement": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/PlacementWait" },
-            { "type": "null" }
-          ],
-          "description": "No change to the Run phase or its admitted Queue slot."
-        },
-        "plan_not_started_told": {
-          "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
-          "type": "boolean"
-        },
-        "public_skill_rendering": {
-          "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
-          "type": "boolean"
-        },
-        "remote_task_fingerprint": {
-          "description": "Fingerprint of remote terminal child Tasks observed before inference.",
-          "type": ["string", "null"]
-        },
-        "repeated_refusal": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/RepeatedRefusal" },
-            { "type": "null" }
-          ]
-        },
-        "retry": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/RetryState" },
-            { "type": "null" }
-          ]
-        },
-        "semantic_reason": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/RemoteSemanticFailure" },
-            { "type": "null" }
-          ]
-        },
-        "standing_declines": {
-          "description": "Refusals a person declined for the rest of this Run.",
-          "items": { "$ref": "#/components/schemas/StandingDecline" },
-          "type": "array"
-        },
-        "summary_exhaustion": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/SummaryExhaustion" },
-            { "type": "null" }
-          ]
-        },
-        "summary_retry_through": {
-          "description": "End of a whole-turn prefix after a truncated summary.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "task_layer_stint": {
-          "description": "The Stint whose layer reconciliation and notices were saved with this Run.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "team_tasks": {
-          "description": "The active team's Task failures also wake its Conductor.",
-          "items": { "format": "uuid", "type": "string" },
-          "type": "array"
-        },
-        "team_wait": { "type": "boolean" },
-        "thread_event_cursor": {
-          "description": "Last thread event delivered to this Run; `workspace_event_cursor`\nbefore #1008.",
-          "format": "int64",
-          "type": ["integer", "null"]
-        },
-        "wait_continuation": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/WaitContinuation" },
-            { "type": "null" }
-          ]
-        }
-      },
-      "required": ["retry"],
-      "type": "object"
     },
     "659cc6e52f1b78c667207467a9f3941a52fb35f0319612ed9fa21ca888ac0e05": {
       "description": "Every setting that must change before the request can be accepted.",
@@ -8537,6 +9198,10 @@
           "type": "object"
         }
       ]
+    },
+    "6f6608880e25a59d6019d0ff96f09c6b567bb05524c33a090b82f6939319030b": {
+      "enum": ["added", "modified", "deleted"],
+      "type": "string"
     },
     "6fa7f51ba8c80411de30ee21164085058270bbbf4dd486fc84102ecfb3c770ac": {
       "oneOf": [
@@ -9369,6 +10034,79 @@
       "required": ["active", "pending", "revision"],
       "type": "object"
     },
+    "7845069df0756b380c1c5c06d96821182de041e91766364155af4b4948029016": {
+      "description": "Six-part host-verified Tier 2 summary for an opened Card and DecisionQueue\n(ADR 0271). Derived strictly from host records, never raw agent text.",
+      "properties": {
+        "budget_limit_nanocredits": {
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "budget_scope": { "type": ["string", "null"] },
+        "card_number": {
+          "description": "1. Card (`T-<number>`) and Root Task revision.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "completion_review": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardCompletionReview" },
+            { "type": "null" }
+          ]
+        },
+        "completion_review_enabled": { "type": "boolean" },
+        "evidence": {
+          "$ref": "#/components/schemas/CardEvidenceSummary",
+          "description": "4. Evidence check status, Goal judge verdict, and Fold verification."
+        },
+        "failure_premise": { "type": ["string", "null"] },
+        "file_deltas": {
+          "$ref": "#/components/schemas/CardFileDeltaSummary",
+          "description": "3. Fold and Drive file deltas."
+        },
+        "flow_spend_nanocredits": {
+          "description": "5. Viewer-authorized flow spend against applicable Budget (`None` when\nthe viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).",
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "fold_verification": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardFoldVerificationSummary" },
+            { "type": "null" }
+          ]
+        },
+        "goal": {
+          "description": "2. Goal text or failure premise.",
+          "type": ["string", "null"]
+        },
+        "goal_reason": { "type": ["string", "null"] },
+        "goal_verdict": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardGoalVerdict" },
+            { "type": "null" }
+          ]
+        },
+        "prior_drive_versions": {
+          "items": { "$ref": "#/components/schemas/PriorDriveVersionRef" },
+          "type": "array"
+        },
+        "prior_space_base_version_id": {
+          "description": "6. Rollback target / prior version references + Completion Review gate.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "root_task_id": { "format": "uuid", "type": "string" },
+        "root_task_revision": { "format": "int64", "type": "integer" }
+      },
+      "required": [
+        "card_number",
+        "root_task_id",
+        "root_task_revision",
+        "completion_review_enabled",
+        "file_deltas",
+        "evidence"
+      ],
+      "type": "object"
+    },
     "78603a55d005c8065a9327158596f51eb4d0c8dbc932d987a1e41c1359240e23": {
       "anyOf": [
         {
@@ -9654,35 +10392,6 @@
         "created_at"
       ],
       "type": "object"
-    },
-    "7bf4b38f845a187755caf019a65a92db40f403b336d64ac7ecba8e36fc2aff2a": {
-      "oneOf": [
-        {
-          "enum": [
-            "context_unreducible",
-            "summary_allowance_exhausted",
-            "context_recovery",
-            "repeat_pause",
-            "authority_pause",
-            "media_route",
-            "outage_exhausted",
-            "external_agent_allowance",
-            "semantic_recovery",
-            "manual_pause",
-            "safety_stop",
-            "budget_stop",
-            "account_suspended",
-            "identity_status_unavailable",
-            "identity_disabled"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
-          "enum": ["conductor_requests_unresolved"],
-          "type": "string"
-        }
-      ]
     },
     "7c066e2521e7d3aada897b7529356d6a69ff89dca811b568fbcd4f38e707a133": {
       "additionalProperties": false,
@@ -10006,209 +10715,6 @@
         "next_offset",
         "truncated",
         "files"
-      ],
-      "type": "object"
-    },
-    "80f00f22daa74e25595d3e4a51aeab1565281de715de0ce3d972e06dde131384": {
-      "description": "A Duty as its list and page show it.",
-      "properties": {
-        "agent": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "allowed_script_tools": {
-          "description": "The exact Script tool versions its inline scripts may call.",
-          "items": { "type": "string" },
-          "type": "array"
-        },
-        "approval_mode": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ApprovalMode" },
-            { "type": "null" }
-          ],
-          "description": "None follows the Requester's own default mode."
-        },
-        "consecutive_failures": { "format": "int32", "type": "integer" },
-        "created_at": { "format": "date-time", "type": "string" },
-        "created_by_run_id": {
-          "description": "The Run whose Agent registered it, if an Agent did.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "goal": { "type": ["string", "null"] },
-        "halt": {
-          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
-        },
-        "halt_reason": {
-          "description": "Why it stopped, in words, when the halt alone does not say it all.",
-          "type": ["string", "null"]
-        },
-        "halted_at": { "format": "date-time", "type": ["string", "null"] },
-        "id": { "format": "uuid", "type": "string" },
-        "max_lateness_seconds": { "format": "int64", "type": "integer" },
-        "may_edit": {
-          "description": "What the viewer may do with it.",
-          "type": "boolean"
-        },
-        "may_manage": {
-          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
-          "type": "boolean"
-        },
-        "may_resume": {
-          "description": "Resume it: its Requester.",
-          "type": "boolean"
-        },
-        "may_take_over": {
-          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
-          "type": "boolean"
-        },
-        "mine": {
-          "description": "The viewer is its Requester.",
-          "type": "boolean"
-        },
-        "mission": { "description": "What the Duty is for.", "type": "string" },
-        "next_scheduled_at": {
-          "description": "The next scheduled time; the viewer's time zone renders it.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "origin_thread_id": {
-          "description": "The Thread it was registered from; None for a Duty from before #1008.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "pause_after_failures": {
-          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
-          "format": "int32",
-          "type": "integer"
-        },
-        "playbook": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "procedure": {
-          "description": "The checklist its Agent follows on every Task.",
-          "type": "string"
-        },
-        "requester": {
-          "description": "The person every Run of the Duty acts as.",
-          "type": "string"
-        },
-        "revision": { "format": "int64", "type": "integer" },
-        "router": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Script" },
-            { "type": "null" }
-          ],
-          "description": "The script that decides what each event no Task booked does (#1011)."
-        },
-        "router_tool": {
-          "description": "The exact Script tool version that is its Router (#1657).",
-          "type": ["string", "null"]
-        },
-        "scratch_space_id": {
-          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "status": {
-          "description": "`active`, `paused` or `stopped`.",
-          "type": "string"
-        },
-        "successor": { "type": ["string", "null"] },
-        "task_model": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/TaskModel" },
-            { "type": "null" }
-          ]
-        },
-        "template": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/DutyTemplateSource" },
-            { "type": "null" }
-          ],
-          "description": "The Marketplace template version it was installed from (#1011 D4)."
-        },
-        "thread_deleted": {
-          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
-          "type": "boolean"
-        },
-        "thread_id": {
-          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "title": { "type": "string" },
-        "trigger": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Trigger" },
-            { "type": "null" }
-          ],
-          "description": "When it wakes by the clock, if it does."
-        },
-        "updated_at": { "format": "date-time", "type": "string" },
-        "watcher": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Watcher" },
-            { "type": "null" }
-          ],
-          "description": "The script that polls an outside service on its own interval."
-        },
-        "watcher_next_at": {
-          "description": "When the Watcher runs next.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "watcher_tool": {
-          "description": "The exact Script tool version its Watcher runs.",
-          "type": ["string", "null"]
-        }
-      },
-      "required": [
-        "id",
-        "thread_id",
-        "thread_deleted",
-        "origin_thread_id",
-        "requester",
-        "mine",
-        "title",
-        "mission",
-        "procedure",
-        "goal",
-        "agent",
-        "playbook",
-        "task_model",
-        "trigger",
-        "approval_mode",
-        "max_lateness_seconds",
-        "pause_after_failures",
-        "router",
-        "watcher",
-        "router_tool",
-        "watcher_tool",
-        "allowed_script_tools",
-        "scratch_space_id",
-        "watcher_next_at",
-        "status",
-        "halt",
-        "halted_at",
-        "halt_reason",
-        "successor",
-        "next_scheduled_at",
-        "consecutive_failures",
-        "created_by_run_id",
-        "template",
-        "revision",
-        "created_at",
-        "updated_at",
-        "may_edit",
-        "may_manage",
-        "may_resume",
-        "may_take_over"
       ],
       "type": "object"
     },
@@ -10863,6 +11369,37 @@
       "required": ["id", "started_at", "deadline"],
       "type": "object"
     },
+    "89793dc45c28bde395ec4877e5afef2eef033f76cbc55fafd32389f3d6041a1d": {
+      "properties": {
+        "completion_review": {
+          "description": "Whether this Card holds its Root Task at Completion Review before\ncommitting its Fold / Drive publications (`None` inherits the Scratch Space).",
+          "type": ["boolean", "null"]
+        },
+        "created_at": { "format": "date-time", "type": "string" },
+        "created_by": {
+          "description": "The person (or the Duty's requester) who opened it.",
+          "type": "string"
+        },
+        "id": { "format": "uuid", "type": "string" },
+        "node": {
+          "$ref": "#/components/schemas/NodeName",
+          "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+        },
+        "revision": { "format": "int64", "type": "integer" },
+        "scratch_space_id": { "format": "uuid", "type": "string" },
+        "title": { "type": "string" }
+      },
+      "required": [
+        "id",
+        "scratch_space_id",
+        "node",
+        "title",
+        "created_by",
+        "revision",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "897e3a9f28ed2fdc8d562f9ffe1f4325cfe1e9a1ea60532d1e3b2a18536ffa61": {
       "properties": {
         "agent_id": { "type": "string" },
@@ -11289,6 +11826,29 @@
       "required": ["nanocredits", "upstream_nanocredits"],
       "type": "object"
     },
+    "8d8e9ea7591d097436981b894909cec9f9d592c46b30923554bad144a5a73943": {
+      "properties": {
+        "card_number": { "format": "int64", "type": "integer" },
+        "created_at": { "format": "date-time", "type": "string" },
+        "node": { "$ref": "#/components/schemas/NodeName" },
+        "outcome_summary": {
+          "$ref": "#/components/schemas/CardOutcomeSummary"
+        },
+        "review_id": { "format": "uuid", "type": "string" },
+        "thread_id": { "format": "uuid", "type": "string" },
+        "title": { "type": "string" }
+      },
+      "required": [
+        "review_id",
+        "thread_id",
+        "node",
+        "card_number",
+        "title",
+        "outcome_summary",
+        "created_at"
+      ],
+      "type": "object"
+    },
     "8ddd9da9589746f3b224312a232b1f9bca52d1ed3906e88dd0aee8ab5985209e": {
       "properties": {
         "attachments": {
@@ -11529,6 +12089,56 @@
         "skipped_pages",
         "page_count"
       ],
+      "type": "object"
+    },
+    "91ae287f1c42233e483192b47b595a4dde254b7abd16121f993feae9e1f70484": {
+      "additionalProperties": false,
+      "properties": {
+        "acceptance": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/AcceptanceRequirement" },
+            { "type": "null" }
+          ],
+          "description": "A downstream Goal condition evaluated after judgment and Fold."
+        },
+        "completion_criteria": {
+          "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "evidence_requirements": {
+          "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+          "items": { "$ref": "#/components/schemas/EvidenceRequirement" },
+          "type": "array"
+        },
+        "fold_verification": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/FoldVerificationPolicy" },
+            { "type": "null" }
+          ]
+        },
+        "members": {
+          "items": { "type": "string" },
+          "minItems": 1,
+          "type": "array"
+        },
+        "queue": { "type": "string" },
+        "scaling": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/QueueScaling" },
+            { "type": "null" }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/QueueSource" },
+            { "type": "null" }
+          ]
+        },
+        "why": { "maxLength": 500, "minLength": 1, "type": "string" }
+      },
+      "required": ["queue", "members", "completion_criteria", "why"],
       "type": "object"
     },
     "91f2942de59fea127161bd659a82e36fb5f511b57f2c5232bf4f73a65c13bc48": {
@@ -12133,59 +12743,6 @@
       ],
       "type": "object"
     },
-    "999618e375a520a861c3b21d9e7305f4549067d03fe03f0dae820fe1ff36d479": {
-      "additionalProperties": false,
-      "properties": {
-        "allowed_hosts": { "$ref": "#/components/schemas/HostAllowlist" },
-        "capacity_bytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "cpu_millis": {
-          "description": "Budget in millicores for Task Pods' starting CPU requests.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "daily_received_bytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "daily_sent_bytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "docker_enabled": { "type": "boolean" },
-        "execution_image": { "type": ["string", "null"] },
-        "external_services": {
-          "description": "Registry identifiers of External services available to users of the space.",
-          "items": { "type": "string" },
-          "type": "array",
-          "uniqueItems": true
-        },
-        "memory_bytes": {
-          "description": "Budget in bytes for Task Pods' starting memory requests.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "shared_pod": { "default": false, "type": "boolean" }
-      },
-      "required": [
-        "capacity_bytes",
-        "allowed_hosts",
-        "execution_image",
-        "external_services",
-        "cpu_millis",
-        "memory_bytes",
-        "docker_enabled",
-        "shared_pod"
-      ],
-      "type": "object"
-    },
     "9a069a8b89068fea0d5a0dfac2093bc870985904004973e0a52fc6d5e85b60d9": {
       "properties": {
         "conversations": { "type": ["string", "null"] },
@@ -12699,33 +13256,6 @@
       "enum": ["verified", "absent", "unverifiable"],
       "type": "string"
     },
-    "a4d77bf54fdb8d67eb903ede561eab53161f281c593108a720cfd743e666541d": {
-      "properties": {
-        "created_at": { "format": "date-time", "type": "string" },
-        "created_by": {
-          "description": "The person (or the Duty's requester) who opened it.",
-          "type": "string"
-        },
-        "id": { "format": "uuid", "type": "string" },
-        "node": {
-          "$ref": "#/components/schemas/NodeName",
-          "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
-        },
-        "revision": { "format": "int64", "type": "integer" },
-        "scratch_space_id": { "format": "uuid", "type": "string" },
-        "title": { "type": "string" }
-      },
-      "required": [
-        "id",
-        "scratch_space_id",
-        "node",
-        "title",
-        "created_by",
-        "revision",
-        "created_at"
-      ],
-      "type": "object"
-    },
     "a4ffdc7f528eb3e1bbec437ea9b4ba89bc6876744faaf44e05a36dd2ac4ee6d6": {
       "description": "One item readiness fact. `item` names the bound tool or External service,\nor the Marketplace package's Secret slot.",
       "properties": {
@@ -12855,107 +13385,6 @@
       "required": ["exchanges", "next_before"],
       "type": "object"
     },
-    "a6d3c788ab129ec7a02bd711a008911872bab9a0e2d3b061d418513074d4a00e": {
-      "description": "A Card that works in the Scratch Space.",
-      "properties": {
-        "capacity_wait": {
-          "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
-          "type": ["string", "null"]
-        },
-        "closed_at": { "format": "date-time", "type": ["string", "null"] },
-        "closes_at": {
-          "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "column": { "$ref": "#/components/schemas/KanbanColumn" },
-        "conducted": { "type": "boolean" },
-        "duty": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ScratchCardDuty" },
-            { "type": "null" }
-          ]
-        },
-        "ending": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ThreadEnding" },
-            { "type": "null" }
-          ]
-        },
-        "from_another_node": { "default": false, "type": "boolean" },
-        "has_tainted_deliverables": {
-          "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
-          "type": "boolean"
-        },
-        "interventions": {
-          "description": "Only content-free summaries cross the Card boundary.",
-          "items": { "$ref": "#/components/schemas/InterventionSummary" },
-          "type": "array"
-        },
-        "last_changed_at": { "format": "date-time", "type": "string" },
-        "number": {
-          "description": "Node-local Card number, displayed as T-<number>.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "open_approvals": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "open_questions": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "participant_count": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "playbooks": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/PlaybookView" },
-            { "type": "null" }
-          ],
-          "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
-        },
-        "requester": { "type": "string" },
-        "same_family_judge": {
-          "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
-          "type": ["boolean", "null"]
-        },
-        "tasks_by_status": {
-          "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "object"
-        },
-        "thread_id": { "format": "uuid", "type": "string" },
-        "title": { "type": "string" },
-        "why": { "type": ["string", "null"] }
-      },
-      "required": [
-        "thread_id",
-        "number",
-        "from_another_node",
-        "title",
-        "conducted",
-        "requester",
-        "column",
-        "ending",
-        "open_questions",
-        "open_approvals",
-        "tasks_by_status",
-        "last_changed_at",
-        "closed_at",
-        "playbooks",
-        "duty"
-      ],
-      "type": "object"
-    },
     "a6e0db2d0aaa5a3fc7c437ed8bf61246becd64b8375b079a7fec805c2a3a538b": {
       "properties": {
         "agent_id": { "type": "string" },
@@ -13051,102 +13480,6 @@
         "expires_at"
       ],
       "type": "object"
-    },
-    "a7ba5e6b0ef0578d2a5ee67ff150e8305944844dc5e296eceed1a9ff9aac3746": {
-      "description": "`tools` are the names of the Run's tools that lead on from here.",
-      "oneOf": [
-        {
-          "description": "The final answer's attachment list was not valid.",
-          "properties": {
-            "error": { "type": "string" },
-            "goal": { "enum": ["answer_invalid"], "type": "string" }
-          },
-          "required": ["goal", "error"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["holding_work"], "type": "string" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "tools"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["tasks_not_started"], "type": "string" },
-            "tasks": { "items": { "type": "string" }, "type": "array" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "tasks", "tools"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "goal": { "enum": ["playbook_reasons_owed"], "type": "string" },
-            "keys": { "items": { "type": "string" }, "type": "array" },
-            "tools": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "keys", "tools"],
-          "type": "object"
-        },
-        {
-          "description": "A wait was refused because nothing awaited is still out.",
-          "properties": {
-            "goal": { "enum": ["nothing_awaited"], "type": "string" }
-          },
-          "required": ["goal"],
-          "type": "object"
-        },
-        {
-          "description": "The Card Writer's gate refused the Conductor's wait or turn end.",
-          "properties": {
-            "findings": { "type": "string" },
-            "goal": { "enum": ["conductor_refused"], "type": "string" }
-          },
-          "required": ["goal", "findings"],
-          "type": "object"
-        },
-        {
-          "description": "The Goal judgment found the Goal not yet met.",
-          "properties": {
-            "goal": { "enum": ["not_yet_met"], "type": "string" },
-            "reason": { "type": "string" },
-            "source": { "type": "string" }
-          },
-          "required": ["goal", "source", "reason"],
-          "type": "object"
-        },
-        {
-          "description": "Required readers have not committed every page.",
-          "properties": {
-            "goal": { "enum": ["independent_reading_held"], "type": "string" }
-          },
-          "required": ["goal"],
-          "type": "object"
-        },
-        {
-          "description": "The final answer cited evidence this Run never received.",
-          "properties": {
-            "goal": { "enum": ["citations_not_received"], "type": "string" },
-            "invalid": { "items": { "type": "string" }, "type": "array" }
-          },
-          "required": ["goal", "invalid"],
-          "type": "object"
-        },
-        {
-          "description": "The only open subtasks are ones nobody will run.",
-          "properties": {
-            "goal": { "enum": ["tasks_unassigned"], "type": "string" },
-            "tasks": {
-              "items": { "$ref": "#/components/schemas/ToldTask" },
-              "type": "array"
-            }
-          },
-          "required": ["goal", "tasks"],
-          "type": "object"
-        }
-      ]
     },
     "a834180dfb2105560265a27210b4c7ad96bd06d1fd910474cf8e4896734207a5": {
       "additionalProperties": false,
@@ -13469,6 +13802,15 @@
       "required": ["id", "version", "reason"],
       "type": "object"
     },
+    "ad0f42863edfa115be96840eee6d1ce904ba061e09d5a253154b0fe4c24891c9": {
+      "properties": {
+        "distinct_judge_family": { "type": ["boolean", "null"] },
+        "judge_model": { "type": ["string", "null"] },
+        "verdict": { "$ref": "#/components/schemas/Verdict" }
+      },
+      "required": ["verdict"],
+      "type": "object"
+    },
     "ad3de71e00c33f0f603ea61b47b1789f3eb516c50c7c973b29c963d6acfff925": {
       "properties": {
         "items": {
@@ -13712,165 +14054,201 @@
       "required": ["id", "text"],
       "type": "object"
     },
-    "afc21f73881b8cbb2abb3db65b89d7054325026f40533911d84389a4f517b4ea": {
-      "description": "What opening a Thread returns (#1008, ADR 0140): the Thread's own fields\nand, when a person asked an Agent or Node for something, the\nconversation record, the Root Task whose description is the request, and\nits delegation when an Agent was selected.",
-      "properties": {
-        "conversation": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Conversation" },
-            { "type": "null" }
-          ]
-        },
-        "created_at": { "format": "date-time", "type": "string" },
-        "created_by": {
-          "description": "The person (or the Duty's requester) who opened it.",
-          "type": "string"
-        },
-        "delegation": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Delegation" },
-            { "type": "null" }
-          ]
-        },
-        "id": { "format": "uuid", "type": "string" },
-        "node": {
-          "$ref": "#/components/schemas/NodeName",
-          "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
-        },
-        "revision": { "format": "int64", "type": "integer" },
-        "scratch_space_id": { "format": "uuid", "type": "string" },
-        "task": {
-          "anyOf": [{ "$ref": "#/components/schemas/Task" }, { "type": "null" }]
-        },
-        "title": { "type": "string" }
-      },
-      "required": [
-        "id",
-        "scratch_space_id",
-        "node",
-        "title",
-        "created_by",
-        "revision",
-        "created_at",
-        "conversation",
-        "task",
-        "delegation"
-      ],
-      "type": "object"
-    },
-    "b025f7cfbe00da6d88b998102888bef27aeaec2c7e3f6a19f16d5755b5339a42": {
-      "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+    "af821a5596df9246317559fb15e318719120e4420173791fa9f4f522e02c3091": {
       "oneOf": [
         {
+          "additionalProperties": false,
+          "description": "A service is unavailable; the same step will be retried after waking.",
           "properties": {
-            "kind": { "enum": ["timer"], "type": "string" },
-            "timer": { "$ref": "#/components/schemas/TimerWaitKind" },
+            "asked": {
+              "description": "The manager or operator the representative asked for help.",
+              "type": ["string", "null"]
+            },
+            "cadence": { "$ref": "#/components/schemas/OutageCadence" },
+            "cause": {
+              "description": "What the dependency reported, including the asked owner when one was.",
+              "type": ["string", "null"]
+            },
+            "outage_id": {
+              "description": "The shared dependency outage row (`dependency_outages.id`) when coordinated.",
+              "type": ["string", "null"]
+            },
+            "reason": { "enum": ["outage"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" },
+            "service": { "type": "string" },
+            "started_at": { "format": "date-time", "type": "string" },
             "wake_at": { "format": "date-time", "type": "string" }
           },
-          "required": ["kind", "wake_at", "timer"],
+          "required": [
+            "reason",
+            "service",
+            "started_at",
+            "wake_at",
+            "cadence",
+            "resume"
+          ],
           "type": "object"
         },
         {
+          "additionalProperties": false,
+          "description": "A Run waits in `task_wait` for its Tasks, input, or a ceiling (#1008).\nSaved with the reason `workspace` before #1008.",
           "properties": {
-            "answer_by": { "format": "date-time", "type": ["string", "null"] },
-            "human": { "$ref": "#/components/schemas/HumanWaitKind" },
-            "kind": { "enum": ["human_request"], "type": "string" }
-          },
-          "required": ["kind", "human"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["capability_approval"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["operation"], "type": "string" },
+            "cursor": { "format": "int64", "type": "integer" },
+            "reason": { "enum": ["task_wait"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" },
             "wake_at": { "format": "date-time", "type": "string" }
           },
-          "required": ["kind", "wake_at"],
+          "required": ["reason", "wake_at", "cursor", "resume"],
           "type": "object"
         },
         {
-          "description": "A generic activation watch: a `task_wait` (its 1-hour ceiling\nincluded) or Task Plan dependencies.",
+          "additionalProperties": false,
+          "description": "An accepted command is rechecked when it settles or its ceiling arrives.",
           "properties": {
-            "kind": { "enum": ["activation_watch"], "type": "string" },
-            "team_wait": { "type": "boolean" },
+            "operation_id": { "format": "uuid", "type": "string" },
+            "reason": { "enum": ["operation"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ToolCallState" },
             "wake_at": { "format": "date-time", "type": "string" }
           },
-          "required": ["kind", "wake_at", "team_wait"],
+          "required": ["reason", "operation_id", "wake_at", "resume"],
           "type": "object"
         },
         {
-          "description": "A watch on a registered Duty observation (`task_plan_observe`).",
+          "additionalProperties": false,
+          "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
           "properties": {
-            "kind": { "enum": ["duty_observation"], "type": "string" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["kind", "wake_at"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["card_settle"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "intervention": { "$ref": "#/components/schemas/InterventionKind" },
-            "kind": { "enum": ["intervention"], "type": "string" }
-          },
-          "required": ["kind", "intervention"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["identity_auto_recovery"], "type": "string" },
-            "recovery": {
-              "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
-            }
-          },
-          "required": ["kind", "recovery"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["tenant_deletion"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": ["awaiting_conductor_decision"],
+            "reason": {
+              "enum": ["external_agent_allowance"],
               "type": "string"
-            }
+            },
+            "resets_at": { "format": "date-time", "type": ["string", "null"] },
+            "resume": { "$ref": "#/components/schemas/ToolCallState" }
           },
-          "required": ["kind"],
+          "required": ["reason", "resets_at", "resume"],
           "type": "object"
         },
         {
-          "properties": {
-            "kind": { "enum": ["pending_conductor_delivery"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
+          "additionalProperties": false,
+          "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
           "properties": {
             "hold": { "$ref": "#/components/schemas/ProfileHoldKind" },
-            "kind": { "enum": ["profile_hold"], "type": "string" }
+            "hold_generation": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hold_id": { "format": "uuid", "type": "string" },
+            "reason": { "enum": ["profile_hold"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ToolCallState" }
           },
-          "required": ["kind", "hold"],
+          "required": [
+            "reason",
+            "hold_id",
+            "hold_generation",
+            "hold",
+            "resume"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": { "enum": ["dependencies"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ReadyState" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["reason", "wake_at", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reason": { "enum": ["timer"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["reason", "wake_at", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "answer_by": {
+              "description": "When the Run continues without an answer: a model's question of a\nperson who set an Answer Deadline. Every other request waits for\nits answer.",
+              "format": "date-time",
+              "type": ["string", "null"]
+            },
+            "reason": { "enum": ["human"], "type": "string" },
+            "request_id": { "format": "uuid", "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" }
+          },
+          "required": ["reason", "request_id", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Waiting for an approval of the call at `resume`'s cursor, which then runs.",
+          "properties": {
+            "approval": { "$ref": "#/components/schemas/ApprovalRef" },
+            "reason": { "enum": ["approval"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ToolCallState" }
+          },
+          "required": ["reason", "approval", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "key": { "type": "string" },
+            "reason": { "enum": ["reconciliation"], "type": "string" },
+            "request_id": { "format": "uuid", "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ToolCallState" }
+          },
+          "required": ["reason", "request_id", "key", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
+          "properties": {
+            "reason": { "enum": ["settle"], "type": "string" },
+            "request_id": { "format": "uuid", "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" }
+          },
+          "required": ["reason", "request_id", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Waiting for an authorized person's Completion Review decision before\ncommitting the Fold into Space Base and publishing Drive deliverables\n(ADR 0271). Never auto-approved or expired by Answer Deadlines.",
+          "properties": {
+            "reason": { "enum": ["completion_review"], "type": "string" },
+            "resume": { "$ref": "#/components/schemas/ResumeState" },
+            "review_id": { "format": "uuid", "type": "string" }
+          },
+          "required": ["reason", "review_id", "resume"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "last_delivery_error": { "type": ["string", "null"] },
+            "reason": { "enum": ["failure_delivery"], "type": "string" },
+            "target": { "$ref": "#/components/schemas/FailureTarget" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["reason", "target", "wake_at", "last_delivery_error"],
           "type": "object"
         }
       ]
+    },
+    "b029614beeaba563630e6ab28c43d2b5f30bb72118e0ae771916d2560fc925fd": {
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": ["string", "null"] },
+        "integration_criteria": { "type": ["string", "null"] }
+      },
+      "type": "object"
     },
     "b02d9773113278990529470481a27e10cbbe5b56f216996d9880d05185547b00": {
       "description": "The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared\nfor the server; `reason` names a typed cause and any limit it hit:\n`connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),\n`secret_unavailable` (the person has no personal secret of the named secret's name; the\nshared Tenant Secret is never used here), `secret_rejected` (the server refused the person's\nsecret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,\n`forbidden` or `timeout`.",
@@ -14178,88 +14556,6 @@
       },
       "required": ["access_token", "refresh_token", "expires_in"],
       "type": "object"
-    },
-    "b2988eb146dde0e370486c4ccfdaedaee2cd7fd569fe9efce43c267f29350007": {
-      "oneOf": [
-        {
-          "properties": {
-            "hosts": {
-              "items": { "type": "string" },
-              "type": "array",
-              "uniqueItems": true
-            },
-            "kind": { "enum": ["outside_tenant_hosts"], "type": "string" }
-          },
-          "required": ["kind", "hosts"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "hosts": {
-              "items": { "type": "string" },
-              "type": "array",
-              "uniqueItems": true
-            },
-            "kind": { "enum": ["invalid_hosts"], "type": "string" }
-          },
-          "required": ["kind", "hosts"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "deployment_all_hosts_allowed": { "type": "boolean" },
-            "kind": { "enum": ["all_hosts_not_allowed"], "type": "string" },
-            "tenant_policy_allows_all_hosts": { "type": "boolean" }
-          },
-          "required": [
-            "kind",
-            "deployment_all_hosts_allowed",
-            "tenant_policy_allows_all_hosts"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "deployment_admin_can_raise": { "type": "boolean" },
-            "field": { "type": "string" },
-            "kind": { "enum": ["numeric_limit"], "type": "string" },
-            "max": { "format": "uint64", "minimum": 0, "type": "integer" },
-            "min": { "format": "uint64", "minimum": 0, "type": "integer" },
-            "value": { "format": "uint64", "minimum": 0, "type": "integer" }
-          },
-          "required": [
-            "kind",
-            "field",
-            "value",
-            "min",
-            "max",
-            "deployment_admin_can_raise"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["shared_pod_unavailable"], "type": "string" },
-            "reason": { "$ref": "#/components/schemas/SharedPodRefusal" }
-          },
-          "required": ["kind", "reason"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["docker_not_allowed"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": { "enum": ["invalid_execution_image"], "type": "string" }
-          },
-          "required": ["kind"],
-          "type": "object"
-        }
-      ]
     },
     "b307293a4596b00a5f8bdf6cbd9c00226afccebb39a869875bce5f88bcbc8ca0": {
       "properties": {
@@ -15400,6 +15696,141 @@
       "required": ["participant_id", "participant_revision"],
       "type": "object"
     },
+    "c01b0ac26c5680ebd71361f804cf099ae1847cfadac898a1131e4da65de22c8b": {
+      "properties": {
+        "details": { "items": { "type": "string" }, "type": "array" },
+        "failed": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "passed": { "format": "uint64", "minimum": 0, "type": "integer" },
+        "pending": { "format": "uint64", "minimum": 0, "type": "integer" }
+      },
+      "required": ["passed", "failed", "pending"],
+      "type": "object"
+    },
+    "c035280911c8c30d9bb0686e2a79ec487b89ac368404303e528b4119163ce557": {
+      "properties": {
+        "budget_limit_nanocredits": {
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "capacity_wait": {
+          "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
+          "type": ["string", "null"]
+        },
+        "changed_file_count": {
+          "description": "Tier 1 content-free outcome badges (ADR 0271).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "closed_at": { "format": "date-time", "type": ["string", "null"] },
+        "closes_at": {
+          "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "column": { "$ref": "#/components/schemas/KanbanColumn" },
+        "conducted": { "type": "boolean" },
+        "ending": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ThreadEnding" },
+            { "type": "null" }
+          ]
+        },
+        "flow_spend_nanocredits": {
+          "format": "int64",
+          "type": ["integer", "null"]
+        },
+        "fold_status": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardFoldStatus" },
+            { "type": "null" }
+          ]
+        },
+        "from_another_node": { "default": false, "type": "boolean" },
+        "goal_verdict": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CardGoalVerdict" },
+            { "type": "null" }
+          ]
+        },
+        "has_tainted_deliverables": {
+          "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
+          "type": "boolean"
+        },
+        "interventions": {
+          "description": "Only content-free summaries cross the Card boundary.",
+          "items": { "$ref": "#/components/schemas/InterventionSummary" },
+          "type": "array"
+        },
+        "last_changed_at": { "format": "date-time", "type": "string" },
+        "number": {
+          "description": "Node-local Card number, displayed as T-<number>.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "open_approvals": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_questions": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "participant_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "playbooks": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/PlaybookView" },
+            { "type": "null" }
+          ],
+          "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
+        },
+        "requester": { "type": "string" },
+        "same_family_judge": {
+          "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
+          "type": ["boolean", "null"]
+        },
+        "tasks_by_status": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "thread_id": { "format": "uuid", "type": "string" },
+        "title": { "type": "string" },
+        "why": { "type": ["string", "null"] },
+        "your_turn_reason": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/YourTurnReason" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "required": [
+        "thread_id",
+        "number",
+        "from_another_node",
+        "title",
+        "conducted",
+        "requester",
+        "column",
+        "ending",
+        "open_questions",
+        "open_approvals",
+        "tasks_by_status",
+        "last_changed_at",
+        "closed_at",
+        "playbooks"
+      ],
+      "type": "object"
+    },
     "c03ff26c28d8132d9e537053a9073b34a68512f2621efbd20a8c887b4bcf51d9": {
       "description": "An open child Task that nobody is working on or can start.",
       "properties": {
@@ -15611,99 +16042,6 @@
       "required": ["recipients", "require_evidence"],
       "type": "object"
     },
-    "c3356977afbb930af8c0322bcf453609b80116a5a17e07a4b2ddd34e31c9e897": {
-      "properties": {
-        "capacity_wait": {
-          "description": "Why a Task of this Card waits for room for its Task Pod, naming what\nholds the room (#1384 decision 10). The longest wait is shown.",
-          "type": ["string", "null"]
-        },
-        "closed_at": { "format": "date-time", "type": ["string", "null"] },
-        "closes_at": {
-          "description": "When a failed conducted Thread nobody writes in will close as\nabandoned. Set only within the notice period (#1271 decision 4).",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "column": { "$ref": "#/components/schemas/KanbanColumn" },
-        "conducted": { "type": "boolean" },
-        "ending": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ThreadEnding" },
-            { "type": "null" }
-          ]
-        },
-        "from_another_node": { "default": false, "type": "boolean" },
-        "has_tainted_deliverables": {
-          "description": "True when any Deliverable produced under this Card's Root Task has a\nconfirmed Deliverable Taint, including on already-closed Roots\n(ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.",
-          "type": "boolean"
-        },
-        "interventions": {
-          "description": "Only content-free summaries cross the Card boundary.",
-          "items": { "$ref": "#/components/schemas/InterventionSummary" },
-          "type": "array"
-        },
-        "last_changed_at": { "format": "date-time", "type": "string" },
-        "number": {
-          "description": "Node-local Card number, displayed as T-<number>.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "open_approvals": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "open_questions": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "participant_count": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "playbooks": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/PlaybookView" },
-            { "type": "null" }
-          ],
-          "description": "How the Thread uses its Playbooks, or `null` when it uses none\n(contract section 8). It is the same object the plan view carries."
-        },
-        "requester": { "type": "string" },
-        "same_family_judge": {
-          "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
-          "type": ["boolean", "null"]
-        },
-        "tasks_by_status": {
-          "additionalProperties": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "object"
-        },
-        "thread_id": { "format": "uuid", "type": "string" },
-        "title": { "type": "string" },
-        "why": { "type": ["string", "null"] }
-      },
-      "required": [
-        "thread_id",
-        "number",
-        "from_another_node",
-        "title",
-        "conducted",
-        "requester",
-        "column",
-        "ending",
-        "open_questions",
-        "open_approvals",
-        "tasks_by_status",
-        "last_changed_at",
-        "closed_at",
-        "playbooks"
-      ],
-      "type": "object"
-    },
     "c3432e5bf3cfc0a46e3284f452e4f94a0676e1fa92297573d5bc610a78e92d81": {
       "description": "The Duties that name a Scratch Space and that the caller may see, by\ntitle, 50 a page. Deleting the space stops them (#1377).",
       "properties": {
@@ -15797,50 +16135,6 @@
         "name": { "type": "string" }
       },
       "required": ["name", "label"],
-      "type": "object"
-    },
-    "c50f6b15d5e1cc360b8c8c642d1dbf8a29326ef14e60f8638ed563b5a6012699": {
-      "additionalProperties": false,
-      "properties": {
-        "acceptance": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/AcceptanceRequirement" },
-            { "type": "null" }
-          ],
-          "description": "A downstream Goal condition evaluated after judgment and Fold."
-        },
-        "completion_criteria": {
-          "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
-          "maxLength": 500,
-          "minLength": 1,
-          "type": "string"
-        },
-        "evidence_requirements": {
-          "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
-          "items": { "$ref": "#/components/schemas/EvidenceRequirement" },
-          "type": "array"
-        },
-        "members": {
-          "items": { "type": "string" },
-          "minItems": 1,
-          "type": "array"
-        },
-        "queue": { "type": "string" },
-        "scaling": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/QueueScaling" },
-            { "type": "null" }
-          ]
-        },
-        "source": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/QueueSource" },
-            { "type": "null" }
-          ]
-        },
-        "why": { "maxLength": 500, "minLength": 1, "type": "string" }
-      },
-      "required": ["queue", "members", "completion_criteria", "why"],
       "type": "object"
     },
     "c57b20c0305b5c0df0d6ea1e26b4f33d9d3df30327a0d844bfd060434e41c506": {
@@ -17439,183 +17733,6 @@
       "required": ["item_id", "instruction"],
       "type": "object"
     },
-    "db0e215704192be5c33eb98db648bdc88cb9fa2a2db24e0a5655d85a4a95e5e6": {
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "A service is unavailable; the same step will be retried after waking.",
-          "properties": {
-            "asked": {
-              "description": "The manager or operator the representative asked for help.",
-              "type": ["string", "null"]
-            },
-            "cadence": { "$ref": "#/components/schemas/OutageCadence" },
-            "cause": {
-              "description": "What the dependency reported, including the asked owner when one was.",
-              "type": ["string", "null"]
-            },
-            "outage_id": {
-              "description": "The shared dependency outage row (`dependency_outages.id`) when coordinated.",
-              "type": ["string", "null"]
-            },
-            "reason": { "enum": ["outage"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ResumeState" },
-            "service": { "type": "string" },
-            "started_at": { "format": "date-time", "type": "string" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": [
-            "reason",
-            "service",
-            "started_at",
-            "wake_at",
-            "cadence",
-            "resume"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "A Run waits in `task_wait` for its Tasks, input, or a ceiling (#1008).\nSaved with the reason `workspace` before #1008.",
-          "properties": {
-            "cursor": { "format": "int64", "type": "integer" },
-            "reason": { "enum": ["task_wait"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ResumeState" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["reason", "wake_at", "cursor", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "An accepted command is rechecked when it settles or its ceiling arrives.",
-          "properties": {
-            "operation_id": { "format": "uuid", "type": "string" },
-            "reason": { "enum": ["operation"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ToolCallState" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["reason", "operation_id", "wake_at", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The original exchange is complete. A reset time or newer input lets\nthe Run consider what to do with its receipt.",
-          "properties": {
-            "reason": {
-              "enum": ["external_agent_allowance"],
-              "type": "string"
-            },
-            "resets_at": { "format": "date-time", "type": ["string", "null"] },
-            "resume": { "$ref": "#/components/schemas/ToolCallState" }
-          },
-          "required": ["reason", "resets_at", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
-          "properties": {
-            "hold": { "$ref": "#/components/schemas/ProfileHoldKind" },
-            "hold_generation": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "hold_id": { "format": "uuid", "type": "string" },
-            "reason": { "enum": ["profile_hold"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ToolCallState" }
-          },
-          "required": [
-            "reason",
-            "hold_id",
-            "hold_generation",
-            "hold",
-            "resume"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "reason": { "enum": ["dependencies"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ReadyState" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["reason", "wake_at", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "reason": { "enum": ["timer"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ResumeState" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["reason", "wake_at", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "answer_by": {
-              "description": "When the Run continues without an answer: a model's question of a\nperson who set an Answer Deadline. Every other request waits for\nits answer.",
-              "format": "date-time",
-              "type": ["string", "null"]
-            },
-            "reason": { "enum": ["human"], "type": "string" },
-            "request_id": { "format": "uuid", "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ResumeState" }
-          },
-          "required": ["reason", "request_id", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Waiting for an approval of the call at `resume`'s cursor, which then runs.",
-          "properties": {
-            "approval": { "$ref": "#/components/schemas/ApprovalRef" },
-            "reason": { "enum": ["approval"], "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ToolCallState" }
-          },
-          "required": ["reason", "approval", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "key": { "type": "string" },
-            "reason": { "enum": ["reconciliation"], "type": "string" },
-            "request_id": { "format": "uuid", "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ToolCallState" }
-          },
-          "required": ["reason", "request_id", "key", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
-          "properties": {
-            "reason": { "enum": ["settle"], "type": "string" },
-            "request_id": { "format": "uuid", "type": "string" },
-            "resume": { "$ref": "#/components/schemas/ResumeState" }
-          },
-          "required": ["reason", "request_id", "resume"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "last_delivery_error": { "type": ["string", "null"] },
-            "reason": { "enum": ["failure_delivery"], "type": "string" },
-            "target": { "$ref": "#/components/schemas/FailureTarget" },
-            "wake_at": { "format": "date-time", "type": "string" }
-          },
-          "required": ["reason", "target", "wake_at", "last_delivery_error"],
-          "type": "object"
-        }
-      ]
-    },
     "db68b0ba7380f5e18c0d16c94e034b85295026c08b50fc58d1a3e853bde5f4bf": {
       "additionalProperties": false,
       "properties": { "input": {}, "key": { "type": "string" } },
@@ -17665,6 +17782,213 @@
         "issuable_subjects",
         "assignable_groups",
         "policy_revision"
+      ],
+      "type": "object"
+    },
+    "dbb3949cb913a369c43d92ce8bf92a143f071c8acc5bc1c26a3d9e209ba33d63": {
+      "description": "A Duty as its list and page show it.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "allowed_script_tools": {
+          "description": "The exact Script tool versions its inline scripts may call.",
+          "items": { "type": "string" },
+          "type": "array"
+        },
+        "approval_mode": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalMode" },
+            { "type": "null" }
+          ],
+          "description": "None follows the Requester's own default mode."
+        },
+        "completion_review": {
+          "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+          "type": ["boolean", "null"]
+        },
+        "consecutive_failures": { "format": "int32", "type": "integer" },
+        "created_at": { "format": "date-time", "type": "string" },
+        "created_by_run_id": {
+          "description": "The Run whose Agent registered it, if an Agent did.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "goal": { "type": ["string", "null"] },
+        "halt": {
+          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
+        },
+        "halt_reason": {
+          "description": "Why it stopped, in words, when the halt alone does not say it all.",
+          "type": ["string", "null"]
+        },
+        "halted_at": { "format": "date-time", "type": ["string", "null"] },
+        "id": { "format": "uuid", "type": "string" },
+        "max_lateness_seconds": { "format": "int64", "type": "integer" },
+        "may_edit": {
+          "description": "What the viewer may do with it.",
+          "type": "boolean"
+        },
+        "may_manage": {
+          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
+          "type": "boolean"
+        },
+        "may_resume": {
+          "description": "Resume it: its Requester.",
+          "type": "boolean"
+        },
+        "may_take_over": {
+          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
+          "type": "boolean"
+        },
+        "mine": {
+          "description": "The viewer is its Requester.",
+          "type": "boolean"
+        },
+        "mission": { "description": "What the Duty is for.", "type": "string" },
+        "next_scheduled_at": {
+          "description": "The next scheduled time; the viewer's time zone renders it.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "origin_thread_id": {
+          "description": "The Thread it was registered from; None for a Duty from before #1008.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "pause_after_failures": {
+          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "playbook": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "procedure": {
+          "description": "The checklist its Agent follows on every Task.",
+          "type": "string"
+        },
+        "requester": {
+          "description": "The person every Run of the Duty acts as.",
+          "type": "string"
+        },
+        "revision": { "format": "int64", "type": "integer" },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "The script that decides what each event no Task booked does (#1011)."
+        },
+        "router_tool": {
+          "description": "The exact Script tool version that is its Router (#1657).",
+          "type": ["string", "null"]
+        },
+        "scratch_space_id": {
+          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "status": {
+          "description": "`active`, `paused` or `stopped`.",
+          "type": "string"
+        },
+        "successor": { "type": ["string", "null"] },
+        "task_model": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/TaskModel" },
+            { "type": "null" }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/DutyTemplateSource" },
+            { "type": "null" }
+          ],
+          "description": "The Marketplace template version it was installed from (#1011 D4)."
+        },
+        "thread_deleted": {
+          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
+          "type": "boolean"
+        },
+        "thread_id": {
+          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": { "type": "string" },
+        "trigger": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Trigger" },
+            { "type": "null" }
+          ],
+          "description": "When it wakes by the clock, if it does."
+        },
+        "updated_at": { "format": "date-time", "type": "string" },
+        "watcher": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Watcher" },
+            { "type": "null" }
+          ],
+          "description": "The script that polls an outside service on its own interval."
+        },
+        "watcher_next_at": {
+          "description": "When the Watcher runs next.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "watcher_tool": {
+          "description": "The exact Script tool version its Watcher runs.",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "thread_id",
+        "thread_deleted",
+        "origin_thread_id",
+        "requester",
+        "mine",
+        "title",
+        "mission",
+        "procedure",
+        "goal",
+        "agent",
+        "playbook",
+        "task_model",
+        "trigger",
+        "approval_mode",
+        "max_lateness_seconds",
+        "pause_after_failures",
+        "router",
+        "watcher",
+        "router_tool",
+        "watcher_tool",
+        "allowed_script_tools",
+        "scratch_space_id",
+        "watcher_next_at",
+        "status",
+        "halt",
+        "halted_at",
+        "halt_reason",
+        "successor",
+        "next_scheduled_at",
+        "consecutive_failures",
+        "created_by_run_id",
+        "template",
+        "revision",
+        "created_at",
+        "updated_at",
+        "may_edit",
+        "may_manage",
+        "may_resume",
+        "may_take_over"
       ],
       "type": "object"
     },
@@ -17916,6 +18240,16 @@
         "control_revision",
         "control_source"
       ],
+      "type": "object"
+    },
+    "de934fa2067972bf9f0986e3e77d3c423c48bc5c8deff05e897c8cffdeaf94e8": {
+      "properties": {
+        "drive_id": { "format": "uuid", "type": "string" },
+        "drive_name": { "type": "string" },
+        "version_id": { "format": "uuid", "type": ["string", "null"] },
+        "version_number": { "format": "int64", "type": ["integer", "null"] }
+      },
+      "required": ["drive_id", "drive_name"],
       "type": "object"
     },
     "dea7ece320179ae9d7219959166e5bf2311bbdb6fd02e84530b9e596a434d1b1": {
@@ -18295,6 +18629,127 @@
       },
       "required": ["extraction_agent", "consolidation_agent", "route"],
       "type": "object"
+    },
+    "e6bd60c4412881d68ba75668f3278b51ab5b5ae61b9704eda55853c6876dfacf": {
+      "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": { "enum": ["timer"], "type": "string" },
+            "timer": { "$ref": "#/components/schemas/TimerWaitKind" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["kind", "wake_at", "timer"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer_by": { "format": "date-time", "type": ["string", "null"] },
+            "human": { "$ref": "#/components/schemas/HumanWaitKind" },
+            "kind": { "enum": ["human_request"], "type": "string" }
+          },
+          "required": ["kind", "human"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["capability_approval"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["operation"], "type": "string" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["kind", "wake_at"],
+          "type": "object"
+        },
+        {
+          "description": "A generic activation watch: a `task_wait` (its 1-hour ceiling\nincluded) or Task Plan dependencies.",
+          "properties": {
+            "kind": { "enum": ["activation_watch"], "type": "string" },
+            "team_wait": { "type": "boolean" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["kind", "wake_at", "team_wait"],
+          "type": "object"
+        },
+        {
+          "description": "A watch on a registered Duty observation (`task_plan_observe`).",
+          "properties": {
+            "kind": { "enum": ["duty_observation"], "type": "string" },
+            "wake_at": { "format": "date-time", "type": "string" }
+          },
+          "required": ["kind", "wake_at"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["card_settle"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "intervention": { "$ref": "#/components/schemas/InterventionKind" },
+            "kind": { "enum": ["intervention"], "type": "string" }
+          },
+          "required": ["kind", "intervention"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["identity_auto_recovery"], "type": "string" },
+            "recovery": {
+              "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+            }
+          },
+          "required": ["kind", "recovery"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["tenant_deletion"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": ["awaiting_conductor_decision"],
+              "type": "string"
+            }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["pending_conductor_delivery"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hold": { "$ref": "#/components/schemas/ProfileHoldKind" },
+            "kind": { "enum": ["profile_hold"], "type": "string" }
+          },
+          "required": ["kind", "hold"],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["completion_review"], "type": "string" }
+          },
+          "required": ["kind"],
+          "type": "object"
+        }
+      ]
     },
     "e807292f24711172432d11b4bbc98edb827bebd8b3b1bfbdd113f7d1fc8812d3": {
       "description": "Spend in the ledger this month: reported cost and calls without one.",
@@ -19120,50 +19575,6 @@
         "parent_id",
         "revision",
         "created_at"
-      ],
-      "type": "object"
-    },
-    "f73168bffa7891071d8f122f027a6d9d71283362ecd29fa9a99eba83108f3109": {
-      "properties": {
-        "card_number": { "format": "int64", "type": "integer" },
-        "conducted": { "type": "boolean" },
-        "events": {
-          "items": { "$ref": "#/components/schemas/Event" },
-          "type": "array"
-        },
-        "from_another_node": { "type": "boolean" },
-        "messages": {
-          "items": { "$ref": "#/components/schemas/Message" },
-          "type": "array"
-        },
-        "next_event_cursor": {
-          "description": "Exclusive sequence boundary for older events, when the page is partial.",
-          "type": ["string", "null"]
-        },
-        "partial": { "default": false, "type": "boolean" },
-        "tasks": {
-          "items": { "$ref": "#/components/schemas/Task" },
-          "type": "array"
-        },
-        "thread": { "$ref": "#/components/schemas/Thread" },
-        "unconfirmed": {
-          "default": [],
-          "description": "Rows this read scanned and could not confirm because a Node did not\nanswer (#770). Peers on an older build omit it.",
-          "items": { "$ref": "#/components/schemas/Unconfirmed" },
-          "type": "array"
-        }
-      },
-      "required": [
-        "thread",
-        "tasks",
-        "events",
-        "next_event_cursor",
-        "partial",
-        "messages",
-        "unconfirmed",
-        "card_number",
-        "from_another_node",
-        "conducted"
       ],
       "type": "object"
     },
@@ -26457,6 +26868,37 @@
       },
       "source": "server/src/apps/registry/views/script_tools.rs",
       "uuid_parameters": []
+    },
+    {
+      "json": false,
+      "method": "GET",
+      "name": "completion-reviews",
+      "path": "/api/completion-reviews",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": {
+            "items": { "$ref": "#/components/schemas/PendingCompletionReview" },
+            "type": "array"
+          }
+        }
+      },
+      "source": "server/src/apps/workspaces/views/management.rs",
+      "uuid_parameters": []
+    },
+    {
+      "json": true,
+      "method": "POST",
+      "name": "decide_completion_review",
+      "path": "/api/completion-reviews/{id}/decide",
+      "query_parameters": [],
+      "responses": {
+        "200": {
+          "schema": { "$ref": "#/components/schemas/CardCompletionReview" }
+        }
+      },
+      "source": "server/src/apps/execution/views/management.rs",
+      "uuid_parameters": ["id"]
     },
     {
       "json": true,

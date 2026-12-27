@@ -24,6 +24,10 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	contracts.json_ok::<_, Vec<aidash_domain::threads::kanban::PendingCompletionReview>>(
+		document,
+		views::management::completion_reviews,
+	)?;
 	contracts
 		.json_ok::<_, aidash_domain::threads::kanban::Board>(document, views::management::kanban)?;
 	contracts
@@ -128,11 +132,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.path(document, views::scratch::allocation, &["Uuid"])?;
 	contracts.query::<_, super::scratch::AllocationQuery>(document, views::scratch::allocation)?;
 	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
+		.json_ok::<_, crate::apps::execution::capabilities::serializers::capacity::AllocationHealth>(
 			document,
 			views::scratch::allocation,
-			200,
-			"application/json",
 		)?;
 	contracts.path(document, views::scratch::changes, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ChangePage>(document, views::scratch::changes)?;

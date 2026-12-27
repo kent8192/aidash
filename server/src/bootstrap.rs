@@ -242,6 +242,7 @@ async fn initialize_as(
 		.with_offering(settings.deployment.offering)
 		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
 		.with_image_hold_recovery(settings.deployment.image_hold_recovery_enabled)
+		.with_journal_outer_edges(settings.deployment.journal_outer_edges_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -2523,6 +2524,7 @@ pub(crate) fn thread_mutations<'a>(
 		store,
 		scratch_policy: None,
 		requested_scratch: None,
+		requested_completion_review: None,
 	}
 }
 

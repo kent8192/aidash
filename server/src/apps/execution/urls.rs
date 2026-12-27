@@ -49,6 +49,8 @@ pub fn url_patterns() -> UnifiedRouter {
 				.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 				.endpoint(management::run_message)
 				.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+				.endpoint(management::decide_completion_review)
+				.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 				.endpoint(management::human_answer)
 				.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 				.endpoint(super::views::external_agent_sign_in::challenge)

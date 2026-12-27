@@ -149,6 +149,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 			reset_at: Some("unknown".into()),
 			reason: "limit".into(),
 			metered_fallback_forbidden: true,
+			generation: 1,
 		}),
 	);
 	q.resume_after_outage();
