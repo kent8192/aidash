@@ -3,6 +3,8 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::authorization::Authorization;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::egress_tests::statements::recorded;
 use aidash_application::tenancy::TenancyScope;

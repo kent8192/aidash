@@ -1,4 +1,5 @@
 //! Shared database fixture helpers for topology projection, replay, and request tests.
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{

@@ -23,6 +23,7 @@ use aidash_enterprise_server::billing::service::{Billing, Consented, Party};
 use aidash_enterprise_server::billing::settings::{Settings, sandbox_defaults};
 use aidash_enterprise_server::billing::store;
 use aidash_server::config::OidcConfig;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use chrono::{DateTime, Duration, Utc};

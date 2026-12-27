@@ -78,6 +78,7 @@ struct Claims(RequestRow);
 impl PatchClaims for Claims {
 	async fn record_volume(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,

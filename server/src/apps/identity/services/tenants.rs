@@ -326,7 +326,7 @@ impl Tenants {
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		let home = self.runtime.tenant_home(&tenant).await?;
+		let home = self.runtime.tenant_home(outside, &tenant).await?;
 		let exclusive = !home.store.cells.is_directory();
 		let label = crate::authorization::access::Access::scoped_exclusive_mode(
 			outside,

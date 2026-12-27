@@ -4,6 +4,7 @@
 //! as a new command, and a command the Runner never held ends without effects.
 use super::runner::refusal;
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 
 fn shell_input(command: &str) -> Value {
 	json!({"idempotency_key":Uuid::new_v4(),"command":command,"expected_revision":1,"timeout_seconds":30})

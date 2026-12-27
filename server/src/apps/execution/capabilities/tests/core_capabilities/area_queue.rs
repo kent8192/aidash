@@ -2,6 +2,7 @@
 use super::*;
 use aidash_domain::{RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use chrono::{Duration as Span, Utc};
 
