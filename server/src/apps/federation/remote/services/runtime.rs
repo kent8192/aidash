@@ -34,6 +34,44 @@ struct AttachmentPart {
 	next_offset: Option<u64>,
 }
 
+/// One direct delegate's request. Metadata checks and byte transfers use
+/// the same subject, grant and admission on the same Home.
+struct AttachmentFetch<'a> {
+	federation: &'a Federation,
+	sender: Sender,
+	home_node: String,
+	grant: Uuid,
+	admission: Uuid,
+	attachment: Uuid,
+	message: Uuid,
+}
+
+impl AttachmentFetch<'_> {
+	async fn part(&self, offset: u64) -> Result<Option<AttachmentPart>> {
+		let response: Value = match crate::authorization::peer::authority_request(
+			self.federation,
+			&self.sender,
+			&self.home_node,
+			"/thread-attachment/1/fetch",
+			&json!({
+				"grant_id": self.grant,
+				"admission_id": self.admission,
+				"attachment_id": self.attachment,
+				"offset": offset,
+			}),
+		)
+		.await
+		{
+			Ok(value) => value,
+			Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
+				return Ok(None);
+			}
+			Err(error) => return Err(error),
+		};
+		decode_attachment_part(response, self.message, offset).map(Some)
+	}
+}
+
 fn decode_attachment_part(
 	response: Value,
 	message_id: Uuid,
@@ -53,15 +91,24 @@ fn decode_attachment_part(
 			.map(str::to_owned)
 			.ok_or_else(invalid)
 	};
+	let encoded = response["content_base64"].as_str().ok_or_else(invalid)?;
+	if encoded.len() > 4 * (4 * 1024 * 1024usize).div_ceil(3) {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
 	let bytes = base64::engine::general_purpose::STANDARD
-		.decode(response["content_base64"].as_str().ok_or_else(invalid)?)
+		.decode(encoded)
 		.map_err(|_| invalid())?;
+	if bytes.len() > 4 * 1024 * 1024 {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
 	let size = response["size_bytes"].as_u64().ok_or_else(invalid)?;
 	let next_offset = match &response["next_offset"] {
 		Value::Null => None,
 		value => Some(value.as_u64().ok_or_else(invalid)?),
 	};
-	let end = offset + bytes.len() as u64;
+	let end = offset
+		.checked_add(bytes.len() as u64)
+		.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	if response["message_id"] != json!(message_id)
 		|| response["offset"].as_u64() != Some(offset)
 		|| end > size
@@ -93,35 +140,67 @@ fn same_whole(first: &AttachmentPart, part: &AttachmentPart) -> bool {
 		&& part.sha256 == first.sha256
 }
 
-/// Joins the parts of one attachment, refusing parts that disagree about the
-/// whole or a whole whose digest is not the expected one.
-fn join_attachment_parts(
-	parts: Vec<AttachmentPart>,
-	expected_digest: &str,
-) -> Result<(String, String, Vec<u8>)> {
-	let first = parts
-		.first()
-		.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let (filename, media_type, size, sha256) = (
-		first.filename.clone(),
-		first.media_type.clone(),
-		first.size,
-		first.sha256.clone(),
-	);
-	let mut bytes = Vec::new();
-	for part in &parts {
-		if !same_whole(first, part) {
+/// Only metadata and the rolling digest survive the next peer request.
+#[derive(Default)]
+struct AttachmentCheck {
+	first: Option<AttachmentPart>,
+	digest: sha2::Sha256,
+	size: u64,
+}
+impl AttachmentCheck {
+	fn accept(
+		&mut self,
+		mut part: AttachmentPart,
+		expected: &str,
+		media: Option<(&str, u64)>,
+	) -> Result<Vec<u8>> {
+		use sha2::Digest as _;
+		if part.sha256 != expected
+			|| self
+				.first
+				.as_ref()
+				.is_some_and(|first| !same_whole(first, &part))
+			|| media.is_some_and(|(kind, size)| kind != part.media_type || size != part.size)
+		{
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
+		if self.first.is_none() && media.is_some() {
+			aidash_domain::provider::validate_media_header(&part.media_type, &part.bytes)?;
+		}
+		let bytes = std::mem::take(&mut part.bytes);
+		self.size = self
+			.size
+			.checked_add(bytes.len() as u64)
+			.filter(|size| *size <= part.size)
+			.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		self.digest.update(&bytes);
+		self.first.get_or_insert(part);
+		Ok(bytes)
 	}
+	fn finish(self) -> Result<(String, String)> {
+		use sha2::Digest as _;
+		let first = self
+			.first
+			.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		if self.size != first.size || format!("{:x}", self.digest.finalize()) != first.sha256 {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok((first.filename, first.media_type))
+	}
+}
+
+#[cfg(test)]
+fn join_attachment_parts(
+	parts: Vec<AttachmentPart>,
+	expected: &str,
+) -> Result<(String, String, Vec<u8>)> {
+	let mut check = AttachmentCheck::default();
+	let mut bytes = Vec::new();
 	for part in parts {
-		bytes.extend_from_slice(&part.bytes);
+		bytes.extend(check.accept(part, expected, None)?);
 	}
-	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
-	if bytes.len() as u64 != size || digest != sha256 || digest != expected_digest {
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok((filename, media_type, bytes))
+	let (filename, kind) = check.finish()?;
+	Ok((filename, kind, bytes))
 }
 
 #[derive(Clone)]
@@ -186,6 +265,24 @@ impl Federation {
 		runtime.store.pool = work;
 		runtime.store.in_process = Default::default();
 		Ok(runtime.bind_in_process())
+	}
+
+	/// Route a Tenant-wide operation to the Tenant's authoritative home Cell
+	/// when running on the API server; workers have only their local Cell pool
+	/// and must verify [`crate::database::cells::Cells::require_local_tenant_home`]
+	/// before mutating Tenant-wide state.
+	pub(crate) async fn tenant_home(&self, tenant: &str) -> Result<Self> {
+		if !self.store.cells.is_directory() {
+			return Ok(self.clone());
+		}
+		let home = crate::database::cells::resolve(
+			&self.store.pool,
+			tenant,
+			crate::database::cells::Data::Tenant,
+		)
+		.await?
+		.cell;
+		self.in_cell(&home).await
 	}
 
 	/// Keep protocol work on the pool available to callers holding Work connections.
@@ -749,38 +846,24 @@ impl Home {
 				.transpose()?,
 		))
 	}
-	/// Fetch an immutable attachment from the direct Home without caching it.
-	pub(crate) async fn thread_attachment(
+	async fn attachment_fetch(
 		&self,
 		id: Uuid,
 		message_id: Uuid,
-		expected_digest: &str,
-	) -> Result<Option<(String, String, Vec<u8>)>> {
-		if self.local() {
+	) -> Result<Option<AttachmentFetch<'_>>> {
+		use crate::authorization::peer::admission::run_grant;
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
+		let parent_run;
+		let run = if self.local() {
 			let Some(parent) = self.confirmed_input_home("attachment", id).await? else {
 				return Ok(None);
 			};
-			return parent
-				.fetch_home_attachment(id, message_id, expected_digest)
-				.await;
-		}
-		self.fetch_home_attachment(id, message_id, expected_digest)
-			.await
-	}
-
-	async fn fetch_home_attachment(
-		&self,
-		id: Uuid,
-		message_id: Uuid,
-		expected_digest: &str,
-	) -> Result<Option<(String, String, Vec<u8>)>> {
-		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
-		let grant = match crate::authorization::peer::admission::run_grant(
-			&self.federation.store,
-			&self.run,
-		)
-		.await
-		{
+			parent_run = parent.run;
+			&parent_run
+		} else {
+			&self.run
+		};
+		let grant = match run_grant(&self.federation.store, run).await {
 			Ok(Some(grant)) => grant,
 			Ok(None)
 			| Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
@@ -789,12 +872,12 @@ impl Home {
 			Err(error) => return Err(error),
 		};
 		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-			.record(self.run.id)
+			.record(run.id)
 			.await?
 		else {
 			return Ok(None);
 		};
-		if record.grant_id != grant || record.source_node != self.run.home_node {
+		if record.grant_id != grant || record.source_node != run.home_node {
 			return Ok(None);
 		}
 		let sender = Sender {
@@ -810,37 +893,91 @@ impl Home {
 					))?,
 			),
 		};
+		Ok(Some(AttachmentFetch {
+			federation: &self.federation,
+			sender,
+			home_node: run.home_node.clone(),
+			grant,
+			admission: run.id,
+			attachment: id,
+			message: message_id,
+		}))
+	}
+
+	/// A Thread record can be visible under the grant even when the Home has
+	/// no Peer Mapping for the attachment fetch. Request the empty range at
+	/// EOF to check that authority before building the model request. The
+	/// opener still fetches every byte under fresh authority (ADR 0108, 0246).
+	pub(crate) async fn thread_attachment_available(
+		&self,
+		selection: &aidash_domain::media::ThreadAttachmentSelection,
+		media_type: &str,
+		size: u64,
+	) -> Result<bool> {
+		let Some(fetch) = self
+			.attachment_fetch(selection.attachment_id, selection.message_id)
+			.await?
+		else {
+			return Ok(false);
+		};
+		let Some(part) = fetch.part(size).await? else {
+			return Ok(false);
+		};
+		if part.size != size
+			|| part.media_type != media_type
+			|| part.sha256 != selection.expected_digest
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(true)
+	}
+
+	/// Fetch an immutable attachment from the direct Home without caching it.
+	pub(crate) async fn thread_attachment(
+		&self,
+		id: Uuid,
+		message_id: Uuid,
+		expected_digest: &str,
+	) -> Result<Option<(String, String, Vec<u8>)>> {
+		let mut bytes = Vec::new();
+		let result = self
+			.write_thread_attachment(id, message_id, expected_digest, None, &mut bytes)
+			.await?;
+		Ok(result.map(|(filename, kind)| (filename, kind, bytes)))
+	}
+	pub(crate) async fn write_thread_attachment(
+		&self,
+		id: Uuid,
+		message_id: Uuid,
+		expected_digest: &str,
+		media: Option<(&str, u64)>,
+		writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+	) -> Result<Option<(String, String)>> {
+		use tokio::io::AsyncWriteExt as _;
+		let Some(fetch) = self.attachment_fetch(id, message_id).await? else {
+			return Ok(None);
+		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
 		// part must agree with the first about the whole and continue where the
 		// last ended, so a Home cannot grow the transfer as it goes.
-		let mut parts: Vec<AttachmentPart> = Vec::new();
+		let mut check = AttachmentCheck::default();
 		let mut offset = Some(0_u64);
 		while let Some(at) = offset {
-			let response: Value = match crate::authorization::peer::authority_request(
-				&self.federation,
-				&sender,
-				&self.run.home_node,
-				"/thread-attachment/1/fetch",
-				&json!({"grant_id":grant,"admission_id":self.run.id,"attachment_id":id,"offset":at}),
-			)
-			.await
-			{
-				Ok(value) => value,
-				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
-					return Ok(None);
-				}
-				Err(error) => return Err(error),
+			let Some(part) = fetch.part(at).await? else {
+				return Ok(None);
 			};
-			let part = decode_attachment_part(response, message_id, at)?;
-			if let Some(first) = parts.first()
-				&& !same_whole(first, &part)
-			{
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
 			offset = part.next_offset;
-			parts.push(part);
+			let bytes = check.accept(part, expected_digest, media)?;
+			writer
+				.write_all(&bytes)
+				.await
+				.map_err(|e| Error::Unavailable(format!("attachment write failed: {e}")))?;
+			writer
+				.flush()
+				.await
+				.map_err(|e| Error::Unavailable(format!("attachment flush failed: {e}")))?;
 		}
-		join_attachment_parts(parts, expected_digest).map(Some)
+		check.finish().map(Some)
 	}
 	pub(crate) async fn command<T: DeserializeOwned>(&self, op: &str, data: Value) -> Result<T> {
 		let preflight = async {
@@ -1174,6 +1311,10 @@ impl Home {
 		{
 			return Ok(record);
 		}
+		self.read_unpinned_record(kind, record_id).await
+	}
+
+	async fn read_unpinned_record(&self, kind: &str, record_id: Uuid) -> Result<Value> {
 		if let Some((authority, root)) = self.receiving_card().await? {
 			return authority
 				.thread_record(root.thread_id, kind, record_id)
@@ -1195,24 +1336,28 @@ impl Home {
 		self.command("thread_record", json!({"kind":kind,"id":record_id}))
 			.await
 	}
-	/// Model calls get a corrective message for missing records. Run-wide reads
-	/// use `read_record`, where the same miss is a visibility failure.
-	pub(crate) async fn read_tool_record(&self, kind: &str, id: &str) -> Result<Value> {
+	/// Return the authorized attachment and whether this Run received it
+	/// through a confirmed Node input or a local team delivery (ADR 0191).
+	pub(crate) async fn read_tool_attachment(&self, id: &str) -> Result<(Value, bool)> {
+		let id = id
+			.parse::<Uuid>()
+			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		let kind = "attachment";
+		if let Some(record) = self
+			.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
+			.await?
+		{
+			return Ok((record, true));
+		}
 		if let Some(authority) = &self.authority {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
-			if let Some(record) = self
-				.confirmed_input_record("thread_record", kind, id, json!({"kind":kind,"id":id}))
-				.await?
-			{
-				return Ok(record);
-			}
+			// Model calls get a corrective message for missing records.
 			return authority
-				.tool_thread_record(self.run.thread_id, kind, id)
+				.tool_attachment_record(self.run.thread_id, id)
 				.await;
 		}
-		self.read_record(kind, id).await
+		self.read_unpinned_record(kind, id)
+			.await
+			.map(|record| (record, false))
 	}
 	pub async fn read_record_chunk(
 		&self,
@@ -1401,14 +1546,14 @@ impl Home {
 		self.transition_terminal_with_reason(next, through_seq, None)
 			.await
 	}
-	pub(crate) async fn transition_terminal_with_reason(
+	pub(crate) async fn send_frozen_terminal_transition(
 		&self,
 		next: TaskStatus,
+		revision: i64,
 		through_seq: i64,
 		reason: Option<&str>,
-	) -> Result<Task> {
-		let scope = self.tenancy().await?;
-		let task = self.task().await?;
+		frozen: &FrozenSettlement,
+	) -> Result<Option<Task>> {
 		// A could_not the Agent declared before the Run failed is how its Task
 		// ends, with the Agent's reason (#1848).
 		let declared = self
@@ -1418,7 +1563,44 @@ impl Home {
 			.as_ref()
 			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
 			.map(|cause| cause.detail.clone());
+		let mut data = json!({
+			"revision":revision,
+			"status":next,
+			"run_id":self.run.id,
+			"keys":[],
+			"through_seq":through_seq
+		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+		});
+		if let Some(reason) = reason {
+			data["reason"] = json!(reason);
+		}
+		data["key"] = json!(frozen.request_key());
+		frozen.attach(&mut data)?;
+		self.optional_command("run_message_terminal_transition", data)
+			.await
+	}
+	pub(crate) async fn transition_terminal_with_reason(
+		&self,
+		next: TaskStatus,
+		through_seq: i64,
+		reason: Option<&str>,
+	) -> Result<Task> {
+		let scope = self.tenancy().await?;
 		if self.local() {
+			let task = self.task().await?;
+			// A could_not the Agent declared before the Run failed is how its Task
+			// ends, with the Agent's reason (#1848).
+			let declared = self
+				.run
+				.causes
+				.terminal_cause
+				.as_ref()
+				.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+				.map(|cause| cause.detail.clone());
 			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
 			let could_not = declared
 				.clone()
@@ -1482,31 +1664,44 @@ impl Home {
 			output.apply_refusal_note();
 			return output.value;
 		}
-		let mut data = json!({
-			"revision":task.revision,
-			"status":next,
-			"run_id":self.run.id,
-			"keys":[],
-			"through_seq":through_seq
-		});
-		// Only the declared kind crosses the Node boundary (#1848).
-		let reason = reason.or_else(|| {
-			(next == TaskStatus::Failed && declared.is_some())
-				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
-		});
-		if let Some(reason) = reason {
-			data["reason"] = json!(reason);
-		}
 		let phase = match next {
 			TaskStatus::Completed => RunPhase::Completed,
 			TaskStatus::Failed => RunPhase::Failed,
 			_ => RunPhase::Cancelled,
 		};
+		let task = match self.task().await {
+			Ok(task) => task,
+			Err(error @ Error::ForbiddenBecause(_)) => {
+				let frozen = self
+					.federation
+					.store
+					.pool
+					.atomic(&scope, async |tx| {
+						terminal::frozen_in(tx, self.run.id, phase).await
+					})
+					.await?;
+				if let Some(frozen) = frozen {
+					match self
+						.send_frozen_terminal_transition(next, 0, through_seq, reason, &frozen)
+						.await
+					{
+						Ok(Some(task)) => return Ok(task),
+						Ok(None)
+						| Err(
+							Error::ForbiddenBecause(_)
+							| Error::Unauthorized
+							| Error::RemoteSemantic(_),
+						) => return Err(error),
+						Err(other) => return Err(other),
+					}
+				}
+				return Err(error);
+			}
+			Err(error) => return Err(error),
+		};
 		let frozen = self.freeze(phase, None).await?;
-		data["key"] = json!(frozen.request_key());
-		frozen.attach(&mut data)?;
 		if let Some(task) = self
-			.optional_command("run_message_terminal_transition", data)
+			.send_frozen_terminal_transition(next, task.revision, through_seq, reason, &frozen)
 			.await?
 		{
 			return Ok(task);
@@ -1561,7 +1756,7 @@ impl Home {
 		crate::apps::execution::models::Run::worker_context(&mut *tx).await?;
 		let frozen = terminal::freeze_in(
 			&mut *tx,
-			self.run.id,
+			&self.run,
 			phase,
 			&ending,
 			SettlementVersion::advertised(&capability),
@@ -1573,6 +1768,7 @@ impl Home {
 	pub(crate) async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		if let Some((_, root)) = self.receiving_card().await? {
 			let pool = self.federation.store.pool.clone();
@@ -1603,8 +1799,8 @@ impl Home {
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
 					pool.scoped_with(outside, &scope, async |tx| {
-						crate::apps::workspaces::repositories::goals::record(
-							&mut **tx, task_id, &verdict,
+						crate::apps::workspaces::repositories::goals::record_at(
+							&mut **tx, task_id, &verdict, revision,
 						)
 						.await
 					})
@@ -1616,11 +1812,11 @@ impl Home {
 			output.apply_refusal_note();
 			output.value
 		} else {
-			self.command("goal_verdict", json!({
-				"run_id": self.run.id,
-				"key": format!("{}:goal-verdict:{}:{}", self.run.id, verdict.response_epoch, crate::registry::digest(&json!(verdict.goal))),
-				"verdict": verdict
-			})).await
+			self.command(
+				"goal_verdict",
+				aidash_domain::identity::commands::goal_verdict(self.run.id, verdict, revision),
+			)
+			.await
 		}
 	}
 	pub async fn complete(
@@ -1712,34 +1908,53 @@ impl Home {
 			}
 			Ok(message)
 		} else {
-			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
-				self.receiver
-					.as_ref()
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?
-					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
-					.await?;
-				&[][..]
-			} else {
-				abandon
-			};
-			let through_seq = self.included_input_seq;
-			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
-			// Absent when empty, so an ordinary completion keeps its shape.
-			if !abandon.is_empty() {
-				data["abandon"] = json!(abandon);
-			}
 			let phase = if completion.failed() {
 				RunPhase::Failed
 			} else {
 				RunPhase::Completed
 			};
+			// Only the worker's frozen replay may lack a live receiver step.
+			if self.run.agent_id == aidash_domain::tool::conductor::ID && self.receiver.is_none() {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
 			let frozen = self.freeze(phase, Some(completion)).await?;
-			// A completion names its version even when the Home settles alone.
-			data["settlement_version"] = json!(frozen.version);
-			frozen.attach(&mut data)?;
-			self.command("run_message_complete", data).await
+			self.send_frozen_complete(key, completion, abandon, &frozen)
+				.await
+		}
+	}
+	pub(crate) async fn send_frozen_complete(
+		&self,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		abandon: &[Uuid],
+		frozen: &FrozenSettlement,
+	) -> Result<aidash_domain::deliverable::Completion> {
+		let receiving = self.run.agent_id == aidash_domain::tool::conductor::ID;
+		let through_seq = self.included_input_seq;
+		let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
+		// Absent when empty, so an ordinary completion keeps its shape.
+		if !receiving && !abandon.is_empty() {
+			data["abandon"] = json!(abandon);
+		}
+		// A completion names its version even when the Home settles alone.
+		data["settlement_version"] = json!(frozen.version);
+		frozen.attach(&mut data)?;
+		let deliver = self.command("run_message_complete", data);
+		if receiving {
+			crate::authorization::execution::WorkerAuthority::complete_receiving_card(
+				self.receiver.as_ref(),
+				&self.federation,
+				&self.run,
+				key,
+				completion,
+				abandon,
+				deliver,
+			)
+			.await
+		} else {
+			deliver.await
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
@@ -1920,34 +2135,7 @@ impl Home {
 					selection,
 				)
 				.await
-				.map_err(|error| match error {
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::PolicyAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("federation.execute".into()),
-						subject: None,
-						call: None,
-					})),
-					Error::RemoteExecutionRefused(
-						aidash_domain::federation::execution::Refusal::NodeUseAsk,
-					) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
-						tool: "task_delegate".into(),
-						check: aidash_domain::tool::RefusalCheck::RemoteAsk,
-						action: Some("node.use".into()),
-						subject: None,
-						call: None,
-					})),
-					Error::RemoteExecutionRefused(reason) => Error::Invalid(reason.to_string()),
-					error
-						if error.flattened_text().as_deref()
-							== Some("remote execution authority unavailable") =>
-					{
-						Error::Invalid("the target Node is unreachable".into())
-					}
-					other => other,
-				});
+				.map_err(|error| map_delegation_error(task_id, true, error));
 		}
 		if self.local() {
 			return Err(Error::ForbiddenBecause(
@@ -1969,7 +2157,9 @@ impl Home {
 		{
 			command["inherited_task_model"] = json!(model);
 		}
-		self.command("delegate", command).await
+		self.command("delegate", command)
+			.await
+			.map_err(|error| map_delegation_error(task_id, false, error))
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		if let Some((_, root)) = self.receiving_card().await? {
@@ -2220,5 +2410,78 @@ impl Home {
 		self.execution
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("delivery has no executable continuation".into()))
+	}
+}
+
+fn map_delegation_error(task_id: Uuid, local: bool, error: Error) -> Error {
+	match error {
+		Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::PolicyAsk) => {
+			Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+				tool: "task_delegate".into(),
+				check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+				action: Some("federation.execute".into()),
+				subject: None,
+				call: None,
+			}))
+		}
+		Error::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::NodeUseAsk,
+		) => Error::AuthorityRefused(Box::new(aidash_domain::tool::AuthorityRefusal {
+			tool: "task_delegate".into(),
+			check: aidash_domain::tool::RefusalCheck::RemoteAsk,
+			action: Some("node.use".into()),
+			subject: None,
+			call: None,
+		})),
+		// A refusal comes before the target Node admits anything; one after that
+		// arrives already typed.
+		Error::RemoteExecutionRefused(reason) => Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::TargetRefused(reason).refused(),
+		),
+		// On a local Home this can be a lost admission reply from the target Node,
+		// so it claims no outcome. On the onward command branch, target silence
+		// already arrives typed from the Home and this error means the Home itself
+		// answered with a server error, so keep it retryable under the same key.
+		error
+			if local
+				&& error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable") =>
+		{
+			Error::ToolRefused(
+				aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered {
+					task: task_id,
+				}
+				.refused(),
+			)
+		}
+		other => other,
+	}
+}
+
+#[cfg(test)]
+mod delegation_error_tests {
+	use super::*;
+
+	#[test]
+	fn onward_home_outage_stays_retryable_while_local_target_silence_is_uncertain() {
+		let task_id = Uuid::from_u128(0x42);
+		let unavailable = || {
+			Error::from(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Federation,
+				"call home",
+				"remote execution authority unavailable",
+			))
+		};
+		let local_mapped = map_delegation_error(task_id, true, unavailable());
+		assert!(
+			matches!(local_mapped, Error::ToolRefused(_)),
+			"{local_mapped:?}"
+		);
+
+		let onward_mapped = map_delegation_error(task_id, false, unavailable());
+		assert!(
+			!matches!(onward_mapped, Error::ToolRefused(_)),
+			"Home server error on onward command must stay retryable: {onward_mapped:?}"
+		);
 	}
 }

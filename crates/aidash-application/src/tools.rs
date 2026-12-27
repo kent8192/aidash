@@ -130,7 +130,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 }
 
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
-	let query = required(input, "query")?.to_lowercase();
+	let query = required(input, "query")?;
 	if query.is_empty() {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::JournalQueryEmpty.boxed(),
@@ -141,6 +141,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 			KnowledgeRefusal::JournalQueryTooLong.boxed(),
 		));
 	}
+	let query = query.to_lowercase();
 	let offset = input
 		.get("cursor")
 		.map(|v| {
@@ -573,6 +574,14 @@ pub struct Builtin {
 	pub description: &'static str,
 	pub schema: Value,
 }
+// Keep the declaration stable. Only the provider-facing guidance changes.
+pub(crate) const QUEUE_ENQUEUE_DESCRIPTION: &str = "Enqueue a wave of Task items in a Work Queue you feed. \
+	With final=false (default), you keep your work and continue immediately. \
+	With final=true, you hand off your work on admission and wait for a team notice. \
+	The manifest arrives separately when all items finish. Other notices can wake you sooner. \
+	The wave input is a display name. Use the receipt's host-assigned wave ID for queue_wave_read. \
+	Not available inside a Work Queue Item.";
+
 impl Builtin {
 	/// The immutable Registry declaration: its hand-written schema bytes never
 	/// change because the model now accepts null for an omitted option.
@@ -588,7 +597,9 @@ impl Builtin {
 		let mut parameters = self.schema.clone();
 		arguments::nullable_optional_properties(&mut parameters);
 		arguments::with_selector_rule(self.name, &mut parameters);
-		let description = if self.name == "work_return" {
+		let description = if self.name == "queue_enqueue" {
+			QUEUE_ENQUEUE_DESCRIPTION.into()
+		} else if self.name == "work_return" {
 			format!(
 				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
 				self.description
@@ -1260,8 +1271,8 @@ pub fn after_kept_step(
 		other => other,
 	}
 }
-/// The one refusal raised after an effect: a delegation whose later step failed once the target
-/// Node had acted. Its outcome is unknown, so it becomes a receipt rather than "nothing ran".
+/// The refusals a delegation raises once the target Node has acted, or may have. Their outcome
+/// is unknown, so they become a receipt rather than "nothing ran".
 fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value> {
 	let Err(Error::ToolRefused(refusal)) = result else {
 		return result;
@@ -1276,6 +1287,9 @@ fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value>
 			})
 			.receipt("uncertain"),
 		),
+		ReceiptRefusal::Coordination(coordination::Refusal::Task(
+			unanswered @ TaskRefusal::AdmissionUnanswered { .. },
+		)) => Ok(coordination::Refusal::Task(unanswered).receipt("uncertain")),
 		other => Err(Error::ToolRefused(Box::new(other))),
 	}
 }

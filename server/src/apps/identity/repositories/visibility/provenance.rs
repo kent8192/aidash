@@ -3,6 +3,7 @@ use super::{NativeReads, Reads};
 use crate::Result as NativeResult;
 use crate::apps::execution::generation::repositories::contracts::RequestAccess;
 use crate::apps::identity::models::AuthorizationPublication;
+use crate::apps::identity::services::catalog::{self, PinnedDefinitions};
 use aidash_application::{
 	Result,
 	ports::authorization::visibility::provenance::{
@@ -98,7 +99,7 @@ async fn load_journal_producers(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	sources: &[RecordedRead],
-) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Uuid>> {
+) -> NativeResult<std::collections::BTreeMap<(String, Uuid), Vec<Uuid>>> {
 	let mut map = std::collections::BTreeMap::new();
 	if sources.is_empty() {
 		return Ok(map);
@@ -111,18 +112,33 @@ async fn load_journal_producers(
 		.into_iter()
 		.collect();
 	for chunk in ids.chunks(CHUNK) {
+		// orm-query-exception: projects resource_kind/resource_id/producer_run_id/relay_runs over dyn TransactionExecutor.
 		let (sql, values) = Query::select()
-			.columns(["resource_kind", "resource_id", "producer_run_id"].map(Alias::new))
+			.columns(
+				[
+					"resource_kind",
+					"resource_id",
+					"producer_run_id",
+					"relay_runs",
+				]
+				.map(Alias::new),
+			)
 			.from(Alias::new(AuthorizationPublication::table_name()))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("resource_id").is_in(chunk.iter().copied().map(Expr::value)))
-			.and_where(Expr::col("producer_run_id").is_not_null())
 			.build(PostgresQueryBuilder);
 		for row in tx.fetch_all(&sql, convert_values(values)).await? {
 			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
 			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-			let producer: Uuid = row.get("producer_run_id").map_err(FrameworkError::from)?;
-			map.insert((kind, id), producer);
+			let producer: Option<Uuid> = match row.data.get("producer_run_id") {
+				Some(reinhardt::db::backends::QueryValue::Null) => None,
+				_ => Some(row.get("producer_run_id").map_err(FrameworkError::from)?),
+			};
+			let mut runs: Vec<Uuid> =
+				super::super::node_registrations::optional_json(&row, "relay_runs")?
+					.unwrap_or_default();
+			runs.extend(producer);
+			map.insert((kind, id), runs);
 		}
 	}
 	Ok(map)
@@ -225,11 +241,7 @@ async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Resu
 			let walk_producer = !revoked
 				&& ledger.inputs.get(&content) == Some(&aidash_domain::provenance::Walk::Producer);
 			let mut producers: Vec<Uuid> = if walk_producer {
-				producers_map
-					.get(&(kind, id))
-					.copied()
-					.into_iter()
-					.collect()
+				producers_map.get(&(kind, id)).cloned().unwrap_or_default()
 			} else {
 				Vec::new()
 			};
@@ -298,7 +310,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		{
 			return Ok(());
 		}
-		crate::apps::identity::services::catalog::read_recorded(self.access, reference)
+		catalog::read_recorded(self.access, reference, &self.pins)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.access
@@ -452,7 +464,8 @@ impl ReadProvenanceScope for Reads<'_> {
 					binding
 				}
 			};
-			if let Some(snapshot) = snapshot {
+			let mut deciders = Vec::new();
+			if let Some(snapshot) = &snapshot {
 				for definition in &snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
@@ -460,20 +473,7 @@ impl ReadProvenanceScope for Reads<'_> {
 					if aidash_domain::registry::bindings::sources::is_selection_decider(
 						&definition.definition,
 					) {
-						// Dormant metadata remains a live policy dependency, without
-						// manufacturing a completed approval-gated Registry read.
-						let current = crate::apps::identity::services::catalog::metadata(
-							this,
-							&definition.identity.local(),
-						)
-						.await?;
-						if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
-							!= definition.digest
-						{
-							return Err(crate::Error::Conflict(
-								"admitted definition changed".into(),
-							));
-						}
+						deciders.push((definition.identity.local(), definition.digest.as_str()));
 					} else {
 						entries.push((
 							definition.identity.id.clone(),
@@ -484,6 +484,16 @@ impl ReadProvenanceScope for Reads<'_> {
 			}
 			entries.sort();
 			entries.dedup();
+			self.pins = PinnedDefinitions::load(this, &entries, &deciders).await?;
+			for (reference, digest) in deciders {
+				// Dormant metadata remains a live policy dependency, without
+				// manufacturing a completed approval-gated Registry read.
+				let current = catalog::metadata_from(this, &reference, Some(&self.pins)).await?;
+				if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != digest
+				{
+					return Err(crate::Error::Conflict("admitted definition changed".into()));
+				}
+			}
 			Ok(entries
 				.into_iter()
 				.map(|(id, version)| EntityRef { id, version })
@@ -740,13 +750,21 @@ impl ReadProvenanceScope for NativeReads<'_> {
 	}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>> {
 		let include_run_only = self.access.checks_own_discovery(run);
-		crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
+		let entries = crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 			self.access.tx.as_mut(),
 			run,
 			include_run_only,
 		)
 		.await
-		.map_err(Into::into)
+		.map_err(aidash_application::Error::from)?;
+		let keys: Vec<_> = entries
+			.iter()
+			.map(|r| (r.id.clone(), r.version.clone()))
+			.collect();
+		self.pins = PinnedDefinitions::load(self.access, &keys, &[])
+			.await
+			.map_err(aidash_application::Error::from)?;
+		Ok(entries)
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
@@ -769,7 +787,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		{
 			return Ok(());
 		}
-		crate::apps::identity::services::catalog::read_recorded(self.access, reference)
+		catalog::read_recorded(self.access, reference, &self.pins)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.access

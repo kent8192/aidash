@@ -417,6 +417,18 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -465,6 +477,24 @@ impl ExecutionStore for RunStore {
 		)
 		.await
 		.map(|_| ())
+		.map_err(Into::into)
+	}
+	async fn save_local_goal_progress(
+		&self,
+		candidate: &Run,
+		token: Uuid,
+		revision: aidash_domain::goal::scope::GoalRevision,
+		prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		let save = super::store::RunSave::LocalGoal {
+			revision,
+			prompt: prompt.map(str::to_owned),
+		};
+		crate::database::contention::operation(
+			"save_local_goal_progress",
+			self.store.save_step(&self.scope, candidate, token, save),
+		)
+		.await
 		.map_err(Into::into)
 	}
 	async fn save_gated_wait(
@@ -1134,6 +1164,33 @@ impl ExecutionHome for NativeHome {
 		}
 		Ok(task)
 	}
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		if !self.0.local() {
+			let value: Value = self
+				.0
+				.command("task", serde_json::json!({"with_goal_revision": true}))
+				.await?;
+			return aidash_application::authorization::commands::effects::remote_judgment_target(
+				value,
+			);
+		}
+		let mut task = self.task().await?;
+		let (goal, revision) = if let Some(authority) = &self.0.authority {
+			authority.judgment_target(task.id).await?
+		} else {
+			let scope = self.0.tenancy().await?;
+			self.0
+				.federation
+				.store
+				.pool
+				.atomic(&scope, async |tx| {
+					crate::apps::workspaces::repositories::goals::judgment_target(tx, task.id).await
+				})
+				.await?
+		};
+		task.goal = goal;
+		Ok((task, revision))
+	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		Home::claim(&self.0, task, agent).await.map_err(Into::into)
 	}
@@ -1194,9 +1251,10 @@ impl ExecutionHome for NativeHome {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		self.0
-			.record_goal_verdict(verdict)
+			.record_goal_verdict(verdict, revision)
 			.await
 			.map_err(Into::into)
 	}
@@ -1389,6 +1447,22 @@ async fn run_recheck_once(
 
 #[async_trait]
 impl ExecutionAuthority for Authority<'_> {
+	async fn independent_page_origins(
+		&self,
+		run: &Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		use crate::authorization::execution::conductor::work_queues::judge;
+		let Some(local) = self.guard.local_authority() else {
+			return Ok(None);
+		};
+		let lease = local.lease();
+		let mut slot = lease.write().await;
+		match judge::independent_page_origins(slot.active_mut()?, self.federation, run).await {
+			Ok(pages) => Ok(pages),
+			Err(crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_)) => Ok(None),
+			Err(error) => Err(error.into()),
+		}
+	}
 	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
 		self.guard.share_lease().await
 	}
@@ -2010,7 +2084,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
-			.outside_versions(&self.run_store.scope, run.task_id)
+			.outside_versions(&self.run_store.scope, run)
 			.await?;
 		if run.is_local(self.federation.store.deployment.as_str()) {
 			let tenant =

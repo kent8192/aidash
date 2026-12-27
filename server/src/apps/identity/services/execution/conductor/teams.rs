@@ -83,7 +83,7 @@ pub(crate) struct Member {
 	pub(super) model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) role_prompt: Option<RolePrompt>,
-	/// The member returned its work and waits to be asked again. Cleared when
+	/// The member returned or passed on its work and waits again. Cleared when
 	/// it receives a notice. A settled team completes such members (ADR 0195).
 	#[serde(default)]
 	pub(super) returned: bool,
@@ -163,6 +163,14 @@ pub(crate) async fn prelock_root(
 	set_local(&mut **access.tx, "lock_timeout", previous).await
 }
 
+/// Holds the Tenant's policy before the first Card. A call under a worker's
+/// lease does not hold it yet, and a notice it delivers later checks the
+/// recipient's authority (ADR 0256).
+pub(super) async fn hold_policy(access: &mut Access) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	crate::authorization::Authorization::hold(access.tx.native_mut(), &tenant).await
+}
+
 /// Take the head of a Card, then those of its open Subnodes, and then their
 /// Thread rows (ADR 0256). The plan stops and restarts Subnodes after it
 /// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
@@ -180,6 +188,7 @@ pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> 
 	.scalar_all(&mut **access.tx)
 	.await?;
 	cards.push(card);
+	hold_policy(access).await?;
 	let cards = crate::database::lock_order::SortedIds::new(cards);
 	crate::apps::execution::models::CardHead::lock_all_ordered(
 		&mut **access.tx,
@@ -236,6 +245,7 @@ async fn root_available(
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
 		limit_root_lock(access, deadline).await?;
+		hold_policy(access).await?;
 		if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
@@ -1826,6 +1836,15 @@ async fn complete_member_tasks(
 		let Some(owner) = task.owner.clone() else {
 			continue;
 		};
+		// Once the Home refused, the original Run owns the retry after the
+		// person answers. Another settlement must not cancel that continuation.
+		if let Some(run) = run
+			&& crate::store::Store::member_review(&mut **tx, run)
+				.await?
+				.is_some()
+		{
+			continue;
+		}
 		let key = format!("team-settled:{id}");
 		let completion = aidash_domain::deliverable::Completion::new(
 			id,
@@ -1857,6 +1876,13 @@ async fn complete_member_tasks(
 			}
 			tx.rollback_to_savepoint(savepoint).await?;
 			tx.release_savepoint(savepoint).await?;
+			if matches!(error, Error::UnresolvedChildren)
+				&& let Some(run) = run
+			{
+				// The failed completion (including its Fold) is gone. Record
+				// the refusal in the outer Card transaction before releasing it.
+				Box::pin(store.request_member_review(tx, id, run)).await?;
+			}
 			continue;
 		}
 		tx.release_savepoint(savepoint).await?;
@@ -2179,7 +2205,7 @@ async fn deliver_queue_part(
 				sender: "system",
 				content: &content,
 				key: Some(&key),
-				publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
+				publisher: Publisher::notice(&texts, producer),
 				cause: state.cause(),
 			},
 			aidash_domain::provenance::Audience::Thread(thread),
@@ -2448,10 +2474,17 @@ async fn deliver_local_part(
 		append_exchange_summary(&mut content, files, &key);
 	}
 
+	// A normal Pass can release a queue manifest that waited at a join.
+	// The final sender alone cannot own those earlier authors' words.
 	let publisher = match origin {
-		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Publisher::Run(run),
+		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => {
+			match Publisher::notice(&notice.messages, Some(run)) {
+				combined @ Publisher::Combined(_) => combined,
+				_ => Publisher::Run(run),
+			}
+		}
 		NoticeOrigin::Requester(_) => Publisher::Person,
-		NoticeOrigin::System => Publisher::System,
+		NoticeOrigin::System => Publisher::notice(&notice.messages, None),
 	};
 	let audience = id
 		.map(aidash_domain::provenance::Audience::Run)
@@ -2795,9 +2828,16 @@ async fn stage_and_archive_exchange(
 	} else {
 		format!("team-result:{key}")
 	};
-	let audience =
+	// An exchange's source is the sender's archive copy. The link post and
+	// addressed notices deliver the reply. Publishing the source to the whole
+	// Subnode also puts it in unrelated participants' Thread previews.
+	let audience = if exchange_id.is_some() && input.get("result").is_none() {
+		aidash_domain::provenance::Audience::Run(run.id)
+	} else {
+		// A named Task Plan result uses this very message as its confirmed version.
 		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
-			.await?;
+			.await?
+	};
 	let message = Message::publish_message(
 		&mut **access.tx,
 		crate::apps::workspaces::models::NewMessage {
@@ -2865,6 +2905,23 @@ pub(super) async fn post_to_thread(
 	Ok((message, inserted))
 }
 
+/// Publishing the source message and scheduling its Drive copy take a shared
+/// Subnode lock. Pending item delivery then needs the creator Run and the same
+/// Subnode for update. Take that pair first, since even NOWAIT cannot upgrade
+/// a shared lock in this transaction (ADR 0256).
+async fn prelock_item_publication(access: &mut Access, state: &Saved) -> Result<()> {
+	let subnode = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	crate::apps::identity::repositories::subnodes::lock_for_queue(
+		&mut **access.tx,
+		&access.identity.tenant,
+		subnode,
+	)
+	.await?;
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn participate_external_item_reply(
 	access: &mut Access,
@@ -2926,6 +2983,7 @@ async fn participate_external_item_reply(
 		.executor_subject(f.config.deployment.as_str());
 
 	if file_exchange.is_some() || named_result.is_some() {
+		prelock_item_publication(access, state).await?;
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
 				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
@@ -3551,6 +3609,9 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if in_queue_item {
+		if file_exchange.is_some() {
+			prelock_item_publication(access, &state).await?;
+		}
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
 			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -4496,12 +4557,15 @@ async fn participate_inner(
 		.is_some_and(|member| member.task == run.task_id);
 	let more_requests = !state.runtime.work.held_requests(&who).is_empty()
 		|| work_queues::holds_external_item_request(&state.runtime, &who);
+	// Passing the last piece parks this member even when the Pass sent
+	// nothing back to the Conductor. Only the team settling ends its Task.
+	if returned_work || op == "pass" {
+		let idle = !more_requests && (op != "pass" || !state.runtime.work.unfinished(&who));
+		update_member_returned(&mut state, &who, run.task_id, idle);
+	}
 	let mut team_settled = false;
 	if op == "work_return" || returned_work || (caller_is_draining && op == "pass") {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if returned_work {
-			update_member_returned(&mut state, &who, run.task_id, !more_requests);
-		}
 		if !continue_work && !more_requests {
 			complete_draining_members_except(
 				&f.store,

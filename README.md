@@ -385,11 +385,13 @@ than the whole byte cap fails at once.
 
 ## Tools and coordination
 
-Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.
+Every newly registered Agent retains `thread_read`, `human_request` and `task_outcome` (historical pinned Agent definitions keep their recorded bindings). The other Built-in tools are included by default and can be removed through `remove_default`. Coordinators that delegate subtasks across Nodes or Subnodes retain `task_create`, `task_delegate` and `agent_discover`. A completed Task reports its answer as a Thread Completion Message (with Goal judgment and Deliverables where configured). A coordinator must wait for its subtasks and synthesize their results. Unresolved children require an explicit, audited abandonment before the parent can finish.
 
-Independent reads in one model response can run concurrently when both the Agent's `tool_parallelism` and the process's `AIDASH_TOOL_PARALLELISM` exceed one. See [parallel read batches](docs/features/parallel-read-batches.md).
+To run eligible independent reads from one model response concurrently, set `AIDASH_TOOL_PARALLELISM` to 2–4 on each server or worker process that executes Runs. The default is 1. Existing Agents need no changes. See [parallel read batches](docs/features/parallel-read-batches.md).
 
 A Task can have a Goal that a separate model judges against the working Agent’s transcript. Its final answer and Deliverable appear in a Completion Message. See [Task Goals and Completion Messages](docs/features/goals.md).
+
+`POST /api/threads/{id}/tasks` returns HTTP 400 if the proposed parent and dependency edges would form a cycle. The Thread keeps its previous Tasks and dependencies. Change the parent or dependencies before resubmitting.
 
 Tools are immutable Registry descriptors with provider-owned behavior and a JSON Schema for arguments. For an HTTP integration, register this configuration on its exact Node:
 
@@ -414,7 +416,6 @@ Bind its exact registered identity in the Agent configuration:
 
 ```json
 {
-  "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
   "instructions": "Research and publish findings.",
   "bindings": [
@@ -433,7 +434,7 @@ Bind its exact registered identity in the Agent configuration:
 }
 ```
 
-The alias stays stable across versions. Run admission saves the complete dependency closure; subsequent steps use that snapshot while rechecking current resource authority. Memory and reference context require explicit Memory or Source bindings. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
+The alias stays stable across versions. Run admission saves the complete dependency closure. Subsequent steps use that snapshot while rechecking current resource authority. Agents require no Memory-provider Registry binding; Built-in Memory tools are injected automatically under `deferred@1` exposure when installed and enabled (the minimal configuration above omits `exposure`, which uses immediate exposure and does not inject Built-in Memory defaults), and Agents can bind Sources for reference context. Sandboxed tools, including shell and Python, are built-ins that each Tenant approves before use, and the Deployment offers them only when it runs their provider. See the [Registry capability contract](docs/operations/registry-capabilities.md) for approval, lifecycle operations and the drained upgrade procedure.
 
 MCP and Agent integrations use `integration.mcp@1` and `integration.agent@1` with their configuration under `transport`. An Agent integration creates and delegates a child of the invoking task. HTTP tools propagate `Idempotency-Key`, but HTTP/MCP behavior remains `Unsafe` without a verified provider contract: an uncertain effect pauses for reconciliation and is never automatically repeated. Transport replay labels do not weaken that rule. Native echo and native HTTP fetching are unsupported for ordinary new registrations.
 

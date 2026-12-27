@@ -147,6 +147,15 @@ Responses forbid caching. In the dashboard, a subject who selects that Mapping s
 
 Approvals, rejections, Mapping disables, group changes, policy replacements (`policy.update`), leaving, Tenant creation, deletion and restore, label changes and Invitation issue, revocation and redemption are appended to `dashboard_administration_history`. Each row records the action, the External Identity it concerns (if any), request, Mapping, Tenant, subject and Invitation, the actor kind (`deployment_administrator`, `tenant_administrator` or `identity`), the acting External Identity (absent for the Deployment Administrator bearer token) and the Mapping it acted through. Rows are never updated.
 
+### Replacing a Tenant's policy
+
+Before posting a replacement to `/api/authorization/{tenant}`, read the current
+bundle and merge your changes into it. The write replaces the whole bundle.
+Keep entries your integration does not manage, including the Initial Policy's
+`administrators` and `members` groups and the policies that grant them access.
+Removing a group prevents registration approvals from adding people to it.
+Restore the group and its grants before retrying the approval.
+
 ### Tenant Instructions and Node Instructions
 
 `GET|PUT /api/tenants/{tenant}/instructions` and `GET|PUT /api/tenants/{tenant}/nodes/{node}/instructions` read and write the standing directions for every Agent of a Tenant and of one Node (#1010). Every member reads them in a browser session; reading a Node's needs `node.read` on that Node, as listing it does. Writing needs `tenant.instructions.update` or `node.administer` on that Node, and a browser session: a Subject Credential is refused even when its subject is a Tenant Administrator, so an Agent's chain never changes them. The body is `{"text": "...", "expected_revision": n}`; a stale revision answers 409, and a text over 16,384 bytes or containing NUL answers 400. A Run pins both texts of the Node that executes it when it is claimed or admitted from another Node, so editing them never changes a Run already under way. They reach the model between the Harness Contract and the Agent's own instructions; only the `structured@4` Harness Contract states how they rank.
@@ -222,6 +231,18 @@ Node records have `state` (`live`, `deleted`, `deleting` or `purged`), an option
 `deletion` record including `deleted_at`, `deleted_by_kind` and `purge_after`, and
 `storage_retained_until_purge`. That boolean flags the retention lifecycle before
 physical purge; it is not a byte measurement or a price.
+
+Management lists and lifecycle responses report `retained_storage_bytes`.
+The ordinary selector returns `null` for this field. The total counts logical
+files, so separate files can share a blob and each contribute its size.
+Each retained Drive file version counts once, including history and trash.
+Moving a Drive during the deletion grace period transfers its bytes to the
+receiving Node, even if the original Node is later restored.
+
+A confirmed `move` on `POST /api/nodes/{node}/drive` requires `node.administer`
+on both Nodes. A live source, a nonempty destination, or a concurrent Drive
+change returns 409. If a concurrent lifecycle change holds the deletion row,
+the move rolls back and returns 503. Retry the request after the change finishes.
 
 `POST /api/tenants/{tenant}/nodes` with `{"label":…}` creates a Node under
 `node.create`, answers 201, and answers 403 `node_limit_reached` when the live
@@ -734,6 +755,15 @@ The dashboard uses an OIDC session, such as a direct Google one, and a selected 
 | Abandon a failed, blocked or cancelled task, or an open task nobody has started | `thread.read`, `task.read` and `task.abandon`                                                                                        |
 
 An open task nobody has started is an Unassigned Task: no Run of it is under way, no other Node has confirmed it started it, and no generated specialist awaits approval for it (#772). A person with `task.abandon` may abandon one with a reason, like a failed task, unless a Run is under way. A finishing Run abandons the Unassigned Tasks its own Runs created, in the transaction that completes it, after it has been told once and still gives a final answer. It needs `task.abandon` on each Task, checked before the completion like `task.complete`; a refusal is an ordinary Authority Pause. On a Run on another Node, the Home checks `task.abandon` for the caller's chain and only abandons Tasks that execution created.
+
+The Home checks all children when it commits a parent Task's completion. A
+Run can see only children it wrote or received as Run Inputs and may still
+read. If the Home refuses completion for unresolved children, the Run checks
+its own view again. When that view would still allow completion, the Run
+holds the answer and asks a person to review outstanding work. The request
+contains no child names, IDs, counts or statuses. A person can resolve the
+work and answer the request, or cancel the parent. A lost completion reply
+still requires replay with the original settlement.
 
 Conversation admission atomically creates thread ownership, selects or creates its Scratch Space, and creates the conversation, initial message, task, local delegation and execution grant. It requires `node.use` and Scratch Space membership; creating a named Scratch Space separately also requires `scratch.create`; automatically created dedicated spaces do not. A late policy denial rolls back all these changes while retaining its authorization decisions. Conversation and message authors come from the authenticated subject. The returned task reflects its committed claim. Cluster approvals are rechecked at every worker boundary, even when the agent configuration does not repeat the conversation's cluster reference.
 

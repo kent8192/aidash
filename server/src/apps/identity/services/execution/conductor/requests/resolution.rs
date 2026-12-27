@@ -21,6 +21,20 @@ use aidash_domain::{
 	topology::migration::Mode,
 };
 
+/// A call here may name several Conductor Requests, so the refusal of an unknown
+/// one repeats it.
+fn named_refusal(reason: LedgerRefusal) -> Error {
+	match reason {
+		LedgerRefusal::UnknownRequest(_) => Error::ToolRefused(
+			RequestRefusal::Ledger {
+				words: reason.to_string(),
+			}
+			.refused(),
+		),
+		reason => refusal(reason),
+	}
+}
+
 /// The refusal for a Conductor bound to a tool set without Conductor Requests.
 const UNSUPPORTED: &str = "This Conductor's tools have no Conductor Requests: resolves, dispositions and request_reply need the request_reply tool set.";
 
@@ -187,7 +201,7 @@ pub(crate) async fn request_reply(
 		.await?
 		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 	let existing = entry(&ledger.ledger, request)
-		.ok_or_else(|| Error::NotFound(format!("Conductor Request {request} on this Card")))?;
+		.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(request)))?;
 	if !existing.is_open() {
 		return Err(refusal(LedgerRefusal::AlreadyResolved(request)));
 	}
@@ -249,16 +263,11 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
-	/// Read `request`, `resolves` and (for `topology_apply`) `dispositions`
-	/// and check them against the Card's ledger with nothing written. The
-	/// Card's head stays held for the rest of the transaction. `None` for a
-	/// Conductor whose tools have no Conductor Requests.
-	pub(crate) async fn prepare(
-		access: &mut Access,
+	fn parse_and_check_inputs(
 		run: &Run,
 		input: &Value,
 		dispositions_allowed: bool,
-	) -> Result<Option<Self>> {
+	) -> Result<Option<Vec<ConductorRequestId>>> {
 		let resolves_given = !input["resolves"].is_null();
 		let dispositions_given = !input["dispositions"].is_null();
 		if !binds_requests(run) {
@@ -281,9 +290,18 @@ impl Resolution {
 		if resolves_given && resolves.is_empty() {
 			return Err(Error::ToolRefused(CallRefusal::ResolvesNotChange.refused()));
 		}
-		let ledger = lock(&mut **access.tx, run.thread_id)
-			.await?
-			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		Ok(Some(resolves))
+	}
+
+	async fn prepare_with_ledger(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		ledger: &CardLedger,
+		resolves: &[ConductorRequestId],
+	) -> Result<Self> {
+		let resolves_given = !input["resolves"].is_null();
+		let dispositions_given = !input["dispositions"].is_null();
 		let mut request_is_id = false;
 		let mut requested = false;
 		if let Some(text) = input["request"].as_str() {
@@ -296,9 +314,8 @@ impl Resolution {
 			};
 			if let Some(id) = named {
 				request_is_id = true;
-				let found = entry(&ledger.ledger, id).ok_or_else(|| {
-					Error::NotFound(format!("Conductor Request {id} on this Card"))
-				})?;
+				let found = entry(&ledger.ledger, id)
+					.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(id)))?;
 				if found.kind() != ConductorRequestKind::TopologyRequest {
 					return Err(Error::ToolRefused(
 						RequestRefusal::NotAnApproval {
@@ -357,7 +374,7 @@ impl Resolution {
 			by_change,
 			migrate,
 			justifies,
-		} = group(&ledger.ledger, &resolves, &dispositions)?;
+		} = group(&ledger.ledger, resolves, &dispositions)?;
 		let resolution = Self {
 			card: ledger.card(),
 			by_change,
@@ -376,7 +393,53 @@ impl Resolution {
 				RequestRefusal::ItemMoveNotApproved.refused(),
 			));
 		}
-		Ok(Some(resolution))
+		Ok(resolution)
+	}
+
+	/// Read `request`, `resolves` and (for `topology_apply`) `dispositions`
+	/// and check them against the Card's ledger with nothing written. The
+	/// Card's head stays held for the rest of the transaction. `None` for a
+	/// Conductor whose tools have no Conductor Requests.
+	pub(crate) async fn prepare(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		dispositions_allowed: bool,
+	) -> Result<Option<Self>> {
+		let Some(resolves) = Self::parse_and_check_inputs(run, input, dispositions_allowed)? else {
+			return Ok(None);
+		};
+		let ledger = lock(&mut **access.tx, run.thread_id)
+			.await?
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		Self::prepare_with_ledger(access, run, input, &ledger, &resolves)
+			.await
+			.map(Some)
+	}
+
+	/// Read-only preflight equivalent of [`Self::prepare`] without acquiring
+	/// the Card head lock, used before external storage prefetch so ineligible
+	/// calls never trigger storage requests or errors. Commit rechecks via
+	/// [`Self::prepare`].
+	pub(crate) async fn prepare_read_only(
+		access: &mut Access,
+		run: &Run,
+		input: &Value,
+		dispositions_allowed: bool,
+	) -> Result<Option<Self>> {
+		let Some(resolves) = Self::parse_and_check_inputs(run, input, dispositions_allowed)? else {
+			return Ok(None);
+		};
+		let ledger = read(&mut **access.tx, run.thread_id).await?;
+		Self::prepare_with_ledger(access, run, input, &ledger, &resolves)
+			.await
+			.map(Some)
+	}
+
+	/// Validated active `(subnode, scope, request_ids)` targets selected for
+	/// `migrate_item`.
+	pub(crate) fn migrate_scopes(&self) -> &[(Uuid, ItemScope, Vec<ConductorRequestId>)] {
+		&self.migrate
 	}
 
 	/// Refuse duplicate, foreign, already resolved and Proposal-linked IDs as
@@ -400,14 +463,13 @@ impl Resolution {
 					resolves: self.by_change.clone(),
 					change: "dry run".into(),
 				})
-				.map_err(refusal)?
+				.map_err(named_refusal)?
 				.0;
 		}
 		for (subnode, scope, ids) in &self.migrate {
 			for id in ids {
-				let request = entry(&next, *id).ok_or(Error::NotFound(format!(
-					"Conductor Request {id} on this Card"
-				)))?;
+				let request = entry(&next, *id)
+					.ok_or_else(|| named_refusal(LedgerRefusal::UnknownRequest(*id)))?;
 				if request.proposal().is_some() {
 					return Err(refusal(LedgerRefusal::ProposalLinked(*id)));
 				}
@@ -443,7 +505,7 @@ impl Resolution {
 					successor_attempt: scope.attempt + 1,
 					migration: "dry run".into(),
 				})
-				.map_err(refusal)?
+				.map_err(named_refusal)?
 				.0;
 		}
 		Ok(())
@@ -466,13 +528,15 @@ impl Resolution {
 
 	/// Commit what the applied change resolves and report it. `change` names
 	/// the change for the requesters; `migration` names an item Migration.
-	pub(crate) async fn commit(
+	#[allow(clippy::too_many_arguments)]
+	pub(in super::super) async fn commit(
 		self,
 		access: &mut Access,
 		f: &Federation,
 		run: &Run,
 		change: &str,
 		migration: &str,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 	) -> Result<Value> {
 		// The Card's head is still held; the change itself may have moved
@@ -509,6 +573,7 @@ impl Resolution {
 					migration,
 					key,
 				},
+				recovery_files,
 			)
 			.await?;
 			migrated.push(json!({
@@ -534,12 +599,14 @@ impl Resolution {
 
 	/// Commit the resolution after `topology_apply` applied revision
 	/// `revision`, and record what it resolved in the call's receipt.
-	pub(crate) async fn finish_topology_apply(
+	#[allow(clippy::too_many_arguments)]
+	pub(in super::super) async fn finish_topology_apply(
 		self,
 		access: &mut Access,
 		f: &Federation,
 		run: &Run,
 		input: &Value,
+		recovery_files: &super::super::work_queues::judge::storage::FetchedFiles,
 		key: &str,
 		mut output: Value,
 	) -> Result<Value> {
@@ -557,7 +624,7 @@ impl Resolution {
 			.map(str::to_owned)
 			.unwrap_or_else(|| format!("topology-revision-{revision}"));
 		let report = self
-			.commit(access, f, run, &change, &migration, key)
+			.commit(access, f, run, &change, &migration, recovery_files, key)
 			.await?;
 		if let (Some(fields), Value::Object(report)) = (output.as_object_mut(), report) {
 			fields.extend(report);
@@ -722,6 +789,27 @@ mod tests {
 				)],
 				justifies: true,
 			}
+		);
+	}
+
+	#[test]
+	fn an_unknown_request_among_several_is_named_in_the_refusal() {
+		let mut known = ledger();
+		let first = item_request(&mut known, "a", "page-1", 1);
+		let unknown = item_request(&mut ledger(), "z", "page-1", 1);
+		let resolution = Resolution {
+			card: CARD,
+			by_change: vec![first, unknown],
+			migrate: Vec::new(),
+			justifies: true,
+			request_is_id: false,
+		};
+
+		let refused = resolution.dry_run(&known).unwrap_err();
+
+		assert!(
+			matches!(&refused, Error::ToolRefused(refusal) if refusal.words().contains(&unknown.to_string())),
+			"{refused:?}"
 		);
 	}
 

@@ -929,11 +929,11 @@ async fn holder_may_decline<R: HomeRepository>(
 /// outcome (`tools::after_remote_effect`), where pausing would resume into a second admission; the
 /// management endpoint keeps `Forbidden`. It is the one `ToolRefused` raised after an effect, so
 /// every tool that delegates must pass it through that function.
-fn after_effect(by_tool: bool, what: &str) -> Error {
+fn after_effect(by_tool: bool, task: Uuid, what: &str) -> Error {
 	if by_tool {
 		Error::ToolRefused(
 			TaskRefusal::DelegationUnrecorded {
-				task: None,
+				task: Some(task),
 				words: what.into(),
 			}
 			.refused(),
@@ -951,21 +951,21 @@ const UNRECORDED: &str =
 /// a second admission. An ask stays an Authority Pause, as ADR 0109 decided for another Node.
 /// Everything else keeps its meaning: a `Conflict` is an internal fault that still fails the Run,
 /// and a pending transaction or a database error has its own retry path.
-fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
+fn refused_after_effect(by_tool: bool, task: Uuid, what: &str, error: Error) -> Error {
 	if !by_tool {
 		return error;
 	}
 	match error {
 		Error::RemoteExecutionRefused(Refusal::PolicyAsk | Refusal::NodeUseAsk) => error,
 		Error::RemoteExecutionRefused(reason) => {
-			after_effect(by_tool, &format!("{what}: {reason}"))
+			after_effect(by_tool, task, &format!("{what}: {reason}"))
 		}
 		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
 		| Error::Internal(_)
-		| Error::Unavailable(_) => after_effect(by_tool, what),
+		| Error::Unavailable(_) => after_effect(by_tool, task, what),
 		error => error,
 	}
 }
@@ -991,16 +991,27 @@ async fn activate_as<R: HomeRepository>(
 			"/scoped/execution/admissions",
 			&json!({"grant_id":id}),
 		)
-		.await?;
+		.await
+		.map_err(|error| {
+			if by_tool
+				&& error.flattened_text().as_deref()
+					== Some("remote execution authority unavailable")
+			{
+				Error::ToolRefused(TaskRefusal::AdmissionUnanswered { task }.refused())
+			} else {
+				error
+			}
+		})?;
 	// From here on the target Node has acted, so the tool hears a refusal of any later step as a
 	// partial effect.
 	let source = repository
 		.node_address(grant.thread_id)
 		.await
-		.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
+		.map_err(|error| refused_after_effect(by_tool, task, UNRECORDED, error))?;
 	if admission.grant_id != id || admission.source_node != source || admission.task_id != task {
 		return Err(after_effect(
 			by_tool,
+			task,
 			"the target Node admitted the task, but its admission did not match this request",
 		));
 	}
@@ -1020,7 +1031,7 @@ async fn activate_as<R: HomeRepository>(
 		})
 	})
 	.await
-	.map_err(|error| refused_after_effect(by_tool, UNRECORDED, error))?;
+	.map_err(|error| refused_after_effect(by_tool, task, UNRECORDED, error))?;
 	let activation: Activation = repository
 		.request(
 			grant.thread_id,
@@ -1030,11 +1041,13 @@ async fn activate_as<R: HomeRepository>(
 		)
 		.await
 		.map_err(|error| {
-			refused_after_effect(
-				by_tool,
-				"the target Node admitted the task, but did not activate it",
-				error,
-			)
+			let what = match &error {
+				Error::Upstream(_) | Error::Internal(_) | Error::Unavailable(_) => {
+					"the target Node admitted the task, and this Node could not confirm whether it activated it"
+				}
+				_ => "the target Node admitted the task, but did not activate it",
+			};
+			refused_after_effect(by_tool, task, what, error)
 		})?;
 	if activation.run_id != admission_id
 		|| activation.admission_id != admission_id
@@ -1042,6 +1055,7 @@ async fn activate_as<R: HomeRepository>(
 	{
 		return Err(after_effect(
 			by_tool,
+			task,
 			"the target Node activated the task, but its activation did not match this request",
 		));
 	}
@@ -1096,50 +1110,94 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	by_tool: bool,
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<Delegation> {
+	let selection = selection
+		.cloned()
+		.map(crate::ports::authorization::commands::effects::TaskModelSelection::Explicit);
+	delegate_with_selection(repository, task, node, agent, by_tool, selection.as_ref()).await
+}
+
+pub async fn delegate_with_selection<R: HomeRepository>(
+	repository: &R,
+	task: Uuid,
+	node: &str,
+	agent: &EntityRef,
+	by_tool: bool,
+	selection: Option<&crate::ports::authorization::commands::effects::TaskModelSelection>,
+) -> Result<Delegation> {
+	use crate::ports::authorization::commands::effects::TaskModelSelection;
 	subject(repository)?;
-	let node_owned = node.to_owned();
-	let agent_owned = agent.clone();
-	let selection_owned = selection.cloned();
-	let prior = with_scope(repository, move |scope| {
-		Box::pin(async move {
-			// For the model, a missing task and one the Run may not see read the same.
-			let task = scope.task_read(task).await.map_err(|error| match error {
-				Error::ForbiddenBecause(_) if by_tool => super::worker_tasks::task_not_visible(),
-				error => error,
-			})?;
-			let resource = scope.task_resource(&task).await?;
-			scope.require(&resource, "task.delegate").await?;
-			let grants = scope.delegation_grants(&task, &node_owned).await?;
-			Ok(grants
-				.into_iter()
-				.find(|g| {
-					g.inspection["agent"]["id"] == agent_owned.id
-						&& g.inspection["agent"]["version"] == agent_owned.version
-						// Inspection attests the selection even when a fixed-model
-						// Agent's binding snapshot does not consume a Task Model.
-						&& selection_owned
-							.as_ref()
-							.is_none_or(|m| g.inspection["task_model"] == json!(m))
-				})
-				.map(|g| g.id))
+	let inherited = selection.is_some_and(TaskModelSelection::is_inherited);
+	let mut id = Uuid::nil();
+	for attempt in 0..2 {
+		let node_owned = node.to_owned();
+		let agent_owned = agent.clone();
+		let selection_owned = selection.cloned();
+		let (prior, prepare_model) = with_scope(repository, move |scope| {
+			Box::pin(async move {
+				// For the model, a missing task and one the Run may not see read the same.
+				let task = scope.task_read(task).await.map_err(|error| match error {
+					Error::ForbiddenBecause(_) if by_tool => {
+						super::worker_tasks::task_not_visible()
+					}
+					error => error,
+				})?;
+				let resource = scope.task_resource(&task).await?;
+				scope.require(&resource, "task.delegate").await?;
+				let expected_model = match selection_owned.as_ref() {
+					Some(selected) => Some(selected.resolve(task.task_model.as_ref()).clone()),
+					None => task.task_model.clone(),
+				};
+				let prepare_model = match selection_owned {
+					Some(TaskModelSelection::Explicit(model)) => Some(model),
+					Some(TaskModelSelection::Inherited(model)) => {
+						task.task_model.is_none().then_some(model)
+					}
+					None => None,
+				};
+				let grants = scope.delegation_grants(&task, &node_owned).await?;
+				let prior = grants
+					.into_iter()
+					.find(|g| {
+						g.inspection["agent"]["id"] == agent_owned.id
+							&& g.inspection["agent"]["version"] == agent_owned.version
+							// Inspection attests the selection even when a fixed-model
+							// Agent's binding snapshot does not consume a Task Model.
+							&& expected_model
+								.as_ref()
+								.is_none_or(|m| g.inspection["task_model"] == json!(m))
+					})
+					.map(|g| g.id);
+				Ok((prior, prepare_model))
+			})
 		})
-	})
-	.await?;
-	let id = prior.unwrap_or_else(Uuid::new_v4);
-	if prior.is_none() {
-		repository
-			.prepare(
-				task,
-				PrepareInput {
-					task_model: selection.cloned(),
-					id,
-					node_id: node.into(),
-					agent: agent.clone(),
-					ttl_seconds: 3600,
-					semantic: Request::Disabled {},
-				},
-			)
-			.await?;
+		.await?;
+		id = prior.unwrap_or_else(Uuid::new_v4);
+		if prior.is_some() {
+			break;
+		}
+		let input = PrepareInput {
+			task_model: prepare_model,
+			id,
+			node_id: node.into(),
+			agent: agent.clone(),
+			ttl_seconds: 3600,
+			semantic: Request::Disabled {},
+		};
+		let prepared = if inherited {
+			repository.prepare_inherited(task, input).await
+		} else {
+			repository.prepare(task, input).await
+		};
+		match prepared {
+			Ok(_) => break,
+			Err(Error::Conflict(ref message))
+				if inherited
+					&& attempt == 0 && message == "task changed during grant preparation" =>
+			{
+				continue;
+			}
+			Err(error) => return Err(error),
+		}
 	}
 	activate_as(repository, task, id, by_tool).await?;
 	Ok(Delegation {

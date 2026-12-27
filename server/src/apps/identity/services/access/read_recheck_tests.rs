@@ -210,7 +210,8 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	.unwrap()
 	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let home = aidash_domain::nodes::NodeAddress::derived(DEPLOYMENT, "acme");
+	let node = home.node.to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
 	sqlx::query(
 		"INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',clock_timestamp())",
@@ -367,7 +368,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 					Expr::value(task),
 					Expr::value(thread),
 					Expr::value(node.as_str()),
-					Expr::value(DEPLOYMENT),
+					Expr::value(home.to_string()),
 					Expr::value("fixture"),
 					Expr::value("1.0.0"),
 					Expr::value("COMPLETED"),
@@ -452,6 +453,192 @@ async fn a_repeated_recheck_writes_nothing_and_takes_no_audit_lock(
 	repeat.expect("no audit lock is needed").unwrap();
 	held.rollback().await.unwrap();
 	assert_eq!(fixture.rows("coalesced").await, written);
+}
+
+async fn insert_fixture_model(fixture: &Fixture) {
+	let model = json!({
+		"id":"model", "version":"1.0.0", "kind":"model",
+		"name":{"en":"Model"}, "description":{"en":"Fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
+		.bind(model)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+}
+
+/// An unreadable Run or a busy Journal must remain retryable. Once the
+/// authorized lookup proves there is no binding, no extraction can start.
+#[rstest]
+#[tokio::test]
+async fn closing_extraction_releases_only_an_ineligible_pending_journal(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::engine_jobs::closing;
+	let fx = fixture(database.await, 0).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let settle = async |expire_before_commit: bool| {
+		let mut access = fx.access().await;
+		access.worker();
+		access.use_node(node.clone()).await.unwrap();
+		closing::settle_unbound_run(&fx.store, access, fx.run, &node, expire_before_commit).await
+	};
+	let journal = async || {
+		sqlx::query_as::<_, (String, String, bool)>(
+			"SELECT journal_state, extraction_outcome, EXISTS (
+			    SELECT 1 FROM memory_engine_jobs
+			    WHERE input->>'kind'='closing_run' AND input->>'run'=j.run_id::text
+			 ) FROM run_context_journals j WHERE run_id=$1",
+		)
+		.bind(fx.run)
+		.fetch_one(fx.driver())
+		.await
+		.unwrap()
+	};
+	let expected = |outcome: &str| ("Closed".to_owned(), outcome.to_owned(), false);
+	assert_eq!(journal().await, expected("pending"));
+	fx.set_policy(1, Some(("reader", "message.read"))).await;
+	let (refused, started) = settle(false).await;
+	assert!(
+		matches!(
+			refused,
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
+		),
+		"{refused:?}"
+	);
+	assert!(!started, "authorization must precede the write deadline");
+	assert_eq!(journal().await, expected("pending"));
+	fx.set_policy(2, None).await;
+
+	let mut held = fx
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		held.as_mut(),
+		fx.run,
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await
+	.unwrap();
+	let (contended, started) = tokio::time::timeout(Duration::from_secs(5), settle(false))
+		.await
+		.expect("a busy Journal must not hold the worker");
+	held.rollback().await.unwrap();
+	assert!(
+		started,
+		"Journal contention must be inside the write deadline"
+	);
+	let busy = contended.unwrap_err();
+	assert!(
+		busy.is_transient_database() || matches!(busy, crate::Error::SweepBusy(_)),
+		"{busy}"
+	);
+	assert_eq!(journal().await, expected("pending"));
+
+	// The guarded update succeeded in the transaction, but its clock ran
+	// out before commit. A fresh reader must still see a retryable Journal.
+	let (expired, started) = settle(true).await;
+	assert!(started);
+	let error = expired.unwrap_err();
+	assert!(error.is_transient_database(), "{error}");
+	assert_eq!(journal().await, expected("pending"));
+
+	let (released, started) = settle(false).await;
+	released.unwrap();
+	assert!(started, "a successful write must be inside the deadline");
+	assert_eq!(journal().await, expected("not_applicable"));
+	settle(false).await.0.unwrap();
+	assert_eq!(journal().await, expected("not_applicable"));
+	// A stale scheduling attempt cannot erase Phase 1 progress.
+	for outcome in ["partial", "complete"] {
+		sqlx::query("UPDATE run_context_journals SET extraction_outcome=$2 WHERE run_id=$1")
+			.bind(fx.run)
+			.bind(outcome)
+			.execute(fx.driver())
+			.await
+			.unwrap();
+		settle(false).await.0.unwrap();
+		assert_eq!(journal().await, expected(outcome));
+	}
+}
+
+/// A closing settlement must retain the same round-trip cost even for a
+/// Run that recorded a large binding closure (#2298).
+#[rstest]
+#[tokio::test]
+async fn closing_extraction_statement_count_is_independent_of_registry_pins(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::engine_jobs::closing;
+	let fx = fixture(database.await, 0).await;
+	insert_fixture_model(&fx).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let measure = async || {
+		let mut access = fx.access().await;
+		access.worker();
+		access.use_node(node.clone()).await.unwrap();
+		let ((result, _started), statements) = recorded(closing::settle_unbound_run(
+			&fx.store, access, fx.run, &node, false,
+		))
+		.await;
+		result.map(|_| statements)
+	};
+	let add = async |first: i32, last: i32| {
+		for n in first..=last {
+			let id = format!("recorded-{n}");
+			let entry = json!({
+				"id":id, "version":"1.0.0", "kind":"agent",
+				"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
+				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+			});
+			sqlx::query(
+				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)",
+			)
+			.bind(&id)
+			.bind(entry)
+			.execute(fx.driver())
+			.await
+			.unwrap();
+			sqlx::query("INSERT INTO authorization_run_registry_reads (tenant,run_id,entry_id,entry_version) VALUES ('acme',$1,$2,'1.0.0')")
+				.bind(fx.run).bind(&id).execute(fx.driver()).await.unwrap();
+		}
+	};
+	add(1, 2).await;
+	// Compare warm checks so the first audit write cannot mask a new read.
+	measure().await.unwrap();
+	let few = measure().await.unwrap();
+	add(3, 42).await;
+	measure().await.unwrap();
+	let many = measure().await.unwrap();
+	assert!(!few.is_empty());
+	assert_eq!(few.len(), many.len(), "{many:#?}");
+	let batch = crate::database::lock_order::GatewayLock::Definitions(Default::default());
+	assert_eq!(
+		many.iter().filter(|s| batch.appears_in(s)).count(),
+		1,
+		"{many:#?}",
+	);
+	// Preloading the rows grants no authority to the next reader.
+	fx.set_policy(1, Some(("reader", "registry.read"))).await;
+	assert!(matches!(
+		measure().await,
+		Err(crate::Error::ForbiddenBecause(_))
+	));
+	fx.set_policy(2, None).await;
+	measure().await.unwrap();
+	// A different version of an existing definition cannot fill a missing pin.
+	sqlx::query("UPDATE authorization_run_registry_reads SET entry_version='9.9.9' WHERE run_id=$1 AND entry_id='recorded-2'")
+		.bind(fx.run).execute(fx.driver()).await.unwrap();
+	assert!(matches!(
+		measure().await,
+		Err(crate::Error::ForbiddenBecause(_))
+	));
 }
 
 #[rstest]
@@ -2676,16 +2863,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	// Arrange: the command's Run is bound to its Working Area, as a started Run is.
 	let fixture = fixture(database.await, 1).await;
 	// The sweep also rechecks the Run's Agent under its current Catalog Approval.
-	let model = json!({
-		"id":"model", "version":"1.0.0", "kind":"model",
-		"name":{"en":"Model"}, "description":{"en":"Fixture"},
-		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
-	});
-	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
-		.bind(model)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
+	insert_fixture_model(&fixture).await;
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
@@ -4076,6 +4254,195 @@ async fn conductor_that_read_a_members_notice(fixture: &Fixture) -> (Uuid, Uuid)
 		.await
 		.unwrap();
 	(member, publication)
+}
+
+/// Neither contributor owns the system's combined notice. A read missing from
+/// either contributor's ledger must stop the receiver's walk.
+#[rstest]
+#[tokio::test]
+async fn combined_notice_walks_each_contributor(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::models::{Message as MessageRow, NewMessage, Publisher};
+	use aidash_domain::{agent_result::NoticeText, provenance::Audience};
+	let fixture = fixture(database.await, 1).await;
+	let authors = [finished_run(&fixture).await, finished_run(&fixture).await];
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let texts = [NoticeText::unrecorded("wave").with_producers([authors[0]])];
+	let message = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: &texts[0].render(),
+			key: None,
+			publisher: Publisher::notice(&texts, Some(authors[1])),
+			cause: None,
+		},
+		Audience::Run(fixture.run),
+	)
+	.await
+	.unwrap();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		fixture.run,
+		fixture.thread,
+		&[("message".to_owned(), message.id)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		fixture
+			.access()
+			.await
+			.run_reads_visible(fixture.run)
+			.await
+			.unwrap()
+	);
+	for author in authors {
+		let missing = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+			.bind(author).bind(fixture.thread).bind(missing).execute(fixture.driver()).await.unwrap();
+		assert!(
+			!fixture
+				.access()
+				.await
+				.run_reads_visible(fixture.run)
+				.await
+				.unwrap()
+		);
+		sqlx::query("DELETE FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2")
+			.bind(author)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+}
+
+/// Before any Run records a read of a combined notice, direct message visibility
+/// (`message_visible` via uncached `Reads`, batched `prepare_outputs`, and cached
+/// `prepare_state_messages` / `state_producers`) must still walk every contributor
+/// in `relay_runs` while keeping independent messages visible and without falsely
+/// assigning `authorization_run_outputs` ownership to contributors (#2205).
+#[rstest]
+#[tokio::test]
+async fn combined_notice_first_read_visibility_walks_each_contributor(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::workspaces::models::{Message as MessageRow, NewMessage, Publisher};
+	use aidash_domain::{agent_result::NoticeText, provenance::Audience};
+	let fixture = fixture(database.await, 1).await;
+	let authors = [finished_run(&fixture).await, finished_run(&fixture).await];
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let texts = [NoticeText::unrecorded("combined-canary").with_producers([authors[0]])];
+	let combined = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: &texts[0].render(),
+			key: None,
+			publisher: Publisher::notice(&texts, Some(authors[1])),
+			cause: None,
+		},
+		Audience::Thread(fixture.thread),
+	)
+	.await
+	.unwrap();
+	let independent = MessageRow::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: fixture.thread,
+			sender: "system",
+			content: "independent-visible",
+			key: None,
+			publisher: Publisher::System,
+			cause: None,
+		},
+		Audience::Thread(fixture.thread),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Neither contributor owns a row in authorization_run_outputs.
+	let ownership_rows: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_outputs WHERE resource_kind='message' AND resource_id=$1",
+	)
+	.bind(combined.id)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert_eq!(ownership_rows, 0);
+
+	// Initially both messages are directly visible before any Run read is recorded.
+	assert!(
+		fixture
+			.access()
+			.await
+			.message_visible(&combined)
+			.await
+			.unwrap()
+	);
+	assert!(
+		fixture
+			.access()
+			.await
+			.message_visible(&independent)
+			.await
+			.unwrap()
+	);
+
+	// Revoking either contributor's source BEFORE first direct read must hide the
+	// combined message across both uncached and state-preloaded visibility lookups,
+	// while the independent message stays visible.
+	for author in authors {
+		let missing = Uuid::new_v4();
+		sqlx::query("INSERT INTO authorization_run_reads (run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+			.bind(author)
+			.bind(fixture.thread)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+
+		// 1. Uncached Reads::producers path.
+		let mut direct = fixture.access().await;
+		assert!(
+			!direct.message_visible(&combined).await.unwrap(),
+			"uncached first-read visibility must walk revoked contributor {author}"
+		);
+		assert!(direct.message_visible(&independent).await.unwrap());
+
+		// 2. Cached prepare_state_messages / state_producers & prepare_outputs path.
+		let mut preloaded = fixture.access().await;
+		preloaded
+			.prepare_state_messages(&[combined.clone(), independent.clone()])
+			.await
+			.unwrap();
+		assert!(
+			!preloaded.message_visible(&combined).await.unwrap(),
+			"preloaded first-read visibility must walk revoked contributor {author}"
+		);
+		assert!(preloaded.message_visible(&independent).await.unwrap());
+
+		sqlx::query("DELETE FROM authorization_run_reads WHERE run_id=$1 AND resource_id=$2")
+			.bind(author)
+			.bind(missing)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
 }
 
 #[rstest]

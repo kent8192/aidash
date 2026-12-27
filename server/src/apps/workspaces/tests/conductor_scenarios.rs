@@ -1220,7 +1220,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 			),
 			call(
 				"human_request",
-				json!({"kind":"QUESTION","prompt":"Which report?"}),
+				json!({"kind":"INFORMATION_REQUEST","prompt":"Which report?"}),
 			),
 		],
 	)
@@ -1252,7 +1252,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("there is no participant to ask")
+			.contains("Omitting the participant field sends the question to the requester")
 	);
 }
 
@@ -1881,27 +1881,99 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 	scenario.until(RunPhase::Completed).await;
 }
 
+// Pause the first completion at the Home boundary, then lose the first
+// successful response. Both requests go through the real authenticated route.
+#[derive(Default)]
+struct CompletionFault {
+	entered: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+	lost: std::sync::atomic::AtomicBool,
+	sends: Mutex<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct CompletionMiddleware(Arc<CompletionFault>);
+
+#[async_trait::async_trait]
+impl reinhardt::http::Middleware for CompletionMiddleware {
+	async fn process(
+		&self,
+		request: reinhardt::Request,
+		next: Arc<dyn reinhardt::http::Handler>,
+	) -> reinhardt::http::ViewResult<reinhardt::Response> {
+		if !request.uri.path().ends_with("/scoped/execution/commands") {
+			return next.handle(request).await;
+		}
+		let input: Value = request.json().unwrap();
+		if input["operation"] != "run_message_complete" {
+			return next.handle(request).await;
+		}
+		let attempt = {
+			let mut sends = self.0.sends.lock().unwrap();
+			sends.push(input["data"].clone());
+			sends.len()
+		};
+		if attempt == 1 {
+			self.0.entered.notify_one();
+			self.0.resume.notified().await;
+		}
+		let response = next.handle(request).await?;
+		if attempt == 2 && response.status.is_success() {
+			self.0
+				.lost
+				.store(true, std::sync::atomic::Ordering::Release);
+			return Ok(
+				reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
+					.with_json(&json!({"error":"fixture lost the Home receipt"}))
+					.unwrap(),
+			);
+		}
+		Ok(response)
+	}
+}
+
+#[rstest::fixture]
+fn completion_fault() -> Arc<CompletionFault> {
+	Arc::default()
+}
+
+fn completion_transform(enabled: bool, fault: Arc<CompletionFault>) -> common::RouterTransform {
+	Arc::new(move |router| {
+		if enabled {
+			router.with_middleware(CompletionMiddleware(fault.clone()))
+		} else {
+			router
+		}
+	})
+}
+
 #[rstest::rstest]
-#[case::conductor(false, false, false, false, false)]
-#[case::team_member(true, false, false, false, false)]
-#[case::planned_node(false, true, false, false, false)]
-#[case::planned_node_with_input(false, true, true, false, false)]
-#[case::host_return_to_node(false, true, false, true, false)]
-#[case::queue_to_node(false, false, false, false, true)]
+#[case::conductor(false, false, false, false, false, false, false)]
+#[case::team_member(true, false, false, false, false, false, false)]
+#[case::hidden_home_child(true, false, false, false, false, true, false)]
+#[case::planned_node(false, true, false, false, false, false, false)]
+#[case::planned_node_with_input(false, true, true, false, false, false, false)]
+#[case::host_return_to_node(false, true, false, true, false, false, false)]
+#[case::queue_to_node(false, false, false, false, true, false, false)]
+#[case::lost_receipt_after_expiry(true, false, false, false, false, true, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
-	#[future]
-	#[from(common::native_peer)]
-	home: common::PeerFixture,
-	#[future]
-	#[from(common::native_peer)]
-	#[with("aidash://receiving-node")]
-	receiver: common::PeerFixture,
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
 	#[case] host_return: bool,
 	#[case] via_queue: bool,
+	#[case] hidden_home_child: bool,
+	#[case] expire_grant: bool,
+	completion_fault: Arc<CompletionFault>,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://execution-test", completion_transform(hidden_home_child, completion_fault.clone()))]
+	home: common::PeerFixture,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
 ) {
 	use aidash_domain::tool::conductor;
 	// Two concurrent pairs of Nodes can exhaust the peer request deadline
@@ -2014,8 +2086,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		);
 	}
 
-	if host_return {
-		scenario.respond_with(|request| {
+	if host_return || via_queue {
+		scenario.respond_with(move |request| {
+			if let Some(read) = required_read(request)
+				.or_else(|| catch_up_reply(request, "Reviewing the receipts."))
+			{
+				return Some(read);
+			}
+			if via_queue {
+				return None;
+			}
 			request["tools"]
 				.as_array()
 				.is_some_and(|tools| {
@@ -2194,26 +2274,52 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let source = Harness {
 		federation: a.clone(),
 	};
-	let mut incoming = None;
-	for _ in 0..45 {
+	let mut dispatch_deadline = None;
+	let mut ticks = 0;
+	let received = loop {
 		let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
-		incoming = runs.into_iter().find(|r| r.agent_id == conductor::ID);
-		if incoming.is_some() {
-			break;
+		if let Some(run) = runs.into_iter().find(|r| r.agent_id == conductor::ID) {
+			break run;
 		}
+		// The Card Writer dispatches a Host Return after committing the
+		// member's completion. Wait for activation without advancing the
+		// awakened Conductor into another, unscripted model turn.
+		if host_return
+			&& dispatch_deadline.is_none()
+			&& a.store
+				.runs(&TEST_FIXTURE)
+				.await
+				.unwrap()
+				.iter()
+				.any(|run| run.agent_id == "research" && run.phase() == RunPhase::Completed)
+		{
+			dispatch_deadline =
+				Some(tokio::time::Instant::now() + std::time::Duration::from_secs(90));
+		}
+		if let Some(deadline) = dispatch_deadline {
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"the Host Return activates its receiving Conductor"
+			);
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			continue;
+		}
+		assert!(ticks < 45, "receiver starts its Conductor");
+		ticks += 1;
 		// The asking side may be parked while the grant travels; keep polling
 		// the receiver instead of failing on an idle worker tick.
-		if !source.worker_once().await.unwrap() && via_queue {
-			// The Judge releases the result after this pass's Node dispatches.
-			// Drive the server's next evaluation tick for the pending notice.
+		tick(&source).await;
+		if via_queue || host_return {
+			// Both Host Return and a settled item journal a pending Node
+			// delivery. Drive its post-commit dispatcher even when the
+			// source worker has more runnable work.
 			Box::pin(aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
 				&a, Utc::now(),
 			))
 			.await
 			.unwrap();
 		}
-	}
-	let received = incoming.expect("receiver starts its Conductor");
+	};
 	let child = received.task_id;
 	if via_queue {
 		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
@@ -2682,10 +2788,261 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}
+		// A person can add a child on the original Home without delivering it
+		// as a Run Input to the private receiving Card (ADRs 0119 and 0221).
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
+		if hidden_home_child {
+			let create = async {
+				completion_fault.entered.notified().await;
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				let (status, created) = common::post(
+					&aa,
+					&scenario.token,
+					&format!("/api/threads/{}/tasks", parent.thread_id),
+					json!({
+						"parent_id": child,
+						"title": "private-home-child-canary",
+						"description": "Human review"
+					}),
+				)
+				.await;
+				assert_eq!(status, 200, "{created}");
+				let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+
+				completion_fault.resume.notify_one();
+				id
+			};
+			let advance = async {
+				for _ in 0..35 {
+					tick(&worker).await;
+					if !completion_fault.sends.lock().unwrap().is_empty() {
+						return;
+					}
+				}
+				panic!("the receiving worker did not submit its answer");
+			};
+			let (hidden, ()) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+				tokio::join!(create, advance)
+			})
+			.await
+			.unwrap();
+
+			let receiving_thread: Uuid = thread.parse().unwrap();
+			let mut held = None;
+			for _ in 0..35 {
+				let running = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				// The original Home's child is still unresolved. Neither side
+				// may publish a completed result or close its root prematurely.
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				assert!(!parent.status.is_terminal(), "{parent:?}");
+				let home = a
+					.store
+					.snapshot(&TEST_FIXTURE, parent.thread_id)
+					.await
+					.unwrap();
+				assert!(home.messages.iter().all(|message| {
+					message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != child)
+				}));
+				assert_eq!(
+					a.store.task(&TEST_FIXTURE, hidden).await.unwrap().status,
+					aidash_domain::TaskStatus::Open,
+				);
+				let private = b
+					.store
+					.snapshot(&TEST_FIXTURE, receiving_thread)
+					.await
+					.unwrap();
+				let root = private
+					.tasks
+					.iter()
+					.find(|task| task.parent_id.is_none())
+					.expect("receiving Card root");
+				assert!(
+					!root.status.is_terminal(),
+					"receiver settled before Home: {root:?}"
+				);
+				assert!(
+					private.messages.iter().all(|message| message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != root.id)),
+					"receiver published a completion before Home accepted it",
+				);
+				assert!(!running.phase().is_terminal(), "{:?}", running.causes);
+				if let aidash_domain::RunState::Waiting(wait) = &running.state
+					&& let aidash_domain::run_state::WaitingState::Human {
+						request_id,
+						answer_by: None,
+						..
+					} = wait.as_ref()
+					&& *request_id != request
+				{
+					held = Some(*request_id);
+					break;
+				}
+				tokio::time::timeout(std::time::Duration::from_secs(300), tick(&worker))
+					.await
+					.expect("the receiving worker must finish its federated step");
+			}
+			let intervention = held.expect("unresolved Home child must yield an intervention");
+			let task = a.store.task(&TEST_FIXTURE, hidden).await.unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{hidden}/abandon"),
+				json!({"revision":task.revision,"reason":"Reviewed separately"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			let grant = note["question"]["grant"].as_str().unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{child}/remote-grants/{grant}/human-requests/answer"),
+				json!({"id":intervention,"response":{"answer":"Continue"}}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			if expire_grant {
+				// The admission is already active. Home can accept the answer,
+				// but cannot describe the grant once that answer ends the Task.
+				// orm-query-exception: change only the admission deadline under the fixture deployment scope.
+				let update = Query::update()
+					.table(Alias::new("authorization_remote_grants"))
+					.value_expr(
+						Alias::new("expires_at"),
+						Expr::value(Utc::now() - Span::days(1)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(Uuid::parse_str(grant).unwrap())))
+					.to_string(PostgresQueryBuilder);
+				let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let expired = aidash_server::database::native::query(&update)
+					.execute(&mut *tx)
+					.await
+					.unwrap();
+				tx.commit().await.unwrap();
+				assert_eq!(expired.rows_affected(), 1);
+			}
+			let before = receiver_requests.lock().unwrap().len();
+			receiver_responses.lock().unwrap().extend([
+				say("All twelve receipts use yen."),
+				say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
+			]);
+			let mut observed_pending = false;
+			for _ in 0..35 {
+				let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				if !observed_pending
+					&& completion_fault
+						.lost
+						.load(std::sync::atomic::Ordering::Acquire)
+				{
+					// A terminal Home is not evidence that its private counterpart committed.
+					assert_eq!(
+						a.store.task(&TEST_FIXTURE, child).await.unwrap().status,
+						aidash_domain::TaskStatus::Completed
+					);
+					assert!(!run.phase().is_terminal());
+					assert!(run.state.ending_tool().unwrap().finalizing);
+					assert!(run.context.final_settlement.is_some());
+					let private = b
+						.store
+						.snapshot(&TEST_FIXTURE, receiving_thread)
+						.await
+						.unwrap();
+					let root = private
+						.tasks
+						.iter()
+						.find(|task| task.parent_id.is_none())
+						.unwrap();
+					assert!(!root.status.is_terminal());
+					assert!(private.messages.iter().all(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_none_or(|end| end.task_id != root.id)
+					}));
+					observed_pending = true;
+				}
+				if run.phase().is_terminal() {
+					break;
+				}
+				if run.control == aidash_domain::RunControl::Paused {
+					let (status, result) = common::post(
+						&aa,
+						&scenario.token,
+						&format!("/api/tasks/{child}/remote-grants/{grant}/control"),
+						json!({"action":"resume"}),
+					)
+					.await;
+					assert_eq!(status, 200, "{result}");
+				}
+				tick(&worker).await;
+			}
+			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			assert!(observed_pending, "the committed Home reply was not lost");
+			let key = run.completion_key();
+			{
+				let sends = completion_fault.sends.lock().unwrap();
+				assert!(
+					sends.len() >= 3,
+					"the committed Home receipt must be replayed"
+				);
+				assert_ne!(sends[0]["key"], sends[1]["key"]);
+				assert_eq!(sends[1]["key"], json!(key));
+				assert!(sends[2..].iter().all(|retry| retry == &sends[1]));
+			}
+			assert!(
+				receiver_requests.lock().unwrap().len() <= before + 2,
+				"lost reply repeated inference"
+			);
+			assert!(receiver_requests.lock().unwrap().iter().all(|body| {
+				let text = body.to_string();
+				!text.contains("private-home-child-canary") && !text.contains(&hidden.to_string())
+			}));
+			let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+			let home = a
+				.store
+				.snapshot(&TEST_FIXTURE, parent.thread_id)
+				.await
+				.unwrap();
+			let private = b
+				.store
+				.snapshot(&TEST_FIXTURE, receiving_thread)
+				.await
+				.unwrap();
+			let root = private
+				.tasks
+				.iter()
+				.find(|task| task.parent_id.is_none())
+				.unwrap();
+			let scoped = format!("scoped:{grant}:run_message_complete:{key}");
+			for (task, snapshot, expected_key) in [
+				(&parent, &home, scoped.as_str()),
+				(root, &private, key.as_str()),
+			] {
+				assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
+				let messages: Vec<_> = snapshot
+					.messages
+					.iter()
+					.filter(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_some_and(|end| end.task_id == task.id)
+					})
+					.collect();
+				assert_eq!(messages.len(), 1);
+				assert_eq!(messages[0].idempotency_key.as_deref(), Some(expected_key));
+				assert!(messages[0].content.contains("All twelve receipts use yen."));
+			}
+		}
 		let mut returned = false;
 		for _ in 0..35 {
 			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
@@ -5511,7 +5868,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":document().to_string()})),
-			handoff(question(nil, &id(), &id())),
+			handoff(question(nil, nil, nil)),
 			handoff(question(&id(), nil, &id())),
 			handoff(question(&id(), &id(), nil)),
 			handoff(Value::Null),
@@ -5571,6 +5928,548 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 			.all(|run| run.phase() != RunPhase::Failed),
 		"no Run failed"
 	);
+}
+
+/// #1313: real ChatGPT Subscription strict Responses transport through the
+/// Conductor worker and live Entry Point / child Task. Observes strict
+/// `required: ["instruction", "question"]` with nullable `question` on the
+/// outgoing `/responses` request, returns the all-zero placeholder then
+/// `question: null` via Responses SSE, verifies the typed `node_question_invalid`
+/// error is delivered back in the next `/responses` `input`, and proves the
+/// exact instruction reaches the live Entry Point child Task with no duplicate
+/// dispatch.
+#[rstest::rstest]
+#[tokio::test]
+async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_application::{
+		Error as AppError, Result as AppResult,
+		plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+		provider_access::KeyMaterialReader,
+		provider_credentials::Store as SecretStore,
+		tenancy::TenancyScope,
+	};
+	use aidash_domain::plan_connections::{PlanModel, SCOPES};
+	use aidash_server::apps::identity::{
+		models::plan_connections::PlanConnection, repositories::plan_connections::NativeRepository,
+	};
+	use async_trait::async_trait;
+	use reinhardt::db::orm::Model as _;
+	use secrecy::{ExposeSecret, SecretString};
+	use std::collections::BTreeMap;
+
+	#[derive(Default)]
+	struct MemoryPlanSecrets {
+		versions: Mutex<BTreeMap<String, Vec<Option<String>>>>,
+	}
+
+	#[async_trait]
+	impl SecretStore for MemoryPlanSecrets {
+		fn resource(&self, id: Uuid) -> String {
+			format!("memory/{id}")
+		}
+		fn plan_resource(&self, id: Uuid) -> String {
+			format!("aidash-store/plan-connections/{id}")
+		}
+		async fn create(&self, _: &str, id: Uuid) -> AppResult<()> {
+			self.versions
+				.lock()
+				.unwrap()
+				.insert(self.resource(id), vec![]);
+			Ok(())
+		}
+		async fn create_plan(&self, _: &str, id: Uuid) -> AppResult<()> {
+			self.versions
+				.lock()
+				.unwrap()
+				.insert(self.plan_resource(id), vec![]);
+			Ok(())
+		}
+		async fn add_version(
+			&self,
+			_: &str,
+			resource: &str,
+			key: &SecretString,
+		) -> AppResult<String> {
+			let mut versions = self.versions.lock().unwrap();
+			let entry = versions
+				.get_mut(resource)
+				.ok_or_else(|| AppError::NotFound("resource".into()))?;
+			entry.push(Some(key.expose_secret().to_owned()));
+			Ok(format!("{resource}/versions/{}", entry.len()))
+		}
+		async fn versions(&self, _: &str, resource: &str) -> AppResult<Vec<String>> {
+			let versions = self.versions.lock().unwrap();
+			let entry = versions
+				.get(resource)
+				.ok_or_else(|| AppError::NotFound("resource".into()))?;
+			Ok(entry
+				.iter()
+				.enumerate()
+				.filter(|(_, value)| value.is_some())
+				.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
+				.collect())
+		}
+		async fn disable(&self, _: &str, _: &str) -> AppResult<()> {
+			Ok(())
+		}
+		async fn destroy(&self, _: &str, version: &str) -> AppResult<()> {
+			let (resource, n) = version.rsplit_once("/versions/").unwrap();
+			let n: usize = n.parse().unwrap();
+			if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
+				entry[n - 1] = None;
+			}
+			Ok(())
+		}
+		async fn delete(&self, _: &str, resource: &str) -> AppResult<()> {
+			self.versions.lock().unwrap().remove(resource);
+			Ok(())
+		}
+	}
+
+	#[async_trait]
+	impl KeyMaterialReader for MemoryPlanSecrets {
+		async fn read(&self, _: &str, resource: &str, version: &str) -> AppResult<SecretString> {
+			let (pinned, n) = version.rsplit_once("/versions/").unwrap();
+			assert_eq!(pinned, resource);
+			let n: usize = n.parse().unwrap();
+			self.versions
+				.lock()
+				.unwrap()
+				.get(resource)
+				.and_then(|entry| entry.get(n - 1).cloned().flatten())
+				.map(SecretString::from)
+				.ok_or_else(|| AppError::NotFound("version".into()))
+		}
+	}
+
+	#[derive(Default)]
+	struct StaticPlanAuth;
+
+	#[async_trait]
+	impl Authorization for StaticPlanAuth {
+		async fn exchange(&self, _: ExchangeRequest<'_>) -> AppResult<Issued> {
+			unreachable!("fixture uses a pre-connected Plan Connection")
+		}
+		async fn verify_id_token(&self, _: &SecretString, _: &str, _: &str) -> AppResult<String> {
+			Ok("chatgpt-account-handoff".into())
+		}
+		async fn refresh(
+			&self,
+			_: &str,
+			_: &SecretString,
+		) -> std::result::Result<Issued, RefreshFailure> {
+			Ok(Issued {
+				access_token: "plan-access-2".into(),
+				refresh_token: "plan-refresh-2".into(),
+				id_token: None,
+				expires_in: 3600,
+				scope: Some(SCOPES.into()),
+				earliest_refresh_at: None,
+			})
+		}
+		async fn revoke(&self, _: &str, _: &SecretString) -> AppResult<()> {
+			Ok(())
+		}
+		async fn models(&self, _: &SecretString) -> AppResult<Vec<PlanModel>> {
+			Ok(vec![])
+		}
+	}
+
+	let instruction = "Verify Q4 revenue totals.";
+	let nil = "00000000-0000-0000-0000-000000000000";
+	let responses_script = Arc::new(Mutex::new(VecDeque::from([
+		json!([{
+			"type": "function_call",
+			"call_id": "call_goal",
+			"namespace": "aidash",
+			"name": "goal_propose",
+			"arguments": json!({"goal": "Check the report."}).to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_topo",
+			"namespace": "aidash",
+			"name": "topology_apply",
+			"arguments": json!({"document": document().to_string()}).to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_placeholder",
+			"namespace": "aidash",
+			"name": "work_handoff",
+			"arguments": json!({
+				"instruction": instruction,
+				"question": {"task": nil, "grant": nil, "request": nil}
+			})
+			.to_string()
+		}]),
+		json!([{
+			"type": "function_call",
+			"call_id": "call_dispatch",
+			"namespace": "aidash",
+			"name": "work_handoff",
+			"arguments": json!({
+				"instruction": instruction,
+				"question": null
+			})
+			.to_string()
+		}]),
+		json!([{
+			"type": "message",
+			"content": [{"type": "output_text", "text": "Report verified."}]
+		}]),
+	])));
+	let responses_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let participant_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let resp_cap = responses_requests.clone();
+	let resp_replies = responses_script.clone();
+	let part_cap = participant_requests.clone();
+	let router = StubRouter::new()
+		.route(
+			"/responses",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				let body: Value = request.json().unwrap();
+				resp_cap.lock().unwrap().push(body);
+				let output = resp_replies.lock().unwrap().pop_front();
+				async move {
+					let Some(output) = output else {
+						return reinhardt::Response::internal_server_error();
+					};
+					let completed = json!({
+						"type": "response.completed",
+						"response": {
+							"status": "completed",
+							"output": output,
+							"usage": {"input_tokens": 10, "output_tokens": 5}
+						}
+					});
+					reinhardt::Response::ok()
+						.with_header("content-type", "text/event-stream")
+						.with_body(format!("data: {completed}\n\n"))
+				}
+			}),
+		)
+		.route(
+			"/v1/chat/completions",
+			http::Method::POST,
+			upstream_fixtures::reply(move |request: reinhardt::Request| {
+				let body: Value = request.json().unwrap();
+				part_cap.lock().unwrap().push(body);
+				async move { provider_reply(say("Q4 revenue verified.")) }
+			}),
+		)
+		.into_server_router();
+	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
+
+	let mut runtime = Federation::inject(&fixture.application.context)
+		.await
+		.unwrap();
+	let app = fixture.application.clone();
+	let secrets = Arc::new(MemoryPlanSecrets::default());
+	let plan_service = Arc::new(Service {
+		repository: Arc::new(NativeRepository {
+			pool: runtime.store.control_pool.clone(),
+			node: runtime.store.deployment.to_string(),
+		}),
+		store: secrets.clone(),
+		reader: secrets,
+		authorization: Arc::new(StaticPlanAuth),
+	});
+	runtime.store.plan_connections = Some(plan_service.clone());
+	runtime.registry = runtime.registry.clone().with_plan_connections(true);
+	app.context.set_singleton(runtime.clone());
+
+	let (policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
+	let mut bundle = serde_json::from_value(policy).unwrap();
+	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
+	aidash_application::registry::system::install_subjects(&mut bundle, &node);
+	common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
+
+	let _admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
+	let identity_id = runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			use aidash_server::apps::identity::models::DashboardMapping;
+			let mapping = DashboardMapping::objects()
+				.filter(DashboardMapping::field_tenant().eq("acme".to_owned()))
+				.filter(DashboardMapping::field_subject().eq("alice".to_owned()))
+				.first_with_db(tx)
+				.await?
+				.expect("alice dashboard mapping in acme");
+			Ok(mapping.identity_id())
+		})
+		.await
+		.unwrap();
+	let connection_id = Uuid::now_v7();
+	let resource = format!("aidash-store/plan-connections/{connection_id}");
+	plan_service
+		.store
+		.create_plan("acme", connection_id)
+		.await
+		.unwrap();
+	let access_ver = plan_service
+		.store
+		.add_version(
+			"acme",
+			&resource,
+			&SecretString::from(
+				json!({"access_token": "plan-access-1", "refresh_token": "plan-refresh-1"})
+					.to_string(),
+			),
+		)
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let plan_record = PlanConnection::build()
+		.id(connection_id)
+		.tenant("acme")
+		.subject("alice")
+		.identity(identity_id)
+		.provider("chatgpt")
+		.client_id("app_test")
+		.account("chatgpt-account-handoff")
+		.secret_resource(resource)
+		.pinned_version(Some(access_ver))
+		.state("active")
+		.access_expires_at(now + Span::hours(1))
+		.earliest_refresh_at(Some(now + Span::hours(1)))
+		.refresh_expires_at(now + Span::days(30))
+		.connected_at(now)
+		.refreshed_at(Some(now))
+		.revision(1)
+		.finish();
+	runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			PlanConnection::objects()
+				.create_with_conn(tx, &plan_record)
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+
+	let model_id = format!("gpt-handoff-{}", Uuid::new_v4().simple());
+	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
+		&model_id,
+		&provider.url,
+	);
+	let model_ref = json!({"id": "chatgpt-conductor-model", "version": "1.0.0"});
+	let model_entry = json!({
+		"id": model_ref["id"],
+		"version": model_ref["version"],
+		"kind": "model",
+		"name": {"en": "ChatGPT Responses model"},
+		"description": {"en": "Strict Responses fixture model for #1313"},
+		"config": {
+			"provider": "chatgpt",
+			"model_id": model_id,
+			"endpoint": "https://api.openai.com/v1",
+			"plan_connection": "chatgpt",
+			"context_window": 128000,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	});
+	let tenant_name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	runtime
+		.registry
+		.register(&tenant_name, serde_json::from_value(model_entry).unwrap())
+		.await
+		.unwrap();
+	let (status, approved) = common::post(
+		&app,
+		&token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node": node.node, "approvals": [{"entry": model_ref, "expected_revision": 0, "enabled": true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+
+	let (status, opened) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({
+			"request": "Check the report.",
+			"node": node.node,
+			"task_model": {"model": model_ref}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	assert_eq!(
+		opened["delegation"]["agent_id"],
+		aidash_domain::tool::conductor::ID
+	);
+	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let conductor_run_id = runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread)
+		.unwrap()
+		.id;
+
+	let worker = Harness {
+		federation: runtime.clone(),
+	};
+	let mut dispatched_conductor = None;
+	for _ in 0..60 {
+		let current = runtime
+			.store
+			.run(&TEST_FIXTURE, conductor_run_id)
+			.await
+			.unwrap();
+		assert!(
+			!current.phase().is_terminal() || current.phase() == RunPhase::Completed,
+			"{:?}: {:?}",
+			current.phase(),
+			current.causes
+		);
+		if !current.recovery.team_tasks.is_empty()
+			&& !participant_requests.lock().unwrap().is_empty()
+		{
+			dispatched_conductor = Some(current);
+			break;
+		}
+		tick(&worker).await;
+	}
+	let conductor = dispatched_conductor.expect("Conductor must dispatch child Task via Responses");
+	assert_eq!(
+		conductor.recovery.team_tasks.len(),
+		1,
+		"placeholder refusal followed by question:null must dispatch exactly one child Task"
+	);
+	let child_task_id = conductor.recovery.team_tasks[0];
+
+	// 1. Verify outgoing strict Responses schema on the work_handoff turn (Turn 2)
+	// and typed error delivery on the subsequent Responses turn (Turn 3).
+	{
+		let reqs = responses_requests.lock().unwrap();
+		assert!(
+			reqs.len() >= 4,
+			"expected at least 4 /responses turns, got {}",
+			reqs.len()
+		);
+		let work_handoff_tool = reqs[2]["tools"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.flat_map(|entry| {
+				if let Some(nested) = entry["tools"].as_array() {
+					nested.iter().collect::<Vec<_>>()
+				} else {
+					vec![entry]
+				}
+			})
+			.find(|tool| tool["name"] == "work_handoff")
+			.unwrap_or_else(|| {
+				panic!(
+					"work_handoff missing from Responses tools: {}",
+					reqs[2]["tools"]
+				)
+			});
+		assert_eq!(work_handoff_tool["strict"], true, "{work_handoff_tool}");
+		assert_eq!(
+			work_handoff_tool["parameters"]["required"],
+			json!(["instruction", "question"]),
+			"{work_handoff_tool}"
+		);
+		let question_schema = &work_handoff_tool["parameters"]["properties"]["question"];
+		let allows_null = question_schema["anyOf"]
+			.as_array()
+			.is_some_and(|variants| variants.iter().any(|v| v == &json!({"type": "null"})))
+			|| question_schema["type"]
+				.as_array()
+				.is_some_and(|types| types.iter().any(|t| t == "null"));
+		assert!(
+			allows_null,
+			"strict Responses work_handoff question must be nullable: {question_schema}"
+		);
+
+		let refusal_output = reqs[3]["input"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.find(|item| {
+				item["type"] == "function_call_output" && item["call_id"] == "call_placeholder"
+			})
+			.unwrap_or_else(|| {
+				panic!(
+					"placeholder refusal missing from next Responses input: {}",
+					reqs[3]["input"]
+				)
+			});
+		assert!(
+			refusal_output["output"]
+				.as_str()
+				.is_some_and(|text| text.contains("node_question_invalid")),
+			"typed node_question_invalid error must reach next Responses turn: {refusal_output}"
+		);
+	}
+
+	// 2. Verify the exact instruction reached the live Entry Point / child Task
+	// with zero duplicate dispatch and no failed Runs.
+	let (status, card) =
+		common::get(&app, &token, &format!("/api/threads/{thread}/topology")).await;
+	assert_eq!(status, 200, "{card}");
+	assert_eq!(
+		card["participants"][0]["current_work"]["id"],
+		json!(child_task_id)
+	);
+	let child_description = runtime
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			use aidash_server::apps::workspaces::models::Task;
+			let task = Task::objects()
+				.filter(Task::field_id().eq(child_task_id))
+				.first_with_db(tx)
+				.await?
+				.expect("dispatched child Task");
+			Ok(task.description)
+		})
+		.await
+		.unwrap();
+	assert!(
+		child_description.contains(instruction),
+		"child Task description must carry exact handoff instruction: {child_description}"
+	);
+	{
+		let part_reqs = participant_requests.lock().unwrap();
+		assert_eq!(
+			part_reqs.len(),
+			1,
+			"Entry Point must receive exactly one dispatch, not duplicates"
+		);
+		assert!(
+			part_reqs[0].to_string().contains(instruction),
+			"live Entry Point model request must receive exact handoff instruction: {}",
+			part_reqs[0]
+		);
+	}
+	assert!(
+		runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.phase() != RunPhase::Failed),
+		"no Run failed"
+	);
+	drop(provider);
 }
 
 /// A Task whose team is only a Work Queue keeps running until its items settle:
@@ -5937,7 +6836,6 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 #[cfg(feature = "capability-runtime-tests")]
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1425: the handed-over Layer's Pod ended lost and its pending checkpoint never settles"]
 async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -5958,15 +6856,24 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
-				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
-			),
-			call("work_return",json!({"content":"The file is ready."})),
-			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
 			),
 			call("work_handoff", json!({"instruction":"Read the file."})),
+			say("The restarted worker found the file."),
+			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
+		],
+	)
+	.await;
+	// Catch-up turns must not consume either worker's shell command (#1425).
+	stop_recovery::script_member_replies(
+		&scenario,
+		VecDeque::from([
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true,"timeout_seconds":600}),
+			),
+			call("work_return", json!({"content":"The file is ready."})),
 			call(
 				"shell",
 				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
@@ -5975,11 +6882,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 				"work_return",
 				json!({"content":"The file was still there."}),
 			),
-			say("The restarted worker found the file."),
-			say(r#"{"verdict":"met","reason":"The file carried over."}"#),
-		],
-	)
-	.await;
+		]),
+	);
 	let store = &scenario.runtime.store;
 	register_shell_worker(&scenario).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -6157,6 +7061,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			state.as_str(),
 			"completed" | "failed" | "cancelled" | "uncertain"
 		) {
+			assert_eq!(state, "completed", "{result}");
 			break result;
 		}
 		if tokio::time::Instant::now() >= deadline {

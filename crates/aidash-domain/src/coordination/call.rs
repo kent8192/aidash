@@ -1,4 +1,4 @@
-//! Why the arguments of a team, Task or queue tool call were not accepted.
+//! Why the arguments of a tool call were not accepted.
 use super::Refusal;
 use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::tool::ReceiptRefusal;
@@ -15,6 +15,7 @@ pub enum CallRefusal {
 	MembersNotArray,
 	MemberReferenceInvalid,
 	NodeAddressInvalid,
+	DutyNotifySameNode,
 	/// `words` are the parser's.
 	ArgumentsNotDecoded {
 		words: String,
@@ -181,6 +182,11 @@ impl Explain for CallRefusal {
 				statement!("node is not a Node address."),
 				FailsAgain,
 			),
+			Self::DutyNotifySameNode => plain(
+				agent_code!("duty_notify_same_node"),
+				statement!("node_id names the sending Node. duty_notify requires another Node."),
+				FailsAgain,
+			),
 			Self::ArgumentsNotDecoded { words } => Explanation::new(
 				agent_code!("arguments_not_decoded"),
 				statement!(
@@ -324,7 +330,9 @@ impl Explain for CallRefusal {
 			),
 			Self::NoTopologyToAskFrom => plain(
 				agent_code!("no_topology_to_ask_from"),
-				statement!("No Topology is applied, so there is no participant to ask."),
+				statement!(
+					"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester."
+				),
 				FailsAgain,
 			),
 			Self::RejectionUnexplained => plain(
@@ -694,6 +702,11 @@ mod tests {
 		"node_address_invalid",
 		"node is not a Node address."
 	)]
+	#[case::duty_notify_same_node(
+		CallRefusal::DutyNotifySameNode,
+		"duty_notify_same_node",
+		"node_id names the sending Node. duty_notify requires another Node."
+	)]
 	#[case::arguments_not_decoded(
 		CallRefusal::ArgumentsNotDecoded { words: "w".into() },
 		"arguments_not_decoded",
@@ -814,7 +827,7 @@ mod tests {
 	#[case::no_topology_to_ask_from(
 		CallRefusal::NoTopologyToAskFrom,
 		"no_topology_to_ask_from",
-		"No Topology is applied, so there is no participant to ask."
+		"No Topology is applied, so there is no participant to ask. Omitting the participant field sends the question to the requester."
 	)]
 	#[case::rejection_unexplained(
 		CallRefusal::RejectionUnexplained,

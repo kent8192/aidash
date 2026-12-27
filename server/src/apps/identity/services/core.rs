@@ -87,6 +87,15 @@ impl Authorization {
 		tx: &mut crate::database::native::Transaction,
 		tenant: &str,
 	) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		if lock_order::is_held(
+			tx,
+			LockResource::AuthorizationBundles,
+			&LockKey::Text(tenant.to_owned()),
+			LockMode::Share,
+		) {
+			return Ok(());
+		}
 		// orm-query-exception: `lock_order` adds the row lock to this query
 		crate::database::lock_order::queries::gateway_select_optional(
 			tx,

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -19,7 +19,9 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from http import HTTPStatus
+from itertools import repeat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -2649,11 +2651,7 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
-    ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
-    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
     ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
-    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
-    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
     ("server/src/apps/execution/repositories/settle.rs", "sweep"): 1,
@@ -2675,7 +2673,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
-    ("server/src/bootstrap.rs", "start"): 7,
+    ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
@@ -4265,6 +4263,76 @@ def check_outside_deadlines(root):
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(
                     f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
+STOP_SIGNAL = re.compile(r"\bwatch::Receiver\s*<\s*bool\s*>")
+WAITING_LOOP = re.compile(r"\b(?:loop|while\b[^{;]*)\s*\{")
+# Recognize a propagated error or an explicit return on a refused token.
+# This is a conservative syntactic check, not a proof of every control-flow path.
+TOKEN_REFUSAL = re.compile(
+    r"\.\s*(?:require_disposed|continue_after)\s*\([^;{}]*\)\s*\?"
+    r"|\bif\s*!\s*\w+\s*\.\s*is_usable\s*\(\s*\)\s*\{\s*return\b"
+)
+STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
+# These start their loops over themselves.
+RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+
+
+def _service_loop_bodies(body, uses_stop_signal):
+    """Yield outermost repeated passes, not checks made before or after them."""
+    covered = -1
+    for match in WAITING_LOOP.finditer(body):
+        if match.start() < covered:
+            continue
+        depth = 0
+        for end in range(match.end() - 1, len(body)):
+            depth += {"{": 1, "}": -1}.get(body[end], 0)
+            if depth == 0:
+                break
+        if depth != 0:
+            continue
+        if not uses_stop_signal or STOP_ARGUMENT.search(body[match.start() : end]):
+            covered = end + 1
+            yield body[match.end() : end]
+
+
+def check_service_loops(root):
+    """A process-long loop does not outlive its refused OutsideTx (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "OutsideTx" not in raw and "run_root" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for name, start, end in _function_spans(clean):
+            header = clean[clean.rfind(f"fn {name}", 0, start) : start]
+            body = clean[start:end]
+            uses_stop_signal = bool(STOP_SIGNAL.search(header))
+            if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
+                continue
+            passes = _service_loop_bodies(body, uses_stop_signal)
+            if any(not TOKEN_REFUSAL.search(pass_body) for pass_body in passes):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} has a repeated pass without a recognizable propagated OutsideTx refusal check; "
+                    'end the pass with outside.require_disposed("the next pass")? (#2015, ADR 0234)'
+                )
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            depth, end = 0, match.end()
+            for end in range(clean.index("(", match.start()), len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            work = clean[match.end() : end]
+            if STOP_ARGUMENT.search(work) and not RESTARTS.search(work):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a service on one root ends the process when a database session is lost; "
+                    "use provider_io::run_service (#2015, ADR 0234)"
                 )
     return errors
 
@@ -5887,7 +5955,7 @@ COMPUTED_LIFECYCLE_WRITES = {
     # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
     ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
     ("server/src/apps/execution/repositories/store.rs", "save_run_transition"),
-    ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    ("server/src/apps/execution/repositories/store/run_state.rs", "resolve_failure_delivery"),
     # Puts back the ResumeState that the Settle Wait kept, which is never an end.
     ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
     # Admits a tool call of a Run that is about to make it.
@@ -6127,6 +6195,51 @@ def _default_tools(root, name, declaration):
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
     errors, enums, found = [], set(), set()
+    # Agent registration refuses these fields (#1022) and uses `thread_read`
+    # instead of the retired `workspace_read` operation. Other examples, such
+    # as Source definitions, still use schema_version. Leave evidence alone.
+    retired_agent_fields = {"tool_parallelism", "schema_version", "max_steps"}
+    non_agent_keys = {
+        "source",
+        "adapter",
+        "provider",
+        "operation",
+        "transport",
+        "sandbox",
+        "workbench",
+        "policy",
+        "entries",
+        "participants",
+    }
+    agent_signal_keys = {"instructions", "bindings", "remove_default", "exposure"}
+    for name in tracked(root, "README.md", ":(glob)docs/features/*.md", ":(glob)docs/operations/*.md"):
+        text = (root / name).read_text()
+        for match in re.finditer(r"`workspace_read`", text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: documentation advertises retired `workspace_read`; "
+                "use `thread_read`, `human_request`, and `task_outcome` for newly registered Agents"
+            )
+        for block in re.finditer(r"(?ms)^```json[ \t]*\n(.*?)^```", text):
+            try:
+                parsed = json.loads(block.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("kind") == "agent" and isinstance(parsed.get("config"), dict):
+                config = parsed["config"]
+            elif not (parsed.keys() & non_agent_keys) and (
+                bool(parsed.keys() & agent_signal_keys)
+                or ("model" in parsed and bool(parsed.keys() & retired_agent_fields))
+            ):
+                config = parsed
+            else:
+                continue
+            for field in sorted(retired_agent_fields & config.keys()):
+                line = text.count("\n", 0, block.start(1)) + 1
+                errors.append(f"{name}:{line}: Agent configuration example uses retired field {field}")
+
     for name in tracked(root, "crates/aidash-domain/src/*.rs"):
         source = _strip_comments((root / name).read_text())
         for attributes, enum, body in RUST_ENUM.findall(source):
@@ -6647,7 +6760,35 @@ def check_orm_queries(root):
     return errors
 
 
+def check_gateway_grants(root):
+    """Classify every Tenant ORM field before workers load the full model (#2285).
+
+    gateway_row_locks checks the migrated schema and effective role privileges.
+    """
+    model = "server/src/apps/identity/models/tenants.rs"
+    grants = "deploy/postgres/gateway-grants.sql"
+    raw = (root / model).read_text()
+    models = _orm_models([(model, raw, *_scan_rust_lex(raw))])
+    table, fields = models.get("Tenant", (None, {}))
+    if table != "tenants" or not fields:
+        return [f"{model}: cannot determine the Tenant projection"]
+    sql = re.sub(r"--[^\n]*", "", (root / grants).read_text())
+    policy = re.search(r"VALUES\s+([^;]+?)\)\s+AS tenant_columns\b", sql, re.I)
+    if not policy:
+        return [f"{grants}: missing tenant_columns classification"]
+    columns = re.findall(r"\(\s*'([a-z0-9_]+)'\s*,\s*(?:true|false)\s*\)", policy[1], re.I)
+    errors = []
+    if "home_cell" in fields.values() or "home_cell" in columns:
+        errors.append(f"{grants}: home_cell must stay server-only")
+    if len(columns) != len(set(columns)):
+        errors.append(f"{grants}: duplicate Tenant column classification")
+    for name in sorted(set(fields.values()) ^ set(columns)):
+        errors.append(f"{grants}: Tenant projection and column policy disagree on {name}")
+    return errors
+
+
 CHECKS = {
+    "gateway-grants": check_gateway_grants,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
@@ -6668,6 +6809,7 @@ CHECKS = {
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
+    "service-loops": check_service_loops,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
@@ -6717,6 +6859,11 @@ CHECKS = {
 }
 
 
+def run_check(name, root):
+    # Two pinned literals can fail for one reason. Report each message once.
+    return list(dict.fromkeys(CHECKS[name](root)))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
@@ -6724,14 +6871,22 @@ def main(argv=None):
     parser.add_argument(
         "--write-baseline", action="store_true", help="record removed and moved queries before `orm-queries` runs"
     )
+    parser.add_argument("--jobs", type=int, default=1, help="maximum number of concurrent checks")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.write_baseline and not write_orm_query_baseline(args.root.resolve()):
         print("the baseline does not take new queries")
     names = list(CHECKS) if args.check == "all" else [args.check]
+    root = args.root.resolve()
+    if args.jobs == 1:
+        results = map(run_check, names, repeat(root))
+    else:
+        # Preserve the serial diagnostic order, including when several checks fail.
+        with ProcessPoolExecutor(max_workers=min(args.jobs, len(names))) as pool:
+            results = pool.map(run_check, names, repeat(root))
     failed = False
-    for name in names:
-        # Two pinned literals can fail for one reason; report each message once.
-        errors = list(dict.fromkeys(CHECKS[name](args.root.resolve())))
+    for name, errors in zip(names, results, strict=True):
         print(f"{'FAIL' if errors else 'ok  '} {name}")
         for error in errors:
             print(f"  {error}")

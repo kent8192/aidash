@@ -32,7 +32,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		identity::repositories::subnodes::{
-			Creation, Management, binding_authority, usable_tool_bindings,
+			BindingUser, Creation, Management, binding_authority, usable_tool_bindings,
 		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
@@ -259,7 +259,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 		return result;
 	}
 	aidash_application::tools::after_kept_step(
-		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		result.map_err(crate::apps::execution::repositories::tools::operation_error),
 		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
 	)
 	.map_err(Into::into)
@@ -486,6 +486,12 @@ async fn check(
 		..SUPPORTED
 	};
 	let mut violations = topology::validate(doc, &supported);
+	let readers: std::collections::BTreeSet<_> = doc
+		.load_balancing
+		.iter()
+		.flat_map(|queue| queue.declared_page_image_readers())
+		.cloned()
+		.collect();
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter_mut().enumerate() {
 		participants::check(access, live, p, i, &mut violations).await?;
@@ -549,9 +555,26 @@ async fn check(
 					Some(pinned) => Some(serde_json::from_value(pinned.clone())?),
 					None => requested_model,
 				};
+				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+					// A pinned Model is a dependency of the named Agent. A
+					// caller-selected Model still requires the caller's own approval.
+					let consumer = entry
+						.as_ref()
+						.filter(|_| pinned.is_some())
+						.map(EntityRef::from);
+					let resolved: Result<_> =
+						aidash_application::authorization::catalog::resolve_for(
+							&mut crate::bootstrap::catalog_scope(access),
+							&model_ref,
+							"model",
+							"registry.read",
+							consumer.as_slice(),
+						)
+						.await
+						.map_err(Into::into);
+					match resolved {
 						Ok(entry) if pinned.is_none() => {
 							let reference = EntityRef::from(&entry);
 							*model = Some(format_reference(&reference));
@@ -568,6 +591,7 @@ async fn check(
 							| Error::Refused(_)
 							| Error::ToolRefused(_),
 						) => {
+							needs_image = false;
 							issue(
 								Rule::Models,
 								"model_unavailable",
@@ -590,6 +614,7 @@ async fn check(
 					)
 					.await
 					{
+						needs_image = false;
 						match e {
 							Error::TaskModel(_)
 							| Error::ForbiddenBecause(_)
@@ -618,9 +643,27 @@ async fn check(
 						false,
 						false,
 						configured,
-						None,
+						if needs_image {
+							selection.as_ref()
+						} else {
+							None
+						},
 					)
 					.await?;
+					if needs_image && !snapshot.model_reads_page_images() {
+						issue(
+							Rule::Models,
+							"page_image_model_required",
+							if selection.is_some() {
+								"model"
+							} else {
+								"agent"
+							},
+							&format!(
+								"Participant {id} must read original page images. Choose a model with image input and a current image/png route."
+							),
+						);
+					}
 					let config = AgentConfig::from_snapshot(&snapshot)?;
 					if !snapshot.agent_plugins.is_empty() {
 						issue(
@@ -630,7 +673,14 @@ async fn check(
 							"Choose an Agent whose bindings can be limited by a Subnode.",
 						);
 					}
-					let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+					let node = store.deployment.node(access.catalog_node().await?);
+					let usable = usable_tool_bindings(
+						access,
+						&snapshot,
+						&config,
+						BindingUser::Participant(&node),
+					)
+					.await?;
 					let mut granted = binding_authority(&usable, &config)?;
 					granted
 						.tools
@@ -969,14 +1019,25 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
-		&self,
+		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-	) -> Result<()> {
-		let mut slot = self.access.write().await;
+		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
+		+ Send,
+	) -> Result<aidash_domain::deliverable::Completion> {
+		// A recovery slot is local to this delivery. Never return an expired
+		// grant's authority to a step or refresh it through Home describe.
+		let replay;
+		let mut slot = if let Some(step) = step {
+			step.access.write().await
+		} else {
+			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
+			replay = tokio::sync::RwLock::new(AuthoritySlot::active(access));
+			replay.write().await
+		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
 			let access = slot.active_mut()?;
@@ -1010,6 +1071,12 @@ impl WorkerAuthority {
 				if let Some(old) = slot.take().await {
 					old.rollback_attempt().await?;
 				}
+				if step.is_none() {
+					slot.install(
+						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+					);
+					return result.map(|_| ());
+				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
 					.ok_or(Error::ForbiddenBecause(
@@ -1029,9 +1096,23 @@ impl WorkerAuthority {
 			result.map(|_| ())
 		})
 		.await?;
-		// Make the receiver's result durable before the Home callback. A
-		// retry uses the same completion key and returns the existing row.
-		slot.release().await?;
+		// The Run already holds the durable answer, key and frozen settlement.
+		// Detach the staged Card transaction before awaiting the Home so even
+		// cancellation cannot leave a result for the step finisher to commit.
+		// Only a successful Home receipt authorizes the private publication.
+		let staged = slot.take().await.ok_or(Error::TransactionPending)?;
+		let result = match deliver.await {
+			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
+				// The Home committed. Never treat a local commit failure as a
+				// refusal that permits the harness to discard this answer.
+				tracing::warn!(%error, run = %run.id, "retrying receiving Card after Home acceptance");
+				Error::TransactionPending
+			}),
+			Err(error) => staged.finish(Err(error)).await,
+		};
+		if step.is_none() {
+			return result;
+		}
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?
@@ -1039,7 +1120,7 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?;
 		slot.install(fresh);
-		Ok(())
+		result
 	}
 
 	pub(crate) async fn handoff_answer(
@@ -1195,12 +1276,32 @@ impl WorkerAuthority {
 		} else {
 			None
 		};
+		// Image-hold recovery checks exact submitted files and read-backs against
+		// saved trees / live Pods outside any database transaction or lease.
+		let recovery_files = if !participant
+			&& f.store.image_hold_recovery_enabled()
+			&& matches!(
+				op,
+				aidash_domain::tool::conductor::BREAKER_RESUME
+					| "topology_apply"
+					| "task_plan_apply"
+			) {
+			self.with_lease_released(
+				&f.store,
+				run,
+				Box::pin(work_queues::migrate::prefetch_recovery_files(
+					outside, f, run, op, &input, key,
+				)),
+			)
+			.await?
+		} else {
+			work_queues::judge::storage::FetchedFiles::default()
+		};
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
-		// As for task_assign, pin the requester-visible Catalog before the
-		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(lease, &Default::default()).await?;
+		// The nested transaction admits each Participant under its own restrictions.
+		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = batch::retry!(async {
 			let mut access = Access::under_lease(slot.active_ref()?).await?;
@@ -1262,7 +1363,17 @@ impl WorkerAuthority {
 					)
 					.await
 				}
-				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
+				Ok(None) => match invoke_with_recovery_files(
+					&mut access,
+					f,
+					local,
+					op,
+					input.clone(),
+					&recovery_files,
+					key,
+				)
+				.await
+				{
 					Ok(output) if recorded => {
 						let key = call_receipt_key(key);
 						record_receipt(&mut access, local, op, &input, &key, output).await
@@ -1486,6 +1597,19 @@ pub(super) async fn invoke(
 	run: &Run,
 	op: &str,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	invoke_with_recovery_files(access, f, run, op, input, &no_recovery_files, key).await
+}
+
+async fn invoke_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let thread = access.thread(run.thread_id).await?;
@@ -1745,7 +1869,9 @@ pub(super) async fn invoke(
 		"queue_wave_read" => {
 			return work_queues::deliveries::conductor_wave(access, run, &input).await;
 		}
-		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
+		"task_plan_apply" => {
+			return plan::apply(access, f, run, input, recovery_files, key).await;
+		}
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
 				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
@@ -1771,7 +1897,7 @@ pub(super) async fn invoke(
 		}
 		aidash_domain::tool::conductor::BREAKER_RESUME => {
 			hold_card(access, run).await?;
-			return resume_queue(access, run, &input, key).await;
+			return resume_queue(access, f, run, &input, recovery_files, key).await;
 		}
 		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
 			hold_card(access, run).await?;
@@ -1805,7 +1931,8 @@ pub(super) async fn invoke(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation(access, f, run, &task, call, input, key).await
+	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+		.await
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call
@@ -1813,6 +1940,7 @@ pub(super) async fn invoke(
 /// this order (ADR 0240 Section 6).
 async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
 	let card = requests::call_card(&mut **access.tx, run).await?;
+	teams::hold_policy(access).await?;
 	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await? {
 		return Err(Error::NotFound("The Card is gone.".into()));
 	}
@@ -1922,10 +2050,31 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 /// looks in its own team and in the teams its Task Plan started. A refusal, such
 /// as a third hold that waits for a person or a name that two teams share, returns
 /// as a result the Conductor reads rather than an error.
-async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+async fn resume_queue(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: &Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
+	key: &str,
+) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::ToolRefused(CallRefusal::WorkQueueNameMissing.refused()))?;
+	let op = aidash_domain::tool::conductor::BREAKER_RESUME;
+	let signature = crate::registry::digest(&json!([run.id, op, input]));
+	if let Some(output) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&signature,
+	)
+	.await?
+	{
+		return Ok(output);
+	}
+	let call_key = key;
 	let key = format!("breaker-resume:{key}");
 	let refused = |reason: String| {
 		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
@@ -1940,6 +2089,19 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		Err(Error::Conflict(reason)) => return refused(reason),
 		Err(err) => return Err(err),
 	};
+	if let Some(output) = Box::pin(work_queues::image_recovery::resume(
+		access,
+		f,
+		run,
+		&state,
+		queue,
+		recovery_files,
+		&key,
+	))
+	.await?
+	{
+		return record_receipt(access, run, op, input, call_key, output).await;
+	}
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,
@@ -2089,6 +2251,61 @@ pub(super) enum TeamCall<'a> {
 	Handoff,
 }
 
+/// Shared revision, queue-mapping, stale-reason, and request-justification
+/// checks for `topology_apply`, invoked both during read-only pre-transaction
+/// storage prefetch and again on commit inside
+/// [`team_operation_with_recovery_files`].
+async fn validate_topology_apply_against_saved(
+	access: &mut Access,
+	run: &Run,
+	old: &Saved,
+	doc: &Topology,
+	input: &Value,
+	same_document: bool,
+	resolution: Option<&requests::resolution::Resolution>,
+) -> Result<Option<Violation>> {
+	if input["revision"].as_i64() != Some(old.revision) {
+		return Err(Error::Conflict("The Topology revision changed.".into()));
+	}
+	if !same_document {
+		// Report a correctable mapping error before starting any handoff.
+		// sync_queues repeats this check against the locked runtime.
+		if let Some(violation) = migration::queue_violation(old, doc) {
+			return Ok(Some(violation));
+		}
+		if let Some(path) = topology::team::stale_reason(&old.document, doc) {
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::WhyNotRewritten {
+					words: path.to_string(),
+				}
+				.refused(),
+			));
+		}
+		let resolved_request = resolution.is_some_and(requests::resolution::Resolution::justifies);
+		if input["request"].is_null() {
+			if input["migration"].is_null() && !resolved_request {
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestOrEvidenceMissing.refused(),
+				));
+			}
+		} else if !resolution.is_some_and(requests::resolution::Resolution::request_is_id) {
+			let request = input["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+				.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
+			if teams::request_message(access, run.thread_id, request)
+				.await?
+				.is_none()
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::RequestUnavailable.refused(),
+				));
+			}
+		}
+	}
+	Ok(None)
+}
+
 pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
@@ -2096,6 +2313,22 @@ pub(super) async fn team_operation(
 	task: &aidash_domain::Task,
 	call: TeamCall<'_>,
 	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let no_recovery_files = work_queues::judge::storage::FetchedFiles::default();
+	team_operation_with_recovery_files(access, f, run, task, call, input, &no_recovery_files, key)
+		.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn team_operation_with_recovery_files(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	call: TeamCall<'_>,
+	input: Value,
+	recovery_files: &work_queues::judge::storage::FetchedFiles,
 	key: &str,
 ) -> Result<Value> {
 	let op = match &call {
@@ -2193,51 +2426,18 @@ pub(super) async fn team_operation(
 	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
+		&& let Some(violation) = validate_topology_apply_against_saved(
+			access,
+			run,
+			old,
+			&doc,
+			&input,
+			same_document,
+			resolution.as_ref(),
+		)
+		.await?
 	{
-		if input["revision"].as_i64() != Some(old.revision) {
-			return Err(Error::Conflict("The Topology revision changed.".into()));
-		}
-		if !same_document {
-			// Report a correctable mapping error before starting any handoff.
-			// sync_queues repeats this check against the locked runtime.
-			if let Some(violation) = migration::queue_violation(old, &doc) {
-				return Ok(json!({"violations":[violation]}));
-			}
-			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
-				return Err(Error::ToolRefused(
-					TeamToolRefusal::WhyNotRewritten {
-						words: path.to_string(),
-					}
-					.refused(),
-				));
-			}
-			let resolved_request = resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::justifies);
-			if input["request"].is_null() {
-				if input["migration"].is_null() && !resolved_request {
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestOrEvidenceMissing.refused(),
-					));
-				}
-			} else if !resolution
-				.as_ref()
-				.is_some_and(requests::resolution::Resolution::request_is_id)
-			{
-				let request = input["request"]
-					.as_str()
-					.and_then(|v| v.parse::<Uuid>().ok())
-					.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
-				if teams::request_message(access, run.thread_id, request)
-					.await?
-					.is_none()
-				{
-					return Err(Error::ToolRefused(
-						TeamToolRefusal::RequestUnavailable.refused(),
-					));
-				}
-			}
-		}
+		return Ok(json!({"violations":[violation]}));
 	}
 	let update = if let TeamCall::PlaybookApply { mut record, legacy } = call
 		&& let [reference] = record.items.as_slice()
@@ -2315,7 +2515,7 @@ pub(super) async fn team_operation(
 	match resolution {
 		Some(resolution) if output["revision"].is_number() => {
 			resolution
-				.finish_topology_apply(access, f, run, &input, key, output)
+				.finish_topology_apply(access, f, run, &input, recovery_files, key, output)
 				.await
 		}
 		_ => Ok(output),

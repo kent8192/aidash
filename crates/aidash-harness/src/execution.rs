@@ -11,12 +11,13 @@ use aidash_application::{
 	},
 	recovery::{ExecutionFailure, StepFailure},
 	repeats::{Repeats, Report},
-	task_group::{AdmittedRun, ChildContext, RunDrains},
+	task_group::{AdmittedRun, ChildContext, DrainSupervisor, RunDrains},
 };
 use futures_util::FutureExt as _;
 use std::{
 	future::Future,
 	panic::{AssertUnwindSafe, resume_unwind},
+	pin::Pin,
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -300,16 +301,34 @@ async fn advance_step(
 	// for the database, so the worker keeps its Run and records the failure itself
 	// instead of leaving it for a Lease Recovery (#786). The step has finished its
 	// authority, so no lock of its own holds this renewal up.
-	let lease_lost = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
+	let fence_conflict = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
+	let observed_sqlstate = result
+		.as_ref()
+		.err()
+		.and_then(|error| leases.database_sqlstate(error));
+	let sqlstate = observed_sqlstate.as_deref().unwrap_or("unavailable");
 	let placement = result.as_ref().err().and_then(Error::placement_contention);
-	if placement.is_none()
-		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
-		&& !renew(leases.as_ref(), run, token, seconds).await?
+	let lease_renewal = if placement.is_none()
+		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || fence_conflict)
 	{
-		timings::outcome("lease_lost");
-		tracing::info!(run_id = %run, "worker step failed after another worker took its Run");
-		return Ok(());
-	}
+		if renew(leases.as_ref(), run, token, seconds).await? {
+			"renewed"
+		} else {
+			timings::outcome("lease_lost");
+			tracing::info!(
+				run_id = %run,
+				fence_conflict,
+				lease_renewal = "refused",
+				lease_lost = true,
+				lease_loss_reason = "unknown",
+				sqlstate,
+				"worker step failed and lease renewal was refused"
+			);
+			return Ok(());
+		}
+	} else {
+		"not_attempted"
+	};
 	// A commit during the step has already failed it with Stale, or is reported
 	// here: either way the step's own result says what happened, and its
 	// recovery below must run from the fresh epoch (ADR 0153).
@@ -328,23 +347,27 @@ async fn advance_step(
 		timings::outcome("recovery");
 		let metadata = scope.metadata();
 		// A Run that keeps failing the same way logs it once, then a count (#1428).
-		let subject = format!("{} {}", metadata.id, error.repeat_key());
+		let subject = format!(
+			"{} {} {fence_conflict} {sqlstate}",
+			metadata.id,
+			error.repeat_key()
+		);
 		match STEP_FAILURES
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.failed("worker_step", &subject, std::time::Instant::now())
 		{
 			Report::First => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
 			}
 			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
 			}
 			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, %error, "worker step requires recovery")
+				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, %error, "worker step requires recovery")
 			}
 		}
-		let failure = if lease_lost {
+		let failure = if fence_conflict {
 			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
 			StepFailure {
@@ -489,7 +512,9 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(activation_sup.clone()),
-		move |child| Box::pin(run_activation.run(child, run_stopping)),
+		restarting(activation_sup.clone(), move |child| {
+			Box::pin(run_activation.clone().run(child, run_stopping.clone()))
+		}),
 	) {
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
 		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
@@ -499,15 +524,15 @@ pub async fn run_worker(
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
 		ChildContext::new().abort_under(terminal_sup.clone()),
-		move |child| {
+		restarting(terminal_sup.clone(), move |child| {
 			Box::pin(deliver_terminal_until(
 				child,
-				terminal,
-				leases,
+				terminal.clone(),
+				leases.clone(),
 				seconds,
-				term_stopping,
+				term_stopping.clone(),
 			))
-		},
+		}),
 	) {
 		background.abort_and_join().await;
 		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
@@ -532,6 +557,49 @@ pub async fn run_worker(
 	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 	result
 }
+
+/// Child work that starts over on a task and token of its own when a database
+/// session of the last one ended unconfirmed. Each task is under `supervisor`,
+/// which the caller drains.
+fn restarting(
+	supervisor: DrainSupervisor,
+	work: impl for<'a> Fn(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + Sync + 'static,
+) -> impl for<'a> FnOnce(&'a mut OutsideTx) -> ChildWork<'a, Result<()>> + Send + 'static {
+	let work = Arc::new(work);
+	move |outside| {
+		Box::pin(async move {
+			loop {
+				let work = Arc::clone(&work);
+				let mut group = TaskGroup::new();
+				group
+					.try_spawn_root_with_context(
+						outside,
+						ChildContext::new().abort_under(supervisor.clone()),
+						move |child| {
+							Box::pin(async move {
+								let ended = work(&mut *child).await;
+								(ended, child.is_usable())
+							})
+						},
+					)
+					.map_err(|error| Error::Conflict(error.to_string()))?;
+				let Some(output) = group.join_first_unless_draining().await else {
+					return Ok(());
+				};
+				output.apply_refusal_note();
+				match output.value {
+					(Err(error), false) => {
+						tracing::warn!(%error, "a database session ended unconfirmed; its loop starts over");
+						tokio::time::sleep(Duration::from_secs(1)).await;
+					}
+					(ended, _) => return ended,
+				}
+			}
+		})
+	}
+}
+
+type ChildWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 async fn stopped(receiver: &mut watch::Receiver<bool>) {
 	while !*receiver.borrow_and_update() {
