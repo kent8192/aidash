@@ -5316,7 +5316,7 @@ impl Store {
 			slot.state = terminal_port::ended_state(end.phase())?;
 			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
 		}
-		if effects.accept_sources {
+		if effects.inference_close == InferenceCloseEffect::Accepted {
 			slot.recovery.main_inference = None;
 		}
 		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;
