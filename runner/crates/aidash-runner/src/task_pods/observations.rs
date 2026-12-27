@@ -134,7 +134,7 @@ pub(crate) fn unschedulable(pod: &Pod) -> bool {
 	condition(pod, "PodScheduled", "False", Some("Unschedulable"))
 }
 
-fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
+pub(super) fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
 	pod.status
 		.iter()
 		.flat_map(|s| s.conditions.iter().flatten())

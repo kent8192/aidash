@@ -118,6 +118,7 @@ pub struct Cluster {
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
+	pub resizes: Arc<Mutex<Vec<(String, Value)>>>,
 	port_busy: Arc<AtomicBool>,
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
@@ -572,7 +573,9 @@ impl KubeTransport for Cluster {
 		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod> {
-		self.patch(name, patch).await
+		let pod = self.patch(name, patch.clone()).await?;
+		self.resizes.lock().unwrap().push((name.to_owned(), patch));
+		Ok(pod)
 	}
 	fn watch(&self, _: &str) -> Watch {
 		Box::pin(futures::stream::pending())
@@ -771,6 +774,7 @@ impl KubeTransport for Cluster {
 					}
 					json!({"ready":true})
 				}
+				Some("v2_usage") => json!({"memory_current_bytes":500 << 20,"cpu_usage_usec":1000}),
 				Some("v2_storage_usage") => {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}

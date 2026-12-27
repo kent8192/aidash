@@ -489,6 +489,14 @@ async fn a_released_layer_is_gone() {
 /// arrive after the Task moved on.
 #[tokio::test]
 async fn a_late_command_never_reaches_a_newer_incarnation() {
+	let logs = Logs::default();
+	let captured = logs.clone();
+	let _subscriber = tracing::subscriber::set_default(
+		tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_writer(move || captured.clone())
+			.finish(),
+	);
 	let rig = Rig::new().await;
 	let (_, claim) = rig.running().await;
 	let uid = rig.claim_uid(&claim);
@@ -517,6 +525,16 @@ async fn a_late_command_never_reaches_a_newer_incarnation() {
 		refused(&rig.server, &late, "stale_generation").await;
 	}
 	assert_eq!((rig.cluster.pod(pod), rig.cluster.claim(&claim)), before);
+
+	let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+	assert!(
+		log.lines()
+			.any(|line| line.contains("stale_generation refused")
+				&& line.contains("reason=newer_journal")
+				&& line.contains("pod_generation=1")
+				&& line.contains(current["body"]["placement"]["pod_id"].as_str().unwrap())),
+		"{log}"
+	);
 
 	// The claim was replaced: a command for the old one does not find it.
 	accepted(&rig.server, &at(request("pod_stop"), 2, 2)).await;
