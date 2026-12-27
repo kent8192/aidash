@@ -7390,6 +7390,8 @@ pub(crate) mod safety_stop;
 mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
+#[path = "execution/script_command.rs"]
+pub(crate) mod script_command;
 #[path = "execution/session_host.rs"]
 mod session_host;
 #[path = "execution/subnodes.rs"]
@@ -7469,7 +7471,6 @@ impl WorkerAuthority {
 				staged: StagedAttachments,
 			},
 		}
-
 		let mut call = self.call().await?;
 		let result = async {
 			if home.local() {

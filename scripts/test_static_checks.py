@@ -1046,6 +1046,84 @@ class SharedManifestTests(unittest.TestCase):
                 self.assertIn(f"at {where} ", error)
 
 
+class CargoLockTests(unittest.TestCase):
+    def test_every_lock_file_names_what_a_shared_crate_needs(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("Cargo.toml", "[workspace.dependencies]\nweb = { version = '1', package = 'real-web' }\n")
+        tree.write(
+            "crates/shared/Cargo.toml",
+            "[package]\nname = 'shared'\n[dependencies]\nflate2 = '1'\nweb.workspace = true\n"
+            "extra = { version = '1', optional = true }\n[dev-dependencies]\nrstest = '1'\n",
+        )
+        lock = "[[package]]\nname = 'shared'\nversion = '0.1.0'\ndependencies = ['real-web 1.0.0'{}]\n"
+        tree.write("Cargo.lock", lock.format(", 'flate2'"))
+        tree.write("enterprise/Cargo.lock", lock.format(", 'flate2'"))
+        tree.commit()
+        self.assertEqual(static_checks.check_cargo_locks(tree.root), [])
+        tree.write("enterprise/Cargo.lock", lock.format(""))
+        [error] = static_checks.check_cargo_locks(tree.root)
+        self.assertIn("enterprise/Cargo.lock: shared needs flate2", error)
+
+
+    def test_a_workspace_root_package_uses_its_own_dependency_aliases(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "Cargo.toml",
+            "[package]\nname = 'wsroot'\nversion = '0.1.0'\nedition = '2024'\n"
+            "[workspace]\nmembers = ['dep']\n"
+            "[workspace.dependencies]\nlegacy-alias = { package = 'real-web', path = 'dep' }\n"
+            "[dependencies]\nlegacy-alias.workspace = true\n",
+        )
+        tree.write("dep/Cargo.toml", "[package]\nname = 'real-web'\nversion = '0.1.0'\nedition = '2024'\n")
+        # This is the dependency name Cargo records for the alias.
+        lock = (
+            "version = 4\n"
+            "[[package]]\nname = 'real-web'\nversion = '0.1.0'\n"
+            "[[package]]\nname = 'wsroot'\nversion = '0.1.0'\ndependencies = [{}]\n"
+        )
+        tree.write("Cargo.lock", lock.format("'real-web'")).commit()
+        self.assertEqual(static_checks.check_cargo_locks(tree.root), [])
+        tree.write("Cargo.lock", lock.format(""))
+        [error] = static_checks.check_cargo_locks(tree.root)
+        self.assertIn("Cargo.lock: wsroot needs real-web", error)
+
+    def test_an_explicit_package_workspace_overrides_a_nearer_workspace(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = ['nested/member', 'dep']\nresolver = '3'\n"
+            "[workspace.dependencies]\nlegacy-alias = { package = 'real-web', path = 'dep' }\n",
+        )
+        tree.write("dep/Cargo.toml", "[package]\nname = 'real-web'\nversion = '0.1.0'\nedition = '2024'\n")
+        tree.write(
+            "nested/Cargo.toml",
+            "[workspace]\nmembers = ['other']\nresolver = '3'\n"
+            "[workspace.dependencies]\nlegacy-alias = { package = 'wrong-web', path = 'other' }\n",
+        )
+        tree.write(
+            "nested/other/Cargo.toml",
+            "[package]\nname = 'wrong-web'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        tree.write(
+            "nested/member/Cargo.toml",
+            "[package]\nname = 'consumer'\nversion = '0.1.0'\nedition = '2024'\nworkspace = '../..'\n"
+            "[dependencies]\nlegacy-alias.workspace = true\n",
+        )
+        lock = (
+            "version = 4\n"
+            "[[package]]\nname = 'consumer'\nversion = '0.1.0'\ndependencies = [{}]\n"
+            "[[package]]\nname = 'real-web'\nversion = '0.1.0'\n"
+        )
+        tree.write("Cargo.lock", lock.format("'real-web'")).commit()
+        self.assertEqual(static_checks.check_cargo_locks(tree.root), [])
+        tree.write("Cargo.lock", lock.format("'wrong-web'"))
+        [error] = static_checks.check_cargo_locks(tree.root)
+        self.assertIn("Cargo.lock: consumer needs real-web", error)
+
+
 class RunnerDockerManifestTests(unittest.TestCase):
     def setUp(self):
         self.tree = Tree()
@@ -2612,6 +2690,45 @@ class LockOrderTests(unittest.TestCase):
         # Removing an allowlisted acquisition flags the stale entry.
         self.file.write_text("fn old() {}")
         self.assertIn("stale", static_checks.check_lock_order(self.root, allowlist={entry: 1})[0])
+
+    def test_every_purgeable_table_needs_a_lock_resource(self):
+        database = self.root / "server/src/database"
+        (database / "lock_order").mkdir(parents=True, exist_ok=True)
+        (database / "classification.rs").write_text(
+            'table("workspaces", "ranked", TenantOwned),\n'
+            'table(\n\t"workspaces",\n\t"forgotten",\n\tTenantOwned,\n),\n'
+            'table("core", "deployment", DeploymentWide),\n'
+        )
+        (database / "lock_order/resources.rs").write_text('Ranked = 1 => "ranked",\n')
+        errors = static_checks.check_lock_order(self.root, allowlist={})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("forgotten has no LockResource", errors[0])
+
+    def test_ranked_and_unranked_named_tables_are_checked_for_tenant_purge(self):
+        database = self.root / "server/src/database"
+        (database / "lock_order").mkdir(parents=True, exist_ok=True)
+        (database / "classification.rs").write_text(
+            'named("identity", "ranked_named"),\n'
+            'named(\n\t"identity",\n\t"unranked_named",\n),\n'
+            'table("identity", "deployment", DeploymentWide),\n'
+            'audit("identity", "retained_audit"),\n'
+            'tombstone("identity", "retained_tombstone"),\n'
+        )
+        extension = self.root / "enterprise/server/src"
+        extension.mkdir(parents=True)
+        (extension / "classification.rs").write_text(
+            'table("extension", "ranked_extension", TenantOwned),\n'
+            'table("extension", "unranked_extension", TenantOwned),\n'
+            'table("extension", "retained_deployment", DeploymentWide),\n'
+        )
+        (database / "lock_order/resources.rs").write_text(
+            'RankedNamed = 1 => "ranked_named",\n'
+            'RankedExtension = 2 => "ranked_extension",\n'
+        )
+        errors = static_checks.check_lock_order(self.root, allowlist={})
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("unranked_named has no LockResource" in error for error in errors))
+        self.assertTrue(any("unranked_extension has no LockResource" in error for error in errors))
 
     def test_rust_impl_for_update_or_share_is_not_treated_as_sql_lock(self):
         self.file.write_text(
@@ -4842,6 +4959,103 @@ class GatewayGrantsTests(unittest.TestCase):
         self.assertEqual(check("('default_time_zone', true)"), [])
         self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
         self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
+
+
+class EgressScopeForwardingTests(unittest.TestCase):
+    def test_missing_defaulted_trait_method_on_durable_scopes_is_caught(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/egress.rs",
+            """
+            pub trait Meter: Send + Sync {
+                async fn charge(&self) -> Result<()>;
+                async fn check_active(&self) -> Result<()> { Ok(()) }
+            }
+            pub trait EgressScopes: Send + Sync {
+                async fn resolve(&self) -> Result<()>;
+                async fn admit_app_api(&self) -> Result<()> { Err(denied) }
+            }
+            """,
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress.rs",
+            """
+            impl EgressScopes for CallerTask {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+                async fn admit_app_api(&self) -> Result<()> { Ok(()) }
+            }
+            impl Meter for ScopedMeter {
+                async fn charge(&self) -> Result<()> { Ok(()) }
+                async fn check_active(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/own_task.rs",
+            """
+            impl EgressScopes for DurableScopes {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        errors = static_checks.check_egress_scope_forwarding(tree.root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("DurableScopes", errors[0])
+        self.assertIn("admit_app_api", errors[0])
+
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/own_task.rs",
+            """
+            impl EgressScopes for DurableScopes {
+                async fn resolve(&self) -> Result<()> { Ok(()) }
+                async fn admit_app_api(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_egress_scope_forwarding(tree.root), [])
+
+
+class GraphqlSerialResolversTests(unittest.TestCase):
+    def test_parallel_query_root_and_unlocked_complex_resolver_are_caught(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        gql = "server/src/apps/collections/graphql.rs"
+        tree.write(
+            gql,
+            """
+            #[Object]
+            impl QueryRoot {
+                async fn records(&self) -> Result<()> { Ok(()) }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self) -> Result<()> { Ok(()) }
+            }
+            """,
+        )
+        errors = static_checks.check_graphql_serial_resolvers(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("Object(serial)" in e for e in errors))
+        self.assertTrue(any("CollectionObject::rules" in e for e in errors))
+
+        tree.write(
+            gql,
+            """
+            #[Object(serial)]
+            impl QueryRoot {
+                async fn records(&self) -> Result<()> { Ok(()) }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self) -> Result<()> {
+                    let _g = gql.db_serial.lock().await;
+                    Ok(())
+                }
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
 
 
 class CommandTests(unittest.TestCase):
