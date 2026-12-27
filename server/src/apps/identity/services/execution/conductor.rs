@@ -1242,7 +1242,9 @@ impl WorkerAuthority {
 			self.with_lease_released(
 				&f.store,
 				run,
-				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key),
+				Box::pin(work_queues::migrate::prefetch_recovery_files(
+					outside, f, run, op, &input, key,
+				)),
 			)
 			.await?
 		} else {

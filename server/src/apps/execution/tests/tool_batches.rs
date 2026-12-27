@@ -2425,6 +2425,10 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 		.await
 		.expect("Closing Extraction must call its model");
 
+	// The gate signals entry while other short transactions may still be
+	// finishing. Observe both locks after the same interval used to detect
+	// idle transactions. The provider cannot answer until we release it.
+	tokio::time::sleep(Duration::from_millis(700)).await;
 	// While the model answers, a Run step takes the locks it needs at once.
 	let mut step = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::scalar_one::<i32>(
@@ -2464,9 +2468,6 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 	.await
 	.expect("the Run row is free during the model call");
 	step.rollback().await.unwrap();
-	// A transaction held across the call would be idle for longer than the
-	// check's 500 ms threshold by now.
-	tokio::time::sleep(Duration::from_millis(700)).await;
 	let idle: Vec<Option<String>> = sqlx::query_scalar(
 		"SELECT application_name FROM pg_stat_activity WHERE datname = $1 \
 		 AND state = 'idle in transaction' AND state_change < now() - interval '500 milliseconds'",

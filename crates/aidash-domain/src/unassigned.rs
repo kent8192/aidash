@@ -98,6 +98,9 @@ pub enum ChildrenDecision {
 	Tell(Vec<UnassignedTask>),
 	/// Ask a person about these.
 	AskAboutUnassigned(Vec<UnassignedTask>),
+	/// The Home refused completion but no blocker can be named from the
+	/// Run's own view. Only a person can reconcile the remaining work.
+	AskAboutUnresolved,
 	/// Abandon these in the transaction that completes the parent.
 	FinishAbandoning(Vec<UnassignedTask>),
 	/// Abandon these now and wait: a handed-over child depends on them, so the
@@ -148,6 +151,17 @@ pub fn decide_children(summary: &ChildTaskSummary, told: &BTreeSet<Uuid>) -> Chi
 		return ChildrenDecision::Wait;
 	}
 	ChildrenDecision::AbandonAndWait(abandon)
+}
+
+/// Recheck visible children after the Home refused to commit. The refusal
+/// gives no permission to read a child or to abandon it on another attempt.
+pub fn after_refusal(summary: &ChildTaskSummary, told: &BTreeSet<Uuid>) -> ChildrenDecision {
+	match decide_children(summary, told) {
+		ChildrenDecision::Finish | ChildrenDecision::FinishAbandoning(_) => {
+			ChildrenDecision::AskAboutUnresolved
+		}
+		decision => decision,
+	}
 }
 
 /// The report entry that names the abandoned Tasks. Only the Home calls this, once,
