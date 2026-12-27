@@ -142,16 +142,21 @@ async fn a_held_task_can_end_after_admission_but_cannot_authorize_another_comman
 	p.close().await;
 }
 
-/// If the HTTP reply to a lapsed grant's final completion is lost after Home
-/// committed, the receiver reconciles the exact committed receipt without
-/// reopening reads, accepting new keys, accepting altered inputs, or bypassing
-/// explicit revocation.
+/// A lost reply permits a logical retry. Only the first commit supplies the
+/// completion and settlement, even if the retry supplies different content.
 #[rstest::rstest]
+#[case::home_only(2)]
+#[case::frozen(3)]
 #[tokio::test]
 async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_closed(
+	#[case] version: u64,
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	if version == 2 {
+		p.peers.legacy_home.set(()).unwrap();
+	}
+	let exchange = p.peers.exchange.get_or_init(Default::default);
 	lapse_grant(&p).await;
 	*p.drop_reply.lock().await = Some("run_message_complete".into());
 	for _ in 0..15 {
@@ -192,28 +197,56 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 	let (status, body) = command(&p, "task", json!({})).await;
 	assert_eq!(status, 403, "read on ended grant: {body}");
 
-	let frozen = run
-		.context
-		.final_settlement
-		.as_ref()
-		.expect("remote completion freezes its settlement");
-	let completion = run
-		.context
-		.final_completion
-		.as_ref()
-		.expect("completed run retains its completion receipt");
-	let mut exact = json!({
-		"run_id": p.admission,
-		"key": run.completion_key(),
-		"through_seq": 0,
-		"settlement_version": frozen.version,
-		"completion": completion,
-	});
-	frozen.attach(&mut exact).unwrap();
-	let (status, body) = command(&p, "run_message_complete", exact.clone()).await;
-	assert_eq!(status, 200, "exact terminal replay: {body}");
-	assert_eq!(body["text"], json!("Scoped remote result"));
-	assert_eq!(body["message_id"], json!(completion.message_id));
+	let exact = exchange
+		.lock()
+		.unwrap()
+		.lines()
+		.filter_map(|line| serde_json::from_str::<Value>(line).ok())
+		.find(|input| input["operation"] == "run_message_complete")
+		.expect("first completion sent to the Home")["data"]
+		.clone();
+	assert_eq!(exact["settlement_version"], json!(version));
+	assert_eq!(exact.get("settlement").is_some(), version == 3);
+	let completion = run.context.final_completion.as_ref().unwrap();
+	let before = home_task(&p).await;
+	let (status, receipt) = command(&p, "run_message_complete", exact.clone()).await;
+	assert_eq!(status, 200);
+	assert_eq!(receipt["text"], json!("Scoped remote result"));
+	assert_eq!(receipt["message_id"], json!(completion.message_id));
+
+	let mut text = exact.clone();
+	text["completion"]["text"] = json!("different answer");
+	let mut changed = exact.clone();
+	changed["settlement"] = json!({"invalid":true});
+	let mut omitted = exact.clone();
+	omitted.as_object_mut().unwrap().remove("settlement");
+	for retry in [text, changed, omitted] {
+		let (status, body) = command(&p, "run_message_complete", retry).await;
+		assert_eq!(status, 200);
+		assert_eq!(body, receipt);
+	}
+	assert_eq!(home_task(&p).await, before);
+	let after =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert_eq!(after.messages.len(), snapshot.messages.len());
+	let results: Vec<Value> = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("result"))
+			.from(Alias::new("authorization_remote_commands"))
+			.and_where(Expr::col(Alias::new("grant_id")).eq(Expr::value(p.grant)))
+			.and_where(Expr::col(Alias::new("request_key")).eq(Expr::value(format!(
+				"run_message_complete:{}",
+				run.completion_key()
+			))))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(p.a.store.control_pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(results, vec![receipt]);
 
 	let mut new_key = exact.clone();
 	new_key["key"] = json!(format!("{}:complete:fresh", p.admission));
@@ -221,13 +254,7 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 	assert_eq!(status, 403, "uncommitted completion key: {body}");
 
 	let mut altered = exact.clone();
-	altered["settlement_version"] = json!(if frozen.version
-		== aidash_domain::federation::execution::settlement::SettlementVersion::Frozen
-	{
-		2
-	} else {
-		3
-	});
+	altered["settlement_version"] = json!(if version == 3 { 2 } else { 3 });
 	let (status, body) = command(&p, "run_message_complete", altered).await;
 	assert_eq!(status, 409, "altered payload on committed key: {body}");
 
