@@ -97,6 +97,91 @@ pub struct ModelConfig {
 	/// them off.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_mode: Option<CacheMode>,
+	/// Optional vendor family identifier declared on Keyless (`openai_compatible`)
+	/// model definitions (ADR 0270). Omitted when absent so stored digests stay
+	/// unchanged.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model_family: Option<String>,
+}
+
+/// Canonical vendor family identifier used for cross-model Goal judgment
+/// separation (ADR 0270).
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelFamily(String);
+
+impl ModelFamily {
+	pub fn parse(raw: &str) -> Result<Self> {
+		let trimmed = raw.trim();
+		if trimmed != raw
+			|| trimmed.is_empty()
+			|| trimmed.len() > 64
+			|| !trimmed
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+		{
+			return Err(Error::Invalid(
+				"model_family must be 1 to 64 lowercase ASCII letters, digits, hyphens, or underscores"
+					.into(),
+			));
+		}
+		Ok(Self(normalize_vendor_family(trimmed)))
+	}
+
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::fmt::Display for ModelFamily {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl AsRef<str> for ModelFamily {
+	fn as_ref(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::ops::Deref for ModelFamily {
+	type Target = str;
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl TryFrom<String> for ModelFamily {
+	type Error = Error;
+
+	fn try_from(value: String) -> Result<Self> {
+		Self::parse(&value)
+	}
+}
+
+impl From<ModelFamily> for String {
+	fn from(value: ModelFamily) -> Self {
+		value.0
+	}
+}
+
+fn normalize_vendor_family(raw: &str) -> String {
+	let lower = raw.trim().to_ascii_lowercase();
+	match lower.as_str() {
+		"anthropic" => "anthropic".into(),
+		"openai" => "openai".into(),
+		"google" => "google".into(),
+		"deepseek" => "deepseek".into(),
+		"qwen" => "qwen".into(),
+		"meta" | "meta-llama" => "meta".into(),
+		"mistral" | "mistralai" => "mistral".into(),
+		"x-ai" | "xai" => "xai".into(),
+		"cohere" => "cohere".into(),
+		_ => lower,
+	}
 }
 
 /// The provider API a model route speaks. The transport never switches
@@ -678,6 +763,42 @@ impl ModelConfig {
 			Some("deepseek") => "deepseek",
 			_ => "other",
 		}
+	}
+
+	/// Validate optional `model_family` on registration (ADR 0270). Only
+	/// Keyless (`openai_compatible`) definitions may declare one.
+	pub fn validate_model_family(&self) -> Result<()> {
+		let Some(raw) = &self.model_family else {
+			return Ok(());
+		};
+		if self.provider != OPENAI_COMPATIBLE {
+			return Err(Error::Invalid(format!(
+				"model {} cannot declare model_family; only Keyless (openai_compatible) models may declare it",
+				self.model_id
+			)));
+		}
+		ModelFamily::parse(raw)?;
+		Ok(())
+	}
+
+	/// Derive the canonical `ModelFamily` for cross-model Goal judgment
+	/// separation (ADR 0270). Returns `None` for Keyless models without a
+	/// declared `model_family` or any unclassifiable route.
+	pub fn model_family(&self) -> Option<ModelFamily> {
+		if self.uses_plan_connection() || self.provider == "chatgpt" {
+			return Some(ModelFamily("openai".into()));
+		}
+		if self.is_openrouter() {
+			let prefix = self.model_id.split_once('/')?.0.trim().to_ascii_lowercase();
+			return ModelFamily::parse(&prefix).ok();
+		}
+		if self.provider == OPENAI_COMPATIBLE {
+			return self
+				.model_family
+				.as_deref()
+				.and_then(|raw| ModelFamily::parse(raw).ok());
+		}
+		None
 	}
 
 	/// An `explicit` declaration is accepted only for allowlisted slugs.

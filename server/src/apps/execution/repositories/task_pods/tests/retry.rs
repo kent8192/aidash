@@ -157,6 +157,7 @@ impl RetryFixture {
 				goal: goal.clone(),
 				judgment: judgment.clone(),
 				model: None,
+				same_family_judge: false,
 				cost_nanocredits: None,
 				judged_at: Utc::now(),
 				input_digest: None,
