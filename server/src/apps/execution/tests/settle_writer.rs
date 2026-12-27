@@ -1526,18 +1526,10 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	let rig = Readers::new(database, 1).await;
 	let pool = rig.store.pool.fixture_driver();
 	let child_id = rig.readers[0].0.id;
-	test_root(async |outside| {
-		rig.store
-			.control(
-				outside,
-				&rig.scope,
-				child_id,
-				aidash_domain::RunControlAction::Pause,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	rig.store
+		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
 
 	// Hold row lock on recipient row (simulating Decline / Activation claim).
 	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
@@ -1586,16 +1578,11 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	);
 	tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		test_root(async |outside| {
-			rig.store
-				.control(
-					outside,
-					&rig.scope,
-					child_id,
-					aidash_domain::RunControlAction::Resume,
-				)
-				.await
-		}),
+		rig.store.control(
+			&rig.scope,
+			child_id,
+			aidash_domain::RunControlAction::Resume,
+		),
 	)
 	.await
 	.expect("leaf inbox lock on recipient must not block source Run")
@@ -1603,18 +1590,10 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	inbox_tx.commit().await.unwrap();
 
 	// Pause again and verify clean delivery once recipient FOR UPDATE is gone.
-	test_root(async |outside| {
-		rig.store
-			.control(
-				outside,
-				&rig.scope,
-				child_id,
-				aidash_domain::RunControlAction::Pause,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	rig.store
+		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
 	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 }
@@ -1630,20 +1609,14 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 	let pool = rig.store.pool.fixture_driver();
 
 	// Open gen 1 (manual_pause) -> resolve gen 1 (resume) -> reopen gen 2 (safety_stop).
-	test_root(async |outside| {
-		rig.store
-			.control(outside, &rig.scope, run, Action::Pause)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		rig.store
-			.control(outside, &rig.scope, run, Action::Resume)
-			.await
-	})
-	.await
-	.unwrap();
+	rig.store
+		.control(&rig.scope, run, Action::Pause)
+		.await
+		.unwrap();
+	rig.store
+		.control(&rig.scope, run, Action::Resume)
+		.await
+		.unwrap();
 	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 	rig.store
 		.control_one_in_as(
@@ -1719,18 +1692,10 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 			.unwrap();
 
 	// Open an Intervention before deletion.
-	test_root(async |outside| {
-		rig.store
-			.control(
-				outside,
-				&rig.scope,
-				run,
-				aidash_domain::RunControlAction::Pause,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	rig.store
+		.control(&rig.scope, run, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
 	let after_pause_rev: i64 =
 		sqlx::query_scalar("SELECT control_revision FROM task_executions WHERE id = $1")
 			.bind(run)
@@ -1843,18 +1808,10 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 ) {
 	let rig = Readers::new(database, 1).await;
 	let child_id = rig.readers[0].0.id;
-	test_root(async |outside| {
-		rig.store
-			.control(
-				outside,
-				&rig.scope,
-				child_id,
-				aidash_domain::RunControlAction::Pause,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	rig.store
+		.control(&rig.scope, child_id, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
 
 	// Also queue a valid SettleRequest on the exact same Card.
 	let task = running(&rig.store, &rig.scope, rig.card, None).await;
