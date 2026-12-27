@@ -12,10 +12,18 @@ async fn patch(p: &Pair, revision: i64, goal: Option<&str>) -> (u16, Value) {
 	.await
 }
 
+async fn task_at_home(p: &Pair, id: Uuid) -> aidash_domain::Task {
+	aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, id).await
+	})
+	.await
+	.unwrap()
+}
+
 async fn running(p: &Pair) -> aidash_domain::Task {
 	for _ in 0..4 {
 		p.step().await;
-		let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+		let task = task_at_home(p, p.task).await;
 		if task.status == aidash_domain::TaskStatus::Running {
 			return task;
 		}
@@ -31,7 +39,7 @@ async fn editing_before_activation_invalidates_the_old_admission(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = task_at_home(&p, p.task).await;
 	let (status, changed) = patch(&p, task.revision, Some("Check the report")).await;
 	assert_eq!(status, 200, "{changed}");
 	assert_eq!(changed["goal"], "Check the report");
@@ -48,7 +56,7 @@ async fn an_unclaimed_run_pins_the_goal_before_and_after_a_lost_activation_reply
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let original = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let original = task_at_home(&p, p.task).await;
 	let (entered, release) = p
 		.peers
 		.activation_reply
@@ -61,7 +69,7 @@ async fn an_unclaimed_run_pins_the_goal_before_and_after_a_lost_activation_reply
 				.await
 				.expect("receiver reached the activation response");
 			assert_eq!(p.run().await.id, p.admission);
-			let queued = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+			let queued = task_at_home(&p, p.task).await;
 			assert_eq!(queued.status, aidash_domain::TaskStatus::Open);
 			assert!(queued.owner.is_none());
 			let result = patch(&p, original.revision, Some("Replace the report")).await;
@@ -76,7 +84,7 @@ async fn an_unclaimed_run_pins_the_goal_before_and_after_a_lost_activation_reply
 	assert!(activation.0 >= 400, "{activation:?}");
 	let (status, body) = patch(&p, original.revision, Some("Replace the report")).await;
 	assert_eq!(status, 409, "{body}");
-	let unchanged = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let unchanged = task_at_home(&p, p.task).await;
 	assert_eq!(unchanged.revision, original.revision);
 	assert_eq!(unchanged.goal, original.goal);
 	assert_eq!(running(&p).await.id, p.task);
@@ -89,7 +97,7 @@ async fn adding_a_goal_cannot_strand_a_queued_or_running_receiver(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let queued = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let queued = task_at_home(&p, p.task).await;
 	assert_eq!(queued.status, aidash_domain::TaskStatus::Open);
 	let (status, body) = patch(&p, queued.revision, Some("Check another report")).await;
 	assert_eq!(status, 409, "{body}");
@@ -110,14 +118,16 @@ async fn adding_a_goal_cannot_strand_a_queued_or_running_receiver(
 	}
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
-	let completed = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let completed = task_at_home(&p, p.task).await;
 	assert_eq!(completed.status, aidash_domain::TaskStatus::Completed);
 	assert_eq!(completed.goal, None);
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, held.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, held.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		snapshot
 			.messages
@@ -138,7 +148,7 @@ async fn only_a_live_execution_pins_the_current_goal(
 ) {
 	let mut p = scoped_pair;
 	let original = "Report whether the chart shows nine units";
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = task_at_home(&p, p.task).await;
 	let (status, initial) = patch(&p, task.revision, Some(original)).await;
 	assert_eq!(status, 200, "{initial}");
 	let grants = format!("/api/tasks/{}/remote-grants", p.task);
@@ -198,8 +208,9 @@ async fn legacy_parent_recognizes_a_pinned_child_goal_as_a_definite_refusal(
 	let p = scoped_pair;
 	p.list_onward_tools().await;
 	let home = Home::new(p.b.clone(), p.run().await);
-	let child = home
-		.create_task(
+	let child = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"legacy-child",
 			&NewTask {
 				task_model: None,
@@ -212,7 +223,9 @@ async fn legacy_parent_recognizes_a_pinned_child_goal_as_a_definite_refusal(
 			},
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let grant = Uuid::new_v4();
 	let grants = format!("/api/tasks/{}/remote-grants", child.id);
 	let (status, prepared) = request(
@@ -234,7 +247,7 @@ async fn legacy_parent_recognizes_a_pinned_child_goal_as_a_definite_refusal(
 	)
 	.await;
 	assert_eq!(status, 200, "{started}");
-	let before = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let before = task_at_home(&p, child.id).await;
 	let parent = p.run().await;
 	let (status, body) = command_refusals::command(
 		&p,
@@ -255,7 +268,7 @@ async fn legacy_parent_recognizes_a_pinned_child_goal_as_a_definite_refusal(
 	);
 	assert_eq!(body["tool_refusal"], true);
 	assert_eq!(body["code"], "remote_goal_pinned");
-	let after = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let after = task_at_home(&p, child.id).await;
 	assert_eq!(after.goal, before.goal);
 	assert_eq!(after.revision, before.revision);
 	let unchanged = p.run().await;
