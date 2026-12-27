@@ -1037,6 +1037,28 @@ async fn capacity_routes_describe_live_pods_and_lease_routes_are_gone() {
 	}
 }
 
+/// A spare without a storage slot must not consume another Task's lease.
+#[tokio::test]
+async fn an_unschedulable_spare_yields_to_a_task() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let task = request("pod_ensure");
+	let original = accepted(&server, &task).await;
+	cluster.unschedulable.store(true, Ordering::SeqCst);
+	let warm = request("warm_pod_ensure");
+	let (status, refusal) = tokio::time::timeout(Duration::from_secs(5), send(&server, &warm))
+		.await
+		.expect("a scheduling refusal must release the execution lock");
+	assert_eq!(status, 503, "{refusal}");
+	assert_eq!(refusal["code"], "pod_unavailable");
+	let again = accepted(&server, &task).await;
+	assert_eq!(again["pod"], original["pod"]);
+	assert_eq!(cluster.claim_names().len(), 2);
+	accepted(&server, &request("warm_pod_retire")).await;
+	assert_eq!(cluster.claim_names().len(), 1);
+}
+
 #[tokio::test]
 async fn locked_space_transfer_only_streams_on_demand_before_claim_task() {
 	use sha2::{Digest, Sha256};

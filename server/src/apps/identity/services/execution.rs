@@ -3666,6 +3666,25 @@ impl WorkerAuthority {
 		input: Value,
 		key: &'a str,
 	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+		self.drive_tool_before_restore(
+			outside,
+			store,
+			run,
+			(name, key),
+			input,
+			std::future::ready(()),
+		)
+	}
+
+	fn drive_tool_before_restore<'a>(
+		&'a self,
+		outside: &'a mut aidash_application::OutsideTx,
+		store: &'a Store,
+		run: &'a Run,
+		(name, key): (&'a str, &'a str),
+		input: Value,
+		before_restore: impl std::future::Future<Output = ()> + Send + 'a,
+	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 		Box::pin(async move {
 			if !run.is_local(store.deployment.as_str()) {
 				return Err(Error::ForbiddenBecause(
@@ -3785,11 +3804,10 @@ impl WorkerAuthority {
 				let mut placed = None;
 				let mut rounds = 0;
 				loop {
-					let access = Access::under_lease(outer.active_ref()?).await?;
 					match crate::apps::drives::tools::copy(
 						outside,
 						store,
-						access,
+						crate::apps::drives::tools::CopyAuthority::Worker(&mut outer),
 						run,
 						input.clone(),
 						placed.take(),
@@ -3812,8 +3830,13 @@ impl WorkerAuthority {
 					.await
 			};
 			if was_active && !outer.is_active() {
+				// A Drive copy or publication may already have committed. Loss
+				// of the step's authority must leave the invocation STARTED
+				// and withhold its receipt, never report a rejected call.
+				before_restore.await;
 				self.refresh_pod_file_authority(&mut outer, store, run)
-					.await?;
+					.await
+					.map_err(authority_gone_after_effect)?;
 			} else if !was_active && outer.is_active() {
 				outer.release().await?;
 			}
@@ -4850,7 +4873,7 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		// Read potential references under the outer lease before opening the mutation transaction.
-		catalog::list_in(lease, &Search::default()).await?;
+		catalog::pin_for_delegation(lease).await?;
 		let mut access = Access::under_lease(lease).await?;
 		let target = lease.delegation_task_read(task, &run.metadata()).await?;
 		if target.thread_id == run.thread_id && target.task_model.is_none() {
