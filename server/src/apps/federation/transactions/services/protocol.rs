@@ -12,6 +12,18 @@ use uuid::Uuid;
 
 use crate::apps::federation::transactions::serializers::protocol::TransactionDetails;
 
+/// Transaction RPCs run outside the ordinary visibility barrier. A raw lock
+/// refusal here can be a late authority read (ADR 0256). Keep it retryable
+/// without the pending header that would reject a scoped reservation. An
+/// explicit `TransactionPending` from the participant keeps its meaning.
+pub(crate) fn peer_error(error: Error) -> Error {
+	if error.has_database_code("55P03") {
+		Error::Unavailable("transaction protocol database lock busy".into())
+	} else {
+		error
+	}
+}
+
 #[derive(Clone)]
 pub struct Transactions {
 	runtime: Federation,
@@ -88,7 +100,9 @@ impl Transactions {
 		admitted: Admitted,
 		input: authority::Preflight,
 	) -> Result<serde_json::Value> {
-		authority::preflight(&self.runtime, &admitted, &input).await?;
+		authority::preflight(&self.runtime, &admitted, &input)
+			.await
+			.map_err(peer_error)?;
 		Ok(serde_json::json!({"authorized":true}))
 	}
 	pub(crate) async fn read_access(
@@ -96,7 +110,9 @@ impl Transactions {
 		admitted: Admitted,
 		input: authority::Preflight,
 	) -> Result<serde_json::Value> {
-		authority::read_access(&self.runtime, &admitted, &input).await?;
+		authority::read_access(&self.runtime, &admitted, &input)
+			.await
+			.map_err(peer_error)?;
 		Ok(serde_json::json!({"authorized":true}))
 	}
 	pub(crate) async fn authority_ticket(
@@ -104,20 +120,28 @@ impl Transactions {
 		admitted: Admitted,
 		id: Uuid,
 	) -> Result<authority::Preflight> {
-		authority::ticket(&self.runtime, &admitted, id).await
+		authority::ticket(&self.runtime, &admitted, id)
+			.await
+			.map_err(peer_error)
 	}
 	pub async fn reserve(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		require_atomic(&f, &admitted).await?;
-		participant::reserve(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		require_atomic(&f, &admitted).await.map_err(peer_error)?;
+		participant::reserve(&f, Some(&admitted), &admitted.sender.to_string(), &manifest)
+			.await
+			.map_err(peer_error)
 	}
 	pub async fn prepare(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::prepare(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::prepare(&f, Some(&admitted), &admitted.sender.to_string(), &manifest)
+			.await
+			.map_err(peer_error)
 	}
 	pub async fn finish(&self, admitted: Admitted, manifest: Share) -> Result<LocalStatus> {
 		let f = self.runtime.clone();
-		participant::finish(&f, Some(&admitted), &admitted.sender.to_string(), &manifest).await
+		participant::finish(&f, Some(&admitted), &admitted.sender.to_string(), &manifest)
+			.await
+			.map_err(peer_error)
 	}
 	pub async fn decision(&self, admitted: Admitted, id: Uuid) -> Result<Decision> {
 		let sender = admitted.sender.to_string();
@@ -129,7 +153,7 @@ impl Transactions {
 		)
 		.await
 		.map(Into::into)
-		.map_err(Into::into)
+		.map_err(|error| peer_error(error.into()))
 	}
 }
 

@@ -509,24 +509,34 @@ impl TestEnv {
 		duty_id
 	}
 
+	pub(super) fn browser_post(
+		&self,
+		person: &BrowserPerson,
+		path: &str,
+	) -> reqwest::RequestBuilder {
+		self.http
+			.post(format!("{}{path}", self.server.url))
+			.header("cookie", format!("__Host-aidash-session={}", person.secret))
+			.header("origin", OIDC_ORIGIN)
+			.header("x-aidash-csrf", person.secret.as_str())
+			.header("x-aidash-context", person.context.as_str())
+	}
+
 	pub(super) async fn graphql_raw(
 		&self,
 		person: Option<&BrowserPerson>,
 		raw_body: &str,
 	) -> (u16, Value) {
-		let mut req = self
-			.http
-			.post(format!("{}/api/app", self.server.url))
+		let req = match person {
+			Some(person) => self.browser_post(person, "/api/app"),
+			None => self.http.post(format!("{}/api/app", self.server.url)),
+		};
+		let resp = req
 			.header("content-type", "application/json")
-			.body(raw_body.to_owned());
-		if let Some(p) = person {
-			req = req
-				.header("cookie", format!("__Host-aidash-session={}", p.secret))
-				.header("origin", OIDC_ORIGIN)
-				.header("x-aidash-csrf", p.secret.as_str())
-				.header("x-aidash-context", p.context.as_str());
-		}
-		let resp = req.send().await.unwrap();
+			.body(raw_body.to_owned())
+			.send()
+			.await
+			.unwrap();
 		let status = resp.status().as_u16();
 		let bytes = resp.bytes().await.unwrap();
 		let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
