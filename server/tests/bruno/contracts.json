@@ -216,7 +216,7 @@
     "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
     "Entry": "3f08ff3348744a7a98e0c4fc4867c1cf45a968a1d10b6ee3ad24131d823474a8",
     "EntrySkill": "8faa472255b00d05bd47a2a6f49fc1f9c1fa1f57e82de18f06e0d561dc5a8bdf",
-    "Envelope": "1f338a6a5d6526bd5e4ca0772d21d71bea92edfb39dd1cb32a849efc41fe92a0",
+    "Envelope": "29f6d11eef6c652b65a3abb9bbdb69539d177a458c401b388ef6656510b57950",
     "Event": "234d19db56cd896cda662d332c52f4b8706856f0eca70ed9397daba34eb5bac8",
     "EventOutcome": "030b0495dad6aa26d81695ef78987c226c31dc7607f5790150bf756ff1e2b74b",
     "EventPage": "bcbc81980ffee885579f078361417669db9971510728098ccf7421aa4f2945c0",
@@ -256,7 +256,6 @@
     "FileEvidence": "5dfb4c7e86692b8792a46c6589788bce560e36ac171da83270955b36ac1122f7",
     "FileLocation": "a249e55ff0911e50f04d3278df67c65c24e1a351de9d5a1b0623a2c904739107",
     "FileScope": "62299f8d0df5d638ab2c4637c760199bcf194ba82277d69dda9dc38bf4be26fb",
-    "FileScope2": "29813b512fc15ee58ffda185f4403374f50f4a3a0d0a9b2b7583ce98904c52ba",
     "FilledSeat": "329375e696ab9de03d125f7940182b28fed333a9ae39b0d19c06f5bbd516f585",
     "FilterExpr": "d6ebbd0088d5c87a10c13639452fd4f059f3a1a6020faf3ce74a37bdf73d6c85",
     "Finding": "9696b3b60c0470422f30054a47e90507063564a05f41f41ef87acd14138b626c",
@@ -444,7 +443,6 @@
     "Pinned": "c8a88720e141ad3b3e79e9c5f7861393a9e4800fd95a06b530886d7919fc5ed4",
     "PinnedAgentPlugin": "48d4e3e2f60020fb548f9f9765697e6912ca9c365530a72c03e28788d0d337b4",
     "PinnedServer": "405202b4bd5f3446b8d589fe92f6a9d6984464bd6ee6dd0f5a62cb0350098953",
-    "PinnedSkillLoad": "806c77a013bd5ae258bc85f2494c4e8e5e8857301f11bee3f0dd9cc0b1717699",
     "PinnedTool": "ea97675a4b1e67cf76f02a36734ac23fdb3b7b9d8c583bda280df007617d16b4",
     "PlacementFailureCode": "31683069e3592308dda3c46c33a6e2d33acbbac81fcfebc06e8082b9e86d2a4d",
     "PlacementWait": "740da680a74ac348205ea8abf14297a93991d415d790c3db307e46d622a44bec",
@@ -500,9 +498,6 @@
     "ProviderFailureCode": "63414df84a61b7840fd4c477ad503fef6781a9d86fb01fd3f88bae73467d2c2a",
     "ProviderIdentity": "cc04629214d47c297938eaff332b5ab545d4b8b0046ac3e25fe946d1f28719d9",
     "ProviderToolActivity": "56be077c84494d932ca45250cfef52e2a11c50a0146e67472eeb2e8744b46668",
-    "PublicSkillFileEntry": "620faa9099b59afd3a8d8b775a3448f1d304a10db16c6fca8e6d0529326846d6",
-    "PublicSkillFileMetadata": "475c75ef19e969747211aafcd7951cc73c72051910ffc27a2931552fead48293",
-    "PublicSkillMetadata": "1483fe9792519c87251e2fda196d05a04a1e43b26af308e47271dfb8abcc340d",
     "PurgeProgress": "2d641f5d65b79d06c9c9ea8b8fb2e1a82afcdb51f4e1cb22bff473954a851353",
     "QualifiedRef": "1932e34edd9c08f547a7435a089cc6f454cd4f8b3e00dfaa94dd4caae23d608b",
     "QueueEvent": "3d50cdc31b7d63eba88662be82e5ca8b8791dd8a44f0439fbf2501f32a79a154",
@@ -539,7 +534,6 @@
     "RegistryCreateResult": "6e2335c88253fd9ab105939954ba5a1924026594e2b54d9851c1f9ff7976603a",
     "RegistryVersion": "c85287f2af401919251554ea208fc9fbeca88cf094973680042de0869967d88b",
     "RegistryVersions": "9ac3035dde65937870b3ff5a032e3a2cfef6f2583c7f73ef5741f9fc40b1cb09",
-    "ReleaseSkillLoad": "1d00967d95e396483bb279b591eaaf308075d08dc4007c2a99d1f51ce30e93e6",
     "RemoteDeclineExecution": "0db24bdcfb04eea8bf59d3b21d7173ed9429a7d34e95c5ca37bc94baf56cb0ff",
     "RemoteDeclineGrant": "e43c5fefefcfacb953fb1324e3aa7534073f1d708c1482da3b07c79a76f20637",
     "RemoteExecutionActivation": "295ddf7f1680739f094d5228243b52bf638411f668d6b38edfb63489de47c937",
@@ -664,12 +658,7 @@
     "SiteSignin": "2c22f8f50f9fd824e614188dcaa499af514d3fa5d401e6387b1535cf3d2b97dd",
     "SiteSigninDeletion": "32e95d4dd827c904f9ed0a445a116f02d02e92a495a9dc541f602c108026c0a5",
     "SkillAttachment": "8192c6252c50ca6e9f2f9c79809d712ee5c446457a770fe50b7a5eabcdc1138c",
-    "SkillCorrection": "276354bc1e97500c254d94308e956774743716027f7dd239cc5feef7ff19ebfe",
     "SkillFile": "a1ce8ffc294b733555f16aada72f20c71dad5ed2e5f5fe84889a309b57e4af07",
-    "SkillFileProvenance": "4a22e3c4cb9ce62be293c9142f48d357ff6372cef5f0e519771b1fc7632749d5",
-    "SkillListOutcome": "6752d17a66c59d351a40a092b463e0c85ad267aa505d2f52a85b1cb944681c1a",
-    "SkillLoadOutcome": "0fc311d57ef1b9de3b885a6d461f4f6d7115403ee13fb6b6e30cecae1b8b3c3a",
-    "SkillReadOutcome": "78603a55d005c8065a9327158596f51eb4d0c8dbc932d987a1e41c1359240e23",
     "Snapshot": "5af5b7a03b1470ce795682e9efed5722d2b8dfee9681ecd0aeb2552e186a14cf",
     "Spend": "e807292f24711172432d11b4bbc98edb827bebd8b3b1bfbdd113f7d1fc8812d3",
     "StandingDecline": "3f3ccd9ce35de89b8f53e2f5ce2ac95c56a420ba329a4936e52c4a352ecbe978",
@@ -1915,12 +1904,6 @@
       ],
       "type": "object"
     },
-    "0fc311d57ef1b9de3b885a6d461f4f6d7115403ee13fb6b6e30cecae1b8b3c3a": {
-      "anyOf": [
-        { "$ref": "#/components/schemas/PinnedSkillLoad" },
-        { "$ref": "#/components/schemas/ReleaseSkillLoad" }
-      ]
-    },
     "101f65eddcb866f3aedadf495b00bdffd29db168fb1f6c4e1f93fac40ff9a0f2": {
       "additionalProperties": false,
       "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
@@ -2324,17 +2307,6 @@
         "embedding_calls",
         "embedding_call_limit"
       ],
-      "type": "object"
-    },
-    "1483fe9792519c87251e2fda196d05a04a1e43b26af308e47271dfb8abcc340d": {
-      "properties": {
-        "description": { "type": "string" },
-        "license": { "type": ["string", "null"] },
-        "name": { "type": "string" },
-        "origin": { "type": "string" },
-        "skill_id": { "format": "uuid", "type": "string" }
-      },
-      "required": ["skill_id", "name", "description", "origin", "license"],
       "type": "object"
     },
     "14c9b693545429b315b9f357f61fa4272f46c520a86b9925dfe7acc9a84ff01d": {
@@ -3539,15 +3511,6 @@
       ],
       "type": "object"
     },
-    "1d00967d95e396483bb279b591eaaf308075d08dc4007c2a99d1f51ce30e93e6": {
-      "properties": {
-        "files": { "items": { "type": "string" }, "type": "array" },
-        "loaded": { "type": "boolean" },
-        "skill": { "$ref": "#/components/schemas/PublicSkillMetadata" }
-      },
-      "required": ["skill", "files", "loaded"],
-      "type": "object"
-    },
     "1d595c8af0fa823df6901ec43f434a629aa6ebd870d390f99c611bae5ce24d13": {
       "properties": { "lifted": { "type": "boolean" } },
       "required": ["lifted"],
@@ -3681,47 +3644,6 @@
       },
       "required": ["key", "kind"],
       "type": "object"
-    },
-    "1f338a6a5d6526bd5e4ca0772d21d71bea92edfb39dd1cb32a849efc41fe92a0": {
-      "allOf": [
-        {
-          "anyOf": [
-            { "$ref": "#/components/schemas/SearchResult" },
-            { "$ref": "#/components/schemas/ReadResult" },
-            { "$ref": "#/components/schemas/RuntimeResult" },
-            { "$ref": "#/components/schemas/PatchResult" },
-            { "$ref": "#/components/schemas/SkillListOutcome" },
-            { "$ref": "#/components/schemas/SkillLoadOutcome" },
-            { "$ref": "#/components/schemas/SkillReadOutcome" },
-            { "$ref": "#/components/schemas/OutboundResult" },
-            {
-              "additionalProperties": true,
-              "description": "Scratch Space reads and searches, saves, copies and Background\nprocesses (#745). Last, so it only takes what no other result shape fits.",
-              "type": "object"
-            }
-          ]
-        },
-        {
-          "properties": {
-            "area_id": { "format": "uuid", "type": "string" },
-            "generation": { "format": "int64", "type": "integer" },
-            "operation_id": { "type": "string" },
-            "policy_revision": { "format": "int64", "type": "integer" },
-            "revision": { "format": "int64", "type": "integer" },
-            "status": { "type": "string" }
-          },
-          "required": [
-            "operation_id",
-            "status",
-            "policy_revision",
-            "area_id",
-            "generation",
-            "revision"
-          ],
-          "type": "object"
-        }
-      ],
-      "description": "Executable result alternatives shared by HTTP and model tool delivery.\nResult variants allow common envelope fields in composed OpenAPI schemas.\nInputs remain strict; outputs permit additive fields for forward compatibility."
     },
     "1f77c121c658c3af81c28b9463b4e465ebcbd03fce47913c7765a1e197dc58b3": {
       "properties": {
@@ -3976,15 +3898,6 @@
       "items": { "$ref": "#/components/schemas/ToolPattern" },
       "type": "array"
     },
-    "276354bc1e97500c254d94308e956774743716027f7dd239cc5feef7ff19ebfe": {
-      "properties": {
-        "field": { "type": "string" },
-        "requested": { "format": "uint", "minimum": 0, "type": "integer" },
-        "used": { "format": "uint", "minimum": 0, "type": "integer" }
-      },
-      "required": ["field", "requested", "used"],
-      "type": "object"
-    },
     "279d4fa0aa387057555deaeac67748332570412871418dbf88c83a10137df993": {
       "properties": {
         "input_modalities": { "items": { "type": "string" }, "type": "array" },
@@ -4191,16 +4104,6 @@
       ],
       "type": "object"
     },
-    "29813b512fc15ee58ffda185f4403374f50f4a3a0d0a9b2b7583ce98904c52ba": {
-      "oneOf": [
-        { "enum": ["working", "references", "received"], "type": "string" },
-        {
-          "description": "An Agent version's Reference Documents, read by the Runs of that\nversion only (#624).",
-          "enum": ["reference_documents"],
-          "type": "string"
-        }
-      ]
-    },
     "29bcd7fb1f4212822f96d156e530e5ac6e2cd06be9c6618ac7396c45d7f80f4f": {
       "description": "A Node Registration as its Tenant sees it.",
       "properties": {
@@ -4262,6 +4165,44 @@
         "updated_at"
       ],
       "type": "object"
+    },
+    "29f6d11eef6c652b65a3abb9bbdb69539d177a458c401b388ef6656510b57950": {
+      "allOf": [
+        {
+          "anyOf": [
+            { "$ref": "#/components/schemas/SearchResult" },
+            { "$ref": "#/components/schemas/ReadResult" },
+            { "$ref": "#/components/schemas/RuntimeResult" },
+            { "$ref": "#/components/schemas/PatchResult" },
+            { "$ref": "#/components/schemas/OutboundResult" },
+            {
+              "additionalProperties": true,
+              "description": "Scratch Space reads and searches, saves, copies and Background\nprocesses (#745). Last, so it only takes what no other result shape fits.",
+              "type": "object"
+            }
+          ]
+        },
+        {
+          "properties": {
+            "area_id": { "format": "uuid", "type": "string" },
+            "generation": { "format": "int64", "type": "integer" },
+            "operation_id": { "type": "string" },
+            "policy_revision": { "format": "int64", "type": "integer" },
+            "revision": { "format": "int64", "type": "integer" },
+            "status": { "type": "string" }
+          },
+          "required": [
+            "operation_id",
+            "status",
+            "policy_revision",
+            "area_id",
+            "generation",
+            "revision"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Executable result alternatives shared by HTTP and model tool delivery.\nResult variants allow common envelope fields in composed OpenAPI schemas.\nInputs remain strict; outputs permit additive fields for forward compatibility."
     },
     "2a2bf440d8345e9c63bddef91ee63d448f4069bb11f9a867a890f6668bea204b": {
       "properties": {
@@ -6666,25 +6607,6 @@
       "required": ["bindings", "installations"],
       "type": "object"
     },
-    "475c75ef19e969747211aafcd7951cc73c72051910ffc27a2931552fead48293": {
-      "properties": {
-        "file_id": { "format": "uuid", "type": "string" },
-        "media_type": { "type": "string" },
-        "path": { "type": "string" },
-        "provenance": { "$ref": "#/components/schemas/SkillFileProvenance" },
-        "scope": { "$ref": "#/components/schemas/FileScope2" },
-        "size": { "format": "uint64", "minimum": 0, "type": "integer" }
-      },
-      "required": [
-        "file_id",
-        "path",
-        "size",
-        "media_type",
-        "scope",
-        "provenance"
-      ],
-      "type": "object"
-    },
     "48b06e00f586aa767787944256fced543daf40e977252a143d8a5f46c389361f": {
       "properties": {
         "access": { "$ref": "#/components/schemas/AccessProfile" },
@@ -6801,16 +6723,6 @@
         "shared_pod",
         "completion_review"
       ],
-      "type": "object"
-    },
-    "4a22e3c4cb9ce62be293c9142f48d357ff6372cef5f0e519771b1fc7632749d5": {
-      "properties": {
-        "encoding": { "type": ["string", "null"] },
-        "kind": { "type": "string" },
-        "origin": { "type": "string" },
-        "skill_id": { "format": "uuid", "type": "string" }
-      },
-      "required": ["kind", "skill_id", "origin"],
       "type": "object"
     },
     "4a31911a151bae8e70ee8132074e9d6c7fe0377f1b0eb6cc3950e5e6a0f3b076": {
@@ -8065,14 +7977,6 @@
       "required": ["authorization_url"],
       "type": "object"
     },
-    "620faa9099b59afd3a8d8b775a3448f1d304a10db16c6fca8e6d0529326846d6": {
-      "properties": {
-        "path": { "type": "string" },
-        "size": { "format": "uint64", "minimum": 0, "type": "integer" }
-      },
-      "required": ["path", "size"],
-      "type": "object"
-    },
     "621883df0ddde0984168de55b3504dbe1e1f0886bd0f3ac3ff7bfe21b72f93c5": {
       "properties": {
         "created_at": { "format": "date-time", "type": "string" },
@@ -8514,28 +8418,6 @@
     "66c686912d267e8df61d3a41f3057e752f6ce1bd105cb9fae3cf574bfd7ffb63": {
       "description": "One tool name or `*` pattern, such as `file_*` or `registry:github/*`. Matching is\ncase-sensitive: an MCP server's tool name keeps its case in the key (`registry:weather/getWeather`).",
       "type": "string"
-    },
-    "6752d17a66c59d351a40a092b463e0c85ad267aa505d2f52a85b1cb944681c1a": {
-      "properties": {
-        "input_correction": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/SkillCorrection" },
-            { "type": "null" }
-          ]
-        },
-        "next_cursor": {
-          "format": "uint",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "skills": {
-          "items": { "$ref": "#/components/schemas/PublicSkillMetadata" },
-          "type": "array"
-        },
-        "truncated": { "type": "boolean" }
-      },
-      "required": ["skills", "next_cursor", "truncated"],
-      "type": "object"
     },
     "676896ccc5220032734182ed15e1cd0d4c0d77deea942fda6613b7509c310ee7": {
       "properties": {
@@ -10107,69 +9989,6 @@
       ],
       "type": "object"
     },
-    "78603a55d005c8065a9327158596f51eb4d0c8dbc932d987a1e41c1359240e23": {
-      "anyOf": [
-        {
-          "properties": {
-            "content": { "type": "string" },
-            "encoding": { "type": "string" },
-            "files": { "type": "null" },
-            "input_correction": {
-              "anyOf": [
-                { "$ref": "#/components/schemas/SkillCorrection" },
-                { "type": "null" }
-              ]
-            },
-            "next_offset": {
-              "format": "uint",
-              "minimum": 0,
-              "type": ["integer", "null"]
-            },
-            "offset": { "format": "uint", "minimum": 0, "type": "integer" },
-            "path": { "type": "string" },
-            "skill": { "$ref": "#/components/schemas/PublicSkillMetadata" },
-            "text": { "type": "string" },
-            "total_chars": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "truncated": { "type": "boolean" }
-          },
-          "required": [
-            "skill",
-            "path",
-            "content",
-            "next_offset",
-            "truncated",
-            "files"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "encoding": { "type": "string" },
-            "path": { "type": "string" },
-            "skill": { "$ref": "#/components/schemas/PublicSkillMetadata" },
-            "truncated": { "type": "boolean" }
-          },
-          "required": ["skill", "path", "encoding", "truncated"],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "encoding": { "type": "string" },
-            "metadata": {
-              "$ref": "#/components/schemas/PublicSkillFileMetadata"
-            },
-            "skill": { "$ref": "#/components/schemas/PublicSkillMetadata" },
-            "truncated": { "type": "boolean" }
-          },
-          "required": ["skill", "metadata", "encoding", "truncated"],
-          "type": "object"
-        }
-      ]
-    },
     "78d67fb47c9786a8fac53677df1904ece62fc8b8cde37d10d1ee5e9da09e342e": {
       "properties": {
         "estimated_tokens": {
@@ -10690,32 +10509,6 @@
         "subject": { "type": "string" }
       },
       "required": ["id", "identity", "subject", "occurred_at"],
-      "type": "object"
-    },
-    "806c77a013bd5ae258bc85f2494c4e8e5e8857301f11bee3f0dd9cc0b1717699": {
-      "properties": {
-        "content": { "type": "string" },
-        "files": {
-          "items": { "$ref": "#/components/schemas/PublicSkillFileEntry" },
-          "type": "array"
-        },
-        "next_offset": {
-          "format": "uint",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "path": { "type": "string" },
-        "skill": { "$ref": "#/components/schemas/PublicSkillMetadata" },
-        "truncated": { "type": "boolean" }
-      },
-      "required": [
-        "skill",
-        "path",
-        "content",
-        "next_offset",
-        "truncated",
-        "files"
-      ],
       "type": "object"
     },
     "81135ec7d93f0e7a4f7381be02db82d3de05bec97889efb93ce656e3b2232bab": {
@@ -21134,42 +20927,6 @@
       },
       "source": "server/src/apps/execution/capabilities/views/management.rs",
       "uuid_parameters": []
-    },
-    {
-      "json": true,
-      "method": "POST",
-      "name": "core_skill_list",
-      "path": "/api/executions/{id}/skills/list",
-      "query_parameters": [],
-      "responses": {
-        "200": { "schema": { "$ref": "#/components/schemas/Envelope" } }
-      },
-      "source": "server/src/apps/execution/capabilities/views/management.rs",
-      "uuid_parameters": ["id"]
-    },
-    {
-      "json": true,
-      "method": "POST",
-      "name": "core_skill_load",
-      "path": "/api/executions/{id}/skills/load",
-      "query_parameters": [],
-      "responses": {
-        "200": { "schema": { "$ref": "#/components/schemas/Envelope" } }
-      },
-      "source": "server/src/apps/execution/capabilities/views/management.rs",
-      "uuid_parameters": ["id"]
-    },
-    {
-      "json": true,
-      "method": "POST",
-      "name": "core_skill_read",
-      "path": "/api/executions/{id}/skills/read",
-      "query_parameters": [],
-      "responses": {
-        "200": { "schema": { "$ref": "#/components/schemas/Envelope" } }
-      },
-      "source": "server/src/apps/execution/capabilities/views/management.rs",
-      "uuid_parameters": ["id"]
     },
     {
       "json": true,

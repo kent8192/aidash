@@ -351,7 +351,7 @@ impl FileScopePort for Scope {
 	}
 	async fn execute(
 		&mut self,
-		action: Action<'_>,
+		action: Action,
 		_area: &mut Area,
 		input: Value,
 		_key: &str,

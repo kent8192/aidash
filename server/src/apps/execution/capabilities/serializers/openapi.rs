@@ -116,36 +116,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::skill_import,
 	)?;
-	contracts
-		.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Envelope>(
-			document,
-			views::management::skill_list,
-		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::skills::SkillList>(
-		document,
-		views::management::skill_list,
-	)?;
-	contracts.path(document, views::management::skill_list, &["Uuid"])?;
-	contracts
-		.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Envelope>(
-			document,
-			views::management::skill_load,
-		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::skills::SkillLoad>(
-		document,
-		views::management::skill_load,
-	)?;
-	contracts.path(document, views::management::skill_load, &["Uuid"])?;
-	contracts
-		.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Envelope>(
-			document,
-			views::management::skill_read,
-		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::skills::SkillRead>(
-		document,
-		views::management::skill_read,
-	)?;
-	contracts.path(document, views::management::skill_read, &["Uuid"])?;
 	contracts.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Area>(
 		document,
 		views::management::thread_run,

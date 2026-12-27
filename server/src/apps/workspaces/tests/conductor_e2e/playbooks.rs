@@ -796,7 +796,14 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 			{
 				let task = record["task"].as_str().unwrap();
 				if task != "c" && record["by"].is_object() && prompted.insert(task.to_owned()) {
-					scenario.responses.lock().unwrap().push_back(call(
+					let mut responses = scenario.responses.lock().unwrap();
+					if prompted.len() == 1 {
+						responses.push_back(call(
+							"capability_load",
+							json!({"alias": "task_plan_confirm"}),
+						));
+					}
+					responses.push_back(call(
 						"task_plan_confirm",
 						json!({"task":task,"result":"signed report","message":record["version"]}),
 					));
@@ -992,10 +999,17 @@ async fn taking_over_a_thread_running_as_written_needs_left_as_written(
 	let card = scenario.card().await;
 	let first = &card["task_plan"]["results"][0];
 	assert_eq!(first["task"], "a", "{card}");
-	scenario.responses.lock().unwrap().push_back(call(
-		"task_plan_confirm",
-		json!({"task":"a","result":"signed report","message":first["version"]}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+		responses.push_back(call(
+			"task_plan_confirm",
+			json!({"task":"a","result":"signed report","message":first["version"]}),
+		));
+	}
 	let run = scenario
 		.advance_until(|run| used_tool(run, "task_plan_confirm"))
 		.await;

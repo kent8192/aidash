@@ -2136,3 +2136,70 @@ async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
 		writes[5]
 	);
 }
+
+#[rstest]
+#[case::active(RunControl::Active)]
+#[case::cancelled(RunControl::Cancelled)]
+#[tokio::test]
+async fn failure_delivery_refusal_survives_reload(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] control: RunControl,
+) {
+	{
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		run.control = control;
+		run.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+			target: FailureTarget::Failed,
+			wake_at: now,
+			last_delivery_error: None,
+		}));
+		run.causes.end(TerminalCause::new(TerminalKind::CouldNot));
+	}
+	for attempt in 0..4 {
+		recover(
+			&repository,
+			repository.token,
+			if attempt == 1 {
+				ExecutionFailure::DatabaseUnavailable
+			} else {
+				ExecutionFailure::Other(format!("refused at attempt {attempt}"))
+			},
+			now + chrono::Duration::seconds(5 * attempt),
+		)
+		.await
+		.unwrap();
+		let mut guard = repository.run.lock().unwrap();
+		let run = guard.as_mut().unwrap();
+		(run.state, run.recovery) =
+			aidash_domain::run_state::decode(run.phase(), run.stored_pending().unwrap()).unwrap();
+		assert!(run.state.failure_delivery());
+		if attempt < 3 {
+			assert_eq!(run.control, control);
+			assert_eq!(
+				match &run.state {
+					RunState::Waiting(wait) => wait.deadline(),
+					_ => None,
+				},
+				Some(now + chrono::Duration::seconds(5 * (attempt + 1)))
+			);
+		}
+		assert_eq!(run.causes.ended_by(), Some(TerminalKind::CouldNot));
+	}
+	let guard = repository.run.lock().unwrap();
+	let run = guard.as_ref().unwrap();
+	if control == RunControl::Cancelled {
+		assert_eq!(run.control, RunControl::Cancelled);
+		assert_eq!(
+			match &run.state {
+				RunState::Waiting(wait) => wait.deadline(),
+				_ => None,
+			},
+			Some(now + chrono::Duration::seconds(3615))
+		);
+		return;
+	}
+	assert_eq!(run.control, RunControl::Paused);
+	assert!(run.causes.wait_detail().unwrap().contains("Resume"));
+}
