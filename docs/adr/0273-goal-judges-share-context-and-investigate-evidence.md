@@ -87,15 +87,44 @@ A new judgment after correction receives fresh allowances. Keep the
 existing correction limits. Recovery of the same judgment never resets
 either allowance.
 
-Persist the judge's progress and remaining allowances across interruptions.
-Resume the same investigation. Reuse settled results. If dispatch is
-uncertain, recover that attempt or request intervention under ADR 0238.
-Never automatically repeat an uncertain dispatch.
+### Extending an exhausted allowance
 
-A structured verdict of `met`, `not_yet` or `impossible` ends the judge's
-work without another judge.
-Apply the existing revalidation and settlement rules in
+If the Tenant ceilings leave room to continue, bind the Hold to a Human
+Request for an authorized person to approve additional dispatches, active
+time or both. Show consumption and the requested increments. Only an
+explicit approval can increase the allowances of that Judgment Run. Apply
+each approval once, keeping cumulative allowances within the Tenant
+ceilings. Preserve spent time, dispatches and evidence across resumption.
+Neither the Conductor nor a restart can replenish an exhausted allowance.
+
+If approval is refused or no permitted extension can let the investigation
+continue, end the Judgment Run with verification incomplete. Report that
+outcome separately from a failure of the submitted work. Do not issue a
+verdict, consume a correction round or release unverified work.
+
+### Resuming an investigation
+
+Distinguish three identities. A Judgment Run covers one logical assessment.
+Each Investigation Turn identifies a step within it. Each physical provider
+dispatch has its own Inference Attempt within that step. An authorized
+retry keeps the turn identity and gets a new attempt identity.
+
+Persist the turn, dispatch authorization, response, tool progress and
+remaining allowances so recovery can reuse completed work. When all required
+tool results for a turn are durable, advance exactly once. For example,
+after a Drive lookup, a restart can continue with the saved result without
+repeating the lookup or the model request that asked for it.
+
+Apply the dispatch safeguards of
+[ADR 0233](0233-work-queue-judgments-settle-through-card-writer-and-leased-settlement.md)
+to each turn. Recover an uncertain attempt or use the existing recovery
+path for its scope. Never automatically resend it. Settle usage for each
+attempt independently. Intermediate tool requests are valid progress.
+Only the final structured verdict of `met`, `not_yet` or `impossible`
+enters verdict settlement under
 [ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md).
+After recording it, resume revalidation and application without invoking
+the judge again for the same work.
 
 For a correction, give the recipient the verdict, reason, failure location,
 reproduction steps and relevant evidence references as available under
@@ -109,6 +138,13 @@ above and the scoped investigation of Participant records. Omit inaccessible
 optional material. If access prevents assessment
 of an essential fact, put the item on Judgment Hold without consuming a
 correction round. Recheck authority before dispatch and settlement.
+
+Carry transitive Read dependencies and disclosure restrictions through
+every transformation, including tool results, JSON values, summaries and
+repeated compaction. Recheck them before each model dispatch, including
+compaction, and before applying the verdict. If a revoked source cannot
+be separated safely from a derived record, withhold the entire record.
+Hold judgment if that leaves an essential fact unverifiable.
 
 Keep all six existing Evidence Requirements binding when declared. Use
 shared context for ordinary Drive reads without adding a seventh requirement.
@@ -147,7 +183,13 @@ correction round. Retain costs already incurred.
   prevents further disclosure and puts judgment on hold.
 - After 39 dispatches a restart leaves one dispatch available. A verdict
   in the last permitted response can settle. If another request is needed,
-  hold judgment without a 41st dispatch or a correction charge.
+  hold judgment before a 41st dispatch without a correction charge.
+- With a Tenant ceiling of 45, approving five more dispatches after 40
+  permits five. Replaying that approval adds nothing. If all 45 are spent
+  without a verdict, report verification incomplete.
+- Revoke the source after a JSON value was summarized twice. Omit the
+  inseparable summary from subsequent requests even if the original tool
+  result has already left the conversation.
 
 ## Adoption and scope
 
