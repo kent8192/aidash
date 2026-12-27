@@ -147,6 +147,8 @@ impl TenantExecutionSettings {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalJudgeModel {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub investigation: Option<aidash_domain::goal::investigation::Settings>,
 	pub model: Option<aidash_domain::registry::EntityRef>,
 }
 

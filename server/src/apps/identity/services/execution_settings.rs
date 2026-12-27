@@ -150,6 +150,9 @@ impl TenantAdministrations {
 						crate::database::cells::Cells::require_local_tenant_home(tx, &tenant)
 							.await?;
 					}
+					if let Some(settings) = update.investigation {
+						goal_judge::set_settings(tx, &tenant, &settings).await?;
+					}
 					goal_judge::set(tx, &tenant, update.model.as_ref()).await?;
 					let by = AdministrationActor::TenantAdministrator(administrator.clone());
 					by.record(
@@ -179,7 +182,12 @@ impl TenantAdministrations {
 					)
 					.await?;
 				}
-				Ok(super::super::serializers::execution_settings::GoalJudgeModel { model })
+				Ok(
+					super::super::serializers::execution_settings::GoalJudgeModel {
+						model,
+						investigation: Some(goal_judge::settings(tx, &tenant).await?),
+					},
+				)
 			})
 			.await;
 		home.finish(&administrator, result).await

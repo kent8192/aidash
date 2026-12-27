@@ -473,7 +473,7 @@ async fn read(
 			};
 			let next = start + text.len() as u64;
 			Ok(Step::Ready(
-				json!({"file":entry.file, "content":text, "encoding":"utf8",
+				json!({"file":entry.file, "content":text, "encoding":"utf8", "version":version,"bytes":text.len(),
 					"offset":start, "next_offset": (next < size).then_some(next)}),
 			))
 		}

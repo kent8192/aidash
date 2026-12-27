@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod budget;
 pub mod evidence;
+pub mod investigation;
 pub mod machine;
 pub mod scope;
 pub mod settlement;

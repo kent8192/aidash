@@ -103,6 +103,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0202_tenant_home_local"),
 	("identity", "0203_decision_counts_state"),
 	("identity", "0204_relay_runs"),
+	("identity", "0205_judgment_settings"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),

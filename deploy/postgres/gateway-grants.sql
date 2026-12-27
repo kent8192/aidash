@@ -22,7 +22,7 @@ BEGIN
         ('name', false), ('personal', false), ('created_at', false),
         ('created_by_kind', false), ('created_by_identity', false),
         ('label', true), ('credential_max_seconds', true), ('conductor_model', true),
-        ('goal_judge_model', true), ('default_time_zone', true)
+        ('goal_judge_model', true), ('judgment_settings', true), ('default_time_zone', true)
       ) AS tenant_columns(col, writable) ON attname = col
       WHERE attrelid = 'public.tenants'::regclass AND NOT attisdropped
     LOOP
