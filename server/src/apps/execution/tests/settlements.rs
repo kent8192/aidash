@@ -205,9 +205,15 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 		url: None,
 	};
 	let mut tx = store.pool.begin(&acme).await.unwrap();
-	deliverables::record(tx.as_mut(), &local, &format!("{local_id}:1:0"), &note)
-		.await
-		.unwrap();
+	deliverables::record(
+		&store,
+		tx.as_mut(),
+		&local,
+		&format!("{local_id}:1:0"),
+		&note,
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
 		store.outside_versions(&acme, &local).await.unwrap(),
@@ -247,6 +253,7 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 	};
 	let mut tx = store.pool.begin(&acme).await.unwrap();
 	deliverables::record(
+		&store,
 		tx.as_mut(),
 		&remote,
 		&format!("{}:1:0", remote.id),
@@ -2778,16 +2785,31 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 		);
 		let mut tx = store.pool.begin(&acme).await.unwrap();
 		// The production note ledger stores the invocation key and pinned version.
-		deliverables::record(tx.as_mut(), &run, &format!("{run_id}:{index}:0"), &note)
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&run,
+			&format!("{run_id}:{index}:0"),
+			&note,
+		)
+		.await
+		.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
 			.await
 			.unwrap();
+		assert!(
+			graph
+				.produced_by(attempt)
+				.into_iter()
+				.any(|made| made.kind() == DeliverableKind::OutsideReference)
+		);
 		tx.commit().await.unwrap();
 
 		let key = format!("outside-origin:{index}");
 		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
 		// The production collector uses this Task-wide read.
 		completion.deliverable.outside_versions =
-			store.outside_versions(&acme, task.id).await.unwrap();
+			store.outside_versions(&acme, &run).await.unwrap();
 		assert_eq!(
 			completion.deliverable.outside_versions,
 			if index == 0 {
