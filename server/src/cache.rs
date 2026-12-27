@@ -20,8 +20,9 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-// Placement digests replace raw Cell and generation fields in both cache identities.
-pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 3;
+// v3 reductions predate the Passed sender's returned marker. Isolate both
+// exact snapshots and delta anchors while older writers are still running.
+pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 4;
 pub const BINDING_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 const KEY_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC

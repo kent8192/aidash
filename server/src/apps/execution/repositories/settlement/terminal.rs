@@ -87,6 +87,7 @@ struct RunFacts {
 	saved: SavedContext,
 	/// The Run executes here for a Task that lives on another Node.
 	remote_home: bool,
+	receiver_outputs: Option<Vec<aidash_domain::deliverable::OutsideVersion>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -432,6 +433,7 @@ fn facts(row: &native::Row) -> Result<RunFacts> {
 		// As `Run::run_causes`: unreadable causes are no causes.
 		causes: serde_json::from_value(row.try_get("causes")?).ok(),
 		saved: SavedContext::read(&context),
+		receiver_outputs: None,
 		remote_home: !aidash_domain::nodes::is_home(
 			&home,
 			aidash_domain::nodes::deployment_of(&home),
@@ -783,6 +785,11 @@ async fn settle_attempt(
 			if ending.evidence.orphaned.is_some() {
 				own
 			} else if record.outcome().verdict_ref() != own.verdict_ref() {
+				log_verdict_refusal(
+					attempt.run(),
+					record.outcome().verdict_ref(),
+					own.verdict_ref(),
+				);
 				return Err(Error::Conflict(
 					"The received settlement cites a verdict that was not adopted".into(),
 				));
@@ -805,9 +812,14 @@ async fn settle_attempt(
 		None => Vec::new(),
 	};
 	// The executing Node froze what its Run made; the Home has no rows of its own.
-	let produced = match (frozen, attempt.id) {
-		(Some(record), _) => record.produced_deliverables().to_vec(),
-		(None, Some(id)) => {
+	let produced = match (
+		frozen,
+		attempt.id,
+		attempt.facts.receiver_outputs.as_deref(),
+	) {
+		(Some(record), _, _) => record.produced_deliverables().to_vec(),
+		(None, Some(id), Some(versions)) => outputs::receiver_manifest(attempt.task, id, versions)?,
+		(None, Some(id), None) => {
 			if let Some(completion) = attempt.evidence(&ending.evidence, phase).completion {
 				outputs::record_completion_in(
 					&mut *tx,
@@ -834,7 +846,7 @@ async fn settle_attempt(
 			}
 			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id).await?
 		}
-		(None, None) => Vec::new(),
+		(None, None, _) => Vec::new(),
 	};
 	TerminalTransition::from_settlement(SettlementRecord::new(
 		id,
@@ -1082,6 +1094,9 @@ pub(crate) async fn abandon_in(
 /// ends its Run the same way.
 #[must_use]
 pub(crate) struct RunEnd {
+	current_phase: RunPhase,
+	revision: i64,
+	owner: Option<Uuid>,
 	attempt: Attempt,
 	phase: RunPhase,
 	stored: Option<SettlementRecord>,
@@ -1103,10 +1118,14 @@ pub(crate) async fn run_end_in(
 		Query::select()
 			.columns(
 				[
+					"phase",
+					"revision",
+					"lease_owner",
 					"tenant",
 					"task_id",
 					"node",
 					"home_node",
+					"outside_versions",
 					"context",
 					"causes",
 				]
@@ -1119,15 +1138,19 @@ pub(crate) async fn run_end_in(
 	)
 	.await?
 	.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
-	let facts = facts(&row)?;
+	let mut facts = facts(&row)?;
 	let tenant: String = row.try_get("tenant")?;
 	let id = AttemptId::for_run(run, facts.saved.completion_attempt);
+	facts.receiver_outputs = super::super::deliverables::receiver_outputs(&row, id)?;
 	let stored = by_attempt_in(tx, &tenant, id).await?;
 	let phase = match &stored {
 		Some(record) => settled_phase(record)?.unwrap_or(phase),
 		None => phase,
 	};
 	Ok(RunEnd {
+		current_phase: row.try_get("phase")?,
+		revision: row.try_get("revision")?,
+		owner: row.try_get("lease_owner")?,
 		attempt: Attempt {
 			tenant,
 			task: row.try_get("task_id")?,
@@ -1224,17 +1247,36 @@ pub(crate) async fn frozen_in(
 /// carries the same.
 pub(crate) async fn freeze_in(
 	tx: &mut dyn TransactionExecutor,
-	run: Uuid,
+	writer: &aidash_domain::run_state::RunMetadata,
 	phase: RunPhase,
 	ending: &Ending<'_>,
 	version: SettlementVersion,
 ) -> Result<FrozenSettlement> {
-	let end = run_end_in(&mut *tx, run, phase).await?;
+	let run = writer.id;
+	let mut end = run_end_in(&mut *tx, run, phase).await?;
+	// Only receivers freeze. Never consult a local Task with the same UUID,
+	// even when this attempt has no notes or only legacy unowned notes.
+	end.attempt
+		.facts
+		.receiver_outputs
+		.get_or_insert_with(Vec::new);
 	let earlier = end.attempt.frozen();
 	if let Some(frozen) = earlier
 		&& settled_phase(&frozen.record)? == Some(phase)
 	{
 		return Ok(frozen.clone());
+	}
+	// Capability negotiation ran outside this transaction. Check the original
+	// claim under the Run lock before recovering calls or mutating context.
+	// Identical frozen replays above remain read-only after terminal commit.
+	if end.stored.is_some()
+		|| end.current_phase.is_terminal()
+		|| end.revision != writer.revision
+		|| end.owner != writer.lease_owner
+	{
+		return Err(Error::Conflict(
+			"settlement writer is no longer current".into(),
+		));
 	}
 	let ending = Ending {
 		received: earlier.map(|frozen| &frozen.record),
@@ -1245,7 +1287,7 @@ pub(crate) async fn freeze_in(
 		.into_parts();
 	let frozen = FrozenSettlement { version, record };
 	let saved = serde_json::to_value(&frozen)?;
-	lock_order::execute_update_for_mode(
+	let changed = lock_order::execute_update_for_mode(
 		tx,
 		LockResource::TaskExecutions,
 		vec![LockKey::Uuid(run)],
@@ -1260,10 +1302,14 @@ pub(crate) async fn freeze_in(
 						[Expr::value(saved)],
 					),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(run)));
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("revision").eq(Expr::value(writer.revision)));
 		},
 	)
 	.await?;
+	if changed != 1 {
+		return Err(Error::Conflict("settlement writer lost its claim".into()));
+	}
 	Ok(frozen)
 }
 
@@ -1465,6 +1511,7 @@ async fn require_proof_in(
 			if adopted.as_ref() == Some(given) {
 				Ok(())
 			} else {
+				log_verdict_refusal(attempt.run(), Some(given), adopted.as_ref());
 				Err(Error::Conflict(
 					"The settlement cites a verdict that was not adopted".into(),
 				))
@@ -1484,4 +1531,43 @@ pub(crate) fn ended_state(phase: RunPhase) -> Result<aidash_domain::RunState> {
 			Err(Error::Invalid("The Run has not ended".into()))
 		}
 	}
+}
+
+/// Report the differing dimensions without disclosing either side's evidence
+/// to the peer or copying the Goal, verdict ID or content digest into logs.
+fn verdict_differences(
+	received: Option<&AdoptedVerdictRef>,
+	adopted: Option<&AdoptedVerdictRef>,
+) -> Vec<&'static str> {
+	let (received, adopted) = match (received, adopted) {
+		(Some(left), Some(right)) => (left, right),
+		(None, None) => return vec![],
+		(None, Some(_)) => return vec!["missing_received"],
+		(Some(_), None) => return vec!["missing_adopted"],
+	};
+	let mut differences = Vec::new();
+	if received.verdict_id() != adopted.verdict_id() {
+		differences.push("verdict_id");
+	}
+	if received.attempt_id() != adopted.attempt_id() {
+		differences.push("attempt_id");
+	}
+	if received.goal_revision() != adopted.goal_revision() {
+		differences.push("goal_revision");
+	}
+	if received.evidence_fingerprint() != adopted.evidence_fingerprint() {
+		differences.push("evidence_fingerprint");
+	}
+	differences
+}
+
+fn log_verdict_refusal(
+	run: Option<Uuid>,
+	received: Option<&AdoptedVerdictRef>,
+	adopted: Option<&AdoptedVerdictRef>,
+) {
+	tracing::warn!(
+		?run, differences = ?verdict_differences(received, adopted),
+		"settlement refused a different Goal verdict"
+	);
 }

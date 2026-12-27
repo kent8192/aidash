@@ -58,7 +58,15 @@ jobs:
             '${{ inputs.partition }}' \
             '${{ github.sha }}' \
             '${{ inputs.coverage }}'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: inputs.partition != 'foundation'
+        with:
+          pattern: rust-test-postgres
+          merge-multiple: true
+          path: ${{ runner.temp }}/test-postgres
       - name: Test the selected partition with disposable services
+        env:
+          AIDASH_TEST_POSTGRES_ARCHIVE: ${{ runner.temp }}/test-postgres
         # A retry whose archive expired builds here.
         run: |
           cov_flag=()

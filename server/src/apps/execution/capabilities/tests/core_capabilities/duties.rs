@@ -1605,16 +1605,18 @@ enum ScriptReply {
 /// output that cannot be read whole, or a script that failed or never ran,
 /// fails the Run with the reason and settles the event as failed (ADR 0142).
 #[rstest::rstest]
-#[case::decides(ScriptReply::Decides)]
-#[case::paged(ScriptReply::Paged)]
-#[case::truncated(ScriptReply::Truncated)]
-#[case::exited(ScriptReply::Exited)]
-#[case::never_ran(ScriptReply::NeverRan)]
-#[case::write_failed(ScriptReply::WriteFailed)]
-#[case::timed_out(ScriptReply::TimedOut)]
+#[case::decides(ScriptReply::Decides, false)]
+#[case::hidden_child(ScriptReply::Decides, true)]
+#[case::paged(ScriptReply::Paged, false)]
+#[case::truncated(ScriptReply::Truncated, false)]
+#[case::exited(ScriptReply::Exited, false)]
+#[case::never_ran(ScriptReply::NeverRan, false)]
+#[case::write_failed(ScriptReply::WriteFailed, false)]
+#[case::timed_out(ScriptReply::TimedOut, false)]
 #[tokio::test]
 async fn a_bound_router_records_its_script_result_without_model_inference(
 	#[case] reply: ScriptReply,
+	#[case] hidden_child: bool,
 	#[from(duty_runner)] runner: Shared<
 		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
 	>,
@@ -1793,11 +1795,102 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	};
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	let mut waited = false;
+	let mut child = None;
+	let mut first_wait = None;
+	let mut resolved_after_submits = None;
 	let finished = loop {
 		harness.worker_once().await.unwrap();
 		let current = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 		waited |= matches!(&current.state, RunState::Waiting(wait)
 			if matches!(wait.as_ref(), WaitingState::Operation { .. }));
+		if hidden_child && waited && child.is_none() {
+			// A person adds this after the script Run was admitted, while
+			// its Pod command is in flight. ADR 0221 does not expose it.
+			let (status, created) = request(
+				&c.app,
+				&c.token,
+				"POST",
+				&format!("/api/threads/{}/tasks", run.thread_id),
+				json!({"parent_id":task,"title":"Private Router review","description":"Review separately"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{created}");
+			let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+			child = Some((id, created["revision"].clone()));
+		}
+		if let Some((child_id, revision)) = &child
+			&& resolved_after_submits.is_none()
+			&& let RunState::Waiting(wait) = &current.state
+			&& let WaitingState::Human {
+				request_id,
+				answer_by: None,
+				..
+			} = wait.as_ref()
+		{
+			assert!(
+				!c.f.store
+					.task(&TEST_FIXTURE, task)
+					.await
+					.unwrap()
+					.status
+					.is_terminal()
+			);
+			assert_eq!(
+				c.f.store
+					.task(&TEST_FIXTURE, *child_id)
+					.await
+					.unwrap()
+					.status,
+				aidash_domain::TaskStatus::Open
+			);
+			let snapshot =
+				c.f.store
+					.snapshot(&TEST_FIXTURE, run.thread_id)
+					.await
+					.unwrap();
+			assert!(snapshot.messages.iter().all(|message| {
+				message
+					.completion
+					.as_ref()
+					.is_none_or(|details| details.task_id != task)
+			}));
+			let submits = runner.calls_to("/v3/tasks/:task/commands/submit").count();
+			if let Some((prior, count)) = first_wait {
+				assert_ne!(prior, *request_id);
+				assert_eq!(count, submits);
+			} else {
+				first_wait = Some((*request_id, submits));
+				let (status, result) = request(
+					&c.app,
+					&c.token,
+					"POST",
+					&format!("/api/human-requests/{request_id}/answer"),
+					json!({"answer":"Check again"}),
+				)
+				.await;
+				assert_eq!(status, 200, "{result}");
+				continue;
+			}
+			let (status, result) = request(
+				&c.app,
+				&c.token,
+				"POST",
+				&format!("/api/tasks/{child_id}/abandon"),
+				json!({"revision":revision,"reason":"Private review resolved"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			let (status, result) = request(
+				&c.app,
+				&c.token,
+				"POST",
+				&format!("/api/human-requests/{request_id}/answer"),
+				json!({"answer":"Continue with the existing Router result"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			resolved_after_submits = Some(submits);
+		}
 		if settled(&current) {
 			break current;
 		}
@@ -1805,6 +1898,14 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	};
 	assert!(waited, "the script must wait for the Pod result");
+	if hidden_child {
+		let submits = resolved_after_submits.expect("a refused completion must wait for a person");
+		assert_eq!(
+			runner.calls_to("/v3/tasks/:task/commands/submit").count(),
+			submits,
+			"human resolution must not resubmit a previously completed script"
+		);
+	}
 	assert_eq!(runner.calls_to(CHAT).count(), 0);
 	let submitted: Value = runner
 		.calls_to("/v3/tasks/:task/commands/submit")
@@ -2217,6 +2318,46 @@ async fn a_watcher_keeps_32_events_and_is_not_a_trigger(#[future] capability_fix
 			.contains("8 past the 32-event limit"),
 		"{dropped:?}"
 	);
+	c.close().await;
+}
+
+/// A Run that gives its own Node's real trigger address learns that nothing
+/// was sent, even when that trigger accepts events from any other Node.
+#[rstest::rstest]
+#[tokio::test]
+async fn duty_notify_rejects_the_sending_node_before_delivery(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let mut body = definition("Partner events", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, thread(&c).await, body).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "node_event"})).await;
+	let run = admit(&c).await;
+	let sender = c.f.config.deployment.node(run.node.clone()).to_string();
+	assert_eq!(trigger["node_id"], sender);
+
+	// Act
+	let error = common::duty_tools::notify(
+		&c.f,
+		&run,
+		json!({"node_id": trigger["node_id"], "trigger_id": trigger["id"], "payload": {}}),
+	)
+	.await
+	.unwrap_err();
+
+	// Assert
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("expected a typed refusal, got {error:?}");
+	};
+	let result = serde_json::to_value(refusal.nothing_ran()).unwrap();
+	assert_eq!(result["status"], "rejected");
+	assert_eq!(result["error"]["code"], "duty_notify_same_node");
+	assert_eq!(result["error"]["may_have_run"], false);
+	assert_eq!(result["error"]["same_call"], "fails_again");
+	assert!(events_of(&c, id).await.is_empty());
 	c.close().await;
 }
 
@@ -4772,9 +4913,12 @@ async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
 	let webhook = add_trigger(&c, id, json!({"kind":"webhook"})).await;
 	let trigger: Uuid = serde_json::from_value(webhook["id"].clone()).unwrap();
 
-	let pool = sqlx::PgPool::connect(&common::with_login(&c.url, "aidash_worker"))
-		.await
-		.unwrap();
+	let pool =
+		aidash_server::database::runtime::connect(&common::with_login(&c.url, "aidash_worker"), 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 	let mut worker = c.f.clone();
 	worker.store = aidash_server::store::Store::from_pool(pool, c.f.config.deployment.clone())
 		.await

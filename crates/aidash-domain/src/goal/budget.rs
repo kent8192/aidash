@@ -548,6 +548,7 @@ mod tests {
 		);
 
 		let legacy = JudgingProgress {
+			pending: None,
 			consecutive_not_yet: 4,
 			budget: None,
 			pending_goal_request: None,

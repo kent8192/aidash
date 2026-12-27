@@ -11,6 +11,7 @@ use aidash_domain::agent_result::{
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
+use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
@@ -21,6 +22,8 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/image_recovery.rs"]
+pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
 #[path = "work_queues/migrate.rs"]
@@ -1283,15 +1286,11 @@ pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topolog
 /// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
 /// request from any running Work Queue Item.
 pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
-	runtime.queues.values().any(|queue_rt| {
-		queue_rt.executions.values().any(|exec| {
-			!exec.phase.is_terminal()
-				&& exec
-					.open_requests
-					.iter()
-					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
-		})
-	})
+	runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.any(|item| item.awaits_external_reply_from(who))
 }
 
 fn group_pass_notices_by_queue(
@@ -2642,6 +2641,57 @@ async fn deliver_pending_item_work_inner(
 	let subnode_id = state
 		.subnode
 		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	// Check all prospective image seats before consuming even the first
+	// pending notice. A mismatch cannot leave half a delivery behind.
+	if f.store.image_hold_recovery_enabled()
+		&& let Some(rt) = state.runtime.queues.get(queue_name)
+		&& rt
+			.state
+			.items
+			.get(item_id)
+			.is_some_and(|row| row.status == QueueItemStatus::Running)
+		&& let Some(exec) = rt.executions.get(item_id)
+		&& exec.phase == ItemPhase::Running
+		&& let Some(pin) = exec.pinned()
+	{
+		let readers: BTreeSet<_> = pin
+			.evidence_requirements
+			.iter()
+			.flat_map(|req| req.page_image_readers())
+			.cloned()
+			.collect();
+		for name in &readers {
+			if exec
+				.pending_notices
+				.iter()
+				.any(|n| n.recipient.as_ref() == Some(name))
+			{
+				let authorized = readings::authorized_image_evidence(access, f, exec, name).await?;
+				if readings::has_unsatisfied_image_evidence_for(
+					exec,
+					exec.evidence_requirements(),
+					&authorized,
+					name,
+				) && image_reader_gap(access, f, name, pin.bindings.get(name))
+					.await?
+					.is_some()
+				{
+					if let Some(fence) = image_recovery::prepare_slot_release_fence(
+						access, state, queue_name, item_id, name,
+					)
+					.await?
+					{
+						let (reader, task) = (name.clone(), pin.item_task_id);
+						image_recovery::hold(
+							access, f, state, queue_name, item_id, &reader, task, fence,
+						)
+						.await?;
+					}
+					return Ok(false);
+				}
+			}
+		}
+	}
 	let (pending, pin, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2696,8 +2746,16 @@ async fn deliver_pending_item_work_inner(
 			continue;
 		};
 		let exec = &state.runtime.queues[queue_name].executions[item_id];
-		let assigned = readings::pages(exec, &recipient);
+		let assigned = readings::remaining(exec, &recipient);
 		let waiting = readings::waiting(exec, &recipient);
+		if waiting && assigned.is_empty() {
+			// The original Reader finished. Only start ordinary successor
+			// work after every replacement has independently committed.
+			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
+				queue.update_progress(item_id, |prog| prog.deferred_notices.push(notice));
+			}
+			continue;
+		}
 		let maybe_existing = state.runtime.queues[queue_name].executions[item_id]
 			.participants
 			.get(&recipient)
@@ -2859,12 +2917,17 @@ async fn deliver_pending_item_work_inner(
 			_ => None,
 		};
 		// A replacement belongs to the original attempt, even after a new
-		// topology was applied. Never silently switch to its model.
-		if pin
-			.evidence_requirements
-			.iter()
-			.any(|requirement| requirement.page_image_readers().contains(&recipient))
-		{
+		// topology was applied. Never silently switch to its model. Skip the
+		// gate only if this seat already satisfied every required page image.
+		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
+		let authorized =
+			readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
+		if readings::has_unsatisfied_image_evidence_for(
+			exec_ro,
+			exec_ro.evidence_requirements(),
+			&authorized,
+			&recipient,
+		) {
 			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
 		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
@@ -4705,7 +4768,11 @@ async fn participate_in_item_inner(
 			.ok_or_else(|| Error::Internal("the Queue journal lacks an item execution".into()))?
 			.clone();
 		let current = readings::is_current(access, run, input).await?;
-		let readings::Submitted { receipt, outdated } = state
+		let readings::Submitted {
+			receipt,
+			outdated,
+			page: (withdrawn_source, withdrawn_page),
+		} = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
@@ -4724,6 +4791,88 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 			for (reader, reader_run) in outdated {
+				if exec_ro
+					.preserved_readers
+					.get(&reader)
+					.is_some_and(|origins| origins.contains_run(reader_run))
+				{
+					// If a live successor Run already started for an earlier
+					// withdrawn page, extend its isolated independent_pages and
+					// notify it directly instead of deferring a notice forever.
+					let live_successor = if let Some(existing) = exec_ro.participants.get(&reader)
+						&& let Some(succ_run) = existing.run
+					{
+						let task_row = goals::task(&mut **access.tx, existing.task, false).await?;
+						if !task_row.status.is_terminal() {
+							let run_row =
+								RunInput::queue_receiver(&mut **access.tx, succ_run).await?;
+							(!run_row.metadata().phase.is_terminal()
+								&& run_row.control != aidash_domain::RunControl::Cancelled)
+								.then_some(succ_run)
+						} else {
+							None
+						}
+					} else {
+						None
+					};
+					if let Some(succ_run) = live_successor {
+						readings::assign_page(access, succ_run, &withdrawn_source, withdrawn_page)
+							.await?;
+						let text = format!(
+							"{}\n\n{}",
+							QueueNotice::PageReadingWithdrawn.notice().render(),
+							readings::instruction(&[(
+								aidash_domain::topology::EvidenceSource::Bound(
+									withdrawn_source.clone(),
+								),
+								withdrawn_page,
+							)])
+						);
+						deliver_item_notice_in(
+							&f.store,
+							access.tx.native_mut(),
+							subnode.thread_id,
+							succ_run,
+							"system",
+							&text,
+							&seat_input_key(&queue_name, &item_id, &reader, None),
+							None,
+							state.cause(),
+						)
+						.await?;
+						journal_item_participant_updated(
+							&f.store,
+							&mut **access.tx,
+							state,
+							&queue_name,
+							&item_id,
+							&reader,
+							ItemParticipantStatus::Working,
+							None,
+							"reading_withdrawn",
+						)
+						.await?;
+						continue;
+					}
+					// The former Run is closed and no successor is live yet.
+					// Re-stage only the withdrawn page under the successor's
+					// own isolation barrier.
+					if let Some(queue) = state.runtime.queues.get_mut(&queue_name) {
+						queue.update_progress(&item_id, |prog| {
+							if !prog.pending_notices.iter().any(|n| {
+								n.recipient.as_ref() == Some(&reader)
+									&& n.messages.is_empty() && n.pieces.is_empty()
+							}) {
+								prog.pending_notices.push(PendingItemNotice {
+									recipient: Some(reader),
+									messages: vec![],
+									pieces: vec![],
+								});
+							}
+						});
+					}
+					continue;
+				}
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
@@ -4765,6 +4914,10 @@ async fn participate_in_item_inner(
 			.await?;
 		}
 		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Clear the submitter's own host-owned isolation fields in DB so
+			// worker Context saves that preserve host-owned `independent_pages`
+			// observe the explicit release even without a deferred notice.
+			readings::release_self(access, run.id).await?;
 			// Readers reached through a later Pass may have no deferred notice yet.
 			// Release those peers too, without manufacturing a work message.
 			let exec = &state.runtime.queues[&queue_name].executions[&item_id];
@@ -5728,6 +5881,13 @@ async fn participate_in_item_inner(
 			let recipients = note_recipients(thread, who, &named).map_err(|e| {
 				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 			})?;
+			if file_exchange.is_some()
+				&& (recipients.is_empty() || recipients.iter().any(|id| !item_members.contains(id)))
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::FileRecipientNotRelated.refused(),
+				));
+			}
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5751,6 +5911,16 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
+			// Archive once. Only the recipients of this note receive a copy,
+			// even when the board has other members or a reader is deferred.
+			let exchange = if let Some(id) = file_exchange {
+				Some(
+					files::archive(access, f, run, task.id, key, text, id, input, state.cause())
+						.await?,
+				)
+			} else {
+				None
+			};
 			{
 				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
@@ -5769,6 +5939,12 @@ async fn participate_in_item_inner(
 						);
 						for target in &recipients {
 							if item_members.contains(target) {
+								if let Some(exchange) = &exchange {
+									prog.files
+										.entry(target.clone())
+										.or_default()
+										.push(exchange.clone());
+								}
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
 									messages: vec![
@@ -5791,6 +5967,9 @@ async fn participate_in_item_inner(
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
+			if let Some(job_id) = file_exchange {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
 			Ok(out)
 		}
 		_ => Err(Error::Internal(
@@ -7065,7 +7244,10 @@ async fn settle_in_tx_inner(
 		.queues
 		.get(&queue_name)
 		.and_then(|q| q.executions.get(&item_id))
-		.is_some_and(|exec| settlement_already_owned(exec.phase, participant_loc.is_some()));
+		.is_some_and(|exec| {
+			exec.held_image_reader.is_some()
+				|| settlement_already_owned(exec.phase, participant_loc.is_some())
+		});
 	if item_already_terminal || skip_callback {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -9269,7 +9451,7 @@ async fn card_pass(
 		}
 		// An earlier delivery may need a busy receiver. The Journal retains
 		// that intent even if another ready item can finish in the meantime.
-		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) if outside.is_usable() && error.has_database_code("55P03") => Err(error),
 		Err(error) => return Err(error),
 	};
 	Box::pin(judge::drive_settlement(

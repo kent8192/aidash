@@ -33,15 +33,13 @@ use uuid::Uuid;
 
 use super::operations::Operation;
 
-pub(super) async fn collect(
+async fn publication_evidence(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
-) -> aidash_application::Result<Evidence> {
+) -> Result<Evidence> {
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
 		..Default::default()
@@ -71,13 +69,39 @@ pub(super) async fn collect(
 			evidence.verified_publications = verified_publications;
 		}
 	}
+	Ok(evidence)
+}
+
+pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	authority: Option<WorkerAuthority>,
+	run: &Run,
+	goal: Option<&str>,
+	attachments: &[String],
+) -> aidash_application::Result<Evidence> {
+	// Only local Runs read Drive publications in a separate transaction.
+	// Release the step lease for that read and recheck it afterwards (ADR 0224).
+	let publications = publication_evidence(outside, store, scope, run, goal);
+	let mut evidence = match authority
+		.as_ref()
+		.filter(|_| run.is_local(store.deployment.as_str()))
+	{
+		Some(worker) => {
+			worker
+				.with_lease_released(store, run, Box::pin(publications))
+				.await?
+		}
+		None => publications.await?,
+	};
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
@@ -418,6 +442,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -426,21 +451,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }
