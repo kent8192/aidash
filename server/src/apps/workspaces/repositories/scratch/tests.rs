@@ -85,14 +85,18 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	.await
 	.expect("a touch must not block a foreign-key check")
 	.unwrap();
-	touch(
+	let (result, statements) = crate::egress_tests::statements::recorded(touch(
 		&mut *runner,
 		"scratch-a",
 		space.id,
 		later + chrono::Duration::seconds(30),
-	)
-	.await
-	.unwrap();
+	))
+	.await;
+	result.unwrap();
+	assert!(
+		(1..=2).contains(&statements.len()) && statements.iter().all(|sql| !sql.contains("INSERT")),
+		"a fresh heartbeat should need at most two reads: {statements:?}"
+	);
 	let touched = read(&mut *runner, "scratch-a", space.id)
 		.await
 		.unwrap()
