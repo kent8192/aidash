@@ -513,9 +513,8 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 			.files
 			.insert(filename.into(), text.as_bytes().to_vec());
 	}
-	let participants = ["feeder", "reader", "reviewer", "collector"].map(|id| {
-		json!({"id":id,"agent":"research@1.1.0","why":"Review one page"})
-	});
+	let participants = ["feeder", "reader", "reviewer", "collector"]
+		.map(|id| json!({"id":id,"agent":"research@1.1.0","why":"Review one page"}));
 	let doc = json!({
 		"participants":participants,
 		"threads":[
@@ -625,7 +624,9 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 			let plan = json!(job.plan);
 			let put = &plan["changes"][0]["Put"];
 			put["digest"] == digest
-				&& put["path"].as_str().is_some_and(|path| path.ends_with(filename))
+				&& put["path"]
+					.as_str()
+					.is_some_and(|path| path.ends_with(filename))
 		}));
 	}
 	p.close().await;
