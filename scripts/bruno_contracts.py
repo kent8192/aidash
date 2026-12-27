@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import re
 
+from bruno_catalog import read_json, unpack
+
 ROOT = Path(__file__).resolve().parents[1]
 COLLECTION = ROOT / "server/tests/bruno"
 CATALOG = COLLECTION / "contracts.json"
@@ -234,7 +236,7 @@ def inventory(output):
 
 
 def load_manifest():
-    routes = json.loads(CATALOG.read_text())
+    routes = unpack(read_json(CATALOG))
     manifest = json.loads(MANIFEST.read_text())
     expected = Counter(key(route) for route in routes)
     if not expected or any(count != 1 for count in expected.values()):
@@ -272,7 +274,7 @@ def load_manifest():
 
 
 def render():
-    routes = json.loads(CATALOG.read_text())
+    routes = unpack(read_json(CATALOG))
     by_key = {key(route): route for route in routes}
     directory = COLLECTION / "contracts"
     directory.mkdir(exist_ok=True)

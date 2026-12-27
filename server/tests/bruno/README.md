@@ -96,6 +96,12 @@ components are retained, with JSON response schemas keyed by their documented
 status. Non-public routes retain reviewed transport metadata without carrying
 forward stale payload schemas.
 
+The catalog stores the ordered `routes` array and a shared `definitions` object.
+Each response maps its own schema names to SHA-256 digests of the corresponding
+JSON bodies. The renderer restores those bodies before resolving references.
+The exporter accepts a legacy array as metadata input. Its output and the
+checked-in catalog both use the shared format.
+
 Then generate the ordinary Bruno requests with
 `python3 scripts/bruno_contracts.py`. This renderer writes the request files
 (`contracts/[0-9]*.bru`) and `scenarios.json`; it does not generate the catalog.

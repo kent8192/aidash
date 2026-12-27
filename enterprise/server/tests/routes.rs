@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 /// without `offerings` serves every Offering.
 fn catalog(catalog: &str, offering: Offering) -> BTreeMap<(String, String), usize> {
 	let catalog: serde_json::Value = serde_json::from_str(catalog).unwrap();
+	// Only the Community catalog shares response definitions.
 	catalog
+		.get("routes")
+		.unwrap_or(&catalog)
 		.as_array()
 		.unwrap()
 		.iter()

@@ -11,6 +11,7 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
+from bruno_catalog import object_without_duplicates, pack, unpack
 from bruno_contracts import inventory
 from workload_fixture import prepare_services, issuer_environment
 
@@ -140,7 +141,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "absent from native inventory"):
             EXPORT.project(saved, extra_operation, metadata)
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
-            json.loads('{"paths":{},"paths":{}}', object_pairs_hook=EXPORT.object_without_duplicates)
+            json.loads('{"paths":{},"paths":{}}', object_pairs_hook=object_without_duplicates)
 
     def test_known_addition_still_requires_the_exact_native_identity(self):
         path = "/api/tenants/{tenant}/nodes/{node}/default"
@@ -192,6 +193,34 @@ class NativeCatalogProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operation name differs"):
             EXPORT.project(saved.replace("remote_human_answer", "unknown_answer"), document, metadata)
 
+    def test_catalog_shares_bodies_and_preserves_response_local_names(self):
+        recursive = {"properties": {"next": {"$ref": "#/components/schemas/Node"}}}
+        routes = [
+            {"responses": {"200": {"definitions": {"Node": recursive, "Alias": recursive}},
+                           "409": {"definitions": {"Node": {"default": None}}}}},
+            {"responses": {"200": {"definitions": {"Node": {}}}}},
+            {"name": "no-body"},
+        ]
+        original = deepcopy(routes)
+        catalog = pack(routes)
+        self.assertEqual(routes, original)
+        self.assertEqual(len(catalog["definitions"]), 3)
+        self.assertEqual(unpack(catalog), original)
+        self.assertEqual(pack(unpack(catalog)), catalog)
+
+    def test_catalog_rejects_stale_missing_or_tampered_definitions(self):
+        catalog = pack([{"responses": {"200": {"definitions": {"Body": {"type": "string"}}}}}])
+        key, = catalog["definitions"]
+        for broken in ({}, {key: {"type": "array"}}, {"unknown": None}):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                unpack({**catalog, "definitions": broken})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "routes": []})
+        with self.assertRaises(ValueError):
+            unpack({**catalog, "extra": []})
+        with self.assertRaises(ValueError):
+            unpack(catalog["routes"])
+
     def test_cli_check_allows_formatting_but_rejects_changed_native_structure(self):
         route = {"method": "GET", "path": "/health", "name": "health", "source": "reviewed-owner",
                  "json": False, "uuid_parameters": [], "query_parameters": []}
@@ -201,7 +230,7 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             (root / "openapi.json").write_text('{"paths":{}}')
             (root / "metadata.json").write_text(json.dumps([route]))
             expected = root / "catalog.json"
-            expected.write_text(json.dumps([route], indent=4) + "\n")
+            expected.write_text(json.dumps(pack([route]), indent=4) + "\n")
             argv = ["export-bruno-catalog.py", "--showurls", str(root / "showurls"),
                     "--openapi", str(root / "openapi.json"), "--metadata", str(root / "metadata.json"),
                     "--check", str(expected)]
@@ -209,8 +238,18 @@ class NativeCatalogProjectionTests(unittest.TestCase):
             with patch("sys.argv", argv), redirect_stdout(StringIO()):
                 EXPORT.main()
             self.assertEqual(expected.read_bytes(), before, "check mode never writes")
+            expected.write_text(json.dumps([route]))
+            with patch("sys.argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                EXPORT.main()
+            for _ in range(2):
+                with patch("sys.argv", [*argv[:-2], "--output", str(expected)]), redirect_stdout(StringIO()):
+                    EXPORT.main()
+                self.assertEqual(json.loads(expected.read_text()), json.loads(before))
+                (root / "metadata.json").write_bytes(expected.read_bytes())
+            with patch("sys.argv", argv), redirect_stdout(StringIO()):
+                EXPORT.main()
             for changed in (True, 0):
-                expected.write_text(json.dumps([{**route, "json": changed}]))
+                expected.write_text(json.dumps(pack([{**route, "json": changed}])))
                 with self.subTest(changed=changed), patch("sys.argv", argv), redirect_stderr(StringIO()):
                     with self.assertRaises(SystemExit) as failure:
                         EXPORT.main()
