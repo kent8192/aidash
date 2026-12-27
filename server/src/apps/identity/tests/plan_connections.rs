@@ -9,7 +9,7 @@ use aidash_application::{
 	plan_connections::{
 		Authorization, ExchangeRequest, Issued, RefreshFailure, Repository, Service,
 	},
-	provider_access::{Context, KeyMaterialReader, ProviderAccess, Source},
+	provider_access::{Context, KeyMaterialReader, MaintenancePurpose, ProviderAccess, Source},
 	provider_credentials::Store,
 	tenancy::TenancyScope,
 };
@@ -2346,6 +2346,22 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
 				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
+		// A question a Script asks from the Run is bound by the same chain.
+		let question = Context {
+			tenant: context.tenant.clone(),
+			maintenance: Some(MaintenancePurpose::ScriptTool),
+			asked_by: context.run,
+			..Default::default()
+		};
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &question).await
 			))
 			.await
 			.unwrap(),

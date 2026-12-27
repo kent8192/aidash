@@ -5,6 +5,8 @@ mod cluster;
 mod external;
 #[path = "control/races.rs"]
 mod races;
+#[path = "control/scripts.rs"]
+mod scripts;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -295,7 +297,9 @@ async fn server_requests_through_tcp() {
 	let root = tempfile::tempdir().unwrap();
 	journal_receipt(root.path());
 	let cluster = Cluster::default();
-	let server = Server::start(&cluster, root.path()).await;
+	// The recorded script still runs, so its answer comes only when the hold ends.
+	let brief = json!({"script_answer_seconds": 1});
+	let server = Server::start_with(&cluster, root.path(), brief).await;
 	// The corpus names one Pod-owned ephemeral claim UID (`...0015`) for both
 	// generation 1 and generation 2 in the fixture choreography.
 	let claim = wire(&response("pod_ensure"))["claim"].clone();
@@ -337,8 +341,8 @@ async fn server_requests_through_tcp() {
 			path = &query;
 		}
 		match scenario {
-			// The corpus quiesces a Pod whose command and cell have ended.
-			"layer_quiesce" => {
+			// The script takes a slot of the command and the cell, which have ended.
+			"script_run" => {
 				let result = request("command_result");
 				let path = result["path"].as_str().unwrap();
 				for operation in ["command_submit", "python_cell"] {
@@ -349,6 +353,10 @@ async fn server_requests_through_tcp() {
 					let ended = server.call(path, Some(&poll)).await;
 					assert_eq!(ended["status"], "stopped", "{operation}");
 				}
+			}
+			"script_test" => {
+				let frame = scripts::frame(1).into();
+				*cluster.example.lock().unwrap() = cluster::Example::Exit(0, frame);
 			}
 			"layer_prune" => cluster.bind(claim),
 			"pod_stop" => mounted = cluster.claim(claim),
@@ -417,6 +425,17 @@ async fn server_requests_through_tcp() {
 			want["status"] = json!("completed");
 			want["writer_frozen"] = json!(true);
 			want["termination_confirmed"] = json!(true);
+		}
+		if scenario == "script_run" {
+			// The corpus shows a script that has ended. This one runs until it is stopped.
+			assert_eq!(want["status"], "completed");
+			want = json!({"operation_id": want["operation_id"], "status": "running", "ok": false});
+		}
+		if scenario == "script_stop" {
+			want["image_digest"] = json!(cluster::TASK_IMAGE);
+		}
+		if scenario == "script_test" {
+			want["image_digest"] = json!(cluster::RUNNER_IMAGE);
 		}
 		// Current responses can add observations absent from the Python fixtures.
 		if let Some(fields) = want.as_object() {

@@ -370,6 +370,62 @@ RUNNER_SHARED_DEPENDENCIES = {
 }
 
 
+def _manifest_dependencies(data):
+    """The names a manifest needs in every build. Optional and dev ones may be left out of another workspace's lock."""
+    tables = [data.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    for target in data.get("target", {}).values():
+        tables += [target.get(kind, {}) for kind in ("dependencies", "build-dependencies")]
+    return {
+        (key, isinstance(spec, dict) and bool(spec.get("workspace")), spec.get("package") if isinstance(spec, dict) else None)
+        for table in tables
+        for key, spec in table.items()
+        if not (isinstance(spec, dict) and spec.get("optional"))
+    }
+
+
+def check_cargo_locks(root):
+    """A crate that several workspaces build by path needs its dependencies in the lock file of each one."""
+    manifests = {}
+    for name in tracked(root, "*Cargo.toml"):
+        data = tomllib.loads((root / name).read_text())
+        if package := data.get("package", {}).get("name"):
+            manifests.setdefault(package, []).append((name, data))
+    errors = []
+    for lock in tracked(root, "*Cargo.lock"):
+        for package in tomllib.loads((root / lock).read_text()).get("package", []):
+            found = manifests.get(package["name"], [])
+            if "source" in package or len(found) != 1:
+                continue
+            [(name, data)] = found
+            locked = {entry.split()[0] for entry in package.get("dependencies", [])}
+            aliases = {}
+            directory = (root / name).parent
+            workspace = data["package"].get("workspace")
+            # Cargo uses an explicit package.workspace before walking up from
+            # the manifest's own directory (which may itself be a workspace).
+            if workspace is not None:
+                candidates = ((directory / workspace).resolve(),)
+            else:
+                candidates = (directory, *directory.parents)
+            for parent in candidates:
+                # Resolve both sides: the root may itself be reached through a symlink.
+                if not parent.resolve().is_relative_to(root.resolve()):
+                    break
+                shared = parent / "Cargo.toml"
+                if shared.exists() and "workspace" in (table := tomllib.loads(shared.read_text())):
+                    aliases = table["workspace"].get("dependencies", {})
+                    break
+            for key, inherited, real in sorted(_manifest_dependencies(data), key=lambda entry: entry[0]):
+                if inherited and isinstance(aliases.get(key), dict):
+                    real = aliases[key].get("package")
+                if (real or key) not in locked:
+                    errors.append(
+                        f"{lock}: {package['name']} needs {real or key} ({name}); run `cargo metadata` in "
+                        f"{pathlib.PurePath(lock).parent} and commit the lock file"
+                    )
+    return errors
+
+
 def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
@@ -2706,6 +2762,13 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
     ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
+    ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
     ("server/src/bootstrap.rs", "start"): 6,
     ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
     ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
@@ -5486,7 +5549,30 @@ def check_lock_order(root, allowlist=None):
     for site, unused in allowed.items():
         if unused:
             errors.append(f"remove {unused} stale lock-order allowance(s) for {site}")
-    return errors
+    return errors + tables_without_lock_resource(root)
+
+
+def tables_without_lock_resource(root):
+    """The purges delete by table name through LockResource, so a table it misses stops every purge."""
+    resources = root / "server/src/database/lock_order/resources.rs"
+    if not resources.exists():
+        return []
+    ranked = set(re.findall(r'=> "([^"@]+)"', resources.read_text()))
+    required = []
+    for name in ("server/src/database/classification.rs", "enterprise/server/src/classification.rs"):
+        classification = root / name
+        if not classification.exists():
+            continue
+        source = strip_rust_comments(classification.read_text())
+        tables = re.findall(r'\btable\(\s*"\w+",\s*"(\w+)",\s*(\w+)', source)
+        required.extend(table for table, owner in tables if owner != "DeploymentWide")
+        # Table::purged also includes Deployment-wide tables with names_tenant.
+        required.extend(re.findall(r'\bnamed\(\s*"\w+",\s*"(\w+)"', source))
+    return [
+        f"server/src/database/lock_order/resources.rs: {table} has no LockResource, so no Tenant or Node can be purged"
+        for table in required
+        if table not in ranked
+    ]
 
 
 def check_runtime_tables(root):
@@ -6820,8 +6906,134 @@ def check_gateway_grants(root):
     return errors
 
 
+def _brace_block(lexed, start_brace):
+    """Return slice inside balanced `{ ... }` starting at `start_brace`, or None."""
+    if start_brace < 0 or start_brace >= len(lexed) or lexed[start_brace] != "{":
+        return None
+    depth = 0
+    for idx in range(start_brace, len(lexed)):
+        ch = lexed[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return lexed[start_brace + 1 : idx]
+    return None
+
+
+def _extract_async_fns(block):
+    return set(re.findall(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]", block))
+
+
+def check_egress_scope_forwarding(root):
+    """Every EgressScopes and Meter method must be forwarded by its own-task wrapper.
+
+    DurableScopes and ScopedMeter delegate every method onto an isolated Tokio task
+    (ADR 0234). Because EgressScopes and Meter carry default methods for test mocks,
+    omitting one silently routes production gateway calls to the deny-all default.
+    """
+    trait_path = "crates/aidash-application/src/egress.rs"
+    own_task_path = "server/src/apps/execution/repositories/scope_egress/own_task.rs"
+    scope_egress_path = "server/src/apps/execution/repositories/scope_egress.rs"
+    errors = []
+
+    def body_of(rel_path, header_re, label):
+        path = root / rel_path
+        if not path.exists():
+            errors.append(f"{rel_path}: missing file for {label}")
+            return None
+        _, lexed = _scan_rust_lex(path.read_text())
+        match = re.search(header_re, lexed)
+        if not match:
+            errors.append(f"{rel_path}: missing `{label}`")
+            return None
+        brace = lexed.find("{", match.end() - 1)
+        body = _brace_block(lexed, brace)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `{label}`")
+        return body
+
+    pairs = [
+        (
+            r"\bpub\s+trait\s+EgressScopes\b[^{]*\{",
+            "pub trait EgressScopes",
+            [
+                (own_task_path, r"\bimpl\s+EgressScopes\s+for\s+DurableScopes\s*\{", "impl EgressScopes for DurableScopes"),
+                (scope_egress_path, r"\bimpl\s+EgressScopes\s+for\s+CallerTask\s*\{", "impl EgressScopes for CallerTask"),
+            ],
+        ),
+        (
+            r"\bpub\s+trait\s+Meter\b[^{]*\{",
+            "pub trait Meter",
+            [
+                (scope_egress_path, r"\bimpl\s+Meter\s+for\s+ScopedMeter\s*\{", "impl Meter for ScopedMeter"),
+            ],
+        ),
+    ]
+    for trait_re, trait_label, impls in pairs:
+        trait_body = body_of(trait_path, trait_re, trait_label)
+        if trait_body is None:
+            continue
+        expected = _extract_async_fns(trait_body)
+        if not expected:
+            errors.append(f"{trait_path}: found no async methods in `{trait_label}`")
+            continue
+        for impl_path, impl_re, impl_label in impls:
+            impl_body = body_of(impl_path, impl_re, impl_label)
+            if impl_body is None:
+                continue
+            missing = sorted(expected - _extract_async_fns(impl_body))
+            for method in missing:
+                errors.append(
+                    f"{impl_path}: `{impl_label}` omits `{method}`; forward it explicitly "
+                    f"instead of inheriting `{trait_label}`'s default"
+                )
+    return errors
+
+
+def check_graphql_serial_resolvers(root):
+    """App API GraphQL resolvers must not open concurrent DB transactions on one task (#1853).
+
+    QueryRoot must use `#[Object(serial)]` so multi-alias queries execute sequentially,
+    and every async method inside a `#[ComplexObject]` impl must acquire `db_serial.lock()`
+    so list-element fan-out cannot overlap database transactions on the same Tokio task.
+    """
+    rel_path = "server/src/apps/collections/graphql.rs"
+    path = root / rel_path
+    if not path.exists():
+        return [f"{rel_path}: missing GraphQL schema file"]
+    _, lexed = _scan_rust_lex(path.read_text())
+    errors = []
+    if not re.search(r"#\[\s*Object\s*\(\s*[^]]*\bserial\b[^]]*\)\s*\]\s*impl\s+QueryRoot\b", lexed):
+        errors.append(
+            f"{rel_path}: `impl QueryRoot` must use `#[Object(serial)]` so multi-alias queries "
+            "cannot nest database transactions on one Tokio task (#1853)"
+        )
+    for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
+        struct_name = match.group(1)
+        body = _brace_block(lexed, match.end() - 1)
+        if body is None:
+            errors.append(f"{rel_path}: unbalanced braces in `#[ComplexObject] impl {struct_name}`")
+            continue
+        for fn_match in re.finditer(r"\basync\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\b", body):
+            fn_name = fn_match.group(1)
+            brace = body.find("{", fn_match.end())
+            fn_body = _brace_block(body, brace)
+            if fn_body is None:
+                continue
+            if not re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body):
+                errors.append(
+                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
+                    "`gql.db_serial.lock().await` before database I/O (#1853)"
+                )
+    return errors
+
+
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "egress-scope-forwarding": check_egress_scope_forwarding,
+    "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,
     "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
@@ -6871,6 +7083,7 @@ CHECKS = {
     "runner-identity": check_runner_identity,
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,
+    "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
     "runner-python-imports": check_runner_python_imports,

@@ -160,11 +160,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 			Link("duty_id", Duty)
 		}
 		"duty_delayed_events"
+		| "app_request_keys"
 		| "collections"
 		| "collection_rules"
 		| "collection_records"
 		| "collection_record_versions"
-		| "collection_unique_values" => Node("node"),
+		| "collection_unique_values"
+		| "script_tool_invocations"
+		| "script_tool_agent_calls" => Node("node"),
 		"app_notifications" => Subject("recipient"),
 		"app_run_reads" => Link("run_id", Run),
 		"app_read_audit" => Audit,
@@ -387,7 +390,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// A resumable upload belongs to the person who started it, not to a
 		// Node, and expires on its own (ADR 0168).
 		| "core_tus_uploads"
-		| "core_tus_upload_parts" => Shared,
+		| "core_tus_upload_parts"
+		// Script tool dependency locks and example test receipts belong to the
+		// Tenant's Registry definition version, not to any Node (#1657).
+		| "script_tool_dependencies"
+		| "script_tool_tests" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables
