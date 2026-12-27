@@ -37,6 +37,8 @@ pub(crate) struct DutyView {
 	pub goal: Option<String>,
 	pub agent: Option<EntityRef>,
 	pub playbook: Option<EntityRef>,
+	/// The Conductor carries it out, in place of an Agent or a Playbook (#1659).
+	pub conductor: bool,
 	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.
 	pub trigger: Option<Trigger>,
@@ -49,9 +51,19 @@ pub(crate) struct DutyView {
 	pub router: Option<Script>,
 	/// The script that polls an outside service on its own interval.
 	pub watcher: Option<Watcher>,
+	/// The exact Script tool version that is its Router (#1657).
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs.
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions its inline scripts may call.
+	pub allowed_script_tools: Vec<String>,
 	/// The named Scratch Space its Tasks work in; None for the Node's default
 	/// space (#1274).
 	pub scratch_space_id: Option<Uuid>,
+	/// Optional override for Completion Review on Cards started by this Duty
+	/// (ADR 0271). None inherits the Scratch Space setting.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 	/// When the Watcher runs next.
 	pub watcher_next_at: Option<DateTime<Utc>>,
 	/// `active`, `paused` or `stopped`.
@@ -107,6 +119,7 @@ impl DutyView {
 			goal: definition.goal,
 			agent: definition.agent,
 			playbook: definition.playbook,
+			conductor: definition.conductor,
 			task_model: definition.task_model,
 			trigger: definition.trigger,
 			approval_mode: definition.approval_mode,
@@ -114,7 +127,11 @@ impl DutyView {
 			pause_after_failures: definition.pause_after_failures,
 			router: definition.router,
 			watcher: definition.watcher,
+			router_tool: definition.router_tool,
+			watcher_tool: definition.watcher_tool,
+			allowed_script_tools: definition.allowed_script_tools,
 			scratch_space_id: definition.scratch_space_id,
+			completion_review: definition.completion_review,
 			watcher_next_at: duty.watcher_next_at,
 			status,
 			halt: duty.halt,

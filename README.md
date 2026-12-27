@@ -439,6 +439,12 @@ The alias stays stable across versions. Run admission saves the complete depende
 
 MCP and Agent integrations use `integration.mcp@1` and `integration.agent@1` with their configuration under `transport`. An Agent integration creates and delegates a child of the invoking task. HTTP tools propagate `Idempotency-Key`, but HTTP/MCP behavior remains `Unsafe` without a verified provider contract: an uncertain effect pauses for reconciliation and is never automatically repeated. Transport replay labels do not weaken that rule. Native echo and native HTTP fetching are unsupported for ordinary new registrations.
 
+### Blocked failure delivery
+
+A Run in `failure_delivery` has already saved its outcome. Transport failures leave delivery on a timer. After three refusals of that outcome, the Run opens a Repeat Pause. Check the Home Task and the current team assignment, then Resume the Run. Delivery rechecks the Home and accepts a terminal result already recorded there. It does not rerun the model or the failed tool.
+
+A blocked Participant keeps its Task binding. The Work Queue can reuse the slot once no other Participant on the item can still work. A cancelled Run cannot resume, so it checks for settlement hourly after repeated refusals.
+
 ## History compaction
 
 Context recovery keeps the original history in the Run's Context Journal and works on a model-visible Context Projection. It does not invoke a compaction Decider. Reported input tokens guide proactive compaction. A local estimate never blocks inference. Only a provider rejection of the minimum request can pause the Run with `context_unreducible`. See the [context recovery contract](docs/protocol.md#context-compaction).
@@ -536,6 +542,8 @@ Cluster recovery, transaction cluster recovery, and isolated capability runtime 
 The coverage uploader uses a pinned Codecov CLI from PyPI; see the [download outage and recovery condition](docs/operations/ci-coverage.md).
 
 Run `scripts/test-rust.sh --partition identity` for one partition, or `python3 scripts/rust-test-partitions.py --check` to inspect the complete inventory. Run `scripts/test-rust.sh --coverage` to produce `coverage/rust.lcov` locally (requires `cargo-llvm-cov` 0.8.7 and `llvm-tools-preview`). `scripts/check.sh` runs the full local suite. Cargo and npm lockfiles remain tracked for reproducible dependency resolution.
+
+Use `scripts/test-rust.sh --partition server-unit --filter contention::` for the server library contention fixtures. To isolate the Task Pod placement cycle (#1746), use `--filter tool_yields_the_space_to_dispatch_before_retry`. Both commands use the CI defaults of an isolated admission profile, a disposable media spool, two test threads and an 8 MiB test stack. Unset `AIDASH_CAPABILITY_PROFILE`, `AIDASH_WORKER_SPOOL_DIR`, `RUST_TEST_THREADS` and `RUST_MIN_STACK` to use these defaults. Test thread stacks do not measure the service worker stack. Use the worker stack acceptance check separately.
 
 Run `npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh` with the test PostgreSQL and NATS services running to verify the real HTTP API. The [Bruno collection](server/tests/bruno/README.md) checks all 281 native endpoints with 3–10 scenarios each, including scoped authorization, input rejection, state changes, browser cookies/CSRF, finite SSE replay and frontend caching against a disposable database and the compiled server. Sanitized reports include the source revision and executable hash.
 

@@ -1,5 +1,6 @@
 //! A real Run, Tool dispatch and authenticated HumanRequest answer in one Cell.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	authorization::{
 		execution::Step,
@@ -22,7 +23,10 @@ async fn memory_amend_confirmation_and_source_boundary(
 ) {
 	let database = database.await;
 	let (f, run, identity) = memory_run(&database, bounds, runtime_controls).await;
-	let step = Step::begin(&f, &run).await.unwrap();
+	let step =
+		aidash_server::database::test_root(async |outside| Step::begin(outside, &f, &run).await)
+			.await
+			.unwrap();
 	let ctx = ToolContext {
 		home: step.home(f.clone()),
 		store: f.store.clone(),

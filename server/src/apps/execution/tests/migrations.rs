@@ -11,6 +11,8 @@ mod policy_assets;
 #[path = "support/settings.rs"]
 mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use deployment::{deployment_command, deployment_command_excluding};
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
@@ -155,7 +157,18 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0158_duty_script_tools"),
+	("workspaces", "0159_duty_script_tools_state"),
+	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
+	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -224,7 +237,18 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0158_duty_script_tools"),
+	("workspaces", "0159_duty_script_tools_state"),
+	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
+	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -332,11 +356,15 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0340_script_tool_model_calls"),
 	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
-	("execution", "0340_explicit_run_control_provenance"),
+	("execution", "0341_fold_verification_and_completion_reviews"),
+	("execution", "0342_app_previews"),
+	("execution", "0343_app_previews_state"),
+	("execution", "0344_explicit_run_control_provenance"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1183,18 +1211,24 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let alice = auth
-		.issue_credential("acme", "alice", 3600, "operator")
-		.await
-		.unwrap();
-	let bob = auth
-		.issue_credential("acme", "bob", 3600, "operator")
-		.await
-		.unwrap();
-	let reader = auth
-		.issue_credential("acme", "local-reader", 2 * 86400, "operator")
-		.await
-		.unwrap();
+	let alice = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let bob = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "bob", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
+	let reader = test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "local-reader", 2 * 86400, "operator")
+			.await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(context.clone())
@@ -2972,6 +3006,7 @@ fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 		.task_plan(None)
 		.playbooks(None)
 		.reference_snapshots(None)
+		.completion_review(None)
 		.finish()
 }
 
@@ -8476,7 +8511,7 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			.all(|item| item.binding.target.id != "aidash.capability_unload")
 	);
 	assert!(fresh_unmodified_bindings.iter().any(|item| {
-		item.binding.target.id == "aidash.capability_load" && item.binding.target.version == "1.1.0"
+		item.binding.target.id == "aidash.capability_load" && item.binding.target.version == "1.2.0"
 	}));
 
 	// Boot the upgraded server against the migrated database and replay through POST /api/registry.
@@ -10620,6 +10655,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0145_deferred_exposure"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -14677,6 +14713,10 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0161_completion_review_overrides"),
+		("workspaces", "0160_record_write_digest"),
+		("workspaces", "0159_duty_script_tools_state"),
+		("workspaces", "0158_duty_script_tools"),
 		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
@@ -14937,6 +14977,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		run_id: id,
 		phase: RemoteExecutionPhase::Failed,
 		control: RemoteExecutionControlState::Active,
+		wait_resolver: None,
+		intervention: None,
 		causes: serde_json::from_value::<aidash_domain::run_state::RunCauses>(causes(id).await)
 			.unwrap()
 			.redact(REMOTE_WAIT_SENTENCE),
@@ -14944,8 +14986,6 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
-		wait_resolver: None,
-		intervention: None,
 	};
 	let mut seed = pool.begin().await.unwrap();
 	sqlx::query("SET LOCAL session_replication_role = replica")
@@ -14991,6 +15031,10 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0161_completion_review_overrides"),
+		("workspaces", "0160_record_write_digest"),
+		("workspaces", "0159_duty_script_tools_state"),
+		("workspaces", "0158_duty_script_tools"),
 		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
@@ -15778,7 +15822,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 ) {
 	let fixture = fresh_database.await;
 	fixture
-		.migrate_excluding(&[("execution", "0340_explicit_run_control_provenance")])
+		.migrate_excluding(&[("execution", "0344_explicit_run_control_provenance")])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let history =
@@ -15791,7 +15835,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 	let target = migration_in(
 		&history,
 		"execution",
-		"0340_explicit_run_control_provenance",
+		"0344_explicit_run_control_provenance",
 	);
 
 	let tenant = "acme";
@@ -15925,7 +15969,7 @@ async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_a
 		tx.commit().await.unwrap();
 	}
 
-	// Apply forward migration 0340.
+	// Apply forward migration 0344.
 	fixture.migrate().await;
 
 	// Implicit control update without incrementing control_revision is rejected.

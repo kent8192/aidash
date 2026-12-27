@@ -98,7 +98,11 @@ impl SessionHost {
 		Ok(())
 	}
 
-	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
+	async fn authorize_data(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		pod: &StdioPod,
+	) -> Result<()> {
 		let mut access = self.access().await?;
 		let result = self.check_data_access(&mut access, pod).await;
 		Ok(access.finish(result).await?)
@@ -111,7 +115,7 @@ impl StdioPluginHost for SessionHost {
 		Ok(self.session_pod(outside).await?)
 	}
 
-	async fn approved(&self) -> Result<bool> {
+	async fn approved(&self, _outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = crate::apps::identity::repositories::catalog_approvals::approved(
@@ -125,7 +129,7 @@ impl StdioPluginHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn admit_call(&self) -> Result<()> {
+	async fn admit_call(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
@@ -141,7 +145,7 @@ impl StdioPluginHost for SessionHost {
 		.await
 	}
 
-	async fn recheck_call(&self) -> Result<()> {
+	async fn recheck_call(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = async {
@@ -159,7 +163,11 @@ impl StdioPluginHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>> {
+	async fn plugin_files(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		digest: &str,
+	) -> Result<Vec<PluginFile>> {
 		let mut access = self.access().await?;
 		let tenant = access.identity.tenant.clone();
 		let result = agent_plugins::files_of(&mut **access.tx, &tenant, digest)
@@ -181,7 +189,7 @@ impl StdioPluginHost for SessionHost {
 			stdio_session::saved_data_directory(&self.run.agent_id),
 			plugin.as_str()
 		);
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		if let Some(files) =
 			aidash_application::plugin_stdio::read_layer_data(outside, pod, &path).await?
 		{
@@ -224,7 +232,7 @@ impl StdioPluginHost for SessionHost {
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
 	) -> Result<()> {
-		self.authorize_data(pod).await?;
+		self.authorize_data(outside, pod).await?;
 		let path = format!(
 			"{}/{}",
 			stdio_session::saved_data_directory(&self.run.agent_id),

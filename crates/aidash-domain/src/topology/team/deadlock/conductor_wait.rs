@@ -130,6 +130,7 @@ fn resolver_standing(summary: &WaitResolverSummary) -> Standing {
 			| TimerWaitKind::PlacementCapacity => Standing::Proves,
 		},
 		WaitResolverSummary::HumanRequest { .. }
+		| WaitResolverSummary::CompletionReview
 		| WaitResolverSummary::CapabilityApproval
 		| WaitResolverSummary::Operation { .. }
 		| WaitResolverSummary::DutyObservation { .. }

@@ -9,6 +9,7 @@ mod common;
 use aidash_enterprise_server::gcip::{Gcip, GcipConfig};
 use aidash_gcp::gcip::{AccessToken, AccountLookup, Services, TokenVerifier};
 use aidash_integrations::jwks::SigningKeys;
+use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -207,11 +208,15 @@ async fn fixture_administrator(
 	.execute(db)
 	.await
 	.unwrap();
-	aidash_server::apps::identity::services::deployment_administrator_token::issue(
-		&f.store.pool,
-		identity,
-		3600,
-	)
+	test_root(async |outside| {
+		aidash_server::apps::identity::services::deployment_administrator_token::issue(
+			outside,
+			&f.store.pool,
+			identity,
+			3600,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 }
@@ -1192,13 +1197,16 @@ async fn an_identity_remembers_the_pool_status_it_was_first_admitted_under(
 	reconfigure(&mut f, |gcip| {
 		gcip.tenant_bindings.insert("pool-a".into(), "third".into());
 	});
-	f.config
-		.sign_in
-		.as_ref()
-		.unwrap()
-		.reconcile(&f)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.config
+			.sign_in
+			.as_ref()
+			.unwrap()
+			.reconcile(outside, &f)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(identity_disabled(&f, "person").await);
 	assert_eq!(
 		admissions(&f).await,
@@ -2127,9 +2135,12 @@ async fn display_retention_runs_after_dashboard_sign_in_is_unconfigured(
 	unconfigured.config.sign_in = None;
 	let (stop, stopping) = tokio::sync::watch::channel(false);
 	stop.send(true).unwrap();
-	aidash_server::dashboard_auth::enforce_display_retention(unconfigured, stopping)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::dashboard_auth::enforce_display_retention(outside, unconfigured, stopping)
+			.await
+	})
+	.await
+	.unwrap();
 	let view = deployment_administrator_get(&app, &f, &path).await;
 	assert!(view["display_name"].is_null() && view["verified_email"].is_null());
 	assert!(view["display_erased_at"].is_null());
@@ -3343,13 +3354,16 @@ async fn an_identity_whose_pool_changes_between_shared_and_bound_waits_for_a_res
 	});
 	let bound = common::application(f.clone()).await;
 	// Assert: startup disables an identity that has not signed in since...
-	f.config
-		.sign_in
-		.as_ref()
-		.unwrap()
-		.reconcile(&f)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		f.config
+			.sign_in
+			.as_ref()
+			.unwrap()
+			.reconcile(outside, &f)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(identity_disabled(&f, "starting").await);
 	// ...and a sign-in refuses and disables one it has not seen.
 	sqlx::query("UPDATE dashboard_identities SET disabled_at = NULL WHERE subject = 'moving'")

@@ -3,6 +3,7 @@
 use super::*;
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::database::classification::{self, TABLES};
+use aidash_server::database::test_root;
 use std::collections::BTreeMap;
 
 const AUDIT_DAYS: u32 = 365;
@@ -88,9 +89,11 @@ impl Deployment {
 	}
 
 	async fn sweep(&self) {
-		tenant_purge::sweep(&self.federation.store, AUDIT_DAYS)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			tenant_purge::sweep(outside, &self.federation.store, AUDIT_DAYS).await
+		})
+		.await
+		.unwrap();
 	}
 
 	async fn deployment_tenant(&self, tenant: &str) -> Value {
@@ -512,7 +515,11 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	assert_eq!(status, 200, "{body}");
 	d.grace_period_ends(&tenant).await;
 	let before = d.rows_of(&tenant).await;
-	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
+	let mut claimed = aidash_server::database::test_root(async |outside| {
+		tenant_purge::claim(outside, &d.federation.store).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(claimed.len(), 1);
 	let deletion = claimed.remove(0);
 	let mut restore = d
@@ -541,7 +548,9 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	.await
 	.unwrap();
 	let store = d.federation.store.clone();
-	let purge = tokio::spawn(async move { tenant_purge::purge_tenant(&store, deletion).await });
+	let purge = tokio::spawn(async move {
+		test_root(async |outside| tenant_purge::purge_tenant(outside, &store, deletion).await).await
+	});
 	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	assert!(!purge.is_finished(), "the step must wait for the row lock");
 

@@ -117,9 +117,6 @@ pub enum CapabilityResult {
 	Read(ReadResult),
 	Runtime(RuntimeResult),
 	Patch(PatchResult),
-	Skills(SkillListResult),
-	SkillLoad(SkillLoadOutcome),
-	Skill(SkillReadResult),
 	Outbound(OutboundResult),
 	/// Scratch Space reads and searches, saves, copies and Background
 	/// processes (#745). Last, so it only takes what no other result shape fits.
@@ -205,11 +202,6 @@ pub struct PatchResult {
 	pub preimages: Vec<Uuid>,
 	pub digest: String,
 }
-
-pub use aidash_domain::capabilities::skills::{
-	PublicSkillFileEntry as SkillInventoryEntry, SkillListOutcome as SkillListResult,
-	SkillLoadOutcome, SkillReadOutcome as SkillReadResult,
-};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct OutboundResult {

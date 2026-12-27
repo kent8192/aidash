@@ -753,7 +753,7 @@ class OracleTest(unittest.TestCase):
         skill = "fte000000-t07-skill-dunning-policy"
 
         def load(identity, status="loaded"):
-            return {"kind": "tool", "call": {"name": "capability_load", "arguments": {"alias": "a", "digest": "d"}},
+            return {"kind": "tool", "call": {"name": "capability_load", "arguments": {"alias": "a"}},
                     "result": {"status": "done", "data": {"status": status, "identity": {"registry": {
                         "registry_deployment": "aidash://n", "id": identity, "version": "1.0.0"}}}}}
         failed = {"kind": "tool", "call": {"name": "capability_load", "arguments": {}},
@@ -769,8 +769,7 @@ class OracleTest(unittest.TestCase):
                     observed = observation(final_answer=answer,
                                            tool_calls=runner.tool_calls_from({"history": history}))
                     result = evaluation.run_result(value, planned, 1, observed, "live", False)
-                    # A legacy Agent has the Skill resident, so the answer alone is the evidence there.
-                    expected = deferred_passes if arm == "candidate" else True
+                    expected = deferred_passes
                     self.assertEqual(result["outcome"], "success" if expected else "false_completion")
                     self.assertIs(result["tool_selection"]["correct"], expected)
 
@@ -1195,10 +1194,14 @@ class NativeCacheFixtureTest(unittest.TestCase):
             for arm in ("control", "candidate"):
                 private = Path(directory) / arm
                 private.mkdir()
-                env = cli.fixture_settings(private)
+                source = private if arm == "control" else cli.ROOT
+                env = cli.fixture_settings(private, source)
+                profile = json.loads(Path(env["AIDASH_CAPABILITY_PROFILE"]).read_text())
+                self.assertEqual(Path(profile["storage"]), private / "objects")
+                self.assertTrue(Path(profile["storage"]).is_dir())
                 settings = Path(env["REINHARDT_SETTINGS_DIR"]) / "base.toml"
                 config = tomllib.loads(settings.read_text())
-                self.assertEqual(Path(config["core"]["base_dir"]), cli.ROOT / "server")
+                self.assertEqual(Path(config["core"]["base_dir"]), source / "server")
                 self.assertEqual(config["core"]["allowed_hosts"], ["127.0.0.1", "localhost"])
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(env["REINHARDT_ENV"], "local")
@@ -2744,20 +2747,19 @@ class LiveGuardTest(unittest.TestCase):
         for config in agents:
             self.assertEqual(sorted(config["remove_default"]),
                              sorted(evaluation.DEFAULT_TOOLS))
-        legacy_skill = {"bindings": [{"kind": "skill"}]}
-        self.assertEqual(set(evaluation.DEFAULT_TOOLS) - set(runner.minimal_defaults(legacy_skill)),
-                         set(evaluation.SKILL_TOOLS), "bound Skills keep their support tools")
-        deferred_skill = dict(legacy_skill, exposure={"version": "deferred@1"})
+        default_skill = {"bindings": [{"kind": "skill"}]}
+        self.assertEqual(set(evaluation.DEFAULT_TOOLS) - set(runner.minimal_defaults(default_skill)),
+                         {evaluation.SKILL_ASSET_READ}, "bound Skills keep their support tools")
+        deferred_skill = dict(default_skill, exposure={"version": "deferred@1"})
         removed = runner.minimal_defaults(deferred_skill)
         self.assertNotIn(evaluation.SKILL_ASSET_READ, removed)
-        self.assertFalse(set(evaluation.SKILL_TOOLS) & set(removed), "deferred@1 has no legacy Skill defaults")
         self.assertIn(evaluation.SKILL_ASSET_READ, runner.minimal_defaults({"bindings": [],
                                                                         "exposure": {"version": "deferred@1"}}))
         self.assertTrue({"task_create", "task_delegate", "agent_discover"} <= set(removed))
 
     def test_default_tools_match_the_rust_definition(self):
         source = (evaluation.ROOT / "crates/aidash-domain/src/registry/bindings.rs").read_text()
-        for name, value in (("DEFAULT_TOOLS", evaluation.DEFAULT_TOOLS), ("SKILL_TOOLS", evaluation.SKILL_TOOLS),
+        for name, value in (("DEFAULT_TOOLS", evaluation.DEFAULT_TOOLS),
                             ("EXPOSURE_TOOLS", evaluation.EXPOSURE_TOOLS)):
             body = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", source, re.S).group(1)
             self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', body)), value, name)
@@ -3510,7 +3512,8 @@ class DeterministicTest(unittest.TestCase):
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
-                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir" if "--help" in cmd else None)), \
+                    mock.patch.object(cli, "binary_migrations", return_value=cli.ROOT), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir --plan" if "--help" in cmd else None)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 status = cli.deterministic(args)
@@ -3540,7 +3543,7 @@ class DeterministicTest(unittest.TestCase):
         self.assertEqual(source["server_revision"], revision)
         self.assertEqual(source["binary_sha256"], evaluation.sha256_bytes(b"not a real binary"))
         self.assertNotEqual(source["commit"], revision)
-        for options in (["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
+        for options in (["--binary", "manage"], ["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
             with mock.patch.object(cli, "deterministic", side_effect=AssertionError("launched a bad control")), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.main(["deterministic", *options])

@@ -50,6 +50,12 @@ fn stale() -> Failure {
 		"Task placement or lease is stale",
 	)
 }
+fn stale_placement(p: &V, reason: &'static str) -> Failure {
+	tracing::warn!(%reason, pod_id = %p["pod_id"].as_str().unwrap_or_default(),
+		pod_generation = %p["pod_generation"], task_generation = %p["task_generation"],
+		"stale_generation refused");
+	stale()
+}
 fn id(v: &V) -> Reply<&str> {
 	let s = v.as_str().ok_or_else(bad)?;
 	if Uuid::parse_str(s).map_err(|_| bad())?.to_string() != s {
@@ -131,17 +137,17 @@ fn validate(p: &V, task: &str) -> Reply<()> {
 	Ok(())
 }
 /// A lease the server granted for this call: at most 30 seconds ahead.
-fn granted(expires: u64) -> Reply<()> {
+fn granted(p: &V, expires: u64) -> Reply<()> {
 	let t = now();
 	if expires <= t || expires > t + 31 {
-		return Err(stale());
+		return Err(stale_placement(p, "invalid_lease"));
 	}
 	Ok(())
 }
 /// Refuse a request whose lease ended while it waited for a lock.
-fn still_granted(expires: i64) -> Reply<()> {
+fn still_granted(p: &V, expires: i64) -> Reply<()> {
 	if expires.unsigned_abs() <= now() {
-		return Err(stale());
+		return Err(stale_placement(p, "lease_expired_while_waiting"));
 	}
 	Ok(())
 }
@@ -149,7 +155,10 @@ fn still_granted(expires: i64) -> Reply<()> {
 fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 	let p = serde_json::to_value(&request.placement).map_err(|_| bad())?;
 	validate(&p, &task.to_string())?;
-	granted(u64::try_from(request.lease_expires_at).map_err(|_| bad())?)?;
+	granted(
+		&p,
+		u64::try_from(request.lease_expires_at).map_err(|_| bad())?,
+	)?;
 	Ok(p)
 }
 /// Let `fenced-exec` start operations in this generation until `expires`.
@@ -216,7 +225,7 @@ impl Controller {
 			.is_some_and(|claim| live::label(&claim.metadata, live::SPACE) != Some(&space))
 			|| self.newer_journal(&placement)?
 		{
-			return Err(stale());
+			return Err(stale_placement(&placement, "warm_placement_replaced"));
 		}
 		let warm = pods
 			.iter()
@@ -246,7 +255,7 @@ impl Controller {
 		}
 		let (current, older): (Vec<V>, Vec<V>) = warm.into_iter().partition(|p| name(p) == own);
 		if current.is_empty() && self.stop_recorded(&placement)? {
-			return Err(stale());
+			return Err(stale_placement(&placement, "warm_generation_stopped"));
 		}
 		for p in older {
 			let request = json!({"placement":p});
@@ -291,7 +300,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = claim.metadata.uid.ok_or_else(unavailable)?;
+			let uid = claim
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			self.kube
 				.delete_claim(claim_name, &uid)
 				.await

@@ -80,7 +80,7 @@ fn descriptors_can_lower_but_never_raise_provider_concurrency() {
 		Concurrency::SharedRead
 	);
 	assert!(declared("file_read", Some(Concurrency::Sequential)).is_ok());
-	for operation in ["apply_patch", "skill_read", "shell", "outbound_get"] {
+	for operation in ["apply_patch", "skill_asset_read", "shell", "outbound_get"] {
 		assert!(declared(operation, Some(Concurrency::Sequential)).is_ok());
 		assert!(declared(operation, Some(Concurrency::SharedRead)).is_err());
 	}
@@ -199,5 +199,109 @@ fn exposure_and_skill_asset_operations_are_builtin_core_operations() {
 			contract.behavior.exposure_update,
 			operation == "capability_load"
 		);
+	}
+}
+
+#[test]
+fn script_tool_descriptor_maps_replay_to_effect_and_requires_integration_tier() {
+	for (replay, effect, approval, safe) in [
+		(
+			crate::tool::script::ScriptReplay::ReadOnly,
+			ToolEffect::ReadOnly,
+			false,
+			true,
+		),
+		(
+			crate::tool::script::ScriptReplay::Idempotent,
+			ToolEffect::Idempotent(Settles::Person),
+			true,
+			true,
+		),
+		(
+			crate::tool::script::ScriptReplay::Unsafe,
+			ToolEffect::Unsafe(Settles::Person),
+			true,
+			false,
+		),
+	] {
+		let descriptor = ToolDescriptor {
+			registry_deployment: "aidash://node-a".into(),
+			provider: "integration.script@1".into(),
+			operation: "invoke".into(),
+			default_alias: "normalize_invoice".into(),
+			tier: ToolTier::Integration,
+			narrow: Narrowing::default(),
+			lifecycle: None,
+			transport: Some(ToolConfig::Script {
+				language: crate::tool::script::ScriptLanguage::Python,
+				source: "print('{}')".into(),
+				dependencies: vec![],
+				declared_effects: vec![],
+				data_flows: vec![],
+				replay,
+				input_schema: json!({"type":"object"}),
+				output_schema: json!({"type":"object"}),
+				examples: vec![crate::tool::script::ScriptExampleTest {
+					name: "basic".into(),
+					input: json!({}),
+					expected_output: Some(json!({})),
+					expected_error: None,
+					mock_models: std::collections::BTreeMap::new(),
+				}],
+				bundled_app: None,
+				image: None,
+			}),
+		};
+		let contract = descriptor
+			.declared_contract(QualifiedRef {
+				registry_deployment: "aidash://node-a".into(),
+				id: "normalize-invoice".into(),
+				version: "1.0.0".into(),
+			})
+			.unwrap();
+		assert_eq!(contract.behavior.effect, effect);
+		assert_eq!(contract.behavior.tool_call_approval, approval);
+		assert_eq!(contract.replay_safe(), safe);
+		let mut wrong_tier = descriptor.clone();
+		wrong_tier.tier = ToolTier::Preinstalled;
+		assert!(
+			wrong_tier
+				.declared_contract(QualifiedRef {
+					registry_deployment: "aidash://node-a".into(),
+					id: "normalize-invoice".into(),
+					version: "1.0.0".into(),
+				})
+				.is_err()
+		);
+	}
+}
+
+#[test]
+fn app_configurator_tools_map_to_core_apps_provider() {
+	for &operation in crate::apps::APP_TOOLS {
+		assert_eq!(core_provider(operation), Some("core.apps@1"), "{operation}");
+		assert_eq!(tier(operation), Some(ToolTier::Builtin), "{operation}");
+		let descriptor = core_descriptor("aidash://node-a", operation).unwrap();
+		assert_eq!(descriptor.provider, "core.apps@1", "{operation}");
+		assert_eq!(descriptor.default_alias, operation, "{operation}");
+		assert!(descriptor.lifecycle.is_none(), "{operation}");
+		let contract = descriptor
+			.declared_contract(QualifiedRef::builtin("aidash://node-a", operation))
+			.unwrap();
+		assert_eq!(contract.reach, ToolReach::Never, "{operation}");
+		if matches!(operation, "app_find" | "app_scaffold" | "app_validate") {
+			assert_eq!(
+				contract.behavior.effect,
+				ToolEffect::ReadOnly,
+				"{operation}"
+			);
+			assert!(!contract.behavior.tool_call_approval, "{operation}");
+		} else {
+			assert!(
+				matches!(contract.behavior.effect, ToolEffect::Unsafe(_)),
+				"{operation}"
+			);
+			assert!(contract.behavior.tool_call_approval, "{operation}");
+		}
 	}
 }

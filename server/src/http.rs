@@ -2,6 +2,7 @@
 pub mod json;
 mod observability;
 pub mod validated_json;
+pub(crate) mod waiting;
 use reinhardt::StatusCode;
 use reinhardt::core::validators::Validate as ValidateRules;
 use reinhardt::{Response, http::ViewResult};
@@ -320,7 +321,8 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 /// The response deadline for `path`. A Federation Home command runs a use case
 /// that may itself make bounded authority calls, so the receiver must allow the
 /// sender's command budget rather than the deployment's general deadline. Other
-/// routes keep their configured deadline.
+/// routes keep their configured deadline; see [`waiting`] for the operations
+/// that may outlast it.
 fn response_timeout(path: &str, default: Duration) -> Duration {
 	path.strip_prefix("/federation/v0.1")
 		.and_then(aidash_application::federation::authority::inbound_request_timeout)
@@ -335,6 +337,7 @@ pub(crate) struct AuthenticatedPeer(pub String);
 pub struct Protection {
 	settings: Settings,
 	permits: Arc<Semaphore>,
+	waiting: waiting::Places,
 	sse: SseSlots,
 	buckets: Arc<Mutex<RateBuckets>>,
 }
@@ -353,6 +356,7 @@ impl Protection {
 	pub fn new(settings: Settings) -> Self {
 		Self {
 			permits: Arc::new(Semaphore::new(settings.concurrency)),
+			waiting: waiting::Places::new(settings.concurrency),
 			sse: SseSlots(Arc::new(Semaphore::new(settings.sse_connections))),
 			settings,
 			buckets: Arc::new(Mutex::new(RateBuckets::default())),
@@ -636,15 +640,17 @@ impl Gateway {
 					if let Some(lease) = &lease {
 						request.extensions.insert(lease.clone());
 					}
-					let mut response = match tokio::time::timeout(
-						response_timeout(&path, protection.settings.timeout),
-						next.handle(request),
-					)
-					.await
+					let mut response = match protection
+						.waiting
+						.answer(
+							response_timeout(&path, protection.settings.timeout),
+							next.handle(request),
+						)
+						.await
 					{
-						Ok(Ok(response)) => response,
-						Ok(Err(error)) => crate::Error::from(error).http_response(),
-						Err(_) => Response::new(StatusCode::GATEWAY_TIMEOUT)
+						Some(Ok(response)) => response,
+						Some(Err(error)) => crate::Error::from(error).http_response(),
+						None => Response::new(StatusCode::GATEWAY_TIMEOUT)
 							.with_body(b"request timed out".to_vec()),
 					};
 					drop(permit);

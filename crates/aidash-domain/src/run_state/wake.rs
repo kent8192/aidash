@@ -172,6 +172,11 @@ pub fn wake_schedule(metadata: &RunMetadata, pending: &Value, context: &Value) -
 			}
 			| WaitingState::ProfileHold { .. }
 			| WaitingState::Settle { .. } => WakeSchedule::EVENT_ONLY,
+			// A decision may have already woken the Run when the final
+			// target fence found concurrent work. Retry the same decision.
+			WaitingState::CompletionReview { .. } => {
+				floor.map_or(WakeSchedule::EVENT_ONLY, WakeSchedule::timed)
+			}
 		},
 		_ => WakeSchedule::REPAIR,
 	}

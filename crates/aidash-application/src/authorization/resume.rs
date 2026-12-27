@@ -1,16 +1,19 @@
 //! Worker resume rechecks current execution before accepting provider output.
 use crate::{Result, ports::authorization::resume::WorkerResumeRepository};
 use std::time::Duration;
-pub async fn resume(repository: &dyn WorkerResumeRepository) -> Result<()> {
+pub async fn resume(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn WorkerResumeRepository,
+) -> Result<()> {
 	if repository.remote() {
-		repository.refresh_remote().await?;
+		repository.refresh_remote(outside).await?;
 		return repository.guard_remote_scratch().await;
 	}
 	let mut delay = Duration::from_millis(250);
 	loop {
 		let mut scope = repository.lease().await?;
 		let result = async {
-			scope.refresh().await?;
+			scope.refresh(outside).await?;
 			scope.guard().await?;
 			scope.inference().await
 		}
