@@ -123,12 +123,14 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let tenant = TenantName::new("endpoint").unwrap();
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(&tenant, &Default::default())
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(outside, &tenant, &Default::default())
+			.await
+	})
+	.await
+	.unwrap();
 	let mut connection = app.database.lease.handle();
 	for (index, invalid) in invalid_configs.into_iter().enumerate() {
 		let mut value = timeout_model.clone();
@@ -169,11 +171,13 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 		);
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap(),
 		seeded_definitions
 	);
 }

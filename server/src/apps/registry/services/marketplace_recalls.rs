@@ -3,7 +3,10 @@ use crate::{Result, federation::Federation};
 use aidash_application::tenancy::TenancyScope;
 use tokio::sync::watch;
 
-pub async fn synchronize(runtime: &Federation) -> Result<()> {
+pub async fn synchronize(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+) -> Result<()> {
 	let mut failed = None;
 	for connection in &runtime.config.marketplace.connections {
 		let result = async {
@@ -12,7 +15,7 @@ pub async fn synchronize(runtime: &Federation) -> Result<()> {
 			runtime
 				.store
 				.pool
-				.atomic(&TenancyScope::NoTenant, async |tx| {
+				.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 					crate::apps::registry::repositories::marketplace_recalls::retain(tx, &recalls)
 						.await
 				})
@@ -35,8 +38,8 @@ pub async fn run(runtime: Federation, mut stopping: watch::Receiver<bool>) -> Re
 			return Ok(());
 		}
 		let sync_runtime = runtime.clone();
-		let mut sync = Box::pin(crate::database::provider_io::try_isolated_task(
-			async move { synchronize(&sync_runtime).await },
+		let mut sync = Box::pin(crate::database::provider_io::try_isolated_root(
+			move |outside| Box::pin(async move { synchronize(outside, &sync_runtime).await }),
 		));
 		loop {
 			match tokio::time::timeout(std::time::Duration::from_millis(200), &mut sync).await {

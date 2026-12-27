@@ -107,9 +107,9 @@ fn inspection_unavailable(error: &Error) -> bool {
 		|| matches!(error, Error::NodeUnreachable { .. })
 }
 
-async fn inspect_new_grant<R: GrantRepository>(
+async fn inspect_new_grant<R: GrantRepository, S: GrantScope>(
 	repository: &R,
-	scope: &mut R::Scope,
+	scope: &mut S,
 	node: &str,
 	mut input: InspectInput,
 ) -> Result<Inspection> {
@@ -170,6 +170,7 @@ async fn require_remote_delegation<S: GrantScope>(
 }
 
 pub async fn task_models<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	input: aidash_domain::federation::execution::TaskModelOptionsInput,
@@ -178,7 +179,7 @@ pub async fn task_models<R: GrantRepository>(
 		.source_identity()
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
 	let receiver = NodeAddress::parse(&input.node_id)?;
-	let mut scope = repository.source_begin().await?;
+	let mut scope = repository.source_begin(outside).await?;
 	let result = async {
 		scope.inherit_task_origin(task_id).await?;
 		let task = scope.task_read(task_id).await?;
@@ -208,6 +209,7 @@ pub async fn task_models<R: GrantRepository>(
 /// Inspect under the same task, subject chain and peer authority as preparation,
 /// without creating a grant or disclosing Home memory.
 pub async fn agent_inspection<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	input: aidash_domain::federation::execution::AgentInspectionInput,
@@ -216,7 +218,7 @@ pub async fn agent_inspection<R: GrantRepository>(
 		.source_identity()
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
 	NodeAddress::parse(&input.node_id)?;
-	let mut scope = repository.source_begin().await?;
+	let mut scope = repository.source_begin(outside).await?;
 	let result = async {
 		scope.inherit_task_origin(task_id).await?;
 		let task = scope.task_read(task_id).await?;
@@ -264,24 +266,27 @@ pub async fn agent_inspection<R: GrantRepository>(
 }
 
 pub async fn prepare<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	input: PrepareInput,
 ) -> Result<Prepared> {
-	prepare_with_mode(repository, task_id, input, false).await
+	prepare_with_mode(outside, repository, task_id, input, false).await
 }
 
 /// Like [`prepare`], but `input.task_model` is an inherited fallback that
 /// yields to any model already recorded on the Task.
 pub async fn prepare_inherited<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	input: PrepareInput,
 ) -> Result<Prepared> {
-	prepare_with_mode(repository, task_id, input, true).await
+	prepare_with_mode(outside, repository, task_id, input, true).await
 }
 
 async fn prepare_with_mode<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	mut input: PrepareInput,
@@ -296,7 +301,10 @@ async fn prepare_with_mode<R: GrantRepository>(
 		));
 	}
 	NodeAddress::parse(&input.node_id)?;
-	let mut scope = repository.source_begin().await?;
+	repository
+		.require_onward_parent(outside, &identity.tenant, task_id)
+		.await?;
+	let mut scope = repository.source_begin(outside).await?;
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
   let task=scope.task_read(task_id).await?;
@@ -341,6 +349,7 @@ async fn prepare_with_mode<R: GrantRepository>(
 	finish(scope, result).await
 }
 pub async fn revoke<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	task_id: Uuid,
 	id: Uuid,
@@ -348,7 +357,7 @@ pub async fn revoke<R: GrantRepository>(
 	repository
 		.source_identity()
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?;
-	let mut scope = repository.source_begin().await?;
+	let mut scope = repository.source_begin(outside).await?;
 	let result = async {
 		// The grant ranks before the Thread, which both the read of the Task and
 		// the check lock (ADR 0256). Only the caller's own grant is locked, so
@@ -375,31 +384,35 @@ pub async fn revoke<R: GrantRepository>(
 	finish(scope, result).await
 }
 /// Revalidate local authority under the grant lease after collecting peer evidence.
-pub async fn description<R: GrantRepository>(
+/// The scope keeps `outside` until it is released.
+pub async fn description<'o, R: GrantRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	id: Uuid,
-) -> Result<(R::Scope, Description)> {
-	description_mode(repository, node, id, false).await
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
+	description_mode(outside, repository, node, id, false).await
 }
 
-pub async fn description_mode<R: GrantRepository>(
+pub async fn description_mode<'o, R: GrantRepository>(
+	outside: &'o mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	id: Uuid,
 	command: bool,
-) -> Result<(R::Scope, Description)> {
+) -> Result<(crate::Held<'o, R::Scope>, Description)> {
 	let cache = repository.peer_cache();
 	let deadline = Instant::now() + Duration::from_secs(20);
 	for attempt in 0..3 {
 		let grant = repository
-			.source_grant(id, node)
+			.source_grant(outside, id, node)
 			.await?
 			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		let mut fresh = None;
 		let mut revision_race = false;
 		for _ in 0..(aidash_domain::federation::dependencies::LIMIT + 2) {
 			match description_pass(
+				outside,
 				repository,
 				&grant,
 				command,
@@ -409,7 +422,9 @@ pub async fn description_mode<R: GrantRepository>(
 			)
 			.await
 			{
-				Ok(Pass::Ready(scope, description)) => return Ok((scope, *description)),
+				Ok(Pass::Ready(scope, description)) => {
+					return Ok((outside.holding(scope), *description));
+				}
 				Ok(Pass::Inspect(request)) => {
 					let InspectionRequest {
 						revision,
@@ -486,6 +501,7 @@ enum Pass<S> {
 }
 
 async fn description_pass<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	grant: &Grant,
 	command: bool,
@@ -495,13 +511,25 @@ async fn description_pass<R: GrantRepository>(
 ) -> Result<Pass<R::Scope>> {
 	let node = &grant.node_id;
 	let id = grant.id;
-	let mut scope = repository.begin_grant(grant).await.map_err(|error| {
-		if matches!(error, Error::Unauthorized) {
-			Error::ForbiddenBecause(ForbiddenReason::NotGranted)
-		} else {
-			error
-		}
-	})?;
+	// Only a pass that already has the receiver's answer describes the grant.
+	if fresh.is_some() {
+		repository
+			.require_onward_parent(outside, &grant.tenant, grant.task_id)
+			.await?;
+	}
+	let scope = repository
+		.begin_grant(outside, grant)
+		.await
+		.map_err(|error| {
+			if matches!(error, Error::Unauthorized) {
+				Error::ForbiddenBecause(ForbiddenReason::NotGranted)
+			} else {
+				error
+			}
+		})?;
+	// Given back only to a caller that holds it again: its loop cannot take a
+	// lease that borrows from one of its passes.
+	let mut scope = outside.holding(scope);
 	let mut dependencies = None;
 	let result = async {
 		// Serialize journals before task row locks so simultaneous shared leases cannot upgrade together.
@@ -584,13 +612,13 @@ async fn description_pass<R: GrantRepository>(
 			// `authorize` validates the complete chain and strips the executor itself.
 			scope.append_subject(executor.clone());
 		}
-		super::authorize(&mut scope, &task, node, &inspection).await?;
+		super::authorize(&mut *scope, &task, node, &inspection).await?;
 		scope.replace_subjects(sending.clone());
 		scope.remote_semantic_sources(current.id).await?;
 		if !scope.grant_reads_visible(current.id).await? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed));
 		}
-		inspection_route(&mut scope, node).await?;
+		inspection_route(&mut *scope, node).await?;
 		let Some((_, fresh)) = fresh else {
 			let agent = EntityRef {
 				id: inspection.agent.id.clone(),
@@ -680,21 +708,21 @@ async fn description_pass<R: GrantRepository>(
 	if let Some(checks) = dependencies
 		&& let Some((route, input)) = checks.take_missing()
 	{
-		scope.release_probe().await?;
+		scope.into_unheld().release_probe().await?;
 		return Ok(Pass::Dependency(checks, Box::new(route), input));
 	}
 	match result {
 		Ok(Pass::Ready((), description)) => {
 			scope.set_dependency_checks(None);
-			Ok(Pass::Ready(scope, description))
+			Ok(Pass::Ready(scope.into_unheld(), description))
 		}
 		Ok(Pass::Inspect(request)) => {
-			scope.release_probe().await?;
+			scope.into_unheld().release_probe().await?;
 			Ok(Pass::Inspect(request))
 		}
 		Ok(Pass::Dependency(checks, route, input)) => Ok(Pass::Dependency(checks, route, input)),
 		Err(error) => {
-			scope.finish(Err(error)).await?;
+			scope.into_unheld().finish(Err(error)).await?;
 			Err(Error::Internal(
 				"source scope accepted a rejected description".into(),
 			))
@@ -726,6 +754,7 @@ enum ReplayPass<S> {
 /// committed terminal ending after an activated grant's own ending closed the
 /// grant. Never renews or mutates the grant, Task or binding.
 pub async fn terminal_replay_lease<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	node: &str,
 	id: Uuid,
@@ -737,11 +766,11 @@ pub async fn terminal_replay_lease<R: GrantRepository>(
 	let cache = repository.peer_cache();
 	let deadline = Instant::now() + Duration::from_secs(20);
 	let grant = repository
-		.source_grant(id, node)
+		.source_grant(outside, id, node)
 		.await?
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	for _ in 0..(aidash_domain::federation::dependencies::LIMIT + 2) {
-		match terminal_replay_pass(repository, &grant, admission_id, &cache).await {
+		match terminal_replay_pass(outside, repository, &grant, admission_id, &cache).await {
 			Ok(ReplayPass::Ready(scope, handoff)) => return Ok((scope, handoff)),
 			Ok(ReplayPass::Dependency(checks, route, input)) => {
 				let remaining = deadline.saturating_duration_since(Instant::now());
@@ -761,6 +790,7 @@ pub async fn terminal_replay_lease<R: GrantRepository>(
 }
 
 async fn terminal_replay_pass<R: GrantRepository>(
+	outside: &mut crate::OutsideTx,
 	repository: &R,
 	grant: &Grant,
 	admission_id: Uuid,
@@ -768,13 +798,16 @@ async fn terminal_replay_pass<R: GrantRepository>(
 ) -> Result<ReplayPass<R::Scope>> {
 	let node = &grant.node_id;
 	let id = grant.id;
-	let mut scope = repository.begin_grant(grant).await.map_err(|error| {
-		if matches!(error, Error::Unauthorized) {
-			Error::ForbiddenBecause(ForbiddenReason::NotGranted)
-		} else {
-			error
-		}
-	})?;
+	let mut scope = repository
+		.begin_grant(outside, grant)
+		.await
+		.map_err(|error| {
+			if matches!(error, Error::Unauthorized) {
+				Error::ForbiddenBecause(ForbiddenReason::NotGranted)
+			} else {
+				error
+			}
+		})?;
 	let mut dependencies = None;
 	let result = async {
 		scope.command_lock(id).await?;

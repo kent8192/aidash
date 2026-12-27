@@ -17,6 +17,7 @@ pub mod provider_tools;
 pub mod providers;
 pub mod receipts;
 pub mod refusal;
+pub mod script;
 pub mod thread_tools;
 pub use knowledge_refusal::{
 	KnowledgeRefusal, Settlement, failed_cell_printed, is_failed_cell, is_knowledge_tool,
@@ -99,6 +100,26 @@ pub enum ToolConfig {
 		node_id: String,
 		agent: EntityRef,
 	},
+	/// A versioned Script tool running in a Pod with JSON stdin/stdout (#1657).
+	Script {
+		language: script::ScriptLanguage,
+		source: String,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		dependencies: Vec<script::ScriptDependency>,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		declared_effects: Vec<String>,
+		/// What it may send past its Node once approved (#1657 d7).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		data_flows: Vec<crate::app_api::flows::DeclaredFlow>,
+		replay: script::ScriptReplay,
+		input_schema: serde_json::Value,
+		output_schema: serde_json::Value,
+		examples: Vec<script::ScriptExampleTest>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		bundled_app: Option<EntityRef>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		image: Option<String>,
+	},
 }
 
 impl ToolConfig {
@@ -109,6 +130,9 @@ impl ToolConfig {
 		matches!(
 			self,
 			Self::Http { replay, .. } | Self::Mcp { replay, .. } if replay == "read_only"
+		) || matches!(
+			self,
+			Self::Script { replay, .. } if replay.is_read_only()
 		)
 	}
 }

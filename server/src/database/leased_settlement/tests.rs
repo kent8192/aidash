@@ -6,6 +6,7 @@ use self::harness::{
 };
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{LockMode, LockResource};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};

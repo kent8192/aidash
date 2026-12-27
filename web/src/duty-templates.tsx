@@ -2,10 +2,9 @@
  *  dialog that installs one as the person's own Duty, the dialog that
  *  publishes one of their Duties as a template, and the template line on a
  *  Duty's page that offers a later version. */
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "./transport";
-import { authorizationCatalog, registryList } from "./generated/aidash";
 import { Field, useI18n } from "./ui";
 import { Alert, Hint, Loading } from "./components/patterns";
 import { Badge } from "./components/ui/badge";
@@ -21,15 +20,11 @@ import {
 import { Input } from "./components/ui/input";
 import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
+import { useDutyStaffing } from "./duty-staffing";
 import { triggerSummary, type Duty, type DutyDetail } from "./duties-model";
-import { DisplayState } from "./record-view";
-import { useTaskModel } from "./task-model-fields";
 import type { TaskModelFields } from "./task-model";
-import type { State } from "./types";
 import {
-  agentChoices,
   agentKey,
-  defaultAgent,
   installBody,
   lineDiff,
   publishBody,
@@ -40,7 +35,6 @@ import {
   timeTriggerOf,
   updateBody,
   updateChanges,
-  type AgentRef,
   type DutyTemplate,
   type ExpectedTrigger,
   type PublishForm,
@@ -72,10 +66,6 @@ const copy = {
     installHelp:
       "The Duty acts as you, set up from the Thread you choose (it opens its own Thread beside it), staffed by the Agent you choose. Its scripts need no approval of their own; shell or Python must be approved for the Node.",
     thread: "Thread",
-    agent: "Agent",
-    chooseAgent: "Choose an Agent",
-    agentId: "Agent ID",
-    agentVersion: "Agent version",
     cancel: "Cancel",
     close: "Close",
     installed: "The Duty is set up.",
@@ -112,6 +102,7 @@ const copy = {
       procedure: "Procedure",
       router: "Router",
       watcher: "Watcher",
+      allowed_script_tools: "Script tools the code may call",
     } satisfies Record<UpdateField, string>,
     applyUpdate: "Apply this version",
   },
@@ -136,10 +127,6 @@ const copy = {
     installHelp:
       "職務はあなたを依頼者として、選んだスレッドから設定され（その隣に職務自身のスレッドを開きます）、選んだ Agent が実行します。スクリプト個別の承認は不要ですが、このノードで shell または Python の承認が必要です。",
     thread: "スレッド",
-    agent: "Agent",
-    chooseAgent: "Agent を選択",
-    agentId: "Agent ID",
-    agentVersion: "Agent のバージョン",
     cancel: "キャンセル",
     close: "閉じる",
     installed: "職務を設定しました。",
@@ -177,6 +164,7 @@ const copy = {
       procedure: "手順書",
       router: "Router",
       watcher: "Watcher",
+      allowed_script_tools: "コードから呼べる Script tool",
     } satisfies Record<UpdateField, string>,
     applyUpdate: "このバージョンを適用",
   },
@@ -244,14 +232,15 @@ export function DutyTemplateDetail({ template }: { template: DutyTemplate }) {
       )}
       <h3 className="text-xs font-semibold">{words.triggers}</h3>
       <TriggerList triggers={template.triggers} />
-      {template.router && (
+      {(template.router_tool || template.router) && (
         <Hint>
-          {words.router}: {template.router.language}
+          {words.router}: {template.router_tool ?? template.router?.language}
         </Hint>
       )}
       {template.watcher && (
         <Hint>
-          {words.watcher}: {template.watcher.script.language}
+          {words.watcher}:{" "}
+          {template.watcher_tool ?? template.watcher.script?.language}
         </Hint>
       )}
       {template.agent && (
@@ -301,47 +290,21 @@ export function DutyTemplateInstall({
     enabled: open,
     retry: false,
   });
-  const agents = useQuery({
-    queryKey: ["duty-template", "agents", tenant, node],
-    queryFn: async () => {
-      const readable = (await registryList({ kind: "agent" })).map(
-        (entry): AgentRef => ({ id: entry.id, version: entry.version }),
-      );
-      // The approvals narrow the choice when the person may read them.
-      const approvals = node
-        ? await authorizationCatalog(tenant, { node }).catch(() => undefined)
-        : undefined;
-      return agentChoices(readable, approvals);
-    },
-    enabled: open,
-    retry: false,
+  const staffing = useDutyStaffing({
+    tenant,
+    node,
+    open,
+    suggested: template.agent,
   });
-  const suggested = useMemo(
-    () => (agents.data ? defaultAgent(template, agents.data) : undefined),
-    [agents.data, template],
-  );
   const [thread, setThread] = useState("");
-  const [chosen, setChosen] = useState<string>();
-  const [manual, setManual] = useState<AgentRef>({ id: "", version: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [installed, setInstalled] = useState<InstalledDuty>();
   // One key per opened dialog, so a retried click returns the same Duty.
   const [requestKey] = useState(() => crypto.randomUUID());
-  const choice = chosen ?? (suggested ? agentKey(suggested) : "");
-  const agent: AgentRef | undefined = agents.data?.length
-    ? agents.data.find((value) => agentKey(value) === choice)
-    : manual.id.trim() && manual.version.trim()
-      ? { id: manual.id.trim(), version: manual.version.trim() }
-      : undefined;
   const target = thread || threads.data?.[0]?.id || "";
-  // The Task Model picker lives in the dashboard State, which only a signed-in
-  // dashboard provides; an Agent with its own model needs no pick.
-  const display = useContext(DisplayState);
-  const modelRun = useRef<ModelRun | undefined>(undefined);
-  const [modelReady, setModelReady] = useState(true);
   async function install() {
-    if (busy || !target || !modelReady) return;
+    if (busy || !target || !staffing.ready) return;
     setBusy(true);
     setError("");
     try {
@@ -349,13 +312,11 @@ export function DutyTemplateInstall({
         apiFetch<InstalledDuty>(
           `/api/marketplace/packages/${encodeURIComponent(packageKey)}/duty`,
           post({
-            ...installBody(digest, target, agent, requestKey),
+            ...installBody(digest, target, staffing.agent, requestKey),
             ...fields,
           }),
         );
-      const result = modelRun.current
-        ? await modelRun.current(send)
-        : await send({});
+      const result = await staffing.run(send);
       setInstalled(result);
       await client.invalidateQueries({ queryKey: ["duties"] });
     } catch (reason) {
@@ -392,7 +353,7 @@ export function DutyTemplateInstall({
           </div>
         ) : (
           <div className="grid gap-3">
-            {(threads.isLoading || agents.isLoading) && <Loading />}
+            {(threads.isLoading || staffing.loading) && <Loading />}
             {threads.isError && <Alert>{String(threads.error)}</Alert>}
             <Field label={words.thread}>
               <NativeSelect
@@ -406,51 +367,7 @@ export function DutyTemplateInstall({
                 ))}
               </NativeSelect>
             </Field>
-            {agents.data?.length ? (
-              <Field label={words.agent}>
-                <NativeSelect
-                  value={choice}
-                  onChange={(event) => setChosen(event.target.value)}
-                >
-                  <option value="">{words.chooseAgent}</option>
-                  {agents.data.map((value) => (
-                    <option key={agentKey(value)} value={agentKey(value)}>
-                      {agentKey(value)}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Field label={words.agentId}>
-                  <Input
-                    value={manual.id}
-                    onChange={(event) =>
-                      setManual({ ...manual, id: event.target.value })
-                    }
-                  />
-                </Field>
-                <Field label={words.agentVersion}>
-                  <Input
-                    value={manual.version}
-                    onChange={(event) =>
-                      setManual({ ...manual, version: event.target.value })
-                    }
-                  />
-                </Field>
-              </div>
-            )}
-            {display && (
-              <TemplateTaskModel
-                data={display}
-                agent={agent}
-                node={node}
-                onChange={(ready, run) => {
-                  modelRun.current = run;
-                  setModelReady(ready);
-                }}
-              />
-            )}
+            {staffing.fields}
             {error && <Alert>{error}</Alert>}
           </div>
         )}
@@ -460,7 +377,7 @@ export function DutyTemplateInstall({
           </Button>
           {!installed && (
             <Button
-              disabled={busy || !target || !agent || !modelReady}
+              disabled={busy || !target || !staffing.ready}
               onClick={() => void install()}
             >
               {words.install}
@@ -469,41 +386,6 @@ export function DutyTemplateInstall({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  );
-}
-
-type ModelRun = <T>(
-  action: (fields: TaskModelFields) => Promise<T>,
-) => Promise<T>;
-
-/** The Task Model pick for an installed Duty whose Agent has no model of its
- *  own (#1154); it reports readiness and the submit wrapper to the dialog. */
-function TemplateTaskModel({
-  data,
-  agent,
-  node,
-  onChange,
-}: {
-  data: State;
-  agent: AgentRef | undefined;
-  node?: string;
-  onChange: (ready: boolean, run: ModelRun) => void;
-}) {
-  const entry = agent
-    ? data.registry.find(
-        (e) =>
-          e.kind === "agent" &&
-          e.id === agent.id &&
-          e.version === agent.version,
-      )
-    : undefined;
-  const taskModel = useTaskModel(data, entry, node);
-  useEffect(() => onChange(taskModel.ready, taskModel.run));
-  return (
-    <>
-      {taskModel.fields}
-      {taskModel.dialog}
-    </>
   );
 }
 

@@ -28,13 +28,14 @@ impl Harness {
 			{
 				return Ok(true);
 			}
-			if aidash_harness::execution::terminal::pending(&terminal).await? {
+			if aidash_harness::execution::terminal::pending(outside, &terminal).await? {
 				return Ok(true);
 			}
 			// Admitted before the claim, so a step never waits for connections
 			// while it holds a Run (ADR 0153).
 			let mut admitted = self.federation.store.step_admission.admit().await;
-			let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
+			let visibility =
+				VisibilityEpoch::begin_for(outside, &self.federation.store, "step").await?;
 			let token = Uuid::new_v4();
 			let started = tokio::time::Instant::now();
 			let Some(run) = self
@@ -48,7 +49,7 @@ impl Harness {
 			// Charge the step's working memory to the claimed Run's Tenant, so fair
 			// admission compares Tenants rather than one shared slot label (ADR 0246).
 			if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
-				self.federation.store.run_tenancy(run.id).await
+				self.federation.store.run_tenancy(outside, run.id).await
 			{
 				admitted.assign_tenant(tenant.to_string());
 			}
@@ -72,7 +73,7 @@ impl Harness {
 		let tenancy = self
 			.federation
 			.store
-			.run_tenancy(run.id)
+			.run_tenancy(outside, run.id)
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
 		// Admit strictly monotonic committed claim revisions once at the outer
@@ -197,42 +198,52 @@ pub(crate) async fn wait_for_inference_interruption(
 	id: Uuid,
 	included_input_seq: i64,
 ) -> Result<InferenceInterruption> {
-	let store = store.clone();
-	let scope = scope.clone();
-	crate::database::provider_io::try_isolated_task(async move {
-		loop {
-			// Polled beside the step: it must not swallow the step's one Stale
-			// report (ADR 0153) or count against the step task's open
-			// transactions (ADR 0224, #1967).
-			match crate::database::visibility::exempt(inference_interruption(
-				&store,
-				&scope,
-				id,
-				included_input_seq,
-			))
-			.await
-			{
-				Ok(Some(interruption)) => return Ok(interruption),
-				Ok(None) => {}
-				Err(error) => {
-					tracing::warn!(
-						run_id = %id,
-						tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
-						%error,
-						"inference interruption poll failed; retrying"
-					)
+	loop {
+		let (store, scope) = (store.clone(), scope.clone());
+		let seen = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				// Another token goes on once this one refuses further work.
+				while outside.is_usable() {
+					// Polled beside the step: it must not swallow the step's one Stale
+					// report (ADR 0153) or count against the step task's open
+					// transactions (ADR 0224, #1967).
+					match crate::database::visibility::exempt(inference_interruption(
+						outside,
+						&store,
+						&scope,
+						id,
+						included_input_seq,
+					))
+					.await
+					{
+						Ok(Some(interruption)) => return Some(interruption),
+						Ok(None) => {}
+						Err(error) => {
+							tracing::warn!(
+								run_id = %id,
+								tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
+								%error,
+								"inference interruption poll failed; retrying"
+							)
+						}
+					}
+					tokio::time::sleep(INTERRUPTION_POLL).await;
 				}
-			}
-			tokio::time::sleep(INTERRUPTION_POLL).await;
+				None
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		if let Some(interruption) = seen {
+			return Ok(interruption);
 		}
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?
+	}
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 async fn inference_interruption(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	scope: &aidash_application::tenancy::TenancyScope,
 	id: Uuid,
@@ -241,7 +252,7 @@ async fn inference_interruption(
 	use crate::apps::execution::models::{Run as RunRecord, RunInput};
 	store
 		.pool
-		.atomic(scope, async |tx| {
+		.atomic_with(outside, scope, async |tx| {
 			if RunRecord::committed_control(tx, id).await? == RunControl::Cancelled {
 				return Ok(Some(InferenceInterruption::Cancelled));
 			}

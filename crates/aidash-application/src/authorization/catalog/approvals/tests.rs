@@ -40,7 +40,7 @@ fn agent(model: &str, tools: &[&str]) -> Entry {
 	entry(
 		json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},
 		"description":{"en":"Fixture"},
-		"config":{"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
+		"config":{"model":{"id":model,"version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Help","bindings":bindings,"remove_default":[]}}),
 	)
 }
 fn model() -> Entry {
@@ -66,6 +66,7 @@ fn approval(id: &str, enabled: bool) -> Approval {
 		expected_revision: 0,
 		groups: None,
 		restriction: None,
+		agents: Default::default(),
 	}
 }
 fn subject() -> String {

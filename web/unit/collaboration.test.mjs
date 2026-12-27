@@ -70,6 +70,7 @@ test("undocumented views open their existing contextual owner", () => {
     "approvals",
     "schedules",
     "siteSignins",
+    "apps",
   ]);
 });
 test("legacy conversation and threads routes lead to collaboration", () => {
@@ -128,4 +129,77 @@ test("a human display identifier containing an agents path is not an agent ident
     kind: "human",
     name: "alice/agents/not-an-agent",
   });
+});
+
+test("Card badges omit sensitive details while opened outcomes show host evidence and only authorized spend", async () => {
+  const { bundleForTest } = await import("./bundle-for-test.mjs");
+  const { fileURLToPath } = await import("node:url");
+  const { render } = await bundleForTest(import.meta.url, {
+    jsx: "automatic",
+    stdin: {
+      loader: "tsx",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+      contents: `
+ import {renderToStaticMarkup} from "react-dom/server";
+ import {LocaleContext} from "../src/ui";
+ import {CardOutcome,OutcomeBadges} from "../src/collaboration/card-outcome";
+ export function render(item,tile){
+  return renderToStaticMarkup(<LocaleContext.Provider value="en-US">{tile?<OutcomeBadges card={item}/>:<CardOutcome outcome={item}/>}</LocaleContext.Provider>);
+ }`,
+    },
+  });
+  const outcome = {
+    card_number: 42,
+    root_task_revision: 7,
+    root_task_id: "root",
+    goal: "Balance receipts",
+    changed_file_count: 1,
+    fold_status: "pending_review",
+    your_turn_reason: "completion_review",
+    file_deltas: {
+      added: 1,
+      modified: 0,
+      deleted: 0,
+      top_paths: [{ drive: "Reports", kind: "added", path: "private.csv" }],
+    },
+    evidence: { passed: 1, failed: 0, pending: 0, details: ["Totals match"] },
+    goal_verdict: {
+      verdict: "met",
+      judge_model: "private-model",
+      distinct_judge_family: true,
+    },
+    prior_space_base_version_id: "prior-version",
+    completion_review_enabled: true,
+  };
+  const tile = render(outcome, true);
+  for (const label of [
+    "Changed files 1",
+    "Fold awaiting review",
+    "Completion Review",
+    "Different model family",
+  ])
+    assert.ok(tile.includes(label), label);
+  assert.doesNotMatch(
+    tile,
+    /private|Balance receipts|Totals match|credits|prior-version/,
+  );
+  assert.doesNotMatch(render(outcome, false), /Flow spend|credits/);
+  const authorized = {
+    ...outcome,
+    flow_spend_nanocredits: 0,
+    budget_limit_nanocredits: 2500000000,
+  };
+  assert.match(render(authorized, true), /0\.00 \/ 2\.50 credits/);
+  const detail = render(authorized, false);
+  for (const label of [
+    "T-42",
+    "Root Task revision 7",
+    "Balance receipts",
+    "private.csv",
+    "Totals match",
+    "private-model",
+    "0.00 / 2.50 credits",
+    "prior-version",
+  ])
+    assert.ok(detail.includes(label), label);
 });

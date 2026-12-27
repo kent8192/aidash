@@ -538,14 +538,22 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	.worker_once()
 	.await
 	.unwrap();
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "WAITING");
 	assert_eq!(
 		json!(paused.state)["data"]["request_id"],
 		human.id.to_string()
 	);
-	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+	})
+	.await
+	.unwrap();
 	let failed = f
 		.store
 		.transition(

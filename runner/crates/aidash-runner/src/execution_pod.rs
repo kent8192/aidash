@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+mod script;
+
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
@@ -287,6 +289,15 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 fn token() -> String {
 	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
+/// The credentials the server issues to commands and sessions in a Task Pod, all
+/// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
+const POD_CREDENTIALS: [&str; 5] = [
+	"aidash-run-v1",
+	"aidash-preparation-v1",
+	"aidash-browser-v1",
+	"aidash-script-v1",
+	"aidash-inline-script-v1",
+];
 fn proxy(config: &Value, c: &str) -> Reply<String> {
 	if !(1..=512).contains(&c.len())
 		|| !c
@@ -301,9 +312,12 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.filter(|m| !m.is_empty())
 	{
 		let pieces = c.split('.').collect::<Vec<_>>();
-		let ["aidash-run-v1", _, tenant, _, _] = pieces.as_slice() else {
+		let [kind, _, tenant, _, _] = pieces.as_slice() else {
 			return Err(bad());
 		};
+		if !POD_CREDENTIALS.contains(kind) {
+			return Err(bad());
+		}
 		let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).map_err(|_| bad())?)
 			.map_err(|_| bad())?;
 		endpoint = map.get(&tenant).unwrap_or(endpoint)
@@ -322,6 +336,16 @@ pub(crate) struct Start {
 	pub(crate) client_digest: Option<String>,
 	/// The interpreter session a cell runs in.
 	pub(crate) session: Option<String>,
+	/// What a script runs from.
+	pub(crate) staged: Option<Staged>,
+}
+/// The files of a script, put into its Pod before it starts.
+pub(crate) struct Staged {
+	pub(crate) folder: String,
+	/// The digest of the image the script runs in.
+	pub(crate) image: String,
+	/// Whether it neither sees nor leaves files in the Pod.
+	pub(crate) private_files: bool,
 }
 impl Controller {
 	/// The controller of one Pod incarnation: its journal and the placement
@@ -362,6 +386,14 @@ impl Controller {
 		];
 		guarded.extend(command);
 		Ok(guarded)
+	}
+	/// The output a command may keep. A script's has a frame around it.
+	fn output_limit(&self, kind: &Value) -> u64 {
+		if kind == crate::script::KIND {
+			crate::script::OUTPUT_BYTES as u64
+		} else {
+			self.config["output_bytes"].as_u64().unwrap_or(8388608)
+		}
 	}
 	/// The placement of this scope and the deadline of its lease, which must not
 	/// have ended.
@@ -653,6 +685,11 @@ impl Controller {
 		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
 		}
+		if ended["status"] != "completed"
+			&& let Some(folder) = ended["staged"].as_str()
+		{
+			self.unstage(field(&ended, "pod")?, folder).await;
+		}
 		let _lock = self.execution_lock.lock().await;
 		let current = self.record(id)?;
 		if !active(&current) {
@@ -829,7 +866,7 @@ impl Controller {
 				r[k] = v.clone()
 			}
 		}
-		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+		let mut remaining = self.output_limit(&r["kind"]) as usize;
 		let mut truncated = receipt["output_truncated"] == true
 			|| receipt["truncated"] == true
 			|| receipt["output_incomplete"] == true;
@@ -927,6 +964,10 @@ impl Controller {
 		}
 		if let Some(stop) = stop {
 			stop.record(&mut adopted);
+		}
+		if r["kind"] == crate::script::KIND {
+			// Nothing of a script outlives it.
+			Stop::operation("stopped").record(&mut adopted);
 		}
 		self.persist(&adopted)?;
 		self.track_command(left.to_owned());
@@ -1060,6 +1101,7 @@ impl Controller {
 			kind,
 			client_digest,
 			session,
+			staged,
 		} = start;
 		let id = canonical(&req.operation_id)?;
 		let path = self.command_file(id)?;
@@ -1189,6 +1231,12 @@ impl Controller {
 		if let Some(id) = session {
 			r["session_operation_id"] = json!(id)
 		}
+		let mut private_files = None;
+		if let Some(staged) = staged {
+			r["staged"] = json!(staged.folder);
+			r["image_digest"] = json!(staged.image);
+			private_files = staged.private_files.then_some(staged.folder);
+		}
 		let role = if kind == "python_session" {
 			"session"
 		} else if req.background {
@@ -1216,10 +1264,7 @@ impl Controller {
 			deadline,
 			uid,
 			req.code,
-			self.config["output_bytes"]
-				.as_u64()
-				.unwrap_or(8388608)
-				.to_string(),
+			self.output_limit(&r["kind"]).to_string(),
 			"proof-stdin".into(),
 		];
 		let mut input = String::new();
@@ -1233,6 +1278,9 @@ impl Controller {
 			command.push("proxy-stdin".into());
 			input.push_str(&proxy(&self.config, &c.0)?);
 			input.push('\n')
+		}
+		if let Some(folder) = private_files {
+			command.extend(["private-files".into(), folder]);
 		}
 		let command = self.fence_exec(command)?;
 		self.touch(name, field(&r, "pod_uid")?)?;
@@ -2722,5 +2770,24 @@ mod tests {
 		let reply = reply("space", &record).unwrap();
 		assert_eq!(reply.scratch_space_id.as_deref(), Some("space"));
 		assert!(json!(reply).get("result_proof_key").is_none());
+	}
+	#[test]
+	fn a_tenants_own_proxy_takes_every_task_pod_credential() {
+		let config = json!({"proxy_endpoint":"http://192.0.2.1:1",
+			"tenant_proxy_endpoints":{"acme":"http://192.0.2.2:2"}});
+		let tenant = URL_SAFE_NO_PAD.encode("acme");
+		for kind in POD_CREDENTIALS {
+			let credential = format!("{kind}.space.{tenant}.id.random");
+			let Ok(url) = proxy(&config, &credential) else {
+				panic!("{kind} was refused")
+			};
+			assert_eq!(url, format!("http://aidash:{credential}@192.0.2.2:2"));
+		}
+		for credential in [
+			format!("aidash-ea-gw-v1.space.{tenant}.id.random"),
+			format!("aidash-script-v1.{tenant}.id.random"),
+		] {
+			assert!(proxy(&config, &credential).is_err());
+		}
 	}
 }

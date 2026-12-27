@@ -374,6 +374,42 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn completion_review_ignores_answered_questions_and_wakes_only_on_decision(
+	now: DateTime<Utc>,
+	repository: Repository,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::CompletionReview {
+			review_id: Uuid::new_v4(),
+			resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	repository.0.answered.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		None
+	);
+	repository.0.review_decided.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+}
+
 /// An outbound read of a Run executing for another Home waits on the Home's person. Nothing here
 /// decides it, so the Run wakes to ask the Home again at the polling cadence instead of at once,
 /// which re-ran the call in a loop; a pending local approval still waits until it expires and a
@@ -471,6 +507,7 @@ struct State {
 	visibility: AtomicUsize,
 	committed: AtomicBool,
 	newer: AtomicBool,
+	review_decided: AtomicBool,
 	answered: AtomicBool,
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
@@ -527,6 +564,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		visibility: AtomicUsize::new(0),
 		committed: AtomicBool::new(false),
 		newer: AtomicBool::new(false),
+		review_decided: AtomicBool::new(false),
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
@@ -621,6 +659,9 @@ impl SchedulingScope for Scope {
 			row.metadata.id == candidate.metadata.id
 				&& row.metadata.revision == candidate.metadata.revision
 		}))
+	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(self.state.review_decided.load(Ordering::Acquire))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -829,7 +870,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.record("visibility");
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
@@ -1995,6 +2039,9 @@ impl DiscoveryScope for PagedDiscovery {
 	async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
 		Ok(true)
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
 	}
@@ -2067,9 +2114,14 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None, rewound.then_some(now))
-		.await
-		.unwrap();
+	let batch = discover(
+		&mut scope,
+		repository.node_id(),
+		None,
+		rewound.then_some(now),
+	)
+	.await
+	.unwrap();
 	assert!(batch.candidates.is_empty());
 	// Bounded lookahead reads at most 1 + DISCOVERY_LOOKAHEAD_PAGES = 2 full nonproductive pages.
 	assert_eq!(scope.calls, 1 + DISCOVERY_LOOKAHEAD_PAGES);
@@ -2198,6 +2250,9 @@ async fn discover_merges_all_wake_deadline_sources(repository: Repository, now: 
 		async fn wake_deadlines(&mut self, _: DateTime<Utc>) -> Result<WakeDeadlines> {
 			Ok(self.deadlines)
 		}
+		async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
+		}
 		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 			Ok(false)
 		}
@@ -2302,6 +2357,9 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 				.take(RECONCILE_BATCH_SIZE as usize)
 				.cloned()
 				.collect())
+		}
+		async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+			Ok(id == self.answered_req)
 		}
 		async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 			Ok(id == self.answered_req)

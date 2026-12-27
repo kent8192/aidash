@@ -557,7 +557,7 @@ The right of one Tenant or one person to use one Listing, either without end or 
 _Avoid_: license (the software license), purchase, Subscription (a Billing Account's Tier contract)
 
 **Recall**:
-Aidash's forced stop of one version of a Listing: no Deployment connected to the Marketplace starts a new Run of an Agent version that carries it or depends on it, directly or through other definitions.
+Aidash's forced stop of one version of a Listing: no Deployment connected to the Marketplace starts a new Run of an Agent version that carries it or depends on it, directly or through other definitions, and every Tenant that took in that version of a Tenant App has it withdrawn.
 _Avoid_: Revocation (of a Provider Credential), takedown, delisting
 
 **Library**:
@@ -699,8 +699,36 @@ A person's view, in their own browser, of a Web server that Sandboxed code runs 
 _Avoid_: preview (unqualified), preview environment (an Environment), port forward, tunnel
 
 **Preview gateway**:
-The only way into an Execution Pod. It admits a person allowed to view a Live preview and forwards their browser's requests to that preview's Web server.
+The only way into an Execution Pod or an App Pod. It admits a person allowed to view a Live preview or a Tenant App, forwards their browser's requests to that preview's Web server or App Server (with `Partitioned` cookies, `Sec-Fetch-Site: same-origin` write guards, HTMX/`Last-Event-ID` forwarding and Pod-less `static/` serving for apps), and serves `/_aidash/events` pointer-only SSE streams directly.
 _Avoid_: ingress, reverse proxy (unqualified), tunnel
+
+**Tenant App** (#1658; ADR 0250):
+A versioned web application definition in a Tenant's Registry, built in by Aidash, installed from the Marketplace as a Listing, or written or customized by the Tenant Configurator. Each version packages an App Server, HTMX pages, pre-built CSS, `static/` assets, a settings JSON Schema, unified Declared Effects and optional bundled Python or TypeScript (Deno) Script tools (`<app>.<tool>`) and Duty templates. Built-in apps need no Catalog Approval; every other app is approved per version.
+_Avoid_: custom app, plugin (an Agent Plugin), Dashboard widget
+
+**App Placement** (#1658; ADR 0250):
+One Tenant App placed inside one Node or across the Tenant, with a name, settings validated against the package's JSON Schema, and its own stable origin (`core_previews.kind = 'app'`). One app can have many Placements. Settings and viewer narrowing never widen what the app version declared or what its approval allows.
+_Avoid_: App Instance, app install, app deployment
+
+**App Server** (#1658; ADR 0250):
+The single TypeScript module in a Tenant App package, run by Deno, whose default export provides a web-standard `fetch(request)` handler receiving every HTTP method and returning HTML for HTMX. It calls the App API using a Viewer Token and reads live settings from `placementSettings`.
+_Avoid_: app backend, app service, shared rendering server
+
+**App Pod** (#1658; ADR 0250):
+The gVisor-isolated Pod, with a read-only root filesystem, Deno and Python, in which one Tenant's App Server and its bundled Script tools run for one app version. It can reach only the App API through the Egress gateway, never External services. It is shared across viewers of that Tenant and version (never across Tenants), reserves resources by use (ADR 0206), has no fixed count limit or idle clock, and stops by LRU eviction when cluster room runs short (with `always_on` apps evicted last).
+_Avoid_: Execution Pod (for Tasks), app container, worker pod
+
+**Viewer Token** (#1658; ADR 0250):
+A 60-second token minted per request by the Preview gateway for one viewer, one Tenant App version and one App Placement. The App Server forwards it to the App API, which acts as the viewer within the Placement's scope. For `GET` and `HEAD` requests it is read-only. It never reaches the browser and is never a Run credential (ADR 0151).
+_Avoid_: Subject Credential, Child Credential, session cookie, Run credential
+
+**Serving Version** (#1658; ADR 0250):
+The approved version of a Tenant App that its App Placements currently serve, chosen separately from Catalog Approval by someone authorized to approve (never by a Configurator tool). Built-in apps follow the Deployment release. Switching starts the new App Pod first and drains the old one for at most 60 seconds; withdrawing approval stops the Pod within 60 seconds with no automatic fallback and leaves stored data intact.
+_Avoid_: active version, latest approved version, default version
+
+**App Trial** (#1658; ADR 0250):
+A read-only opening of a Tenant App version that is not in service, by a person who may approve it, on real data. It can change nothing, notify nobody and start no Agent, model call or event.
+_Avoid_: App Preview, Live preview (a Run's Web server), draft
 
 ### Model-facing context
 
@@ -1381,8 +1409,8 @@ _Avoid_: priority, override order, trust order
 The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
-**Goal judge** (ADRs 0161 and 0211):
-The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+**Goal judge** (ADRs 0161, 0211 and 0273):
+An independent Agent that assesses whether a Goal is met, not yet met or impossible once Aidash's required checks pass. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review.
 _Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
@@ -1509,6 +1537,18 @@ _Avoid_: Breaker Hold, revoked queue, cancelled queue
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
 
+**Judgment Run** (ADR 0273):
+The Goal judge's independent investigation of one Goal. It can verify the submitted work and report defects, but cannot repair or publish the work or require judgment of its own.
+_Avoid_: correction Run, Participant Run
+
+**Investigation Turn** (ADR 0273):
+One step in a Judgment Run in which the judge seeks evidence or returns a verdict. Retrying the same step keeps its identity. Continuing after a tool result starts a new step.
+_Avoid_: Inference Attempt, correction round
+
+**Shared Conversation Context** (ADR 0273):
+The parts of the working Agent's latest compacted conversation, or those of an item's final submitters, that the Goal judge may use to assess the Goal. Each shared record requires current access for both the judge and the Agent under review.
+_Avoid_: shared permissions, agent clone
+
 **Item Evidence** (ADR 0211):
 The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
 _Avoid_: Decision Evidence, Participant transcript
@@ -1521,8 +1561,8 @@ _Avoid_: Completion Gate, model verdict
 A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
 _Avoid_: Judgment Hold, stale manifest, retry backoff
 
-**Judgment Hold** (ADRs 0211 and 0238):
-A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, or a failure retry ceiling was reached. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+**Judgment Hold** (ADRs 0211, 0238 and 0273):
+A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, a failure retry ceiling was reached, or the judge needs approval for more investigation time or dispatches. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
 _Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
 
 **Independent Reading** (ADR 0211):
@@ -1655,6 +1695,32 @@ _Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agen
 **Replay** (ADRs 0175, 0209 and 0212):
 The history of a Card in Graph View, including the Topology, execution state, deliveries and Recipient Decisions of a selected Work Queue Item at a given point in time.
 _Avoid_: rerun, retry
+
+### Script tools and Apps
+
+**Script tool** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+A versioned Tool written in Python, Shell, or TypeScript (Deno) that runs inside a sandboxed Execution Pod and declares its Declared Effects up front. A Script tool must pass every deterministic example test before registration.
+_Avoid_: inline script (a Duty Router or Watcher script restricted to Records), macro, plugin
+
+**Script SDK** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+The `aidash` client library (Python, TypeScript, and Shell CLI) inside Execution Pods that calls the App API over `http://api.aidash.internal` using per-command credentials.
+_Avoid_: agent SDK, direct database client
+
+**Script Runner** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+The model-less built-in agent (`aidash.script-runner`) that executes direct Script tool invocations ("try it" and API runs) under the caller's own authority.
+_Avoid_: Configurator, default agent
+
+**Declared Effect** (#1657, #1866; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+An explicit capability declared by a Script tool or App version (`records:read`, `records:write`, `aidash:<kind>:read`, `notify`, `events:emit`, `external:<service>`, `model:<id>@<version>`, `agent:<id>@<version>`, or `agent:generate`). The App API enforces the declared set as an upper bound alongside the caller's permissions and Placement scope.
+_Avoid_: permission (permissions belong to People and Roles; Declared Effects bound code), scope (unqualified)
+
+**Data Flow** (#1657, #1868; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+One kind of data from one source outside a Script tool's Node to one destination, declared by an exact version and approved by a Tenant Administrator. It is used only when a Run read that source, and never adds up with another one.
+_Avoid_: cross-Node permission, Tenant-wide access
+
+**Generated Agent** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
+A transient Agent drafted inside a Tenant's Generation Policy by a Script tool calling `aidash.agent.run` or `start` with a `policyId` and `reason`.
+_Avoid_: anonymous agent, subagent
 
 ### Reports
 

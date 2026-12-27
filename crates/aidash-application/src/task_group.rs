@@ -46,7 +46,9 @@ pub use drain::{
 	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
 	current_drain_supervisor, has_disposal_hold,
 };
-pub use lease::{LeaseEnding, LeaseUse, LentLease, SharedLease, current_shared_lease};
+pub use lease::{
+	LeaseEnding, LeaseUse, LentLease, SharedLease, TransactionOwner, current_shared_lease,
+};
 pub use restriction::{restricted, restriction};
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -206,6 +208,12 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish, reporting unexpected external
 	/// cancellation instead of panicking.
 	pub async fn try_join(mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
+		self.try_wait().await
+	}
+
+	/// Wait for the isolated child to finish without consuming the handle,
+	/// reporting unexpected external cancellation instead of panicking.
+	pub async fn try_wait(&mut self) -> Result<IsolatedOutput<T>, TaskCancelled> {
 		match crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
@@ -222,6 +230,23 @@ impl<T> IsolatedHandle<T> {
 				})
 			}
 		}
+	}
+
+	/// Abort the isolated child (or signal cooperative cancellation) and wait
+	/// until it exits and finishes unwinding.
+	pub async fn abort_and_join(mut self) {
+		if self.finished {
+			return;
+		}
+		let _ = self.cancel.send_replace(true);
+		if !self.await_cleanup {
+			self.abort.abort();
+		}
+		if let Some((supervisor, id)) = &self.supervisor {
+			supervisor.cancel_child(*id);
+		}
+		let _ = crate::outside_tx::join_child(self.handle.id(), &mut self.handle).await;
+		self.finished = true;
 	}
 }
 

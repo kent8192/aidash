@@ -78,6 +78,7 @@ impl Attempts {
 	/// released.
 	pub(crate) async fn settle<T>(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		attempt: Result<Attempt<T>>,
 	) -> ControlFlow<Result<T>> {
@@ -87,7 +88,7 @@ impl Attempts {
 					release(stale).await;
 				}
 				self.preparations += 1;
-				match prepare(store, &preparation).await {
+				match prepare(outside, store, &preparation).await {
 					Ok(next) => {
 						self.prepared = Some(next);
 						return ControlFlow::Continue(());
@@ -484,14 +485,18 @@ pub(super) async fn recovered(
 /// nothing under `work/`), the patch lies over the tree. A released Layer's
 /// patch and retained archive lie over its base. Completed children lie over
 /// whichever lower results. The new blobs all this adds are staged together.
-pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<Prepared> {
+pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	preparation: &Preparation,
+) -> Result<Prepared> {
 	crate::database::provider_io::require_no_transaction("Task Layer placement preparation");
 	let tenant = preparation.tenant.as_str();
 	let mut draft = Draft::new(store, tenant).await?;
 	let mut pins = BTreeSet::new();
 	let (adoption, lower) = match &preparation.lower {
 		Lower::Empty => {
-			bases::ensure(store, tenant, preparation.space).await?;
+			bases::ensure(outside, store, tenant, preparation.space).await?;
 			return Ok(Prepared {
 				lower: Lower::Empty,
 				adoption: Adoption::Recorded,
@@ -530,7 +535,16 @@ pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<
 			}
 			Adoption::Recorded => (lower.digest.clone(), draft.files(&lower).await?),
 		};
-		Some(stint::prepare_first(&mut draft, digest, files, preparation.children.clone()).await?)
+		Some(
+			stint::prepare_first(
+				outside,
+				&mut draft,
+				digest,
+				files,
+				preparation.children.clone(),
+			)
+			.await?,
+		)
 	};
 	let staged = if draft.is_empty() {
 		None
@@ -671,6 +685,7 @@ pub(super) async fn stowed(tx: &mut Transaction, layer: &TaskLayer) -> Result<St
 /// transaction. A tree paused on a full Tenant is asked for again by
 /// maintenance, not by every read.
 pub(super) async fn request_stowed(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	layer: Uuid,
@@ -680,7 +695,7 @@ pub(super) async fn request_stowed(
 	if wait.unrequested {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
 			.await?;
 		request(&mut tx, layer, wait.checkpoint).await?;
 		tx.commit().await?;
