@@ -265,6 +265,7 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{absent}");
+	assert_eq!(absent["code"], "file_not_found", "{absent}");
 	assert!(
 		absent.to_string().contains("unavailable: unknown"),
 		"{absent}"
@@ -278,6 +279,7 @@ async fn released_layer_reads_do_not_place_another_pod(#[future] pod: Pod) {
 		)
 		.await;
 	assert_eq!(status, 400, "{missing}");
+	assert_eq!(missing["code"], "file_not_found", "{missing}");
 	assert!(
 		missing
 			.to_string()
