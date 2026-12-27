@@ -331,6 +331,28 @@ impl Executor<'_> {
 		match home.complete(outside, &key, &completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
+			Err(Error::UnresolvedChildren) => {
+				if let Some(guard) = guard {
+					guard.action("human.request", "run", run.id).await?;
+				}
+				// Only a durable wait advances the request key. Replaying a lost
+				// response therefore finds the same request, even after restart.
+				let request_key = format!("{}:{}:script_children", run.id, run.step);
+				let request = home.human_request(run,"INFORMATION_REQUEST","Resolve outstanding subtasks and answer to retry completion of the existing script result, or cancel the parent Task.",&request_key).await?;
+				// Keep the settled operation receipt and its original invocation key.
+				// The answer authorizes another completion attempt, never a new script.
+				let mut resume = run.state.tool()?.clone();
+				resume.wait_result = Some(output);
+				run.state = RunState::Waiting(Box::new(WaitingState::Human {
+					request_id: request.id,
+					answer_by: None,
+					resume: ResumeState::ToolCall(Box::new(resume)),
+				}));
+				run.step += 1;
+				return store
+					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
+					.await;
+			}
 			result => result?,
 		};
 		run.state = RunState::Completed(TerminalState {});

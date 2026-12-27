@@ -756,13 +756,13 @@ pub async fn filter_subnode<T: Send>(
 	repository: &dyn AgentToolRepository,
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
-) -> Result<Option<Vec<&'static str>>> {
+) -> Result<Option<crate::ports::authorization::tools::SubnodeCoordination>> {
 	let allowance = current_allowance(outside, repository).await?;
 	let Some(allowance) = allowance else {
 		return Ok(None);
 	};
 	retain_allowed(repository, tools, &contract, &allowance)?;
-	Ok(Some(allowance.coordination().to_vec()))
+	Ok(Some(allowance.subnode_coordination()))
 }
 
 /// The Subnode allowance the executing Task works under now.

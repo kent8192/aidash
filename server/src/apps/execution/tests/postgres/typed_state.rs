@@ -357,6 +357,161 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn resume_clears_a_system_pause_even_when_the_pending_state_does_not_change(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Resume").await;
+	let token = Uuid::new_v4();
+	let owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	RecoveryRepository {
+		store: store.clone(),
+	}
+	.pause(&owned, token, "route unavailable", Pause::MediaRoute, None)
+	.await
+	.unwrap();
+	let paused = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(paused.control, RunControl::Paused);
+	assert_eq!(paused.causes.wait_detail(), Some("route unavailable"));
+
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert!(resumed.causes.current_wait.is_none());
+	let stored = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	let (store, url, schema) = _store_fixture.await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Question").await;
+	let token = Uuid::new_v4();
+	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	common::pause_leased_question(&f, &mut owned, token).await;
+	let held = store
+		.control(&ACME, run.id, RunControlAction::Pause)
+		.await
+		.unwrap();
+	assert_eq!(held.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
+	let stored = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		owned.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn resume_restores_failure_delivery_under_the_run_lock(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_domain::run_state::{
+		FailureTarget, RunEvent, RunSlot, StepObservation, TerminalCause, TerminalKind, WaitKind,
+		next,
+	};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let (store, url, schema) = _store_fixture.await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Resume delivery").await;
+	let token = Uuid::new_v4();
+	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(owned.id, run.id);
+	let recovery = RecoveryRepository {
+		store: store.clone(),
+	};
+	let transition = next(
+		RunSlot::from_run(&owned),
+		RunEvent::Observed(StepObservation::FailureDeliveryEntered {
+			target: FailureTarget::Failed,
+			wake_at: owned.updated_at,
+			declared_cause: Some(TerminalCause::new(TerminalKind::CouldNot)),
+			ending_cause: TerminalCause::new(TerminalKind::HarnessFailure),
+			detail: "delivering failure".into(),
+		}),
+		owned.updated_at,
+	)
+	.unwrap();
+	transition.slot.apply_to_run(&mut owned);
+	recovery
+		.save(&owned, token, transition.effects.event_kind)
+		.await
+		.unwrap();
+	let token = Uuid::new_v4();
+	let delivering = store.lease_run(token, 60).await.unwrap().unwrap();
+	assert_eq!(delivering.id, run.id);
+	recovery
+		.pause(
+			&delivering,
+			token,
+			"authority withdrawn",
+			Pause::Authority,
+			None,
+		)
+		.await
+		.unwrap();
+	let paused = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = store
+		.control(&ACME, run.id, RunControlAction::Resume)
+		.await
+		.unwrap();
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(
+		resumed.causes.current_wait.as_ref().unwrap().kind,
+		WaitKind::Delivery
+	);
+	assert_eq!(resumed.causes.ended_by(), Some(TerminalKind::CouldNot));
+	let stored = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(stored.causes, resumed.causes);
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		delivering.stored_pending().unwrap()
+	);
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	#[from(super::store)] _store_fixture: StoreFuture,
 	#[from(super::federation)]
@@ -419,6 +574,8 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 		.unwrap();
 	assert_eq!(resumed.control, RunControl::Active);
 	assert!(resumed.state.as_ref().unwrap().failure_delivery());
+	assert!(pending.causes.current_wait.is_some());
+	assert_eq!(resumed.causes, pending.causes);
 	worker.worker_once().await.unwrap();
 	assert_eq!(
 		store.inspect_run(&ACME, run.id).await.unwrap().phase,

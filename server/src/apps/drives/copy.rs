@@ -9,6 +9,7 @@
 //! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
 use crate::apps::execution::repositories::operations::pods::OutsideDone;
+use crate::apps::identity::services::execution::ToolBatchLease;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
@@ -79,6 +80,7 @@ pub(super) async fn copy(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	access: Access,
+	owner: Option<&mut ToolBatchLease>,
 	run: &Run,
 	input: Copy,
 	placed: Option<OutsideDone>,
@@ -86,6 +88,7 @@ pub(super) async fn copy(
 	let mut phases = Phases {
 		store,
 		access: Some(access),
+		owner,
 		run,
 		input,
 		placed,
@@ -202,6 +205,7 @@ struct Phases<'a> {
 	store: &'a Store,
 	/// The caller's access, used and finished by phase 1.
 	access: Option<Access>,
+	owner: Option<&'a mut ToolBatchLease>,
 	run: &'a Run,
 	input: Copy,
 	/// The Task Pod the lease's owner placed for this copy, if it has.
@@ -249,6 +253,11 @@ impl CopyPhases for Phases<'_> {
 				hold.release().await;
 			}
 			return Err(error);
+		}
+		// Only a real transfer releases the step here. The placement handoff
+		// and cached answers return above with the caller's lease intact.
+		if let Some(owner) = self.owner.take() {
+			owner.release().await?;
 		}
 		Ok(Ok(admitted))
 	}

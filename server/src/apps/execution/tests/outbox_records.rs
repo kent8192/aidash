@@ -1,6 +1,7 @@
 use super::*;
 use crate::apps::execution::models::event_records;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
+use crate::egress_tests::statements::recorded;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::{collections::BTreeSet, time::Duration as Timeout};
@@ -63,7 +64,21 @@ async fn concurrent_publishers_claim_disjoint_bounded_batches(
 	let ids: BTreeSet<_> = first.iter().chain(&second).map(|event| event.id).collect();
 	assert_eq!(ids.len(), first.len() + second.len());
 	assert_eq!(ids, fixture.events.iter().map(|event| event.id).collect());
-	assert!(Event::claim_outbox(&pool).await.unwrap().is_empty());
+	for batch in [&first, &second] {
+		assert!(
+			batch
+				.iter()
+				.all(|event| event.next_attempt_at == batch[0].next_attempt_at)
+		);
+	}
+	// A poll with no due events needs only the claim read, including its clock.
+	let (empty, statements) = recorded(Event::claim_outbox(&pool)).await;
+	assert!(empty.unwrap().is_empty());
+	let reads = statements
+		.iter()
+		.filter(|sql| sql.contains("CURRENT_TIMESTAMP") || sql.contains("next_attempt_at"))
+		.count();
+	assert_eq!(reads, 1, "{statements:#?}");
 }
 
 #[rstest]

@@ -57,3 +57,9 @@ pub mod oauth_connections;
 
 pub(crate) mod embedding_settings;
 pub mod site_signins;
+
+fn no_store_json<T: serde::Serialize>(
+	result: crate::Result<T>,
+) -> reinhardt::http::ViewResult<reinhardt::Response> {
+	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
+}

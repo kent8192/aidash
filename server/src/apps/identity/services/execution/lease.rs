@@ -432,6 +432,7 @@ impl WorkerAuthority {
 			if self.remote.is_none() {
 				// The refresh takes every lock and rechecks the sign-in, once.
 				let mut access = Access::begin_unproven(&self.store, &meta.identity).await?;
+				access.conductor_requests = self.store.conductor_requests.clone();
 				meta.restore_node(&mut access);
 				return match refresh_access_for_run(&mut access, &self.store, &self.run).await {
 					Ok(()) => Ok(access),
@@ -439,6 +440,7 @@ impl WorkerAuthority {
 				};
 			}
 			let mut access = Access::begin(&self.store, &meta.identity).await?;
+			access.conductor_requests = self.store.conductor_requests.clone();
 			let held = async {
 				meta.restore_node(&mut access);
 				access.resume_posture(&meta.posture).await?;
@@ -499,6 +501,20 @@ impl WorkerAuthority {
 			}
 		}
 		Ok(call)
+	}
+
+	/// Take the step's authority again, or hold it for a short adoption window
+	/// (such as semantic proof -> ModelCompleted save or completion authority ->
+	/// Home::complete) without relying on `calls == true`.
+	pub(crate) async fn hold_for_adoption(&self) -> Result<CallLease> {
+		let mut lease = self.lease.clone().write_owned().await;
+		let opened = !lease.is_held();
+		if opened {
+			crate::database::authority_change::enter(&self.store.pool, &lease.identity().tenant)
+				.await;
+			self.retake(&mut lease).await?;
+		}
+		Ok(CallLease { lease, opened })
 	}
 
 	/// Acquire the Tenant's shared in-flight advisory lock for an admitted
@@ -748,16 +764,37 @@ impl Phase<'_> {
 			Work::OnLease(_) => result,
 			Work::Under { access, _lease } => access.finish(result).await,
 			Work::Own(access) => {
+				// Keep the poison guard armed through commit/rollback and any
+				// independent refusal audit so dropping this future mid-settle
+				// poisons the token, matching `Access::scoped_boxed`.
+				let mut guard = PoisonOnDrop {
+					outside: self.outside,
+					armed: true,
+				};
 				let (settled, disposed) = access.settle(result).await;
-				if !disposed {
-					self.outside.poison(PHASE);
+				if disposed {
+					guard.armed = false;
 				}
+				drop(guard);
 				let (value, starts) = settled?;
 				if let Some(starts) = starts {
 					starts.after_commit(self.outside).await;
 				}
 				Ok(value.expect("a phase that succeeded has a value"))
 			}
+		}
+	}
+}
+
+struct PoisonOnDrop<'a> {
+	outside: &'a mut OutsideTx,
+	armed: bool,
+}
+
+impl Drop for PoisonOnDrop<'_> {
+	fn drop(&mut self) {
+		if self.armed {
+			self.outside.poison(PHASE);
 		}
 	}
 }

@@ -94,9 +94,11 @@ pub async fn output_file(
 		provenance: json!({"kind":kind,"area_id":area.id}),
 	})
 }
-/// Current authority to invoke the Run's bound operation `name` with `input`,
-/// narrowed by its Binding. The admitted definition must be unchanged.
-async fn admit(
+/// The same admission a bound tool call passes before dispatch: current
+/// settings, the Run's Binding, the pin and the definition digest, then
+/// `tool.invoke` with the Binding's narrowing applied. A Live preview start
+/// must pass it exactly as a Shell operation does (ADR 0034).
+pub async fn admit_tool(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	name: &str,
@@ -134,18 +136,6 @@ async fn admit(
 		.await?;
 	Ok(input)
 }
-/// The same admission a bound tool call passes before dispatch: current
-/// settings, the Run's Binding, the pin and the definition digest, then
-/// `tool.invoke` with the Binding's narrowing applied. A Live preview start
-/// must pass it exactly as a Shell operation does (ADR 0034).
-pub async fn admit_tool(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	name: &str,
-	input: Value,
-) -> Result<Value> {
-	admit(scope, run, name, input).await
-}
 
 pub async fn invoke(
 	scope: &mut dyn FileScopePort,
@@ -162,7 +152,7 @@ pub async fn invoke(
 	}
 	let scratch_run =
 		aidash_domain::tool::concurrency::pod_file_call(name, &input).then_some(run.id);
-	let input = admit(scope, run, name, input)
+	let input = admit_tool(scope, run, name, input)
 		.await
 		.map_err(scratch_check(scratch_run, "tool admission failed"))?;
 	let mut area = scope
@@ -392,7 +382,7 @@ impl PodFileAccess {
 		if scope.policy_revision() != self.policy_revision {
 			return Err(scratch_policy_changed(run.id, name));
 		}
-		admit(scope, run, name, input)
+		admit_tool(scope, run, name, input)
 			.await
 			.map_err(scratch_check(Some(run.id), "tool admission failed"))?;
 		let area = scope.for_run(run).await.map_err(scratch_check(
@@ -907,7 +897,7 @@ async fn dispatch(
 			if !matches!(input.representation, Representation::PageImage) {
 				return Err(PodFault::AttachmentNeedsPageImage.into());
 			}
-			admit(
+			admit_tool(
 				scope,
 				run,
 				"thread_read",

@@ -604,6 +604,7 @@ impl AgentToolScope for Scope<'_> {
 				allowance,
 				conducted: self.0.conducted,
 				routed: None,
+				tool_shape: None,
 			}
 		}))
 	}

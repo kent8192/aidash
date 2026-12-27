@@ -3,13 +3,10 @@ import assert from "node:assert/strict";
 import {
   approvalRequest,
   approvalState,
-  dependencies,
   earlierAgentGroups,
   requestedGroups,
   restrictionLabel,
   restrictionRequest,
-  unapprovedClosure,
-  unapprovedDependency,
   withdrawalAgentLabels,
   withdrawalHasNoImpact,
 } from "../src/catalog-approval-model.ts";
@@ -46,101 +43,6 @@ test("each version shows whether its Tenant approved it", () => {
     ),
     "withdrawn",
   );
-});
-
-test("dependencies follow the definitions each kind names", () => {
-  assert.deepEqual(
-    dependencies({
-      kind: "agent",
-      config: {
-        model: ref("model"),
-        context_policy: {
-          version: "context-recovery/1",
-          summary: { call_budget: 2 },
-        },
-        bindings: [{ kind: "tool", target: ref("search") }, null],
-      },
-    }),
-    [ref("model"), ref("search")],
-  );
-  assert.deepEqual(
-    dependencies({
-      kind: "bundle",
-      config: { members: [ref("aidash.shell"), ref("aidash.python")] },
-    }),
-    [ref("aidash.shell"), ref("aidash.python")],
-  );
-  assert.deepEqual(
-    dependencies({ kind: "cluster", config: { coordinator: ref("lead") } }),
-    [ref("lead")],
-  );
-  assert.deepEqual(
-    dependencies({ kind: "tool", config: { model: ref("ignored") } }),
-    [],
-  );
-});
-
-test("the closure lists every unapproved dependency once, transitively", () => {
-  const versions = [
-    version("agent", "agent", {
-      model: ref("model"),
-      bindings: [
-        { target: ref("bundle") },
-        { target: ref("approved") },
-        { target: ref("native") },
-      ],
-    }),
-    version("model", "model"),
-    version("bundle", "bundle", {
-      members: [ref("shell"), ref("model")],
-    }),
-    version("shell", "tool", {}, { approval: { enabled: false, revision: 3 } }),
-    version(
-      "approved",
-      "skill",
-      { unused: ref("never-read") },
-      {
-        approval: { enabled: true, revision: 1 },
-      },
-    ),
-    version("native", "tool", {}, { needs_approval: false }),
-  ];
-  const closure = unapprovedClosure(versions[0], versions);
-  assert.deepEqual(
-    closure.dependencies.map((item) => item.entry.id),
-    ["model", "bundle", "shell"],
-  );
-  assert.deepEqual(closure.blocked, []);
-});
-
-test("the closure keeps the dependency the server named and flags what it cannot approve", () => {
-  const versions = [
-    version("agent", "agent", { model: ref("installed") }),
-    version("installed", "model", {}, {}),
-    version("extra", "tool"),
-  ];
-  versions[1].entry.installation = { installation: "copy" };
-  const closure = unapprovedClosure(versions[0], versions, ref("extra"));
-  assert.deepEqual(
-    closure.dependencies.map((item) => item.entry.id),
-    ["extra"],
-  );
-  assert.deepEqual(closure.blocked, [
-    { reference: ref("installed"), installed: true },
-  ]);
-  assert.deepEqual(
-    unapprovedClosure(versions[2], versions, ref("missing", "2.0.0")).blocked,
-    [{ reference: ref("missing", "2.0.0"), installed: false }],
-  );
-});
-
-test("only a dependency refusal names a dependency", () => {
-  assert.deepEqual(
-    unapprovedDependency("CATALOG_DEPENDENCY_UNAPPROVED: aidash.shell@1.0.0"),
-    ref("aidash.shell"),
-  );
-  assert.equal(unapprovedDependency("AGENT_SUBJECT_EXISTS"), null);
-  assert.equal(unapprovedDependency("forbidden"), null);
 });
 
 test("a new agent version starts from the latest approved earlier version's groups", () => {

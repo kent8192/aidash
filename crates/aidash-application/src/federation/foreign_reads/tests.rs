@@ -669,3 +669,52 @@ async fn an_earlier_release_of_the_builtin_memory_stays_readable(
 	assert!(!visible(&mut scope, &run).await.unwrap());
 	restored(&scope);
 }
+
+#[rstest]
+#[tokio::test]
+async fn retired_capability_unload_definition_does_not_block_foreign_run_read(
+	mut scope: Scope,
+	run: RunMetadata,
+) {
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://local");
+	let unload_digest = digest(&json!(unload));
+	scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.push(Definition {
+			entry: EntityRef {
+				id: unload.id.clone(),
+				version: unload.version.clone(),
+			},
+			kind: "tool".into(),
+			digest: unload_digest,
+			metadata: unload.clone(),
+		});
+	// Even if tool.invoke is denied for foreign disclosure, exact canonical retired unload is skipped.
+	scope.source_denied = Some("tool.invoke");
+	assert!(visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+
+	// Tampered metadata or digest must NOT bypass foreign read authorization.
+	let mut spoof = unload;
+	spoof.description.insert("en".into(), "Tampered".into());
+	let spoof_digest = digest(&json!(spoof));
+	let last = scope
+		.record
+		.as_mut()
+		.unwrap()
+		.description
+		.inspection
+		.definitions
+		.last_mut()
+		.unwrap();
+	last.metadata = spoof;
+	last.digest = spoof_digest;
+	assert!(!visible(&mut scope, &run).await.unwrap());
+	restored(&scope);
+}

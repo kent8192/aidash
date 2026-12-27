@@ -636,7 +636,7 @@ function Dashboard({
       : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
-    enabled: connected && !nodes.pending,
+    enabled: connected && !administratorContext && !nodes.pending,
     refetchInterval: 10000,
   });
   const go = (

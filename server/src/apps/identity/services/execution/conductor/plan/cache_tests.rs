@@ -954,6 +954,46 @@ async fn anomalies_late_write_cache_ahead_gap_and_restored_history_are_handled_s
 	tx.commit().await.unwrap();
 	assert_eq!(saved_6.state.sequence, 6);
 
+	// A v3 reader can leave a valid anchor but different Pass semantics.
+	// Seed two independent cold readers so the exact rebuild cannot warm the delta case.
+	let id = &target_6.identity;
+	let generation = cache.history_generation();
+	let mut legacy: CachedSubnodeJournal = cache
+		.inspect_raw(&journal_versioned_key(
+			id,
+			generation,
+			SUBNODE_JOURNAL_FORMAT_VERSION,
+			6,
+		))
+		.await
+		.unwrap();
+	legacy.format_version = 3;
+	let pointer = LatestJournalPointer {
+		identity: id.clone(),
+		history_generation: generation,
+		format_version: 3,
+		sequence: 6,
+	};
+	let old_exact = JournalCache::in_memory_default();
+	let old_delta = JournalCache::in_memory_default();
+	for reader in [&old_exact, &old_delta] {
+		reader
+			.seed_raw(&journal_versioned_key(id, generation, 3, 6), &legacy)
+			.await;
+		reader
+			.seed_raw(&journal_latest_key(id, generation, 3), &pointer)
+			.await;
+	}
+	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+	let upgraded = super::journal::read_cached(&mut *tx, fx.subnode_a, &fx.deployment, &old_exact)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(upgraded.state.sequence, 6);
+	assert_eq!(old_exact.stats().journal_full_rebuilds, 1);
+	assert_eq!(old_exact.stats().journal_exact_hits, 0);
+
 	// A. Late older write (seq 3 after seq 6) MUST NOT overwrite latest=6.
 	let mut seq3_state = saved_6.state.clone();
 	seq3_state.sequence = 3;
@@ -1018,6 +1058,24 @@ async fn anomalies_late_write_cache_ahead_gap_and_restored_history_are_handled_s
 		},
 	)
 	.await;
+	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+	let upgraded = super::journal::read_cached(&mut *tx, fx.subnode_a, &fx.deployment, &old_delta)
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(upgraded.state.sequence, 7);
+	assert_eq!(old_delta.stats().journal_full_rebuilds, 1);
+	assert_eq!(old_delta.stats().journal_delta_hits, 0);
+	let retained: LatestJournalPointer = old_delta
+		.inspect_raw(&journal_latest_key(id, generation, 3))
+		.await
+		.unwrap();
+	assert_eq!(
+		retained.sequence, 6,
+		"rolling upgrade must leave v3 readers isolated"
+	);
+
 	let bad_anchor_cache = Arc::new(JournalCache::in_memory_default());
 	let bad_anchor = CachedSubnodeJournal {
 		identity: target_6.identity.clone(),

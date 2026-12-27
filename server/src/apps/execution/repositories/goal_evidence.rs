@@ -3,10 +3,7 @@
 use crate::{
 	Error, Result,
 	apps::drives,
-	authorization::{
-		access::Access,
-		execution::{WorkerAuthority, required_access_for_run},
-	},
+	authorization::{access::Access, execution::required_access_for_run},
 	database::native::Decode,
 	store::Store,
 };
@@ -72,35 +69,23 @@ async fn publication_evidence(
 	Ok(evidence)
 }
 
-pub(super) async fn collect(
+/// Read the evidence that needs its own transactions while the step lease is
+/// released. The caller collects Pod attachments only after rejoining the lease.
+pub(super) async fn collect_without_attachments(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
 ) -> aidash_application::Result<Evidence> {
-	// Only local Runs read Drive publications in a separate transaction.
-	// Release the step lease for that read and recheck it afterwards (ADR 0224).
-	let mut evidence = match authority
-		.as_ref()
-		.filter(|_| run.is_local(store.deployment.as_str()))
-	{
-		Some(worker) => {
-			worker
-				.outside_transaction(publication_evidence(outside, store, scope, run, goal))
-				.await??
-		}
-		None => publication_evidence(outside, store, scope, run, goal).await?,
-	};
+	let mut evidence = publication_evidence(outside, store, scope, run, goal).await?;
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
@@ -116,16 +101,6 @@ pub(super) async fn collect(
 		}
 		.await;
 		access.finish(result).await?;
-	}
-	if !attachments.is_empty() && evidence.veto().is_none() {
-		let (items, digests) = authority
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?
-			.goal_attachments(outside, store, run, attachments)
-			.await?;
-		evidence.attachments = items;
-		evidence.attachment_digests = digests;
 	}
 	Ok(evidence)
 }
@@ -441,6 +416,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -449,21 +425,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }

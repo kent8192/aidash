@@ -42,12 +42,14 @@ export function TaskGoal({
       !["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"].includes(task.status));
   const goal = detail ? detail.goal : task.goal;
   const change = (next: string | null) =>
-    submit(() =>
-      taskGoalChange(task.id, {
-        goal: next,
-        expected_revision: task.revision,
-        resume,
-      }),
+    submit(
+      () =>
+        taskGoalChange(task.id, {
+          goal: next,
+          expected_revision: task.revision,
+          resume,
+        }),
+      "keepOpen",
     ).then((saved) => {
       if (saved) {
         setDraft(null);

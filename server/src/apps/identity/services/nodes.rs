@@ -103,13 +103,16 @@ impl Nodes {
 		} else {
 			Default::default()
 		};
+		let mut storage_totals = if page.include_deleted {
+			let node_names: Vec<&str> = rows.iter().map(|node| node.name.as_str()).collect();
+			super::node_purge::retained_storage_bytes_by_node_in(tx, tenant, &node_names).await?
+		} else {
+			Default::default()
+		};
 		let mut records = Vec::with_capacity(rows.len());
 		for node in rows {
 			let bytes = if page.include_deleted {
-				Some(
-					super::node_purge::retained_storage_bytes_in(tx, tenant, node.name.as_str())
-						.await?,
-				)
+				Some(storage_totals.remove(node.name.as_str()).unwrap_or(0))
 			} else {
 				None
 			};

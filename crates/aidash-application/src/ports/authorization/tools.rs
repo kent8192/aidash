@@ -17,6 +17,14 @@ pub struct MemberAuthority {
 	pub allowance: aidash_domain::subnodes::Allowance,
 	pub conducted: bool,
 	pub routed: Option<Vec<&'static str>>,
+	pub tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
+}
+
+/// Coordination tools and static role shape returned by `filter_subnode`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubnodeCoordination {
+	pub tools: Vec<&'static str>,
+	pub tool_shape: Option<aidash_domain::topology::team::TeamToolShape>,
 }
 
 impl MemberAuthority {
@@ -27,6 +35,12 @@ impl MemberAuthority {
 			aidash_domain::subnodes::CONDUCTED_TOOLS
 		} else {
 			aidash_domain::subnodes::COORDINATION_TOOLS
+		}
+	}
+	pub fn subnode_coordination(&self) -> SubnodeCoordination {
+		SubnodeCoordination {
+			tools: self.coordination().to_vec(),
+			tool_shape: self.tool_shape,
 		}
 	}
 }

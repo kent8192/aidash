@@ -677,10 +677,7 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.collect()
 	};
 	let entries = crate::test_support::builtin_entries(node);
-	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	))
-	.unwrap();
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred).unwrap();
 	let mut default_agent = agent("agent");
 	default_agent.config["exposure"] = deferred.clone();
 	let saved = resolve(node, &default_agent, false, entries.clone());
@@ -1185,9 +1182,7 @@ async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
 		json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
 	));
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	));
+	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred);
 	config.instructions.clear();
 	config.bindings.push(Binding {
 		kind: BindingKind::Source,
@@ -1291,7 +1286,7 @@ async fn deferred_agents_reject_explicit_legacy_skill_readers_at_admission_and_r
 	#[values("admission", "recovery")] boundary: &str,
 ) {
 	// Arrange / Act: a legacy Agent may bind the reader explicitly.
-	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred(Default::default());
+	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred;
 	let error = policy_rejection(operation, None, Some(deferred), boundary).await;
 	// Assert
 	assert!(
@@ -1307,14 +1302,13 @@ async fn agents_without_deferred_exposure_reject_deferred_only_builtins(
 		"capability_search",
 		"capability_describe",
 		"capability_load",
-		"capability_unload",
 		"skill_asset_read"
 	)]
 	operation: &str,
 	#[values("admission", "recovery")] boundary: &str,
 ) {
 	// Arrange / Act: a deferred Agent binds the builtin.
-	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred(Default::default());
+	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred;
 	let error = policy_rejection(operation, Some(deferred), None, boundary).await;
 	// Assert
 	assert!(
@@ -1442,9 +1436,7 @@ async fn explicit_member_exposure_overrides_an_eager_bundle_member() {
 	let share = catalog.core("file_share");
 	let bundle = catalog.bundle("editing", vec![patch.clone(), share.clone()]);
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	));
+	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred);
 	config.bindings.push(Binding {
 		kind: BindingKind::Bundle,
 		target: bundle,
@@ -3121,9 +3113,7 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 #[tokio::test]
 async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	));
+	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred);
 	let mut catalog = Catalog::new();
 	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
 		catalog.core(op);
@@ -3152,7 +3142,7 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_dispatching() {
 	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
 	let mut config = agent_config();
-	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	config.exposure = Some(ExposurePolicy::Deferred);
 	let mut catalog = Catalog::new();
 	let mut aliased = Binding::tool(catalog.core("memory_read"));
 	aliased.alias = Some("notes_read".into());

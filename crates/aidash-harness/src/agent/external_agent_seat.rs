@@ -548,6 +548,15 @@ impl Executor<'_> {
 					}
 					self.begin_seat(outside, run, &step).await
 				}
+				WaitingState::Human {
+					resume: ResumeState::ToolCall(state),
+					..
+				} => {
+					// The result was already returned before the Home refusal.
+					// Survey new Asks without dispatching or returning that turn again.
+					let turn = SeatTurn::of(&state)?;
+					self.advance_seat(outside, run, &step, Some(turn)).await
+				}
 				WaitingState::Timer { resume, .. }
 				| WaitingState::Outage { resume, .. }
 				| WaitingState::Human { resume, .. }
@@ -1136,6 +1145,32 @@ impl Executor<'_> {
 			Ok(_) => {}
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
+			Err(Error::UnresolvedChildren) => {
+				if let Some(guard) = step.guard {
+					guard.action("human.request", "run", run.id).await?;
+				}
+				let resume = match turn {
+					Some(turn) => ResumeState::ToolCall(turn.state(run)?),
+					None => ResumeState::Ready(ReadyState {}),
+				};
+				let request_key = format!("{}:{}:seat_children", run.id, run.step);
+				let prompt = "Resolve outstanding subtasks and answer to retry seat completion, or cancel the parent Task.";
+				let request = step
+					.home
+					.human_request(run, "INFORMATION_REQUEST", prompt, &request_key)
+					.await?;
+				run.state = RunState::Waiting(Box::new(WaitingState::Human {
+					request_id: request.id,
+					answer_by: None,
+					resume,
+				}));
+				run.step += 1;
+				return self
+					.environment
+					.store()
+					.save_run(run, step.token, RunEventKind::Waiting)
+					.await;
+			}
 			Err(
 				error @ (Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))),
 			) => {

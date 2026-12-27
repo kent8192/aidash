@@ -241,7 +241,7 @@ fn described(mut entry: Entry, description: &str) -> Entry {
 #[fixture]
 fn fixture() -> Fixture {
 	use base64::Engine;
-	let policy = ExposurePolicy::Deferred(Default::default());
+	let policy = ExposurePolicy::Deferred;
 	let mut root = crate::test_support::agent("agent");
 	root.config["exposure"] = json!(policy);
 	root.config["remove_default"] = json!(
@@ -373,7 +373,7 @@ async fn search_and_describe_cover_tools_and_skills_of_the_snapshot(fixture: Fix
 		.iter()
 		.map(|item| item["alias"].as_str().unwrap())
 		.collect::<Vec<_>>();
-	assert_eq!(aliases.len(), 12);
+	assert_eq!(aliases.len(), 11);
 	assert!(aliases.contains(&"task_outcome"));
 	assert_eq!(all["next_cursor"], Value::Null);
 	let rest = fixture
@@ -436,7 +436,7 @@ async fn subnode_intrinsics_are_present_and_mandatory_in_tool_catalog(mut fixtur
 
 #[rstest]
 #[tokio::test]
-async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fixture) {
+async fn load_returns_updates_without_mutating_the_run(mut fixture: Fixture) {
 	let beta = fixture.capability("beta_report").await;
 	assert!(matches!(
 		fixture
@@ -465,25 +465,6 @@ async fn load_and_unload_return_updates_without_mutating_the_run(mut fixture: Fi
 	assert_eq!(again["status"], "already_loaded");
 	assert!(again.get("exposure_update").is_none());
 	assert_eq!(fixture.capability("beta_report").await["loaded"], true);
-	let unloaded = fixture
-		.call("capability_unload", json!({"alias":"beta_report"}))
-		.await
-		.unwrap();
-	assert_eq!(unloaded["status"], "unloaded");
-	fixture.apply(&unloaded);
-	assert_eq!(
-		fixture
-			.call("capability_unload", json!({"alias":"beta_report"}))
-			.await
-			.unwrap()["status"],
-		"not_loaded"
-	);
-	assert!(matches!(
-		fixture
-			.call("capability_unload", json!({"alias":"capability_search"}))
-			.await,
-		Err(error) if refused(&error, KnowledgeRefusal::CapabilityMandatory)
-	));
 }
 
 #[rstest]
@@ -671,7 +652,7 @@ async fn the_capability_tools_describe_and_load_a_tool_the_run_pinned_from_a_plu
 		plugin_tools::pin_for_run,
 		test_support::{FakeSessions, Listed, listed_tool, plugin_snapshot_with, stored_plugin},
 	};
-	let policy = ExposurePolicy::Deferred(Default::default());
+	let policy = ExposurePolicy::Deferred;
 	let snapshot = plugin_snapshot_with(
 		vec![stored_plugin("acme", &[])],
 		Value::Null,
