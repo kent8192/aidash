@@ -5957,6 +5957,10 @@ async fn set_agent_policy(
 }
 
 async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
+	confirm_manifest(scenario, None).await
+}
+
+async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (Uuid, Uuid) {
 	let producer = json!({"revision": 0, "operations": [{"operation": "append", "task": {
 		"id": "threadlist",
 		"deliverable": "Manifest",
@@ -6012,6 +6016,52 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 			Some((thread.parse().unwrap(), msg.parse().unwrap()))
 		})
 		.unwrap_or_else(|| panic!("threadlist completion_message_id missing: {read}"));
+	if let Some((id, bytes)) = file {
+		use aidash_server::collaboration::models::ChannelAttachment;
+		use reinhardt::db::{associations::ForeignKeyField, orm::Model};
+
+		// This fixture has no Task Pod. Seed the source file before confirmation,
+		// leaving admission, delivery and the recipient's reads to the worker.
+		let attachment = ChannelAttachment {
+			id,
+			tenant: "acme".into(),
+			thread: ForeignKeyField::new(),
+			thread_id: result_thread,
+			uploaded_by: "worker".into(),
+			idempotency_key: id,
+			filename: "manifest.txt".into(),
+			media_type: "text/plain".into(),
+			sha256: aidash_server::capabilities::objects::digest(bytes),
+			size_bytes: bytes.len() as i64,
+			position: 0,
+			content: Some(bytes.to_vec()),
+			object: ForeignKeyField::new(),
+			object_id: None,
+			width: None,
+			height: None,
+			duration_ms: None,
+			wav_object: ForeignKeyField::new(),
+			wav_object_id: None,
+			wav_sha256: None,
+			wav_size_bytes: None,
+			message_key: Some(msg_id),
+			planned_completion: None,
+			description: None,
+			deliverable_id: None,
+		};
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.begin(&TEST_FIXTURE)
+			.await
+			.unwrap();
+		ChannelAttachment::objects()
+			.insert_with_executor(&mut *tx, &attachment)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	scenario.responses.lock().unwrap().push_front(call(
 		"task_plan_confirm",
 		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
@@ -6024,6 +6074,58 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		msg_id.to_string()
 	);
 	(result_thread, msg_id)
+}
+
+/// A dependent Entry Point reads the confirmed source, whose text carries
+/// no recipient-specific exchange notice. The digest must precede any copy.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_confirmed_result_exposes_the_attachment_digest_to_the_receiving_entry(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let id = Uuid::new_v4();
+	let bytes = b"volume-7,chapter-1";
+	let (_, message) = confirm_manifest(&scenario, Some((id, bytes))).await;
+	let receiver = doc(&["inspector"], json!([]), &["inspector"], &["inspector"]);
+	append_ocrsource(&scenario, &receiver, message);
+	let reads = vec![
+		call("thread_read", json!({"kind":"message","id":message})),
+		call(
+			"thread_read",
+			json!({"kind":"attachment","id":id,"representation":"metadata"}),
+		),
+	];
+	script_participants(&scenario, vec![("inspector", reads)], vec![]);
+	let metadata = || async {
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.filter_map(|run| root_tool_result(run, "thread_read"))
+			.find(|result| result["metadata"]["id"] == json!(id))
+	};
+	super::work_queue_items::tick_until_pred(&scenario, "confirmed file read", 80, || async {
+		metadata().await.is_some()
+	})
+	.await;
+	let result = metadata().await.unwrap();
+	assert_eq!(
+		result["metadata"],
+		json!({
+			"id": id,
+			"filename": "manifest.txt",
+			"media_type": "text/plain",
+			"size_bytes": bytes.len(),
+			"sha256": aidash_server::capabilities::objects::digest(bytes)
+		}),
+		"{result}"
+	);
 }
 
 fn plan_input_key(message: Uuid) -> String {
