@@ -244,6 +244,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -382,6 +383,10 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_staging_claims"),
+	("execution", "0339_pinned_definition_locks"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -545,6 +550,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -683,6 +689,10 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_staging_claims"),
+	("execution", "0339_pinned_definition_locks"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -781,6 +791,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0201_journal_retention"),
 	("identity", "0202_tenant_home_local"),
 	("identity", "0203_decision_counts_state"),
+	("identity", "0204_relay_runs"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -833,6 +844,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -923,6 +935,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0157_task_updated_at"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1030,6 +1043,10 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0336_cancelled_failure_delivery_backoff"),
+	("execution", "0337_pod_heartbeats"),
+	("execution", "0338_staging_claims"),
+	("execution", "0339_pinned_definition_locks"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -2938,6 +2955,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -3076,6 +3094,10 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5855,6 +5877,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -5993,6 +6016,10 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9860,6 +9887,10 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9946,6 +9977,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -10160,6 +10192,10 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10246,6 +10282,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -10468,6 +10505,10 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10554,6 +10595,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -10768,6 +10810,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0154_task_abandoned_by_run"),
 			("workspaces", "0155_deliverable_lineage_taint"),
 			("workspaces", "0156_queue_limit_tombstones"),
+			("workspaces", "0157_task_updated_at"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -11729,6 +11772,10 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11934,6 +11981,10 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -12171,6 +12222,10 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -12353,6 +12408,10 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12659,6 +12718,10 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 
@@ -12868,6 +12931,10 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -13615,6 +13682,10 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
 			("execution", "0335_journal_maintenance"),
+			("execution", "0336_cancelled_failure_delivery_backoff"),
+			("execution", "0337_pod_heartbeats"),
+			("execution", "0338_staging_claims"),
+			("execution", "0339_pinned_definition_locks"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -16240,6 +16311,7 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
@@ -16553,6 +16625,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("execution", "0326_settle_wait_state"),
 		("execution", "0325_external_agent_profile_holds_state"),
 		("execution", "0324_external_agent_profile_holds"),
+		("workspaces", "0157_task_updated_at"),
 		("workspaces", "0156_queue_limit_tombstones"),
 		("workspaces", "0155_deliverable_lineage_taint"),
 		("execution", "0323_task_settlements"),
@@ -17339,7 +17412,9 @@ async fn queue_limit_reversal_drops_cleared_caps_and_keeps_the_others(
 ) {
 	// Arrange: one cap in force and one a person cleared.
 	let fixture = fresh_database.await;
-	fixture.migrate().await;
+	fixture
+		.migrate_excluding(&[("workspaces", "0157_task_updated_at")])
+		.await;
 	fixture.tenant_root("acme").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let mut tx = aidash_server::database::native::Pool::from(pool.clone())
@@ -17560,5 +17635,188 @@ async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_
 	assert_eq!(
 		constraint_definition(&pool, "tasks_content").await,
 		upgraded
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+
+	// Physical unique key, composite FK, and forced RLS must all exist after apply.
+	let unique_key = constraint_definition(&pool, "execution_task_pods_heartbeat_key").await;
+	assert!(
+		unique_key.contains("UNIQUE (tenant, scratch_space_id, id)"),
+		"{unique_key}"
+	);
+	let pod_fk = constraint_definition(&pool, "execution_pod_heartbeats_pod_fk").await;
+	assert!(
+		pod_fk.contains("FOREIGN KEY (tenant, scratch_space_id, pod_id)"),
+		"{pod_fk}"
+	);
+	let rls: (bool, bool) = sqlx::query_as(
+		"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'execution_pod_heartbeats'::regclass",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(rls, (true, true));
+
+	// Seed a running Pod attached to a Layer; the trigger prepares its heartbeat row.
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (thread, task, base, layer, pod) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	let earlier = chrono::Utc::now() - chrono::Duration::seconds(60);
+	let renewed_observed = chrono::Utc::now() + chrono::Duration::seconds(30);
+	let renewed_lease = chrono::Utc::now() + chrono::Duration::seconds(90);
+	{
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value(space),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"owner",
+							"revision",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("HB"),
+						reinhardt::query::Expr::value("Fixture"),
+						reinhardt::query::Expr::value("RUNNING"),
+						reinhardt::query::Expr::value("agent"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())")
+			.bind(base).bind(space).bind(format!("sha256:{}", "ab".repeat(32))).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,$5)")
+			.bind(layer).bind(space).bind(task).bind(base).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,$5,$5)")
+			.bind(pod).bind(space).bind(layer).bind(task).bind(earlier).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query(
+			"UPDATE execution_pod_heartbeats SET observed_at = $2, lease_expires_at = $3 WHERE pod_id = $1",
+		)
+		.bind(pod)
+		.bind(renewed_observed)
+		.bind(renewed_lease)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Roll back 0337_pod_heartbeats: timestamps must fold into execution_task_pods and
+	// execution_task_layers and the physical unique key must be dropped cleanly.
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let migration = source
+		.get_migration("execution", "0337_pod_heartbeats")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+
+	let (pod_active, pod_lease): (
+		chrono::DateTime<chrono::Utc>,
+		Option<chrono::DateTime<chrono::Utc>>,
+	) = sqlx::query_as(
+		"SELECT last_active_at, lease_expires_at FROM execution_task_pods WHERE id = $1",
+	)
+	.bind(pod)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let layer_active: chrono::DateTime<chrono::Utc> =
+		sqlx::query_scalar("SELECT last_active_at FROM execution_task_layers WHERE id = $1")
+			.bind(layer)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(pod_active.timestamp(), renewed_observed.timestamp());
+	assert_eq!(pod_lease.unwrap().timestamp(), renewed_lease.timestamp());
+	assert_eq!(layer_active.timestamp(), renewed_observed.timestamp());
+	let remaining_key: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM pg_constraint WHERE conname = 'execution_task_pods_heartbeat_key'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(remaining_key, 0);
+
+	// Re-apply 0337_pod_heartbeats cleanly at the combined head.
+	executor.apply_migrations(&[migration]).await.unwrap();
+	assert!(
+		constraint_definition(&pool, "execution_task_pods_heartbeat_key")
+			.await
+			.contains("UNIQUE (tenant, scratch_space_id, id)")
 	);
 }

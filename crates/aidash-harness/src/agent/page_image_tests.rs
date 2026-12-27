@@ -5,6 +5,7 @@ use aidash_domain::{
 	media::{MediaReference, ModelMedia, PageImageSelection},
 	provider::{ContentPart, ModelRequest, ModelResponse, ToolCall, usage::*},
 	registry::{EntityRef, Entry},
+	research::intent::{URL_INTENT_INSTRUCTION, UrlIntent},
 	run_input::RunInput,
 };
 use async_trait::async_trait;
@@ -71,6 +72,7 @@ struct HarnessState {
 	requests: Mutex<Vec<ModelRequest>>,
 	writes: Mutex<Vec<(String, Run)>>,
 	inputs: Mutex<Vec<RunInput>>,
+	url_intents: Vec<UrlIntent>,
 	human_images: Mutex<BTreeMap<Uuid, MediaReference>>,
 	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
 	tools_map: Mutex<Tools>,
@@ -113,6 +115,7 @@ impl HarnessBackend {
 			requests: Mutex::new(vec![]),
 			writes: Mutex::new(vec![]),
 			inputs: Mutex::new(vec![]),
+			url_intents: vec![],
 			human_images: Mutex::new(BTreeMap::new()),
 			journal: Mutex::new(vec![]),
 			tools_map: Mutex::new(BTreeMap::new()),
@@ -769,6 +772,9 @@ impl ExecutionEnvironment for HarnessBackend {
 	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
 		Ok(16_000)
 	}
+	async fn url_intents(&self, _: &Run) -> Result<Vec<UrlIntent>> {
+		Ok(self.0.url_intents.clone())
+	}
 	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
 		Ok(())
 	}
@@ -1296,11 +1302,23 @@ fn add_message(backend: &HarnessBackend, seq: i64) -> Uuid {
 	id
 }
 
+#[rstest::rstest]
+#[case::attachments_only(None)]
+#[case::suffix_intent(Some("https://example.org/deferred-page"))]
 #[tokio::test]
-async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_rejection() {
-	let (mut run, backend) = fixture_run(vec![]);
+async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_rejection(
+	#[case] suffix_page: Option<&str>,
+) {
+	let (mut run, mut backend) = fixture_run(vec![]);
 	for seq in 1..=2 {
 		let id = add_message(&backend, seq);
+		if let (2, Some(page)) = (seq, suffix_page) {
+			let state = Arc::get_mut(&mut backend.0).unwrap();
+			state.url_intents.push(UrlIntent {
+				input_key: Some(id.to_string()),
+				pages: vec![page.into()],
+			});
+		}
 		backend.0.human_images.lock().unwrap().insert(
 			id,
 			MediaReference {
@@ -1357,6 +1375,17 @@ async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_reject
 	assert_eq!(images(&requests[0]), [1, 2]);
 	assert_eq!(images(&requests[1]), [1]);
 	assert!(images(&requests[2]).contains(&2));
+	if let Some(page) = suffix_page {
+		let full = requests[0].input_body().to_string();
+		let retry = requests[1].input_body().to_string();
+		let resumed = requests[2].input_body().to_string();
+		for marker in [page, URL_INTENT_INSTRUCTION] {
+			assert!(full.contains(marker));
+			assert!(!retry.contains(marker));
+			assert!(resumed.contains(marker));
+		}
+		assert!(retry.len() < full.len());
+	}
 	assert!(run.context.media_replay.omitted.is_empty());
 }
 

@@ -994,3 +994,156 @@ async fn a_copy_stored_again_during_its_check_is_not_missing(
 	assert_eq!(slot.layer.state, LayerState::Stowed);
 	assert_eq!(slot.layer.restore, Some(digest.to_string()));
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let first = now - chrono::Duration::seconds(15);
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim"), first),
+		first,
+	)
+	.await;
+	let mut owner = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let before = lifecycle::load(&mut owner, layer).await.unwrap().unwrap();
+	let Event::Observed(event) = observed(&placed, machine_started("claim"), now) else {
+		unreachable!()
+	};
+	let mut report = observations::Report::of(event);
+	let pod = Some(placed.fence.pod_id);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::sweep::bounded(observations::ingest(&mut tx, Some(layer), pod, &report))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let deadline = now + LEASE_DURATION;
+	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
+	assert_eq!(
+		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		(deadline.timestamp(), Some("claim".into()))
+	);
+	owner.commit().await.unwrap();
+	let renewed = rig.rows(layer).await;
+	assert_eq!(renewed.pod.unwrap().lease_expires_at, Some(deadline));
+	assert!(renewed.layer.last_active_at >= now);
+	let after = rig.step(layer, Event::Tick, deadline).await;
+	assert_eq!(after.step.slot.pod.unwrap().state, PodState::Lost);
+	report.observation.observed_at = Utc::now();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	observations::ingest(&mut tx, Some(layer), pod, &report)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert!(
+		rig.slot(layer)
+			.await
+			.pod
+			.unwrap()
+			.lease_expires_at
+			.is_none()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let initial = now - chrono::Duration::seconds(20);
+	let stale_cutoff = now - chrono::Duration::seconds(10);
+	let renewed_at = now;
+
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-vg"), initial),
+		initial,
+	)
+	.await;
+	let task_generation = rig.slot(layer).await.layer.task_generation;
+
+	// Connection 1 begins ingesting a VolumeGone whose cutoff is newer than
+	// `initial` while the lease is still live (so apply_rows's expiry recheck
+	// would not fire). Pause right after lifecycle::load's unlocked overlay.
+	let (entered, release) = observations::hold_volume_gone_after_load(layer);
+	let vg_report = observations::Report::of(Observation {
+		pod_id: None,
+		task_layer_id: Some(layer),
+		pod_generation: None,
+		task_generation: Some(task_generation),
+		observed_at: stale_cutoff,
+		kind: ObservationKind::VolumeGone {
+			claim_uid: Some("claim-vg".into()),
+		},
+	});
+	let store_1 = rig.store.clone();
+	let scope_1 = rig.scope.clone();
+	let vg_task = tokio::spawn(async move {
+		let mut tx = store_1.control_pool.begin(&scope_1).await.unwrap();
+		observations::ingest(&mut tx, Some(layer), None, &vg_report)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	});
+
+	tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+		.await
+		.expect("VolumeGone ingest never reached post-load barrier")
+		.unwrap();
+
+	// Connection 2 commits a newer unchanged PodStarted pure heartbeat renewal
+	// while Connection 1 still holds the slot/Pod/Layer row locks.
+	let Event::Observed(started_event) = observed(&placed, machine_started("claim-vg"), renewed_at)
+	else {
+		unreachable!()
+	};
+	let renew_report = observations::Report::of(started_event);
+	let mut tx2 = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::sweep::bounded(observations::ingest(
+		&mut tx2,
+		Some(layer),
+		Some(placed.fence.pod_id),
+		&renew_report,
+	))
+	.await
+	.unwrap();
+	tx2.commit().await.unwrap();
+	assert_eq!(
+		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		(
+			(renewed_at + LEASE_DURATION).timestamp(),
+			Some("claim-vg".into())
+		)
+	);
+
+	// Resume Connection 1: locking and re-reading the heartbeat must reveal the
+	// newer committed renewal and ignore the stale VolumeGone without mutating
+	// the Layer or queuing ReturnReservation / StopPod commands.
+	let _ = release.send(());
+	vg_task.await.unwrap();
+
+	let slot = rig.slot(layer).await;
+	assert_eq!(slot.layer.state, LayerState::Active);
+	assert!(slot.layer.has_volume);
+	assert_eq!(slot.pod.unwrap().state, PodState::Running);
+	let commands = rig.commands(layer).await;
+	assert!(
+		!commands.iter().any(|c| matches!(
+			c,
+			Command::ReturnReservation { .. } | Command::StopPod { .. }
+		)),
+		"stale VolumeGone must not queue ReturnReservation or StopPod: {commands:?}"
+	);
+}

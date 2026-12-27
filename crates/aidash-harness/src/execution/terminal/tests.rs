@@ -13,6 +13,7 @@ struct Scope {
 	calls: Vec<&'static str>,
 	grant: bool,
 	denied: bool,
+	recovered: Option<TaskStatus>,
 	input_failed: bool,
 	status: TaskStatus,
 	target: TaskStatus,
@@ -48,6 +49,7 @@ fn scope() -> Scope {
 		calls: vec![],
 		grant: false,
 		denied: false,
+		recovered: None,
 		input_failed: false,
 		status: TaskStatus::Running,
 		target: TaskStatus::Failed,
@@ -98,6 +100,12 @@ impl FailureScope for Scope {
 			Ok(())
 		}
 	}
+	async fn recover_terminal_transition(&mut self, _: &Error) -> Result<Option<TaskStatus>> {
+		if self.recovered.is_some() {
+			self.calls.push("recover_terminal_transition");
+		}
+		Ok(self.recovered)
+	}
 	async fn deliver_inputs(&mut self) -> Result<()> {
 		self.calls.push("inputs");
 		if self.input_failed {
@@ -129,8 +137,12 @@ impl FailureScope for Scope {
 		Ok(())
 	}
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()> {
+		let Ok(status) = result else {
+			self.calls.push("retry");
+			return Ok(());
+		};
 		self.calls.push("finish");
-		self.finished = Some(result?);
+		self.finished = Some(status);
 		Ok(())
 	}
 }
@@ -212,8 +224,26 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 }
 
 #[rstest]
+#[tokio::test]
+async fn denied_delivery_admission_can_reconcile_already_committed_terminal_transition(
+	mut scope: Scope,
+) {
+	scope.denied = true;
+	scope.recovered = Some(TaskStatus::Failed);
+	let result = deliver(&mut scope).await;
+	assert_eq!(result.as_ref().ok().copied(), Some(TaskStatus::Failed));
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(
+		scope.calls,
+		["admit", "recover_terminal_transition", "finish"]
+	);
+	assert_eq!(scope.paused, None);
+	assert_eq!(scope.finished, Some(TaskStatus::Failed));
+}
+
+#[rstest]
 #[case::stopped(TaskStatus::Cancelled, &["admit", "cancel"], Some(TaskStatus::Cancelled))]
-#[case::saved_failure(TaskStatus::Failed, &["admit", "pause"], None)]
+#[case::saved_failure(TaskStatus::Failed, &["admit", "retry"], None)]
 #[tokio::test]
 async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
 	mut scope: Scope,
@@ -228,6 +258,25 @@ async fn a_denied_delivery_ends_a_stopped_run_but_keeps_a_saved_failure(
 	settle(&mut scope, result).await.unwrap();
 	assert_eq!(scope.calls, calls);
 	assert_eq!(scope.finished, finished);
+}
+
+#[rstest]
+#[case::saved_failure(TaskStatus::Failed)]
+#[case::stopped(TaskStatus::Cancelled)]
+#[tokio::test]
+async fn transport_failure_on_stopped_run_schedules_retry_instead_of_pausing_or_cancelling(
+	mut scope: Scope,
+	#[case] target: TaskStatus,
+) {
+	scope.metadata.control = RunControl::Cancelled;
+	scope.target = target;
+	scope.input_failed = true;
+	let result = deliver(&mut scope).await;
+	assert!(matches!(result, Err(Error::Unavailable(_))));
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(scope.calls, ["admit", "inputs", "authority", "retry"]);
+	assert_eq!(scope.paused, None);
+	assert_eq!(scope.finished, None);
 }
 
 /// A refusal nothing named, reported under the stage of failure delivery.

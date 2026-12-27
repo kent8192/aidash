@@ -1335,6 +1335,56 @@ async fn a_conflicting_resend_follows_the_runners_record_or_ends_unverified() {
 	}
 }
 
+/// #2233 item 4 / #1822: replaying an expired completed or failed shell/Python
+/// identity returns `command_conflict` followed by `command_not_found` on the
+/// receipt poll, so Server reconciliation must leave the operation unverified
+/// (never "no effects" and never starting new work), while a pre-start refused
+/// identity still resolves as cancelled without effects.
+#[tokio::test]
+async fn expired_executed_shell_and_python_replays_stay_unverified_while_refused_stays_no_effects()
+{
+	for (kind, expected_submit) in [(SHELL, "execute"), (PYTHON, "python_cell")] {
+		let mut pending = operation(kind, "submitted");
+		pending.result = json!({"dispatch_pending": true});
+		let (repository, runtime) = repository(pending);
+		runtime.reply(Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandConflict,
+			message: "Operation ID was already used".into(),
+			call: None,
+		}));
+		runtime.reply(Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandNotFound,
+			message: "Command record expired".into(),
+			call: None,
+		}));
+		drive(&repository, Uuid::from_u128(7)).await.unwrap();
+		assert_eq!(runtime.calls(), [expected_submit, "result"]);
+		let saved = repository.operation.lock().unwrap().clone();
+		assert!(saved.result.get("dispatch_pending").is_none());
+		assert_eq!(saved.state, "uncertain");
+		assert_eq!(saved.result["termination_confirmed"], false);
+		assert_eq!(saved.result["effects_may_have_occurred"], true);
+		assert_eq!(saved.result["error"]["code"], "EXECUTION_UNVERIFIED");
+	}
+
+	for (kind, expected_submit) in [(SHELL, "execute"), (PYTHON, "python_cell")] {
+		let mut pending = operation(kind, "submitted");
+		pending.result = json!({"dispatch_pending": true});
+		let (repository, runtime) = repository(pending);
+		runtime.reply(Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandRefused,
+			message: "refused before start".into(),
+			call: None,
+		}));
+		drive(&repository, Uuid::from_u128(7)).await.unwrap();
+		assert_eq!(runtime.calls(), [expected_submit]);
+		let saved = repository.operation.lock().unwrap().clone();
+		assert_eq!(saved.state, "cancelled");
+		assert_eq!(saved.result["termination_confirmed"], true);
+		assert_eq!(saved.result["effects_may_have_occurred"], false);
+	}
+}
+
 #[tokio::test]
 async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let mut pending = operation(SHELL, "submitted");

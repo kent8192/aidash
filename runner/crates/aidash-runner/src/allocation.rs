@@ -33,6 +33,7 @@ const STOPPED_WAIT: Duration = Duration::from_secs(10);
 const DELETE_WAIT: Duration = Duration::from_secs(70);
 
 /// Whom the time of an isolated Pod is charged to.
+#[derive(Clone)]
 pub(crate) struct Origin {
 	pub tenant: String,
 	/// Identifies the request that the Pod runs.
@@ -55,6 +56,19 @@ impl Origin {
 	}
 }
 
+/// Persisting the durable isolated create-intent failed because the Runner
+/// state volume has no room left (ADR 0146 / #1824 / #2194).
+#[derive(Debug, Clone)]
+pub(crate) struct CreateIntentDiskFull(pub(crate) String);
+
+impl std::fmt::Display for CreateIntentDiskFull {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for CreateIntentDiskFull {}
+
 pub(crate) struct Index {
 	_owner: File,
 	pub(crate) instance: Uuid,
@@ -67,6 +81,7 @@ struct State {
 	pending: BTreeSet<Uuid>,
 	incomplete: BTreeSet<Uuid>,
 	watch: BTreeSet<Uuid>,
+	unconfirmed: BTreeSet<(Uuid, Uuid)>,
 	cursor: Option<Uuid>,
 }
 
@@ -104,6 +119,32 @@ fn legacy(path: &Path) -> bool {
 		.is_some_and(|s| Uuid::parse_str(s).is_ok())
 }
 
+fn has_verified_terminal_receipt(v: &Value, operation: Uuid) -> bool {
+	if v["released"] != true
+		|| v["quarantined"] == true
+		|| v["evidence_lost"] == true
+		|| !v["pending_reason"].is_null()
+	{
+		return false;
+	}
+	let receipt = &v["receipt"];
+	let Ok(id) = identity(&v["allocation_id"]) else {
+		return false;
+	};
+	let Ok(instance) = identity(&v["runner_instance"]) else {
+		return false;
+	};
+	let Ok(parsed) = serde_json::from_value::<AllocationReceipt>(receipt.clone()) else {
+		return false;
+	};
+	parsed.allocation_id == id
+		&& parsed.runner_instance == instance
+		&& parsed.operation_id == operation
+		&& parsed.evidence.pod_uid == id
+		&& parsed.protocol == "aidash-allocation/1"
+		&& parsed.digest == allocation_digest(receipt)
+}
+
 impl State {
 	fn observe(&mut self, path: &Path, v: &Value) -> io::Result<()> {
 		if path.extension().is_none_or(|s| s != "json") {
@@ -114,6 +155,17 @@ impl State {
 			let id = identity(&v["allocation_id"])?;
 			if path.file_stem().and_then(|s| s.to_str()) != Some(&id.to_string()) {
 				return Err(invalid());
+			}
+			if let Ok(operation) = identity(&v["operation_id"]) {
+				let key = (operation, id);
+				if v["writer_stopped"] == true
+					|| v["unused"] == true
+					|| has_verified_terminal_receipt(v, operation)
+				{
+					self.unconfirmed.remove(&key);
+				} else {
+					self.unconfirmed.insert(key);
+				}
 			}
 			let pending = v["acknowledged"] != true;
 			for (set, include) in [
@@ -258,6 +310,58 @@ fn initialize(root: &Path) -> io::Result<Index> {
 		instance,
 		state,
 	})
+}
+
+/// Kubernetes API status codes on `POST .../pods` that definitively prove
+/// the API server rejected creation before persisting a Pod in etcd.
+///
+/// Explicitly excludes `408` (RequestTimeout), `409` (Conflict/AlreadyExists,
+/// which may indicate an existing Pod), `429`, all `5xx` responses, and all
+/// non-API transport errors so ambiguous outcomes stay fail-closed.
+fn is_definitive_pod_create_refusal_code(code: u16) -> bool {
+	matches!(code, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422)
+}
+
+pub(crate) fn definitive_pod_create_refusal(error: &anyhow::Error) -> Option<(u16, String)> {
+	match error.downcast_ref::<kube::Error>() {
+		Some(kube::Error::Api(status)) if is_definitive_pod_create_refusal_code(status.code) => {
+			let reason = if !status.reason.is_empty() {
+				status.reason.clone()
+			} else {
+				status.message.clone()
+			};
+			Some((status.code, reason))
+		}
+		_ => None,
+	}
+}
+
+/// An intent file is resolved only when it holds a valid durable
+/// `refused_no_create` proof with a definitive Kubernetes API status code.
+/// Any pending, legacy, corrupt, or mismatched intent fails closed.
+fn intent_file_unresolved(path: &Path, expected_op: Option<Uuid>) -> bool {
+	let Ok(record) = read(path) else {
+		return true;
+	};
+	if record["state"] != "refused_no_create" {
+		return true;
+	}
+	let valid_code = record["kube_status_code"]
+		.as_u64()
+		.and_then(|code| u16::try_from(code).ok())
+		.is_some_and(is_definitive_pod_create_refusal_code);
+	let valid_attempt = record["attempt_id"]
+		.as_str()
+		.and_then(|s| Uuid::parse_str(s).ok())
+		.is_some();
+	let valid_op = match expected_op {
+		Some(op) => record["operation_id"] == op.to_string(),
+		None => record["operation_id"]
+			.as_str()
+			.and_then(|s| Uuid::parse_str(s).ok())
+			.is_some(),
+	};
+	!(valid_code && valid_attempt && valid_op)
 }
 
 fn mismatch() -> Failure {
@@ -671,12 +775,18 @@ impl Controller {
 			.instance;
 		confirm(&self.root, instance)?;
 		let path = self.allocation_path(id);
+		let attempt_id = meta
+			.annotations
+			.as_ref()
+			.and_then(|notes| notes.get("aidash/attempt"))
+			.and_then(|s| Uuid::parse_str(s).ok());
 		if !path.try_exists()? {
 			let record = json!({
 				"allocation_id": id,
 				"runner_instance": instance,
 				"pod_name": name,
 				"operation_id": name.strip_prefix("operation-"),
+				"attempt_id": attempt_id,
 				"tenant": noted("aidash/tenant")?,
 				"area_id": noted("aidash/area")?,
 				"epoch": noted("aidash/epoch")?.parse::<u64>()?,
@@ -686,7 +796,242 @@ impl Controller {
 			});
 			save(&path, &record)?;
 		}
+		if let Some(op) = name
+			.strip_prefix("operation-")
+			.and_then(|s| Uuid::parse_str(s).ok())
+		{
+			self.clear_isolated_create_intent_for_attempt(op, attempt_id)?;
+		}
 		Ok(Some(id))
+	}
+
+	fn isolated_intent_dir(&self) -> PathBuf {
+		self.root.join("isolated-intents")
+	}
+
+	fn isolated_intent_path(&self, operation: Uuid) -> PathBuf {
+		self.isolated_intent_dir().join(format!("{operation}.json"))
+	}
+
+	/// Persist a durable may-create intent before issuing Kubernetes `create()`
+	/// for an isolated Pod, so a crash before `register_allocation()` cannot
+	/// interpret missing allocation + missing Pod as proof that nothing started
+	/// (ADR 0237 / #2194).
+	///
+	/// Fails closed if an older unresolved intent already exists for this
+	/// operation so a later attempt can never overwrite or clear it.
+	pub(crate) async fn record_isolated_create_intent(
+		&self,
+		operation: Uuid,
+	) -> anyhow::Result<Uuid> {
+		#[cfg(test)]
+		crate::isolated::pause_create_intent(operation).await;
+		let _lock = self.allocation_lock.lock().await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
+		let path = self.isolated_intent_path(operation);
+		if path.try_exists()? && intent_file_unresolved(&path, Some(operation)) {
+			anyhow::bail!("unresolved isolated create intent already exists for {operation}");
+		}
+		let attempt_id = Uuid::new_v4();
+		let write = || -> io::Result<()> {
+			#[cfg(test)]
+			crate::isolated::check_test_space(&path)?;
+			save(
+				&path,
+				&json!({
+					"operation_id": operation.to_string(),
+					"attempt_id": attempt_id.to_string(),
+					"runner_instance": instance.to_string(),
+					"pod_name": format!("operation-{operation}"),
+					"state": "pending",
+				}),
+			)
+		};
+		if let Err(error) = write() {
+			let refusal = crate::refusal::unwritten(error);
+			if *refusal.code() == aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull {
+				return Err(anyhow::Error::new(CreateIntentDiskFull(
+					refusal.message().to_owned(),
+				)));
+			}
+			return Err(anyhow::anyhow!("{}", refusal.message()));
+		}
+		Ok(attempt_id)
+	}
+
+	/// Persist durable proof that Kubernetes definitively rejected creation
+	/// for this exact create attempt without creating a Pod.
+	pub(crate) async fn record_isolated_create_refusal(
+		&self,
+		operation: Uuid,
+		attempt_id: Uuid,
+		status_code: u16,
+		reason: &str,
+	) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			is_definitive_pod_create_refusal_code(status_code),
+			"HTTP status {status_code} is not a definitive no-create refusal"
+		);
+		let _lock = self.allocation_lock.lock().await;
+		let path = self.isolated_intent_path(operation);
+		let existing = read(&path)?;
+		anyhow::ensure!(
+			existing["operation_id"] == operation.to_string()
+				&& existing["attempt_id"] == attempt_id.to_string()
+				&& existing["state"] == "pending",
+			"isolated create intent does not match active attempt"
+		);
+		save(
+			&path,
+			&json!({
+				"operation_id": operation.to_string(),
+				"attempt_id": attempt_id.to_string(),
+				"pod_name": format!("operation-{operation}"),
+				"state": "refused_no_create",
+				"kube_status_code": status_code,
+				"kube_reason": reason,
+			}),
+		)?;
+		Ok(())
+	}
+
+	pub(crate) fn clear_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
+		let dir = self.isolated_intent_dir();
+		match fs::remove_file(self.isolated_intent_path(operation)) {
+			Ok(()) => {
+				if let Ok(handle) = File::open(&dir) {
+					handle.sync_all()?;
+				}
+				Ok(())
+			}
+			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+			Err(error) => Err(error.into()),
+		}
+	}
+
+	/// Clear a create-intent file only when the registered allocation's
+	/// `attempt_id` matches the pending intent's `attempt_id`, preventing an
+	/// older Pod from clearing a newer attempt's create intent.
+	pub(crate) fn clear_isolated_create_intent_for_attempt(
+		&self,
+		operation: Uuid,
+		attempt_id: Option<Uuid>,
+	) -> anyhow::Result<()> {
+		let path = self.isolated_intent_path(operation);
+		if !path.try_exists()? {
+			return Ok(());
+		}
+		let Ok(intent) = read(&path) else {
+			return Ok(());
+		};
+		if let Ok(intent_attempt) = identity(&intent["attempt_id"])
+			&& attempt_id != Some(intent_attempt)
+		{
+			return Ok(());
+		}
+		self.clear_isolated_create_intent(operation)
+	}
+
+	/// Reconcile a stale create-intent file only when a durable allocation
+	/// record on disk matches the exact `(operation, attempt_id, runner_instance)`
+	/// of this intent (e.g. after power loss between saving the allocation record
+	/// and syncing the intent directory unlink). Never clears a pending attempt
+	/// using an older allocation from a prior attempt or instance.
+	fn allocation_recorded_for_intent(&self, intent_path: &Path, operation: Uuid) -> Reply<bool> {
+		let Ok(intent) = read(intent_path) else {
+			return Ok(false);
+		};
+		let Ok(attempt_id) = identity(&intent["attempt_id"]) else {
+			return Ok(false);
+		};
+		let instance = self.index()?.instance;
+		if !intent["runner_instance"].is_null()
+			&& identity(&intent["runner_instance"]).ok() != Some(instance)
+		{
+			return Ok(false);
+		}
+		let dir = self.root.join("allocations");
+		if !dir.try_exists().map_err(|_| unavailable())? {
+			return Ok(false);
+		}
+		for path in files(&dir).map_err(|_| unavailable())? {
+			if path.extension().is_none_or(|ext| ext != "json") {
+				continue;
+			}
+			if let Ok(record) = read(&path)
+				&& identity(&record["operation_id"]).ok() == Some(operation)
+				&& identity(&record["attempt_id"]).ok() == Some(attempt_id)
+				&& identity(&record["runner_instance"]).ok() == Some(instance)
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// A missing Pod is not a proof for an allocation still awaiting retirement,
+	/// nor for an unresolved isolated create intent.
+	pub(crate) fn isolated_stop_pending(&self, operation: Option<Uuid>) -> Reply<bool> {
+		let intent_pending = match operation {
+			Some(op) => {
+				let path = self.isolated_intent_path(op);
+				if path.try_exists().map_err(|_| unavailable())?
+					&& intent_file_unresolved(&path, Some(op))
+				{
+					if self.allocation_recorded_for_intent(&path, op)? {
+						let _ = self.clear_isolated_create_intent(op);
+						false
+					} else {
+						true
+					}
+				} else {
+					false
+				}
+			}
+			None => {
+				let dir = self.isolated_intent_dir();
+				if dir.try_exists().map_err(|_| unavailable())? {
+					let mut any_pending = false;
+					for path in files(&dir).map_err(|_| unavailable())? {
+						if path.extension().is_none_or(|ext| ext != "json") {
+							continue;
+						}
+						if !intent_file_unresolved(&path, None) {
+							continue;
+						}
+						let op = read(&path)
+							.ok()
+							.and_then(|v| identity(&v["operation_id"]).ok());
+						if let Some(op) = op
+							&& self.allocation_recorded_for_intent(&path, op)?
+						{
+							let _ = self.clear_isolated_create_intent(op);
+							continue;
+						}
+						any_pending = true;
+						break;
+					}
+					any_pending
+				} else {
+					false
+				}
+			}
+		};
+		if intent_pending {
+			return Ok(true);
+		}
+		let state = self.index()?.state.lock().map_err(|_| unavailable())?;
+		Ok(match operation {
+			Some(op) => state
+				.unconfirmed
+				.range((op, Uuid::nil())..=(op, Uuid::max()))
+				.next()
+				.is_some(),
+			None => !state.unconfirmed.is_empty(),
+		})
 	}
 
 	/// Whether the stop of a Pod's writer was proved before.
@@ -750,6 +1095,10 @@ impl Controller {
 				tracing::warn!(%id, %error, "allocation provider unavailable");
 			}
 			if held.is_none() {
+				let confirmed = stopped
+					|| read(&self.allocation_path(id))
+						.is_ok_and(|r| r["writer_stopped"] == true || r["unused"] == true);
+				anyhow::ensure!(confirmed, "isolated Pod disappeared without stop proof");
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
@@ -813,6 +1162,9 @@ impl Controller {
 		if instant(start).is_some() {
 			v["started_at"] = start.clone();
 		}
+		if node_lost(&pod) {
+			v["writer_stopped"] = json!(true);
+		}
 		let draining = !metadata["deletionTimestamp"].is_null();
 		let observed = provider_receipt(&v, &pod);
 		if !v["receipt"].is_null() && observed.as_ref() != Some(&v["receipt"]) {
@@ -824,6 +1176,9 @@ impl Controller {
 		}
 		if let Some(receipt) = observed {
 			v["receipt"] = receipt;
+			if over(&pod) {
+				v["writer_stopped"] = json!(true);
+			}
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");
@@ -846,12 +1201,12 @@ impl Controller {
 			&& (v["idle_cleanup_ready"] != true
 				|| draining || v["stop_requested"] == true
 				|| !v["receipt"].is_null());
-		if cleanup || lost {
+		if cleanup || (lost && v["writer_stopped"] == true) {
 			v["stop_requested"] = json!(true);
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup && !lost {
+		if !cleanup && !(lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}
 		if !draining {
@@ -968,5 +1323,140 @@ mod tests {
 		assert_eq!(&result, r);
 		pod["status"]["containerStatuses"][0]["restartCount"] = json!(1);
 		assert!(provider_receipt(r, &pod).is_none());
+	}
+
+	#[tokio::test]
+	async fn older_unresolved_intent_cannot_be_cleared_by_subsequent_refusal() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let _ = initialize(root).unwrap();
+		let op = Uuid::new_v4();
+		let path = root.join("isolated-intents").join(format!("{op}.json"));
+		let attempt_1 = Uuid::new_v4();
+		save(
+			&path,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "pending",
+			}),
+		)
+		.unwrap();
+		assert!(intent_file_unresolved(&path, Some(op)));
+
+		// A forged or non-definitive status code (409) stays unresolved.
+		let bad_409 = root.join("isolated-intents").join("bad-409.json");
+		save(
+			&bad_409,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "refused_no_create",
+				"kube_status_code": 409,
+				"kube_reason": "AlreadyExists",
+			}),
+		)
+		.unwrap();
+		assert!(intent_file_unresolved(&bad_409, Some(op)));
+
+		// A valid definitive 422 refusal proof resolves only that operation's intent.
+		let good_422 = root.join("isolated-intents").join("good-422.json");
+		save(
+			&good_422,
+			&json!({
+				"operation_id": op.to_string(),
+				"attempt_id": attempt_1.to_string(),
+				"pod_name": format!("operation-{op}"),
+				"state": "refused_no_create",
+				"kube_status_code": 422,
+				"kube_reason": "Invalid",
+			}),
+		)
+		.unwrap();
+		assert!(!intent_file_unresolved(&good_422, Some(op)));
+		assert!(intent_file_unresolved(&good_422, Some(Uuid::new_v4())));
+	}
+
+	#[test]
+	fn upgraded_released_allocation_with_verified_terminal_receipt_is_confirmed_stopped() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let index = initialize(root).unwrap();
+		let instance = index.instance;
+		drop(index);
+
+		let id = Uuid::new_v4();
+		let op = Uuid::new_v4();
+		let mut receipt = json!({
+			"protocol": "aidash-allocation/1",
+			"allocation_id": id,
+			"runner_instance": instance,
+			"tenant": "tenant-a",
+			"area_id": op,
+			"epoch": 1,
+			"operation_id": op,
+			"started_at": "2026-12-01T00:00:00Z",
+			"ended_at": "2026-12-01T00:00:07Z",
+			"evidence": {
+				"pod_uid": id,
+				"start_time": "2026-12-01T00:00:00Z",
+				"containers": [{
+					"name": "stage",
+					"finished_at": "2026-12-01T00:00:07Z"
+				}]
+			}
+		});
+		receipt["digest"] = json!(allocation_digest(&receipt));
+
+		// Pre-upgrade released stage-only allocation: no `writer_stopped`, valid receipt.
+		let path = root.join("allocations").join(format!("{id}.json"));
+		save(
+			&path,
+			&json!({
+				"allocation_id": id,
+				"runner_instance": instance,
+				"pod_name": format!("operation-{op}"),
+				"operation_id": op,
+				"released": true,
+				"acknowledged": true,
+				"receipt": receipt,
+			}),
+		)
+		.unwrap();
+
+		let recovered = initialize(root).unwrap();
+		assert!(
+			recovered.state.lock().unwrap().unconfirmed.is_empty(),
+			"verified terminal receipt on released allocation must prove stop on upgrade"
+		);
+		drop(recovered);
+
+		// Without a verified receipt (or if evidence_lost), released allocation stays unconfirmed.
+		let bad_id = Uuid::new_v4();
+		let bad_op = Uuid::new_v4();
+		save(
+			&root.join("allocations").join(format!("{bad_id}.json")),
+			&json!({
+				"allocation_id": bad_id,
+				"runner_instance": instance,
+				"pod_name": format!("operation-{bad_op}"),
+				"operation_id": bad_op,
+				"released": true,
+				"cleanup_ready": true,
+			}),
+		)
+		.unwrap();
+		let recovered_bad = initialize(root).unwrap();
+		assert!(
+			recovered_bad
+				.state
+				.lock()
+				.unwrap()
+				.unconfirmed
+				.contains(&(bad_op, bad_id)),
+			"released allocation without verified receipt or writer_stopped must stay unconfirmed"
+		);
 	}
 }

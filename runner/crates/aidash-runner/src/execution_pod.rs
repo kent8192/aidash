@@ -657,11 +657,9 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
 		}
 		let _lock = self.execution_lock.lock().await;
@@ -1031,14 +1029,7 @@ impl Controller {
 		Err(fail("runner_protocol_mismatch"))
 	}
 
-	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
-		let Start {
-			kind,
-			client_digest,
-			session,
-		} = start;
-		let id = canonical(&req.operation_id)?;
-		let path = self.command_file(id)?;
+	pub(crate) fn expire_commands(&self) -> Reply<()> {
 		for record in self.records()? {
 			if !active(&record)
 				&& record["status"] != "interrupted"
@@ -1050,17 +1041,52 @@ impl Controller {
 							87300.
 						}
 				}) {
-				std::fs::remove_file(self.command_file(field(&record, "operation_id")?)?)
-					.map_err(|_| unavailable())?;
+				// Discard the output only after reserving the identity for the
+				// lifetime of this Pod generation. A crash may leave both files.
+				let expired = self.command_file(field(&record, "operation_id")?)?;
+				save(
+					&expired.with_extension("expired"),
+					&json!({
+						"status": record["status"],
+						"kind": record["kind"],
+						"request_digest": record["request_digest"],
+						"client_digest": record["client_digest"],
+					}),
+				)
+				.map_err(unwritten)?;
+				match std::fs::remove_file(expired) {
+					Ok(()) => {}
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+					Err(_) => return Err(unavailable()),
+				}
 			}
 		}
+		Ok(())
+	}
+
+	async fn accept_command(&self, name: &str, req: CommandRequest, start: Start) -> Reply<Value> {
+		let Start {
+			kind,
+			client_digest,
+			session,
+		} = start;
+		let id = canonical(&req.operation_id)?;
+		let path = self.command_file(id)?;
+		self.expire_commands()?;
 		let digest = request_identity(&json!(req));
-		if path.try_exists().map_err(|_| unavailable())? {
-			let prior = read(&path).map_err(|_| unavailable())?;
+		let expired = path.with_extension("expired");
+		let retained = path.try_exists().map_err(|_| unavailable())?;
+		if retained || expired.try_exists().map_err(|_| unavailable())? {
+			let prior = read(if retained { &path } else { &expired }).map_err(|_| unavailable())?;
 			if prior["status"] == "refused" {
 				return Err(fail("command_refused"));
 			}
-			if prior["kind"] != kind
+			// Reserve `command_refused` strictly for durable pre-start refusal
+			// tombstones. An expired executed command returns `command_conflict`
+			// so the Server reconciles conservatively instead of certifying no
+			// effects (#2233 item 4, #1822).
+			if !retained
+				|| prior["kind"] != kind
 				|| if let Some(d) = &client_digest {
 					prior["client_digest"].as_str() != Some(d)
 				} else {
@@ -1121,30 +1147,40 @@ impl Controller {
 		if room["pod_uid"] != uid {
 			return Err(fail("admission_unverified"));
 		}
-		for (used, limit) in [
-			("memory_bytes", "memory_limit"),
-			("threads", "process_limit"),
+		let busy = |resource: &str, used: u64, limit: u64| {
+			crate::refusal(
+				StatusCode::CONFLICT,
+				"queue_full".into(),
+				&format!("Scratch Space busy: {resource} {used}/{limit}"),
+			)
+		};
+		// The guard's ceiling was verified by the guest probe for this Pod UID.
+		// PID 1's own rlimit does not describe commands in the guest.
+		for (resource, ceiling) in [
+			("memory_bytes", &room["memory_limit"]),
+			("threads", &state["guard"]["guest_processes"]),
 		] {
-			let used = room[used]
+			let used = room[resource]
 				.as_u64()
 				.ok_or_else(|| fail("admission_unverified"))?;
-			let limit = room[limit]
+			let limit = ceiling
 				.as_u64()
 				.filter(|&n| n > 0)
 				.ok_or_else(|| fail("admission_unverified"))?;
 			if u128::from(used) * 5 >= u128::from(limit) * 4 {
-				return Err(fail("queue_full"));
+				return Err(busy(resource, used, limit));
 			}
 		}
 		let slots = state["command_slots"].as_u64().unwrap_or(8);
-		if self
-			.records()?
-			.iter()
-			.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
-			.count() as u64
-			>= slots && !req.background
-		{
-			return Err(fail("queue_full"));
+		if !req.background {
+			let running = self
+				.records()?
+				.iter()
+				.filter(|r| r["pod_uid"] == uid && active(r) && r["background"] == false)
+				.count() as u64;
+			if running >= slots {
+				return Err(busy("commands", running, slots));
+			}
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
@@ -1647,6 +1683,11 @@ impl Controller {
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
+					// Pool reconciliation holds the execution lock. Yield to leased Tasks
+					// while Kubernetes waits for capacity, keeping the spare for retry.
+					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
+						return Err(unavailable());
+					}
 					Some("Running") => break,
 					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}

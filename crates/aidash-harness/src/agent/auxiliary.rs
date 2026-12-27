@@ -17,7 +17,8 @@ pub(super) struct Call<'a> {
 	pub harness_contract: HarnessContract,
 	/// The Agent's choice; it is resolved against this call's own model.
 	pub prompt_cache: Option<PromptCache>,
-	pub retry_key: Option<String>,
+	pub retry_key: String,
+	pub judgment: Option<aidash_domain::goal::PendingJudgment>,
 }
 
 impl Executor<'_> {
@@ -25,13 +26,12 @@ impl Executor<'_> {
 	pub(super) async fn infer_auxiliary<T: Send>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
+		run: &mut Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
 		call: Call<'_>,
 		parse: impl FnOnce(&str) -> Option<T> + Send,
-		invalid: &str,
-	) -> Result<(T, Option<i64>)> {
+	) -> Result<(Option<T>, Option<i64>)> {
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let Call {
@@ -43,20 +43,15 @@ impl Executor<'_> {
 			harness_contract,
 			prompt_cache,
 			retry_key,
+			mut judgment,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
 		let scope = match &request.cache_scope {
 			Some(scope) => Some(scope.clone()),
 			None => self.environment.cache_scope(run).await.ok(),
 		};
-		let mut dispatch = Dispatch::new(purpose, &request)?;
-		if let Some(key) = retry_key {
-			dispatch = dispatch.with_retry_key(&key);
-		} else if config.plan_connection.is_some() {
-			// A fresh Goal judgment has no durable replay key. Only its
-			// one immediate Plan credential retry can share this identity.
-			dispatch = dispatch.with_retry_key(&Uuid::new_v4().to_string());
-		}
+		let dispatch = Dispatch::new(purpose, &request)?.with_retry_key(&retry_key);
+		let mut previous = None;
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
 		let (result, attempt, progress, reservation, checked) = loop {
@@ -81,6 +76,18 @@ impl Executor<'_> {
 					reservation.abort().await?;
 				}
 				return Err(error);
+			}
+			// Only the first physical request wins a lease- and revision-fenced
+			// checkpoint. A credential retry follows an explicit refusal.
+			if let Some(pending) = judgment.take() {
+				previous = run.context.goal_judging.pending.replace(Box::new(pending));
+				if let Err(error) = store.checkpoint_goal(run, token).await {
+					if let Some(reservation) = reservation {
+						reservation.abort().await?;
+					}
+					visibility.resume().await?;
+					return Err(error);
+				}
 			}
 			let dispatched = store
 				.record_usage_dispatch(
@@ -113,6 +120,10 @@ impl Executor<'_> {
 					reservation.abort().await?;
 				}
 				visibility.resume().await?;
+				if purpose == Purpose::GoalJudge {
+					run.context.goal_judging.pending = previous;
+					store.checkpoint_goal(run, token).await?;
+				}
 				return Err(error);
 			}
 			// Lives only from the race to its match, so its size costs nothing.
@@ -299,8 +310,11 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.resume().await?;
 		}
+		if purpose == Purpose::GoalJudge && matches!(&usage, UsageOutcome::Rejected { .. }) {
+			run.context.goal_judging.pending = previous;
+			store.checkpoint_goal(run, token).await?;
+		}
 		let response = result.map_err(Error::settled)?;
-		let output = parsed.ok_or_else(|| Error::Invalid(invalid.into()))?;
-		Ok((output, response.reported.cost.map(|cost| cost.nanocredits)))
+		Ok((parsed, response.reported.cost.map(|cost| cost.nanocredits)))
 	}
 }

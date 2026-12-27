@@ -48,6 +48,12 @@ from workload_fixture import issuer_environment, prepare_services  # noqa: E402
 ROOT = SCRIPTS_DIR.parent
 FEEDER_READY_PROMPT = "Ready to enqueue 3 items for #1732 E2E?"
 WORKER_HOLD_PROMPT = "Hold queue item open until Card stop"
+QUEUE_ITEMS = [
+    {"item_id": "item-1", "instruction": "Process item 1"},
+    {"item_id": "item-2", "instruction": "Process item 2"},
+    {"item_id": "item-3", "instruction": "Process item 3"},
+]
+WORKER_TITLES = {f"items/{item['item_id']}/worker" for item in QUEUE_ITEMS}
 TERMINAL_PHASES = {"COMPLETED", "FAILED", "CANCELLED"}
 ENTRY_SETTLED_EXECUTIONS = {"finished", "stopped"}
 
@@ -132,8 +138,9 @@ class WorkQueueStopFixture:
     def infer(self, body):
         current, history = golden_path.native_run_context(body)
         agent_id = current["identity"]["agent_id"]
-        task = current["task"]
-        description = task.get("description") or ""
+        # The host titles team Tasks with the seat ID and queue Participants
+        # with queue/item/seat. Descriptions can quote every seat in the team.
+        title = current["task"].get("title")
         tools = [event["call"]["name"] for event in history]
         calls = []
         text = ""
@@ -153,25 +160,14 @@ class WorkQueueStopFixture:
                 call("task_plan_apply", {"document": json.dumps(build_plan_stop(revision=1))})
             else:
                 text = "Task Plan applied; waiting for Work Queue items."
-        elif "Your Participant id is feeder." in description:
+        elif agent_id == "researcher" and title == "feeder":
             if "human_request" not in tools:
                 call("human_request", {"kind": "QUESTION", "prompt": FEEDER_READY_PROMPT})
             elif "queue_enqueue" not in tools:
-                call(
-                    "queue_enqueue",
-                    {
-                        "queue": "items",
-                        "final": True,
-                        "items": [
-                            {"item_id": "item-1", "instruction": "Process item 1"},
-                            {"item_id": "item-2", "instruction": "Process item 2"},
-                            {"item_id": "item-3", "instruction": "Process item 3"},
-                        ],
-                    },
-                )
+                call("queue_enqueue", {"queue": "items", "final": True, "items": QUEUE_ITEMS})
             else:
                 text = "Enqueued 3 items into queue items."
-        elif "Participant ID: worker" in description:
+        elif agent_id == "researcher" and title in WORKER_TITLES:
             if "human_request" not in tools:
                 call("human_request", {"kind": "QUESTION", "prompt": WORKER_HOLD_PROMPT})
             else:
@@ -526,7 +522,7 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
             tasks, runs = query_subnode_work_queue_rows(psql, db, subnode)
             print(
                 "observe queue="
-                + json.dumps({k: q.get(k) for k in ("total", "running", "pending", "done", "failed", "cancelled")})
+                + json.dumps({k: q.get(k) for k in ("total", "running", "pending", "completed", "failed", "cancelled")})
                 + " tasks="
                 + json.dumps(sorted((t["kind"], t["status"]) for t in tasks))
                 + " runs="

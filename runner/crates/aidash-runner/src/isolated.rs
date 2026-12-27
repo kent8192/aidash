@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::{
 	fs::{self, File},
 	io::{Read, Seek, SeekFrom, Write},
-	os::unix::fs::OpenOptionsExt,
+	os::unix::fs::{MetadataExt, OpenOptionsExt},
 	path::{Path, PathBuf},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -49,8 +49,90 @@ const ABSENT_SESSION: &str = "unknown Journal session";
 enum Pause {
 	/// The input is claimed, and its digest is not verified yet.
 	Verify,
+	/// After the background active check and immediately before acquiring the create fence.
+	BeforeCreateFence,
+	/// `begin_work` succeeded, and the durable create-intent has not been written yet.
+	CreateIntent,
+	/// The Pod is created and ready, immediately before running the profile.
+	InSandbox,
+	/// `settle_work` observed `cancel == true` and released `isolated_lock`, before retiring.
+	CancelRetire,
+	/// `cancel_document` persisted `cancel = true` and released `isolated_lock`, before retiring.
+	CancelDocumentRetire,
 	/// The worker saw no cancellation, and its outcome is not recorded yet.
 	Settle,
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_before_create_fence(operation: Uuid) {
+	tests::pause(Pause::BeforeCreateFence, operation).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_create_intent(operation: Uuid) {
+	tests::pause(Pause::CreateIntent, operation).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_in_sandbox(operation: Uuid) {
+	tests::pause(Pause::InSandbox, operation).await;
+}
+
+#[cfg(test)]
+pub(crate) fn check_test_space(path: &Path) -> std::io::Result<()> {
+	tests::space(path)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveIsolatedRecord {
+	pub(crate) path: PathBuf,
+	pub(crate) submission_id: Option<String>,
+	pub(crate) digest: String,
+}
+
+/// Exact attempt and Pod identity created by one isolated execution.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CreatedAttempt {
+	pub(crate) attempt_id: Option<Uuid>,
+	pub(crate) pod_uid: Option<String>,
+}
+
+/// Identity fence scoping isolated Pod retirement so a stale worker or cancel
+/// can never stop a replacement submission's Pod.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RetireTarget<'a> {
+	pub(crate) active: Option<&'a ActiveIsolatedRecord>,
+	pub(crate) attempt_id: Option<Uuid>,
+	pub(crate) pod_uid: Option<&'a str>,
+}
+
+/// The durable isolated job record is absent, cancelled, terminal, corrupt,
+/// or superseded by a newer submission, so creating a Pod is forbidden.
+#[derive(Debug, Clone)]
+pub(crate) struct IsolatedRecordInactive;
+
+impl std::fmt::Display for IsolatedRecordInactive {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("isolated record is no longer active")
+	}
+}
+
+impl std::error::Error for IsolatedRecordInactive {}
+
+enum ActiveRecordState {
+	Active,
+	/// Same submission is marked cancelled on disk, not yet termination-confirmed.
+	NeedsCancelSettlement,
+	/// Record is missing, corrupt, or already terminal for this submission.
+	Inactive,
+	/// A different submission now occupies `record_path` for this operation ID.
+	Superseded,
+}
+
+enum IsolatedRun {
+	Completed(Option<V>, CreatedAttempt),
+	DiskFull(crate::Failure),
+	Superseded,
 }
 fn now() -> f64 {
 	SystemTime::now()
@@ -165,6 +247,26 @@ fn acknowledge(record: &mut V) {
 		fields.remove("files");
 		fields.remove("stdout");
 	}
+}
+fn receipt_with_disk_wait(
+	record: &V,
+	wait: Option<&crate::controller::IsolatedDiskWait>,
+) -> Reply<IsolatedReceipt> {
+	let mut reply = receipt(record)?;
+	if let Some(wait) = wait {
+		match wait {
+			crate::controller::IsolatedDiskWait::BeginWork { reason } => {
+				reply.disk_wait_reason = Some(reason.clone());
+			}
+			crate::controller::IsolatedDiskWait::Settling { reason } => {
+				if reply.status == "running" {
+					reply.status = "finishing".into();
+				}
+				reply.disk_wait_reason = Some(reason.clone());
+			}
+		}
+	}
+	Ok(reply)
 }
 fn receipt(record: &V) -> Reply<IsolatedReceipt> {
 	let journal = record["profile"] == JOURNAL;
@@ -419,46 +521,57 @@ impl Controller {
 		}
 		let root = self.isolated_root();
 		mkdir(&root).map_err(unwritten)?;
-		if let Some(limit) = self.config.get("staging_bytes").and_then(V::as_u64) {
-			let mut staged = 0u64;
-			if let Ok(entries) = fs::read_dir(&root) {
-				for entry in entries.flatten() {
-					let path = entry.path();
-					if path
-						.file_name()
-						.and_then(|n| n.to_str())
-						.is_some_and(|n| n.ends_with(".input"))
-						&& let Ok(meta) = fs::metadata(&path)
-					{
-						staged = staged.saturating_add(meta.len());
-					}
-				}
-			}
-			let wanted = staged.saturating_add(incoming);
-			if wanted > limit {
-				let measured = format!("would hold {wanted} staged bytes (limit {limit})");
-				return Err(disk_full_err(&root, &measured));
+		let stat = rustix::fs::statvfs(&root).map_err(|_| unavailable())?;
+		let total = u128::from(stat.f_blocks) * u128::from(stat.f_frsize);
+		if total == 0 {
+			return Err(unavailable());
+		}
+		let used =
+			u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * u128::from(stat.f_frsize);
+		let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+		let limit_pct = u128::from(
+			self.config["disk_limit_percent"]
+				.as_u64()
+				.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
+		);
+		let wanted = used + u128::from(incoming);
+		let full = wanted * 100 > limit_pct * total || u128::from(incoming) > available;
+		let budget = self.config["staging_bytes"].as_u64();
+		if !full && budget.is_none() {
+			return Ok(());
+		}
+		let mut staged = 0_u64;
+		let mut largest = 0_u64;
+		for entry in fs::read_dir(&root).map_err(|_| unavailable())? {
+			let entry = entry.map_err(|_| unavailable())?;
+			if entry.path().extension().is_some_and(|ext| ext == "input") {
+				let size = match entry.metadata() {
+					Ok(meta) => meta.len(),
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+					Err(_) => return Err(unavailable()),
+				};
+				staged = staged.saturating_add(size);
+				largest = largest.max(size);
 			}
 		}
-		if let Ok(st) = rustix::fs::statvfs(&root) {
-			let total = u128::from(st.f_blocks) * u128::from(st.f_frsize);
-			let used = u128::from(st.f_blocks.saturating_sub(st.f_bfree)) * u128::from(st.f_frsize);
-			let limit_pct = u128::from(
-				self.config
-					.get("disk_limit_percent")
-					.and_then(V::as_u64)
-					.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
-			);
-			let wanted = used + u128::from(incoming);
-			if total > 0 && wanted * 100 > limit_pct * total {
+		let projected = staged.saturating_add(incoming);
+		if full || budget.is_some_and(|limit| projected > limit) {
+			// Keep other uploads' sizes in operator logs, out of Tenant responses.
+			let device = fs::metadata(&root).map_err(|_| unavailable())?.dev();
+			tracing::warn!(path = %root.display(), device, used = %used, total = %total,
+				available = %available, limit_pct = %limit_pct, incoming, staged, largest,
+				"document staging refused; check the journal mount and free space");
+			let measured = if let Some(limit) = budget.filter(|limit| projected > *limit) {
+				format!("would hold {projected} staged bytes (limit {limit})")
+			} else {
 				let share = wanted * 10_000 / total;
-				let measured = format!(
-					"would be {}.{:02}% used (limit {limit_pct}%)",
+				format!(
+					"would be {}.{:02}% used (limit {limit_pct}%) after adding {incoming} bytes, {available} bytes available. Check the journal mount and free space",
 					share / 100,
 					share % 100
-				);
-				return Err(disk_full_err(&root, &measured));
-			}
+				)
+			};
+			return Err(disk_full_err(&root, &measured));
 		}
 		Ok(())
 	}
@@ -497,6 +610,12 @@ impl Controller {
 				.await
 				.map_err(|_| anyhow::anyhow!("isolated Pod stop unconfirmed"))?;
 		}
+		anyhow::ensure!(
+			!self
+				.isolated_stop_pending(None)
+				.map_err(|_| anyhow::anyhow!("allocation index unavailable"))?,
+			"isolated Pod missing without stop proof"
+		);
 		let root = self.isolated_root();
 		if root.try_exists()? {
 			for entry in fs::read_dir(&root)? {
@@ -509,18 +628,35 @@ impl Controller {
 				{
 					continue;
 				}
+				let operation = {
+					let _lock = self.isolated_lock.lock().await;
+					if !path.try_exists()? {
+						continue;
+					}
+					let record = read(&path)?;
+					if !matches!(
+						record["status"].as_str(),
+						Some("verifying" | "running" | "cancelling")
+					) {
+						continue;
+					}
+					record["operation_id"]
+						.as_str()
+						.and_then(|s| Uuid::parse_str(s).ok())
+				};
+				let retired = match operation {
+					Some(op) => self.retire_isolated(op).await.is_ok(),
+					None => true,
+				};
+				let _lock = self.isolated_lock.lock().await;
+				if !path.try_exists()? {
+					continue;
+				}
 				let mut record = read(&path)?;
 				if matches!(
 					record["status"].as_str(),
 					Some("verifying" | "running" | "cancelling")
 				) {
-					let operation = record["operation_id"]
-						.as_str()
-						.and_then(|s| Uuid::parse_str(s).ok());
-					let retired = match operation {
-						Some(op) => self.retire_isolated(op).await.is_ok(),
-						None => true,
-					};
 					if !retired {
 						record["termination_confirmed"] = json!(false);
 					} else {
@@ -555,16 +691,32 @@ impl Controller {
 			.is_ok_and(|record| record["cancel"] == true)
 		})
 	}
-	/// Stop the writer of an operation and delete its Pod.
+	/// Stop the writer of an operation and delete its Pod (unscoped startup cleanup).
 	pub(crate) async fn retire_isolated(&self, operation: Uuid) -> Reply<()> {
+		self.retire_isolated_for(operation, RetireTarget::default())
+			.await
+	}
+	/// Stop the writer of an operation only after validating submission, attempt,
+	/// and Pod UID identity under the same starting fence used to authorize creation.
+	pub(crate) async fn retire_isolated_for(
+		&self,
+		operation: Uuid,
+		target: RetireTarget<'_>,
+	) -> Reply<()> {
 		let name = format!("operation-{operation}");
-		let found = {
-			let starting = self.isolated_start(operation)?;
-			let _starting = starting.lock().await;
-			self.kube.get(&name).await.map_err(|_| unavailable())?
-		};
+		let starting = self.isolated_start(operation)?;
+		let _starting = starting.lock().await;
+		if let Some(active) = target.active {
+			let _guard = self.isolated_lock.lock().await;
+			self.read_active_for_settlement(active)?;
+		}
+		let found = self.kube.get(&name).await.map_err(|_| unavailable())?;
 		let Some(pod) = found else {
-			return Ok(());
+			return if self.isolated_stop_pending(Some(operation))? {
+				Err(unavailable())
+			} else {
+				Ok(())
+			};
 		};
 		let instance = self.index()?.instance.to_string();
 		let owner = pod
@@ -575,7 +727,39 @@ impl Controller {
 		if owner != Some(&instance) {
 			return Err(unavailable());
 		}
-		self.stop_isolated_pod(&pod).await
+		if let Some(want_uid) = target.pod_uid
+			&& pod.metadata.uid.as_deref() != Some(want_uid)
+		{
+			return Err(unavailable());
+		}
+		if let Some(want_attempt) = target.attempt_id {
+			let want_attempt = want_attempt.to_string();
+			let pod_attempt = pod
+				.metadata
+				.annotations
+				.as_ref()
+				.and_then(|notes| notes.get("aidash/attempt"))
+				.map(String::as_str);
+			if pod_attempt != Some(want_attempt.as_str()) {
+				return Err(unavailable());
+			}
+		}
+		if let Some(active) = target.active {
+			let pod_sub = pod
+				.metadata
+				.annotations
+				.as_ref()
+				.and_then(|notes| notes.get("aidash/submission"))
+				.map(String::as_str);
+			if pod_sub != active.submission_id.as_deref() {
+				return Err(unavailable());
+			}
+		}
+		self.stop_isolated_pod(&pod).await?;
+		if self.isolated_stop_pending(Some(operation))? {
+			return Err(unavailable());
+		}
+		Ok(())
 	}
 	/// Only the node guard, or the loss of the whole Node, proves that a started
 	/// container stopped. Without that proof the Pod stays, and a later stop asks
@@ -584,19 +768,22 @@ impl Controller {
 		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
 		let area = name.strip_prefix("operation-").ok_or_else(unavailable)?;
 		let uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
-		// Until Kubernetes reports a container ID, no writer has started.
-		let container = pod
+		// Both containers share the sandbox. When only the staging container
+		// started, bind the termination proof to it instead.
+		let statuses = pod
 			.status
 			.as_ref()
-			.and_then(|s| s.container_statuses.as_ref())
-			.and_then(|l| l.iter().find(|c| c.name == "execution"))
-			.and_then(|c| c.container_id.as_deref())
-			.filter(|id| !id.is_empty());
+			.and_then(|s| s.container_statuses.as_ref());
+		let container = ["execution", "stage"].into_iter().find_map(|name| {
+			let status = statuses?.iter().find(|c| c.name == name)?;
+			let id = status.container_id.as_deref().filter(|id| !id.is_empty())?;
+			Some((name, id))
+		});
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
 		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
 		let gone = crate::allocation::node_lost(&json!(pod));
-		if let Some(container) = container
+		if let Some((role, container)) = container
 			&& !proven
 			&& !gone
 		{
@@ -613,7 +800,7 @@ impl Controller {
 				.spec
 				.iter()
 				.flat_map(|s| &s.containers)
-				.find(|c| c.name == "execution")
+				.find(|c| c.name == role)
 				.and_then(|c| c.image.as_deref())
 				.or(self.config["image"].as_str());
 			let term = json!({
@@ -623,6 +810,7 @@ impl Controller {
 				"epoch": 1,
 				"image": image,
 				"container_id": container,
+				"container_name": role,
 			});
 			if self.guard_call(&guard, &term).await?["termination_confirmed"] != true {
 				return Err(unavailable());
@@ -640,19 +828,6 @@ impl Controller {
 			.await
 			.map_or(1, |v| v.len());
 		(active.max(live), last)
-	}
-	/// The record of a job this Runner runs. A cancelled one-shot job may have been
-	/// acknowledged meanwhile, and what its worker still wrote goes with it.
-	/// Runs under `isolated_lock`.
-	fn unreleased(&self, operation: Uuid, path: &Path) -> Reply<V> {
-		let record = recorded(path, "the isolated operation was released");
-		if record
-			.as_ref()
-			.is_err_and(|e| *e.code() == ExecutionPodErrorCode::OperationNotFound)
-		{
-			self.drop_isolated_files(operation);
-		}
-		record
 	}
 	/// Stage a chunk. The last one runs the work and answers its receipt.
 	async fn submit_isolated(&self, submission: Submission) -> Reply<IsolatedReceipt> {
@@ -699,7 +874,7 @@ impl Controller {
 		};
 		let input_path = self.isolated_input_path(op);
 
-		{
+		let submission_id = {
 			let session_lock = match sid {
 				Some(session_id) => Some(self.session_lock(format!("journal-{session_id}"))?),
 				None => None,
@@ -753,6 +928,7 @@ impl Controller {
 				let initial = json!({
 					"profile": profile,
 					"operation_id": op.to_string(),
+					"submission_id": Uuid::new_v4().to_string(),
 					"pod_name": format!("operation-{op}"),
 					"session_id": sid.map(|s| s.to_string()),
 					"usage_tenant": usage_tenant,
@@ -776,6 +952,19 @@ impl Controller {
 			};
 
 			let mut needs_verify = false;
+			if chunk.is_some()
+				&& let Some(wait) = self.disk_wait_for(op, &record)
+			{
+				let reason = match wait {
+					crate::controller::IsolatedDiskWait::BeginWork { reason }
+					| crate::controller::IsolatedDiskWait::Settling { reason } => reason,
+				};
+				return Err(refusal(
+					StatusCode::INSUFFICIENT_STORAGE,
+					ExecutionPodErrorCode::RunnerDiskFull,
+					&reason,
+				));
+			}
 			if record["status"] == "awaiting_files"
 				&& let Some((offset, data)) = chunk
 			{
@@ -798,9 +987,11 @@ impl Controller {
 				}
 			}
 			if !needs_verify {
-				return receipt(&record);
+				let wait = self.disk_wait_for(op, &record);
+				return receipt_with_disk_wait(&record, wait.as_ref());
 			}
-		}
+			record["submission_id"].as_str().map(str::to_owned)
+		};
 
 		#[cfg(test)]
 		tests::pause(Pause::Verify, op).await;
@@ -812,25 +1003,316 @@ impl Controller {
 		.await
 		.map_err(|_| unavailable())?;
 
-		let refused = loop {
-			match self.begin_work(op, &record_path, &verified).await {
-				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-					sleep(SPACE_RETRY).await;
-				}
-				begun => break begun?,
+		let active = ActiveIsolatedRecord {
+			path: record_path.clone(),
+			submission_id,
+			digest: digest.clone(),
+		};
+		let origin = Origin {
+			tenant: usage_tenant,
+			digest,
+		};
+		let refused = match self.begin_work(op, &active, &verified).await {
+			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+				self.set_disk_wait(
+					op,
+					active.submission_id.as_deref(),
+					crate::controller::IsolatedDiskWait::BeginWork {
+						reason: full.message().to_owned(),
+					},
+				);
+				let controller = self.clone();
+				let bg_active = active.clone();
+				tokio::spawn(async move {
+					loop {
+						sleep(SPACE_RETRY).await;
+						match controller.begin_work(op, &bg_active, &verified).await {
+							Err(still_full)
+								if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull =>
+							{
+								controller.set_disk_wait(
+									op,
+									bg_active.submission_id.as_deref(),
+									crate::controller::IsolatedDiskWait::BeginWork {
+										reason: still_full.message().to_owned(),
+									},
+								);
+							}
+							Ok(Some(_)) | Err(_) => {
+								controller.clear_disk_wait(op, bg_active.submission_id.as_deref());
+								return;
+							}
+							Ok(None) => {
+								controller.clear_disk_wait(op, bg_active.submission_id.as_deref());
+								break;
+							}
+						}
+					}
+					controller
+						.run_and_settle_in_background(op, sid, bg_active, work, origin)
+						.await;
+				});
+				return Err(full);
 			}
+			begun => begun?,
 		};
 		if let Some(receipt) = refused {
 			return Ok(receipt);
 		}
 
-		let origin = Origin {
-			tenant: usage_tenant,
-			digest,
+		let (outcome, attempt) = match self
+			.run_isolated_ephemeral(op, work.clone(), origin.clone(), &active)
+			.await
+		{
+			IsolatedRun::DiskFull(full) => {
+				self.set_disk_wait(
+					op,
+					active.submission_id.as_deref(),
+					crate::controller::IsolatedDiskWait::BeginWork {
+						reason: full.message().to_owned(),
+					},
+				);
+				let controller = self.clone();
+				let bg_active = active.clone();
+				tokio::spawn(async move {
+					sleep(SPACE_RETRY).await;
+					controller
+						.run_and_settle_in_background(op, sid, bg_active, work, origin)
+						.await;
+				});
+				return Err(full);
+			}
+			IsolatedRun::Superseded => match self.active_record_state(&active).await {
+				ActiveRecordState::NeedsCancelSettlement => (None, CreatedAttempt::default()),
+				ActiveRecordState::Superseded => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					return Err(conflict("the isolated operation was superseded"));
+				}
+				ActiveRecordState::Inactive | ActiveRecordState::Active => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					let _guard = self.isolated_lock.lock().await;
+					let record = self.read_active_for_settlement(&active)?;
+					return receipt(&record);
+				}
+			},
+			IsolatedRun::Completed(outcome, attempt) => (outcome, attempt),
 		};
-		let outcome = match self.ephemeral(op, work, Some(origin)).await {
-			Ok(value) => Some(value),
+		match self
+			.settle_work(op, sid, &active, &attempt, outcome.as_ref())
+			.await
+		{
+			Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+				self.set_disk_wait(
+					op,
+					active.submission_id.as_deref(),
+					crate::controller::IsolatedDiskWait::Settling {
+						reason: full.message().to_owned(),
+					},
+				);
+				let controller = self.clone();
+				let bg_active = active.clone();
+				tokio::spawn(async move {
+					sleep(SPACE_RETRY).await;
+					controller
+						.settle_in_background(op, sid, &bg_active, &attempt, outcome.as_ref())
+						.await;
+				});
+				Err(full)
+			}
+			settled => settled,
+		}
+	}
+	fn set_disk_wait(
+		&self,
+		op: Uuid,
+		submission_id: Option<&str>,
+		wait: crate::controller::IsolatedDiskWait,
+	) {
+		let mut map = self.isolated_disk_wait.lock().unwrap();
+		if let Some(existing) = map.get(&op)
+			&& existing.submission_id.as_deref() != submission_id
+		{
+			return;
+		}
+		map.insert(
+			op,
+			crate::controller::ScopedDiskWait {
+				submission_id: submission_id.map(str::to_owned),
+				wait,
+			},
+		);
+	}
+	fn clear_disk_wait(&self, op: Uuid, submission_id: Option<&str>) {
+		let mut map = self.isolated_disk_wait.lock().unwrap();
+		if map
+			.get(&op)
+			.is_some_and(|entry| entry.submission_id.as_deref() == submission_id)
+		{
+			map.remove(&op);
+		}
+	}
+	fn disk_wait_for(&self, op: Uuid, record: &V) -> Option<crate::controller::IsolatedDiskWait> {
+		let map = self.isolated_disk_wait.lock().unwrap();
+		let entry = map.get(&op)?;
+		if entry.submission_id.as_deref() == record["submission_id"].as_str() {
+			Some(entry.wait.clone())
+		} else {
+			None
+		}
+	}
+	fn matches_active(record: &V, active: &ActiveIsolatedRecord) -> bool {
+		record["digest"].as_str() == Some(active.digest.as_str())
+			&& record["submission_id"].as_str() == active.submission_id.as_deref()
+	}
+	fn read_active_for_settlement(&self, active: &ActiveIsolatedRecord) -> Reply<V> {
+		let record = recorded(&active.path, ABSENT_JOB)?;
+		if !Self::matches_active(&record, active) {
+			return Err(conflict("the isolated operation was superseded"));
+		}
+		Ok(record)
+	}
+	async fn active_record_state(&self, active: &ActiveIsolatedRecord) -> ActiveRecordState {
+		let _guard = self.isolated_lock.lock().await;
+		let Ok(record) = read(&active.path) else {
+			return ActiveRecordState::Inactive;
+		};
+		if !Self::matches_active(&record, active) {
+			return ActiveRecordState::Superseded;
+		}
+		if record["acknowledged"] == true {
+			return ActiveRecordState::Inactive;
+		}
+		if record["cancel"] == true {
+			if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+				return ActiveRecordState::Inactive;
+			}
+			return ActiveRecordState::NeedsCancelSettlement;
+		}
+		if record["status"] == "running" {
+			ActiveRecordState::Active
+		} else {
+			ActiveRecordState::Inactive
+		}
+	}
+	pub(crate) async fn isolated_record_still_active(&self, active: &ActiveIsolatedRecord) -> bool {
+		matches!(
+			self.active_record_state(active).await,
+			ActiveRecordState::Active
+		)
+	}
+	async fn settle_in_background(
+		&self,
+		op: Uuid,
+		sid: Option<Uuid>,
+		active: &ActiveIsolatedRecord,
+		attempt: &CreatedAttempt,
+		outcome: Option<&V>,
+	) {
+		loop {
+			match self.settle_work(op, sid, active, attempt, outcome).await {
+				Err(still_full) if *still_full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+					self.set_disk_wait(
+						op,
+						active.submission_id.as_deref(),
+						crate::controller::IsolatedDiskWait::Settling {
+							reason: still_full.message().to_owned(),
+						},
+					);
+					sleep(SPACE_RETRY).await;
+				}
+				_ => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					break;
+				}
+			}
+		}
+	}
+	async fn run_and_settle_in_background(
+		&self,
+		op: Uuid,
+		sid: Option<Uuid>,
+		active: ActiveIsolatedRecord,
+		work: Profile,
+		origin: Origin,
+	) {
+		let (outcome, attempt) = loop {
+			match self.active_record_state(&active).await {
+				ActiveRecordState::Inactive | ActiveRecordState::Superseded => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					return;
+				}
+				ActiveRecordState::NeedsCancelSettlement => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					break (None, CreatedAttempt::default());
+				}
+				ActiveRecordState::Active => {}
+			}
+			match self
+				.run_isolated_ephemeral(op, work.clone(), origin.clone(), &active)
+				.await
+			{
+				IsolatedRun::DiskFull(still_full) => {
+					if matches!(
+						self.active_record_state(&active).await,
+						ActiveRecordState::Active | ActiveRecordState::NeedsCancelSettlement
+					) {
+						self.set_disk_wait(
+							op,
+							active.submission_id.as_deref(),
+							crate::controller::IsolatedDiskWait::BeginWork {
+								reason: still_full.message().to_owned(),
+							},
+						);
+					}
+					sleep(SPACE_RETRY).await;
+				}
+				IsolatedRun::Superseded => match self.active_record_state(&active).await {
+					ActiveRecordState::NeedsCancelSettlement => {
+						self.clear_disk_wait(op, active.submission_id.as_deref());
+						break (None, CreatedAttempt::default());
+					}
+					ActiveRecordState::Inactive
+					| ActiveRecordState::Superseded
+					| ActiveRecordState::Active => {
+						self.clear_disk_wait(op, active.submission_id.as_deref());
+						return;
+					}
+				},
+				IsolatedRun::Completed(outcome, attempt) => {
+					self.clear_disk_wait(op, active.submission_id.as_deref());
+					break (outcome, attempt);
+				}
+			}
+		};
+		self.settle_in_background(op, sid, &active, &attempt, outcome.as_ref())
+			.await;
+	}
+	async fn run_isolated_ephemeral(
+		&self,
+		op: Uuid,
+		work: Profile,
+		origin: Origin,
+		active: &ActiveIsolatedRecord,
+	) -> IsolatedRun {
+		let mut attempt = CreatedAttempt::default();
+		match self
+			.ephemeral(op, work, Some(origin), Some(active), Some(&mut attempt))
+			.await
+		{
+			Ok(value) => IsolatedRun::Completed(Some(value), attempt),
 			Err(failure) => {
+				if failure.downcast_ref::<IsolatedRecordInactive>().is_some() {
+					return IsolatedRun::Superseded;
+				}
+				if let Some(full) =
+					failure.downcast_ref::<crate::allocation::CreateIntentDiskFull>()
+				{
+					return IsolatedRun::DiskFull(refusal(
+						StatusCode::INSUFFICIENT_STORAGE,
+						ExecutionPodErrorCode::RunnerDiskFull,
+						&full.0,
+					));
+				}
 				let error = match failure.downcast_ref::<DocumentFailure>() {
 					Some(cause) => json!({"code": cause.code, "message": cause.message}),
 					None => json!({
@@ -838,31 +1320,45 @@ impl Controller {
 						"message": "The isolated sandbox did not complete the operation",
 					}),
 				};
-				let retired = self.retire_isolated(op).await.is_ok();
+				let retired = match self
+					.retire_isolated_for(
+						op,
+						RetireTarget {
+							active: Some(active),
+							attempt_id: attempt.attempt_id,
+							pod_uid: attempt.pod_uid.as_deref(),
+						},
+					)
+					.await
+				{
+					Ok(()) => true,
+					Err(err)
+						if matches!(
+							err.code(),
+							ExecutionPodErrorCode::OperationConflict
+								| ExecutionPodErrorCode::OperationNotFound
+						) =>
+					{
+						return IsolatedRun::Superseded;
+					}
+					Err(_) => false,
+				};
 				if retired {
-					Some(json!({
-						"status": "failed",
-						"stdout": "",
-						"truncated": false,
-						"writer_frozen": false,
-						"termination_confirmed": true,
-						"files": [],
-						"error": error,
-					}))
+					IsolatedRun::Completed(
+						Some(json!({
+							"status": "failed",
+							"stdout": "",
+							"truncated": false,
+							"writer_frozen": false,
+							"termination_confirmed": true,
+							"files": [],
+							"error": error,
+						})),
+						attempt,
+					)
 				} else {
-					None
+					IsolatedRun::Completed(None, attempt)
 				}
-			}
-		};
-		loop {
-			match self
-				.settle_work(op, sid, &record_path, outcome.as_ref())
-				.await
-			{
-				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
-					sleep(SPACE_RETRY).await;
-				}
-				settled => return settled,
 			}
 		}
 	}
@@ -871,11 +1367,17 @@ impl Controller {
 	async fn begin_work(
 		&self,
 		op: Uuid,
-		record_path: &Path,
+		active: &ActiveIsolatedRecord,
 		verified: &Reply<()>,
 	) -> Reply<Option<IsolatedReceipt>> {
+		let record_path = &active.path;
 		let _guard = self.isolated_lock.lock().await;
 		let mut record = read(record_path).map_err(|_| unavailable())?;
+		if record["digest"].as_str() != Some(active.digest.as_str())
+			|| record["submission_id"].as_str() != active.submission_id.as_deref()
+		{
+			return Err(conflict("the isolated operation was superseded"));
+		}
 		if record["cancel"] == true {
 			if record["status"] == "cancelled" && record["termination_confirmed"] == true {
 				return receipt(&record).map(Some);
@@ -904,22 +1406,50 @@ impl Controller {
 		&self,
 		op: Uuid,
 		sid: Option<Uuid>,
-		record_path: &Path,
+		active: &ActiveIsolatedRecord,
+		attempt: &CreatedAttempt,
 		outcome: Option<&V>,
 	) -> Reply<IsolatedReceipt> {
+		let record_path = &active.path;
 		let cancelled_in_flight = {
 			let _guard = self.isolated_lock.lock().await;
-			self.unreleased(op, record_path)?["cancel"] == true
+			self.read_active_for_settlement(active)?["cancel"] == true
 		};
+		#[cfg(test)]
+		if cancelled_in_flight {
+			tests::pause(Pause::CancelRetire, op).await;
+		}
 		let cancel_retired = if cancelled_in_flight {
-			self.retire_isolated(op).await.is_ok()
+			match self
+				.retire_isolated_for(
+					op,
+					RetireTarget {
+						active: Some(active),
+						attempt_id: attempt.attempt_id,
+						pod_uid: attempt.pod_uid.as_deref(),
+					},
+				)
+				.await
+			{
+				Ok(()) => true,
+				Err(err)
+					if matches!(
+						err.code(),
+						ExecutionPodErrorCode::OperationConflict
+							| ExecutionPodErrorCode::OperationNotFound
+					) =>
+				{
+					return Err(err);
+				}
+				Err(_) => false,
+			}
 		} else {
 			false
 		};
 		#[cfg(test)]
 		tests::pause(Pause::Settle, op).await;
 		let _guard = self.isolated_lock.lock().await;
-		let mut current = self.unreleased(op, record_path)?;
+		let mut current = self.read_active_for_settlement(active)?;
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
 		// Preserve an already confirmed terminal cancellation unchanged, and
@@ -1077,7 +1607,7 @@ impl IsolatedControl for Controller {
 		let root = self.isolated_root();
 		let lock = self.session_lock(format!("journal-{session}"))?;
 		let path = root.join(format!("session-{session}.json"));
-		let active_op = {
+		let active_query = {
 			let _session_guard = lock.lock().await;
 			let _isolated_guard = self.isolated_lock.lock().await;
 			let mut binding = recorded(&path, ABSENT_SESSION)?;
@@ -1096,35 +1626,63 @@ impl IsolatedControl for Controller {
 			if let Some(op) = active_op {
 				let qpath = root.join(format!("query-{op}.json"));
 				if let Ok(mut q) = read(&qpath) {
+					let active = ActiveIsolatedRecord {
+						path: qpath.clone(),
+						submission_id: q["submission_id"].as_str().map(str::to_owned),
+						digest: q["digest"].as_str().unwrap_or_default().to_owned(),
+					};
 					request_cancel(&mut q);
 					persist(&qpath, &q)?;
+					Some((op, active))
+				} else {
+					None
 				}
+			} else {
+				None
 			}
-			active_op
 		};
 		// Retire outside session_lock and isolated_lock so in-flight
 		// queries or other stops cannot deadlock or block for 600s.
-		if let Some(op) = active_op
-			&& self.retire_isolated(op).await.is_err()
-		{
-			return Ok(JournalStopped {
-				termination_confirmed: false,
-			});
+		if let Some((op, ref active)) = active_query {
+			match self
+				.retire_isolated_for(
+					op,
+					RetireTarget {
+						active: Some(active),
+						attempt_id: None,
+						pod_uid: None,
+					},
+				)
+				.await
+			{
+				Ok(()) => {}
+				Err(err)
+					if matches!(
+						err.code(),
+						ExecutionPodErrorCode::OperationConflict
+							| ExecutionPodErrorCode::OperationNotFound
+					) => {}
+				Err(_) => {
+					return Ok(JournalStopped {
+						termination_confirmed: false,
+					});
+				}
+			}
 		}
 		let _session_guard = lock.lock().await;
 		let _isolated_guard = self.isolated_lock.lock().await;
-		if let Some(op) = active_op {
-			let qpath = root.join(format!("query-{op}.json"));
-			if let Ok(mut q) = read(&qpath) {
-				q["termination_confirmed"] = json!(true);
-				if q["status"] == "cancelling" {
-					q["status"] = json!("cancelled");
-				}
-				q["acknowledged"] = json!(true);
-				q["completed_at"] = json!(now());
-				persist(&qpath, &q)?;
-				self.drop_isolated_files(op);
+		if let Some((op, ref active)) = active_query
+			&& let Ok(mut q) = read(&active.path)
+			&& Self::matches_active(&q, active)
+		{
+			q["termination_confirmed"] = json!(true);
+			if q["status"] == "cancelling" {
+				q["status"] = json!("cancelled");
 			}
+			q["acknowledged"] = json!(true);
+			q["completed_at"] = json!(now());
+			persist(&active.path, &q)?;
+			self.drop_isolated_files(op);
 		}
 		let mut binding = read(&path).map_err(|_| unavailable())?;
 		binding["termination_confirmed"] = json!(true);
@@ -1168,7 +1726,9 @@ impl IsolatedControl for Controller {
 
 	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
 		let _guard = self.isolated_lock.lock().await;
-		receipt(&recorded(&self.document_path(operation)?, ABSENT_JOB)?)
+		let record = recorded(&self.document_path(operation)?, ABSENT_JOB)?;
+		let wait = self.disk_wait_for(operation, &record);
+		receipt_with_disk_wait(&record, wait.as_ref())
 	}
 
 	async fn cancel_document(
@@ -1192,7 +1752,7 @@ impl IsolatedControl for Controller {
 			None => None,
 		};
 		let path = self.document_path(op)?;
-		{
+		let active = {
 			let _guard = self.isolated_lock.lock().await;
 			let current_instance = self.index()?.instance;
 			if !path.try_exists().map_err(|_| unavailable())? {
@@ -1232,16 +1792,38 @@ impl IsolatedControl for Controller {
 			if record["status"] == "cancelled" && record["termination_confirmed"] == true {
 				return receipt(&record);
 			}
+			let active = ActiveIsolatedRecord {
+				path: path.clone(),
+				submission_id: record["submission_id"].as_str().map(str::to_owned),
+				digest: record["digest"].as_str().unwrap_or_default().to_owned(),
+			};
 			request_cancel(&mut record);
 			persist(&path, &record)?;
-		}
-		// Retire outside isolated_lock so in-flight workers cannot deadlock.
-		self.retire_isolated(op).await?;
+			active
+		};
+		#[cfg(test)]
+		tests::pause(Pause::CancelDocumentRetire, op).await;
+		// Retire outside isolated_lock so in-flight workers cannot deadlock,
+		// scoped to the exact submission identity captured above.
+		self.retire_isolated_for(
+			op,
+			RetireTarget {
+				active: Some(&active),
+				attempt_id: None,
+				pod_uid: None,
+			},
+		)
+		.await?;
 		let _guard = self.isolated_lock.lock().await;
-		let mut record = read(&path).map_err(|_| unavailable())?;
+		let mut record = self.read_active_for_settlement(&active)?;
+		if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+			self.clear_disk_wait(op, active.submission_id.as_deref());
+			return receipt(&record);
+		}
 		self.drop_isolated_files(op);
 		settle(&mut record, "cancelled", V::Null);
 		persist(&path, &record)?;
+		self.clear_disk_wait(op, active.submission_id.as_deref());
 		receipt(&record)
 	}
 
@@ -1257,6 +1839,7 @@ impl IsolatedControl for Controller {
 		{
 			return Err(mismatch());
 		}
+		let submission_id = record["submission_id"].as_str().map(str::to_owned);
 		self.drop_isolated_files(op);
 		if record["release_on_ack"] == true {
 			let _ = fs::remove_file(&path);
@@ -1264,6 +1847,7 @@ impl IsolatedControl for Controller {
 			acknowledge(&mut record);
 			persist(&path, &record)?;
 		}
+		self.clear_disk_wait(op, submission_id.as_deref());
 		Ok(IsolatedAcknowledged { acknowledged: true })
 	}
 

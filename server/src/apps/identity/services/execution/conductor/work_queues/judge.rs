@@ -3,12 +3,13 @@ pub(crate) mod command;
 #[path = "judge/correction.rs"]
 mod correction;
 #[path = "judge/evidence.rs"]
-mod evidence;
+pub(super) mod evidence;
 pub(crate) use evidence::independent_page_origins;
 #[path = "judge/packet.rs"]
 mod packet;
 #[path = "judge/storage.rs"]
-mod storage;
+pub(in super::super) mod storage;
+pub(super) use storage::run_revoked;
 
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{
@@ -1603,17 +1604,26 @@ async fn drive_settlement_with_provider(
 	provider: &(impl Fn(&PreparedJudgeCall) -> Result<JudgeProvider> + Sync),
 ) -> Result<()> {
 	crate::database::provider_io::require_no_transaction("work queue settlement");
+	if let Some(error) = deferred.take_if(|_| !outside.is_usable()) {
+		return Err(error);
+	}
+	outside
+		.require_disposed("Work Queue settlement")
+		.map_err(crate::database::limits::refused_after_unconfirmed)?;
 	let creator_run_id = match active_subnode_creator(outside, f, scope, root_thread_id).await {
 		Ok(Some(id)) => id,
 		Ok(None) => return deferred.map_or(Ok(()), Err),
 		Err(error) => {
-			defer_error(&mut deferred, error);
+			defer_error(outside, &mut deferred, error)?;
 			return deferred.map_or(Ok(()), Err);
 		}
 	};
 	let mut pass = SettlementPass::default();
 	let mut wake_failed = deferred.is_some();
 	for _ in 0..MAX_SETTLE_PASSES {
+		outside
+			.require_disposed("Work Queue settlement")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		let advanced = super::during_pass(
 			nonblocking_lock,
 			Box::pin(advance_under_lock_inner(
@@ -1635,7 +1645,7 @@ async fn drive_settlement_with_provider(
 		pass.visited.append(&mut pass.selected);
 		match advanced {
 			Err(error) => {
-				defer_error(&mut deferred, error);
+				defer_error(outside, &mut deferred, error)?;
 				if !selected {
 					break;
 				}
@@ -1654,6 +1664,7 @@ async fn drive_settlement_with_provider(
 				))
 				.await;
 				let plan = match collected {
+					Err(error) if !outside.is_usable() => return Err(error),
 					// Nothing is decided and nothing is written. The item stays
 					// ready, with its lease and paid receipt if it has them, and
 					// a later evaluation reads the settled files.
@@ -1679,7 +1690,7 @@ async fn drive_settlement_with_provider(
 							},
 						)),
 						Err(cause) => {
-							defer_error(&mut deferred, cause);
+							defer_error(outside, &mut deferred, cause)?;
 							continue;
 						}
 					},
@@ -1839,6 +1850,7 @@ async fn drive_settlement_with_provider(
 							.await
 						};
 						let (outcome, snapshot) = match collected {
+							Err(error) if !outside.is_usable() => return Err(error),
 							Err(error) => (unavailable(error), None),
 							Ok(snapshot) => {
 								let outcome = match snapshot.refusal() {
@@ -1860,6 +1872,9 @@ async fn drive_settlement_with_provider(
 							}
 						};
 						match outcome {
+							// Leave the dispatch fence intact for recovery by a new owner.
+							// This owner cannot probe the handoff or release a lease.
+							Err(error) if !outside.is_usable() => Err(error),
 							Ok(Decision::Changed) => {
 								// If `prepare_judge_call` stopped before committing a dispatch
 								// fence, release the unused reservation via `PreDispatchProof`.
@@ -1892,8 +1907,14 @@ async fn drive_settlement_with_provider(
 									.atomic_with(outside, scope, async |tx| {
 										candidate.card_judge_request_exists(tx).await
 									})
-									.await
-									.unwrap_or(false);
+									.await;
+								let handed_off = match handed_off {
+									Ok(exists) => exists,
+									Err(probe_error) => {
+										outside.continue_after(probe_error)?;
+										false
+									}
+								};
 								if !handed_off {
 									// Never releases if `Dispatch::Started` or receipt exists.
 									release_unpaid_judge_lease(
@@ -1914,6 +1935,9 @@ async fn drive_settlement_with_provider(
 				.await;
 				match step_result {
 					Ok(path) => {
+						outside
+							.require_disposed("Work Queue settlement")
+							.map_err(crate::database::limits::refused_after_unconfirmed)?;
 						if path.into_inner() {
 							pass.wake = true;
 							if !nonblocking_lock {
@@ -1923,7 +1947,10 @@ async fn drive_settlement_with_provider(
 									scope,
 									root_thread_id,
 								))
-								.await;
+								.await?;
+								outside
+									.require_disposed("Work Queue settlement")
+									.map_err(crate::database::limits::refused_after_unconfirmed)?;
 							} else {
 								crate::apps::execution::repositories::settle::start(
 									f.clone(),
@@ -1934,7 +1961,7 @@ async fn drive_settlement_with_provider(
 						}
 					}
 					Err(error) => {
-						defer_error(&mut deferred, error);
+						defer_error(outside, &mut deferred, error)?;
 						continue;
 					}
 				}
@@ -1942,9 +1969,11 @@ async fn drive_settlement_with_provider(
 		}
 		// All effects, notices and pending work have committed. The prompt
 		// wake is optional. Periodic evaluation rediscovers the same rows.
-		if pass.wake
-			&& !wake_failed
-			&& let Err(error) = super::during_pass(
+		if pass.wake && !wake_failed {
+			outside
+				.require_disposed("Work Queue settlement wake")
+				.map_err(crate::database::limits::refused_after_unconfirmed)?;
+			if let Err(error) = super::during_pass(
 				nonblocking_lock,
 				Box::pin(super::continue_pending(
 					outside,
@@ -1955,9 +1984,10 @@ async fn drive_settlement_with_provider(
 				)),
 			)
 			.await
-		{
-			defer_error(&mut deferred, error);
-			wake_failed = true;
+			{
+				defer_error(outside, &mut deferred, error)?;
+				wake_failed = true;
+			}
 		}
 	}
 	deferred.map_or(Ok(()), Err)
@@ -2015,7 +2045,15 @@ fn needs_owner(error: &Error) -> bool {
 	error.is_database() || batch::requires_rollback(error)
 }
 
-fn defer_error(deferred: &mut Option<Error>, error: Error) {
+fn defer_error(
+	outside: &aidash_application::OutsideTx,
+	deferred: &mut Option<Error>,
+	error: Error,
+) -> Result<()> {
+	// Siblings can proceed only after the previous transaction was disposed.
+	if !outside.is_usable() {
+		return Err(error);
+	}
 	// A business error from another item must not hide a retryable SQLSTATE.
 	if deferred.as_ref().is_none_or(|previous| {
 		(!is_transient(previous) && is_transient(&error))
@@ -2023,6 +2061,7 @@ fn defer_error(deferred: &mut Option<Error>, error: Error) {
 	}) {
 		*deferred = Some(error);
 	}
+	Ok(())
 }
 
 /// The caller owns retries. A genuine provider failure becomes one durable
@@ -2477,7 +2516,7 @@ async fn mirror_dispatch_authorized(
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
-) {
+) -> Result<()> {
 	let root_locked = AtomicBool::new(false);
 	let result = leased_settlement::settle!("judge_authorize_mirror", SETTLE_POLICY, |deadline| {
 		let root_locked = &root_locked;
@@ -2552,7 +2591,11 @@ async fn mirror_dispatch_authorized(
 			%error,
 			"dispatch authorization already fenced in receipts; Journal mirror deferred"
 		);
+		// The Journal write is optional, but confirmation that the owner
+		// can leave the transaction before dispatching inference is mandatory.
+		outside.continue_after(error.into_error())?;
 	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -2651,6 +2694,12 @@ async fn advance_under_lock_inner(
 					}
 
 					let mut changed = false;
+					if let Some(target) = Box::pin(super::image_recovery::hold_one(access, f, &mut state)).await? {
+						pass.selected.insert(target);
+						pass.wake = true;
+						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+						return Ok(());
+					}
 					// A wait cycle is one decision. Never commit a partial cycle cancellation.
 					if let Some((path, items)) = super::deadlock::detect_runtime_cycles(&state)
 						.into_iter()
@@ -2926,6 +2975,7 @@ async fn reconcile_expired_started_judge(
 				.iter()
 				.filter_map(move |(item_id, exec)| {
 					if queue_rt.state.stopped
+						|| exec.held_image_reader.is_some()
 						|| !matches!(
 							exec.phase,
 							ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
@@ -3829,6 +3879,7 @@ async fn next_judge_candidate_at(
 				.iter()
 				.filter_map(move |(item_id, exec)| {
 					if queue_rt.state.stopped
+						|| exec.held_image_reader.is_some()
 						|| !matches!(
 							exec.phase,
 							ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
@@ -4066,6 +4117,7 @@ async fn run_item_goal_judge(
 		.await
 		{
 			Ok(Some(prepared)) => prepared,
+			Err(error) if !outside.is_usable() => return Err(error),
 			// Failed admission may be a rollback or an uncertain commit. Keep
 			// the durable retry state authoritative in either case.
 			Err(error) if index > 0 => {
@@ -4081,6 +4133,9 @@ async fn run_item_goal_judge(
 			Ok(None) => return Ok(Some(Decision::Changed)),
 			Err(err) => return unavailable(err).map(Some),
 		};
+		outside
+			.require_disposed("Work Queue judge dispatch")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		let provider = match provider(&prepared) {
 			Ok(provider) => provider,
 			Err(error) => {
@@ -4402,7 +4457,7 @@ async fn prepare_judge_call(
 		aidash_domain::ForbiddenReason::NotGranted,
 	))?;
 	if prepared.is_some() && attempt_index == 0 {
-		mirror_dispatch_authorized(outside, f, scope, candidate, nonblocking_lock).await;
+		mirror_dispatch_authorized(outside, f, scope, candidate, nonblocking_lock).await?;
 	}
 	Ok(prepared)
 }
@@ -5342,23 +5397,22 @@ pub(crate) async fn apply_next_card_judge_request(
 	let delivery = discovered.delivery;
 	let is_paid = discovered.is_paid;
 	if closed {
-		return Ok(
-			match discard_judge_request(outside, f, scope, card, &discovered).await {
-				Ok(true) => JudgeStepOutcome::Applied { thread: None },
-				Ok(false) => JudgeStepOutcome::Failed {
-					request_id,
-					delivery,
-					is_paid,
-					error: Error::RunLockContended,
-				},
-				Err(error) => JudgeStepOutcome::Failed {
-					request_id,
-					delivery,
-					is_paid,
-					error,
-				},
-			},
-		);
+		return match discard_judge_request(outside, f, scope, card, &discovered).await {
+			Ok(true) => Ok(JudgeStepOutcome::Applied { thread: None }),
+			Ok(false) => Ok(JudgeStepOutcome::Failed {
+				request_id,
+				delivery,
+				is_paid,
+				error: Error::RunLockContended,
+			}),
+			Err(error) if !outside.is_usable() => Err(error),
+			Err(error) => Ok(JudgeStepOutcome::Failed {
+				request_id,
+				delivery,
+				is_paid,
+				error,
+			}),
+		};
 	}
 	let candidate: JudgeCandidate =
 		match serde_json::from_value(discovered.candidate_snapshot.clone()) {
@@ -5388,7 +5442,10 @@ pub(crate) async fn apply_next_card_judge_request(
 		matches!(payload.outcome, JudgeRequestOutcome::Verdict { .. }) && snapshot.is_some();
 	let outcome_res = batch::retry!(outside; async {
 		let manifests = if needs_prefetch {
-			Some(evidence::prefetch(outside, f, scope, &candidate).await)
+			match evidence::prefetch(outside, f, scope, &candidate).await {
+				Err(error) if !outside.is_usable() => return Err(error),
+				fetched => Some(fetched),
+			}
 		} else {
 			None
 		};
@@ -5526,7 +5583,13 @@ pub(crate) async fn apply_next_card_judge_request(
 	})
 	.await;
 	match outcome_res {
-		Ok(outcome) => Ok(outcome),
+		Ok(outcome) => {
+			outside
+				.require_disposed("Card Writer judge application")
+				.map_err(crate::database::limits::refused_after_unconfirmed)?;
+			Ok(outcome)
+		}
+		Err(error) if !outside.is_usable() => Err(error),
 		Err(error) => Ok(JudgeStepOutcome::Failed {
 			request_id,
 			delivery,

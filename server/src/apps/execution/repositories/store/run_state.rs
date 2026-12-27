@@ -171,12 +171,19 @@ impl Store {
 										continue;
 									};
 									let WaitingState::FailureDelivery {
-										target, wake_at, ..
+										target,
+										wake_at,
+										last_delivery_error,
 									} = *wait
 									else {
 										continue;
 									};
-									if wake_at > now && raw.control != RunControl::Cancelled {
+									let first_stop =
+										aidash_domain::run_state::failure_delivery_immediate(
+											raw.control,
+											last_delivery_error.as_deref(),
+										);
+									if wake_at > now && !first_stop {
 										continue;
 									}
 									// Lock only the single due candidate and re-check its eligibility and
