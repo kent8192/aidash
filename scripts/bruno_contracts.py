@@ -1767,6 +1767,34 @@ def render():
                     headers=SUBJECT, body=json.dumps({"area_id": MISSING, "file_id": MISSING, "unexpected": True}))
                 add(endpoint, "Ticket input is required", 422, headers=SUBJECT, body="{}")
             continue
+        memory_lists = {
+            "memory-grants-list": "grants",
+            "memory-reconciliation-supersessions-list": "supersessions",
+            "memory-reconciliation-counter-evidence-list": "counter_evidence",
+        }
+        if route["name"] in memory_lists:
+            field = memory_lists[route["name"]]
+            add(endpoint, "Deployment Administrator cannot read Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Subject reads the empty memory collection", 200,
+                headers=SUBJECT, checks=f'expect(res.getBody().{field}).to.eql([]);')
+            continue
+        memory_writes = {
+            "memory-grant-unshare": "grant",
+            "memory-reconciliation-supersession-undo": "supersession",
+            "memory-reconciliation-pin-clear": "pin",
+            "memory-reconciliation-counter-evidence-acknowledge": "counter_evidence",
+        }
+        if route["name"] in memory_writes:
+            parameter = memory_writes[route["name"]]
+            add(endpoint, "Deployment Administrator cannot change Tenant memory", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            add(endpoint, "Unknown memory resource cannot be changed", 404,
+                headers=SUBJECT, immutable=True)
+            add(endpoint, "Typed memory ID rejects malformed UUID", 400,
+                path=path.replace("{" + parameter + "}", "not-a-uuid"),
+                headers=SUBJECT, immutable=True)
+            continue
         if route["name"] == "memory-learning-update":
             enrollment = "/api/threads/{{thread_id}}/memory/learning"
             add(endpoint, "A stale enrollment revision cannot change learning", 409,
