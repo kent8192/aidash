@@ -2137,7 +2137,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	if with_input || host_return {
+	// Reading and deciding a delivery call back into the Home as the mapped subject.
+	if with_input || host_return || via_queue {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
