@@ -42,7 +42,9 @@ import urllib.request
 import uuid
 
 from workload_fixture import prepare_services, issuer_environment
-from administrator_fixture import administrator_identity, fixture_migration, issue_administrator
+from administrator_fixture import (
+    administrator_identity, binary_migrations, fixture_migration, issue_administrator, verify_fixture,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_task_evaluation as evaluation  # noqa: E402
@@ -249,19 +251,25 @@ def node(binary, environment, log_path):
                     child.wait(timeout=10)
 
 
-def fixture_settings(private):
+def fixture_settings(private, migration_source):
     settings = private / "settings"
     settings.mkdir(mode=0o700)
     cache_salt = secrets.token_hex(32)
     template = (ROOT / "server/settings/base.example.toml").read_text().replace(
         "allowed_hosts = []", 'allowed_hosts = ["127.0.0.1", "localhost"]')
     template = template.replace("[core]", '[core]\nsecret_key = "${FIXED_TASK_CORE_SECRET}"\nbase_dir = '
-                                + json.dumps(str(ROOT / "server")), 1)
+                                + json.dumps(str(migration_source / "server")), 1)
     template += f'\n[cache_salt]\ncurrent = 1\n\n[[cache_salt.keys]]\nversion = 1\nsecret = "{cache_salt}"\n'
     (settings / "base.toml").write_text(template)
     (settings / "base.toml").chmod(0o600)
     (settings / "local.toml").write_text("")
+    # Keep fixture uploads off the deployment's default object volume.
+    objects = private / "objects"
+    objects.mkdir(mode=0o700)
+    profile = private / "profile.json"
+    profile.write_text(json.dumps({"admission": True, "storage": str(objects)}))
     return {"REINHARDT_ENV": "local", "REINHARDT_SETTINGS_DIR": str(settings),
+            "AIDASH_CAPABILITY_PROFILE": str(profile),
             "FIXED_TASK_CORE_SECRET": secrets.token_hex(32)}
 
 
@@ -547,7 +555,8 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
-    migrate = fixture_migration(binary, ROOT)
+    migration_source = binary_migrations(ROOT, binary_directory, args.server_revision) if args.binary else ROOT
+    migrate = fixture_migration(binary, ROOT, migration_source)
     diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
                                      env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
@@ -593,7 +602,7 @@ def run_deterministic(args, binary_directory):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith(("AIDASH_", "REINHARDT_"))}
             environment.update({
-                **fixture_settings(private),
+                **fixture_settings(private, migration_source),
                 # Servers log in as the role row-level security binds; setup below as the owner.
                 "DATABASE_URL": f"postgres://aidash_server@127.0.0.1:"
                                 f"{published_port(postgres, 5432)}/aidash_evaluation?sslmode=verify-full",
@@ -618,10 +627,15 @@ def run_deterministic(args, binary_directory):
             environment["AIDASH_MEMORY_RECOVERY_DIR"] = str(recovery)
             owner = dict(environment, **issuer_environment(fixture_root, private / "migration-material"), DATABASE_URL=environment["DATABASE_URL"].replace(
                 "postgres://aidash_server@", "postgres://aidash_owner@", 1))
-            with open(log_directory / "setup.log", "wb") as setup:
-                for command in (migrate, ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
-                    subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
-                                   check=True, timeout=300)
+
+            def initialize():
+                with open(log_directory / "setup.log", "ab") as setup:
+                    for command in ([*migrate, "--plan"], migrate,
+                                    ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
+                        subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
+                                       check=True, timeout=600)
+
+            initialize()
             # Shut down the Node before the last Usage snapshot, keeping its
             # disposable PostgreSQL alive until every attempt is accounted for.
             stack.callback(settle_fixture_usage, runs, postgres, diagnostics)
@@ -651,6 +665,7 @@ def run_deterministic(args, binary_directory):
                                         cwd=ROOT, env=environment, capture_output=True, text=True, check=True, timeout=120)
                 return json.loads(issued.stdout.strip().splitlines()[-1])
             experiment.authorize(agent_ids, issue_credential)
+            verify_fixture(postgres, migration_source, experiment.tenant, experiment.default_node(), initialize)
             for name, spec in corpus["models"].items():
                 if name not in model_ids:
                     continue
@@ -848,14 +863,6 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                                                  args.tool_endpoint)
     ledger_endpoint = fixture_ledger_endpoint(fixture_endpoint, getattr(args, "fixture_ledger_endpoint", None))
     auxiliary = evaluation.auxiliary_allowance(approval)
-    auxiliary_entries = {}
-    for kind in ("summary",):
-        allowance = auxiliary[kind]
-        if allowance:
-            identifier, _, version = allowance["reference"].partition("@")
-            auxiliary_entries[allowance["reference"]] = api.get(f"/api/registry/{identifier}/{version}", subject)["config"]
-    evaluation.verify_auxiliary_configs(auxiliary, auxiliary_entries, credential["provider"])
-    evaluation.require_enforceable_auxiliary_bound(auxiliary)
     evaluation.check_matched_live_models(corpus, planned_runs, mapping, models, execution_estimator=execution_estimator)
     if code_oracle:
         try:
@@ -1012,7 +1019,7 @@ def main(argv=None):
     deterministic_command = commands.choices["deterministic"]
     deterministic_command.add_argument("--parallel", type=int, default=4,
                                        help="concurrent Runs; the Node has four worker slots")
-    deterministic_command.add_argument("--binary", help="prebuilt manage executable; default builds this worktree")
+    deterministic_command.add_argument("--binary", help="prebuilt manage executable with --server-revision; default builds this worktree")
     deterministic_command.add_argument("--server-revision",
                                        help="full Git revision used to build --binary, separate from the evaluator checkout")
     cache = deterministic_command.add_mutually_exclusive_group()
@@ -1068,9 +1075,9 @@ def main(argv=None):
     # manifest records limits of at least one second, so a shorter one is refused before any work.
     if not math.isfinite(args.run_timeout) or args.run_timeout < 1:
         parser.error("--run-timeout must be a finite number of seconds, at least 1")
-    if args.command == "deterministic" and args.server_revision is not None:
-        if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision):
-            parser.error("deterministic --server-revision requires --binary and its full Git commit")
+    if args.command == "deterministic" and (args.server_revision is not None or args.binary):
+        if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision or ""):
+            parser.error("deterministic --binary and --server-revision require each other and the full build commit")
     try:
         # Both tiers unwind on SIGTERM, so Runs are cancelled and the manifest is written.
         if args.command == "deterministic":

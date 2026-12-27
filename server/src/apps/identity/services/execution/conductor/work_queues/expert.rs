@@ -869,16 +869,7 @@ async fn candidate_subnodes_for_run(
 	.await?;
 	candidates.extend(participant_subnodes);
 
-	let card: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	.flatten();
+	let card = super::super::requests::parent_card(&mut **tx, run.thread_id).await?;
 	if let Some(card) = card {
 		candidates.insert(card);
 		let item_subnodes: Vec<Uuid> = native::query_scalar(

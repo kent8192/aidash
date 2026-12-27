@@ -159,7 +159,7 @@ impl AgentFlag {
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::MemoryWrite => config.operations.contains("memory_amend"),
-			Self::MemoryRead => ["memory_list", "memory_grep", "memory_read"]
+			Self::MemoryRead => super::preinstalled::MEMORY_LOOKUP
 				.iter()
 				.any(|name| config.operations.contains(*name)),
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
@@ -707,7 +707,6 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_search"
 		| "capability_describe"
 		| "capability_load"
-		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
 		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
@@ -937,7 +936,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				ResultFitting::CapabilitySearch
 			});
 		}
-		"capability_load" | "capability_unload" => {
+		"capability_load" => {
 			behavior.exposure_update = true;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
@@ -1344,7 +1343,6 @@ mod tests {
 				"capability_search",
 				"capability_describe",
 				"capability_load",
-				"capability_unload",
 				"task_wait",
 				"task_outcome"
 			])
@@ -1556,7 +1554,6 @@ mod tests {
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 			"skill_asset_read",
 		];
 		let selected = |predicate: fn(&ToolContract) -> bool| {
@@ -1596,13 +1593,12 @@ mod tests {
 		);
 		assert_eq!(
 			selected(|c| c.behavior.exposure_update),
-			["capability_load", "capability_unload"]
+			["capability_load"]
 		);
 		for name in [
 			"capability_search",
 			"capability_describe",
 			"capability_load",
-			"capability_unload",
 		] {
 			let contract = builtin_contract(name).unwrap();
 			assert_eq!(contract.disclosure, DisclosureBoundary::Local);

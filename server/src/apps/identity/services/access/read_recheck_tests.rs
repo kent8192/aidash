@@ -699,6 +699,60 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 
 #[rstest]
 #[tokio::test]
+async fn publication_reads_the_producer_only_on_conflict(#[future] database: DatabaseFixture) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Content, ContentKind};
+
+	let f = fixture(database.await, 0).await;
+	let first = finished_run(&f).await;
+	let later = finished_run(&f).await;
+	let other = private_fixture_thread(&f).await;
+	let message = Content::new(ContentKind::Message, Uuid::new_v4());
+	let scope = TenancyScope::tenant("acme").unwrap();
+	for (thread, producer, reads) in [
+		(f.thread, first, 0),
+		(f.thread, first, 1),
+		// Only the event stream is new. That must not make this Run the producer.
+		(other, later, 1),
+	] {
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		let ((), statements) = recorded(deliver(
+			&mut *tx,
+			thread,
+			"message",
+			message.id,
+			Some(producer),
+			f.run,
+		))
+		.await;
+		assert_eq!(
+			statements
+				.iter()
+				.filter(|sql| sql.contains("SELECT") && sql.contains("authorization_publications"))
+				.count(),
+			reads,
+			"{statements:#?}"
+		);
+		tx.commit().await.unwrap();
+	}
+
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let original = run_inputs::ledger(&mut *tx, first).await.unwrap();
+	let republisher = run_inputs::ledger(&mut *tx, later).await.unwrap();
+	let stream = Content::new(ContentKind::WorkspaceEvents, other);
+	assert!(original.outputs.contains(&message));
+	assert!(!republisher.outputs.contains(&message));
+	assert!(
+		run_inputs::published(&mut *tx, stream)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_delivered_message_event_is_visible_but_an_unaddressed_one_is_not(
 	#[future] database: DatabaseFixture,
 ) {
@@ -1095,6 +1149,67 @@ async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 		.bind(preview).bind(fixture.run).bind(now).bind(now + chrono::Duration::hours(2))
 		.execute(driver).await.unwrap();
 	(operation, preview)
+}
+
+#[rstest]
+#[tokio::test]
+async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::capabilities::models::CoreLivePreviews;
+	use aidash_application::ports::capabilities::read_recheck::{ReadRecheckRepository, Target};
+	use reinhardt::db::orm::Model;
+
+	let fixture = fixture(database.await, 1).await;
+	let stale_run = finished_run(&fixture).await;
+	let starting_run = finished_run(&fixture).await;
+	let [stale, running] = [Uuid::new_v4(), Uuid::new_v4()];
+	let now = chrono::Utc::now();
+	let mut tx = fixture._database.begin_fixture().await;
+	for (id, run, state, reason) in [
+		(stale, stale_run, "stale", None),
+		(Uuid::new_v4(), fixture.run, "stopped", Some("replaced")),
+		(running, fixture.run, "running", None),
+		(Uuid::new_v4(), starting_run, "starting", None),
+	] {
+		let row = CoreLivePreviews::build()
+			.id(id)
+			.tenant("acme".to_owned())
+			.run(run)
+			.port(3000)
+			.state(state.to_owned())
+			.stop_reason(reason.map(str::to_owned))
+			.idle_seconds(900)
+			.absolute_seconds(7200)
+			.started_at(now)
+			.last_request_at(now)
+			.expires_at(now + chrono::Duration::hours(2))
+			.pod_host(None)
+			.termination_confirmed(reason.is_some())
+			.unconfirmed_since(None)
+			.updated_at(now)
+			.finish();
+		CoreLivePreviews::objects()
+			.insert_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let (targets, statements) = recorded(repository.targets()).await;
+	assert_eq!(
+		targets.unwrap(),
+		[Target::LivePreview(running), Target::LivePreview(stale)]
+	);
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|s| s.contains("core_live_previews"))
+			.count(),
+		1
+	);
 }
 
 async fn operation_state(fixture: &Fixture, id: Uuid) -> (String, Value) {
@@ -2312,10 +2427,62 @@ async fn bind_common_account(fixture: &mut Fixture, suspended: bool) -> Uuid {
 async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_lease(
 	#[future] database: DatabaseFixture,
 ) {
+	use std::sync::{Arc, Mutex};
+	use tracing::{Instrument as _, instrument::WithSubscriber as _};
+
+	#[derive(Clone, Default)]
+	struct Trace(Arc<Mutex<Vec<u8>>>);
+
+	impl std::io::Write for Trace {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	let fixture = fixture(database.await, 1).await;
+	let trace = Trace::default();
+	let writer = trace.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::DEBUG)
+		.with_writer(move || writer.clone())
+		.finish();
+	async {
+		sign_in_under_lease(fixture)
+			.instrument(tracing::info_span!(
+				"http.request",
+				request_id = "sign-in-test"
+			))
+			.await
+	}
+	.with_subscriber(subscriber)
+	.await;
+
+	let log = trace.0.lock().unwrap();
+	let log = String::from_utf8_lossy(&log);
+	for mode in ["KeyShare", "NoKeyUpdate", "Share"] {
+		assert!(
+			log.lines().any(|line| {
+				line.contains("sign-in-test")
+					&& line.contains("dashboard identity lock")
+					&& line.contains(&format!("mode={mode}"))
+					&& line.contains("wait_us=")
+					&& line.contains("held_us=")
+			}),
+			"missing request timing for {mode}"
+		);
+	}
+}
+
+async fn sign_in_under_lease(mut fixture: Fixture) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
 	use aidash_domain::identity::dashboard::SignIn;
 
-	let mut fixture = fixture(database.await, 1).await;
 	let identity = bind_common_account(&mut fixture, false).await;
 	let mut access = fixture.access().await;
 	let run: Uuid = crate::database::native::query_scalar(
@@ -4758,23 +4925,32 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
+	let attachments = [Uuid::new_v4(), Uuid::new_v4()];
 	let post = crate::store::RemotePost {
 		task: fx.task,
-		attachments: &[],
+		attachments: &attachments,
 	};
-	let (message, inserted) = fx
-		.store
-		.remote_message_in(
-			&mut tx,
-			fx.thread,
-			"peer",
-			"private reply",
-			"peer-reply",
-			post,
-		)
-		.await
-		.unwrap();
+	let (result, statements) = recorded(fx.store.remote_message_in(
+		&mut tx,
+		fx.thread,
+		"peer",
+		"private reply",
+		"peer-reply",
+		post,
+	))
+	.await;
+	let (message, inserted) = result.unwrap();
 	assert!(inserted);
+	// The live Thread lock is still required. Neither the Message nor its
+	// attachments should make another trip to read the Thread's Tenant.
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|sql| sql.contains("threads") && !sql.contains("INSERT"))
+			.count(),
+		1,
+		"{statements:#?}"
+	);
 	run_inputs::admit(
 		&mut *tx,
 		fx.run,
@@ -4788,6 +4964,12 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		recipients_of(&fx, "message", message.id).await,
 		vec![origin]
 	);
+	for attachment in attachments {
+		assert_eq!(
+			recipients_of(&fx, "attachment", attachment).await,
+			vec![origin]
+		);
+	}
 }
 
 /// The Task `task` was created by the Run `source`.

@@ -1,5 +1,66 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[cfg(test)]
+mod registry_fixtures {
+	use aidash_domain::tenancy::TenantName;
+	use serde_json::{Value, json};
+
+	pub(super) fn test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
+		serde_json::from_value(json!({
+			"id": id,
+			"version": "1.0.0",
+			"kind": kind,
+			"name": {"en": id, "ja": id},
+			"description": {"en": "test fixture"},
+			"capabilities": ["web.search"],
+			"languages": ["en"],
+			"config": config
+		}))
+		.unwrap()
+	}
+
+	pub(super) async fn seed_agent(store: &crate::store::Store) -> crate::registry::Entry {
+		let acme = TenantName::new("acme").unwrap();
+		let registry =
+			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"model",
+					"model",
+					json!({
+						"provider": "openai_compatible",
+						"model_id": "fixture",
+						"endpoint": "http://127.0.0.1:9999/v1",
+						"context_window": 128000,
+						"provider_max_output_tokens": 4096,
+						"modalities": ["text"],
+						"cost": {}
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		registry
+			.register(
+				&acme,
+				test_entry(
+					"agent",
+					"worker",
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work",
+						"bindings": [],
+						"remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap()
+	}
+}
+
 #[path = "conductor/entry_inputs.rs"]
 mod entry_inputs;
 #[path = "conductor/journal.rs"]
@@ -969,6 +1030,90 @@ pub(crate) async fn pin(
 	Ok((playbook, reference))
 }
 
+/// The sealed bytes live outside the Journal retry loop. Only an admitted
+/// exchange publishes them, in the transaction that writes its source message.
+struct ExchangeFiles {
+	id: Uuid,
+	ids: Vec<Uuid>,
+	staged: Option<Box<super::StagedAttachments>>,
+}
+
+impl ExchangeFiles {
+	async fn attach(
+		&self,
+		access: &mut Access,
+		f: &Federation,
+		run: &Run,
+		message: &aidash_domain::Message,
+	) -> Result<Vec<crate::apps::workspaces::models::ChannelAttachment>> {
+		if let Some(staged) = &self.staged {
+			staged.publish(access, &f.store, run, self.id).await?;
+		}
+		crate::apps::workspaces::models::ChannelAttachment::attach_exchange(
+			&mut **access.tx,
+			message,
+			self.id,
+			&self.ids,
+			&f.store.capacity,
+		)
+		.await
+	}
+}
+
+#[derive(Default)]
+struct Submission {
+	items: Option<Vec<topology::QueueItemSpec>>,
+	files: Option<ExchangeFiles>,
+}
+
+impl WorkerAuthority {
+	async fn prepare_exchange_files(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		f: &Federation,
+		run: &Run,
+		id: Uuid,
+		paths: &[String],
+	) -> Result<ExchangeFiles> {
+		let mut outer = self.access.write().await;
+		let access = outer.active_mut()?;
+		let thread = access.thread(run.thread_id).await?;
+		access.require(&thread, "message.create").await?;
+
+		// A replay or an exchange staged by an earlier server can finish from
+		// its original bytes even if the Pod is no longer available.
+		let ids: Vec<_> = paths
+			.iter()
+			.map(|path| Uuid::new_v5(&id, path.as_bytes()))
+			.collect();
+		// orm-query-exception: fetch just the matching IDs, without inline file contents.
+		let existing: Vec<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("channel_attachments"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+				.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
+				.and_where(
+					Expr::col("uploaded_by")
+						.eq(Expr::value(run.executor_subject(f.store.deployment.as_str()))),
+				)
+				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **access.tx)
+		.await?;
+		let staged = if existing.len() == ids.len() {
+			None
+		} else {
+			Some(Box::new(
+				self.stage_attachments_for(outside, &f.store, &mut outer, run, id, paths)
+					.await?,
+			))
+		};
+		Ok(ExchangeFiles { id, ids, staged })
+	}
+}
+
 impl WorkerAuthority {
 	/// The Task Plan on `thread` and the work handed out without one, with what
 	/// has settled in them, under the same nested authority a `task_plan_read` of
@@ -1019,7 +1164,7 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
-		&self,
+		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
@@ -1028,7 +1173,16 @@ impl WorkerAuthority {
 		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
 		+ Send,
 	) -> Result<aidash_domain::deliverable::Completion> {
-		let mut slot = self.access.write().await;
+		// A recovery slot is local to this delivery. Never return an expired
+		// grant's authority to a step or refresh it through Home describe.
+		let replay;
+		let mut slot = if let Some(step) = step {
+			step.access.write().await
+		} else {
+			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
+			replay = tokio::sync::RwLock::new(AuthoritySlot::active(access));
+			replay.write().await
+		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
 			let access = slot.active_mut()?;
@@ -1061,6 +1215,12 @@ impl WorkerAuthority {
 			if result.as_ref().is_err_and(batch::conflicted) {
 				if let Some(old) = slot.take().await {
 					old.rollback_attempt().await?;
+				}
+				if step.is_none() {
+					slot.install(
+						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+					);
+					return result.map(|_| ());
 				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
@@ -1095,6 +1255,9 @@ impl WorkerAuthority {
 			}),
 			Err(error) => staged.finish(Err(error)).await,
 		};
+		if step.is_none() {
+			return result;
+		}
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?
@@ -1208,6 +1371,7 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
+		let mut submission = Submission::default();
 		if participant && let Some(paths) = input.get("files") {
 			if !matches!(op, "ask" | "pass" | "work_return" | "write_note")
 				|| input
@@ -1229,24 +1393,17 @@ impl WorkerAuthority {
 					CallRefusal::FilePathsNotDistinct.refused(),
 				));
 			}
-			self.completion_attachments_for(
-				outside,
-				&f.store,
-				run,
-				None,
-				teams::file_exchange_id(run.id, key, &input),
-				&paths,
-			)
-			.await?;
-		}
-		let submitted = if participant && op == "queue_enqueue" {
-			Box::pin(work_queues::source::submitted(
+			let id = teams::file_exchange_id(run.id, key, &input);
+			submission.files = Some(
+				self.prepare_exchange_files(outside, f, run, id, &paths)
+					.await?,
+			);
+		} else if participant && op == "queue_enqueue" {
+			submission.items = Box::pin(work_queues::source::submitted(
 				self, outside, &f.store, run, &input, key,
 			))
-			.await?
-		} else {
-			None
-		};
+			.await?;
+		}
 		// Coordinating Nodes commits steps of its own and waits for other Nodes.
 		let coordination = if op == "topology_apply" && !input["migration"].is_null() {
 			self.with_lease_released(
@@ -1340,7 +1497,7 @@ impl WorkerAuthority {
 						local,
 						op,
 						input.clone(),
-						submitted.clone(),
+						&submission,
 						key,
 					)
 					.await
@@ -1380,6 +1537,8 @@ impl WorkerAuthority {
 			access.finish(result).await
 		})
 		.await;
+		// Release unused uploads before dispatching anything else.
+		drop(submission);
 		*committed = result.is_ok()
 			&& !matches!(
 				op,

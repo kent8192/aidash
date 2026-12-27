@@ -707,7 +707,7 @@ pub(crate) async fn system_definition(
 		.ok_or(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotVisible,
 		))?;
-	crate::apps::registry::models::transaction_records::definition(
+	crate::apps::registry::models::transaction_records::require_definition(
 		tx,
 		&reference.id,
 		&reference.version,

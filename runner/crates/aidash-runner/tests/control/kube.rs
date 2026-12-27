@@ -68,6 +68,7 @@ pub struct Cluster {
 	pub guest_limit: Arc<Mutex<Option<u64>>>,
 	pub sampled_threads: Arc<Mutex<Option<(u64, u64)>>>,
 	pub leak_fork_limit: Arc<AtomicBool>,
+	pub lose_fork_reply: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
@@ -86,6 +87,7 @@ pub struct Cluster {
 	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
 	/// Deleted claims stay, as they do while a volume is still unmounted.
 	pub keep_deleted_claims: Arc<AtomicBool>,
+	pub omit_deleting_claim_uid: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
 	/// What the helper reads from a Task Layer. A default is one empty file.
 	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
@@ -118,6 +120,7 @@ pub struct Cluster {
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
+	pub resizes: Arc<Mutex<Vec<(String, Value)>>>,
 	port_busy: Arc<AtomicBool>,
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
@@ -242,10 +245,12 @@ impl Cluster {
 		claim.status.get_or_insert_default().phase = Some("Pending".into());
 		claim.spec.get_or_insert_default().volume_name = None;
 	}
-	pub fn only_stage_started(&self, name: &str) {
+	pub fn only_stage_started(&self, name: &str, id: Option<String>) {
 		let mut pods = self.pods.lock().unwrap();
 		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
-		status.container_statuses.as_mut().unwrap()[0].name = "stage".into();
+		let stage = &mut status.container_statuses.as_mut().unwrap()[0];
+		stage.name = "stage".into();
+		stage.container_id = id;
 	}
 	pub fn evict(&self, name: &str) {
 		self.pods.lock().unwrap().remove(name).unwrap();
@@ -572,7 +577,9 @@ impl KubeTransport for Cluster {
 		Ok(pod.clone())
 	}
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod> {
-		self.patch(name, patch).await
+		let pod = self.patch(name, patch.clone()).await?;
+		self.resizes.lock().unwrap().push((name.to_owned(), patch));
+		Ok(pod)
 	}
 	fn watch(&self, _: &str) -> Watch {
 		Box::pin(futures::stream::pending())
@@ -602,6 +609,12 @@ impl KubeTransport for Cluster {
 			std::future::pending::<()>().await;
 		}
 		let mut claim = self.claim(name);
+		if let Some(c) = claim.as_mut()
+			&& c.metadata.deletion_timestamp.is_some()
+			&& self.omit_deleting_claim_uid.load(Ordering::SeqCst)
+		{
+			c.metadata.uid = None;
+		}
 		if let Some(c) = claim.as_mut()
 			&& self.unbound(c)
 		{
@@ -771,6 +784,7 @@ impl KubeTransport for Cluster {
 					}
 					json!({"ready":true})
 				}
+				Some("v2_usage") => json!({"memory_current_bytes":500 << 20,"cpu_usage_usec":1000}),
 				Some("v2_storage_usage") => {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}
@@ -837,6 +851,13 @@ impl KubeTransport for Cluster {
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
+			if r.command.last().is_some_and(|arg| arg == "user-fork")
+				&& self.lose_fork_reply.swap(false, Ordering::SeqCst)
+			{
+				let mut lost = output(vec![]);
+				lost.outcome = Outcome::Unknown("containerManager.WaitPID: EOF".into());
+				return lost;
+			}
 			let leaked = self.leak_fork_limit.load(Ordering::SeqCst)
 				&& self
 					.commands

@@ -3173,19 +3173,7 @@ mod tests {
 		parse_topology(&raw.to_string(), &ALL_PARTICIPANTS).expect("valid collector topology")
 	}
 
-	fn entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry as entry;
 
 	#[derive(Clone, Copy)]
 	enum SeedState {

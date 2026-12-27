@@ -175,12 +175,13 @@ Re-run `cargo make dev` to rebuild after source changes. The example credentials
 and localhost bindings are for local development. Configure unique credentials
 and an HTTPS endpoint for a deployed Deployment.
 
-The Compose backend is a debug build. Debug builds of the server binaries give
-their Tokio worker threads a 16 MiB stack, because unoptimized frames on a
-Run's memory recall path overflow Tokio's 2 MiB default ([#597](https://github.com/kent8192/aidash/issues/597)).
-Release builds keep Tokio's default. Setting `RUST_MIN_STACK` turns this
-default off and sizes every thread, the workers included; the test scripts and
-CI export `RUST_MIN_STACK=8388608`, so their workers run with 8 MiB.
+The `aidash` and `manage` binaries give Tokio worker threads an 8 MiB stack
+in release builds. A claimed or delegated Run can overflow Tokio's 2 MiB
+default. Debug builds, including the Compose development backend, use 16 MiB
+for workers and the startup thread to accommodate unoptimized frames
+([#597](https://github.com/kent8192/aidash/issues/597)).
+Set `RUST_MIN_STACK` in bytes to override these defaults. For example,
+`RUST_MIN_STACK=8388608` selects an 8 MiB stack in either build.
 
 Compose waits for JetStream readiness and provisions the activation stream and
 durable consumer before starting the backend. The stream is recreated after
@@ -474,6 +475,8 @@ Use `scripts/test-acceptance.sh` to build the current checkout's binary and fron
 
 The script's default run keeps only the browser specs tagged `@golden-path`, which need the state its scenarios create. `scripts/test-acceptance.sh --browser-suite` runs every other browser spec after the Node setup alone, so a Golden Path failure does not hide the browser suite. CI runs the two modes as separate jobs.
 
+The default acceptance run first tests the release Worker with two Tokio threads. Two Agents race to claim one Task, then a coordinator delegates a child. Both cases run with `RUST_MIN_STACK` unset and again with an explicit 32 MiB stack. To run only these checks against an existing release build, use `python3 scripts/e2e_worker_stack.py --binary /path/to/release/aidash` with `manage` in the same directory and Docker Compose available.
+
 The Golden Path starts its own disposable PostgreSQL and NATS Compose services and provisions Workload Certificates for its servers, workers, and migrations.
 
 For browser tests, keep that completed fixture environment running in one terminal:
@@ -533,6 +536,8 @@ Cluster recovery, transaction cluster recovery, and isolated capability runtime 
 The coverage uploader uses a pinned Codecov CLI from PyPI; see the [download outage and recovery condition](docs/operations/ci-coverage.md).
 
 Run `scripts/test-rust.sh --partition identity` for one partition, or `python3 scripts/rust-test-partitions.py --check` to inspect the complete inventory. Run `scripts/test-rust.sh --coverage` to produce `coverage/rust.lcov` locally (requires `cargo-llvm-cov` 0.8.7 and `llvm-tools-preview`). `scripts/check.sh` runs the full local suite. Cargo and npm lockfiles remain tracked for reproducible dependency resolution.
+
+Use `scripts/test-rust.sh --partition server-unit --filter contention::` for the server library contention fixtures. To isolate the Task Pod placement cycle (#1746), use `--filter tool_yields_the_space_to_dispatch_before_retry`. Both commands use the CI defaults of an isolated admission profile, a disposable media spool, two test threads and an 8 MiB test stack. Unset `AIDASH_CAPABILITY_PROFILE`, `AIDASH_WORKER_SPOOL_DIR`, `RUST_TEST_THREADS` and `RUST_MIN_STACK` to use these defaults. Test thread stacks do not measure the service worker stack. Use the worker stack acceptance check separately.
 
 Run `npm exec --yes --package=@usebruno/cli@3.1.3 -- scripts/test-bruno-api.sh` with the test PostgreSQL and NATS services running to verify the real HTTP API. The [Bruno collection](server/tests/bruno/README.md) checks all 281 native endpoints with 3–10 scenarios each, including scoped authorization, input rejection, state changes, browser cookies/CSRF, finite SSE replay and frontend caching against a disposable database and the compiled server. Sanitized reports include the source revision and executable hash.
 

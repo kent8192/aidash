@@ -4,7 +4,7 @@
 //! transport controls and the Tenant Cache Salt. The Native IR keeps complete
 //! observable turns, and each turn's recorded reasoning items are replayed
 //! unchanged before its output (#942, amending ADR 0083).
-use super::{ContentPart, ModelRequest};
+use super::{ContentPart, ModelRequest, cache};
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
 
@@ -17,16 +17,34 @@ pub const TOOL_NAMESPACE: &str = "aidash";
 /// Without a `ttl` it is the same five-minute default as Chat (ADR 0019).
 pub const CACHE_BREAKPOINT_KEY: &str = "prompt_cache_breakpoint";
 
-/// The value of [`CACHE_BREAKPOINT_KEY`].
+/// The value of [`CACHE_BREAKPOINT_KEY`] for the five-minute default TTL.
 pub fn cache_breakpoint() -> Value {
-	json!({"mode":"explicit"})
+	cache_breakpoint_for(None)
+}
+
+/// The value of [`CACHE_BREAKPOINT_KEY`] with optional explicit TTL (ADR 0267).
+pub fn cache_breakpoint_for(ttl: Option<cache::ResolvedCacheTtl>) -> Value {
+	match ttl {
+		Some(cache::ResolvedCacheTtl::OneHour) => json!({"mode":"explicit","ttl":"1h"}),
+		None | Some(cache::ResolvedCacheTtl::FiveMinutes) => json!({"mode":"explicit"}),
+	}
 }
 
 /// One text part, marked when it ends a cached prefix.
 pub fn input_text(text: Value, breakpoint: bool) -> Value {
+	input_text_with_ttl(text, breakpoint, None)
+}
+
+/// One text part, marked with an optional explicit TTL when it ends a cached
+/// prefix (ADR 0267).
+pub fn input_text_with_ttl(
+	text: Value,
+	breakpoint: bool,
+	ttl: Option<cache::ResolvedCacheTtl>,
+) -> Value {
 	let mut part = json!({"type":"input_text","text":text});
 	if breakpoint {
-		part[CACHE_BREAKPOINT_KEY] = cache_breakpoint();
+		part[CACHE_BREAKPOINT_KEY] = cache_breakpoint_for(ttl);
 	}
 	part
 }
@@ -41,6 +59,24 @@ pub fn has_breakpoints(body: &Value) -> bool {
 		.filter_map(Value::as_array)
 		.flatten()
 		.any(|part| part.get(CACHE_BREAKPOINT_KEY).is_some())
+}
+
+/// Whether any Responses `prompt_cache_breakpoint` in `body` declares the
+/// extended one-hour TTL (`"1h"`) (ADR 0267).
+pub fn has_extended_cache_ttl(body: &Value) -> bool {
+	body["input"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.flat_map(|item| [&item["content"], &item["output"]])
+		.filter_map(Value::as_array)
+		.flatten()
+		.any(|part| {
+			part.get(CACHE_BREAKPOINT_KEY)
+				.and_then(|marker| marker.get("ttl"))
+				.and_then(Value::as_str)
+				== Some("1h")
+		})
 }
 
 /// How a Responses transport frames the same projected conversation.
@@ -118,7 +154,11 @@ pub(crate) fn projection_input_body(
 		}
 	}
 	if request.context.caches() {
-		body["instructions"] = json!([input_text(body["instructions"].take(), true)]);
+		body["instructions"] = json!([input_text_with_ttl(
+			body["instructions"].take(),
+			true,
+			request.cache_ttl
+		)]);
 	}
 	Ok(body)
 }
@@ -178,10 +218,10 @@ fn build(
 			let notices = entry.notice_text();
 			if !notices.is_empty() {
 				input.push(
-					json!({"role":"developer","content":[input_text(json!(notices), marked)]}),
+					json!({"role":"developer","content":[input_text_with_ttl(json!(notices), marked, request.cache_ttl)]}),
 				);
 			} else if marked {
-				mark_last_text(&mut input);
+				mark_last_text(&mut input, request.cache_ttl);
 			}
 			continue;
 		}
@@ -213,7 +253,9 @@ fn build(
 				// A call-only assistant turn has no text message. Each call is
 				// still an independent input item, followed by its result.
 				if !message["content"].is_null() {
-					input.push(json!({"role":role,"content":content(&message["content"])?}));
+					input.push(
+						json!({"role":role,"content":content(&message["content"], request.cache_ttl)?}),
+					);
 				}
 				for call in message["tool_calls"].as_array().into_iter().flatten() {
 					let mut item = json!({
@@ -233,7 +275,7 @@ fn build(
 				// request uses one, so moving the marker to a later step
 				// never changes the shape of an earlier result.
 				let output = match &message["content"] {
-					parts @ Value::Array(_) => json!(content(parts)?),
+					parts @ Value::Array(_) => json!(content(parts, request.cache_ttl)?),
 					text if breakpoints => json!([input_text(text.clone(), false)]),
 					text => text.clone(),
 				};
@@ -341,7 +383,7 @@ fn exposure_entry(message: &Value) -> Result<Option<crate::exposure::ExposureEnt
 
 /// Move a breakpoint to the last text already in `input`: an Exposure Entry
 /// that only adds tools has no text of its own to mark.
-fn mark_last_text(input: &mut [Value]) {
+fn mark_last_text(input: &mut [Value], ttl: Option<cache::ResolvedCacheTtl>) {
 	for item in input.iter_mut().rev() {
 		let field = if item["type"] == "function_call_output" {
 			"output"
@@ -356,21 +398,22 @@ fn mark_last_text(input: &mut [Value]) {
 			.rev()
 			.find(|part| part["type"] == "input_text")
 		{
-			part[CACHE_BREAKPOINT_KEY] = cache_breakpoint();
+			part[CACHE_BREAKPOINT_KEY] = cache_breakpoint_for(ttl);
 			return;
 		}
 	}
 }
 
-fn content(value: &Value) -> Result<Vec<Value>> {
+fn content(value: &Value, ttl: Option<cache::ResolvedCacheTtl>) -> Result<Vec<Value>> {
 	match value {
 		Value::String(text) => Ok(vec![input_text(json!(text), false)]),
 		Value::Array(parts) => parts
 			.iter()
 			.map(|part| match part["type"].as_str() {
-				Some("text") => Ok(input_text(
+				Some("text") => Ok(input_text_with_ttl(
 					part["text"].clone(),
 					part.get("cache_control").is_some(),
+					ttl,
 				)),
 				// Both APIs take the same nested audio part. The plan route
 				// accepts no audio; its adapter refuses the request.
@@ -497,5 +540,18 @@ mod tests {
 		assert!(body["tools"][0].get("tools").is_none());
 		assert!(body["input"][1].get("namespace").is_none());
 		assert_eq!(body["input"][1]["type"], "function_call");
+	}
+
+	#[test]
+	fn cache_breakpoint_for_omits_ttl_on_5m_and_emits_1h_when_active() {
+		assert_eq!(cache_breakpoint_for(None), json!({"mode":"explicit"}));
+		assert_eq!(
+			cache_breakpoint_for(Some(cache::ResolvedCacheTtl::FiveMinutes)),
+			json!({"mode":"explicit"})
+		);
+		assert_eq!(
+			cache_breakpoint_for(Some(cache::ResolvedCacheTtl::OneHour)),
+			json!({"mode":"explicit","ttl":"1h"})
+		);
 	}
 }

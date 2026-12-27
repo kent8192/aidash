@@ -68,6 +68,7 @@ pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 	projection_version: OnRegister::Pinned(|| json!(ProjectionFamily::latest())),
 	harness_contract: OnRegister::Pinned(|| json!(HarnessContract::latest())),
 	prompt_cache: OnRegister::Derived,
+	prompt_cache_ttl: OnRegister::Authored,
 	agent_plugins: OnRegister::Authored,
 	agent_plugin_settings: OnRegister::Authored,
 });
@@ -82,6 +83,7 @@ pub const AGENT_SYSTEM: &[(&str, OnSystem)] = classify!(AgentBindings {
 	projection_version: OnSystem::Omitted,
 	harness_contract: OnSystem::Omitted,
 	prompt_cache: OnSystem::Omitted,
+	prompt_cache_ttl: OnSystem::Omitted,
 	agent_plugins: OnSystem::Omitted,
 	agent_plugin_settings: OnSystem::Omitted,
 });
@@ -133,6 +135,7 @@ pub const AGENT_INSTALLATION: &[(&str, OnInstall)] = classify!(AgentBindings {
 	projection_version: OnInstall::Overridable,
 	harness_contract: OnInstall::Overridable,
 	prompt_cache: OnInstall::Overridable,
+	prompt_cache_ttl: OnInstall::Overridable,
 	agent_plugins: OnInstall::Overridable,
 	agent_plugin_settings: OnInstall::Overridable,
 });

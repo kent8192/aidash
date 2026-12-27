@@ -28,7 +28,6 @@ struct Leases {
 	trace: Journal,
 	run: Uuid,
 	renewals: Mutex<VecDeque<Result<bool>>>,
-	controls: Mutex<VecDeque<Result<RunControl>>>,
 	times: Mutex<Vec<Instant>>,
 	blocked_renewal: Option<Arc<tokio::sync::Notify>>,
 	/// Told about every renewal from the renewal's own task.
@@ -46,7 +45,6 @@ fn leases() -> Leases {
 		trace: Arc::new(Mutex::new(vec![])),
 		run: Uuid::new_v4(),
 		renewals: Mutex::new(VecDeque::new()),
-		controls: Mutex::new(VecDeque::new()),
 		times: Mutex::new(vec![]),
 		blocked_renewal: None,
 		renewed: None,
@@ -110,15 +108,6 @@ impl WorkerLeases for Leases {
 	fn database_sqlstate(&self, _: &Error) -> Option<String> {
 		self.sqlstate.lock().unwrap().clone()
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
-		assert_eq!(run, self.run);
-		self.trace.lock().unwrap().push("control");
-		self.controls
-			.lock()
-			.unwrap()
-			.pop_front()
-			.unwrap_or(Ok(RunControl::Active))
-	}
 	async fn try_claim_run(
 		&self,
 		run: Uuid,
@@ -140,11 +129,6 @@ impl WorkerLeases for Leases {
 		slot: usize,
 	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
 		self.run_drains.worker_slot_for(slot)
-	}
-	fn worker_drain(
-		&self,
-	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.run_drains.worker_slot()
 	}
 }
 
@@ -609,24 +593,6 @@ async fn failed_visibility_resume_prevents_recovery(leases: Leases) {
 	assert_eq!(
 		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "finish", "resume", "drop"]
-	);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
-	*leases.controls.lock().unwrap() = VecDeque::from([
-		Err(Error::Unavailable("database offline".into())),
-		Ok(RunControl::Active),
-		Ok(RunControl::Paused),
-		Ok(RunControl::Cancelled),
-	]);
-	let started = Instant::now();
-	wait_for_cancellation(&leases, leases.run).await.unwrap();
-	assert_eq!(started.elapsed(), Duration::from_millis(750));
-	assert_eq!(
-		*leases.trace.lock().unwrap(),
-		["control", "control", "control", "control"]
 	);
 }
 
@@ -1499,6 +1465,9 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	}
 	async fn remote_grant(&mut self) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
+	}
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+		panic!("an active Run is not a cancelled declaration")
 	}
 	async fn admit(&mut self) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
