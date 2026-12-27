@@ -54,6 +54,7 @@ const copy = {
     router: "Router script",
     watcher: "Watcher script",
     suggested: "Suggested Agent",
+    conductor: "The Conductor carries it out, unless you choose an Agent.",
     noSecrets:
       "A template carries no secrets, trigger secrets or Requester. Installing it makes a Duty that acts as you.",
     slot: {
@@ -115,6 +116,7 @@ const copy = {
     router: "ルーター",
     watcher: "ウォッチャー",
     suggested: "推奨 Agent",
+    conductor: "Agent を選ばなければ、Conductor が担当します。",
     noSecrets:
       "テンプレートにはシークレット、トリガーのシークレット、依頼者は含まれません。導入するとあなたを依頼者とする職務になります。",
     slot: {
@@ -243,6 +245,7 @@ export function DutyTemplateDetail({ template }: { template: DutyTemplate }) {
           {template.watcher_tool ?? template.watcher.script?.language}
         </Hint>
       )}
+      {template.conductor && <Hint>{words.conductor}</Hint>}
       {template.agent && (
         <Hint>
           {words.suggested}:{" "}
@@ -295,6 +298,7 @@ export function DutyTemplateInstall({
     node,
     open,
     suggested: template.agent,
+    conductor: template.conductor,
   });
   const [thread, setThread] = useState("");
   const [error, setError] = useState("");
@@ -513,16 +517,18 @@ export function PublishDutyTemplate({ duty }: { duty: Duty }) {
                     </Field>
                   );
                 })}
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={current.suggestAgent}
-                    onChange={(event) =>
-                      set("suggestAgent", event.target.checked)
-                    }
-                  />
-                  {words.suggestAgent} ({duty.agent.id}@{duty.agent.version})
-                </label>
+                {duty.agent && (
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={current.suggestAgent}
+                      onChange={(event) =>
+                        set("suggestAgent", event.target.checked)
+                      }
+                    />
+                    {words.suggestAgent} ({duty.agent.id}@{duty.agent.version})
+                  </label>
+                )}
                 {tried &&
                   problems.map((problem) => (
                     <Alert key={problem}>{words.problems[problem]}</Alert>

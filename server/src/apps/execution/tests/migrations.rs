@@ -167,6 +167,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0164_tenant_apps_state"),
 	("workspaces", "0165_app_trials"),
 	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -245,6 +247,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0164_tenant_apps_state"),
 	("workspaces", "0165_app_trials"),
 	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),

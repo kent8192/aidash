@@ -102,7 +102,11 @@ const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
 	),
 	(
 		"1.2.0",
-		"40b4514f2f367429f6be7dac18d1da90bc80e9f2599a6ac948074f501a23fdc8",
+		"f78937d7ed4968c23af508583cb036223ca82d291679d8252eba04319418f667",
+	),
+	(
+		"1.3.0",
+		"ae9b4cf7cae8450bfa3b659b0991ea6638d649483137f68c2b717b9834e84c32",
 	),
 ];
 
@@ -121,6 +125,7 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	file!("apps.md");
 	file!("duties-and-events.md");
 	file!("examples.md");
+	file!("keeping-a-condition-true.md");
 	file!("script-tools.md");
 	file!("sdk-python.md");
 	file!("sdk-shell.md");

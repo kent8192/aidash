@@ -149,6 +149,7 @@ pub async fn emit_event(
 				None,
 				Some(Delivered {
 					receivers,
+					recorded: 0,
 					wake: vec![],
 				}),
 			));

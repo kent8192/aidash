@@ -73134,6 +73134,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -73350,6 +73354,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -73670,6 +73675,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -73886,6 +73895,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -74203,6 +74213,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -74419,6 +74433,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -74931,6 +74946,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -75147,6 +75166,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -75280,6 +75300,10 @@
           "Tick": {
             "description": "One tick of a Duty, as its history shows it.",
             "properties": {
+              "conductor": {
+                "description": "Its work was handed to the Conductor, whose result comes back to the\nDuty as an event (#1659).",
+                "type": "boolean"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": "string"
@@ -75594,6 +75618,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -75810,6 +75838,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -76127,6 +76156,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -76343,6 +76376,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -76660,6 +76694,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -76876,6 +76914,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -77193,6 +77232,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -77409,6 +77452,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -78680,6 +78724,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -78989,6 +79044,17 @@
                     "properties": {
                       "kind": {
                         "enum": ["watcher"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
                         "type": "string"
                       }
                     },
@@ -79337,6 +79403,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -79491,6 +79568,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConductorWork": {
+            "additionalProperties": false,
+            "description": "Work a Router hands to the Conductor instead of the Duty's own target.",
+            "properties": {
+              "goal": {
+                "description": "What the Conductor has to reach. It is an instruction, so what the event\nsays belongs in the Task's description, which the Conductor reads as data.",
+                "type": "string"
+              }
+            },
+            "required": ["goal"],
+            "type": "object"
+          },
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
@@ -79653,16 +79742,25 @@
           },
           "EventSource": {
             "description": "How an event entered a Duty's durable intake (#1656).",
-            "enum": [
-              "webhook",
-              "duty_completed",
-              "node_event",
-              "watcher",
-              "topic",
-              "delayed",
-              "data_change"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "webhook",
+                  "duty_completed",
+                  "node_event",
+                  "watcher",
+                  "topic",
+                  "delayed",
+                  "data_change"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "What the Conductor reached with work this Duty handed to it (#1659).",
+                "enum": ["conductor_result"],
+                "type": "string"
+              }
+            ]
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -79699,9 +79797,24 @@
                     "enum": ["task"],
                     "type": "string"
                   },
+                  "conductor": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ConductorWork"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Hand this Task to the Conductor, whatever carries the Duty out."
+                  },
                   "description": {
                     "default": "",
                     "type": "string"
+                  },
+                  "key": {
+                    "description": "What the Task is about, at most 256 bytes. While a Task started under\na key is open, an event with that key goes to it and starts no second\none, and an unchanged event does not wake it (#1659).",
+                    "type": ["string", "null"]
                   },
                   "title": {
                     "type": "string"
@@ -80511,6 +80624,10 @@
                   }
                 ]
               },
+              "conductor": {
+                "description": "Its work goes to the Conductor, which chooses the team (#1659).",
+                "type": "boolean"
+              },
               "created_by_task": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -80562,6 +80679,7 @@
               "requester",
               "agent",
               "playbook",
+              "conductor",
               "state"
             ],
             "type": "object"
@@ -81047,6 +81165,10 @@
                 },
                 "type": "array"
               },
+              "conductor": {
+                "description": "The Conductor carries the Duty out, unless whoever installs it chooses\nan Agent (#1659).",
+                "type": "boolean"
+              },
               "goal": {
                 "type": ["string", "null"]
               },
@@ -81424,6 +81546,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -81640,6 +81766,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -82064,6 +82191,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -82280,6 +82411,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -82639,6 +82771,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -82855,6 +82991,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -96694,6 +96831,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConductorWork": {
+            "additionalProperties": false,
+            "description": "Work a Router hands to the Conductor instead of the Duty's own target.",
+            "properties": {
+              "goal": {
+                "description": "What the Conductor has to reach. It is an instruction, so what the event\nsays belongs in the Task's description, which the Conductor reads as data.",
+                "type": "string"
+              }
+            },
+            "required": ["goal"],
+            "type": "object"
+          },
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
@@ -96856,16 +97005,25 @@
           },
           "EventSource": {
             "description": "How an event entered a Duty's durable intake (#1656).",
-            "enum": [
-              "webhook",
-              "duty_completed",
-              "node_event",
-              "watcher",
-              "topic",
-              "delayed",
-              "data_change"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "webhook",
+                  "duty_completed",
+                  "node_event",
+                  "watcher",
+                  "topic",
+                  "delayed",
+                  "data_change"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "What the Conductor reached with work this Duty handed to it (#1659).",
+                "enum": ["conductor_result"],
+                "type": "string"
+              }
+            ]
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -96902,9 +97060,24 @@
                     "enum": ["task"],
                     "type": "string"
                   },
+                  "conductor": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ConductorWork"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Hand this Task to the Conductor, whatever carries the Duty out."
+                  },
                   "description": {
                     "default": "",
                     "type": "string"
+                  },
+                  "key": {
+                    "description": "What the Task is about, at most 256 bytes. While a Task started under\na key is open, an event with that key goes to it and starts no second\none, and an unchanged event does not wake it (#1659).",
+                    "type": ["string", "null"]
                   },
                   "title": {
                     "type": "string"
@@ -103211,6 +103384,10 @@
                   }
                 ],
                 "description": "The Approval Mode of its Runs. None follows the Requester's own default."
+              },
+              "conductor": {
+                "description": "Hand each piece of work to the Conductor, which chooses the team, in\nplace of an Agent or a Playbook. `goal` says what it has to reach (#1659).",
+                "type": "boolean"
               },
               "goal": {
                 "description": "Write commands that must run as inline code spans in backticks.",

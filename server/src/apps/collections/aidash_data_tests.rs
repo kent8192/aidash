@@ -1011,6 +1011,7 @@ async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_tick
 			reason: None,
 			task_id: Some(task_id),
 			started_by,
+			conductor: false,
 		};
 		duties::insert_tick(tx.as_mut(), tenant, thread, &tick)
 			.await

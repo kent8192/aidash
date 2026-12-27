@@ -807,6 +807,7 @@ mod duty_templates {
 			mission: "Fix failing CI runs.".into(),
 			procedure: "1. Read the failed job.".into(),
 			goal: None,
+			conductor: false,
 			agent: Some(EntityRef {
 				id: "ci-fixer".into(),
 				version: "1.0.0".into(),
@@ -1124,6 +1125,8 @@ mod apps {
 		for (number, version) in [(1, "2.0.0"), (2, "3.0.0")] {
 			let mut later = listing();
 			later.manifest.version = version.into();
+			// The fixture replays any key; each version is a request of its own.
+			scope.replay = None;
 			publish(&mut scope, &later, "Acme", Uuid::from_u128(number), "node")
 				.await
 				.unwrap();

@@ -6,6 +6,8 @@ A **Duty** always acts for its Requester (ADR 0142). An event is input, never a 
 
 - A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`. With `watcher.cron` (`{ "expression", "time_zone" }`) it runs at those clock times instead, never sooner than `every_seconds` after its last run.
 - Both forms read the same input: a Router `{"event", "trigger": {"id", "kind"}, "open_tasks"}`, a Watcher `{}`. As an inline script they read it on stdin; a Script tool's input schema must accept it, and its output schema must describe the Router's or Watcher's answer.
+- A Router answers one of `{"action": "drop"}`, `{"action": "act"}`, `{"action": "task", "title", "description", "key"?, "conductor"?}` and `{"action": "deliver", "task_id", "input"}`. With `key`, work still open under that key gets the event instead of a second start. With `"conductor": {"goal": "..."}`, the Conductor does the work. See `keeping-a-condition-true.md`.
+- A Duty names one of an Agent, a Playbook or the Conductor (`"conductor": true`, which needs a `goal`). `duty_create` and `duty_update` take the first two; set the Conductor with `aidash_api`.
 - A named Script tool must be approved for the Duty's Node and need no person's approval per call; otherwise the event stops with the reason.
 - `duty_create` and `duty_update` carry no scripts. Set `router`, `router_tool`, `watcher`, `watcher_tool`, and `allowed_script_tools` with `aidash_api` on `PATCH /api/duties/{id}`.
 - **Inline scripts may read Records only** via `aidash.data.records` (plus pure computation). They may **not** read Aidash data kinds, send or cancel events, or call `aidash.model.generate` or `aidash.agent.*`.
@@ -14,7 +16,7 @@ A **Duty** always acts for its Requester (ADR 0142). An event is input, never a 
 
 ## Duty Triggers and event intake
 
-Every event is recorded in the unified intake before delivery (ADR 0214). Attach triggers with `duty_create` or `duty_update`:
+Every event is recorded in the unified intake before delivery (ADR 0214). Attach triggers with `duty_create` or `duty_update`. What the Conductor reached for a Duty comes back to its Router as a `conductor_result` event without a trigger:
 
 - **`topic` trigger:** Subscribes to events sent to a topic on a Node (requires `node.read` on that Node at setup and delivery).
 - **`data_change` trigger:** Subscribes to pointer-only Record change events for a Collection on a Node. Include a `filter` search condition so busy Collections filter at delivery (`EventOutcome::Filtered`) instead of waking a Router Pod for every write.
