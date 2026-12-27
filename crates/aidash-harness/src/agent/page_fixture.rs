@@ -7,7 +7,24 @@ use std::sync::{
 	atomic::{AtomicBool, Ordering},
 };
 
-pub(super) struct NoVisibility;
+/// One step of the Run from its own task root.
+pub(super) async fn advance(
+	backend: &dyn ExecutionEnvironment,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(backend)
+				.advance(outside, run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+}
+
+struct NoVisibility;
 
 #[async_trait]
 impl ExecutionVisibility for NoVisibility {

@@ -1,4 +1,17 @@
 use super::*;
+use aidash_domain::goal::evidence::VerifiedPublicationDigest;
+
+#[track_caller]
+fn total_not_yet(run: &Run) -> u8 {
+	run.context.goal_judging.budget.as_ref().unwrap().total()
+}
+
+fn publication(digest: &str) -> Vec<VerifiedPublicationDigest> {
+	vec![VerifiedPublicationDigest {
+		destination: "reports/out.md".into(),
+		content_digest: digest.into(),
+	}]
+}
 
 // One snapshot at dispatch and one after the provider responds.
 fn stable_evidence<T: Clone>(rounds: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
@@ -468,7 +481,7 @@ async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdic
 #[tokio::test]
 async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_restart() {
 	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceDelivery};
-	use aidash_domain::goal::evidence::{AttachmentDigest, VerifiedPublicationDigest};
+	use aidash_domain::goal::evidence::AttachmentDigest;
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
@@ -499,26 +512,11 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 		.lock()
 		.unwrap()
 		.extend(stable_evidence([
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
+			publication("pub-sha-000000000001-v1"),
+			publication("pub-sha-000000000001-v1"),
+			publication("pub-sha-000000000001-v2"),
+			publication("pub-sha-000000000001-v2"),
+			publication("pub-sha-000000000001-v2"),
 		]));
 
 	let set_source_read = |run: &mut Run, content_digest: &str| {
@@ -544,100 +542,40 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		1
-	);
+	assert_eq!(total_not_yet(&fixture.run), 1);
 
 	// Round 2: equal attachments & publication, changed verified source read bytes -> resets stalled.
 	set_source_read(&mut fixture.run, &"2".repeat(64));
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		2
-	);
+	assert_eq!(total_not_yet(&fixture.run), 2);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 
 	// Round 3: equal attachments & source read, changed verified publication full digest -> resets stalled.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		3
-	);
+	assert_eq!(total_not_yet(&fixture.run), 3);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 
 	// Round 4: identical replay -> increments stalled to 2.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		4
-	);
+	assert_eq!(total_not_yet(&fixture.run), 4);
 
 	// Restart round-trip: persisted budget and last progress fingerprint survive intact.
 	let persisted = serde_json::to_string(&fixture.run).unwrap();
 	fixture.run = serde_json::from_str(&persisted).unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		4
-	);
+	assert_eq!(total_not_yet(&fixture.run), 4);
 
 	// Round 5: identical replay after restart -> hits stalled limit 3 and pauses for human input.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 3);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		5
-	);
+	assert_eq!(total_not_yet(&fixture.run), 5);
 	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
 		if matches!(wait.as_ref(), WaitingState::Human { .. })));
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
@@ -647,7 +585,6 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publication_digest_does()
 {
 	use aidash_domain::deliverable::OutsideVersion;
-	use aidash_domain::goal::evidence::VerifiedPublicationDigest;
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
@@ -677,18 +614,9 @@ async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publi
 		.lock()
 		.unwrap()
 		.extend(stable_evidence([
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-fixed-1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-fixed-1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-updated-2".into(),
-			}],
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-updated-2"),
 		]));
 
 	// Round 1: baseline.
@@ -705,17 +633,7 @@ async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publi
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		3
-	);
+	assert_eq!(total_not_yet(&fixture.run), 3);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
 
