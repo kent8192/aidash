@@ -76,7 +76,7 @@ pub struct DiscoveryBatch {
 	pub deadlines: WakeDeadlines,
 	pub next_cursor: RecoveryCursor,
 	/// When the walk over the line that offered these candidates began at its front.
-	/// A pass that resumes at a cursor takes it along (#1860).
+	/// A resumed pass keeps it even after a claim rewinds the cursor (#1860).
 	pub round: DateTime<Utc>,
 	/// The last page read was full, so candidates may follow it.
 	pub more: bool,
