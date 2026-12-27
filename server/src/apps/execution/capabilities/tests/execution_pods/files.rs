@@ -1016,13 +1016,28 @@ async fn a_conducted_participant_keeps_its_restricted_tools(
 		federation: p.f.clone(),
 	};
 
-	participant_tool_result(&p, &harness, "research", "work_return", 0).await;
 	let has = |request: &Value, name: &str| {
 		request["tools"]
 			.as_array()
 			.is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
 	};
-	let requests = p.runner.lock().model_requests.clone();
+	// A handoff may park both Runs without a work_return tool receipt.
+	// The request itself is the boundary at which the allowance must hold.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	let requests = loop {
+		let requests = p.runner.lock().model_requests.clone();
+		if requests.iter().any(|r| has(r, "work_return")) {
+			break requests;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no Participant inference among {} requests",
+			requests.len()
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	};
 	let member = requests.iter().find(|r| has(r, "work_return")).unwrap();
 	let conductor = requests.iter().find(|r| has(r, "work_handoff")).unwrap();
 	for name in [
