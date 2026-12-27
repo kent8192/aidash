@@ -2103,7 +2103,11 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 				continue;
 			}
 			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
-			assert_eq!(task.status, aidash_domain::TaskStatus::Completed, "{task:?}");
+			assert_eq!(
+				task.status,
+				aidash_domain::TaskStatus::Completed,
+				"{task:?}"
+			);
 			if task.title == "b" {
 				assert!(root_tool_result(&run, "pass").is_some());
 			}
@@ -2114,7 +2118,10 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 		}
 		tick(&worker).await;
 	}
-	assert_eq!(completed, BTreeSet::from(["a".into(), "b".into(), "c".into()]));
+	assert_eq!(
+		completed,
+		BTreeSet::from(["a".into(), "b".into(), "c".into()])
+	);
 }
 
 /// A Participant that ends its Task with `could_not` wakes the Conductor like a
