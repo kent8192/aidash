@@ -1,6 +1,9 @@
 //! Tools reserved for the Tenant Configurator and the local API surface it can call.
 use crate::registry::bindings::QualifiedRef;
 
+pub const VERSION: &str = "0.1.1";
+pub const PREVIOUS_VERSION: &str = "0.1.0";
+
 // The command providers bring their poll and cancellation operations as lifecycle companions.
 pub const SANDBOX: &[&str] = &[
 	"shell",
@@ -44,7 +47,7 @@ pub fn sandbox_version(operation: &str) -> &'static str {
 pub fn sandbox_operation<'a>(agent: &QualifiedRef, target: &'a QualifiedRef) -> Option<&'a str> {
 	let operation = target.id.strip_prefix("aidash.")?;
 	(agent.id == crate::identity::tenant_administration::CONFIGURATOR_ID
-		&& agent.version == env!("CARGO_PKG_VERSION")
+		&& matches!(agent.version.as_str(), VERSION | PREVIOUS_VERSION)
 		&& target.version == sandbox_version(operation)
 		&& agent.registry_deployment == target.registry_deployment
 		&& (SANDBOX.contains(&operation)

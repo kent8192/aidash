@@ -30,11 +30,12 @@ pub fn bindings<'a>(
 	config: &'a AgentBindings,
 	node: &'a str,
 ) -> impl Iterator<Item = NormalizedBinding> + 'a {
-	let policy = config.exposure_policy();
-	let enabled = !config
-		.remove_default
-		.iter()
-		.any(|name| policy.skill_support_tools().contains(&name.as_str()));
+	let enabled = config.exposure_policy().is_ok_and(|policy| {
+		!config
+			.remove_default
+			.iter()
+			.any(|name| policy.skill_support_tools().contains(&name.as_str()))
+	});
 	IDS.iter()
 		.copied()
 		.filter(move |id| {

@@ -24,14 +24,7 @@ pub fn catalog(
 		.binding_snapshot
 		.as_ref()
 		.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-	if !AgentConfig::from_snapshot(snapshot)?
-		.exposure_policy()
-		.is_deferred()
-	{
-		return Err(Error::Invalid(
-			"capability exposure requires the deferred@1 Exposure policy".into(),
-		));
-	}
+	let _ = AgentConfig::from_snapshot(snapshot)?.exposure_policy()?;
 	Ok(exposure::catalog(
 		snapshot,
 		specifications,
@@ -75,26 +68,41 @@ pub(super) async fn invoke(
 	// Earlier Load results of this response are staged, not exposed.
 	let state = &ctx.run.context.exposure.effective();
 	Ok(match name {
-		"capability_search" => exposure::search(
+		"capability_search" => exposure::search_with_digest(
 			&catalog,
 			state,
 			input["query"].as_str().unwrap_or_default(),
 			input["cursor"].as_str(),
+			exposure::snapshot_includes_digest(snapshot, name),
 		)?,
-		"capability_describe" => exposure::describe(&catalog, required(&input, "alias")?)?,
+		"capability_describe" => exposure::describe_with_digest(
+			&catalog,
+			required(&input, "alias")?,
+			exposure::snapshot_includes_digest(snapshot, name),
+		)?,
 		"capability_load" => exposure::load(
 			&catalog,
 			state,
 			required(&input, "alias")?,
-			required(&input, "digest")?,
+			optional_digest(&input)?,
 			ctx.run.step,
 		)?,
 		_ => return Err(Error::Invalid("unknown tool".into())),
 	})
 }
 
+fn optional_digest(input: &Value) -> Result<Option<&str>> {
+	match input.get("digest") {
+		None | Some(Value::Null) => Ok(None),
+		Some(value) => value
+			.as_str()
+			.map(Some)
+			.ok_or_else(|| Error::Invalid("digest must be a string".into())),
+	}
+}
+
 /// Read one packaged file of a Registry or direct Skill, keyed by its
-/// capability alias and digest. Binary files return metadata only.
+/// capability alias (with optional digest check). Binary files return metadata only.
 async fn asset(
 	outside: &mut crate::OutsideTx,
 	ctx: &ToolContext<'_>,
@@ -102,13 +110,13 @@ async fn asset(
 	input: &Value,
 ) -> Result<Value> {
 	let alias = required(input, "alias")?;
-	let digest = required(input, "digest")?;
+	let digest = optional_digest(input)?;
 	let path = required(input, "path")?;
 	let capability = catalog
 		.iter()
 		.find(|capability| capability.alias == alias && capability.kind == CapabilityKind::Skill)
 		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed()))?;
-	if capability.digest != digest {
+	if digest.is_some_and(|digest| capability.digest != digest) {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::CapabilityChanged.boxed(),
 		));
@@ -158,7 +166,7 @@ async fn asset(
 		}
 		CapabilityIdentity::DirectSkill { skill_id, .. } => {
 			ctx.operations
-				.direct_skill_file(outside, *skill_id, digest, path)
+				.direct_skill_file(outside, *skill_id, &capability.digest, path)
 				.await?
 		}
 		CapabilityIdentity::AgentPluginTool { .. } => {
@@ -189,7 +197,6 @@ async fn asset(
 	Ok(json!({
 		"alias": alias,
 		"path": path,
-		"digest": metadata["digest"],
 		"offset": offset,
 		"content": content,
 		"next_offset": next,

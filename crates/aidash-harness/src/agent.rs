@@ -25,7 +25,7 @@ use aidash_domain::{
 	provider::cache::{CacheDecision, CacheResolution, ResolvedCacheTtl},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
-	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
+	registry::bindings::{BindingSnapshot, QualifiedRef},
 	semantic::{Failure, InputRead},
 	tool::{
 		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
@@ -2634,7 +2634,7 @@ impl<'a> Executor<'a> {
 						);
 				}
 				let in_history = deferred && run.context.exposure.in_history();
-				let mut compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
+				let compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
 				if !isolated && !in_history {
 					run.context.exposure.activate();
 				}
@@ -2713,7 +2713,6 @@ impl<'a> Executor<'a> {
 				};
 				let mut source_instruction_slots = std::collections::BTreeMap::<String, [usize; 2]>::new();
 				let mut instruction_fragments: Vec<(&str, String)> = Vec::new();
-				let release_loads = (!deferred && !isolated).then(|| cache::release_loads(&run.context));
 				for source in source_plan
 					.iter()
 					.filter(|source| source.phase == ContextSourcePhase::Instructions)
@@ -2734,20 +2733,6 @@ impl<'a> Executor<'a> {
 								source_frame,
 							)
 							.await?;
-						// Outside deferred exposure, skill_load updates the pinned
-						// record directly. There is no pending Exposure Entry. Only
-						// a newer record that actually changed the instruction text
-						// permits a compatibility rebuild under the same bindings.
-						if !deferred
-							&& let SkillRead::Retrieved(Some(current)) = &observed
-							&& let Some(previous) = run.context.source_observation.as_ref()
-							&& previous.binding_digest == binding_digest
-							&& let Some(old) = &previous.skill
-							&& current.revision > old.revision
-							&& current.digest != old.digest
-						{
-							compatibility_rebuild = true;
-						}
 						skill_read = observed;
 						text
 					} else {
@@ -2764,9 +2749,6 @@ impl<'a> Executor<'a> {
 							.unwrap_or_default()
 					};
 					instruction_fragments.push((source.contribution_slot.as_str(), text));
-				}
-				if let Some(loads) = release_loads {
-					compatibility_rebuild |= cache::release_head_changed(&run.context, &loads);
 				}
 				let index = match run.context.exposure.head_view() {
 					Some(head) => head.index.clone(),
@@ -5998,11 +5980,11 @@ impl<'a> Executor<'a> {
 				// Load results are staged with the same save that records
 				// them and take effect with the next inference.
 				if contract.behavior.exposure_update
-					&& let Some(update) = outcome.data().and_then(|data| data.get("exposure_update"))
+					&& let Some(update) = outcome.data_mut().and_then(Value::as_object_mut).and_then(|data| data.remove("exposure_update"))
 				{
 					context
 						.exposure
-						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
+						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update)?);
 				}
 				if external_job && let Some(output) = outcome.data_mut() {
 					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
@@ -7129,28 +7111,10 @@ async fn prepare_tool_result(
 				}),
 			)
 		}
-		ResultFitting::SkillText => {
-			let output =
-				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let cut = |chars| skill_read_result(&output, chars);
-			let size = fit_tool_result(context, call, "max_chars", budget, 1, cut, proposed)?;
-			(
-				"max_chars",
-				size.map(|chars| (chars, skill_read_result(&output, chars))),
-			)
-		}
 		ResultFitting::JournalText => {
 			let output =
 				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
-			let result = |chars| {
-				let mut value = skill_read_result(&output, chars);
-				if value["deferred"] == true {
-					value["message"] = json!(
-						"No request budget remains for this Journal read. Continue on a later turn."
-					);
-				}
-				value
-			};
+			let result = |chars| journal_read_result(&output, chars);
 			let size = fit_tool_result(context, call, "max_chars", budget, 1, result, proposed)?;
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
@@ -7559,18 +7523,13 @@ fn page_reading(run: &Run, identity: &ToolIdentity) -> bool {
 }
 
 /// The pinned snapshot of a `deferred@1` Run, read from its Agent definition;
-/// `None` with legacy Exposure or without a Binding snapshot.
+/// `None` without a Binding snapshot.
 fn deferred_exposure(run: &Run) -> Result<Option<&BindingSnapshot>> {
 	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
 		return Ok(None);
 	};
-	let agent = snapshot
-		.definitions
-		.iter()
-		.find(|definition| definition.identity == snapshot.agent)
-		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	let policy = AgentBindings::from_stored(agent.definition.config.clone())?.exposure_policy();
-	Ok(policy.is_deferred().then_some(snapshot))
+	let _ = exposure::ExposurePolicy::of_snapshot(snapshot)?;
+	Ok(Some(snapshot))
 }
 /// Discoverable capabilities over the specifications dispatch advertises.
 async fn exposure_catalog(

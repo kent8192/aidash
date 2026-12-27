@@ -899,6 +899,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::RemoteSemantic(reason) => ExecutionFailure::Semantic(*reason),
 		NativeError::Context(reason) => ExecutionFailure::Context(*reason),
 		NativeError::SummaryExhausted(block) => ExecutionFailure::SummaryExhausted(*block),
+		NativeError::ExposureRetired(reason) => ExecutionFailure::ExposureRetired(reason.clone()),
 		NativeError::ProjectionRetired(reason) => {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}

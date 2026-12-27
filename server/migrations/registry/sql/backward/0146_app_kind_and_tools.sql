@@ -8,7 +8,7 @@ BEGIN
   SELECT 1 FROM public.registry
   WHERE kind = 'app'
  ) THEN
-  RAISE EXCEPTION 'registry 0145_app_kind_and_tools cannot be reversed: definitions use kind app'
+  RAISE EXCEPTION 'registry 0146_app_kind_and_tools cannot be reversed: definitions use kind app'
    USING ERRCODE = '55000';
  END IF;
  IF EXISTS(
@@ -19,14 +19,14 @@ BEGIN
      OR metadata #>> '{config,operation}' IN ('app_find', 'app_request', 'app_place', 'app_scaffold', 'app_validate', 'app_register')
     )
  ) THEN
-  RAISE EXCEPTION 'registry 0145_app_kind_and_tools cannot be reversed: definitions declare app tools'
+  RAISE EXCEPTION 'registry 0146_app_kind_and_tools cannot be reversed: definitions declare app tools'
    USING ERRCODE = '55000';
  END IF;
  IF EXISTS(
   SELECT 1 FROM public.registry
   WHERE kind = 'tool' AND metadata #> '{config,transport}' ? 'data_flows'
  ) THEN
-  RAISE EXCEPTION 'registry 0145_app_kind_and_tools cannot be reversed: definitions declare data flows'
+  RAISE EXCEPTION 'registry 0146_app_kind_and_tools cannot be reversed: definitions declare data flows'
    USING ERRCODE = '55000';
  END IF;
  original := pg_get_functiondef('public.aidash_descriptor_before_apps_0140(jsonb)'::regprocedure);

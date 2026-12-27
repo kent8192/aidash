@@ -1,10 +1,10 @@
 // reinhardt-migration-source: 1
-// ORM state for the table added in 0147_script_tool_flows (#1657 d7).
+// ORM state for the table added in 0148_script_tool_flows (#1657 d7).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0149_script_tool_flows_state", "registry")
-		.add_dependency("registry", "0148_script_tool_flows_rls")
+	Migration::new("0150_script_tool_flows_state", "registry")
+		.add_dependency("registry", "0149_script_tool_flows_rls")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {

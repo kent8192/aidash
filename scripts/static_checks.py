@@ -3103,9 +3103,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/capabilities/views/management.rs", "shell_cancel"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "shell_poll"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "skill_import"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_list"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_load"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_read"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "steer"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "thread_delete"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "thread_run"): 1,
@@ -6441,9 +6438,6 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
-    (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
-    (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
-    (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
 }
 
 
@@ -6539,7 +6533,7 @@ def check_registry_policies(root):
                 f"differs in {sorted(set(ui) ^ set(rust)) or 'order'}"
             )
         found |= {
-            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
+            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith("workspace_") or tool in {"skill_list", "skill_load", "skill_read"}
         }
     errors += [
         f"{name}: {finding}; leave the choice to registration (ADR 0249). Rust callers say "
@@ -6653,7 +6647,7 @@ SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
 # backup/delegation statements). Only the real 0137 rejection guard's array may
 # vary. A change to the validator's control flow must update this checker.
 SCRIPT_DESCRIPTOR_BASE = "0140_script_tools_descriptor.sql"
-SCRIPT_DESCRIPTOR_WRAPPER = "0145_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0146_app_kind_and_tools.sql"
 SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
 SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
 _SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")

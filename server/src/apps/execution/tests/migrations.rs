@@ -8498,7 +8498,7 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 			.all(|item| item.binding.target.id != "aidash.capability_unload")
 	);
 	assert!(fresh_unmodified_bindings.iter().any(|item| {
-		item.binding.target.id == "aidash.capability_load" && item.binding.target.version == "1.1.0"
+		item.binding.target.id == "aidash.capability_load" && item.binding.target.version == "1.2.0"
 	}));
 
 	// Boot the upgraded server against the migrated database and replay through POST /api/registry.
@@ -10642,6 +10642,7 @@ async fn retired_memory_closeout_upgrades_already_migrated_database_and_repairs_
 		.migrate_excluding(&[
 			("knowledge", "0090_repair_retired_memory_provenance"),
 			("registry", "0137_retire_memory_providers_and_normalization"),
+			("registry", "0145_deferred_exposure"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;

@@ -5,12 +5,12 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0145_app_kind_and_tools", "registry")
-		.add_dependency("registry", "0144_model_family")
+	Migration::new("0146_app_kind_and_tools", "registry")
+		.add_dependency("registry", "0145_deferred_exposure")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0145_app_kind_and_tools.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0145_app_kind_and_tools.sql").into()),
+			sql: include_str!("sql/forward/0146_app_kind_and_tools.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0146_app_kind_and_tools.sql").into()),
 		})
 }

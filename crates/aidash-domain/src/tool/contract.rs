@@ -130,7 +130,6 @@ pub enum ResultFitting {
 	/// digest over these bytes.
 	#[serde(rename = "WorkspaceRecord")]
 	ThreadRecord,
-	SkillText,
 	JournalText,
 	JournalSearch,
 	/// A `skill_asset_read` text page: `content` from `offset` to `next_offset`.
@@ -296,7 +295,6 @@ impl ToolBehavior {
 	pub fn fitting_for(&self, input: &Value) -> Option<ResultFitting> {
 		match self.fitting {
 			Some(ResultFitting::ThreadRecord) if input["kind"] == "attachment" => None,
-			Some(ResultFitting::SkillText) if input.get("skill").is_none() => None,
 			Some(ResultFitting::ThreadRecord) if input["kind"] == "file" => None,
 			other => other,
 		}
@@ -505,26 +503,6 @@ impl ToolContract {
 	pub fn digest(&self) -> crate::Result<String> {
 		Ok(crate::registry::rules::digest(&serde_json::to_value(self)?))
 	}
-	/// A remote Run without mounted Skills keeps its existing default exclusions.
-	pub fn legacy_skill_reach(&self) -> Option<Self> {
-		let legacy_skill = match &self.identity {
-			ToolIdentity::Builtin(name) => {
-				matches!(name.as_str(), "builtin:skill_list" | "builtin:skill_load")
-			}
-			ToolIdentity::Descriptor(reference) => {
-				matches!(
-					reference.id.as_str(),
-					"aidash.skill_list" | "aidash.skill_load"
-				)
-			}
-			_ => false,
-		};
-		(self.reach == ToolReach::ReceiverMaterial && legacy_skill).then(|| Self {
-			reach: ToolReach::Never,
-			..self.clone()
-		})
-	}
-
 	/// The contract a Run pinned under `digest`, if any. A Run admitted before
 	/// its provider declared Concurrency safety keeps that operation Sequential;
 	/// a legacy Read-only definition keeps its approval-gated Unsafe contract.
@@ -546,15 +524,6 @@ impl ToolContract {
 			previous.behavior.tool_call_approval = false;
 			if previous.digest()? == digest {
 				return Ok(Some(self));
-			}
-		}
-		if let Some(mut previous) = self.legacy_skill_reach() {
-			if previous.digest()? == digest {
-				return Ok(Some(previous));
-			}
-			previous.behavior.concurrency = Concurrency::Sequential;
-			if previous.digest()? == digest {
-				return Ok(Some(previous));
 			}
 		}
 		if self.behavior.fitting == Some(ResultFitting::ThreadRecord)
@@ -741,8 +710,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// it: the Home serves both commands and grants every onward hop under
 		// the whole chain (#654, #1013), so they reach the Home's Thread.
 		"agent_discover" | "task_delegate" => ToolReach::HomeWorkspace,
-		"skill_list" | "skill_load" | "skill_read" | "skill_asset_read" | "file_read"
-		| "file_search" => ToolReach::ReceiverMaterial,
+		"skill_asset_read" | "file_read" | "file_search" => ToolReach::ReceiverMaterial,
 		"subnode_create"
 		| "subnode_task"
 		| "subnode_add_member"
@@ -939,12 +907,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				_ => {}
 			}
 		}
-		"skill_read" => {
-			auth.core = Some(CorePermission::Skills);
-			auth.requirements.push(ConfiguredSkill);
-			behavior.fitting = Some(ResultFitting::SkillText);
-			behavior.media_pending = true;
-		}
 		"skill_asset_read" => {
 			auth.core = Some(CorePermission::Skills);
 			auth.requirements.push(ConfiguredSkill);
@@ -963,12 +925,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		}
 		"capability_load" => {
 			behavior.exposure_update = true;
-			contract.disclosure = DisclosureBoundary::Local;
-		}
-		"skill_list" | "skill_load" => {
-			auth.core = Some(CorePermission::Skills);
-			behavior.media_pending = name == "skill_list";
-			behavior.concurrency = Concurrency::SharedRead;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"drive_search" | "drive_publish_status" => {
@@ -1200,7 +1156,7 @@ mod tests {
 	#[test]
 	fn native_memory_contracts_require_explicit_policy_and_stay_at_home() {
 		let mut config: AgentConfig = serde_json::from_value(serde_json::json!({
-			"instructions":"Use native memory", "remove_default":["memory_amend"], "model": {"id":"model", "version":"1.0.0"}
+			"instructions":"Use native memory","exposure":{"version":"deferred@1"}, "remove_default":["memory_amend"], "model": {"id":"model", "version":"1.0.0"}
 		}))
 		.unwrap();
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
@@ -1398,14 +1354,7 @@ mod tests {
 		);
 		assert_eq!(
 			by_reach(ToolReach::ReceiverMaterial),
-			sorted(vec![
-				"skill_list",
-				"skill_load",
-				"skill_read",
-				"skill_asset_read",
-				"file_read",
-				"file_search"
-			])
+			sorted(vec!["skill_asset_read", "file_read", "file_search"])
 		);
 		assert_eq!(
 			by_reach(ToolReach::ReceiverAgents),
@@ -1566,9 +1515,6 @@ mod tests {
 			"workspace_read",
 			"workspace_observe",
 			"workspace_wait",
-			"skill_read",
-			"skill_list",
-			"skill_load",
 			"file_read",
 			"file_search",
 			"shell",
@@ -1601,8 +1547,6 @@ mod tests {
 			[
 				"workspace_read",
 				"workspace_observe",
-				"skill_read",
-				"skill_list",
 				"file_read",
 				"file_search",
 				"capability_search",
@@ -1688,9 +1632,6 @@ mod tests {
 			"workspace_read",
 			"workspace_observe",
 			"workspace_wait",
-			"skill_read",
-			"skill_list",
-			"skill_load",
 			"file_read",
 			"file_search",
 			"shell",

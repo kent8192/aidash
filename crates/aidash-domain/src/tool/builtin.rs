@@ -67,7 +67,6 @@ builtin_tools! {
 		MemoryAmend = "memory_amend",
 		FileShare = "file_share",
 		AttachmentCopy = "attachment_copy",
-		SkillRead = "skill_read",
 		SkillAssetRead = "skill_asset_read",
 		FileRead = "file_read",
 		FileSearch = "file_search",
@@ -107,8 +106,6 @@ builtin_tools! {
 		LivePreviewStop = "live_preview_stop",
 		AgentDiscover = "agent_discover",
 		TaskDelegate = "task_delegate",
-		SkillList = "skill_list",
-		SkillLoad = "skill_load",
 		McpStdio = "mcp_stdio",
 		DutyCreate = "duty_create",
 		DutyUpdate = "duty_update",
@@ -230,7 +227,6 @@ impl BuiltinTool {
 			| Self::MemoryList
 			| Self::MemoryGrep
 			| Self::MemoryRead
-			| Self::SkillRead
 			| Self::SkillAssetRead
 			| Self::FileRead
 			| Self::FileSearch
@@ -240,8 +236,6 @@ impl BuiltinTool {
 			| Self::ProcessList
 			| Self::ProcessLog
 			| Self::AgentDiscover
-			| Self::SkillList
-			| Self::SkillLoad
 			| Self::DutyList
 			| Self::RecordQuery
 			| Self::TopologySearch

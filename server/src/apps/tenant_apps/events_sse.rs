@@ -313,14 +313,21 @@ async fn stamps(tx: &mut Transaction, query: String) -> Result<BTreeMap<String, 
 		.collect())
 }
 
-/// Each Node's Duties, as a mark that moves when one is made, edited or removed.
+/// Each Node's Duties and their triggers, as a mark that moves when one is
+/// made, edited or removed.
 fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
 	let duty = |name: &'static str| Expr::col((Alias::new("d"), Alias::new(name)));
 	let thread = |name: &'static str| Expr::col((Alias::new("t"), Alias::new(name)));
+	let trigger = |name: &'static str| Expr::col((Alias::new("tr"), Alias::new(name)));
 	Query::select()
 		.column((Alias::new("t"), Alias::new("node")))
 		.expr_as(
-			Expr::cust("(EXTRACT(EPOCH FROM MAX(d.updated_at)) * 1000000)::bigint + COUNT(*)"),
+			Expr::cust(
+				"(EXTRACT(EPOCH FROM MAX(d.updated_at)) * 1000000)::bigint \
+				 + COUNT(DISTINCT d.id) \
+				 + COUNT(tr.id) \
+				 + (ABS(COALESCE(BIT_XOR(hashtextextended(tr.id::text, 0)), 0)) & 1099511627775)::bigint",
+			),
 			Alias::new("stamp"),
 		)
 		.from_as(Alias::new("duties"), Alias::new("d"))
@@ -329,6 +336,12 @@ fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
 			thread("id")
 				.eq(duty("thread_id"))
 				.and(thread("tenant").eq(duty("tenant"))),
+		)
+		.left_join(
+			TableRef::table_alias(Alias::new("duty_triggers"), Alias::new("tr")),
+			trigger("duty_id")
+				.eq(duty("id"))
+				.and(trigger("tenant").eq(duty("tenant"))),
 		)
 		.and_where(duty("tenant").eq(Expr::value(stream.tenant.as_str())))
 		.and_where(thread("node").is_in(nodes.to_vec()))

@@ -2,7 +2,7 @@
 //!
 //! Field definitions match `registry/0141_script_tools.rs` and
 //! `registry/0143_script_tools_state.rs`, and for data flows
-//! `registry/0147_script_tool_flows.rs`.
+//! `registry/0148_script_tool_flows.rs`.
 
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;

@@ -43,7 +43,8 @@ fn lists_sort_dedupe_and_cap() {
 	assert_eq!(l.patterns()[0].as_str(), "a");
 	let too_many = (0..=MAX_PATTERNS).map(|i| ToolPattern::new(format!("t{i}")).unwrap());
 	assert!(ToolList::new(too_many).is_err());
-	assert!(ToolList::defaults().matches("skill_read"));
+	assert!(ToolList::defaults().matches("skill_asset_read"));
+	assert!(!ToolList::defaults().matches("skill_read"));
 	assert!(!ToolList::defaults().matches("file_read"));
 }
 
@@ -449,7 +450,7 @@ fn an_agent_card_drops_the_core_capabilities_of_blocked_builtins() {
 		["files", "outbound", "patch"]
 	);
 	assert_eq!(
-		blocked_core_capabilities(&list(&["code_*", "file_share", "skill_read"])),
+		blocked_core_capabilities(&list(&["code_*", "file_share", "skill_asset_read"])),
 		["python", "sharing", "skills"]
 	);
 	// Tools no flag turns on clear nothing; a Registry tool is not a builtin.
