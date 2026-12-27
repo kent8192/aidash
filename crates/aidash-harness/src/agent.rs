@@ -6613,6 +6613,7 @@ fn record_model_turn(
 	calls: &[aidash_domain::provider::ToolCall],
 ) -> Result<()> {
 	let pending = answering(run)?;
+	let finalizing = pending.finalizing;
 	let provider_activity = pending.response.provider_activity.clone();
 	let reasoning = pending.response.reasoning.clone();
 	let epoch = pending.response_epoch;
@@ -6620,9 +6621,30 @@ fn record_model_turn(
 		|entry| matches!(entry.event, ContextEvent::Assistant { epoch: recorded, .. } if recorded == epoch),
 	);
 	if let Some(index) = recorded {
-		// A Provider turn opened before the citation gate holds no text; add
-		// the text the gate kept. Its journal entry stays textless, as journal
-		// entries of superseded repair diagnostics keep their originals.
+		// An activity-only entry can already be durable. Give the adopted
+		// answer its own sequence without copying activity or reasoning.
+		// On recovery rposition finds that answer, never the earlier opening.
+		if (finalizing || run.context.final_completion.is_some())
+			&& calls.is_empty()
+			&& !text.is_empty()
+			&& matches!(&run.context.history[index].event,
+				ContextEvent::Assistant { text, calls, provider_activity, .. }
+					if text.is_empty() && calls.is_empty() && !provider_activity.is_empty())
+		{
+			let answer = ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch,
+				text: text.to_owned(),
+				calls: vec![],
+				reasoning: None,
+			};
+			let growth = context::tool_event_growth(&run.context, &answer);
+			run.context.push(answer);
+			let pending = answering(run)?;
+			pending.request_tokens = pending.request_tokens.saturating_add(growth);
+			return Ok(());
+		}
+		// Non-final turns keep the original activity in the Journal.
 		if text.is_empty() {
 			return Ok(());
 		}
