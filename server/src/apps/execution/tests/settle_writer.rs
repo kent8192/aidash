@@ -2382,7 +2382,7 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	.await;
 	for transient in [true, false] {
 		assert!(
-			!settle::failed(first, scope, card, attempt, &error, transient)
+			!settle::failed(first, None, scope, card, attempt, &error, transient)
 				.await
 				.unwrap()
 		);
