@@ -1,5 +1,13 @@
 # Aidash native migration history
 
+For ADR 0267, `registry/0139_prompt_cache_ttl` (after
+`registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
+to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
+stored Agent definitions. Replacing the PostgreSQL validation function requires
+SQL DDL because Reinhardt has no typed operation for PL/pgSQL function bodies.
+Reversal restores the prior validator and fails while any stored Agent
+definition still declares `prompt_cache_ttl`.
+
 For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
 `registry/0137_retire_memory_providers_and_normalization`) strips the retired
 `metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`

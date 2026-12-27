@@ -996,6 +996,7 @@ impl RequestBudget<'_> {
 			cache_scope: Some(scope.clone()),
 			// Enabled per step by the harness.
 			cache_breakpoints: false,
+			cache_ttl: None,
 			tool_choice_none: false,
 			in_history_exposure,
 			routing_run: None,

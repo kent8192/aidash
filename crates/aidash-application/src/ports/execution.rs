@@ -69,6 +69,9 @@ pub struct ExecutionAgent {
 	/// As pinned through the Run's Binding snapshot; `None` means enabled
 	/// (ADR 0115).
 	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
+	/// As pinned through the Run's Binding snapshot; `None` means `auto`
+	/// (ADR 0267).
+	pub prompt_cache_ttl: Option<aidash_domain::projection::PromptCacheTtl>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.

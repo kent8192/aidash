@@ -42,6 +42,7 @@ impl OpenRouterProvider {
 		operation: Operation,
 		max_output_tokens: Option<u32>,
 		cache_breakpoints: bool,
+		extended_cache_ttl: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -51,6 +52,7 @@ impl OpenRouterProvider {
 			operations: vec![operation],
 			max_output_tokens,
 			cache_breakpoints,
+			extended_cache_ttl,
 			call: None,
 			hosts: vec![],
 		});
@@ -393,6 +395,7 @@ fn discovery_context(context: &Context, config: &ModelConfig) -> Context {
 		operations: vec![Operation::Discovery],
 		max_output_tokens: Some(1),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		call: None,
 		hosts: vec![],
 	});
@@ -582,6 +585,15 @@ impl ModelProvider for OpenRouterProvider {
 						self.config.model_id
 					)));
 				}
+				if request.cache_ttl
+					== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour)
+					&& !self.config.supports_extended_cache_ttl()
+				{
+					return Err(Error::Invalid(format!(
+						"model {} does not support 1h prompt cache TTL",
+						self.config.model_id
+					)));
+				}
 
 				// Derive the salt before any provider traffic: a node without the
 				// requested key version sends nothing rather than an unsalted request.
@@ -627,6 +639,9 @@ impl ModelProvider for OpenRouterProvider {
 						Operation::Chat,
 						request.max_output_tokens,
 						request.cache_breakpoints,
+						request.cache_breakpoints
+							&& request.cache_ttl
+								== Some(aidash_domain::provider::cache::ResolvedCacheTtl::OneHour),
 						request.provider_tools.clone(),
 					),
 				)
@@ -667,11 +682,11 @@ impl ModelProvider for OpenRouterProvider {
 						// A captured prefix keeps the markers it was sent with, so
 						// this call needs the authority to send them again. It is only
 						// replayed when this model accepts them.
-						context
-							.inference
-							.as_mut()
-							.expect("inference context")
-							.cache_breakpoints |= aidash_domain::provider::has_breakpoints(&body);
+						let inference = context.inference.as_mut().expect("inference context");
+						inference.cache_breakpoints |=
+							aidash_domain::provider::has_breakpoints(&body);
+						inference.extended_cache_ttl |=
+							aidash_domain::provider::has_extended_cache_ttl(&body);
 						let wire_body =
 							aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
 						cache::observe_wire_body(
@@ -929,16 +944,21 @@ fn caches_as_declared(
 	wire: aidash_domain::model::WireApi,
 	stored: &Value,
 ) -> bool {
-	let marked = match wire {
-		aidash_domain::model::WireApi::Chat => aidash_domain::provider::has_breakpoints(stored),
-		aidash_domain::model::WireApi::Responses => {
-			aidash_domain::provider::responses::has_breakpoints(stored)
-		}
+	let (marked, extended_ttl) = match wire {
+		aidash_domain::model::WireApi::Chat => (
+			aidash_domain::provider::has_breakpoints(stored),
+			aidash_domain::provider::has_extended_cache_ttl(stored),
+		),
+		aidash_domain::model::WireApi::Responses => (
+			aidash_domain::provider::responses::has_breakpoints(stored),
+			aidash_domain::provider::responses::has_extended_cache_ttl(stored),
+		),
 	};
 	let options = config
 		.explicit_cache_only()
 		.then(|| json!({"mode": "explicit"}));
 	(!marked || config.accepts_cache_breakpoints())
+		&& (!extended_ttl || config.supports_extended_cache_ttl())
 		&& stored.get("prompt_cache_options") == options.as_ref()
 }
 

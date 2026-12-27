@@ -798,3 +798,96 @@ fn compaction_threshold_rejects_invalid_wire_representations(#[case] threshold: 
 	});
 	assert!(serde_json::from_value::<ModelConfig>(raw).is_err());
 }
+
+#[rstest::rstest]
+#[case::anthropic_auto_long(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	None,
+	None,
+	true,
+	Some(ResolvedCacheTtl::OneHour)
+)]
+#[case::anthropic_auto_short(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	None,
+	Some(PromptCacheTtl::Auto),
+	false,
+	Some(ResolvedCacheTtl::FiveMinutes)
+)]
+#[case::anthropic_override_5m(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	None,
+	Some(PromptCacheTtl::FiveMinutes),
+	true,
+	Some(ResolvedCacheTtl::FiveMinutes)
+)]
+#[case::anthropic_override_1h(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	None,
+	Some(PromptCacheTtl::OneHour),
+	false,
+	Some(ResolvedCacheTtl::OneHour)
+)]
+#[case::anthropic_agent_opted_out(
+	"anthropic/claude-haiku-5.5",
+	Some("explicit"),
+	Some(PromptCache::Off),
+	Some(PromptCacheTtl::OneHour),
+	true,
+	None
+)]
+#[case::openai_gpt6_clamps_1h_to_5m(
+	"openai/gpt-6.1-terra",
+	Some("explicit"),
+	None,
+	Some(PromptCacheTtl::OneHour),
+	true,
+	Some(ResolvedCacheTtl::FiveMinutes)
+)]
+#[case::openai_gpt56_clamps_auto_long_to_5m(
+	"openai/gpt-5.6-codex",
+	Some("explicit"),
+	None,
+	None,
+	true,
+	Some(ResolvedCacheTtl::FiveMinutes)
+)]
+#[case::gemini_automatic_ignores_1h(
+	"google/gemini-3.8-flash",
+	None,
+	None,
+	Some(PromptCacheTtl::OneHour),
+	true,
+	None
+)]
+#[case::unsupported_ignores_1h(
+	"vendor/model",
+	None,
+	None,
+	Some(PromptCacheTtl::OneHour),
+	true,
+	None
+)]
+fn prompt_cache_ttl_resolves_per_role_and_clamps_non_anthropic_routes(
+	#[case] model_id: &str,
+	#[case] cache_mode: Option<&str>,
+	#[case] agent_cache: Option<PromptCache>,
+	#[case] agent_ttl: Option<PromptCacheTtl>,
+	#[case] long_lived_role: bool,
+	#[case] expected: Option<ResolvedCacheTtl>,
+) {
+	let model = cached_model(model_id, cache_mode);
+	assert_eq!(
+		model.resolve_prompt_cache_ttl(agent_cache, agent_ttl, long_lived_role),
+		expected
+	);
+	let expected_standalone = (expected.is_some()).then_some(ResolvedCacheTtl::FiveMinutes);
+	assert_eq!(
+		model.resolve_standalone_prompt_cache_ttl(agent_cache),
+		expected_standalone
+	);
+}

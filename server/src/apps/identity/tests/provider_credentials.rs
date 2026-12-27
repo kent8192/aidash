@@ -1814,6 +1814,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		operations: vec![aidash_application::provider_access::Operation::Chat],
 		max_output_tokens: None,
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		call: None,
 		hosts: vec![],
 	});

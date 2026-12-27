@@ -119,8 +119,14 @@ impl TokenIssuer for CapabilityIssuer {
 				&& (!decision_discovery
 					|| request.max_output_tokens.is_some()
 					|| request.cache_breakpoints
+					|| request.extended_cache_ttl
 					|| !request.provider_tools.is_empty()
 					|| request.call.is_none_or(|call| call.is_nil())))
+			|| (request.extended_cache_ttl
+				&& (!request.cache_breakpoints
+					|| !aidash_domain::model::EXTENDED_CACHE_TTL_PREFIXES
+						.iter()
+						.any(|prefix| request.model.starts_with(prefix))))
 			|| (!context.is_decision()
 				&& (request.max_output_tokens == Some(0) || (request.max_output_tokens.is_none() && !generative) || !request.hosts.is_empty()))
 			|| context.tenant != credential.tenant
@@ -237,6 +243,7 @@ impl TokenIssuer for CapabilityIssuer {
 			output_limit,
 			max_output_tokens,
 			cache_breakpoints: request.cache_breakpoints,
+			extended_cache_ttl: request.extended_cache_ttl,
 			hosts: if decision_discovery {
 				vec![]
 			} else {

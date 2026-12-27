@@ -1517,11 +1517,16 @@ pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 			&& thread.participants.iter().any(|member| member == id)
 			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
 	});
+	let asks = doc.threads.iter().any(|thread| {
+		thread.writers.iter().any(|writer| writer == id)
+			&& thread.ask.iter().any(|[asker, _]| asker == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
 		moderator,
 		board,
+		asks,
 	})
 }
 

@@ -4697,6 +4697,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: true,
 				moderator: true,
 				board: false,
+				asks: true,
 			})
 		))
 	);
@@ -4714,6 +4715,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: false,
 				moderator: false,
 				board: true,
+				asks: true,
 			})
 		))
 	);
@@ -4740,6 +4742,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: true,
 				moderator: false,
 				board: true,
+				asks: true,
 			})
 		))
 	);

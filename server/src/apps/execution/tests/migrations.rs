@@ -9455,7 +9455,10 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	let pre = deployment_command_excluding(
 		&db.owner_url,
 		directory,
-		&[("registry", "0138_retire_exposure_budgets_and_unload")],
+		&[
+			("registry", "0138_retire_exposure_budgets_and_unload"),
+			("registry", "0139_prompt_cache_ttl"),
+		],
 	)
 	.arg("migrate")
 	.output()
