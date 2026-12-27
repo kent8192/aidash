@@ -240,7 +240,7 @@ pub async fn due_read_only(
 		aidash_domain::activation::SchedulingDecision::CardWriterOwned { .. } => return Ok(None),
 		aidash_domain::activation::SchedulingDecision::DeferUntil(None) => return Ok(None),
 		aidash_domain::activation::SchedulingDecision::DeferUntil(Some(wake_at)) => Some(wake_at),
-		aidash_domain::activation::SchedulingDecision::ClaimableNow => Some(now),
+		aidash_domain::activation::SchedulingDecision::ClaimableNow { due_at } => Some(due_at),
 		aidash_domain::activation::SchedulingDecision::CheckTrigger(trigger) => match trigger {
 			aidash_domain::run_state::ActivationTrigger::TaskWait {
 				wake_at,

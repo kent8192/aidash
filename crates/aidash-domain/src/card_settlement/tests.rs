@@ -189,8 +189,14 @@ fn activation_connects_to_scheduling_contract() {
 	);
 	assert_eq!(
 		evaluate_scheduling(&SchedulingContract::WorkerNow, t0),
-		SchedulingDecision::ClaimableNow
+		SchedulingDecision::ClaimableNow { due_at: t0 }
 	);
+	for wake_at in [t0 - Duration::seconds(5), t0] {
+		assert_eq!(
+			evaluate_scheduling(&SchedulingContract::Deadline { wake_at }, t0),
+			SchedulingDecision::ClaimableNow { due_at: wake_at }
+		);
+	}
 	assert_eq!(
 		evaluate_scheduling(
 			&SchedulingContract::Deadline {

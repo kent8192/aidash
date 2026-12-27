@@ -364,7 +364,8 @@ impl Model for RunActivationModel {
 				}
 				let run_slot = w.to_run_slot();
 				match evaluate_scheduling(&run_slot.scheduling(), now) {
-					SchedulingDecision::ClaimableNow if !lease_live => {
+					SchedulingDecision::ClaimableNow { due_at } if !lease_live => {
+						assert!(due_at <= now);
 						let tok = w.next_token;
 						w.next_token += 1;
 						let lease_until_tick = w.tick + 2;

@@ -342,10 +342,15 @@ pub struct ObligationTransition {
 /// Result of translating PR 2's [`SchedulingContract`] into an Activation decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchedulingDecision {
-	ClaimableNow,
+	/// Keep the original deadline so overdue work retains its ordering.
+	ClaimableNow {
+		due_at: DateTime<Utc>,
+	},
 	DeferUntil(Option<DateTime<Utc>>),
 	CheckTrigger(ActivationTrigger),
-	CardWriterOwned { request_id: Uuid },
+	CardWriterOwned {
+		request_id: Uuid,
+	},
 }
 
 /// Connect PR 2's [`SchedulingContract`] to Activation delivery semantics:
@@ -360,9 +365,9 @@ pub fn evaluate_scheduling(
 			request_id: *request_id,
 		},
 		SchedulingContract::None => SchedulingDecision::DeferUntil(None),
-		SchedulingContract::WorkerNow => SchedulingDecision::ClaimableNow,
+		SchedulingContract::WorkerNow => SchedulingDecision::ClaimableNow { due_at: now },
 		SchedulingContract::Deadline { wake_at } if *wake_at <= now => {
-			SchedulingDecision::ClaimableNow
+			SchedulingDecision::ClaimableNow { due_at: *wake_at }
 		}
 		SchedulingContract::Deadline { wake_at } => SchedulingDecision::DeferUntil(Some(*wake_at)),
 		SchedulingContract::Activation(trigger) => {
