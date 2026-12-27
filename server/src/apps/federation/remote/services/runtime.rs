@@ -987,7 +987,33 @@ impl Home {
 					.ok_or(Error::ForbiddenBecause(
 						aidash_domain::ForbiddenReason::NotGranted,
 					))?;
-			let (sender, handoff) = self.admitted_origin(op, &data).await?;
+			let (mut sender, handoff) = self.admitted_origin(op, &data).await?;
+			// Delivery evidence needs both the grant and the recipient's
+			// live mapping (ADR 0212). Other callbacks act as the Node.
+			use crate::authorization::remote::execution::queue_deliveries::{
+				DECIDE_OPERATION, READ_OPERATION,
+			};
+			if matches!(op, READ_OPERATION | DECIDE_OPERATION) {
+				use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
+				let record = crate::bootstrap::peer_admission_records(&self.federation.store)
+					.record(self.run.id)
+					.await?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?;
+				if record.grant_id != grant
+					|| record.source_node != self.run.home_node
+					|| sender.node.as_ref() != Some(&record.node)
+					|| sender.tenant.as_str() != record.tenant
+				{
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
+				}
+				sender.subject = Some(record.subject_chain.first().cloned().ok_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+				)?);
+			}
 			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;

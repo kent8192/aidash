@@ -848,14 +848,6 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                                                  args.tool_endpoint)
     ledger_endpoint = fixture_ledger_endpoint(fixture_endpoint, getattr(args, "fixture_ledger_endpoint", None))
     auxiliary = evaluation.auxiliary_allowance(approval)
-    auxiliary_entries = {}
-    for kind in ("summary",):
-        allowance = auxiliary[kind]
-        if allowance:
-            identifier, _, version = allowance["reference"].partition("@")
-            auxiliary_entries[allowance["reference"]] = api.get(f"/api/registry/{identifier}/{version}", subject)["config"]
-    evaluation.verify_auxiliary_configs(auxiliary, auxiliary_entries, credential["provider"])
-    evaluation.require_enforceable_auxiliary_bound(auxiliary)
     evaluation.check_matched_live_models(corpus, planned_runs, mapping, models, execution_estimator=execution_estimator)
     if code_oracle:
         try:

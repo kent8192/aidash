@@ -149,11 +149,13 @@ impl Definition {
 	}
 }
 
-pub(crate) async fn definition(
+/// The gateway checks the scoped Tenant, ID, version and Registry kind under
+/// FOR SHARE. System declarations only need this proof of registration (ADR 0202).
+pub(crate) async fn require_definition(
 	tx: &mut dyn TransactionExecutor,
 	id: &str,
 	version: &str,
-) -> Result<Definition> {
+) -> Result<()> {
 	if !crate::database::lock_order::gateway_found_late(
 		tx,
 		crate::database::lock_order::GatewayLock::Definition {
@@ -165,6 +167,15 @@ pub(crate) async fn definition(
 	{
 		return Err(Error::NotFound(format!("entity {id}@{version}")));
 	}
+	Ok(())
+}
+
+pub(crate) async fn definition(
+	tx: &mut dyn TransactionExecutor,
+	id: &str,
+	version: &str,
+) -> Result<Definition> {
+	require_definition(tx, id, version).await?;
 	definition_where(tx, Expr::cust(SCOPE_TENANT).into(), id, version, false).await
 }
 
@@ -261,11 +272,12 @@ pub(crate) async fn insert_definition(
 	// matches `value` and re-locking it after a sorted pre-lock pass inverts
 	// Registry's key order.
 	if !inserted
-		&& definition(tx, &entry.id, &entry.version)
-			.await?
-			.metadata
-			.into_inner()
-			!= value
+		&& aidash_domain::registry::bindings::canonical_registration_value(
+			&definition(tx, &entry.id, &entry.version)
+				.await?
+				.metadata
+				.into_inner(),
+		) != aidash_domain::registry::bindings::canonical_registration_value(&value)
 	{
 		return Err(Error::Conflict(
 			"published versions are immutable; choose a new version".into(),

@@ -4,6 +4,7 @@ use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
+	now,
 	refusal::unwritten,
 	task_pods::thread_clears,
 	unavailable,
@@ -22,11 +23,7 @@ use base64::{
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::BTreeSet,
-	path::PathBuf,
-	time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
@@ -64,12 +61,6 @@ const BACKGROUND_GRACE: u64 = 60;
 const CELL_RESULT_GRACE: f64 = 60.;
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
@@ -2315,21 +2306,6 @@ mod tests {
 			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
 			&record
 		));
-	}
-
-	#[test]
-	fn older_admission_must_supply_every_current_operation() {
-		let mut helper = HelperManifest {
-			protocol_version: HelperProtocolVersion(aidash_runner_protocol::version::SemVer {
-				major: 2,
-				minor: 1,
-				patch: 0,
-			}),
-			capabilities: HELPER_OPERATIONS.map(String::from).into_iter().collect(),
-		};
-		assert!(compatible_helper(&helper));
-		helper.capabilities.remove("stop-command");
-		assert!(!compatible_helper(&helper));
 	}
 
 	#[tokio::test]

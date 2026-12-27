@@ -790,6 +790,160 @@ mod scoped_pair_composition {
 }
 use scoped_pair_composition::scoped_pair;
 
+#[rstest::rstest]
+#[case::plain(false)]
+#[case::provider_retry(true)]
+#[tokio::test]
+async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
+	#[future(awt)] scoped_pair: Pair,
+	#[case] retry: bool,
+) {
+	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
+	use aidash_server::apps::execution::repositories::RecoveryRepository;
+
+	let p = scoped_pair;
+	p.step().await;
+	let mut lease = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	assert_eq!(run.phase().as_str(), "THINKING");
+	let recovery = RecoveryRepository {
+		store: p.b.store.clone(),
+	};
+	if retry {
+		use aidash_domain::run_state::{RetryState, RunEventKind, TransientError, WaitKind};
+		run.recovery.retry = Some(RetryState {
+			count: 2,
+			at: run.updated_at,
+			waits: 0,
+		});
+		run.causes.wait(
+			WaitKind::Provider,
+			"provider backoff",
+			Some(TransientError::ProviderThrottle),
+		);
+		recovery
+			.save(&run, lease, RunEventKind::Retrying)
+			.await
+			.unwrap();
+		lease = Uuid::new_v4();
+		run = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+		assert_eq!(run.id, p.admission);
+		assert_eq!(run.recovery.retry.as_ref().unwrap().count, 2);
+	}
+	recovery
+		.pause(
+			&run,
+			lease,
+			"no verified media route",
+			Pause::MediaRoute,
+			None,
+		)
+		.await
+		.unwrap();
+	let paused = p.run().await;
+	assert_eq!(paused.control.as_str(), "PAUSED");
+	assert_eq!(paused.causes.wait_detail(), Some("no verified media route"));
+
+	// No worker can save another step between Resume and these reads.
+	let (status, resumed) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for execution in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(execution["control"], "ACTIVE", "{execution}");
+		assert_eq!(execution["phase"], "THINKING", "{execution}");
+		let wait = &execution["causes"]["current_wait"];
+		if retry {
+			assert_eq!(wait["kind"], "provider", "{execution}");
+			assert_eq!(execution["wait_resolver"]["kind"], "timer", "{execution}");
+			assert!(!execution.to_string().contains("no verified media route"));
+		} else {
+			assert!(wait.is_null(), "{execution}");
+		}
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.control.as_str(), "ACTIVE");
+	if retry {
+		assert_eq!(
+			stored.causes.current_wait.as_ref().unwrap().kind,
+			aidash_domain::run_state::WaitKind::Provider
+		);
+		assert_ne!(stored.causes.wait_detail(), Some("no verified media route"));
+		assert_eq!(
+			stored.causes.last_transient_error,
+			run.causes.last_transient_error
+		);
+		assert_eq!(json!(stored.recovery.retry), json!(run.recovery.retry));
+	} else {
+		assert!(stored.causes.current_wait.is_none());
+	}
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		paused.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let token = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	common::pause_leased_question(&p.b, &mut run, token).await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, held) = request(&p.aa, &p.token, "POST", &path, json!({"action":"pause"})).await;
+	assert_eq!(status, 200, "{held}");
+	assert_eq!(
+		p.run().await.causes.wait_detail(),
+		Some("authority withdrawn")
+	);
+	let (status, resumed) =
+		request(&p.aa, &p.token, "POST", &path, json!({"action":"resume"})).await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for view in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(view["control"], "ACTIVE", "{view}");
+		assert_eq!(view["wait_resolver"]["kind"], "human_request", "{view}");
+		assert_eq!(view["causes"]["current_wait"]["kind"], "person", "{view}");
+		assert!(!view.to_string().contains("authority withdrawn"));
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.causes.wait_detail(), Some("Waiting for an answer"));
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		run.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]
@@ -7793,6 +7947,153 @@ async fn the_executor_recovers_all_pages_of_admitted_home_messages(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completion(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let reason = "The instrument is offline";
+	p.model.material_calls.lock().await.push_back((
+		"task_outcome".into(),
+		json!({"outcome":"could_not","reason":reason}),
+	));
+	step_to_model_request(&p, 1).await;
+	// Consume the first request's notification before holding the second.
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the first request notified the model fixture");
+	for _ in 0..12 {
+		if p.run().await.phase() == aidash_domain::RunPhase::Thinking {
+			break;
+		}
+		p.step().await;
+	}
+	let declared = p.run().await;
+	assert_eq!(declared.phase(), aidash_domain::RunPhase::Thinking);
+	let declaration = declared.context.task_outcome.as_ref().unwrap();
+	assert_eq!(
+		declaration.outcome,
+		aidash_domain::goal::TaskOutcome::CouldNot
+	);
+	assert_eq!(declaration.reason.as_deref(), Some(reason));
+	assert!(declared.context.final_completion.is_none());
+	assert!(declared.context.final_settlement.is_none());
+	assert_eq!(p.requests.lock().await.len(), 1);
+
+	// Stop from Home while the provider still holds the next response.
+	p.model.hold.store(true, Ordering::Release);
+	let worker = Harness {
+		federation: p.b.clone(),
+	};
+	let step = tokio::spawn(async move { worker.worker_once().await.unwrap() });
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		p.model.entered.notified(),
+	)
+	.await
+	.expect("the second inference reached the provider");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	p.model.hold.store(false, Ordering::Release);
+	p.model.release.notify_one();
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_secs(60), step)
+			.await
+			.expect("the cancelled inference returned")
+			.unwrap()
+	);
+	assert_eq!(status, 200, "{body}");
+	let pending = p.run().await;
+	assert_eq!(pending.control, aidash_domain::RunControl::Cancelled);
+	assert!(pending.state.failure_delivery(), "{pending:?}");
+	assert_eq!(pending.causes.end_detail(), Some(reason));
+
+	// A fresh delivery worker can close this attempt without another provider call.
+	p.step().await;
+	let ended = p.run().await;
+	assert_eq!(ended.phase(), aidash_domain::RunPhase::Cancelled);
+	assert!(ended.causes.current_wait.is_none());
+	assert_eq!(
+		ended.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(ended.causes.end_detail(), Some(reason));
+	assert_eq!(ended.context.task_outcome, declared.context.task_outcome);
+	assert!(ended.lease_owner.is_none());
+	assert_eq!(p.requests.lock().await.len(), 2);
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(task.status, aidash_domain::TaskStatus::Cancelled);
+	let snapshot =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert!(snapshot.messages.iter().all(|m| m.completion.is_none()));
+	let attempt = aidash_domain::settlement::AttemptId::for_run(
+		p.admission,
+		declared.context.completion_attempt,
+	);
+	for (admission, id, confirmed) in [
+		(p.admission, attempt.as_uuid(), true),
+		(p.admission, Uuid::new_v4(), false),
+		(Uuid::new_v4(), attempt.as_uuid(), false),
+	] {
+		let (status, body) = command_refusals::command_as(
+			&p,
+			p.grant,
+			admission,
+			"run_message_cancelled_attempt",
+			json!({"attempt_id": id}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body, json!(confirmed));
+	}
+	for node in [&p.a, &p.b] {
+		// orm-query-exception: count all attempts in the same snapshot as the disposition.
+		let settlement: (Uuid, Uuid, String, Option<Uuid>, i64) = sqlx::query_as(
+			&Query::select()
+				.columns(
+					[
+						"run_id",
+						"attempt_id",
+						"disposition_kind",
+						"completion_message_id",
+					]
+					.map(Alias::new),
+				)
+				.expr(Expr::cust("COUNT(*) OVER ()"))
+				.from(Alias::new("execution_task_settlements"))
+				.and_where(Expr::col("task_id").eq(Expr::value(p.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(node.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(
+			settlement,
+			(
+				p.admission,
+				attempt.as_uuid(),
+				"cancelled".to_owned(),
+				None,
+				1
+			)
+		);
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn revocation_during_remote_inference_discards_response_and_cancel_closes_both_sides(
 	#[future(awt)] scoped_pair: Pair,
 ) {
@@ -11965,11 +12266,13 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 /// The real final-completion owner survives deletion, while a cached Home cannot
 /// use restoration to admit a different effect.
 #[rstest::rstest]
-#[case::saved_finalization(false)]
-#[case::saved_failure(true)]
+#[case::saved_finalization(false, false)]
+#[case::saved_failure(true, false)]
+#[case::receiver_only_deletion_after_could_not(true, true)]
 #[tokio::test]
 async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	#[case] saved_failure: bool,
+	#[case] declared: bool,
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let mut p = scoped_pair;
@@ -11997,7 +12300,18 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	let task = home.task().await.unwrap();
 	let artifact =
 		aidash_domain::deliverable::Completion::new(task.id, &run.completion_key(), text, None);
-	run.context.final_completion = Some(Box::new(artifact.clone()));
+	if declared {
+		run.context.task_outcome = Some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: Some("The instrument is offline".into()),
+		});
+		run.causes.end(
+			aidash_domain::run_state::TerminalCause::declared(run.context.task_outcome.as_ref())
+				.unwrap(),
+		);
+	} else {
+		run.context.final_completion = Some(Box::new(artifact.clone()));
+	}
 	if saved_failure {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::FailureDelivery {
@@ -12180,6 +12494,24 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.as_str(),
 		if saved_failure { "FAILED" } else { "COMPLETED" }
 	);
+	if declared {
+		let attempt =
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+		for store in [&p.a.store, &p.b.store] {
+			let disposition: String = sqlx::query_scalar(
+				&Query::select()
+					.column(Alias::new("disposition_kind"))
+					.from(Alias::new("execution_task_settlements"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("attempt_id").eq(Expr::value(attempt.as_uuid())))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+			assert_eq!(disposition, "failed");
+		}
+	}
 	// Cancel reports an already terminal semantic outcome without rewriting it.
 	let (status, terminal) = common::peer_request(
 		&p.ba,

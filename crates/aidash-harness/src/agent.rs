@@ -22,10 +22,10 @@ use aidash_domain::{
 	lost_call::{NothingCommitted, UnknownOutcome},
 	media::ModelMedia,
 	model::ModelConfig,
-	provider::cache::{CacheDecision, CacheResolution},
+	provider::cache::{CacheDecision, CacheResolution, ResolvedCacheTtl},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
-	registry::bindings::{AgentBindings, BindingSnapshot},
+	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
 	semantic::{Failure, InputRead},
 	tool::{
 		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
@@ -37,18 +37,37 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+fn descriptor_config<'a>(context: &'a Context, identity: &QualifiedRef) -> Option<&'a Value> {
+	let snapshot = context.binding_snapshot.as_ref()?;
+	snapshot
+		.bindings
+		.iter()
+		.find(|binding| binding.identity == *identity)
+		.map(|binding| &binding.definition.config)
+}
+
+/// Whether this Run's role expects cross-Stint waits under `prompt_cache_ttl: auto` (ADR 0267).
+fn expects_cross_stint_waits(run: &Run, tools: &Tools) -> bool {
+	run.agent_id == aidash_domain::tool::conductor::ID
+		|| run
+			.context
+			.role_prompt
+			.as_ref()
+			.is_some_and(aidash_domain::role_prompts::Pinned::expects_cross_stint_waits)
+		|| tools.values().any(|tool| {
+			matches!(
+				&tool.contract().identity,
+				ToolIdentity::Builtin(id) if id == "builtin:ask"
+			)
+		})
+}
+
 /// Resolve a receipt's authority from the admitted binding, never the call alias.
 fn core_operation<'a>(context: &'a Context, identity: &'a ToolIdentity) -> Option<&'a str> {
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
 		ToolIdentity::Descriptor(identity) => {
-			let binding = context
-				.binding_snapshot
-				.as_ref()?
-				.bindings
-				.iter()
-				.find(|binding| binding.identity == *identity)?;
-			let config = &binding.definition.config;
+			let config = descriptor_config(context, identity)?;
 			let operation = config["operation"].as_str()?;
 			let provider = aidash_domain::tool::providers::core_provider(operation)?;
 			(config["provider"] == provider).then_some(operation)
@@ -119,17 +138,8 @@ fn team_action_receipt(
 fn named_operation<'a>(run: &'a Run, identity: &'a ToolIdentity) -> Option<&'a str> {
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
-		ToolIdentity::Descriptor(identity) => run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.and_then(|snapshot| {
-				snapshot
-					.bindings
-					.iter()
-					.find(|binding| binding.identity == *identity)
-			})
-			.and_then(|binding| binding.definition.config["operation"].as_str())
+		ToolIdentity::Descriptor(identity) => descriptor_config(&run.context, identity)
+			.and_then(|config| config["operation"].as_str())
 			.or_else(|| identity.id.strip_prefix("aidash.")),
 		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => None,
 	}
@@ -1501,6 +1511,9 @@ impl<'a> Executor<'a> {
 			rendered_dependencies = Some(rendered);
 			request.routing_run = Some(run.id);
 			request.cache_breakpoints = prompt_cache == CacheResolution::Markers;
+			request.cache_ttl = request
+				.cache_breakpoints
+				.then_some(ResolvedCacheTtl::FiveMinutes);
 
 			request
 		} else {
@@ -1757,6 +1770,7 @@ impl<'a> Executor<'a> {
 				CacheDecision {
 					resolution: prompt_cache,
 					breakpoints: request.cache_breakpoints,
+					cache_ttl: request.cache_ttl,
 				},
 			)
 			.await;
@@ -2514,6 +2528,11 @@ impl<'a> Executor<'a> {
 				let mut policy = context::policy::Effective::of(agent.context_policy.as_ref());
 				let model = self.environment.provider(model_cfg.clone())?;
 				let tools = self.environment.binding_resolver().tools(run).await?;
+				let main_cache_ttl = model_cfg.resolve_prompt_cache_ttl(
+					agent.prompt_cache,
+					agent.prompt_cache_ttl,
+					expects_cross_stint_waits(run, &tools),
+				);
 				let task = home.task().await?;
 				if task.status == aidash_domain::TaskStatus::Completed {
 					run.state = RunState::Completed(TerminalState {});
@@ -2570,16 +2589,16 @@ impl<'a> Executor<'a> {
 				if !isolated && !in_history {
 					run.context.exposure.activate();
 				}
-				if in_history && let Some((snapshot, budgets)) = deferred_exposure(run)? {
+				if in_history && let Some(snapshot) = deferred_exposure(run)? {
 					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
 					let mut state = run.context.exposure.clone();
 					let provider_rebase = state.rebase_for_provider_tools(|alias| {
 						aidash_domain::context::is_provider_owned(snapshot, alias)
 					});
 					let advance = if cache_features.rendering {
-						state.advance_with_journal(&budgets, &catalog)?
+						state.advance_with_journal(&catalog)?
 					} else {
-						state.advance(&budgets, &catalog)?
+						state.advance(&catalog)
 					};
 					let entry = match &advance.entry {
 						Some(plan) => Some(
@@ -2593,19 +2612,19 @@ impl<'a> Executor<'a> {
 						run.context.push(ContextEvent::ExposureEntry { entry });
 					}
 					if advance.rebased {
-						tracing::info!(run = %run.id, "Request Head rewritten: the visible exposure budget was exceeded");
+						tracing::info!(run = %run.id, "Request Head rewritten: mandatory exposure changed");
 					}
 					if provider_rebase {
-						tracing::info!(run = %run.id, "Request Head rewritten: a provider-owned tool was loaded or unloaded");
+						tracing::info!(run = %run.id, "Request Head rewritten: a provider-owned tool was loaded");
 					}
 				}
 				let mut exposure = if isolated {
 					None
 				} else {
 					match deferred_exposure(run)? {
-						Some((snapshot, budgets)) => {
+						Some(snapshot) => {
 							let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-							let selection = exposure::select(&budgets, &catalog, &run.context.exposure)?;
+							let selection = exposure::select(&catalog, &run.context.exposure);
 							// The head of an in-history Run carries what it carried at the
 							// last rewrite; the rest of the Exposure set is in Entries.
 							let mut head_selection = selection.clone();
@@ -3580,7 +3599,8 @@ impl<'a> Executor<'a> {
                             Err(Error::Context(context::recovery::Failure::SummaryInvalid))
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
-									&& !context.recovery.permits(&planning.shape) =>
+									&& !context.recovery.permits(&planning.shape)
+									&& !(deferred && !run.context.exposure.loaded.is_empty()) =>
 							{
 								return Err( Error::Context(
 									context::recovery::Failure::SummaryInvalid,
@@ -3608,7 +3628,10 @@ impl<'a> Executor<'a> {
 							Err(
 								Error::SummaryExhausted(_)
 								| Error::Context(context::recovery::Failure::SummaryUnavailable),
-							) if context.recovery.permits(&planning.shape)
+							) if (context.recovery.permits(&planning.shape)
+								|| (deferred
+									&& rejected.is_some()
+									&& !run.context.exposure.loaded.is_empty()))
 								&& run.recovery.manual_summary.is_none() =>
 							{
 								context.offload_reads.release();
@@ -3619,8 +3642,34 @@ impl<'a> Executor<'a> {
 						}
 					}
 				}
-				if ! context. recovery.permits(&planning.shape) {
-					if rejected .as_ref().is_some_and(|r| !r.minimal()) {
+				let last_retry_eviction = deferred
+					&& rejected.is_some()
+					&& context.recovery.retries_left() <= 1
+					&& !run.context.exposure.loaded.is_empty();
+				if !context.recovery.permits(&planning.shape) || last_retry_eviction {
+					if deferred && !run.context.exposure.loaded.is_empty() {
+						persist_recorded_inputs(store, run, token, &context).await?;
+						let count = if context.recovery.retries_left() <= 1 {
+							run.context.exposure.loaded.len()
+						} else {
+							run.context.exposure.loaded.len().div_ceil(2)
+						};
+						let evicted = run.context.exposure.evict_loaded(count);
+						if evicted > 0 {
+							run.context.input_anchor = None;
+							store
+								.save_run(run, token, RunEventKind::ContextOffloaded)
+								.await?;
+							tracing::info!(
+								run = %run.id,
+								evicted,
+								remaining = run.context.exposure.loaded.len(),
+								"Evicted dynamically loaded capabilities during overflow recovery"
+							);
+							return Ok(());
+						}
+					}
+					if rejected.as_ref().is_some_and(|r| !r.minimal()) {
 						return Err(Error::Context(
 							context::recovery::Failure::ContextRetryExhausted,
 						));
@@ -3636,6 +3685,7 @@ impl<'a> Executor<'a> {
 				request.cache_breakpoints = prompt_cache == CacheResolution::Markers
 					&& (fixed_tools
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
+				request.cache_ttl = main_cache_ttl.filter(|_| request.cache_breakpoints);
 				request.routing_run = Some(run.id);
 				drop(building);
 				let isolated_delivery_context = isolated_replay.as_ref().unwrap_or(&context);
@@ -3722,7 +3772,7 @@ impl<'a> Executor<'a> {
 					// Recording the attempt locks the Run row, which the authority scope
 					// can hold until it is released.
 					let started = match dispatched {
-						Ok(()) => store.start_inference(run, token, attempt).await,
+						Ok(()) => store.start_main_inference(run, token, attempt, input_seq).await,
 						Err(error) => Err(error),
 					};
 					if let Err(error) = started {
@@ -3741,7 +3791,11 @@ impl<'a> Executor<'a> {
 						.unwrap_or_default();
 					let mut progress = progress::ProgressBuffer::withholding_text(started, false)
 						.with_spool_capture(capture, self.environment.worker_spool(), capture_tenant);
-					let decision = CacheDecision { resolution: prompt_cache, breakpoints: request.cache_breakpoints };
+					let decision = CacheDecision {
+						resolution: prompt_cache,
+						breakpoints: request.cache_breakpoints,
+						cache_ttl: request.cache_ttl,
+					};
 					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None, decision).await;
 					if let Some(probe) = &mut progress.cache {
 						probe.fixed_instruction_bytes = floor;
@@ -4069,11 +4123,7 @@ impl<'a> Executor<'a> {
 							required_run_message_reads,
 							..Default::default()
 						};
-						let next_pending = stale_media_pending(
-							&mut context,
-							&pending,
-							&mut run.observed_input_seq,
-						);
+						let next_pending = pending.stale(&mut context, &mut run.observed_input_seq);
 						run.context = context;
 						run.state = RunState::Thinking(ThinkingState {
 							force_thread_read_compaction: thinking
@@ -4401,11 +4451,7 @@ impl<'a> Executor<'a> {
 						context.push(ContextEvent::tool(call.clone(), boundary::sealed(result, false, boundary::waited(run))?));
 					}
 					deliver_declined_calls(run, &mut context)?;
-					let next_pending = stale_media_pending(
-						&mut context,
-						run.state.tool()?,
-						&mut run.observed_input_seq,
-					);
+					let next_pending = run.state.tool()?.stale(&mut context, &mut run.observed_input_seq);
 					run.context = context.clone();
 
 					run.state = RunState::Thinking(next_pending);
@@ -4451,11 +4497,7 @@ impl<'a> Executor<'a> {
 				if run.state.tool()?.deferred_human_media {
 					let mut context = run.context.clone();
 					if result.text.trim().is_empty() {
-						let next_pending = stale_media_pending(
-							&mut context,
-							run.state.tool()?,
-							&mut run.observed_input_seq,
-						);
+						let next_pending = run.state.tool()?.stale(&mut context, &mut run.observed_input_seq);
 						run.context = context.clone();
 
 						run.step += 1;
@@ -4512,38 +4554,21 @@ impl<'a> Executor<'a> {
 						&& references_inferred
 						&& run.state.tool()?.references_read_at_inference);
 				let cursor = run.state.tool()?.cursor;
-				if !informed_response
-					&& let Some(call) = result.tool_calls.get(cursor)
-					&& !tools.get(&call.name).is_some_and(|tool| is_required_message_read_for(&tool.contract(), call, &required_reads, &context))
-				{
-					deliver_declined_calls(run, &mut context)?;
+				let next_call = result.tool_calls.get(cursor);
+				if !informed_response && !next_call.is_some_and(|call| {
+					tools.get(&call.name).is_some_and(|tool| {
+						is_required_message_read_for(&tool.contract(), call, &required_reads, &context)
+					})
+				}) {
+					if next_call.is_some() {
+						deliver_declined_calls(run, &mut context)?;
+					}
 					context.push(ContextEvent::RunMessageReadRequired {
 						message_ids: required_reads.clone(),
 					});
 
 					run.step += 1;
-					run.state = RunState::Thinking(stale_media_pending(
-						&mut context,
-						run.state.tool()?,
-						&mut run.observed_input_seq,
-					));
-					run.context = context.clone();
-					store
-						.save_run(run, token, RunEventKind::MessageReadRequired)
-						.await?;
-					return Ok(());
-				}
-				if cursor >= result.tool_calls.len() && !informed_response {
-					context.push(ContextEvent::RunMessageReadRequired {
-						message_ids: required_reads.clone(),
-					});
-
-					run.step += 1;
-					run.state = RunState::Thinking(stale_media_pending(
-						&mut context,
-						run.state.tool()?,
-						&mut run.observed_input_seq,
-					));
+					run.state = RunState::Thinking(run.state.tool()?.stale(&mut context, &mut run.observed_input_seq));
 					run.context = context.clone();
 					store
 						.save_run(run, token, RunEventKind::MessageReadRequired)
@@ -4552,39 +4577,17 @@ impl<'a> Executor<'a> {
 				}
 				if cursor >= result.tool_calls.len() && run_message_catchup {
 					let summary = result.text.trim().to_owned();
-					if summary.is_empty() {
-						context.push(ContextEvent::RunMessageSummaryRequired {
-							through_seq: run.state.tool()?.run_message_summary_end_seq,
-							max_bytes: None,
-							reason: None,
-						});
-
-						run.step += 1;
-						run.state = RunState::Thinking(stale_media_pending(
-							&mut context,
-							run.state.tool()?,
-							&mut run.observed_input_seq,
-						));
-						run.context = context.clone();
-						store
-							.save_run(run, token, RunEventKind::MessageSummaryRequired)
-							.await?;
-						return Ok(());
-					}
 					let summary_limit = run.state.tool()?.run_message_summary_limit;
-					if summary.len() > summary_limit {
+					let oversized = summary.len() > summary_limit;
+					if summary.is_empty() || oversized {
 						context.push(ContextEvent::RunMessageSummaryRequired {
 							through_seq: run.state.tool()?.run_message_summary_end_seq,
-							max_bytes: Some(summary_limit),
-							reason: Some("summary exceeded the complete-summary limit".into()),
+							max_bytes: oversized.then_some(summary_limit),
+							reason: oversized.then(|| "summary exceeded the complete-summary limit".into()),
 						});
 
 						run.step += 1;
-						run.state = RunState::Thinking(stale_media_pending(
-							&mut context,
-							run.state.tool()?,
-							&mut run.observed_input_seq,
-						));
+						run.state = RunState::Thinking(run.state.tool()?.stale(&mut context, &mut run.observed_input_seq));
 						run.context = context.clone();
 						store
 							.save_run(run, token, RunEventKind::MessageSummaryRequired)
@@ -4631,7 +4634,7 @@ impl<'a> Executor<'a> {
 					run.context = context.clone();
 
 					run.state = RunState::Thinking(ThinkingState {
-						selected_media: pending_selected_media(run.state.tool()?),
+						selected_media: run.state.tool()?.selected_media(),
 						..Default::default()
 					});
 					store.save_run(run, token, RunEventKind::MessageSummarized).await?;
@@ -5003,7 +5006,7 @@ impl<'a> Executor<'a> {
 					} else {
 						run.step += 1;
 						let mut next = run.state.tool()?.deferred_reads.clone();
-						next.selected_media = pending_selected_media(run.state.tool()?);
+						next.selected_media = run.state.tool()?.selected_media();
 						run.state = RunState::Thinking(next);
 						store.save_run(run, token, RunEventKind::Thinking).await?;
 					}
@@ -5023,14 +5026,14 @@ impl<'a> Executor<'a> {
 					None if !run_message_catchup
 						&& !run.context.is_independent_reading()
 						&& informed_response
-						&& pending_selected_media(run.state.tool()?).is_empty() =>
+						&& run.state.tool()?.selected_media().is_empty() =>
 					{
 						// A batch covers only calls the request's Exposure set
 						// advertised, as checked below for a sequential call.
 						let exposed = match deferred_exposure(run)? {
-							Some((snapshot, budgets)) => {
+							Some(snapshot) => {
 								let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-								Some(exposure::select(&budgets, &catalog, &run.context.exposure)?.tools)
+								Some(exposure::select(&catalog, &run.context.exposure).tools)
 							}
 							None => None,
 						};
@@ -5116,13 +5119,18 @@ impl<'a> Executor<'a> {
 					return self.refuse(run, token, &call, at, error).await;
 				}
 				if !run.context.is_independent_reading()
-					&& let Some((snapshot, budgets)) = deferred_exposure(run)?
+					&& let Some(snapshot) = deferred_exposure(run)?
 				{
 					// Every call is checked against the Exposure set its request
-					// advertised; Load/Unload in this response apply to the next one.
+					// advertised; Loads in this response apply to the next one.
 					let catalog = exposure_catalog(self.environment, run, snapshot, &tools).await?;
-					if !exposure::select(&budgets, &catalog, &run.context.exposure)?.tools.contains(&call.name) {
-						let loaded = exposure::select(&budgets, &catalog, &run.context.exposure.effective())?.tools.contains(&call.name);
+					if !exposure::select(&catalog, &run.context.exposure)
+						.tools
+						.contains(&call.name)
+					{
+						let loaded = exposure::select(&catalog, &run.context.exposure.effective())
+							.tools
+							.contains(&call.name);
 						let (error, way) = if loaded {
 							(CallError::LoadedThisResponse(call.name.clone()), None)
 						} else {
@@ -5152,7 +5160,7 @@ impl<'a> Executor<'a> {
 					dispatched: at.dispatched && contract.behavior.effect != ToolEffect::ReadOnly,
 					..at
 				};
-				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
+				if !run.state.tool()?.selected_media().is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {
 					return self.refuse(run, token, &call, at, CallError::MediaPending).await;
 				}
 				// Use a fresh refusal note for each check so an earlier success or
@@ -5228,7 +5236,7 @@ impl<'a> Executor<'a> {
 							PreparedResult::Skip => {},
 							PreparedResult::NoEnvelopeRoom => {
 								if !run_message_catchup || !contract.behavior.catch_up { run.step += 1; }
-								let (next, event) = defer_result(fitting, &call, pending_selected_media(run.state.tool()?));
+								let (next, event) = defer_result(fitting, &call, run.state.tool()?.selected_media());
 								run.state = RunState::Thinking(next);
 								store.save_run(run, token, event).await?;
 								return Ok(());
@@ -5896,7 +5904,7 @@ impl<'a> Executor<'a> {
 					store.save_run(run, token, RunEventKind::WaitingForApproval).await?;
 					return Ok(());
 				}
-				// Load/Unload results are staged with the same save that records
+				// Load results are staged with the same save that records
 				// them and take effect with the next inference.
 				if contract.behavior.exposure_update
 					&& let Some(update) = outcome.data().and_then(|data| data.get("exposure_update"))
@@ -6182,6 +6190,7 @@ impl<'a> Executor<'a> {
 						// A Conductor wait the Card Writer refused to re-enter wakes the
 						// Run instead of trying the next way to wait (ADR 0240 §6).
 						let mut refused_wait = false;
+						let is_conductor = run.agent_id == aidash_domain::tool::conductor::ID;
 						let team_was_out = matches!(filter, WaitFilter::TeamTasks { .. });
 						if filter.tasks().is_some()
 							&& !continuing
@@ -6222,15 +6231,18 @@ impl<'a> Executor<'a> {
 						}
 						// The hand-over's own end may arrive in any page, also while a
 						// team is out: the shared cursor passes it only once (#2008).
-						let ended_handoff = run.recovery.handoff_task.filter(|child| { events.iter().any(|event| { event.duty_event.is_none()
-									&& event.task_id == *child
-									&& WaitFilter::ENDING.contains(&event.status.as_str())
-							})
+						let ended_handoff = run.recovery.handoff_task.filter(|child| {
+							events.iter().any(|event| event.ends_wait_for(*child))
 						});
 						if let Some(child) = ended_handoff {
 								returned = home.handoff_answer(child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
+						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
+						if !home.local() {
+							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
+						}
 						if team_was_out && !has_more {
 							// A hand-over alone leaves the team outstanding, just as a
 							// member result alone leaves the hand-over outstanding.
@@ -6238,8 +6250,7 @@ impl<'a> Executor<'a> {
 								&& events.iter().all(|event| {
 									event.duty_event.is_none() && Some(event.task_id) == ended_handoff
 								});
-							let person_or_request_only = run.agent_id
-								== aidash_domain::tool::conductor::ID
+							let person_or_request_only = is_conductor
 								&& events.is_empty()
 								&& input && waking().all(|msg| {
 									!msg.is_data
@@ -6247,17 +6258,20 @@ impl<'a> Executor<'a> {
 											aidash_domain::run_input::CONDUCTOR_REQUEST_PREFIX,
 										)
 								});
+							// A quiet waiting Conductor must not discard its team wait at
+							// the 1-hour timer (ADR 0267); it re-enters via the gate below.
+							let quiet_conductor = is_conductor
+								&& !refused_wait
+								&& !continuing
+								&& !input
+								&& events.is_empty()
+								&& !remote_changed;
 							let keep_team_wait =
-								!continuing && (handoff_only || person_or_request_only);
+								!continuing && (handoff_only || person_or_request_only || quiet_conductor);
 							if !keep_team_wait {
 								run.recovery.team_wait = false;
 								run.recovery.team_tasks.clear();
 							}
-						}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
-						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
-						if !home.local() {
-							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
 						}
 						if !refused_wait && !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
 							if let Some(summary) = & remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
@@ -6270,6 +6284,63 @@ impl<'a> Executor<'a> {
 								Some(denial) => {
 									conductor_gate::wake_refused(run, before, &denial);
 									refused_wait = true;
+								}
+							}
+						}
+						// Waiting Conductors do not perform quiet `reason: ceiling` LLM
+						// wakes while awaited work remains open (ADR 0267): re-enter
+						// TaskWait through the Card Writer gate, waking only when the gate
+						// denies the wait or nothing awaited remains running.
+						if is_conductor && !refused_wait && !continuing && !input && events.is_empty() && !remote_changed {
+							let awaiting_work = run.recovery.team_wait
+								|| run.recovery.handoff_task.is_some()
+								|| if matches!(resume, ResumeState::ToolCall(_)) {
+									if let Some(summary) = &remote {
+										summary.open_tasks.saturating_sub(summary.unassigned.len() as u64) > 0
+									} else {
+										store.unfinished_owned_tasks(run).await? > 0
+									}
+								} else {
+									false
+								};
+							if awaiting_work {
+								let scanned = inputs.last().map_or(observed, |msg| msg.seq.max(observed));
+								if let ResumeState::ToolCall(state) = &mut resume {
+									state.included_input_seq = scanned;
+								}
+								run.observed_input_seq = run.observed_input_seq.max(scanned);
+								if let Some(summary) = &remote {
+									run.recovery.remote_task_fingerprint = Some(summary.fingerprint());
+								}
+								let wake_at = chrono::Utc::now()
+									+ children_ceiling(store, home.as_ref(), run).await?;
+								let cause = if run.recovery.team_wait {
+									TaskWaitCause::TeamStillOut
+								} else if run.recovery.handoff_task.is_some() {
+									TaskWaitCause::HandoffStillOut
+								} else {
+									TaskWaitCause::ChildrenStillRunning
+								};
+								let before = run.clone();
+								let event = enter_task_wait(
+									run,
+									TaskWaitEntry {
+										wake_at,
+										cursor,
+										resume: resume.clone(),
+										cause,
+									},
+								)?;
+								match conductor_gate::save_reentry(store, run, token, event).await? {
+									None => return Ok(()),
+									Some(denial) => {
+										conductor_gate::wake_refused(run, before, &denial);
+										refused_wait = true;
+										if team_was_out {
+											run.recovery.team_wait = false;
+											run.recovery.team_tasks.clear();
+										}
+									}
 								}
 							}
 						}
@@ -7191,6 +7262,14 @@ async fn invoke_sequential(
 		guard.release().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
+	} else if matches!(contract.identity, ToolIdentity::AgentPlugin(_))
+		&& contract.disclosure == aidash_domain::tool::DisclosureBoundary::Local
+	{
+		// A stdio plugin runs in the Task Pod. Its host checks approval and
+		// the Run under fresh authority before contacting the Runner.
+		guard.release().await?;
+		visibility.suspend().await?;
+		invoke().await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.
@@ -7212,32 +7291,9 @@ fn is_conductor_goal_propose(
 	call: &aidash_domain::provider::ToolCall,
 	identity: &ToolIdentity,
 ) -> bool {
-	if run.agent_id != aidash_domain::tool::conductor::ID {
-		return false;
-	}
-	if call.name == "goal_propose" {
-		return true;
-	}
-	match identity {
-		ToolIdentity::Builtin(name) => name == "builtin:goal_propose",
-		ToolIdentity::Descriptor(descriptor) => run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.and_then(|snapshot| {
-				snapshot
-					.bindings
-					.iter()
-					.find(|binding| binding.identity == *descriptor)
-			})
-			.is_some_and(|binding| {
-				let config = &binding.definition.config;
-				config["operation"] == "goal_propose"
-					&& aidash_domain::tool::providers::core_provider("goal_propose")
-						.is_some_and(|provider| config["provider"] == provider)
-			}),
-		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => false,
-	}
+	run.agent_id == aidash_domain::tool::conductor::ID
+		&& (call.name == "goal_propose"
+			|| core_operation(&run.context, identity) == Some("goal_propose"))
 }
 
 fn validate_call_arguments(
@@ -7245,7 +7301,12 @@ fn validate_call_arguments(
 	call: &aidash_domain::provider::ToolCall,
 	tool: &dyn ExecutionTool,
 ) -> Result<()> {
-	let specification = tool.specification();
+	let specification = if run.context.is_independent_reading() {
+		independent_reading::offered_specification(run, tool)
+			.unwrap_or_else(|| tool.specification())
+	} else {
+		tool.specification()
+	};
 	check_call_arguments(&call.name, &specification.parameters, &call.arguments)?;
 	if is_conductor_goal_propose(run, call, &tool.contract().identity) {
 		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &call.arguments)
@@ -7258,31 +7319,10 @@ fn validate_call_arguments(
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
-	use aidash_domain::tool::{concurrency, providers::core_provider};
-	let uses_runner = |operation| {
+	core_operation(&run.context, identity).is_some_and(|operation| {
 		matches!(operation, "attachment_copy" | "drive_copy")
-			|| concurrency::pod_file_call(operation, input)
-	};
-	match identity {
-		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").is_some_and(uses_runner),
-		ToolIdentity::Descriptor(identity) => run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.and_then(|snapshot| {
-				snapshot
-					.bindings
-					.iter()
-					.find(|binding| binding.identity == *identity)
-			})
-			.is_some_and(|binding| {
-				let config = &binding.definition.config;
-				let operation = config["operation"].as_str().unwrap_or_default();
-				core_provider(operation).is_some_and(|provider| config["provider"] == provider)
-					&& uses_runner(operation)
-			}),
-		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => false,
-	}
+			|| aidash_domain::tool::concurrency::pod_file_call(operation, input)
+	})
 }
 
 /// Whether a tool is page reading (#987), whose Run grant covers one host
@@ -7294,18 +7334,8 @@ fn page_reading(run: &Run, identity: &ToolIdentity) -> bool {
 		ToolIdentity::Builtin(name) => {
 			name == aidash_domain::tool::providers::PAGE_READING_IDENTITY
 		}
-		ToolIdentity::Descriptor(identity) => run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.and_then(|snapshot| {
-				snapshot
-					.bindings
-					.iter()
-					.find(|binding| binding.identity == *identity)
-			})
-			.is_some_and(|binding| {
-				let config = &binding.definition.config;
+		ToolIdentity::Descriptor(identity) => descriptor_config(&run.context, identity)
+			.is_some_and(|config| {
 				aidash_domain::tool::providers::research_operation(
 					config["provider"].as_str().unwrap_or_default(),
 					config["operation"].as_str().unwrap_or_default(),
@@ -7316,9 +7346,9 @@ fn page_reading(run: &Run, identity: &ToolIdentity) -> bool {
 	}
 }
 
-/// The pinned snapshot and budgets of a `deferred@1` Run, read from its
-/// Agent definition; `None` with eager Exposure or without a Binding snapshot.
-fn deferred_exposure(run: &Run) -> Result<Option<(&BindingSnapshot, exposure::DeferredBudgets)>> {
+/// The pinned snapshot of a `deferred@1` Run, read from its Agent definition;
+/// `None` with legacy Exposure or without a Binding snapshot.
+fn deferred_exposure(run: &Run) -> Result<Option<&BindingSnapshot>> {
 	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
 		return Ok(None);
 	};
@@ -7327,9 +7357,8 @@ fn deferred_exposure(run: &Run) -> Result<Option<(&BindingSnapshot, exposure::De
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("snapshot lacks its Agent definition".into()))?;
-	let policy =
-		serde_json::from_value::<AgentBindings>(agent.definition.config.clone())?.exposure_policy();
-	Ok(policy.budgets().map(|budgets| (snapshot, *budgets)))
+	let policy = AgentBindings::from_stored(agent.definition.config.clone())?.exposure_policy();
+	Ok(policy.is_deferred().then_some(snapshot))
 }
 /// Discoverable capabilities over the specifications dispatch advertises.
 async fn exposure_catalog(
@@ -7445,8 +7474,6 @@ async fn exposure_entry(
 		generation,
 		tools: definitions,
 		skills,
-		withdrawn: plan.unavailable.clone(),
-		available_again: plan.available_again.clone(),
 	})
 }
 /// How this step obtained the Run's revisioned Skill context.
@@ -7796,6 +7823,8 @@ fn append_thread_language(instructions: &mut String, task: &str) {
 	}
 }
 
+#[cfg(test)]
+mod page_fixture;
 #[cfg(test)]
 mod page_image_tests;
 #[cfg(test)]

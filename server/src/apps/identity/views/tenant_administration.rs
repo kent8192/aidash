@@ -9,9 +9,7 @@ use crate::http::json::Json;
 use reinhardt::{Depends, Path, Query, Response, get, http::ViewResult, post, put};
 use uuid::Uuid;
 
-fn response<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
+use super::no_store_json as response;
 
 #[get(
 	"/api/tenants/{tenant}/credential-maximum",

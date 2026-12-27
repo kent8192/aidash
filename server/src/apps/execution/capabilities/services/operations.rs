@@ -279,13 +279,6 @@ pub(crate) async fn task_layer_checkpoints(
 	Ok(())
 }
 
-#[cfg(test)]
-fn has_input_path_collision(files: &[FileEntry]) -> bool {
-	aidash_domain::capabilities::operations::has_input_path_collision(
-		&files.iter().cloned().map(Into::into).collect::<Vec<_>>(),
-	)
-}
-
 /// Admit a command or Python cell for the Execution Pod of the Run's Scratch
 /// Space (#745). The capability worker dispatches it.
 pub(crate) async fn prepare_pod(
@@ -412,9 +405,6 @@ pub(crate) async fn remote(
 #[cfg(test)]
 #[path = "../tests/services_operations_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-use aidash_domain::capabilities::operations::runner::rounded_working_bytes;
 
 pub(crate) use crate::apps::execution::repositories::operations::{
 	Operation, get, persist, set_area,

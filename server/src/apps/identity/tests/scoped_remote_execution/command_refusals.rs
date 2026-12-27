@@ -9,7 +9,7 @@ pub(super) async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Val
 	command_as(p, p.grant, p.admission, operation, data).await
 }
 
-async fn command_as(
+pub(super) async fn command_as(
 	p: &Pair,
 	grant: Uuid,
 	admission: Uuid,

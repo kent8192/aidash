@@ -2,8 +2,9 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
-use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
+use super::conductor_requests::{delivery_refs, quoted_fields, seat_marker, told, unquoted};
 use super::*;
+use aidash_domain::run_input::RunInput;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
@@ -954,11 +955,9 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 		.await;
 		assert_eq!(status, 200, "{cached_blob}");
 
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-			scenario.runtime.store.pool.fixture_driver(),
-		)
-		.await
-		.unwrap();
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
 		// orm-query-exception: test fixture looks up uploaded Drive entry_id for PageImageOrigin assertion.
 		let entry_sql = Query::select()
 			.column(Alias::new("id"))
@@ -1088,11 +1087,9 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 				.unwrap();
 			expired_model.config["media_routes"][0]["expires_at"] =
 				json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
-			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-				f.store.pool.fixture_driver(),
-			)
-			.await
-			.unwrap();
+			let mut tx = begin_fixture_deployment(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
 			// orm-query-exception: test fixture updates composite-PK registry row metadata directly.
 			let expire_sql = Query::update()
 				.table(Alias::new("registry"))
@@ -2072,16 +2069,7 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 			)
 		)
 	));
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let messages: Vec<String> =
@@ -3494,16 +3482,7 @@ async fn latest_topology_pins_the_current_stable_carried_approval(
 		"research@1.0.0"
 	);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let applied:Value=sqlx::query_scalar("SELECT event->'change'->'topology_applied' FROM subnode_journal_events WHERE subnode = $1 AND event->'change' ? 'topology_applied' ORDER BY sequence DESC LIMIT 1")
@@ -3815,9 +3794,7 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		let runs = c.store.runs(&TEST_FIXTURE).await.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "research") {
 			assert_eq!(run.agent_version, "1.0.0");
-			let mut receiver_tx = c.store.pool.fixture_driver().begin().await.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *receiver_tx)
+			let mut receiver_tx = begin_fixture_deployment(c.store.pool.fixture_driver())
 				.await
 				.unwrap();
 			let handoff: Value = sqlx::query_scalar(
@@ -3829,18 +3806,10 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 			.unwrap();
 			receiver_tx.commit().await.unwrap();
 			assert_eq!(handoff["trace_id"], json!(scenario.thread));
-			let mut home_tx = scenario
-				.runtime
-				.store
-				.pool
-				.fixture_driver()
-				.begin()
-				.await
-				.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *home_tx)
-				.await
-				.unwrap();
+			let mut home_tx =
+				begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
+					.await
+					.unwrap();
 			let cause: Value = sqlx::query_scalar(
 				"SELECT event FROM subnode_journal_events WHERE subnode=$1 AND sequence=$2 AND dedup_key=$3",
 			)
@@ -5479,10 +5448,14 @@ fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
 const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
 
 fn failed_review() -> [Value; 2] {
+	failed_review_with(REVIEW_SOURCE_MISSING)
+}
+
+fn failed_review_with(reason: &str) -> [Value; 2] {
 	[
 		call(
 			"task_outcome",
-			json!({"outcome":"could_not","reason":REVIEW_SOURCE_MISSING}),
+			json!({"outcome":"could_not","reason":reason}),
 		),
 		say("I could not review the draft."),
 	]
@@ -5504,6 +5477,19 @@ async fn open_reviews(
 	reviewers: &[&str],
 	reviews: Vec<Value>,
 ) -> (Scenario, String) {
+	open_reviews_with(fixture, leads, reviewers, reviews, |lead| {
+		call("pass", json!({"content": format!("Draft from {lead}.")}))
+	})
+	.await
+}
+
+async fn open_reviews_with(
+	fixture: &common::ApplicationFixture,
+	leads: &[&str],
+	reviewers: &[&str],
+	reviews: Vec<Value>,
+	submit: impl Fn(&str) -> Value,
+) -> (Scenario, String) {
 	let plan = review_plan(leads, reviewers);
 	let scenario = Scenario::open(
 		fixture,
@@ -5518,15 +5504,7 @@ async fn open_reviews(
 	let mut reviews = VecDeque::from(reviews);
 	let mut drafts: HashMap<String, VecDeque<Value>> = leads
 		.iter()
-		.map(|lead| {
-			(
-				(*lead).to_owned(),
-				VecDeque::from([call(
-					"pass",
-					json!({"content": format!("Draft from {lead}.")}),
-				)]),
-			)
-		})
+		.map(|&lead| (lead.to_owned(), VecDeque::from([submit(lead)])))
 		.collect();
 	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
 	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
@@ -5629,29 +5607,39 @@ async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String,
 	seen
 }
 
+/// Keep the full completion payload so it can be compared with the waiter's copy.
+async fn wave_manifests(scenario: &Scenario, card: &str) -> Vec<Value> {
+	let thread = Some(Uuid::parse_str(card).unwrap());
+	let mut after = 0;
+	let mut manifests = Vec::new();
+	loop {
+		let events = scenario
+			.runtime
+			.store
+			.events(&TEST_FIXTURE, after, thread, 200)
+			.await
+			.unwrap();
+		let more = events.len() == 200;
+		for event in events {
+			after = event.sequence;
+			if event.kind == "work_queue.wave_completed" {
+				manifests.push(event.data);
+			}
+		}
+		if !more {
+			return manifests;
+		}
+	}
+}
+
 /// How often each wave of the Card announced its completion.
 async fn wave_completions(scenario: &Scenario, card: &str) -> BTreeMap<String, i64> {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	let rows: Vec<(String, i64)> = sqlx::query_as(
-		"SELECT data->>'wave', count(*) FROM events WHERE kind = 'work_queue.wave_completed' AND thread_id = $1::uuid GROUP BY 1",
-	)
-	.bind(card)
-	.fetch_all(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	rows.into_iter().collect()
+	let mut counts = BTreeMap::new();
+	for manifest in wave_manifests(scenario, card).await {
+		let wave = manifest["wave"].as_str().unwrap();
+		*counts.entry(wave.to_owned()).or_default() += 1;
+	}
+	counts
 }
 
 async fn review_queue(scenario: &Scenario, card: &str) -> Value {
@@ -5673,6 +5661,254 @@ fn items_with(queue: &Value, status: &str) -> Vec<String> {
 		.filter(|item| item["status"] == status)
 		.map(|item| item["item_id"].as_str().unwrap().to_owned())
 		.collect()
+}
+
+/// The waiter gets the wave ID, whereas the exit hears about the item alone.
+/// The first quote names the item. The following quote gives its reason.
+fn missing_reviews(inputs: &[RunInput], wave: Option<&str>) -> BTreeMap<String, String> {
+	let mut reasons = BTreeMap::new();
+	for input in inputs {
+		let Some(fields) = quoted_fields(&input.content, "work_queue_item_without_result") else {
+			continue;
+		};
+		assert_eq!(fields["queue"], "reviews", "{input:?}");
+		assert_eq!(fields["wave"].as_str(), wave, "{input:?}");
+		let item = fields["item"].as_str().unwrap();
+		let (_, reason) = input.content.rsplit_once("\n> ").unwrap();
+		let prior = reasons.insert(item.to_owned(), reason.to_owned());
+		assert!(prior.is_none(), "duplicate notice for {item}: {input:?}");
+	}
+	reasons
+}
+
+/// A settled wave names the queue and wave, then quotes the manifest as JSON.
+fn review_manifest(inputs: &[RunInput], feeder: Uuid, wave: &str) -> (i64, Value) {
+	let notices: Vec<_> = inputs
+		.iter()
+		.filter(|input| {
+			input
+				.content
+				.starts_with("Aidash notice [work_queue_wave_settled]")
+		})
+		.collect();
+	assert_eq!(notices.len(), 1, "{inputs:?}");
+	let notice = notices[0];
+	assert_eq!(
+		notice.idempotency_key,
+		format!("team-notice:{feeder}:wq:reviews:{wave}")
+	);
+	let fields = quoted_fields(&notice.content, "work_queue_wave_settled").unwrap();
+	assert_eq!(fields["queue"], "reviews");
+	assert_eq!(fields["wave"], wave);
+	let body = notice
+		.content
+		.lines()
+		.filter_map(|line| line.strip_prefix("> "))
+		.skip(1)
+		.collect::<Vec<_>>()
+		.join("\n");
+	(notice.seq, serde_json::from_str(&body).unwrap())
+}
+
+/// A final enqueue leaves one submitter waiting for the whole wave. Closing
+/// sends missing results and the manifest in the same request that checks
+/// which item details the person may see (ADRs 0244 and 0256).
+#[rstest::rstest]
+#[case::close("close")]
+#[case::resume("resume")]
+#[tokio::test]
+async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] action: &str,
+) {
+	let drafts: Vec<_> = (1..=6)
+		.map(
+			|i| json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")}),
+		)
+		.collect();
+	let reviews = REVIEW_FAILURES
+		.into_iter()
+		.flat_map(failed_review_with)
+		.chain((0..6).flat_map(|_| passed_review()))
+		.collect();
+	let (scenario, card_id) = open_reviews_with(&fixture, &["lead-a"], &["a"], reviews, |_| {
+		call(
+			"queue_enqueue",
+			json!({"queue":"reviews","items":drafts,"final":true}),
+		)
+	})
+	.await;
+	tick_until(&scenario, |root| {
+		let q = &root["task_plan"]["activity"][0]["queue"];
+		q["failed"] == 5 && q["left"] == 1 && q["running"] == 0
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let held = &card["work_queues"][0];
+	assert_eq!(held["max_concurrency"], 1, "{held}");
+	assert_eq!(held["pending"], 1, "{held}");
+	let failed = held["breaker_hold"]["failed_items"].as_array().unwrap();
+	assert_eq!(failed.len(), 5, "{held}");
+	assert_eq!(held["breaker_hold"]["conductor_resumes_left"], 2, "{held}");
+	assert_eq!(held["breaker_hold"]["person_required"], false, "{held}");
+	let items = held["items"].as_array().unwrap();
+	assert_eq!(items.len(), 6, "{held}");
+	let wave = items[0]["wave"].as_str().unwrap();
+	assert!(items.iter().all(|item| item["wave"] == wave), "{held}");
+	let drafts: BTreeSet<_> = (1..=6).map(|i| format!("draft-{i}")).collect();
+	let failures: BTreeMap<_, _> = items
+		.iter()
+		.filter(|item| item["status"] == "failed")
+		.map(|item| {
+			(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	let reasons: BTreeSet<_> = failures.values().map(String::as_str).collect();
+	assert_eq!(reasons, BTreeSet::from(REVIEW_FAILURES));
+	let pending = items_with(held, "pending");
+	assert_eq!(pending.len(), 1, "{held}");
+	let submitted: BTreeSet<_> = failures.keys().chain(&pending).cloned().collect();
+	assert_eq!(submitted, drafts);
+	assert!(wave_completions(&scenario, &card_id).await.is_empty());
+	let store = &scenario.runtime.store;
+	let feeder = seat_run(&scenario, "lead-a").await.unwrap();
+	let collector = seat_run(&scenario, "collect").await.unwrap();
+	let waiting = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+	assert_eq!(waiting.phase(), RunPhase::Waiting);
+	let enqueue = root_tool_result(&waiting, "queue_enqueue").unwrap();
+	assert_eq!(enqueue["queue"], "reviews");
+	assert_eq!(enqueue["wave"], wave);
+	assert_eq!(enqueue["final"], true);
+	assert_eq!(enqueue["team_wait"], true);
+	let delivery_prefix = "team-notice:queue:reviews:";
+	for recipient in [feeder, collector] {
+		let inputs = store.run_inputs(&TEST_FIXTURE, recipient).await.unwrap();
+		for input in inputs {
+			assert!(
+				!input.content.contains("[work_queue_item_without_result]")
+					&& !input.content.contains("[work_queue_wave_settled]")
+					&& !input.idempotency_key.starts_with(delivery_prefix),
+				"early delivery to {recipient}: {input:?}"
+			);
+		}
+	}
+
+	let (status, summary) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/{action}"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{summary}");
+	assert!(summary["breaker_hold"].is_null(), "{summary}");
+	assert_eq!(summary["circuit_broken"], false, "{summary}");
+	if action == "resume" {
+		assert_eq!(summary["pending"], 6, "{summary}");
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+	} else {
+		assert_eq!(summary["failed"], 5, "{summary}");
+		assert_eq!(summary["cancelled"], 1, "{summary}");
+		assert_eq!(items_with(&summary, "cancelled"), pending);
+	}
+
+	let root = tick_until(&scenario, |root| {
+		root["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let progress = &root["task_plan"]["activity"][0]["queue"];
+	if action == "resume" {
+		assert_eq!(progress["completed"], 6, "{progress}");
+	} else {
+		assert_eq!(progress["failed"], 5, "{progress}");
+		assert_eq!(progress["cancelled"], 1, "{progress}");
+	}
+	let received = store.run_inputs(&TEST_FIXTURE, feeder).await.unwrap();
+	let (seq, manifest) = review_manifest(&received, feeder, wave);
+	assert_eq!(manifest["queue"], "reviews");
+	assert_eq!(manifest["wave"], wave);
+	assert_eq!(manifest["total"], 6);
+	let entries = manifest["items"].as_array().unwrap();
+	assert_eq!(entries.len(), 6, "{manifest}");
+	let mut remaining = drafts.clone();
+	for item in entries {
+		assert_eq!(item["wave"], wave, "{item}");
+		let id = item["item_id"].as_str().unwrap();
+		assert!(remaining.remove(id), "unexpected or duplicate draft {id}");
+	}
+	assert!(remaining.is_empty(), "omitted drafts: {remaining:?}");
+	let events = wave_manifests(&scenario, &card_id).await;
+	assert_eq!(events.as_slice(), std::slice::from_ref(&manifest));
+	for field in ["completed", "failed", "cancelled"] {
+		assert_eq!(manifest[field], progress[field], "{manifest}");
+	}
+	let exits = store.run_inputs(&TEST_FIXTURE, collector).await.unwrap();
+	let deliveries: Vec<_> = exits
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with(delivery_prefix))
+		.collect();
+	if action == "resume" {
+		assert!(missing_reviews(&received, Some(wave)).is_empty());
+		assert!(missing_reviews(&exits, None).is_empty());
+		let completed: BTreeSet<_> = items_with(&manifest, "completed").into_iter().collect();
+		assert_eq!(completed, drafts);
+		assert_eq!(deliveries.len(), 6, "{deliveries:?}");
+		for item in drafts {
+			let prefix = format!("{delivery_prefix}{item}:");
+			let delivered = deliveries
+				.iter()
+				.find(|input| input.idempotency_key.starts_with(&prefix))
+				.unwrap_or_else(|| panic!("missing review for {item}: {deliveries:?}"));
+			assert!(delivered.content.contains("Reviewed against the source."));
+		}
+	} else {
+		assert!(deliveries.is_empty(), "{deliveries:?}");
+		assert_eq!(missing_reviews(&received, Some(wave)), failures);
+		assert_eq!(items_with(&manifest, "cancelled"), pending);
+		let mut resultless = failures;
+		for item in entries {
+			let id = item["item_id"].as_str().unwrap();
+			if id == pending[0] {
+				let reason = item["error"].as_str().unwrap();
+				assert!(!reason.is_empty());
+				resultless.insert(id.to_owned(), reason.to_owned());
+			} else {
+				assert_eq!(item["status"], "failed", "{item}");
+				assert_eq!(item["error"], resultless[id], "{item}");
+			}
+		}
+		// The collector also hears that the cancelled draft produced no result.
+		assert_eq!(missing_reviews(&exits, None), resultless);
+	}
+
+	// Queue settlement precedes the next turn of the waiting submitter.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..100 {
+		let run = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+		if run.observed_input_seq >= seq
+			&& scenario.requests.lock().unwrap().iter().any(|request| {
+				let text = request["messages"].to_string();
+				participant_id(&text).as_deref() == Some("lead-a")
+					&& told(&text, "work_queue_wave_settled", wave, "reviews")
+			}) {
+			return;
+		}
+		tick(&worker).await;
+	}
+	panic!("the submitter never consumed the manifest for {wave}");
 }
 
 /// While nothing has succeeded, a pass-fed item's failure may still join a
@@ -6927,16 +7163,7 @@ async fn run_ids_with_plan_input(
 	seat_prefix: &str,
 	expected_key: &str,
 ) -> (usize, usize) {
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -7083,16 +7310,7 @@ async fn a_script_starts_in_the_persistent_entry_point(
 		.unwrap();
 	drop(authority);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let feeder: Uuid = sqlx::query_scalar(

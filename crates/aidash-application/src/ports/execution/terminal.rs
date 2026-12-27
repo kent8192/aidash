@@ -13,6 +13,9 @@ pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
 	async fn remote_grant(&mut self) -> Result<bool>;
+	/// Finish an unfrozen declaration under a permanent receiver stop.
+	/// False leaves the claim intact for ordinary delivery.
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool>;
 	async fn admit(&mut self) -> Result<()>;
 	/// Reconcile an already-frozen remote terminal transition receipt when Home
 	/// ended the grant on the first commit and only the reply was lost.

@@ -285,7 +285,7 @@ def assert_settled_ordering(execution, tasks, runs):
     return not non_cancelled and not non_terminal_runs and execution in ENTRY_SETTLED_EXECUTIONS
 
 
-def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
+def run_scenario(args, run_id, psql, workload_root, database_port, nats_port, *, stack_case=None):
     binary = pathlib.Path(args.binary).resolve()
     manage = binary.parent / "manage"
     if not binary.exists():
@@ -297,7 +297,7 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
     node_id = f"aidash://wq-stop-{run_id}"
     port = int(os.environ.get("AIDASH_E2E_PORT", "18082"))
     base = f"http://127.0.0.1:{port}"
-    logs = ROOT / "private" / "e2e-wq-stop"
+    logs = ROOT / "private" / ("acceptance" if stack_case else "e2e-wq-stop")
     logs.mkdir(parents=True, exist_ok=True)
     children = []
     files = []
@@ -338,7 +338,7 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
         "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
     }
 
-    fixture = WorkQueueStopFixture()
+    fixture = stack_case or WorkQueueStopFixture()
     fixture_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), fixture.handler())
     threading.Thread(target=fixture_server.serve_forever, daemon=True).start()
     fixture_url = f"http://127.0.0.1:{fixture_server.server_port}"
@@ -365,6 +365,9 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
         }
         if keyed and key_dir[0] is not None:
             env["REINHARDT_SETTINGS_DIR"] = str(key_dir[0])
+        if stack_case:
+            stack_case.environment(env)
+            env["REINHARDT_CORE__SECRET_KEY"] = framework_key
         return env
 
     def launch(mode):
@@ -409,11 +412,13 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
             "alice",
             issue,
             administrator_token=admin_token,
-            preserve_seeded_subjects=True,
+            agents=stack_case.subjects if stack_case else (),
+            preserve_seeded_subjects=stack_case is None,
         )
         token = alice_cred["token"]
-        admin = tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, admin_token, tenant, "alice")
-        node_name, _ = golden_path.default_node(base, tenant, token)
+        if stack_case is None:
+            admin = tenant_administrator(base, f"https://127.0.0.1:{port}", issuer, admin_token, tenant, "alice")
+            node_name, _ = golden_path.default_node(base, tenant, token)
 
         model = golden_path.entity(
             "model",
@@ -428,6 +433,8 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
                 "cost": {"currency": "USD", "input_per_million": 0},
             },
         )
+        if stack_case:
+            return stack_case.run(base, tenant, token, model, launch)
         researcher = golden_path.entity(
             "agent",
             "researcher",
@@ -639,9 +646,10 @@ def run_scenario(args, run_id, psql, workload_root, database_port, nats_port):
         profile_dir.cleanup()
 
 
-def main(argv=None):
+def main(argv=None, *, stack_cases=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--binary", default=os.environ.get("AIDASH_BINARY", "target/debug/aidash"))
+    parser.add_argument("--binary", required=stack_cases is not None,
+                        default=os.environ.get("AIDASH_BINARY", "target/debug/aidash"))
     parser.add_argument("--stop-timeout", type=float, default=60.0)
     parser.add_argument("--stop-mode", choices=("flow", "plan"), default="flow")
     parser.add_argument("--keep", action="store_true")
@@ -706,7 +714,24 @@ def main(argv=None):
                 env=environment,
                 check=True,
             )
-            run_scenario(args, run_id, psql, workload_root, port("postgres", 5432), port("nats", 4222))
+            ports = port("postgres", 5432), port("nats", 4222)
+            if stack_cases is None:
+                run_scenario(args, run_id, psql, workload_root, *ports)
+            else:
+                def services():
+                    ids = subprocess.check_output([*compose, "ps", "-q"], cwd=ROOT, env=environment, text=True).split()
+                    assert len(ids) == 2, ids
+                    status = subprocess.check_output(
+                        ["docker", "inspect", "--format", "{{.Id}} {{.RestartCount}} {{.State.Running}}", *ids],
+                        text=True,
+                    ).splitlines()
+                    assert all(row.endswith(" 0 true") for row in status), status
+                    return sorted(status)
+
+                initial = services()
+                for case in stack_cases:
+                    run_scenario(args, uuid.uuid4().hex[:12], psql, workload_root, *ports, stack_case=case)
+                    assert services() == initial, "a fixture service was replaced"
         finally:
             subprocess.run([*compose, "down", "--volumes"], cwd=ROOT, env=environment, check=False)
 

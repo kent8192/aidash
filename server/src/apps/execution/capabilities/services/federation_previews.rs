@@ -144,6 +144,49 @@ pub(crate) async fn source_viewer(
 	source_target(f, access, run_id).await.map(|_| ())
 }
 
+async fn admitted_run(
+	access: &mut crate::authorization::access::Access,
+	admitted: &Admitted,
+	run_id: uuid::Uuid,
+) -> Result<aidash_domain::Run> {
+	let record = crate::apps::execution::repositories::previews::peer_run_admission(
+		access,
+		run_id,
+		&admitted.sender.to_string(),
+	)
+	.await?;
+	let description: Description = serde_json::from_value(record.description)?;
+	if record.node != admitted.receiver.node.as_str()
+		|| record.tenant != admitted.tenant.as_str()
+		|| record.credential_id != access.identity.credential_id
+		|| description.source_subject
+			!= admitted.subject().ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))? || description.source_node != admitted.sender.to_string()
+		|| description.target_node != admitted.receiver.to_string()
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, run_id, None)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
+	if run.node != admitted.receiver.node
+		|| run.home_node != description.source_node
+		|| run.task_id != record.task_id
+		|| run.thread_id != description.task.thread_id
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	require_live_admission(access, &description, &run).await?;
+	Ok(run)
+}
+
 pub(crate) async fn inspect(
 	f: Federation,
 	admitted: Admitted,
@@ -180,47 +223,7 @@ pub(crate) async fn inspect(
 						let origin_registered = admitted_for_work.sender.deployment
 							== f.config.deployment
 							|| registration.dashboard_origin.is_some();
-						let record =
-							crate::apps::execution::repositories::previews::peer_run_admission(
-								access,
-								request.run_id,
-								&admitted_for_work.sender.to_string(),
-							)
-							.await?;
-						let description: Description = serde_json::from_value(record.description)?;
-						if record.node != admitted_for_work.receiver.node.as_str()
-							|| record.tenant != admitted_for_work.tenant.as_str()
-							|| record.credential_id != access.identity.credential_id
-							|| description.source_subject
-								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
-									aidash_domain::ForbiddenReason::ActorNotAllowed,
-								))? || description.source_node != admitted_for_work.sender.to_string()
-							|| description.target_node != admitted_for_work.receiver.to_string()
-						{
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						let persisted = crate::apps::execution::models::Run::read_in(
-							&mut **access.tx,
-							request.run_id,
-							None,
-						)
-						.await?
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
-						))?;
-						let run = persisted;
-						if run.node != admitted_for_work.receiver.node
-							|| run.home_node != description.source_node
-							|| run.task_id != record.task_id
-							|| run.thread_id != description.task.thread_id
-						{
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						require_live_admission(access, &description, &run).await?;
+						let run = admitted_run(access, &admitted_for_work, request.run_id).await?;
 						// A remote Run has an admission record rather than a local execution
 						// grant. With no preview listener there is no viewing address to
 						// disclose; V can show the explicit unavailable state.
@@ -311,47 +314,7 @@ pub(crate) async fn issue(
 								aidash_domain::ForbiddenReason::AuthorityChanged,
 							));
 						}
-						let record =
-							crate::apps::execution::repositories::previews::peer_run_admission(
-								access,
-								request.run_id,
-								&admitted_for_work.sender.to_string(),
-							)
-							.await?;
-						let description: Description = serde_json::from_value(record.description)?;
-						if record.node != admitted_for_work.receiver.node.as_str()
-							|| record.tenant != admitted_for_work.tenant.as_str()
-							|| record.credential_id != access.identity.credential_id
-							|| description.source_subject
-								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
-									aidash_domain::ForbiddenReason::ActorNotAllowed,
-								))? || description.source_node != admitted_for_work.sender.to_string()
-							|| description.target_node != admitted_for_work.receiver.to_string()
-						{
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						let persisted = crate::apps::execution::models::Run::read_in(
-							&mut **access.tx,
-							request.run_id,
-							None,
-						)
-						.await?
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
-						))?;
-						let run = persisted;
-						if run.node != admitted_for_work.receiver.node
-							|| run.home_node != description.source_node
-							|| run.task_id != record.task_id
-							|| run.thread_id != description.task.thread_id
-						{
-							return Err(Error::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::WrongScope,
-							));
-						}
-						require_live_admission(access, &description, &run).await?;
+						let run = admitted_run(access, &admitted_for_work, request.run_id).await?;
 						let peer = aidash_application::preview::Peer {
 							sender: admitted_for_work.sender.to_string(),
 							receiver: admitted_for_work.receiver.to_string(),

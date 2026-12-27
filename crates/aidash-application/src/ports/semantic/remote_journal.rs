@@ -1,4 +1,5 @@
 //! Journal transactions preserve database-time fences and reservation history independently of HTTP.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::remote::{
 	Operation, Receipt, SourceRead,
@@ -8,7 +9,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait JournalScope: Send {
@@ -85,22 +85,15 @@ pub async fn with_journal<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("journal scope slot", "journal scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("journal scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("journal scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("journal scope lost its value".into()))
+	result.take()
 }

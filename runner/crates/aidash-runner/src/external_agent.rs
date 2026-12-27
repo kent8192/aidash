@@ -2,7 +2,7 @@
 use crate::{
 	Controller, ExternalAgentControl, Reply, absent, bad, changed, conflict, journal,
 	kube_transport::{Exec, KubeTransport, Outcome},
-	refusal,
+	now, refusal,
 	refusal::unwritten,
 	unavailable,
 };
@@ -27,7 +27,7 @@ use std::{
 	os::unix::fs::OpenOptionsExt,
 	path::{Path, PathBuf},
 	sync::Arc,
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -53,12 +53,6 @@ struct Jobs {
 	disposable_profiles: bool,
 }
 const ACP: &str = "/usr/local/bin/aidash-acp";
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
 fn missing() -> crate::Failure {
 	absent("unknown External Agent job")
 }

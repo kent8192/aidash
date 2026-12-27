@@ -171,26 +171,28 @@ fn admitted(outcome: ExternalAdmission) -> Admission {
 	}
 }
 
+fn unsettled_connection(scope: &ScopeSettings) -> ConnectionRecord {
+	ConnectionRecord {
+		id: Uuid::new_v4(),
+		scope: scope.id.clone(),
+		run_id: scope.run_id,
+		host: "registry.npmjs.org".into(),
+		port: 443,
+		admission_ms: None,
+		settle_ms: None,
+		sent_bytes: 0,
+		received_bytes: 0,
+		duration_ms: 0,
+		outcome: "unsettled".into(),
+		error: None,
+		wait_ms: None,
+	}
+}
+
 async fn open_connection(durable: &DurableScopes, scope: &ScopeSettings) -> Uuid {
-	let id = Uuid::new_v4();
-	durable
-		.record(ConnectionRecord {
-			id,
-			scope: scope.id.clone(),
-			run_id: scope.run_id,
-			host: "registry.npmjs.org".into(),
-			port: 443,
-			admission_ms: None,
-			settle_ms: None,
-			sent_bytes: 0,
-			received_bytes: 0,
-			duration_ms: 0,
-			outcome: "unsettled".into(),
-			error: None,
-			wait_ms: None,
-		})
-		.await
-		.unwrap();
+	let record = unsettled_connection(scope);
+	let id = record.id;
+	durable.record(record).await.unwrap();
 	id
 }
 
@@ -419,6 +421,62 @@ impl BudgetRig {
 
 fn budget_refused<T: std::fmt::Debug>(result: &aidash_application::Result<T>) -> bool {
 	matches!(result, Err(aidash_application::Error::Refused(code)) if code == "egress_budget_exhausted")
+}
+
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn host_finalization_rechecks_reported_traffic_once(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let rig = BudgetRig::new(&database, "stop").await;
+	let (durable, scope) = (&rig.durable, &rig.scope);
+	// Keep finalization on the SQL recorder's task.
+	let caller = CallerTask(durable.clone());
+	let day = Utc::now().date_naive();
+	// Finalization posts only the remaining directions. A retry does neither.
+	for (sent, received, expected_checks, expected_posts) in [
+		(1024, 2048, 1, 0),
+		(1024, 1024, 1, 1),
+		(512, 2048, 1, 1),
+		(512, 1024, 0, 2),
+	] {
+		let mut row = unsettled_connection(scope);
+		durable.record(row.clone()).await.unwrap();
+		for (direction, total, reported) in [
+			(Direction::Sent, 1024, sent),
+			(Direction::Received, 2048, received),
+		] {
+			durable
+				.debit(scope, direction, total, day, row.id)
+				.await
+				.unwrap();
+			durable
+				.report_forwarded(scope, row.id, direction, reported, day)
+				.await
+				.unwrap();
+		}
+		row.sent_bytes = 1024;
+		row.received_bytes = 2048;
+		row.outcome = "completed".into();
+		for expected in [(expected_checks, expected_posts), (0, 0)] {
+			let (result, sql) =
+				crate::egress_tests::statements::recorded(caller.record(row.clone())).await;
+			result.unwrap();
+			let checks = sql
+				.iter()
+				.filter(|s| s.contains("egress_budget_paused"))
+				.count();
+			let posts = sql
+				.iter()
+				.filter(|s| s.contains("UPDATE") && s.contains("egress_usage_daily"))
+				.count();
+			assert_eq!(
+				(checks, posts),
+				expected,
+				"reported {sent} sent, {received} received"
+			);
+		}
+	}
 }
 
 #[rstest::rstest]
