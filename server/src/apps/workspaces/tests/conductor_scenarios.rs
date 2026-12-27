@@ -2209,7 +2209,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	if with_input || host_return {
+	// Reading and deciding a delivery call back into the Home as the mapped subject.
+	if with_input || host_return || via_queue {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
@@ -2725,12 +2726,26 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.map(|event| common::tool_receipt(&event["result"]))
 					.unwrap_or_else(|| panic!("missing receipt for {tool_name}: {history:?}"))
 			};
+			// The peer executor pins Legacy exposure. Discovery is deferred-only,
+			// so the receiver answers the probe like any missing tool (ADR 0139).
+			assert_eq!(run_after.agent_version, conductor::TOPOLOGY_VERSION);
+			assert!(!first_tools.contains_key("capability_describe"));
 			let described = receipt_for("capability_describe");
-			assert_eq!(described["alias"], "queue_delivery_read", "{described}");
-			assert_eq!(
-				described["detail"]["parameters"], first_tools["queue_delivery_read"]["parameters"],
-				"capability_describe schema must match live remote Conductor tool"
-			);
+			assert_eq!(described["status"], "rejected", "{described}");
+			assert_eq!(described["error"]["code"], "tool_unavailable");
+			assert_eq!(described["error"]["may_have_run"], false);
+
+			let builtins = aidash_application::tools::builtins();
+			for name in ["queue_delivery_read", "queue_delivery_decide"] {
+				let expected = aidash_application::tools::narrow_team_specification(
+					builtins[name].specification(),
+					None,
+				);
+				assert_eq!(
+					first_tools[name]["parameters"], expected.parameters,
+					"{name}"
+				);
+			}
 			let read = receipt_for("queue_delivery_read");
 			assert!(read.get("error").is_none(), "{read}");
 			let decided = receipt_for("queue_delivery_decide");
