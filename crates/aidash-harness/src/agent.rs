@@ -2191,6 +2191,14 @@ impl<'a> Executor<'a> {
 		self.environment.deliver_run_messages(run).await?;
 		let task = home.task().await?;
 		if task.status.is_terminal() {
+			// Home can commit before the worker saves the Run. Recover the
+			// fenced response before the terminal state replaces it.
+			if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed)
+				&& run.context.final_completion.is_some()
+				&& run.state.ending_tool().is_some_and(|tool| tool.finalizing)
+			{
+				restore_final_turn(run)?;
+			}
 			// The Home may have committed an orphaned failure before this
 			// worker saved the published completion. The checkpoint still
 			// contains the Agent's draft on that recovery path.
@@ -2202,11 +2210,6 @@ impl<'a> Executor<'a> {
 			{
 				draft.harness_failure = Some(reason.clone());
 				draft.outcome_reason = Some(reason.clone());
-			}
-			// A lost acknowledgement can leave the original answer only in
-			// the checkpoint. Adopt it before replacing the pending state.
-			if task.status == TaskStatus::Completed && run.context.final_completion.is_some() {
-				record_final_turn(run)?;
 			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
@@ -2330,7 +2333,7 @@ impl<'a> Executor<'a> {
 				{
 					Ok(message) => {
 						let failed = message.failed();
-						record_final_turn(run)?;
+						restore_final_turn(run)?;
 						run.context.final_completion = Some(Box::new(message));
 						run.context.goal_transcript = None;
 						run.state = if failed {
@@ -4363,7 +4366,7 @@ impl<'a> Executor<'a> {
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
-							record_final_turn(run)?;
+							restore_final_turn(run)?;
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
@@ -6630,8 +6633,19 @@ pub enum FinalTurn {
 	Missing,
 }
 
-/// Replay the original response after a Card Writer reloads the worker's
-/// checkpoint. The Run is then in Settle Wait, and that wait keeps the response.
+/// Restore the reply when settling a saved completion. A missing response
+/// must be visible to operators without preventing settlement.
+pub fn restore_final_turn(run: &mut Run) -> Result<()> {
+	if record_final_turn(run)? == FinalTurn::Missing {
+		tracing::warn!(
+			run_id = %run.id,
+			"a saved completion has no final reply in the Run history"
+		);
+	}
+	Ok(())
+}
+
+/// Replay the original response from a finalizing Tool Call or Settle Wait.
 /// The Completion Message may include additional outcome text.
 pub fn record_final_turn(run: &mut Run) -> Result<FinalTurn> {
 	if run.context.is_external_agent_seat() {
