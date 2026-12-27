@@ -818,7 +818,28 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 
 	let left = cluster.create(&first).await.unwrap();
 	let left_uid = left.metadata.uid.unwrap();
-	cluster.only_stage_started(&name);
+	// A running stage can be visible before its runtime identity is available.
+	cluster.only_stage_started(&name, None);
+	let waiting = Server::start(&cluster, root.path()).await;
+	assert!(
+		cluster
+			.pod(&name)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_none()
+	);
+	assert_eq!(waiting.call("/v3/health", None).await["verified"], false);
+	cluster.only_stage_started(&name, Some(format!("containerd://{}", "a".repeat(64))));
+	waiting.monitor();
+	timeout(Duration::from_secs(15), async {
+		while waiting.call("/v3/health", None).await["verified"] != true {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.unwrap();
+	waiting.shutdown().await;
 	assert_ne!(left_uid, first_uid);
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
