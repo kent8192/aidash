@@ -1644,3 +1644,105 @@ async fn an_older_retry_does_not_hide_a_newer_copy(#[future] database: DatabaseF
 		"a newer copy is being taken"
 	);
 }
+
+/// A Task whose Pod was ensured before `PodStarted` recorded `claim_uid` must
+/// stay `fold_pending` instead of settling empty, then fold its final copy once
+/// the claim and stop observations arrive.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_ensured_volume_without_a_claim_waits_for_observation_before_folding(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::record_ensured(&mut tx, layer, placed.fence.pod_generation, now)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let (message_id, _) = complete(&rig.store, &rig, task).await;
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(layer, Event::Tick, now).await;
+	test_root(async |outside| events::folds(outside, &rig.store).await)
+		.await
+		.unwrap();
+	assert!(
+		rig.rows(layer).await.layer.fold_pending,
+		"an ensured live volume must not settle empty before its claim is observed"
+	);
+	assert_eq!(folded(&rig, task, message_id).await, None);
+
+	rig.step(layer, observed(&placed, started("claim-ensured"), now), now)
+		.await;
+	let gone = rig
+		.step(
+			layer,
+			observed(
+				&placed,
+				ObservationKind::PodGone {
+					uid: "uid-1".into(),
+					reason: PodEndReason::Stopped,
+				},
+				now,
+			),
+			now,
+		)
+		.await;
+	assert_eq!(gone.step.slot.layer.state, LayerState::Saving);
+	let key = gone
+		.step
+		.commands
+		.iter()
+		.find_map(|command| match command {
+			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
+			_ => None,
+		})
+		.expect("the final copy is requested once the ensured Pod stops");
+	let generation = gone.step.slot.layer.task_generation;
+	let bytes = every_kind(&rig);
+	let digest = store_archive(&rig, &bytes).await;
+	let saved = rig
+		.step(
+			layer,
+			layer_report(
+				layer,
+				generation,
+				ObservationKind::SnapshotUploaded {
+					checkpoint: key,
+					digest: digest.to_string(),
+					bytes: bytes.len() as u64,
+				},
+			),
+			now,
+		)
+		.await;
+	assert_eq!(saved.step.ignored, None, "the final copy is saved");
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let mut rows = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
+		let capture = lifecycle::Capture::of(&rows.layer, generation);
+		lifecycle::record_capture(&mut *tx, &mut rows, key, &capture, bytes.len() as u64)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	test_root(async |outside| events::folds(outside, &rig.store).await)
+		.await
+		.unwrap();
+	drain(&rig).await;
+	test_root(async |outside| events::folds(outside, &rig.store).await)
+		.await
+		.unwrap();
+
+	assert_eq!(
+		folded(&rig, task, message_id).await,
+		Some(FoldResult::Published)
+	);
+	assert_eq!(current_files(&rig).await, eligible(&rig));
+}
