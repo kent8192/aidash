@@ -83,6 +83,72 @@ pub fn runtime(root: &Path) -> Result<()> {
 	}
 	Ok(())
 }
+/// Leaves this process and its children no file that another command reads, now
+/// or later: the guest is read-only, and what stays writable is an empty folder
+/// in memory that goes with the last of them. Only `stage`, the folder of this
+/// one call, is the same as outside.
+pub fn private_files(root: &Path, stage: &Path) -> Result<()> {
+	ensure!(
+		stage.parent() == Some(Path::new("/tmp")),
+		"invalid stage folder"
+	);
+	directory(stage)?;
+	check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
+	let set =
+		|source: &Path, target: &Path, kind: &std::ffi::CStr, flags, options: &std::ffi::CStr| {
+			let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+			let at = CString::new(target.as_os_str().as_encoded_bytes())?;
+			check(unsafe {
+				libc::mount(
+					source.as_ptr(),
+					at.as_ptr(),
+					kind.as_ptr(),
+					flags,
+					options.as_ptr().cast(),
+				)
+			})
+			.with_context(|| format!("private mount {}", target.display()))
+		};
+	let none = Path::new("none");
+	// Nothing mounted from here on is seen outside.
+	set(
+		none,
+		Path::new("/"),
+		c"",
+		libc::MS_REC | libc::MS_PRIVATE,
+		c"",
+	)?;
+	set(root, root, c"", libc::MS_BIND | libc::MS_REC, c"")?;
+	let read_only = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+	set(none, root, c"", read_only, c"")?;
+	let dev = root.join("dev");
+	set(&dev, &dev, c"", libc::MS_BIND | libc::MS_REC, c"")?;
+	set(none, &dev, c"", read_only, c"")?;
+	for empty in [
+		"work",
+		"scratch",
+		"tmp",
+		"dev/shm",
+		"var/cache/aidash-packages",
+		"var/lib/docker",
+	] {
+		let target = root.join(empty);
+		if !target.try_exists()? {
+			continue;
+		}
+		directory(&target)?;
+		set(
+			Path::new("tmpfs"),
+			&target,
+			c"tmpfs",
+			libc::MS_NOSUID | libc::MS_NODEV,
+			c"mode=0755,size=256m",
+		)?;
+	}
+	let staged = root.join(stage.strip_prefix("/")?);
+	mkdir(&staged)?;
+	set(stage, &staged, c"", libc::MS_BIND, c"")
+}
 fn hash(v: &Value) -> Result<&str> {
 	let s = v.as_str().context("missing digest")?;
 	ensure!(

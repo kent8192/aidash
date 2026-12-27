@@ -498,6 +498,7 @@ impl ResponsesProvider {
 		// Rechecks current execution authority and pre-egress integrity on
 		// BOTH initial send and 401 refresh retry.
 		let prepared_media = super::streaming_body::prepare_media(
+			outside,
 			&wire_body,
 			parts_ref,
 			self.media_opener.as_deref(),
@@ -773,6 +774,7 @@ impl ResponsesProvider {
 			progress,
 		)?;
 		let prepared_media = super::streaming_body::prepare_media(
+			outside,
 			&wire_body,
 			parts_ref,
 			self.media_opener.as_deref(),

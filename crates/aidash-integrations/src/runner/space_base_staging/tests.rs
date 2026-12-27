@@ -319,6 +319,7 @@ impl TaskPodDirectory for Leases {
 	}
 	async fn lease(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
 	) -> Result<(i64, Option<String>)> {
@@ -326,6 +327,7 @@ impl TaskPodDirectory for Leases {
 	}
 	async fn placements(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Option<Uuid>,
 		_: Option<Uuid>,
 		_: Option<Uuid>,

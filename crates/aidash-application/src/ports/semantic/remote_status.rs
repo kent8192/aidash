@@ -18,5 +18,5 @@ pub trait StatusScope: GenerationVisibility {
 }
 #[async_trait]
 pub trait StatusRepository: Send + Sync {
-	async fn latest(&self, grant: Uuid) -> Result<Option<Record>>;
+	async fn latest(&self, outside: &mut crate::OutsideTx, grant: Uuid) -> Result<Option<Record>>;
 }

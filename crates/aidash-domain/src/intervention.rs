@@ -35,6 +35,9 @@ pub enum Kind {
 	/// Requests undecided (ADR 0240 §6). A person guides or resumes it, or
 	/// replaces the Conductor.
 	ConductorRequestsUnresolved,
+	/// Serial Fold Verification failed 3 consecutive times after up to 2
+	/// reconciliation Stints (ADR 0271). All Task Layer files are preserved.
+	FoldVerificationFailed,
 }
 
 impl From<Failure> for Kind {

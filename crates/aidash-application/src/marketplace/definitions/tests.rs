@@ -21,7 +21,7 @@ fn agent(id: &str) -> Entry {
 	entry(
 		id,
 		"agent",
-		json!({"model":r("model"),"instructions":"Fixture","bindings":[crate::test_support::binding("tool","aidash://local","tool")],"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
+		json!({"model":r("model"),"exposure":{"version":"deferred@1"},"instructions":"Fixture","bindings":[crate::test_support::binding("tool","aidash://local","tool")],"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
 	)
 }
 #[derive(Default)]
@@ -195,7 +195,7 @@ async fn deployment_definitions_travel_by_name_without_export() {
 	let root = entry(
 		"root",
 		"agent",
-		json!({"model":r("model"),"instructions":"Fixture","bindings":[crate::test_support::binding("tool","aidash://local","aidash.workspace_read")],"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
+		json!({"model":r("model"),"exposure":{"version":"deferred@1"},"instructions":"Fixture","bindings":[crate::test_support::binding("tool","aidash://local","aidash.workspace_read")],"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
 	);
 	let dependencies = publication_graph(&mut scope, &root, &[], "aidash://local")
 		.await
@@ -826,7 +826,7 @@ async fn an_installer_cannot_configure_the_dependencies_of_an_agent(
 		entity: entry(
 			"agent",
 			"agent",
-			json!({"model":null,"instructions":"Fixture"}),
+			json!({"model":null,"exposure":{"version":"deferred@1"},"instructions":"Fixture"}),
 		),
 		author: "fixture".into(),
 		permissions: vec![],

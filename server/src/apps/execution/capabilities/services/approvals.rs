@@ -65,7 +65,7 @@ pub(crate) async fn prepare(
 		.as_deref()
 		.map(aidash_domain::exposure::ExposurePolicy::of_snapshot)
 		.transpose()?
-		.is_some_and(|policy| policy.is_deferred());
+		.is_some();
 	if read {
 		aidash_application::capabilities::approvals::prepare_read(
 			&mut scope,

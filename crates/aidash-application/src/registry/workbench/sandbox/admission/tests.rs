@@ -45,7 +45,6 @@ struct Repository {
 	failure: Option<&'static str>,
 	pause: bool,
 	skill_source: Option<Value>,
-	deferred: bool,
 	plugins: Vec<crate::ports::bindings::StoredAgentPlugin>,
 	/// The server settings choose eager exposure under `deferred@1`.
 	eager: bool,
@@ -61,7 +60,6 @@ impl Repository {
 			failure: None,
 			pause: false,
 			skill_source: None,
-			deferred: false,
 			plugins: vec![],
 			eager: false,
 			previous_tools: None,
@@ -89,34 +87,18 @@ impl Repository {
 			}
 		}
 		if self.skill_source.is_some() {
-			entry.config["instructions"] = json!("");
+			entry.config["instructions"] = json!("Use the mounted Skills when relevant.");
 			entry.config["bindings"] = json!([crate::test_support::binding(
 				"source",
 				"aidash://fixture",
 				"mounted-source"
 			)]);
-			entry.config["remove_default"] = json!(
-				aidash_domain::registry::bindings::DEFAULT_TOOLS
-					.iter()
-					.filter(|name| !aidash_domain::registry::bindings::SKILL_TOOLS.contains(name))
-					.collect::<Vec<_>>()
-			);
 		}
-		if self.deferred {
-			let policy = aidash_domain::exposure::ExposurePolicy::Deferred;
-			entry.config["exposure"] = json!(policy);
-			entry.config["remove_default"] = json!(
-				policy
-					.default_tools()
-					.into_iter()
-					.filter(|name| self.skill_source.is_none()
-						|| *name != aidash_domain::registry::bindings::SKILL_ASSET_READ)
-					.collect::<Vec<_>>()
-			);
-			let bindings = entry.config["bindings"].as_array_mut().unwrap();
-			if self.skill_source.is_none() {
-				bindings[0]["exposure"] = json!("eager");
-			}
+		if self.skill_source.is_some() {
+			entry.config["remove_default"]
+				.as_array_mut()
+				.unwrap()
+				.retain(|name| name != aidash_domain::registry::bindings::SKILL_ASSET_READ);
 		}
 		entry
 	}
@@ -156,11 +138,13 @@ fn entry(id: &str, kind: &str, config: Value) -> Entry {
 	.unwrap()
 }
 fn agent() -> Entry {
-	entry(
+	let mut agent = entry(
 		"agent",
 		"agent",
-		json!({"model":reference("model"),"instructions":"private instructions","bindings":(0..3).map(|i| crate::test_support::binding("tool","aidash://fixture",&format!("tool_{i}"))).collect::<Vec<_>>(),"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
-	)
+		json!({"model":reference("model"),"exposure":{"version":"deferred@1"},"instructions":"private instructions","bindings":(0..3).map(|i| crate::test_support::binding("tool","aidash://fixture",&format!("tool_{i}"))).collect::<Vec<_>>(),"remove_default":aidash_domain::registry::bindings::DEFAULT_TOOLS}),
+	);
+	agent.config["bindings"][0]["exposure"] = json!("eager");
+	agent
 }
 fn draft() -> Draft {
 	Draft {
@@ -273,7 +257,7 @@ impl SandboxRepository for Repository {
 			result
 		})
 	}
-	async fn purge(&self) -> Result<u64> {
+	async fn purge(&self, _outside: &mut crate::OutsideTx) -> Result<u64> {
 		panic!("admission uses atomic abandoned-slot expiry")
 	}
 }
@@ -309,13 +293,25 @@ impl ExecutionRepository for Repository {
 	) -> BoxFuture<'o, Result<()>> {
 		panic!("admission scope required")
 	}
-	async fn read_session(&self, _: Uuid) -> Result<TestSession> {
+	async fn read_session(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<TestSession> {
 		panic!("continuation must use the admission scope")
 	}
-	async fn progress(&self, _: Uuid, _: Value, _: Value, _: Value) -> Result<()> {
+	async fn progress(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Uuid,
+		_: Value,
+		_: Value,
+		_: Value,
+	) -> Result<()> {
 		panic!("admission must not execute")
 	}
-	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()> {
+	async fn finish(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		outcome: &TestOutcome,
+	) -> Result<()> {
 		assert_eq!(id, session().id);
 		assert_eq!(outcome.status, "failed");
 		let mut state = self.state.lock().unwrap();
@@ -715,15 +711,23 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 		.map(|tool| tool.name.as_str())
 		.collect::<Vec<_>>();
 	assert!(names.contains(&"plugin_0"));
-	assert!(names.contains(&"plugin_2"));
-	assert!(names.contains(&"plugin_1"));
+	for alias in ["plugin_1", "plugin_2"] {
+		assert!(!names.contains(&alias));
+		assert!(
+			admitted
+				.job
+				.request
+				.instructions
+				.contains(&format!("{alias} [tool]"))
+		);
+	}
+	for lookup in ["memory_list", "memory_grep", "memory_read"] {
+		assert!(names.contains(&lookup), "{lookup}");
+	}
 	for excluded in [
 		"task_create",
 		"task_delegate",
 		"task_assign",
-		"memory_list",
-		"memory_grep",
-		"memory_read",
 		"memory_amend",
 	] {
 		assert!(!names.contains(&excluded));
@@ -938,58 +942,6 @@ async fn cancellation_during_authorization_releases_the_exclusive_draft_scope() 
 	assert!(state.admitted.is_none());
 }
 
-#[rstest]
-#[case::attachment(false)]
-#[case::root(true)]
-#[tokio::test]
-async fn sole_skill_source_instructions_are_included_in_the_admitted_request(#[case] root: bool) {
-	let mut repository = Repository::new();
-	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected thread.";
-	let attachment = aidash_domain::capabilities::skills::imported(
-		format!("area:{}:.agents/skills/fixture", Uuid::from_u128(10)),
-		instructions.into(),
-		vec![],
-	)
-	.unwrap();
-	let mut input = input();
-	if root {
-		repository.skill_source = Some(
-			json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
-		);
-		let metadata = aidash_domain::capabilities::skills::validate(&attachment).unwrap();
-		input.fixtures.insert(
-			"skill_list".into(),
-			Fixture {
-				status: FixtureStatus::Success,
-				response: json!({"skills":[metadata],"next_cursor":null,"truncated":false}),
-			},
-		);
-		input.fixtures.insert(
-			"skill_load".into(),
-			Fixture {
-				status: FixtureStatus::Success,
-				response: json!({"skill":metadata,"path":"SKILL.md","content":instructions,"truncated":false}),
-			},
-		);
-	} else {
-		repository.skill_source = Some(
-			json!({"schema_version":1,"source":{"adapter":"skill_attachments","attachments":[attachment]}}),
-		);
-	}
-	let admitted = admit(&repository.admission(), draft().id, input)
-		.await
-		.unwrap();
-	assert!(
-		admitted
-			.job
-			.request
-			.instructions
-			.contains("Always inspect the selected thread.")
-	);
-	assert!(admitted.job.request.instructions.contains("fixture-skill"));
-	assert!(repository.state.lock().unwrap().committed);
-}
-
 #[tokio::test]
 async fn unresolved_mounted_skill_context_cannot_produce_behavioral_evidence() {
 	let mut repository = Repository::new();
@@ -1008,7 +960,6 @@ async fn unresolved_mounted_skill_context_cannot_produce_behavioral_evidence() {
 #[tokio::test]
 async fn deferred_agents_simulate_the_selected_first_request(#[case] attachment: bool) {
 	let mut repository = Repository::new();
-	repository.deferred = true;
 	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected thread.";
 	if attachment {
 		let attachment = aidash_domain::capabilities::skills::imported(
@@ -1076,6 +1027,7 @@ fn plugin_repository(
 	sessions: &Arc<crate::test_support::FakeSessions>,
 ) -> Repository {
 	let mut repository = Repository::new();
+	repository.eager = names.contains(&"docs");
 	repository.plugins = vec![crate::test_support::stored_plugin_with_servers(
 		"acme",
 		servers(names),
@@ -1100,17 +1052,12 @@ fn offered(request: &ModelRequest, alias: &str) -> bool {
 }
 
 #[rstest]
-#[case::legacy(false, false)]
-#[case::deferred_eager(true, true)]
-#[case::deferred_discoverable(true, false)]
+#[case::deferred_eager(true)]
+#[case::deferred_discoverable(false)]
 #[tokio::test]
-async fn a_remote_plugin_server_is_listed_once_and_its_tools_are_offered(
-	#[case] deferred: bool,
-	#[case] eager: bool,
-) {
+async fn a_remote_plugin_server_is_listed_once_and_its_tools_are_offered(#[case] eager: bool) {
 	let sessions = serving("search");
 	let mut repository = plugin_repository(&["docs"], &sessions);
-	repository.deferred = deferred;
 	repository.eager = eager;
 	let admitted = admit(&repository.admission(), draft().id, input())
 		.await
@@ -1121,7 +1068,7 @@ async fn a_remote_plugin_server_is_listed_once_and_its_tools_are_offered(
 	assert_eq!(listings[0].1.server.as_str(), "docs");
 	assert_eq!(sessions.closed(), [listings[0].0]);
 	let request = &admitted.job.request;
-	if deferred && !eager {
+	if !eager {
 		assert!(!offered(request, PLUGIN_TOOL));
 		assert!(
 			request

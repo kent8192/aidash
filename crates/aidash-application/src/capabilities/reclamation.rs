@@ -259,7 +259,7 @@ async fn working_objects(
 	repository: &dyn ReclamationRepository,
 	cursor: &mut Uuid,
 ) -> Result<()> {
-	let ids = repository.working(*cursor).await?;
+	let ids = repository.working(outside, *cursor).await?;
 	if ids.is_empty() {
 		*cursor = Uuid::nil();
 	}
@@ -293,10 +293,10 @@ pub async fn sweep(
 		tracing::warn!(%error,"object ownership reconciliation pending");
 		outside.continue_after(error)?;
 	}
-	if let Err(error) = repository.expire_previews().await {
+	if let Err(error) = repository.expire_previews(outside).await {
 		tracing::warn!(%error,"preview ticket and session expiry pending");
 	}
-	let ids = repository.retained(cursor.records).await?;
+	let ids = repository.retained(outside, cursor.records).await?;
 	if ids.is_empty() {
 		cursor.records = Uuid::nil();
 	}

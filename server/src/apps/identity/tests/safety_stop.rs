@@ -1,6 +1,7 @@
 //! A Deployment Administrator's Safety Stop of one Run (#485, ADR 0101).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
 use reinhardt::query::QueryStatementBuilder as _;
 use serde_json::{Value, json};
@@ -63,12 +64,12 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		agent = Some(
-			f.registry
-				.register(
+			aidash_server::database::test_root(async |outside| f.registry
+				.register(outside,
 					acme.tenant_name().unwrap(),
 					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
 				)
-				.await
+				.await).await
 				.unwrap(),
 		);
 	}
@@ -176,11 +177,18 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 ) {
 	let w = world(fixture).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let agent =
+	let agent = aidash_server::database::test_root(async |outside| {
 		w.f.registry
-			.get(scope.tenant_name().unwrap(), "fixture-agent", "1.0.0")
+			.get(
+				outside,
+				scope.tenant_name().unwrap(),
+				"fixture-agent",
+				"1.0.0",
+			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let mut runs = vec![w.run];
 	let mut subnodes = vec![];
 	for depth in 1..=3 {

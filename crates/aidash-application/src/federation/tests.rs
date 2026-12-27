@@ -11,7 +11,7 @@ struct Repository {
 }
 #[async_trait]
 impl FederationRepository for Repository {
-	async fn routes(&self) -> Result<Vec<Route>> {
+	async fn routes(&self, _outside: &mut crate::OutsideTx) -> Result<Vec<Route>> {
 		Ok(self.routes.clone())
 	}
 	async fn route(&self, node: &str) -> Result<Route> {

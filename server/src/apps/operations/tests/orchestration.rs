@@ -3,6 +3,7 @@
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::services::lifecycle::ProcessLifecycle;
+use aidash_server::database::fixture::PoolFixture as _;
 
 use futures_util::FutureExt;
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
@@ -28,11 +29,12 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 	let runtime_owner = runtime_fixture.await;
 	let (f, url, schema) = runtime_owner.parts();
 	// Act: simultaneous startup is the lifecycle operation under test.
-	let (a, b, c) = tokio::join!(
-		common::application(f.clone()),
-		common::application(f.clone()),
-		common::application(f.clone())
-	);
+	let (a, b, c) = tokio::try_join!(
+		tokio::spawn(common::application(f.clone())),
+		tokio::spawn(common::application(f.clone())),
+		tokio::spawn(common::application(f.clone()))
+	)
+	.unwrap();
 	let token = common::tenant_token(&f.store, "acme").await;
 	for app in [&a, &b, &c] {
 		let (status, thread) = common::request(
@@ -57,7 +59,16 @@ async fn simultaneous_replica_startup_reuses_the_preapplied_native_schema(
 		.collect();
 	assert_eq!(actual, expected);
 	assert_eq!(applied.len(), migrations.len());
-	assert_eq!(f.store.threads(&TEST_FIXTURE).await.unwrap().len(), 3);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.threads(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.len(),
+		3
+	);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -294,9 +305,17 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
 	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	common::tenant_root(&f, "other").await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
@@ -453,9 +472,17 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 	let (f, url, schema) = application.runtime.parts();
 	let app = application.application;
 	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let agent = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
 

@@ -7,6 +7,9 @@ default, and the guest root on it holds the commands the test runs.
         -e AIDASH_POD_UID=pod -e AIDASH_PROCESS_LIMIT=128 \
         -v $HELPER:/helper:ro -v $TOOLS:/sandbox-tools:ro -v $PWD/pod.py:/pod.py:ro \
         python:3.13-slim python3 -B /pod.py
+
+`test_private_files` mounts, as the Pod may. It runs with
+`--cap-add SYS_ADMIN --security-opt apparmor=unconfined -e AIDASH_TEST_MOUNTS=1`.
 """
 import base64
 import hashlib
@@ -254,6 +257,51 @@ def test_supervise():
     print('supervise: guest-exec, proof, binary output, timeout, stop, adoption, diagnostics passed')
 
 
+def test_private_files():
+    """Such a command neither sees the files of others nor leaves any."""
+    if 'AIDASH_TEST_MOUNTS' not in os.environ:
+        print('private files: skipped, needs the rights to mount')
+        return
+    empty = ['/work', '/scratch', '/tmp', '/dev/shm', '/var/cache/aidash-packages']
+
+    def said(op, stream):
+        return base64.b64decode(call('output', op, stream, '0', '4096')['data']).decode()
+
+    for folder in empty:
+        (root / folder[1:]).mkdir(parents=True, exist_ok=True)
+        (root / folder[1:] / 'secret').write_text('of another Task')
+    (root / 'proc').mkdir(exist_ok=True)
+    subprocess.run(['mount', '-t', 'proc', 'proc', root / 'proc'], check=True)
+    for name in ('cat', 'umount'):
+        shutil.copy(shutil.which(name), root / 'bin' / name)
+    before = {p for p in root.rglob('*') if root / 'proc' not in p.parents}
+    for kind in ('command', 'background'):
+        stage = Path('/tmp/aidash-script-' + str(uuid.uuid4()))
+        stage.mkdir()
+        (stage / 'input').write_text('mine')
+        code = '; '.join(
+            [f'[ -e {f}/secret ] && exit 9; echo left > {f}/left || exit 8' for f in empty]
+            + [f'(echo left > {f}/left) 2>/dev/null && exit 7' for f in ('', '/bin', '/dev', '/var')]
+            + ['umount /work 2>/dev/null && exit 6',
+               'while read -r key value; do [ "$key" = CapEff: ] && echo "$value"; done < /proc/self/status',
+               f'cat {stage}/input; echo result > {stage}/output'])
+        op = str(uuid.uuid4())
+        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', code,
+               '4096', 'proof-stdin', 'private-files', stage, data=proof + b'\n')
+        result = receipt(op)
+        assert result['exit_code'] == 0, (result, said(op, 'stderr'))
+        rights, mine = said(op, 'stdout').split()
+        assert mine == 'mine' and not int(rights, 16) >> 21 & 1, rights
+        assert (stage / 'output').read_text() == 'result\n'
+        assert {p for p in root.rglob('*') if root / 'proc' not in p.parents} == before
+    # A Docker Pod gives such a command normal rights too.
+    op = str(uuid.uuid4())
+    invoke('supervise', 'docker', 'command', op, 'run', '.', '10', 'pod', 'umount /work',
+           '4096', 'proof-stdin', 'private-files', stage, data=b'2' * 64 + b'\n' + proof + b'\n')
+    assert receipt(op)['exit_code'], receipt(op)
+    print('private files: nothing seen, nothing left, no rights to undo it passed')
+
+
 def test_probe():
     invoke('probe', 'image-volume', '/helper')
     with socket.socket() as server, socket.socket() as closed:
@@ -308,5 +356,6 @@ if __name__ == '__main__':
     assert call('manifest')['protocol_version'].startswith('2.')
     test_files()
     test_supervise()
+    test_private_files()
     test_probe()
     test_browser()

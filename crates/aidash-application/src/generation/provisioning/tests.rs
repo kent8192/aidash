@@ -207,7 +207,7 @@ impl Drop for Read {
 }
 #[async_trait]
 impl GenerationProvisionRead for Read {
-	async fn jobs(&mut self) -> Result<Vec<Request>> {
+	async fn jobs(&mut self, _outside: &mut crate::OutsideTx) -> Result<Vec<Request>> {
 		point(&self.0, "scan").await?;
 		Ok(self.0.lock().unwrap().scan.clone())
 	}
@@ -225,16 +225,19 @@ impl GenerationProvisioning for Repository {
 	fn now(&self) -> DateTime<Utc> {
 		self.0.lock().unwrap().now
 	}
-	async fn dispatch_remote(&self) -> Result<()> {
+	async fn dispatch_remote(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "dispatch").await
 	}
-	async fn reconcile_foreign(&self) -> Result<()> {
+	async fn reconcile_foreign(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		point(&self.0, "foreign").await
 	}
-	async fn reconcile_retirements(&self) -> Result<()> {
+	async fn reconcile_retirements(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn begin_read(&self) -> Result<Box<dyn GenerationProvisionRead>> {
+	async fn begin_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn GenerationProvisionRead>> {
 		point(&self.0, "read_begin").await?;
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Read(self.0.clone())))
@@ -322,7 +325,10 @@ async fn reconcile(
 	repository: &dyn GenerationProvisioning,
 	validation: &DefinitionValidation,
 ) -> Result<usize> {
-	let remote = super::reconcile_remote(repository).await;
+	let remote = crate::OutsideTx::test_root(async |outside| {
+		super::reconcile_remote(outside, repository).await
+	})
+	.await;
 	let jobs = match remote {
 		Ok(()) => {
 			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
@@ -333,7 +339,11 @@ async fn reconcile(
 		}
 		Err(error) => Err(error),
 	};
-	let retirements = repository.reconcile_retirements().await;
+	let retirements = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| repository.reconcile_retirements(outside).await,
+	))
+	.await;
 	jobs.and_then(|count| retirements.map(|()| count))
 }
 

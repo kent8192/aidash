@@ -1048,6 +1048,9 @@ pub(crate) async fn reconcile(
 			};
 			let observation = verify_observation(id, observed)?;
 
+			// Keep the writer through the final persistence scope. A failed
+			// settlement must leave the next sweep free to replay the transfer.
+			let _artifact_writer;
 			let mut staging_outcome = None;
 			let mut artifacts_outcome = None;
 			let mut sign_in_allowed = false;
@@ -1084,6 +1087,15 @@ pub(crate) async fn reconcile(
 				}
 				State::Completed => {
 					if !observation.artifacts.is_empty() && !cancelling {
+						let Some(writer) = repository
+							.try_acquire_external_artifact_writer(outside, id)
+							.await?
+						else {
+							return Ok(());
+						};
+						_artifact_writer = writer;
+						// A peer may have settled after our observation but before
+						// acquisition. Reauthorize before starting at offset zero.
 						if !still_active(outside, repository, &expected).await? {
 							return Ok(());
 						}

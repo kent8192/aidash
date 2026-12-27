@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::ports::execution::ExecutionStore as _;
 use aidash_domain::context::ContextEvent;
+use aidash_server::database::fixture::PoolFixture as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::{
 	Mutex,

@@ -4,7 +4,9 @@ use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::scope::begin_fixture_deployment;
+use aidash_server::database::test_root;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
 use reinhardt::query::ExprTrait as _;
@@ -606,11 +608,14 @@ impl Scenario {
 				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
 					"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			runtime
-				.registry
-				.register(&tenant, serde_json::from_value(entry).unwrap())
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				runtime
+					.registry
+					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+					.await
+			})
+			.await
+			.unwrap();
 			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{result}");
@@ -629,15 +634,15 @@ impl Scenario {
 			aidash_domain::tool::conductor::ID
 		);
 		let thread = serde_json::from_value(opened["id"].clone()).unwrap();
-		let run = runtime
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.thread_id == thread)
-			.unwrap()
-			.id;
+		let run = aidash_server::database::test_root(async |outside| {
+			runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.thread_id == thread)
+		.unwrap()
+		.id;
 		Self {
 			runtime,
 			app,
@@ -686,12 +691,14 @@ impl Scenario {
 			federation: self.runtime.clone(),
 		};
 		for _ in 0..50 {
-			let run = self
-				.runtime
-				.store
-				.run(&TEST_FIXTURE, self.run)
-				.await
-				.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				self.runtime
+					.store
+					.run(outside, &TEST_FIXTURE, self.run)
+					.await
+			})
+			.await
+			.unwrap();
 			if reached(&run) {
 				return run;
 			}
@@ -703,12 +710,14 @@ impl Scenario {
 			);
 			tick(&worker).await;
 		}
-		let run = self
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, self.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			self.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, self.run)
+				.await
+		})
+		.await
+		.unwrap();
 		let last_tool = run.context.events().rev().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 				Some((&call.name, result))
@@ -778,19 +787,27 @@ impl Scenario {
 				{
 					return Ok(entry);
 				}
-				self.0
-					.get(
-						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-						id,
-						version,
-					)
-					.await
-					.map_err(Into::into)
+				aidash_server::database::test_root(async |outside| {
+					self.0
+						.get(
+							outside,
+							&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+							id,
+							version,
+						)
+						.await
+				})
+				.await
+				.map_err(Into::into)
 			}
 		}
 
 		let store = &self.runtime.store;
-		let mut run = store.run(&TEST_FIXTURE, self.run).await.unwrap();
+		let mut run = aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, self.run).await
+		})
+		.await
+		.unwrap();
 		let old = run.context.binding_snapshot.take().unwrap();
 		let mut agent = old.agent;
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
@@ -899,9 +916,12 @@ impl Scenario {
 		)
 		.await;
 		assert_eq!(status, 200, "{msg}");
-		aidash_server::apps::workspaces::services::reopening::sweep(&self.runtime)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			aidash_server::apps::workspaces::services::reopening::sweep(outside, &self.runtime)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 }
 
@@ -935,13 +955,14 @@ async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	let run = store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id == thread)
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread)
+	.unwrap();
 	let snapshot = run.context.binding_snapshot.unwrap();
 	let pinned = snapshot
 		.definitions
@@ -1040,12 +1061,15 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 			);
 		}
 	}
-	let resumed = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let resumed = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(resumed.phase(), RunPhase::Thinking);
 	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
 }
@@ -1185,12 +1209,16 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
 	// Compaction can remove earlier cards from the working context.
-	let journal = aidash_application::ports::execution::ExecutionStore::context_journal(
-		&scenario.runtime.store.for_run(TEST_FIXTURE),
-		run.id,
-		1,
-		run.context.journal.head,
-	)
+	let journal = test_root(async |outside| {
+		aidash_application::ports::execution::ExecutionStore::context_journal(
+			&scenario.runtime.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			1,
+			run.context.journal.head,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let discoveries = journal
@@ -1246,7 +1274,11 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	assert_eq!(cards[0]["node_id"], sibling["address"]);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 	let store = &scenario.runtime.store;
-	let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let member = runs
 		.iter()
 		.find(|run| run.agent_id == "research")
@@ -1257,8 +1289,7 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	// sibling search must not prevent (#1468 Q87, ADR 0201).
 	let handoff_notice = format!("{TEAM_NOTICE_PREFIX}{}:", scenario.run);
 	assert!(
-		store
-			.run_inputs(&TEST_FIXTURE, member.id)
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, member.id).await)
 			.await
 			.unwrap()
 			.iter()
@@ -1391,13 +1422,16 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	);
 	let attempts = scenario.attempts().await;
 	let child = waiting.recovery.team_tasks[0];
-	let nested = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap()
-		.thread_id;
+	let nested = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, detail) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -1459,12 +1493,15 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 			assert_eq!(status, 200, "{body}");
 			answered = true;
 		}
-		let conductor = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let conductor = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if !conductor.recovery.team_wait {
 			break;
 		}
@@ -1562,7 +1599,11 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..100 {
-		let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.iter().find(|run| run.agent_id == "skill-author")
 			&& let Some(result) = run.context.events().find_map(|event| match event {
 				aidash_domain::context::ContextEvent::Tool { call, result, .. }
@@ -1615,7 +1656,11 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut author = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	author.id = "skill-author".into();
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -1824,9 +1869,12 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	)
 	.await;
 	assert_eq!(status, 409, "{msg}");
-	aidash_server::apps::workspaces::services::reopening::sweep(&scenario.runtime)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		aidash_server::apps::workspaces::services::reopening::sweep(outside, &scenario.runtime)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(scenario.requests.lock().unwrap().len(), before);
 }
 
@@ -2321,7 +2369,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	let mut dispatch_deadline = None;
 	let mut ticks = 0;
 	let received = loop {
-		let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			b.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		if let Some(run) = runs.into_iter().find(|r| r.agent_id == conductor::ID) {
 			break run;
 		}
@@ -2330,12 +2382,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		// awakened Conductor into another, unscripted model turn.
 		if host_return
 			&& dispatch_deadline.is_none()
-			&& a.store
-				.runs(&TEST_FIXTURE)
-				.await
-				.unwrap()
-				.iter()
-				.any(|run| run.agent_id == "research" && run.phase() == RunPhase::Completed)
+			&& aidash_server::database::test_root(async |outside| {
+				a.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap()
+			.iter()
+			.any(|run| run.agent_id == "research" && run.phase() == RunPhase::Completed)
 		{
 			dispatch_deadline =
 				Some(tokio::time::Instant::now() + std::time::Duration::from_secs(90));
@@ -2366,7 +2419,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	};
 	let child = received.task_id;
 	let via_queue_delivery = if via_queue {
-		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		let source_task = aidash_server::database::test_root(async |outside| {
+			a.store.task(outside, &TEST_FIXTURE, child).await
+		})
+		.await
+		.unwrap();
 		assert!(
 			source_task
 				.description
@@ -2403,7 +2460,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		None
 	};
 	let asker_id = if by_member {
-		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			a.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		runs.iter()
 			.find(|r| r.agent_id == "research")
 			.expect("asking team member")
@@ -2491,19 +2552,23 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	.await;
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
 	let pinned = if host_return {
-		let handed = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+		let handed = aidash_server::database::test_root(async |outside| {
+			a.store.task(outside, &TEST_FIXTURE, child).await
+		})
+		.await
+		.unwrap();
 		let reference =
 			conductor_requests::quoted_fields(&handed.description, "host_returned").unwrap();
 		assert_eq!(reference["returned_by"], "host");
 		let selected = &reference["completion_message_id"];
-		let worker = a
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.agent_id == "research")
-			.unwrap();
+		let worker = aidash_server::database::test_root(async |outside| {
+			a.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.agent_id == "research")
+		.unwrap();
 		let unshared: Uuid = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
@@ -2566,8 +2631,14 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	}
 	if planned {
 		use aidash_server::authorization::services::execution::StepAuthority;
-		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
-		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let root = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
+		let authority = test_root(async |outside| StepAuthority::begin(outside, &a, &root).await)
+			.await
+			.unwrap();
 		let stop = json!({
 			"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"The audit was withdrawn."}]
 		});
@@ -2611,9 +2682,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		};
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
 		loop {
-			aidash_server::generation::provision::reconcile(&a)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				aidash_server::generation::provision::reconcile(outside, &a).await
+			})
+			.await
+			.unwrap();
 			let execution =
 				scenario.card().await["task_plan"]["plan"]["entries"]["audit"]["execution"].clone();
 			if execution == "stopped" {
@@ -2627,11 +2700,21 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			tick(&remote_worker).await;
 			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 		}
-		let remote = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		let remote = aidash_server::database::test_root(async |outside| {
+			b.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(remote.control, aidash_domain::RunControl::Cancelled);
 		assert!(remote.phase().is_terminal());
-		let root = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
-		let authority = StepAuthority::begin(&a, &root).await.unwrap();
+		let root = aidash_server::database::test_root(async |outside| {
+			a.store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
+		let authority = test_root(async |outside| StepAuthority::begin(outside, &a, &root).await)
+			.await
+			.unwrap();
 		let replaced = authority
 			.task_plan_call(
 				&a,
@@ -2691,7 +2774,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	};
 	let mut asked = false;
 	for _ in 0..50 {
-		let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			b.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap();
 		// The run is created waiting for its admission; only a wait after the
 		// receiving Conductor has taken a model step is the question wait.
 		if run.phase() == RunPhase::Waiting && !receiver_requests.lock().unwrap().is_empty() {
@@ -2837,7 +2924,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			assert!(decided.get("error").is_none(), "{decided}");
 		}
 	}
-	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
+	let inputs =
+		test_root(async |outside| a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await)
+			.await
+			.unwrap();
 	let question = inputs
 		.iter()
 		.find(|i| {
@@ -2935,11 +3025,18 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		// Repeat the authenticated remote human_read at the receiving Node.
 		// A fresh Home handle must return exactly the same committed metadata.
 		for _ in 0..2 {
-			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
-			let delivered = aidash_server::federation::Home::new(b.clone(), run)
-				.human_request_by_id(request)
-				.await
-				.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				b.store.run(outside, &TEST_FIXTURE, run_id).await
+			})
+			.await
+			.unwrap();
+			let delivered = aidash_server::database::test_root(async |outside| {
+				aidash_server::federation::Home::new(b.clone(), run)
+					.human_request_by_id(outside, request)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}
@@ -3200,7 +3297,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 		let mut returned = false;
 		for _ in 0..35 {
-			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
+			let inbox = test_root(async |outside| {
+				a.store.run_inputs(outside, &TEST_FIXTURE, asker_id).await
+			})
+			.await
+			.unwrap();
 			if inbox.iter().any(|i| {
 				i.is_data
 					&& i.content.contains("All twelve receipts use yen.")
@@ -3209,7 +3310,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				returned = true;
 				break;
 			}
-			let receiving = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let receiving = aidash_server::database::test_root(async |outside| {
+				b.store.run(outside, &TEST_FIXTURE, run_id).await
+			})
+			.await
+			.unwrap();
 			assert!(
 				!receiving.phase().is_terminal(),
 				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
@@ -3237,7 +3342,11 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"the sender's reply must reach the receiver as evidence"
 		);
 		if via_queue {
-			let received = b.store.runs(&TEST_FIXTURE).await.unwrap();
+			let received = aidash_server::database::test_root(async |outside| {
+				b.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				received
 					.iter()
@@ -3245,11 +3354,13 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.count(),
 				1
 			);
-			let inputs = a
-				.store
-				.run_inputs(&TEST_FIXTURE, scenario.run)
-				.await
-				.unwrap();
+			let inputs = test_root(async |outside| {
+				a.store
+					.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
 				inputs
 					.iter()
@@ -3362,7 +3473,11 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 			continue;
 		}
 		{
-			let runs = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+			let runs = aidash_server::database::test_root(async |outside| {
+				scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap();
 			let last: Vec<_> = runs
 				.iter()
 				.map(|run| {
@@ -3385,15 +3500,18 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 				.collect();
 			let mut inputs = Vec::new();
 			for run in &runs {
-				let keys: Vec<_> = scenario
-					.runtime
-					.store
-					.run_inputs(&TEST_FIXTURE, run.id)
-					.await
-					.unwrap()
-					.into_iter()
-					.map(|input| (input.seq, input.idempotency_key))
-					.collect();
+				let keys: Vec<_> = test_root(async |outside| {
+					scenario
+						.runtime
+						.store
+						.run_inputs(outside, &TEST_FIXTURE, run.id)
+						.await
+				})
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|input| (input.seq, input.idempotency_key))
+				.collect();
 				inputs.push((run.agent_id.clone(), run.observed_input_seq, keys));
 			}
 			panic!(
@@ -3462,16 +3580,23 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	let waiting = scenario.advance_until(|run| run.recovery.team_wait).await;
 	assert_eq!(scenario.attempts().await, 1);
 	assert_eq!(waiting.recovery.team_tasks.len(), 2);
-	let members = scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+	let members = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap();
 	let mut copies = Vec::new();
 	for id in &waiting.recovery.team_tasks {
 		let member = members.iter().find(|run| run.task_id == *id).unwrap();
-		let inputs = scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, member.id)
-			.await
-			.unwrap();
+		let inputs = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, member.id)
+				.await
+		})
+		.await
+		.unwrap();
 		let handoffs: Vec<_> = inputs
 			.iter()
 			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
@@ -3526,12 +3651,15 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 
 	assert_eq!(status, 200, "{posted}");
 	let message: Uuid = serde_json::from_value(posted["message"]["id"].clone()).unwrap();
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	let delivered = inputs
 		.iter()
 		.find(|input| input.message_id == Some(message))
@@ -3653,15 +3781,14 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert!(team["participants"][0]["current_work"].is_null());
 	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
 	let task = root.recovery.team_tasks[0];
-	let member = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == task)
-		.unwrap();
+	let member = aidash_server::database::test_root(async |outside| {
+		scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task)
+	.unwrap();
 	assert_eq!(
 		member.agent_id,
 		aidash_application::registry::system::configurator::ID
@@ -3820,12 +3947,15 @@ async fn three_participants_return_a_single_handoff(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..120 {
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if !run.recovery.team_wait {
 			break;
 		}
@@ -4150,12 +4280,15 @@ async fn written_thread_graph_returns_to_the_conductor(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..200 {
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if !run.recovery.team_wait {
 			break;
 		}
@@ -4522,25 +4655,31 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..50 {
-		if scenario
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap()
-			.iter()
-			.any(|input| input.content.contains("Collected summary 2."))
+		if test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.any(|input| input.content.contains("Collected summary 2."))
 		{
 			break;
 		}
 		tick(&worker).await;
 	}
-	let inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	for summary in ["Collected summary 1.", "Collected summary 2."] {
 		assert!(
 			inputs.iter().any(|input| input.content.contains(summary)),
@@ -4728,12 +4867,15 @@ async fn a_threads_writers_widen_only_with_the_requesters_approval(
 		if card["topology"]["revision"] == json!(2) {
 			break;
 		}
-		let run = scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, scenario.run)
-			.await
-			.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, scenario.run)
+				.await
+		})
+		.await
+		.unwrap();
 		if let Some(approval) = common::awaited_tool_call(&run) {
 			awaited = Some(approval);
 			break;
@@ -4822,9 +4964,10 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 			if call.name == "task_plan_read"
 				&& aidash_domain::agent_result::payload(result)["plan"]["revision"] == 0
 	)));
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let task = |id: &str, dependencies: Value| {
 		json!({
 			"id":id,"deliverable":format!("Accepted {id}"),"completion_criteria":"Cites the authoritative source.",
@@ -4934,12 +5077,15 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
-	let worker = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, member)
-		.await
-		.unwrap();
+	let worker = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, member)
+			.await
+	})
+	.await
+	.unwrap();
 	let duty = common::duty_tools::agent_tool(
 		&scenario.runtime,
 		&worker,
@@ -5198,12 +5344,15 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		before + 1,
 		"The person's message woke the Conductor other than once: {later:#?}"
 	);
-	let run = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		run.phase(),
 		RunPhase::Waiting,
@@ -5234,12 +5383,15 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		inputs, 1,
 		"the reply must depend on the waking human message"
 	);
-	let open = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, child)
-		.await
-		.unwrap();
+	let open = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, child)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
 	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
@@ -5597,12 +5749,15 @@ async fn saved_team_of(app: &common::TestApplication, duty_document: Value) -> S
 	let runtime = Federation::inject(&app.context).await.unwrap();
 	let app = app.clone();
 	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
-	let origin = runtime
-		.store
-		.task(&TEST_FIXTURE, origin_task)
-		.await
-		.unwrap()
-		.thread_id;
+	let origin = aidash_server::database::test_root(async |outside| {
+		runtime
+			.store
+			.task(outside, &TEST_FIXTURE, origin_task)
+			.await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 	let team: aidash_domain::topology::Topology =
@@ -5687,16 +5842,20 @@ impl SavedTeam {
 			.fetch_one(self.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
-		self.runtime.store.run(&TEST_FIXTURE, run_id).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			self.runtime.store.run(outside, &TEST_FIXTURE, run_id).await
+		})
+		.await
+		.unwrap()
 	}
 
 	async fn thread_of_task(&self, task: Uuid) -> Uuid {
-		self.runtime
-			.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.thread_id
+		aidash_server::database::test_root(async |outside| {
+			self.runtime.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap()
+		.thread_id
 	}
 
 	/// The approval mode a Thread holds, if any.
@@ -5710,16 +5869,23 @@ impl SavedTeam {
 
 	/// The team-notice inputs one member Task's Run holds.
 	async fn notices(&self, task: Uuid) -> usize {
-		let runs = self.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = aidash_server::database::test_root(async |outside| {
+			self.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap();
 		let member = runs.iter().find(|run| run.task_id == task).unwrap();
-		self.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, member.id)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
-			.count()
+		test_root(async |outside| {
+			self.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, member.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+		.count()
 	}
 }
 
@@ -5734,13 +5900,18 @@ async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 	let (runtime, origin) = (&team.runtime, team.origin);
 	let id = team.duty(json!({})).await;
 	team.make_due(id).await;
-	let started = pass(runtime, Utc::now()).await.unwrap();
-	assert_eq!(started.started.len(), 1, "{started:?}");
-	let task = runtime
-		.store
-		.task(&TEST_FIXTURE, started.started[0])
+	let started = test_root(async |outside| pass(outside, runtime, Utc::now()).await)
 		.await
 		.unwrap();
+	assert_eq!(started.started.len(), 1, "{started:?}");
+	let task = aidash_server::database::test_root(async |outside| {
+		runtime
+			.store
+			.task(outside, &TEST_FIXTURE, started.started[0])
+			.await
+	})
+	.await
+	.unwrap();
 	// A Duty's invocation Goal prefers its procedure when one is set.
 	assert_eq!(task.goal.as_deref(), Some("Read the report."));
 	let run = team.run_of(started.started[0]).await;
@@ -5781,7 +5952,9 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 		.duty(json!({"title":"Moded team","approval_mode":"dont_ask"}))
 		.await;
 	team.make_due(moded).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let run = team.run_of(started.started[0]).await;
 	assert_eq!(run.recovery.team_tasks.len(), 2);
@@ -5799,7 +5972,9 @@ async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
 	// Negative control: a Duty without a mode leaves its member Threads alone.
 	let plain = team.duty(json!({"title":"Plain team"})).await;
 	team.make_due(plain).await;
-	let started = pass(&team.runtime, Utc::now()).await.unwrap();
+	let started = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	assert_eq!(started.started.len(), 1, "{started:?}");
 	let run = team.run_of(started.started[0]).await;
 	assert_eq!(run.recovery.team_tasks.len(), 2);
@@ -5871,14 +6046,18 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 		let id = team
 			.duty(json!({"watcher":{"script":script,"every_seconds":60}}))
 			.await;
-		let first = pass(&team.runtime, Utc::now()).await.unwrap();
+		let first = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 		assert_eq!(first.watchers_started.len(), 1, "{first:?}");
 		sqlx::query("UPDATE duties SET watcher_next_at = now() - interval '1 min' WHERE id = $1")
 			.bind(id)
 			.execute(driver)
 			.await
 			.unwrap();
-		let again = pass(&team.runtime, Utc::now()).await.unwrap();
+		let again = test_root(async |outside| pass(outside, &team.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 		assert!(again.watchers_started.is_empty(), "{again:?}");
 		assert_eq!(
 			scripts_of(&team, id, role).await,
@@ -5915,16 +6094,23 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	// Only the dedicated Task receives the notice.
 	assert_eq!(team.notices(member).await, 1);
 	let mut total = 0;
-	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
-		total += team
-			.runtime
-			.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|input| input.idempotency_key.starts_with("team-notice:"))
-			.count();
+	for run in aidash_server::database::test_root(async |outside| {
+		team.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	{
+		total += test_root(async |outside| {
+			team.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, run.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.iter()
+		.filter(|input| input.idempotency_key.starts_with("team-notice:"))
+		.count();
 	}
 	assert_eq!(total, 1, "one notice for one script invocation");
 	assert!(
@@ -6017,14 +6203,15 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 		json!(run.recovery.team_tasks[0])
 	);
 	assert!(
-		scenario
+		aidash_server::database::test_root(async |outside| scenario
 			.runtime
 			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.iter()
-			.all(|run| run.phase() != RunPhase::Failed),
+			.runs(outside, &TEST_FIXTURE)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.all(|run| run.phase() != RunPhase::Failed),
 		"no Run failed"
 	);
 }
@@ -6597,9 +6784,10 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let queued = json!({
 		"participants": [
 			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
@@ -6755,9 +6943,10 @@ async fn team_stop_lists_the_running_work_it_discards(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let stopped = authority
 		.team_stop(
 			&scenario.runtime,
@@ -6890,13 +7079,14 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
 	let store = &scenario.runtime.store;
-	let old_run = store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == old_task)
-		.unwrap();
+	let old_run = aidash_server::database::test_root(async |outside| {
+		store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == old_task)
+	.unwrap();
 	stop_recovery::wait_for_return(&scenario, old_task).await;
 	let (status, stopped) = common::post(
 		&scenario.app,
@@ -6922,7 +7112,11 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		assert_eq!(playbooks["use"], "as_written", "{card}");
 		assert_eq!(playbooks["departures"], json!([]), "{card}");
 	}
-	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, old_task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
@@ -7023,7 +7217,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	// Real Pods take minutes to start, longer than `advance_until` allows.
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
 	let first = loop {
-		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
 		if run.recovery.team_wait {
 			break run;
 		}
@@ -7031,13 +7229,14 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 	};
 	let old_task = first.recovery.team_tasks[0];
-	let old_run = store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == old_task)
-		.unwrap();
+	let old_run = aidash_server::database::test_root(async |outside| {
+		store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == old_task)
+	.unwrap();
 	// Let the first worker start its command and write the file.
 	loop {
 		let state: Option<String> = sqlx::query_scalar(
@@ -7048,17 +7247,22 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.await
 		.unwrap();
 		if state.as_deref() == Some("running")
-			&& store
-				.run(&TEST_FIXTURE, old_run.id)
-				.await
-				.unwrap()
-				.recovery
-				.team_wait
+			&& aidash_server::database::test_root(async |outside| {
+				store.run(outside, &TEST_FIXTURE, old_run.id).await
+			})
+			.await
+			.unwrap()
+			.recovery
+			.team_wait
 		{
 			break;
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let run = store.run(&TEST_FIXTURE, old_run.id).await.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				store.run(outside, &TEST_FIXTURE, old_run.id).await
+			})
+			.await
+			.unwrap();
 			let last = run.context.events().rev().find_map(|event| match event {
 				aidash_domain::context::ContextEvent::Tool { call, result, .. } => {
 					Some((call.name.clone(), result.clone()))
@@ -7109,12 +7313,13 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		);
 		// The worker must settle cancellation before operations can stop the
 		// Pod. Further ticks can consume the restart script before the follow-up.
-		if !store
-			.run(&TEST_FIXTURE, old_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.is_terminal()
+		if !aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, old_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
 		{
 			tick(&worker).await;
 		}
@@ -7141,7 +7346,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.await;
 	let mut successor = None;
 	loop {
-		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		let run = aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, scenario.run).await
+		})
+		.await
+		.unwrap();
 		if run.recovery.team_wait
 			&& let [task] = run.recovery.team_tasks.as_slice()
 			&& *task != old_task
@@ -7165,7 +7374,11 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	}
 	let successor = successor.expect("the Conductor handed work to a replacement Task");
-	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
+	let old = aidash_server::database::test_root(async |outside| {
+		store.task(outside, &TEST_FIXTURE, old_task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	// The worker returns as soon as its read starts; the read itself runs once
 	// the new Task's Pod is placed on the handed-over Layer.
@@ -7270,7 +7483,11 @@ async fn register_shell_worker(scenario: &Scenario) {
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut worker = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let mut worker = aidash_server::database::test_root(async |outside| {
+		f.registry.get(outside, &tenant, "research", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	worker.id = "shell-worker".into();
 	worker.binding_normalization = None;
 	// Shell comes with its poll and control operations: approve and bind the
@@ -7347,9 +7564,10 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 	)
 	.await;
 	let root = scenario.until(RunPhase::Waiting).await;
-	let authority = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap();
+	let authority =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap();
 	let queued = json!({
 		"participants": [
 			{"id": "worker", "agent": "research@1.0.0", "why": "Summarizes one chapter"},
@@ -7475,7 +7693,10 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let ready = scenario.until(RunPhase::Thinking).await;
-	let limit = scenario.runtime.run_message_limit(&ready).await.unwrap();
+	let limit =
+		test_root(async |outside| scenario.runtime.run_message_limit(outside, &ready).await)
+			.await
+			.unwrap();
 
 	let channel_path = format!("/api/threads/{}/channel-messages", scenario.thread);
 	let filler_len = (limit / 4).saturating_sub(78);
@@ -7492,12 +7713,15 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 		.await;
 		assert_eq!(status, 200, "{posted}");
 	}
-	let initial_inputs = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let initial_inputs = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(initial_inputs.len(), 4);
 	let latest_seq = initial_inputs.last().unwrap().seq;
 
@@ -7620,12 +7844,15 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 		"{oversized}"
 	);
 
-	let inputs_after_followup = scenario
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, scenario.run)
-		.await
-		.unwrap();
+	let inputs_after_followup = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, scenario.run)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(inputs_after_followup.len(), 5);
 	for (before, after) in initial_inputs.iter().zip(inputs_after_followup.iter()) {
 		assert_eq!(after.seq, before.seq);

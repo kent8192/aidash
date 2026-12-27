@@ -273,6 +273,41 @@ impl Message {
 		Ok((message, owner))
 	}
 
+	/// Keep the host delta on the same receipt as the Fold result. Its Layer
+	/// can be collected immediately after publication.
+	pub(crate) async fn record_card_delta(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		delta: &aidash_domain::threads::kanban::CardFileDeltaSummary,
+		prior: Uuid,
+	) -> Result<()> {
+		// orm-query-exception: merge host metadata into the receipt atomically.
+		let (sql, values) = Query::update()
+			.table("messages")
+			.value_expr(
+				"completion",
+				Expr::cust_with_values(
+					"completion || CAST(? AS jsonb)",
+					[
+						json!({"card_file_deltas":delta,"prior_space_base_version_id":prior})
+							.to_string(),
+					],
+				),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("completion").is_not_null())
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Internal(format!("Missing Fold receipt {id}")));
+		}
+		Ok(())
+	}
+
 	/// Record what a deferred Fold came to on the Completion Message `id` that
 	/// is already there, and add what Aidash says about it to the report (#1735).
 	pub(crate) async fn record_fold(

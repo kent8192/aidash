@@ -533,17 +533,21 @@ async fn oversized_reference_notification_replays_canonical_bytes(
 	};
 	let rss_before = memory();
 	let body_bytes = nats.server_info().max_payload + 1024;
-	let event = fixture
-		.f
-		.store
-		.emit(
-			&TEST_FIXTURE,
-			Some(ws),
-			"thread.updated",
-			json!({"id":ws,"text":"x".repeat(body_bytes)}),
-		)
-		.await
-		.unwrap();
+	let event = aidash_server::database::test_root(async |outside| {
+		fixture
+			.f
+			.store
+			.emit(
+				outside,
+				&TEST_FIXTURE,
+				Some(ws),
+				"thread.updated",
+				json!({"id":ws,"text":"x".repeat(body_bytes)}),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let envelope = tokio::time::timeout(Duration::from_secs(5), async {
 		loop {
 			let hint: Value = serde_json::from_slice(&hints.next().await.unwrap().payload).unwrap();

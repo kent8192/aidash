@@ -427,6 +427,11 @@ data:
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
     {{- end }}
+    {{- with $e.runner.appPods.image }}
+    {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" .) }}{{- fail "execution.runner.appPods.image must be digest pinned" }}{{- end }}
+    {{- if not (and $e.pods.enabled $e.egress.enabled) }}{{- fail "execution.runner.appPods.image needs execution.pods.enabled and execution.egress.enabled: an app reaches the App API only through the Egress gateway" }}{{- end }}
+    {{- $_ := set $runner "app_pods" (dict "image" .) }}
+    {{- end }}
     {{- $profile := dict "runner" $runner -}}
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}
@@ -541,10 +546,12 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
-        # A migration Job runs the application image as `migration`.
+        # A migration Job runs the application image as `migration`. A Preview
+        # gateway apart from the server starts App Pods, and the Runner's
+        # listener refuses everything else it asks for.
         - podSelector:
             matchLabels: { app.kubernetes.io/instance: {{ .Release.Name | quote }} }
-            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: [server, worker, migration] }]
+            matchExpressions: [{ key: app.kubernetes.io/component, operator: In, values: {{ include "aidash.runnerCallers" . }} }]
         {{- range $e.runner.ingress.podSelectors }}
         - podSelector: { matchLabels: {{ toJson . }} }
         {{- end }}
