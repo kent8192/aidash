@@ -14,6 +14,7 @@ struct Scope {
 	previous: Option<(String, Value)>,
 	calls: Vec<String>,
 	applied: Vec<Value>,
+	delegate_models: Vec<Option<TaskModelSelection>>,
 	journal: Vec<Value>,
 	history: Vec<Message>,
 	live: bool,
@@ -53,6 +54,7 @@ fn scope() -> Scope {
 		previous: None,
 		calls: vec![],
 		applied: vec![],
+		delegate_models: vec![],
 		journal: vec![],
 		history: vec![],
 		live: true,
@@ -263,7 +265,12 @@ impl RemoteCommandEffects for Scope {
 			Effect::GoalVerdict { verdict } => json!({"kind":"goal_verdict","verdict":verdict}),
 			Effect::AbandonUnassigned { ids } => json!({"kind":"abandon_unassigned","ids":ids}),
 			Effect::CreateTask { task } => json!({"kind":"create_task","task":task}),
-			Effect::Delegate { child, agent, .. } => {
+			Effect::Delegate {
+				child,
+				agent,
+				task_model,
+			} => {
+				self.delegate_models.push(task_model);
 				json!({"kind":"delegate","child":child,"agent":agent})
 			}
 			Effect::Assign {
@@ -656,6 +663,104 @@ async fn an_onward_delegation_fails_closed_like_a_local_one(
 		"{result:?}"
 	);
 	assert!(scope.applied.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn delegate_and_onward_preserve_explicit_vs_inherited_model_intent(mut scope: Scope) {
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let explicit = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "explicit-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let child = scope.child();
+	let id = child.id;
+	scope.additional.insert(id, child);
+
+	// Local delegate with only inherited_task_model must stay Inherited so
+	// precedence is resolved under the child Task lock.
+	let local_inherited = json!({
+		"key": "local-inherited",
+		"task_id": id,
+		"node_id": scope.local_node(),
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"inherited_task_model": inherited
+	});
+	run(&mut scope, "delegate", &local_inherited).await.unwrap();
+	assert_eq!(
+		scope.delegate_models,
+		vec![Some(TaskModelSelection::Inherited(inherited.clone()))]
+	);
+
+	// Explicit task_model overrides inherited_task_model on both local and onward paths.
+	let local_explicit = json!({
+		"key": "local-explicit",
+		"task_id": id,
+		"node_id": scope.local_node(),
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"task_model": explicit,
+		"inherited_task_model": inherited
+	});
+	run(&mut scope, "delegate", &local_explicit).await.unwrap();
+	assert_eq!(
+		scope.delegate_models.last(),
+		Some(&Some(TaskModelSelection::Explicit(explicit.clone())))
+	);
+
+	let onward_inherited = json!({
+		"key": "onward-inherited",
+		"task_id": id,
+		"node_id": "aidash://third/quiet-falcon-4f8k2m1z",
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"inherited_task_model": inherited
+	});
+	assert_eq!(
+		onward(&mut scope, input("delegate", &onward_inherited))
+			.await
+			.unwrap(),
+		OnwardStep::HandOn(Onward {
+			task_model: Some(TaskModelSelection::Inherited(inherited.clone())),
+			child: id,
+			node: "aidash://third/quiet-falcon-4f8k2m1z".into(),
+			agent: EntityRef {
+				id: "flexible".into(),
+				version: "1.0.0".into(),
+			},
+			replay: OnwardReplay {
+				request_key: "delegate:onward-inherited".into(),
+				digest: commands::prepare("delegate", &onward_inherited)
+					.unwrap()
+					.digest,
+			},
+		})
+	);
+
+	let onward_explicit = json!({
+		"key": "onward-explicit",
+		"task_id": id,
+		"node_id": "aidash://third/quiet-falcon-4f8k2m1z",
+		"agent": {"id": "flexible", "version": "1.0.0"},
+		"task_model": explicit,
+		"inherited_task_model": inherited
+	});
+	assert!(matches!(
+		onward(&mut scope, input("delegate", &onward_explicit))
+			.await
+			.unwrap(),
+		OnwardStep::HandOn(Onward {
+			task_model: Some(TaskModelSelection::Explicit(model)),
+			..
+		}) if model == explicit
+	));
 }
 /// A repeat of an onward `delegate` the Home already handed on answers what it
 /// answered then (#1013 review), though the target has claimed the child since

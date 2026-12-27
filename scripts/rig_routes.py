@@ -15,11 +15,14 @@ SHELL = {"aidash.shell@1.1.0", "aidash.shell_poll@1.0.0", "aidash.shell_cancel@1
 def check(models, catalog, tenant, node, routes):
     offered = {model["slug"] for model in models["models"]}
     required = SHELL.copy()
+    pinned = {}
     for role, route in routes.items():
         entry, _, slug = route.partition("=")
         name, _, version = entry.rpartition("@")
         if not name or not version or not slug or slug not in offered:
             raise ValueError(f"{role}: require a pinned, available model route")
+        if pinned.setdefault(entry, slug) != slug:
+            raise ValueError(f"{role}: conflicting provider models for {entry}")
         required.add(entry)
     approved = {
         f"{row['entry_id']}@{row['entry_version']}" for row in catalog

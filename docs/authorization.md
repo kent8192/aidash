@@ -756,6 +756,15 @@ The dashboard uses an OIDC session, such as a direct Google one, and a selected 
 
 An open task nobody has started is an Unassigned Task: no Run of it is under way, no other Node has confirmed it started it, and no generated specialist awaits approval for it (#772). A person with `task.abandon` may abandon one with a reason, like a failed task, unless a Run is under way. A finishing Run abandons the Unassigned Tasks its own Runs created, in the transaction that completes it, after it has been told once and still gives a final answer. It needs `task.abandon` on each Task, checked before the completion like `task.complete`; a refusal is an ordinary Authority Pause. On a Run on another Node, the Home checks `task.abandon` for the caller's chain and only abandons Tasks that execution created.
 
+The Home checks all children when it commits a parent Task's completion. A
+Run can see only children it wrote or received as Run Inputs and may still
+read. If the Home refuses completion for unresolved children, the Run checks
+its own view again. When that view would still allow completion, the Run
+holds the answer and asks a person to review outstanding work. The request
+contains no child names, IDs, counts or statuses. A person can resolve the
+work and answer the request, or cancel the parent. A lost completion reply
+still requires replay with the original settlement.
+
 Conversation admission atomically creates thread ownership, selects or creates its Scratch Space, and creates the conversation, initial message, task, local delegation and execution grant. It requires `node.use` and Scratch Space membership; creating a named Scratch Space separately also requires `scratch.create`; automatically created dedicated spaces do not. A late policy denial rolls back all these changes while retaining its authorization decisions. Conversation and message authors come from the authenticated subject. The returned task reflects its committed claim. Cluster approvals are rechecked at every worker boundary, even when the agent configuration does not repeat the conversation's cluster reference.
 
 Conversation reads and events require `conversation.read`; trusted attributes include `created_by`, `target`, `target_kind`, thread ID and owner. Human-request reads and events require `human.read`; their attributes include request `kind`, `run_id`, thread ID and owner. A worker cannot consume a denied human response. The human-request membership of a run is rechecked during event replay so a newly created denied request cannot bypass a cached run decision.

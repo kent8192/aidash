@@ -734,6 +734,207 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 
 #[rstest]
 #[tokio::test]
+async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_ticks(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::workspaces::repositories::{duties, duty_events};
+	use aidash_domain::duties::{
+		Tick, TickStatus,
+		events::{DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy},
+	};
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, full_policy(tenant, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, clock) = env.seed_run(tenant, &node, &alice).await;
+	let (_, manual) = env.seed_run(tenant, &node, &alice).await;
+	let (_, triggered) = env.seed_run(tenant, &node, &alice).await;
+	let duty_id = env
+		.seed_duty(tenant, thread, &alice, "Digest", "Summarize.")
+		.await;
+	let mut tx = env
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let trigger_id = Uuid::now_v7();
+	let trigger = DutyTrigger {
+		id: trigger_id,
+		duty_id,
+		kind: TriggerKind::Webhook,
+		while_busy: WhileBusy::All,
+		allow_own_events: false,
+		created_at: now - Duration::hours(1),
+		created_by: "alice".into(),
+	};
+	duty_events::insert_trigger(tx.as_mut(), tenant, thread, &trigger)
+		.await
+		.unwrap();
+
+	// A delivery can wake a Task that a genuine clock tick started.
+	let started = Uuid::now_v7();
+	let delivered = Uuid::now_v7();
+	for (id, outcome, run, minutes) in [
+		(started, EventOutcome::Started, &triggered, 3),
+		(delivered, EventOutcome::Delivered, &clock, 2),
+	] {
+		let event = DutyEvent {
+			id,
+			duty_id,
+			trigger_id,
+			seq: 0,
+			source: EventSource::Webhook,
+			topic: None,
+			event_key: None,
+			event_id: Uuid::now_v7(),
+			cause_task_id: None,
+			cause_duty_id: None,
+			chain_depth: 0,
+			redelivered_from: None,
+			attempts: 1,
+			next_retry_at: None,
+			received_at: now - Duration::minutes(minutes),
+			payload: json!({}),
+			payload_visible: true,
+			outcome,
+			reason: None,
+			task_id: Some(run.task_id),
+			router: None,
+		};
+		duty_events::insert_event(
+			tx.as_mut(),
+			tenant,
+			thread,
+			&event,
+			(outcome == EventOutcome::Delivered).then_some(run.id),
+			duty_events::StorageCheck::Unchecked,
+		)
+		.await
+		.unwrap();
+	}
+
+	// The internal tick for the event-started Task sorts ahead of its event.
+	let clock_tick = Uuid::now_v7();
+	let manual_tick = Uuid::now_v7();
+	for (id, task_id, minutes, started_by) in [
+		(clock_tick, clock.task_id, 4, None),
+		(manual_tick, manual.task_id, 1, Some("alice".to_owned())),
+		(Uuid::now_v7(), triggered.task_id, 0, None),
+	] {
+		let at = now - Duration::minutes(minutes);
+		let tick = Tick {
+			id,
+			duty_id,
+			scheduled_at: at,
+			recorded_at: at,
+			status: TickStatus::Started,
+			reason: None,
+			task_id: Some(task_id),
+			started_by,
+		};
+		duties::insert_tick(tx.as_mut(), tenant, thread, &tick)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+				recent: duties(firingLimit: 2) { items { firings { id source outcome } } }
+				older: duties(firingOffset: 2) { items { firings { id source taskId triggerId } } }
+			}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual", "outcome": "started"},
+			{"id": delivered, "source": "webhook", "outcome": "delivered"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
+
+	// A delivery failure still belongs to the Run it woke. Only the other
+	// event created a Task and owns its settlement tick.
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_update_for_mode};
+	use reinhardt::query::{Alias, Expr};
+	for (resource, id, column, value) in [
+		(LockResource::DutyEvents, delivered, "outcome", "failed"),
+		(LockResource::Tasks, triggered.task_id, "status", "FAILED"),
+	] {
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		execute_update_for_mode(
+			tx.as_mut(),
+			resource,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new(column), value)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
+		.await
+		.unwrap();
+	assert_eq!(pass.settled, 3);
+
+	let result = env
+		.graphql(
+			&alice,
+			"{
+			recent: duties(firingLimit: 2) { items { firings { id source } } }
+			older: duties(firingOffset: 2) { items { firings { id source outcome taskId triggerId } } }
+		}",
+			json!({}),
+		)
+		.await;
+	assert!(result["errors"].is_null(), "{result}");
+	assert_eq!(
+		result["data"]["recent"]["items"][0]["firings"],
+		json!([
+			{"id": manual_tick, "source": "manual"},
+			{"id": delivered, "source": "webhook"}
+		])
+	);
+	assert_eq!(
+		result["data"]["older"]["items"][0]["firings"],
+		json!([
+			{"id": started, "source": "webhook", "outcome":"failed", "taskId": triggered.task_id, "triggerId": trigger_id},
+			{"id": clock_tick, "source": "scheduled", "outcome":"completed", "taskId": clock.task_id, "triggerId": null}
+		])
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	#[from(database)] database: DatabaseFuture,
 ) {
@@ -1540,6 +1741,133 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 			);
 		}
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn app_task_updated_at_tracks_only_its_own_changes(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::execution::models::Event;
+	use crate::apps::workspaces::models::Task as TaskRecord;
+	use reinhardt::db::migrations::{
+		FilesystemSource, MigrationSource, executor::DatabaseMigrationExecutor,
+	};
+	use reinhardt::db::orm::Model as _;
+
+	async fn post(env: &TestEnv, person: &BrowserPerson, path: &str, body: Value) -> Value {
+		let response = env
+			.browser_post(person, path)
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		let status = response.status();
+		let result = response.json::<Value>().await.unwrap();
+		assert!(status.is_success(), "{path} returned {status}: {result}");
+		result
+	}
+
+	fn item<'a>(response: &'a Value, id: &Value) -> &'a Value {
+		response["data"]["tasks"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| &row["id"] == id)
+			.unwrap_or_else(|| panic!("missing Task {id} in {response}"))
+	}
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let opened = post(
+		&env,
+		&alice,
+		"/api/threads",
+		json!({
+			"title": "Measurements", "request": "Report the units.",
+			"target_kind": "node", "target": {"id": node, "version": "1"}
+		}),
+	)
+	.await;
+	let parent = &opened["task"];
+	let thread = parent["thread_id"].as_str().unwrap();
+	let child = post(
+		&env,
+		&alice,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title": "Read scale", "description": "Record the units.", "parent_id": parent["id"]}),
+	)
+	.await;
+	let query = "{ tasks { items { id status createdAt updatedAt } } }";
+	let before = env.graphql(&alice, query, json!({})).await;
+	let original = item(&before, &child["id"]);
+	assert_eq!(original["status"], "OPEN");
+	assert_eq!(original["updatedAt"], original["createdAt"]);
+
+	let id = child["id"].as_str().unwrap();
+	post(
+		&env,
+		&alice,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision": child["revision"], "reason": "Already measured"}),
+	)
+	.await;
+	let after = env.graphql(&alice, query, json!({})).await;
+	let abandoned = item(&after, &child["id"]);
+	assert_eq!(abandoned["status"], "ABANDONED");
+	assert_eq!(abandoned["createdAt"], original["createdAt"]);
+	let time =
+		|value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap();
+	assert!(time(&abandoned["updatedAt"]) > time(&original["updatedAt"]));
+	assert_eq!(item(&after, &parent["id"]), item(&before, &parent["id"]));
+	let again = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(item(&again, &child["id"]), abandoned);
+
+	let mut tx = env.database.begin_fixture().await;
+	let task = TaskRecord::objects()
+		.filter(TaskRecord::field_id().eq(Uuid::parse_str(id).unwrap()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	let event = Event::objects()
+		.filter(Event::field_thread_id().eq(Some(task.thread_id)))
+		.filter(Event::field_kind().eq("task.abandoned".to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(time(&abandoned["updatedAt"]), task.updated_at.unwrap());
+
+	// Reinstall the migration over the same records. Now neither Task has
+	// a row timestamp and only the child has an abandonment event.
+	let source = FilesystemSource::new(
+		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+	);
+	let migration = source
+		.get_migration("workspaces", "0157_task_updated_at")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(env.database.owner_connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let legacy = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(
+		time(&item(&legacy, &child["id"])["updatedAt"]),
+		event.created_at
+	);
+	assert_eq!(item(&legacy, &parent["id"]), item(&before, &parent["id"]));
 }
 
 #[rstest]
