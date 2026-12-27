@@ -1,7 +1,5 @@
 //! Native Skill contracts adapt to shared application workflows.
 use super::contracts::{Area, FileEntry};
-#[cfg(test)]
-use crate::apps::execution::capabilities::serializers::skills::SkillMetadata;
 pub use crate::apps::execution::capabilities::serializers::skills::{
 	SkillAttachment, SkillList, SkillLoad, SkillRead,
 };
@@ -143,23 +141,6 @@ pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEn
 	)
 	.await
 	.map(|files| files.into_iter().map(Into::into).collect())
-	.map_err(Into::into)
-}
-#[cfg(test)]
-use super::contracts::FileScope;
-#[cfg(test)]
-use crate::apps::execution::capabilities::serializers::skills::Pinned;
-#[cfg(test)]
-use serde_json::json;
-#[cfg(test)]
-fn escaped_instruction_len(text: &str) -> Result<usize> {
-	aidash_application::capabilities::skills::escaped_instruction_len(text).map_err(Into::into)
-}
-#[cfg(test)]
-fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
-	aidash_application::capabilities::skills::pinned_context_reserve(
-		&pinned.iter().cloned().map(Into::into).collect::<Vec<_>>(),
-	)
 	.map_err(Into::into)
 }
 #[cfg(test)]

@@ -57,6 +57,7 @@ fn a_nonpaused_run_keeps_its_existing_semantic_schedule(
 }
 #[rstest]
 fn a_pause_without_a_semantic_reason_does_not_clear_ordinary_recovery(mut raw: RawRun) {
+	// No Node retry was requested, so Resume leaves the ordinary retry schedule alone.
 	raw.pending["recovery"]
 		.as_object_mut()
 		.unwrap()
@@ -258,14 +259,6 @@ fn resuming_after_a_node_did_not_answer_gives_a_fresh_set_of_retries(mut raw: Ra
 		result["recovery"],
 		json!({"retry":null,"lease_recoveries":1})
 	);
-}
-#[rstest]
-fn a_pause_that_asked_no_retry_of_a_node_is_left_alone(mut raw: RawRun) {
-	raw.pending["recovery"]
-		.as_object_mut()
-		.unwrap()
-		.remove("semantic_reason");
-	assert_eq!(raw.resumed_pending().unwrap(), None);
 }
 
 #[rstest]
