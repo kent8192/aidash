@@ -6167,6 +6167,7 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		exchange: None,
 		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
@@ -10932,6 +10933,7 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
 						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),
