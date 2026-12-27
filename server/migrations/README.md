@@ -1822,6 +1822,16 @@ Reversal deletes the cleared rows before it drops the column, because the older
 schema reads every row as a cap in force. That step is raw SQL: the table forces
 row security, and Reinhardt has no typed operation that opens Deployment Scope.
 
+`workspaces/0157_task_updated_at` (after `workspaces/0156_queue_limit_tombstones`)
+records when each Task last changed for the App API (ADR 0248). A PostgreSQL
+trigger sets `tasks.updated_at` to the creation time on insert and stamps later
+changes, including reopens without a Task event. Existing rows stay null until
+their next change. For these Tasks the App API uses the last recorded Task
+event, falling back to creation when no change can be dated. This preserves
+closed Threads and avoids treating the upgrade as a change to every Task.
+Reversal removes the trigger, its function and the column, losing timestamps
+that were only recorded on the row.
+
 `identity/0200_time_zones` (after `identity/0191_identity_restorations`, #1867)
 adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA
 zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled.

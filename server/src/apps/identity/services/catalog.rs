@@ -169,6 +169,24 @@ pub(crate) async fn tool_entry(
 	.map_err(Into::into)
 }
 
+pub(crate) async fn participant_tool_entry(
+	access: &mut Access,
+	reference: &EntityRef,
+	tool: &str,
+	node: &aidash_domain::nodes::NodeAddress,
+	participant: &EntityRef,
+) -> Result<Entry> {
+	aidash_application::authorization::catalog::participant_tool_entry(
+		&mut crate::bootstrap::catalog_scope(access),
+		reference,
+		tool,
+		node,
+		participant,
+	)
+	.await
+	.map_err(Into::into)
+}
+
 /// A pinned dormant Decider still needs readable immutable Registry metadata.
 /// This path neither acquires Catalog Approval nor records an invocation/read
 /// grant; the decision gate must separately authorize every disclosure.
@@ -309,6 +327,14 @@ pub(crate) fn resource(access: &Access, entry: &Entry) -> super::policy::Resourc
 		&entry.id,
 		aidash_application::authorization::catalog::attributes(entry),
 	)
+}
+
+pub(crate) async fn pin_for_delegation(access: &mut Access) -> Result<()> {
+	aidash_application::authorization::catalog::pin_for_delegation(
+		&mut crate::bootstrap::catalog_scope(access),
+	)
+	.await
+	.map_err(Into::into)
 }
 
 pub(crate) async fn list_in(access: &mut Access, search: &Search) -> Result<Vec<Entry>> {

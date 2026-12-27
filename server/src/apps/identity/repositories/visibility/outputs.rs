@@ -7,13 +7,11 @@ use aidash_application::{
 	ports::authorization::visibility::provenance::{LocalOutputScope, OutputScope},
 };
 use async_trait::async_trait;
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
-use serde_json::Value;
 use uuid::Uuid;
 
 async fn relay_producers(
@@ -33,10 +31,10 @@ async fn relay_producers(
 		.build(PostgresQueryBuilder);
 	let mut runs = Vec::new();
 	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let relays: Option<Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
-		if let Some(relays) = relays {
-			let parsed: Vec<Uuid> = serde_json::from_value(relays)?;
-			runs.extend(parsed);
+		if let Some(relays) =
+			super::super::node_registrations::optional_json::<Vec<Uuid>>(&row, "relay_runs")?
+		{
+			runs.extend(relays);
 		}
 	}
 	Ok(runs)
