@@ -94,7 +94,7 @@ _Avoid_: Latest configuration, permanent execution grant
 The name by which a model addresses a bound Tool. An alias is distinct from the Tool's identity and authority.
 _Avoid_: Tool identity, catalog resource
 
-Capability exposure terms (**Exposure policy**, **Discoverable capability**, **Pinned Skill**, **Exposure set**, **Load**, **Unload**, **Mandatory exposure**, and **Eager binding**) are defined authoritatively in [CONTEXT.md](../../CONTEXT.md#capability-exposure).
+Capability exposure terms (**Exposure policy**, **Discoverable capability**, **Pinned Skill**, **Exposure set**, **Load**, **Mandatory exposure**, and **Eager binding**) are defined authoritatively in [CONTEXT.md](../../CONTEXT.md#capability-exposure).
 
 **Tool bundle**:
 A versioned group of separately declared Tool operations distributed and bound together. A bundle is distinct from an executable operation.

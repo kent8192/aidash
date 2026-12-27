@@ -56,6 +56,18 @@ impl<Events: Send> DefinitionScope for NativeDefinitions<'_, Events> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn native_before_0138(&mut self, reference: &EntityRef) -> Result<Option<Entry>> {
+		let row = crate::apps::registry::models::transaction_records::definition(
+			&mut **self.access.tx,
+			&reference.id,
+			&reference.version,
+		)
+		.await?;
+		Ok(row
+			.pre_0138_metadata
+			.map(|value| serde_json::from_value(value.0))
+			.transpose()?)
+	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>> {
 		if let Some(result) = self.access.state_installation(id) {
 			return result.map_err(Into::into);
