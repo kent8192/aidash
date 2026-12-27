@@ -223,10 +223,15 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
 		// The fixture is a Keyless (`openai_compatible`) model.
 		("provider_max_output_tokens", Value::Null),
+		("model_family", json!("qwen")),
+		("model_family", Value::Null),
 	];
 	let refused = [
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
+		("model_family", json!("Anthropic"), "registry_model_family"),
+		("model_family", json!(""), "registry_model_family"),
+		("model_family", json!(123), "registry_model_family"),
 		(
 			"reasoning_passback",
 			json!("false"),
@@ -287,6 +292,14 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 	check_rejected(
 		insert_entry(pool, &catalog).await,
 		"registry_model_output_spec",
+	);
+	let mut catalog_family = good.clone();
+	catalog_family["version"] = json!("1.4.1");
+	catalog_family["config"]["provider"] = json!("openrouter");
+	catalog_family["config"]["model_family"] = json!("anthropic");
+	check_rejected(
+		insert_entry(pool, &catalog_family).await,
+		"registry_model_family",
 	);
 	// All three together, as an OpenRouter Responses model declares them.
 	let mut combined = good.clone();
