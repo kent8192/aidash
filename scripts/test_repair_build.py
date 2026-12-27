@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 import subprocess
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +26,7 @@ fi
 touch "$CARGO_TARGET_DIR.started"
 ${CHILD:-sleep 20} &
 echo $! > "$CARGO_TARGET_DIR.child"
+if [ "$HOLD" = 1 ]; then wait; fi
 exit 42
 """)
         self.cargo.chmod(0o700)
@@ -51,6 +54,40 @@ exit 42
             finally:
                 other.terminate()
 
+    def test_terminating_monitor_reaps_private_build_group(self):
+        child = self.root / "target.child"
+        with subprocess.Popen(
+            [sys.executable, Path(__file__).with_name("repair_build.py"),
+             "--workspace", self.root, "--journal", self.root, "--reserve-gib", "1",
+             "-p", "fixture"], env=dict(os.environ, HOLD="1")
+        ) as monitor:
+            group = None
+            try:
+                deadline = time.monotonic() + 10
+                while not (child.exists() and child.read_text().strip()):
+                    self.assertIsNone(monitor.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                group = os.getpgid(int(child.read_text()))
+                monitor.terminate()
+                self.assertNotEqual(monitor.wait(timeout=12), 0)
+                self.assert_child_stopped(child)
+            finally:
+                monitor.kill()
+                if group is not None:
+                    try:
+                        os.killpg(group, 9)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+    def test_reserve_loss_during_build_stops_the_group(self):
+        with patch.dict(os.environ, HOLD="1"), patch("repair_build.shutil.disk_usage") as usage:
+            usage.side_effect = [SimpleNamespace(free=90),
+                                 SimpleNamespace(free=1)]
+            with self.assertRaisesRegex(RuntimeError, "journal"):
+                build(self.root, self.root, 5, "fixture")
+        self.assert_child_stopped(self.root / "target.child")
+
     def test_cleanup_ends_a_child_that_ignores_sigterm(self):
         child = self.root / "stubborn"
         child.write_text("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n")
@@ -58,7 +95,10 @@ exit 42
         with patch.dict(os.environ, CHILD=str(child)):
             with self.assertRaisesRegex(RuntimeError, "42.*still has work"):
                 build(self.root, self.root, 1, "fixture")
-        pid = int((self.root / "target.child").read_text())
+        self.assert_child_stopped(self.root / "target.child")
+
+    def assert_child_stopped(self, child):
+        pid = int(child.read_text())
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
                                capture_output=True, text=True).stdout.strip()
         self.assertIn(state[:1], ("", "Z"))

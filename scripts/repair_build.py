@@ -54,7 +54,12 @@ def end_group(job, seconds=5):
         job.wait()
 
 
-def build(root, journal, reserve, package):
+def build(root, journal, reserve, package, *, interrupted=lambda: None):
+    def check_interruption():
+        if signum := interrupted():
+            raise SystemExit(128 + signum)
+
+
     root = root.resolve(strict=True)
     journal = journal.resolve(strict=True)
     if not root.is_dir() or not journal.is_dir() or reserve <= 0:
@@ -75,12 +80,15 @@ def build(root, journal, reserve, package):
         print(f"{key}: {actual}", flush=True)
     print(f"journal: {journal} (device {journal.stat().st_dev})", flush=True)
     check_reserve(journal, reserve)
+    check_interruption()
     job = subprocess.Popen(["cargo", "build", "-p", package], env=env,
                            start_new_session=True)
     try:
         while True:
+            check_interruption()
             try:
                 code = job.wait(timeout=1)
+                check_interruption()
                 break
             except subprocess.TimeoutExpired:
                 check_reserve(journal, reserve)
@@ -101,7 +109,19 @@ def main():
     parser.add_argument("--reserve-gib", type=int, required=True)
     parser.add_argument("-p", "--package", required=True)
     args = parser.parse_args()
-    return build(args.workspace, args.journal, args.reserve_gib * 2**30, args.package)
+    # A signal during Popen must not strand a child before we own its PID.
+    # Record it and unwind from inside the monitored region, including when
+    # another signal arrives during cleanup.
+    stopped = None
+
+    def interrupt(signum, frame):
+        nonlocal stopped
+        stopped = signum
+
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    return build(args.workspace, args.journal, args.reserve_gib * 2**30, args.package,
+                 interrupted=lambda: stopped)
 
 
 if __name__ == "__main__":
