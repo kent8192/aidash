@@ -51,6 +51,15 @@ ADDITIONS = {
     ("GET", "/api/nodes/{node}/reports"): ("node-reports", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
+    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge"): ("memory-reconciliation-counter-evidence-acknowledge", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/pins/{pin}/clear"): ("memory-reconciliation-pin-clear", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/reconciliation/supersessions/{supersession}/undo"): ("memory-reconciliation-supersession-undo", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
     ("PUT", "/api/threads/{thread}/memory/learning"): ("memory-learning-update", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/executions/{id}/external-agent-history"): ("external-agent-history", "execution/external_agent_history"),
@@ -135,6 +144,10 @@ ADDITIONS = {
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
     ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
     ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
+    ("GET", "/api/registry/{id}/{version}/script/effects"): ("script-tool-effects", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
+    ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

@@ -323,6 +323,11 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 			configurator::VERSION,
 			json!(["administrators"]),
 		),
+		(
+			builtin_agents::SCRIPT_RUNNER_ID,
+			builtin_agents::SCRIPT_RUNNER_VERSION,
+			json!(["members"]),
+		),
 		(conductor::ID, conductor::VERSION, json!([])),
 		(conductor::ID, conductor::DECISIONS_VERSION, json!([])),
 		(conductor::ID, conductor::BREAKER_HOLD_VERSION, json!([])),

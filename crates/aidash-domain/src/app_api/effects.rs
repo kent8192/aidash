@@ -151,6 +151,12 @@ impl<'de> Deserialize<'de> for DeclaredEffect {
 #[serde(transparent)]
 pub struct DeclaredEffects(pub BTreeSet<DeclaredEffect>);
 
+/// A reference as it was asked for, and its ID alone.
+fn names(reference: &str) -> impl Iterator<Item = String> + '_ {
+	let id = reference.split_once('@').map(|(id, _)| id);
+	std::iter::once(reference).chain(id).map(str::to_owned)
+}
+
 impl DeclaredEffects {
 	pub fn new(effects: impl IntoIterator<Item = DeclaredEffect>) -> Self {
 		Self(effects.into_iter().collect())
@@ -182,6 +188,23 @@ impl DeclaredEffects {
 
 	pub fn allows_notify(&self) -> bool {
 		self.0.contains(&DeclaredEffect::Notify)
+	}
+
+	pub fn allows_external(&self, service: &str) -> bool {
+		self.0
+			.contains(&DeclaredEffect::ExternalService(service.to_owned()))
+	}
+
+	/// `model:<id>` allows every version of the model, `model:<id>@<version>`
+	/// that version only.
+	pub fn allows_model(&self, model: &str) -> bool {
+		names(model).any(|name| self.0.contains(&DeclaredEffect::Model(name)))
+	}
+
+	/// `agent:<id>` allows every version of the Agent, `agent:<id>@<version>`
+	/// that version only.
+	pub fn allows_agent(&self, agent: &str) -> bool {
+		names(agent).any(|name| self.0.contains(&DeclaredEffect::Agent(name)))
 	}
 
 	pub fn union(&self, other: &Self) -> Self {

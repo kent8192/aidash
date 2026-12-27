@@ -232,7 +232,11 @@ impl State {
 				return Ok((pass.notices, vec![]));
 			}
 			JudgmentHold {
-				item, task, held, ..
+				item,
+				task,
+				held,
+				cause,
+				..
 			} => {
 				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
 					return Err(Refusal::StaleHolder);
@@ -274,6 +278,7 @@ impl State {
 					}
 				}
 				i.judgment_hold = *held;
+				i.judgment_hold_cause = if *held { *cause } else { None };
 				i.status = if *held {
 					QueueItemStatus::Pending
 				} else {
@@ -295,6 +300,7 @@ impl State {
 					} else {
 						execution::ItemPhase::ReadyToJudge
 					};
+					exec.judgment_hold_cause = if *held { *cause } else { None };
 				}
 			}
 			ItemDispatched {
@@ -565,10 +571,14 @@ impl State {
 					attempt_rec.judge_retry_at = None;
 					let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
 					row.judgment_hold = true;
+					row.judgment_hold_cause =
+						Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 					row.status = QueueItemStatus::Pending;
 					row.error = Some(error.clone());
 					if let Some(exec) = q.executions.get_mut(item) {
 						exec.phase = execution::ItemPhase::JudgmentHold;
+						exec.judgment_hold_cause =
+							Some(crate::goal::machine::HoldCause::JudgeFailureLimitReached);
 						exec.last_error = Some(error.clone());
 					}
 					return Ok((
@@ -1256,6 +1266,7 @@ impl State {
 		if let Some(row) = q.state.items.get_mut(item) {
 			if recovering {
 				row.judgment_hold = false;
+				row.judgment_hold_cause = None;
 				row.status = QueueItemStatus::Running;
 				row.error = None;
 			}

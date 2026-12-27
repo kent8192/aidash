@@ -1,5 +1,5 @@
 use aidash_runner::*;
-use aidash_runner_protocol::{control::*, isolated::*, job::*, task::*, version::*, *};
+use aidash_runner_protocol::{control::*, isolated::*, job::*, script::*, task::*, version::*, *};
 use axum::{
 	body::{Body, Bytes},
 	http::request::Parts,
@@ -205,6 +205,14 @@ task_calls!(GuestControl {
 	start_preview(PreviewStartRequest) -> PreviewTarget = {"operation_id":"","address":"10.0.0.2:1"};
 	stop_preview(OperationRequest) -> CommandResult = {"operation_id":"preview-stop","status":"cancelled"};
 });
+task_calls!(ScriptControl {
+	run_script(ScriptRun) -> ScriptReceipt = {"operation_id":Uuid::nil(),"status":"running","ok":false,"termination_confirmed":false};
+	stop_script(ScriptStop) -> ScriptReceipt = {"operation_id":Uuid::max(),"status":"running","ok":false,"termination_confirmed":false};
+}
+	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
+		Ok(serde_json::from_value(json!({"operation_id":test.operation_id,"status":"running","ok":false,"termination_confirmed":false})).unwrap())
+	}
+);
 /// How a route answers a body it does not accept: a size over its own limit
 /// names itself, so that nobody looks for a fault in the content (#2197).
 fn refused_body(size: usize, limit: usize) -> (u16, &'static str) {

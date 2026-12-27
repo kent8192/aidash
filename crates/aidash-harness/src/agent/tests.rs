@@ -281,6 +281,8 @@ struct State {
 	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	goal_judge_config: Mutex<aidash_application::ports::execution::TenantGoalJudgeConfig>,
+	working_model_override: Mutex<Option<Value>>,
 	// Fail the next Home verdict write before it records anything.
 	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
@@ -337,6 +339,8 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	/// How the Script tool call the Run was made for ends (#1657).
+	script_tool: Mutex<Option<Result<Value>>>,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
 	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
@@ -413,9 +417,15 @@ impl Backend {
 		} else {
 			("agent", 128_000, 4096)
 		};
-		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
-		});
+		let mut config = if id == "model"
+			&& let Some(override_cfg) = self.0.working_model_override.lock().unwrap().clone()
+		{
+			override_cfg
+		} else {
+			json!({
+				"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
+			})
+		};
 		if id == "model"
 			&& let Some(threshold) = &self.0.compaction_threshold
 		{
@@ -1779,6 +1789,15 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
+	async fn run_script_tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		self.record("environment.run_script_tool");
+		self.0.script_tool.lock().unwrap().take().unwrap()
+	}
 	async fn poll_operation(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -1997,6 +2016,12 @@ impl ExecutionEnvironment for Backend {
 			prompt_cache: self.0.prompt_cache,
 			prompt_cache_ttl: self.0.prompt_cache_ttl,
 		})
+	}
+	async fn goal_judge_config(
+		&self,
+		_run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
+		Ok(self.0.goal_judge_config.lock().unwrap().clone())
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		self.0.provider_configs.lock().unwrap().push(model);
@@ -2554,6 +2579,8 @@ fn fixture() -> Fixture {
 		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
+		goal_judge_config: Mutex::new(Default::default()),
+		working_model_override: Mutex::new(None),
 		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],
@@ -2581,6 +2608,7 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		script_tool: Mutex::new(None),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
 		goal_verified_reads: Mutex::new(VecDeque::new()),
@@ -5670,28 +5698,62 @@ async fn streamed_progress_is_stored_before_the_response_is_accepted(fixture: Fi
 }
 
 #[rstest]
+#[case::before_recheck(FLUSH_INTERVAL * 2, false, false)]
+#[case::during_recheck(Duration::from_millis(1500), true, false)]
+#[case::late_revocation(Duration::from_millis(1500), true, true)]
 #[tokio::test(start_paused = true)]
-async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixture: Fixture) {
+async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(
+	fixture: Fixture,
+	#[case] cancel_after: Duration,
+	#[case] during_recheck: bool,
+	#[case] revoked: bool,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.recheck_delay = Some(Duration::from_secs(1));
+	state.deny_recheck = revoked;
 	fixture.backend.script(vec![
 		text("Partial"),
-		Step::Sleep(FLUSH_INTERVAL * 2),
+		Step::Sleep(cancel_after),
 		Step::Interrupt(InferenceInterruption::Cancelled),
 		Step::Sleep(Duration::from_secs(60)),
 	]);
 	// Act
-	let result = advance_sources(&mut fixture).await;
+	let result = tokio::time::timeout(Duration::from_secs(3), advance_sources(&mut fixture))
+		.await
+		.expect("cancellation must drain the check without waiting for the provider");
 	// Assert
-	assert!(matches!(result, Err(Error::Conflict(_))));
+	let reason = if revoked {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
+		InterruptionReason::Revoked
+	} else {
+		assert!(matches!(result, Err(Error::Conflict(_))));
+		InterruptionReason::Cancelled
+	};
 	assert_eq!(fixture.backend.progress_text(), "Partial");
 	assert_eq!(
 		fixture.backend.outcomes(),
-		[[ProgressOutcome::Interrupted(InterruptionReason::Cancelled)]]
+		[[ProgressOutcome::Interrupted(reason)]]
 	);
 	let calls = fixture.backend.calls();
+	for event in ["authority.recheck", "authority.rechecked"] {
+		assert_eq!(
+			calls.iter().filter(|&&call| call == event).count(),
+			usize::from(during_recheck)
+		);
+	}
+	if during_recheck {
+		let pending = &calls[position(&calls, "authority.recheck")..];
+		assert!(position(pending, "authority.rechecked") < position(pending, "authority.release"));
+	}
 	assert!(!calls.contains(&"reservation.settle"));
 	assert!(!calls.contains(&"provider.response"));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
@@ -5702,7 +5764,11 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 			.contains(&"model.completed".to_owned())
 	);
 	assert_eq!(
-		metrics.get("aidash_inference_interruptions_total{reason=cancelled}"),
+		metrics.get(if revoked {
+			"aidash_inference_interruptions_total{reason=revoked}"
+		} else {
+			"aidash_inference_interruptions_total{reason=cancelled}"
+		}),
 		1
 	);
 }

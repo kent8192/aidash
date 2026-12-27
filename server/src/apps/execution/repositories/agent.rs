@@ -212,11 +212,18 @@ async fn read_wait_events(
 #[async_trait]
 impl ExecutionStore for RunStore {
 	async fn duty_script(&self, run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		use crate::apps::registry::repositories::script_tools::invocation_of_task;
 		let task = run.task_id;
+		let tenant = self.scope.tenant_name();
 		Ok(self
 			.store
 			.pool
 			.scoped(&self.scope, async |tx| {
+				if let Some(tenant) = tenant
+					&& let Some(call) = invocation_of_task(&mut **tx, tenant.as_str(), task).await?
+				{
+					return Ok(aidash_domain::duties::scripts::TaskScript::Tool(call.id));
+				}
 				crate::apps::workspaces::repositories::duty_scripts::invocation(&mut **tx, task)
 					.await
 			})
@@ -2219,24 +2226,54 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(evidence)
 	}
-	async fn goal_judge_model(&self, run: &Run) -> Result<Option<Entry>> {
+	async fn goal_judge_config(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		use crate::apps::identity::repositories::goal_judge;
-		let scope = self.federation.store.run_tenancy(run.id).await?;
-		let Some(tenant) = scope.tenant_name().map(|name| name.as_str().to_owned()) else {
-			return Ok(None);
-		};
+		let metadata = run.metadata();
 		let store = self.federation.store.clone();
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						match goal_judge::read(tx, &tenant).await? {
-							Some(reference) => goal_judge::registered(tx, &reference).await,
-							None => Ok(None),
+				let config = crate::authorization::execution::with_run_access(
+					outside,
+					&store,
+					&metadata,
+					true,
+					async |access| {
+						let tenant = access.identity.tenant.clone();
+						let policy = goal_judge::read_policy(&mut **access.tx, &tenant).await?;
+						let mut models = Vec::with_capacity(policy.models.len());
+						for reference in &policy.models {
+							// Enforce current Node catalog approval and `model.infer`
+							// authority before a candidate can receive a transcript.
+							match crate::authorization::catalog::entry(
+								access,
+								reference,
+								"model.infer",
+							)
+							.await
+							{
+								Ok(entry) => models.push(entry),
+								Err(
+									crate::Error::NotFound(_) | crate::Error::ForbiddenBecause(_),
+								) => {}
+								Err(error) => return Err(error),
+							}
 						}
-					})
-					.await
+						Ok(
+							aidash_application::ports::execution::TenantGoalJudgeConfig {
+								models,
+								require_distinct_judge_family: policy.require_distinct_judge_family,
+							},
+						)
+					},
+				)
+				.await?
+				.ok_or_else(|| {
+					crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+				})?;
+				Ok::<_, crate::Error>(config)
 			})
 		})
 		.await
@@ -2345,6 +2382,40 @@ impl ExecutionEnvironment for Environment<'_> {
 			.host_poll(outside, &self.federation.store, run, operation, input)
 			.await
 			.map_err(Into::into)
+	}
+	async fn run_script_tool(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		invocation: Uuid,
+	) -> Result<Value> {
+		use super::tools::script::command::{ScriptEnd, execute};
+		use crate::authorization::execution::script_command::ScriptCall;
+		use aidash_application::Error;
+		if run.id != self.step_run.id {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
+		let home = self.native_home();
+		let authority = home.authority.as_ref().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
+		let call = ScriptCall::Own(invocation);
+		match execute(outside, &self.federation.store, authority, run, call)
+			.await
+			.map_err(Error::from)
+		{
+			Ok(ScriptEnd::Succeeded(output)) => Ok(output),
+			Ok(
+				ScriptEnd::Refused(reason)
+				| ScriptEnd::Failed(reason)
+				| ScriptEnd::Uncertain { reason, .. },
+			) => Err(Error::Invalid(reason)),
+			// The Pod could not be reached, so nothing ran and the step is retried.
+			Err(Error::ToolNotDelivered { message, .. }) => Err(Error::Unavailable(message)),
+			Err(error) => Err(error),
+		}
 	}
 	async fn deliverable_correction(&self, run: &Run, task: &Task) -> Result<Option<Value>> {
 		if task.id != run.task_id || run.id != self.step_run.id {

@@ -109,6 +109,36 @@ impl Adapter<'_> {
 		Ok(())
 	}
 
+	/// Every Script tool version the Duty newly names must be one its Requester
+	/// may call on the Duty's Node (#1657 d3, d10). A later withdrawal of its
+	/// approval stops the call, not an edit of the Duty.
+	async fn validate_script_tools(
+		&mut self,
+		duty: &Duty,
+		before: Option<&Definition>,
+	) -> Result<()> {
+		use crate::apps::registry::services::script_calls;
+		let named: std::collections::BTreeSet<&str> = before
+			.into_iter()
+			.flat_map(Definition::script_tools)
+			.collect();
+		let added: std::collections::BTreeSet<&str> = duty
+			.definition
+			.script_tools()
+			.filter(|tool| !named.contains(tool))
+			.collect();
+		if added.is_empty() {
+			return Ok(());
+		}
+		let place = self.thread_place(duty.thread_id).await?;
+		self.access
+			.set_node(aidash_domain::nodes::NodeName::parse(&place.node)?);
+		for tool in added {
+			script_calls::callable(self.access, &duties::scripts::script_tool(tool)?).await?;
+		}
+		Ok(())
+	}
+
 	/// Opens a Duty's own Thread at `place`, created by the Requester, with
 	/// the Duty's title and its mission as the first message, as a person's
 	/// request is in a Thread a person opens, followed by `note`.
@@ -505,6 +535,7 @@ impl DutyScope for Adapter<'_> {
 	async fn insert(&mut self, duty: &Duty) -> aidash_application::Result<()> {
 		self.validate_goal(&duty.definition).await?;
 		self.validate_scratch(duty).await?;
+		self.validate_script_tools(duty, None).await?;
 		let tenant = tenant(self.access);
 		repository::insert(&mut *self.access.tx, &tenant, duty).await?;
 		// Every script version is kept with its author and time (#1011).
@@ -546,6 +577,8 @@ impl DutyScope for Adapter<'_> {
 		}) {
 			self.validate_scratch(duty).await?;
 		}
+		self.validate_script_tools(duty, before.as_ref().map(|before| &before.definition))
+			.await?;
 		repository::save(&mut *self.access.tx, &tenant, duty).await?;
 		let author = self.subject().to_owned();
 		crate::apps::workspaces::repositories::duty_scripts::save_versions(
@@ -983,27 +1016,36 @@ pub(crate) async fn start_with(
 	let access = lease.access_mut();
 	let (document, seat_instructions) = match &definition.playbook {
 		Some(reference) if script.is_some() => {
-			use aidash_domain::{duties::scripts::Role, registry::bindings::builtin_agents};
+			use aidash_domain::{
+				duties::scripts::{Program, Role},
+				registry::bindings::builtin_agents,
+			};
 			conductor::validated_playbook(access, &f.store, reference).await?;
 			// A Playbook may have only Node seats. Its Entry Points receive
 			// business work only after routing, never the script invocation.
-			let language = match script {
-				Some(Role::Router) => definition.router.as_ref().map(|r| r.language),
-				Some(Role::Watcher) => definition.watcher.as_ref().map(|w| w.script.language),
+			let program = match script {
+				Some(Role::Router) => definition.router_program(),
+				Some(Role::Watcher) => definition.watcher_program().map(|(program, _)| program),
 				None => None,
 			}
 			.ok_or_else(|| Error::Invalid("Duty has no such script".into()))?;
-			let id = builtin_agents::IDS
-				.into_iter()
-				.find(|id| {
-					builtin_agents::sandbox_tools(id)
-						.iter()
-						.any(|(tool, _)| *tool == language.operation())
-				})
-				.ok_or_else(|| Error::Internal("no built-in Agent runs Duty scripts".into()))?;
-			let agent = EntityRef {
-				id: id.into(),
-				version: builtin_agents::VERSION.into(),
+			let agent = match program {
+				// Its command does not need the Agent's own tools (#1657).
+				Program::Tool(_) => crate::apps::registry::services::script_calls::script_runner(),
+				Program::Inline(script) => EntityRef {
+					id: builtin_agents::IDS
+						.into_iter()
+						.find(|id| {
+							builtin_agents::sandbox_tools(id)
+								.iter()
+								.any(|(tool, _)| *tool == script.language.operation())
+						})
+						.ok_or_else(|| {
+							Error::Internal("no built-in Agent runs Duty scripts".into())
+						})?
+						.into(),
+					version: builtin_agents::VERSION.into(),
+				},
 			};
 			(
 				Some(
@@ -2240,6 +2282,9 @@ pub async fn agent_tool(
 					// them in the Duty's editor (#1011).
 					router: None,
 					watcher: None,
+					router_tool: None,
+					watcher_tool: None,
+					allowed_script_tools: vec![],
 					scratch_space_id: None,
 				};
 				let duty = app::register(
@@ -2279,6 +2324,9 @@ pub async fn agent_tool(
 					pause_after_failures: input.pause_after_failures,
 					router: None,
 					watcher: None,
+					router_tool: None,
+					watcher_tool: None,
+					allowed_script_tools: None,
 					scratch_space_id: None,
 				};
 				summary(&app::update(&mut scope, input.duty_id, patch).await?)

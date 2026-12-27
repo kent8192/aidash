@@ -1186,6 +1186,7 @@ fn judgment_hold(attempt: u32, held: bool) -> Change {
 		item: "0".into(),
 		task: task(0, attempt),
 		held,
+		cause: None,
 	}
 }
 
