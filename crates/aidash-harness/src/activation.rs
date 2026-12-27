@@ -333,7 +333,16 @@ impl Runtime {
 							break;
 						}
 						if broker.rotation_due() && Instant::now() >= retry_rotation {
-							match self.connector.connect().await {
+							let connector = self.connector.clone();
+							let Some(result) =
+								race_with_stop(outside, &mut stopping, move |_child| {
+									Box::pin(async move { connector.connect().await })
+								})
+								.await
+							else {
+								break;
+							};
+							match result {
 								Ok(replacement) => {
 									self.install(replacement.clone());
 									broker = replacement;
