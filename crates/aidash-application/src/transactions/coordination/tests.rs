@@ -434,6 +434,31 @@ async fn pending_authority_aborts_only_scoped_admission(
 
 #[rstest]
 #[tokio::test]
+async fn scoped_prepare_retries_a_pending_reply_without_losing_the_reservation(manifest: Manifest) {
+	let adapter = Adapter::new(&manifest);
+	let coordinator = adapter.coordinator();
+	adapter.state.lock().unwrap().scoped = true;
+	coordinator.advance(manifest.id).await.unwrap();
+	adapter.state.lock().unwrap().transport_failure = Some(Failure::Pending);
+
+	let pending = coordinator.advance(manifest.id).await.unwrap();
+	assert_eq!(pending.decision, None);
+	assert_eq!(pending.last_error, Some(Error::TransactionPending.to_string()));
+	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "RESERVED");
+
+	adapter.state.lock().unwrap().transport_failure = None;
+	coordinator.advance(manifest.id).await.unwrap();
+	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PREPARED");
+	let decided = coordinator.advance(manifest.id).await.unwrap();
+	assert_eq!(decided.decision.as_deref(), Some("COMMIT"));
+	assert_eq!(
+		adapter.log().iter().filter(|event| *event == "issue").count(),
+		1
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn unknown_outcome_is_retained_without_a_decision_or_acknowledgement(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().transport_failure = Some(Failure::Unknown);
