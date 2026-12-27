@@ -2064,9 +2064,9 @@ pub(super) async fn deliver_queue_notice(
 		if let Some(held) = part.messages.iter().find_map(NoticeText::exchange)
 			&& delivered.insert((held.exchange, part.request.clone()))
 		{
-			let who = recipient.as_deref().ok_or_else(|| {
-				Error::Internal("a held team exchange has no recipient".into())
-			})?;
+			let who = recipient
+				.as_deref()
+				.ok_or_else(|| Error::Internal("a held team exchange has no recipient".into()))?;
 			let member = state
 				.runtime
 				.members
@@ -2470,9 +2470,7 @@ async fn publish_notice(
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
 		crate::apps::workspaces::models::ChannelAttachment::copy_message(
-			&mut *tx,
-			original,
-			&message,
+			&mut *tx, original, &message,
 		)
 		.await?;
 	}

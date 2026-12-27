@@ -1615,8 +1615,7 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 	})
 	.await
 	.unwrap();
-	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await)
-		.await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
@@ -1631,9 +1630,13 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 	let pool = rig.store.pool.fixture_driver();
 
 	// Open gen 1 (manual_pause) -> resolve gen 1 (resume) -> reopen gen 2 (safety_stop).
-	test_root(async |outside| rig.store.control(outside, &rig.scope, run, Action::Pause).await)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		rig.store
+			.control(outside, &rig.scope, run, Action::Pause)
+			.await
+	})
+	.await
+	.unwrap();
 	test_root(async |outside| {
 		rig.store
 			.control(outside, &rig.scope, run, Action::Resume)
@@ -1672,8 +1675,7 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 	.await
 	.unwrap();
 
-	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await)
-		.await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert!(notices[0].contains("safety_stop"), "{}", notices[0]);
@@ -1688,8 +1690,7 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 	.execute(pool)
 	.await
 	.unwrap();
-	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await)
-		.await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	let gen2_state: String = sqlx::query_scalar(
 		"SELECT state FROM run_interventions WHERE run_id = $1 AND generation = 2",
 	)
@@ -1770,8 +1771,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 	assert_eq!(cond_marker, Some(deletion.id));
 
 	// Deleted-Tenant Interventions must never be delivered.
-	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await)
-		.await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert!(rig.notices().await.is_empty());
 
 	// Wipe diagnostic causes.current_wait to prove restore gates strictly on
@@ -1940,8 +1940,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 	blocker.rollback().await.unwrap();
 
 	// Once the lock clears, the pending Intervention still delivers cleanly.
-	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await)
-		.await;
+	test_root(async |outside| settle::drain(outside, &rig.store, &rig.scope, rig.card).await).await;
 	assert_eq!(rig.notices().await.len(), 1);
 }
 
