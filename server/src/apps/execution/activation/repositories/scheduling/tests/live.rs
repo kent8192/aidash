@@ -95,6 +95,15 @@ async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) 
 }
 
 async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid) {
+	add_thread_under(store, space, node, None).await
+}
+
+async fn add_thread_under(
+	store: &Store,
+	space: Uuid,
+	node: &str,
+	parent: Option<Uuid>,
+) -> (Uuid, Uuid) {
 	let thread = Uuid::new_v4();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	lock_order::execute_fresh_row(
@@ -110,6 +119,7 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 						"tenant",
 						"node",
 						"scratch_space_id",
+						"card_thread_id",
 						"title",
 						"created_by",
 					]
@@ -120,6 +130,7 @@ async fn add_thread_task(store: &Store, space: Uuid, node: &str) -> (Uuid, Uuid)
 					Expr::value("acme"),
 					Expr::value(node),
 					Expr::value(space),
+					Expr::value(parent),
 					Expr::value("card"),
 					Expr::value("alice"),
 				]);
@@ -1555,6 +1566,86 @@ async fn sound_superset_producer_contract_and_future_suppression(
 		"expected 25006 READ ONLY error, got {err}"
 	);
 	ro.rollback().await.unwrap();
+}
+
+#[rstest]
+#[case::nested_team(true)]
+#[case::separate_cards(false)]
+#[tokio::test]
+async fn recovery_serves_workers_behind_a_future_wait(
+	#[future] database: DatabaseFixture,
+	#[case] nested: bool,
+) {
+	let db = database.await;
+	let (store, space, root, root_task, node) = setup_store(&db).await;
+	let (team, collector_task) = if nested {
+		let (planned, _) = add_thread_under(&store, space, &node, Some(root)).await;
+		add_thread_under(&store, space, &node, Some(planned)).await
+	} else {
+		add_thread_task(&store, space, &node).await
+	};
+
+	// The collector's pending activation admits it to the SQL page, but its
+	// timer is still in the future when discovery checks the Run.
+	let now = Utc::now();
+	let collector = insert_run(
+		&store,
+		team,
+		collector_task,
+		&node,
+		"WAITING",
+		"ACTIVE",
+		encode(
+			&RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: now + Duration::hours(1),
+				resume: ResumeState::Ready(ReadyState {}),
+			})),
+			&Default::default(),
+		)
+		.unwrap(),
+		valid_ctx(false),
+		now - Duration::seconds(60),
+	)
+	.await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::apps::execution::activation::repositories::durable::request_native(tx.as_mut(), collector)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let ready = async |thread, task, age| {
+		insert_run(
+			&store,
+			thread,
+			task,
+			&node,
+			"READY",
+			"ACTIVE",
+			encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap(),
+			valid_ctx(false),
+			now - Duration::seconds(age),
+		)
+		.await
+	};
+	let first = ready(team, add_task(&store, team, "OPEN").await, 30).await;
+	let second = ready(team, add_task(&store, team, "OPEN").await, 20).await;
+	let conductor = ready(root, root_task, 10).await;
+
+	// On one Card the older workers lead. On separate Cards the Conductor
+	// has rank one, but it must yield to both workers before taking another turn.
+	let expected = if nested {
+		[first, second, conductor]
+	} else {
+		[conductor, first, second]
+	};
+	assert_eq!(fair_ids(&store).await, [collector, expected[0], expected[1], expected[2]]);
+	for id in expected {
+		let token = Uuid::new_v4();
+		let run = store.lease_run(token, 30).await.unwrap().unwrap();
+		assert_eq!(run.id, id);
+		// Simulate a busy Run that immediately becomes due again.
+		store.release_lease(&TEST_FIXTURE, id, token).await.unwrap();
+	}
 }
 
 #[rstest]
