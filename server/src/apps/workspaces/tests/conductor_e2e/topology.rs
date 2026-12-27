@@ -5863,7 +5863,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	let store = &scenario.runtime.store;
 	let feeder = seat_run(&scenario, "lead-a").await.unwrap();
 	let collector = seat_run(&scenario, "collect").await.unwrap();
-	let waiting = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+	let waiting = test_root(async |outside| store.run(outside, &TEST_FIXTURE, feeder).await)
+		.await
+		.unwrap();
 	assert_eq!(waiting.phase(), RunPhase::Waiting);
 	let enqueue = root_tool_result(&waiting, "queue_enqueue").unwrap();
 	assert_eq!(enqueue["queue"], "reviews");
@@ -5872,7 +5874,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	assert_eq!(enqueue["team_wait"], true);
 	let delivery_prefix = "team-notice:queue:reviews:";
 	for recipient in [feeder, collector] {
-		let inputs = store.run_inputs(&TEST_FIXTURE, recipient).await.unwrap();
+		let inputs =
+			test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, recipient).await)
+				.await
+				.unwrap();
 		for input in inputs {
 			assert!(
 				!input.content.contains("[work_queue_item_without_result]")
@@ -5919,7 +5924,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		assert_eq!(progress["failed"], 5, "{progress}");
 		assert_eq!(progress["cancelled"], 1, "{progress}");
 	}
-	let received = store.run_inputs(&TEST_FIXTURE, feeder).await.unwrap();
+	let received = test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, feeder).await)
+		.await
+		.unwrap();
 	let (seq, manifest) = review_manifest(&received, feeder, wave);
 	assert_eq!(manifest["queue"], "reviews");
 	assert_eq!(manifest["wave"], wave);
@@ -5938,7 +5945,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	for field in ["completed", "failed", "cancelled"] {
 		assert_eq!(manifest[field], progress[field], "{manifest}");
 	}
-	let exits = store.run_inputs(&TEST_FIXTURE, collector).await.unwrap();
+	let exits = test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, collector).await)
+		.await
+		.unwrap();
 	let deliveries: Vec<_> = exits
 		.iter()
 		.filter(|input| input.idempotency_key.starts_with(delivery_prefix))
@@ -5949,13 +5958,20 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		let completed: BTreeSet<_> = items_with(&manifest, "completed").into_iter().collect();
 		assert_eq!(completed, drafts);
 		assert_eq!(deliveries.len(), 6, "{deliveries:?}");
+		// One input can quote several results. Each draft has one reviewer here,
+		// and identical reviews of different drafts still need distinct references.
+		let mut references = BTreeSet::new();
 		for item in drafts {
 			let prefix = format!("{delivery_prefix}{item}:");
 			let delivered = deliveries
 				.iter()
 				.find(|input| input.idempotency_key.starts_with(&prefix))
 				.unwrap_or_else(|| panic!("missing review for {item}: {deliveries:?}"));
-			assert!(delivered.content.contains("Reviewed against the source."));
+			let refs = delivery_refs(&delivered.content);
+			assert_eq!(refs.len(), 1, "{item}: {delivered:?}");
+			assert!(references.insert(refs[0]), "reused delivery for {item}");
+			let review = "Reviewed against the source.";
+			assert_eq!(delivered.content.matches(review).count(), 1, "{item}: {delivered:?}");
 		}
 	} else {
 		assert!(deliveries.is_empty(), "{deliveries:?}");
@@ -5982,7 +5998,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		federation: scenario.runtime.clone(),
 	};
 	for _ in 0..100 {
-		let run = store.run(&TEST_FIXTURE, feeder).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, feeder).await)
+			.await
+			.unwrap();
 		if run.observed_input_seq >= seq
 			&& scenario.requests.lock().unwrap().iter().any(|request| {
 				let text = request["messages"].to_string();
