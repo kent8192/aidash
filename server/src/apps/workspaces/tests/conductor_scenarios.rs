@@ -6557,7 +6557,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	)
 	.await;
 	let store = &scenario.runtime.store;
-	register_shell_worker(&scenario, false).await;
+	register_shell_worker(&scenario).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = common::get(
 		&scenario.app,
@@ -6760,7 +6760,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 }
 
 /// Register `shell-worker@1.0.0`: the `research` fixture with Shell bound.
-async fn register_shell_worker(scenario: &Scenario, restrict_tools: bool) {
+#[cfg(feature = "capability-runtime-tests")]
+async fn register_shell_worker(scenario: &Scenario) {
 	let f = &scenario.runtime;
 	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 	let mut policy: aidash_domain::policy::PolicyBundle =
@@ -6789,14 +6790,7 @@ async fn register_shell_worker(scenario: &Scenario, restrict_tools: bool) {
 	let approvals: Vec<Value> = offered
 		.iter()
 		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
-		.map(|entry| {
-			let mut approval = json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"});
-			if restrict_tools && entry.kind == "tool" {
-				let subject = aidash_domain::qualified_agent(&address, "shell-worker", "1.0.0");
-				approval["restriction"] = json!({"subjects":[subject],"groups":[]});
-			}
-			approval
-		})
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect();
 	let (status, approved) = common::post(
 		&scenario.app,
