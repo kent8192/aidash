@@ -207,7 +207,7 @@ export function OperationsDialog({
     : [];
   const started = useQuery({
     queryKey: ["task-has-runs", task?.id, task?.revision],
-    enabled: task?.status === "OPEN",
+    enabled: d.kind === "taskDetail" && task?.status === "OPEN",
     queryFn: async ({ signal }) => {
       let cursor: string | null = null;
       do {
