@@ -1,12 +1,21 @@
 use super::*;
 
 fn part(message: Uuid, whole: &[u8], offset: usize, end: usize) -> Value {
+	use crate::apps::identity::serializers::remote_execution_commands::AttachmentResponse;
 	use base64::Engine as _;
-	let digest = crate::apps::execution::repositories::capability_objects::digest(whole);
-	json!({"filename":"a.png","media_type":"image/png","message_id":message,
-		"size_bytes":whole.len(),"sha256":digest,"offset":offset,
-		"content_base64":base64::engine::general_purpose::STANDARD.encode(&whole[offset..end]),
-		"next_offset": (end < whole.len()).then_some(end)})
+	let response = crate::http::json(Ok(AttachmentResponse {
+		filename: "a.png".into(),
+		media_type: "image/png".into(),
+		message_id: message,
+		size_bytes: whole.len() as i64,
+		sha256: crate::apps::execution::repositories::capability_objects::digest(whole),
+		offset: offset as u64,
+		content_base64: base64::engine::general_purpose::STANDARD.encode(&whole[offset..end]),
+		next_offset: (end < whole.len()).then_some(end as u64),
+	}))
+	.unwrap();
+	assert_eq!(response.status, reinhardt::StatusCode::OK);
+	serde_json::from_slice(&response.body).unwrap()
 }
 
 #[test]

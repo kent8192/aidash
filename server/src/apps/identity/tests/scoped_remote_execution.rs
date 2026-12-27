@@ -1020,6 +1020,26 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 			.unwrap(),
 		bytes
 	);
+	// The preflight asks the same signed route for an empty range at EOF.
+	let mut probe = input.clone();
+	probe["offset"] = json!(bytes.len());
+	let (status, eof) = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&receiver,
+		"alice",
+		endpoint,
+		probe.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{eof}");
+	assert_eq!(eof["content_base64"], "");
+	assert_eq!(eof.get("next_offset"), Some(&Value::Null));
+	assert_eq!(eof["offset"], json!(bytes.len()));
+	assert_eq!(eof["size_bytes"], json!(bytes.len()));
+	assert_eq!(eof["message_id"], message["message"]["id"]);
+	assert_eq!(eof["sha256"], fetched["sha256"]);
+	assert_eq!(eof["media_type"], "image/png");
 	let third = common::register_source(&p.a, &p.aa, "aidash://attachment-third", "acme").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":receiver.node,"source_node":third.address(),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	let body = input.to_string();
@@ -1065,6 +1085,12 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	)
 	.await;
 	assert!([401, 403].contains(&status));
+	let (status, _) =
+		common::peer_request(&p.aa, (&p.b, "acme"), &receiver, "alice", endpoint, probe).await;
+	assert!(
+		[401, 403].contains(&status),
+		"EOF must require the live mapping"
+	);
 	let mut restored = revoked;
 	restored["enabled"] = json!(true);
 	restored["expected_revision"] = json!(2);
