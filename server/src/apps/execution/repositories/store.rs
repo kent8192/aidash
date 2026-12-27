@@ -1667,6 +1667,13 @@ impl Store {
 					"cannot add a child to a terminal parent".into(),
 				));
 			}
+			// A lost Home reply rolls back the receiving Card transaction,
+			// but its Run must still replay the exact frozen completion. The
+			// parent lock serializes this check with staging the Card. A
+			// refused attempt clears the freeze when the Run enters its hold.
+			if !replay && finalization::receiving_completion_pending(tx, thread).await? {
+				return Err(Error::TransactionPending);
+			}
 		}
 		// Both associations must be in place before emitting task.created.
 		let (duty_id, started_by_duty) = match duty {
