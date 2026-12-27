@@ -68,6 +68,7 @@ pub struct Cluster {
 	pub guest_limit: Arc<Mutex<Option<u64>>>,
 	pub sampled_threads: Arc<Mutex<Option<(u64, u64)>>>,
 	pub leak_fork_limit: Arc<AtomicBool>,
+	pub lose_fork_reply: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
@@ -850,6 +851,13 @@ impl KubeTransport for Cluster {
 			json!({"pod_uid":r.command[2],"memory_bytes":4096,"memory_limit":2147483648_u64,"threads":threads,"process_limit":limit})
 		} else if r.command.get(1).is_some_and(|s| s == "probe") {
 			let n = self.guest_limit.lock().unwrap().unwrap_or(128);
+			if r.command.last().is_some_and(|arg| arg == "user-fork")
+				&& self.lose_fork_reply.swap(false, Ordering::SeqCst)
+			{
+				let mut lost = output(vec![]);
+				lost.outcome = Outcome::Unknown("containerManager.WaitPID: EOF".into());
+				return lost;
+			}
 			let leaked = self.leak_fork_limit.load(Ordering::SeqCst)
 				&& self
 					.commands
