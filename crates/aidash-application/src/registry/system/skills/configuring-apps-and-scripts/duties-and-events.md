@@ -4,7 +4,7 @@ A **Duty** always acts for its Requester (ADR 0142). An event is input, never a 
 
 ## Routers and Watchers
 
-- A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`.
+- A Router or a Watcher is either inline code on the Duty (`router`, `watcher.script`; no version approval of its own) or a registered Script tool version (`router_tool`, `watcher_tool`, e.g. `"normalize-invoice@1.2.0"`). Give one or the other. A Watcher always needs `watcher.every_seconds` (60 or more), also beside `watcher_tool`. With `watcher.cron` (`{ "expression", "time_zone" }`) it runs at those clock times instead, never sooner than `every_seconds` after its last run.
 - Both forms read the same input: a Router `{"event", "trigger": {"id", "kind"}, "open_tasks"}`, a Watcher `{}`. As an inline script they read it on stdin; a Script tool's input schema must accept it, and its output schema must describe the Router's or Watcher's answer.
 - A named Script tool must be approved for the Duty's Node and need no person's approval per call; otherwise the event stops with the reason.
 - `duty_create` and `duty_update` carry no scripts. Set `router`, `router_tool`, `watcher`, `watcher_tool`, and `allowed_script_tools` with `aidash_api` on `PATCH /api/duties/{id}`.
@@ -18,6 +18,7 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
 
 - **`topic` trigger:** Subscribes to events sent to a topic on a Node (requires `node.read` on that Node at setup and delivery).
 - **`data_change` trigger:** Subscribes to pointer-only Record change events for a Collection on a Node. Include a `filter` search condition so busy Collections filter at delivery (`EventOutcome::Filtered`) instead of waking a Router Pod for every write.
+- **`webhook` trigger:** Add it with `aidash_api` on `POST /api/duties/{id}/triggers`. You never receive its signing secret: the answer has `secret: null` and `secret_issued: false`, and the webhook refuses every request until a person issues the secret. Tell the person to open the Duty, press **Issue signing secret** on the trigger, and set the value shown once, with the trigger's `url`, at the sender. You cannot issue or replace it.
 - **`while_busy` policy:**
   - `"skip"` (default) — Skips overlapping events when no Router is set.
   - `"all"` — Processes every accepted event in recorded order (waits while paused, stopped, or over Budget).
@@ -27,7 +28,7 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
 ## Sending, scheduling, and cancelling events
 
 - You yourself: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. Both act on a topic of the Node you name.
-- From Script tools with at least one Declared Effect: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
+- From apps and Script tools that declare `events:emit`: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
 - Delayed Events have 15-second delivery granularity and join the Duty's event order at their delivery time.
 - Remember: an Agent or Script tool running in a Duty cannot write raw Collection SQL; use `record_query` / `record_write` or `aidash.data.records.*`.
 

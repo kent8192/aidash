@@ -5,6 +5,7 @@
 use super::conductor_requests::{delivery_refs, quoted_fields, seat_marker, told, unquoted};
 use super::*;
 use aidash_domain::run_input::RunInput;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

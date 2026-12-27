@@ -687,10 +687,10 @@ impl Entry {
 	// `capability_unload@1.0.0`) recorded in earlier immutable Agent
 	// normalizations so persisted BindingSnapshots remain verifiable across
 	// upgrades (ADR 0268, ADR 0272).
-	fn pin_historical_exposure(
+	fn pin_historical_exposure<'saved>(
 		node: &str,
 		bindings: &mut Vec<NormalizedBinding>,
-		saved_version: impl Fn(&str) -> Option<&str>,
+		saved_version: impl Fn(&str) -> Option<&'saved str>,
 	) {
 		for (id, historical) in [
 			("aidash.capability_search", &["1.0.0"][..]),

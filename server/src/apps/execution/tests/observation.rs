@@ -7,6 +7,7 @@ mod native_database;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::workspaces::models::Message;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{NewTask, Task, Thread},

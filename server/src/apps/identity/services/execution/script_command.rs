@@ -1,7 +1,7 @@
 //! What one Script tool command needs of its Run's authority (#1657 d7, d9).
 //! Each step takes the authority, decides in one transaction and gives the
 //! authority up again, so nothing is held while the Runner works (ADR 0219).
-use super::{Access, AuthoritySlot, WorkerAuthority};
+use super::{Access, CallLease, WorkerAuthority};
 use crate::apps::execution::repositories::{operations::pods, subnodes};
 use crate::apps::identity::repositories::catalog_approvals;
 use crate::apps::registry::repositories::script_tools::{
@@ -14,7 +14,6 @@ use crate::{Error, Result, domain::Run, store::Store};
 use aidash_application::ports::capabilities::pod_operations::PodContext;
 use aidash_domain::{registry::EntityRef, tool::script::ScriptToolConfig};
 use serde_json::Value;
-use tokio::sync::RwLockWriteGuard;
 use uuid::Uuid;
 
 /// Whose Script tool call a Run executes.
@@ -40,29 +39,24 @@ pub(crate) struct Admitted {
 }
 
 impl WorkerAuthority {
-	/// The Run's authority as it is now. The caller releases it again.
+	/// The Run's authority as it is now. The caller ends it with `CallLease::end`.
 	async fn hold_for_script(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
-	) -> Result<(RwLockWriteGuard<'_, AuthoritySlot>, VisibilityEpoch)> {
+	) -> Result<(CallLease, VisibilityEpoch)> {
 		if self.remote.is_some() || !run.is_local(store.deployment.as_str()) {
 			return Err(Error::Invalid(
 				"a Script tool runs only on the Deployment that owns its Run".into(),
 			));
 		}
-		let mut outer = self.access.write().await;
-		let tenant = outer.identity().tenant.clone();
-		if outer.is_active() {
-			outer.release().await?;
-		}
-		crate::database::authority_change::enter(&store.pool, &tenant).await;
 		let visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
-		self.refresh_pod_file_authority(&mut outer, store, run)
-			.await?;
-		Self::remember_file_catalog(outer.active_mut()?, run, None).await?;
-		Ok((outer, visibility))
+		let mut call = self.call().await?;
+		if let Err(error) = Self::remember_file_catalog(call.access_mut()?, run, None).await {
+			return call.end(Err(error)).await;
+		}
+		Ok((call, visibility))
 	}
 
 	/// The invocation `call` stands for, made now for an Agent's own call.
@@ -74,15 +68,14 @@ impl WorkerAuthority {
 		run: &Run,
 		call: ScriptCall<'_>,
 	) -> Result<StartInvocationOutcome> {
-		let (mut outer, _visibility) = self.hold_for_script(outside, store, run).await?;
+		let (lease, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
-			let mut access = Access::under_lease(outer.active_ref()?).await?;
+			let mut access = Access::under_lease(lease.access()?).await?;
 			let result = find(&mut access, run, call).await;
 			access.finish(result).await
 		}
 		.await;
-		outer.release().await?;
-		result
+		lease.end(result).await
 	}
 
 	/// Checks that `record` may run now and places its Task Pod.
@@ -103,19 +96,19 @@ impl WorkerAuthority {
 		)
 		.await?;
 		pods::require_app_writable_storage(store, &record.tenant, run.task_id).await?;
-		let (mut outer, _visibility) = self.hold_for_script(outside, store, run).await?;
+		let (mut lease, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			// A refused call places no Pod.
-			checked(outer.active_ref()?, run, record).await?;
+			checked(lease.access()?, run, record).await?;
 			let pod = self
-				.task_pod(outside, store, &mut outer, run)
+				.task_pod(outside, store, &mut lease, run)
 				.await?
 				.ok_or_else(|| {
 					Error::Invalid("this Deployment has no Runner for Script tools".into())
 				})?;
 			// The Pod is placed with the authority released (ADR 0255), so what
 			// allows the call is read again under the refreshed one.
-			let (config, bundles) = checked(outer.active_ref()?, run, record).await?;
+			let (config, bundles) = checked(lease.access()?, run, record).await?;
 			Ok(Admitted {
 				config,
 				bundles,
@@ -123,8 +116,7 @@ impl WorkerAuthority {
 			})
 		}
 		.await;
-		outer.release().await?;
-		result
+		lease.end(result).await
 	}
 }
 

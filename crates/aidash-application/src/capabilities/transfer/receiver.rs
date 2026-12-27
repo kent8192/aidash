@@ -57,7 +57,7 @@ fn description<'a>(
 }
 
 async fn current<'a>(
-	outside: &mut crate::OutsideTx,
+	outside: &'a mut crate::OutsideTx,
 	repository: &'a dyn ReceiverRepository,
 	source: &str,
 	input: &Identity,

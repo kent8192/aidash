@@ -5,6 +5,7 @@
 //! child's physical rollback, when the step is cancelled from outside and when
 //! the step ends its batch itself (ADR 0010, ADR 0121, ADR 0153, ADR 0234).
 use super::{Environment, Guard, Visibility};
+use crate::database::fixture::PoolFixture as _;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	database::{

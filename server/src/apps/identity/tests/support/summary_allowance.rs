@@ -1,5 +1,6 @@
 //! Exercise the control routes from a durable pause without running a provider.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

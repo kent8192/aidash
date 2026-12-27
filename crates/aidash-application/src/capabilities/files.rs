@@ -586,7 +586,7 @@ impl DeferredPodFile {
 					None => {
 						let volume = pod_files::volume(outside, pod).await?;
 						match claims
-							.record_volume(key, &digest, pending.claim, volume)
+							.record_volume(outside, key, &digest, pending.claim, volume)
 							.await?
 						{
 							ClaimVolume::Recorded(volume) => (volume, false),

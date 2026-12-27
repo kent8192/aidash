@@ -2,6 +2,8 @@
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
 use crate::database::test_root;
+use aidash_server::database::fixture::AccessFixture as _;
+use aidash_server::database::fixture::PoolFixture as _;
 // The execution store tests load the same fixtures privately.
 #[allow(clippy::duplicate_mod)]
 #[path = "run_fixtures.rs"]

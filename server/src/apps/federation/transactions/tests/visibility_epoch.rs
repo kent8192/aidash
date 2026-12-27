@@ -4,6 +4,7 @@ use aidash_application::{
 	task_group::{ExpectedVisibilityEpoch, scope_expected_epoch},
 	tenancy::TenancyScope,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{

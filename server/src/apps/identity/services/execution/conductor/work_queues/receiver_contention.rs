@@ -3,6 +3,7 @@ use super::{
 	Message, RunInput, Store, migrate::deliver_carried_text, notify_run_caused, relay_run_text,
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::{NoticeText, render_texts};
 use aidash_domain::{

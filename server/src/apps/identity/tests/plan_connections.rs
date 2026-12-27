@@ -15,6 +15,7 @@ use aidash_application::{
 };
 use aidash_domain::plan_connections::{Failure, PlanModel, SCOPES};
 use aidash_domain::provider_credentials::Provider;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	apps::identity::repositories::{

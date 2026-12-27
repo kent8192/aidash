@@ -25,6 +25,7 @@ use crate::apps::{
 		},
 	},
 };
+use crate::database::fixture::AccessFixture as _;
 use aidash_application::ports::blob_store::BlobStore as _;
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{

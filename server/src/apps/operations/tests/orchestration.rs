@@ -3,6 +3,7 @@
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::services::lifecycle::ProcessLifecycle;
+use aidash_server::database::fixture::PoolFixture as _;
 
 use futures_util::FutureExt;
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};

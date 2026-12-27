@@ -1,7 +1,10 @@
 //! Script tool contracts, validation, and unified Declared Effects checks (#1657).
 use crate::{
 	Error, Result,
-	app_api::{DeclaredEffect, DeclaredEffects},
+	app_api::{
+		DeclaredEffect, DeclaredEffects,
+		flows::{DeclaredFlow, validate_declared_flows},
+	},
 	registry::EntityRef,
 };
 use schemars::JsonSchema;
@@ -119,7 +122,7 @@ fn present<'de, D: serde::Deserializer<'de>>(
 }
 
 /// One deterministic example test verified before a Script tool version registers (#1657 d1, d24).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptExampleTest {
 	pub name: String,
@@ -182,6 +185,9 @@ pub struct ScriptToolConfig {
 	pub dependencies: Vec<ScriptDependency>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub declared_effects: Vec<String>,
+	/// What it may send past its Node once approved (#1657 d7).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub data_flows: Vec<DeclaredFlow>,
 	pub replay: ScriptReplay,
 	pub input_schema: Value,
 	pub output_schema: Value,
@@ -204,6 +210,7 @@ impl ScriptToolConfig {
 			source,
 			dependencies,
 			declared_effects,
+			data_flows,
 			replay,
 			input_schema,
 			output_schema,
@@ -219,6 +226,7 @@ impl ScriptToolConfig {
 			source,
 			dependencies,
 			declared_effects,
+			data_flows,
 			replay,
 			input_schema,
 			output_schema,
@@ -228,12 +236,21 @@ impl ScriptToolConfig {
 		}))
 	}
 
+	/// Whether a built-in app bundles it. Only a release registers one: the
+	/// Registry refuses `bundled_app` from an owner, and a Marketplace app
+	/// cannot carry the reserved prefix.
+	pub fn of_builtin_app(&self) -> bool {
+		self.bundled_app
+			.as_ref()
+			.is_some_and(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
+	}
+
 	pub fn effects(&self) -> Result<DeclaredEffects> {
 		parse_declared_effects(&self.declared_effects)
 	}
 
 	pub fn validate(&self) -> Result<DeclaredEffects> {
-		validate_script_config(
+		let effects = validate_script_config(
 			self.language,
 			&self.source,
 			&self.dependencies,
@@ -243,7 +260,9 @@ impl ScriptToolConfig {
 			&self.output_schema,
 			&self.examples,
 			self.bundled_app.as_ref(),
-		)
+		)?;
+		validate_declared_flows(&self.data_flows, &effects)?;
+		Ok(effects)
 	}
 }
 
@@ -281,6 +300,7 @@ pub fn validate_bundled_effects(effects: &DeclaredEffects) -> Result<()> {
 			| DeclaredEffect::RecordsWrite
 			| DeclaredEffect::Aidash(_)
 			| DeclaredEffect::Notify
+			| DeclaredEffect::EventsEmit
 			| DeclaredEffect::Model(_) => {}
 		}
 	}
@@ -295,7 +315,10 @@ pub fn validate_replay(replay: ScriptReplay, effects: &DeclaredEffects) -> Resul
 		return Ok(());
 	}
 	let writes = effects.iter().find(|effect| match effect {
-		DeclaredEffect::RecordsWrite | DeclaredEffect::Notify | DeclaredEffect::Agent(_) => true,
+		DeclaredEffect::RecordsWrite
+		| DeclaredEffect::Notify
+		| DeclaredEffect::EventsEmit
+		| DeclaredEffect::Agent(_) => true,
 		// A model call changes nothing, and what a service does is the
 		// author's own claim, as for HTTP and MCP tools.
 		DeclaredEffect::RecordsRead

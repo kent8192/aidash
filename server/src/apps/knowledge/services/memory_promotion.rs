@@ -258,9 +258,10 @@ pub(crate) async fn preview(
 	input: PromotionPreviewRequest,
 ) -> Result<PromotionPreview> {
 	let person = require_person(actor)?;
-	let mut access =
-		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
-			.await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &person).await
+	})
+	.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
 			return Err(Error::ForbiddenBecause(
@@ -319,9 +320,10 @@ pub(crate) async fn promote(
 ) -> Result<PromotionResult> {
 	let person = require_person(actor)?;
 	let (title, markdown) = validate_episode_markdown(input.title.as_deref(), &input.markdown)?;
-	let mut access =
-		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
-			.await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &person).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
@@ -418,9 +420,10 @@ pub(crate) async fn list_grants(
 	query: ListGrantsQuery,
 ) -> Result<GrantListResponse> {
 	let person = require_person(actor)?;
-	let mut access =
-		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
-			.await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &person).await
+	})
+	.await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
 			return Err(Error::ForbiddenBecause(
@@ -481,9 +484,10 @@ pub(crate) async fn unshare(
 	grant_id: Uuid,
 ) -> Result<UnshareResult> {
 	let person = require_person(actor)?;
-	let mut access =
-		crate::database::native::Open::with(outside, async || Access::begin(store, &person).await)
-			.await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &person).await
+	})
+	.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {

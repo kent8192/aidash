@@ -5,6 +5,7 @@
 //! final copy from the Runner's `/v2/layer/checkpoint` archive and deletes
 //! the volume.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::ExprTrait as _;
 
 /// An ended Task whose Layer sits on a stopped Pod.

@@ -66,11 +66,13 @@ def _query_kind(
     limit: int | None = None,
     offset: int | None = None,
     selection: str,
+    coverage: str | None = None,
     require_node: bool = False,
     client: AppClient | None = None,
 ) -> Any:
     c = client or get_client()
-    resolved_node = c.resolve_node(node, required=require_node)
+    # All of the Tenant is no Node, not even the one the command runs in.
+    resolved_node = node if coverage else c.resolve_node(node, required=require_node)
     arg_defs: list[str] = []
     call_args: list[str] = []
     variables: dict[str, Any] = {}
@@ -98,6 +100,10 @@ def _query_kind(
         arg_defs.append("$offset: Int")
         call_args.append("offset: $offset")
         variables["offset"] = offset
+    if coverage is not None:
+        arg_defs.append("$coverage: TaskCoverage!")
+        call_args.append("coverage: $coverage")
+        variables["coverage"] = coverage
     op_name = field[:1].upper() + field[1:]
     header = f"query {op_name}({', '.join(arg_defs)})" if arg_defs else f"query {op_name}"
     args_str = f"({', '.join(call_args)})" if call_args else ""
@@ -114,9 +120,14 @@ def tasks(
     limit: int | None = None,
     offset: int | None = None,
     selection: str = _DEFAULT_TASKS_SELECTION,
+    coverage: str | None = None,
     client: AppClient | None = None,
 ) -> Any:
-    """Read Tasks and Cards (`aidash:tasks` Declared Effect, #1866)."""
+    """Read Tasks and Cards (`aidash:tasks` Declared Effect, #1866).
+
+    `coverage="COMPLETE"` gives every Task of the Tenant or is refused. It takes
+    no `node`, `filter` or `sort`.
+    """
     return _query_kind(
         "tasks",
         node=node,
@@ -125,6 +136,7 @@ def tasks(
         limit=limit,
         offset=offset,
         selection=selection,
+        coverage=coverage,
         client=client,
     )
 

@@ -6167,6 +6167,7 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		exchange: None,
 		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
@@ -9736,10 +9737,12 @@ async fn with_pass_access<T>(
 	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, grant, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
 			.map(Some)
@@ -10930,6 +10933,7 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
 						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),

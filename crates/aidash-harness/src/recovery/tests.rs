@@ -432,12 +432,16 @@ async fn a_cancel_racing_fenced_completion_recovery_keeps_the_saved_answer(
 
 	// This is the production recovery function invoked for a temporary
 	// Home.complete failure while the original lease still belongs to the worker.
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DatabaseUnavailable,
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -2400,16 +2404,20 @@ async fn failure_delivery_refusal_survives_reload(
 		run.causes.end(TerminalCause::new(TerminalKind::CouldNot));
 	}
 	for attempt in 0..4 {
-		recover(
-			&repository,
-			repository.token,
-			if attempt == 1 {
-				ExecutionFailure::DatabaseUnavailable
-			} else {
-				ExecutionFailure::Other(format!("refused at attempt {attempt}"))
-			},
-			now + chrono::Duration::seconds(5 * attempt),
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				if attempt == 1 {
+					ExecutionFailure::DatabaseUnavailable
+				} else {
+					ExecutionFailure::Other(format!("refused at attempt {attempt}"))
+				},
+				now + chrono::Duration::seconds(5 * attempt),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		let mut guard = repository.run.lock().unwrap();

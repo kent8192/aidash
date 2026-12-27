@@ -5,6 +5,7 @@ use super::{
 	stream::{Frame, Stream, until},
 };
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{domain::qualified_agent, federation::Federation, harness::Harness, sse};
 use common::upstream_fixtures::{reply, upstream};
 use common::{bootstrap, cleanup, request};

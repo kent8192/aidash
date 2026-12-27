@@ -13,6 +13,7 @@ use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::{
 	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::AccessFixture as _;
 use crate::database::test_root;
 use aidash_domain::{
 	NewTask,

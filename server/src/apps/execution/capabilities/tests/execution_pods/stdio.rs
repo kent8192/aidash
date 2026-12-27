@@ -5,6 +5,7 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt_test::msw::MockResponse;
 
 const PLUGIN: &str = "pod-tools";

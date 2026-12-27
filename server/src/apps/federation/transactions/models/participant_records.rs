@@ -1,7 +1,7 @@
 //! Participant state, visibility barriers, and rollback-only mutation validation.
 use super::{AtomicHistory, AtomicParticipant};
 use crate::apps::federation::transactions::services::states::AtomicParticipantPhase;
-use crate::database::native::Pool;
+use crate::database::native::{Open, Pool, Transaction};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::transactions::share::Share;
@@ -20,17 +20,14 @@ impl AtomicParticipant {
 	/// Participant records are cross-node transaction plumbing, which is
 	/// Deployment-wide. The same transaction applies the manifest's mutations,
 	/// which reach Tenant-owned rows such as `authorization_execution`.
-	pub(crate) async fn begin(
-		outside: &mut aidash_application::OutsideTx,
+	pub(crate) async fn begin<'o>(
+		outside: &'o mut aidash_application::OutsideTx,
 		db: &Pool,
-	) -> Result<Box<dyn TransactionExecutor>> {
+	) -> Result<Open<'o, Transaction>> {
 		db.begin_serializable_with(
 			outside,
 			&TenancyScope::Deployment(DeploymentScopeReason::AtomicParticipant),
 		)
-		.await?
-		.detach()
-		.into_executor()
 		.await
 	}
 

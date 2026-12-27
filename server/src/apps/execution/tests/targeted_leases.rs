@@ -8,6 +8,7 @@ use crate::apps::execution::models::{
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use crate::domain::{ReadyState, RunState, TerminalState};
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use rstest::rstest;

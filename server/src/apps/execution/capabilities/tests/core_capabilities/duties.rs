@@ -4,6 +4,7 @@
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{Pass, pass};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{DateTime, Duration as Span, Utc};
 use common::duty_tools::agent_tool;
 

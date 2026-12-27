@@ -28,7 +28,7 @@ await notify(
 - `me(): Promise<MeInfo>` — Returns `{ tenant, subject }`.
 - `log.{debug,info,warn,error}(message: string, fields?: Record<string, unknown>): void` — Writes structured JSON lines to **stderr** so stdout stays pure JSON.
 - `log.write(level: LogLevel, message: string, { fields? }?): Promise<WriteLogResult>` — Records a line in the log of the running Script tool call via GraphQL `writeLog(input: WriteLogInput!)` returning `{ recorded, timestamp }`. `fields` is at most 8 KiB of JSON. One call keeps 1,000 lines or 1 MiB; after that `recorded` is `false`.
-- `notify(title: string, body: string, link?: string): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists.
+- `notify(title: string, body: string, link?: string, options?: { idempotencyKey?: string }): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists. A repeat with the same key sends nothing; the key belongs to the person and the Duty.
 
 ## `data`
 
@@ -50,7 +50,7 @@ Pass either `collection` or `collectionId`, never both. Explicit type literals i
 
 The 8 read-only Aidash data kinds sit beside `records` under `data`:
 
-- `data.tasks(options?)`, `data.runs(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, sort?, limit?, offset?, selection? }`.
+- `data.tasks(options?)`, `data.runs(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, sort?, limit?, offset?, selection? }`. `data.tasks` also accepts `coverage: "COMPLETE"`: every Task of the Tenant or a refusal (`script-tools.md`).
 - `data.drive(options?)` — Accepts `{ node?, version?, filter?, sort?, limit?, offset?, selection? }`.
 - `data.people({ node?, selection? }?)` — Reads member display info and approved Agents (effect: `aidash:people`).
 - `data.driveContent(path, { node?, version? }?): Promise<Uint8Array>` — Fetches bytes from `/api/app/drive/content` (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`).

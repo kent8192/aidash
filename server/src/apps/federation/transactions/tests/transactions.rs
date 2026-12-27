@@ -5,6 +5,7 @@ mod common;
 mod review;
 
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use common::*;
 use serde_json::{Value, json};

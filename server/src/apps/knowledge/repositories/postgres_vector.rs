@@ -434,6 +434,7 @@ impl VectorIndex for Transport {
 #[cfg(test)]
 mod database_failure_tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 
 	#[tokio::test]
 	async fn pool_timeout_reaches_database_unavailable_recovery() {

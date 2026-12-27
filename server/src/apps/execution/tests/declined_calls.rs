@@ -12,6 +12,7 @@ use crate::domain::{RecoveryState, RunState, ToolCallState};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::provider::{ModelResponse, ToolCall};
 use aidash_domain::tool::{AuthorityRefusal, RefusalCheck, RefusalKind, RefusedCall};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::ExprTrait as _;
