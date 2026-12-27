@@ -461,6 +461,19 @@ def execute_script(
         t_in.join(timeout=2.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        # If a background descendant still holds stdout/stderr open, terminate
+        # the process group and finish draining before inspecting the buffers.
+        if t_out.is_alive() or t_err.is_alive():
+            _kill_process_group(proc)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            if t_out.is_alive() or t_err.is_alive():
+                return _error_result(
+                    "script exited with descendants still holding output pipes open",
+                    exit_code=1,
+                    stdout=b"",
+                    stderr=bytes(stderr_buf),
+                )
 
         stdout_bytes = b"".join(stdout_chunks)
         stderr_bytes = bytes(stderr_buf)
@@ -543,6 +556,9 @@ def run_sandbox_request(request: Mapping[str, Any], base_env: Mapping[str, str])
         proxy_url=request.get("proxy_url") or req_env.get("HTTP_PROXY"),
         no_proxy=request.get("no_proxy") or req_env.get("NO_PROXY"),
     )
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
+        sys.stderr.buffer.flush()
     sys.stdout.buffer.write(result.framed)
     sys.stdout.buffer.flush()
     return result.exit_code

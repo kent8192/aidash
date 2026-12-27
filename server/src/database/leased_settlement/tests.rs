@@ -6,6 +6,7 @@ use self::harness::{
 };
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{LockMode, LockResource};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
@@ -28,7 +29,7 @@ fn sample_fence(subject_id: Uuid, generation: u64) -> AttemptFence {
 }
 
 #[test]
-fn all_seven_attempt_states_enforce_release_redispatch_and_retention_invariants() {
+fn all_seven_attempt_states_enforce_release_and_retention_invariants() {
 	let labels: BTreeSet<&'static str> = AttemptState::ALL
 		.into_iter()
 		.map(AttemptState::as_str)
@@ -37,10 +38,6 @@ fn all_seven_attempt_states_enforce_release_redispatch_and_retention_invariants(
 
 	for state in AttemptState::ALL {
 		assert_eq!(AttemptState::from_str(state.as_str()).unwrap(), state);
-		assert!(
-			!state.allows_redispatch(),
-			"{state:?} must forbid in-place redispatch"
-		);
 		assert_eq!(
 			state.allows_release(),
 			state == AttemptState::ReservedNeverDispatched
@@ -280,10 +277,6 @@ fn crash_without_outcome_inquiry_escalates_to_intervention() {
 			Escalation::None
 		);
 	}
-	assert_ne!(
-		RetryIntent::CrashOrContentionRecovery,
-		RetryIntent::MalformedOutputRetry
-	);
 }
 
 #[tokio::test]
@@ -355,16 +348,17 @@ async fn single_absolute_deadline_recomputes_lock_timeout_and_refuses_zero_remai
 	);
 }
 
+#[rstest]
+#[case::transaction(DatabaseErrorKind::Transaction)]
+#[case::timeout(DatabaseErrorKind::Timeout)]
 #[tokio::test(start_paused = true)]
-async fn retry_settlement_recovers_preserves_sqlstate_and_stops_on_lost_commit_reply() {
+async fn retry_settlement_recovers_and_preserves_sqlstate_on_exhaustion(
+	#[case] lock_error: DatabaseErrorKind,
+) {
 	let attempts = AtomicU32::new(0);
 	let value = retry_settlement("recover", DEFAULT_POLICY, |_| async {
 		match attempts.fetch_add(1, Ordering::Relaxed) {
-			0 => Err(db_error(
-				"55P03",
-				DatabaseErrorKind::Transaction,
-				"lock busy",
-			)),
+			0 => Err(db_error("55P03", lock_error, "lock busy")),
 			1 => Err(db_error(
 				"40P01",
 				DatabaseErrorKind::Transaction,
@@ -379,11 +373,7 @@ async fn retry_settlement_recovers_preserves_sqlstate_and_stops_on_lost_commit_r
 	assert_eq!(attempts.load(Ordering::Relaxed), 3);
 
 	let exhausted = retry_settlement::<(), _, _>("exhaust", DEFAULT_POLICY, |_| async {
-		Err(db_error(
-			"55P03",
-			DatabaseErrorKind::Transaction,
-			"lock busy",
-		))
+		Err(db_error("55P03", lock_error, "lock busy"))
 	})
 	.await
 	.unwrap_err();
@@ -391,7 +381,10 @@ async fn retry_settlement_recovers_preserves_sqlstate_and_stops_on_lost_commit_r
 	assert_eq!(exhausted.outcome(), CommitOutcome::ConfirmedRollback);
 	assert_eq!(exhausted.attempts(), 4);
 	assert!(exhausted.into_error().has_database_code("55P03"));
+}
 
+#[tokio::test(start_paused = true)]
+async fn retry_settlement_stops_on_lost_commit_reply_and_non_retryable_errors() {
 	let lost_attempts = AtomicU32::new(0);
 	let lost = retry_settlement::<(), _, _>("lost_reply", DEFAULT_POLICY, |_| async {
 		lost_attempts.fetch_add(1, Ordering::Relaxed);
@@ -404,6 +397,7 @@ async fn retry_settlement_recovers_preserves_sqlstate_and_stops_on_lost_commit_r
 	.await
 	.unwrap_err();
 	assert_eq!(lost_attempts.load(Ordering::Relaxed), 1);
+	assert_eq!(lost.attempts(), 1);
 	assert!(!lost.is_retry_exhausted());
 	assert_eq!(lost.outcome(), CommitOutcome::UnknownLostReply);
 	assert!(matches!(lost, SettlementError::AmbiguousCommit { .. }));
@@ -434,6 +428,24 @@ async fn retry_settlement_recovers_preserves_sqlstate_and_stops_on_lost_commit_r
 	assert!(matches!(fatal, SettlementError::NonRetryable { .. }));
 	assert_eq!(fatal.outcome(), CommitOutcome::Failed);
 	assert_eq!(fatal.attempts(), 1);
+
+	let attempts = AtomicU32::new(0);
+	let denied = retry_settlement::<(), _, _>("denied", DEFAULT_POLICY, |_| async {
+		attempts.fetch_add(1, Ordering::Relaxed);
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
+	})
+	.await
+	.unwrap_err();
+	assert_eq!(attempts.load(Ordering::Relaxed), 1);
+	assert!(matches!(
+		denied,
+		SettlementError::NonRetryable {
+			error: Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+			attempts: 1
+		}
+	));
 
 	let zero_budget = SettlementPolicy {
 		retry: crate::database::retry::Bounded {

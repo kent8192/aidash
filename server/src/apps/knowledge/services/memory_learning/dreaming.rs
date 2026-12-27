@@ -318,7 +318,7 @@ pub(super) async fn configure(
 	} else {
 		None
 	};
-	let saved = save(
+	save(
 		access,
 		node,
 		&owner,
@@ -345,7 +345,7 @@ pub(super) async fn configure(
 			.to_string(PostgresQueryBuilder);
 		native::query(&query).execute(&mut **access.tx).await?;
 	}
-	Ok(saved)
+	Ok(())
 }
 
 pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(bool, bool)> {

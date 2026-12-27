@@ -17,18 +17,20 @@ pub async fn refresh_active(
 	// Keep half the database pool available while accounts refresh.
 	let semaphore = Arc::new(Semaphore::new((pool_size / 2).max(1)));
 	loop {
-		match authority.active().await {
+		match authority.active(outside).await {
 			Ok(accounts) => {
 				let mut group = TaskGroup::new();
 				for account in accounts {
 					let authority = Arc::clone(&authority);
 					let semaphore = Arc::clone(&semaphore);
-					group.spawn(outside, async move {
-						let _permit = semaphore
-							.acquire_owned()
-							.await
-							.expect("OIDC refresh semaphore remains open");
-						let _ = authority.refresh(account).await;
+					group.spawn_root(outside, move |child| {
+						Box::pin(async move {
+							let _permit = semaphore
+								.acquire_owned()
+								.await
+								.expect("OIDC refresh semaphore remains open");
+							let _ = authority.refresh(child, account).await;
+						})
 					});
 				}
 				let _ = group.join_all_ordered().await;
@@ -37,6 +39,7 @@ pub async fn refresh_active(
 				tracing::warn!(%error, "OIDC refresh pass failed; retrying after interval")
 			}
 		}
+		outside.require_disposed("the next pass")?;
 		if tokio::time::timeout(Duration::from_secs(60), stopping.changed())
 			.await
 			.is_ok() && *stopping.borrow()

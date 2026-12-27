@@ -122,14 +122,14 @@ impl Scenario {
 	}
 
 	async fn run(&self) -> Run {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == self.task)
-			.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == self.task)
+		.unwrap_or_else(|| panic!("the Task {} has no Run", self.task))
 	}
 
 	fn judge_calls(&self) -> usize {
@@ -205,6 +205,75 @@ impl Scenario {
 	}
 }
 
+/// A person's child was never delivered to the parent Run. Only the Home
+/// knows that it still blocks completion (ADR 0119).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let provider = provider(|_| answer("Ready for review."), |_| unreachable!());
+	let s = Scenario::new(fixture, provider, None).await;
+	let thread = s.run().await.thread_id;
+	let title = "Private supporting task";
+	let (status, child) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"parent_id":s.task,"title":title,"description":"Keep for personal review"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child}");
+	let id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+
+	let waiting = s.drive().await;
+	assert_eq!(waiting.phase(), RunPhase::Waiting, "{waiting:?}");
+	assert_eq!(s.working_calls(), 1);
+	assert!(waiting.context.final_completion.is_none());
+	assert!(waiting.context.final_settlement.is_none());
+	let prompt = s.prompt(&waiting).await;
+	assert!(prompt.contains("subtasks"), "{prompt}");
+	assert!(!prompt.contains(title));
+	assert!(!prompt.contains(&id.to_string()));
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_domain::TaskStatus::Running
+	);
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_domain::TaskStatus::Open
+	);
+
+	let (status, result) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	s.answer(
+		&waiting,
+		json!({"answer":"Continue with the available results"}),
+	)
+	.await;
+	let finished = s.drive().await;
+	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
+	assert_eq!(s.working_calls(), 2);
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_domain::TaskStatus::Completed
+	);
+	for request in s.provider.calls_to("/v1/chat/completions").all() {
+		let body = request.body_json::<Value>().unwrap().to_string();
+		assert!(!body.contains(title));
+		assert!(!body.contains(&id.to_string()));
+	}
+	s.cleanup().await;
+}
+
 /// A Goal judge that answers `met` completes the Task, and its request carries
 /// the Goal and the working transcript. Without a Goal the same fixed reply
 /// completes the Task at once (the judge is never asked).
@@ -263,7 +332,11 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	} else {
 		assert_eq!(s.judge_calls(), 0, "a Task without a Goal needs no judge");
 	}
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
 	s.cleanup().await;
 }
@@ -371,7 +444,11 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let provider = provider(|_| answer("Done."), |_| verdict("met", "Done"));
 	let s = Scenario::new(fixture, provider, None).await;
 	let run = s.run().await;
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	s.f.store
 		.transition(
 			&TEST_FIXTURE,
@@ -387,19 +464,36 @@ async fn replaying_a_failed_completion_preserves_its_failure(
 	let mut completion = Completion::new(task.id, &key, "Publish failed".into(), None);
 	completion.harness_failure = Some("Drive publication failed".into());
 	let home = Home::new(s.f.clone(), run);
-	let committed = home.complete(&key, &completion, &[]).await.unwrap();
-	let replay = home.complete(&key, &completion, &[]).await.unwrap();
+	let committed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.complete(outside, &key, &completion, &[]).await
+		}))
+		.await
+		.unwrap();
+	let replay =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			home.complete(outside, &key, &completion, &[]).await
+		}))
+		.await
+		.unwrap();
 
 	assert_eq!(replay, committed);
 	assert!(replay.failed());
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		TaskStatus::Failed
 	);
 	s.cleanup().await;
 }
 
-/// Three `not_yet` verdicts without a tool call between them stop the Run and
+/// Three `not_yet` verdicts with the same evidence stop the Run and
 /// ask a person: the Goal feedback was shown to the model each time. After the
 /// person answers, a `met` verdict completes the Task.
 #[rstest::rstest]
@@ -428,6 +522,8 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	);
 	assert_eq!(s.working_calls(), 3, "{waiting:?}");
 	assert_eq!(s.judge_calls(), 3, "{waiting:?}");
+	let budget = waiting.context.goal_judging.budget.as_ref().unwrap();
+	assert_eq!((budget.stalled(), budget.total()), (3, 3));
 	let prompt = s.prompt(&waiting).await;
 	assert!(
 		prompt.contains("The Goal was judged not yet met three times"),
@@ -459,6 +555,9 @@ async fn three_not_yet_verdicts_ask_a_person_and_the_answer_lets_the_run_finish(
 	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert_eq!(s.working_calls(), 4, "{finished:?}");
 	assert_eq!(s.judge_calls(), 4, "{finished:?}");
+	let budget = finished.context.goal_judging.budget.as_ref().unwrap();
+	assert_eq!((budget.stalled(), budget.total()), (0, 3));
+	assert!(finished.context.goal_judging.pending_goal_request.is_none());
 	let record = finished.context.goal_judging.last.as_ref().unwrap();
 	assert_eq!(record.judgment.verdict, Verdict::Met);
 	s.cleanup().await;
@@ -581,7 +680,11 @@ async fn an_impossible_goal_fails_the_run_after_recording_the_completion(
 		Some(Verdict::Impossible),
 		"{run:?}"
 	);
-	let task = s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		s.f.store.task(outside, &TEST_FIXTURE, s.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Failed);
 	s.cleanup().await;
 }

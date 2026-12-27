@@ -117,7 +117,7 @@ export interface AggregateRow {
   skipped: Record<string, number>;
 }
 
-export const EMPTY_COLUMN_SENTINEL = "__empty__";
+export const EMPTY_COLUMN_SENTINEL = "";
 const FORBIDDEN_PATH_SEGMENTS = new Set([
   "__proto__",
   "constructor",

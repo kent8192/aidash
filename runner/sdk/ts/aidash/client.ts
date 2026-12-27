@@ -145,6 +145,9 @@ function resolveRef(
   root: Record<string, unknown>,
   path: string,
 ): JsonSchema {
+  if (ref === "#") {
+    return root;
+  }
   if (!ref.startsWith("#/")) {
     throw new SchemaValidationError(`unsupported external $ref '${ref}'`, path);
   }
@@ -247,21 +250,22 @@ export function validateJsonSchema(
   }
 
   if (typeof value === "string") {
+    const codePointLength = Array.from(value).length;
     if (
       typeof schema.minLength === "number" &&
-      value.length < schema.minLength
+      codePointLength < schema.minLength
     ) {
       throw new SchemaValidationError(
-        `string length ${value.length} is less than minLength ${schema.minLength}`,
+        `string length ${codePointLength} is less than minLength ${schema.minLength}`,
         path,
       );
     }
     if (
       typeof schema.maxLength === "number" &&
-      value.length > schema.maxLength
+      codePointLength > schema.maxLength
     ) {
       throw new SchemaValidationError(
-        `string length ${value.length} exceeds maxLength ${schema.maxLength}`,
+        `string length ${codePointLength} exceeds maxLength ${schema.maxLength}`,
         path,
       );
     }
@@ -460,8 +464,15 @@ export function validateJsonSchema(
     const properties = isPlainObject(schema.properties)
       ? schema.properties
       : {};
+    const patternProperties = isPlainObject(schema.patternProperties)
+      ? Object.entries(schema.patternProperties).map(
+          ([pat, sub]) => [new RegExp(pat), sub as JsonSchema] as const,
+        )
+      : [];
+    const matchedKeys = new Set<string>();
     for (const [key, propSchema] of Object.entries(properties)) {
       if (Object.prototype.hasOwnProperty.call(value, key)) {
+        matchedKeys.add(key);
         validateJsonSchema(
           value[key],
           propSchema as JsonSchema,
@@ -470,10 +481,21 @@ export function validateJsonSchema(
         );
       }
     }
+    for (const key of keys) {
+      for (const [regex, subSchema] of patternProperties) {
+        if (regex.test(key)) {
+          matchedKeys.add(key);
+          validateJsonSchema(
+            value[key],
+            subSchema,
+            `${path}.${key}`,
+            rootSchema,
+          );
+        }
+      }
+    }
     if (schema.additionalProperties === false) {
-      const extras = keys.filter(
-        (key) => !Object.prototype.hasOwnProperty.call(properties, key),
-      );
+      const extras = keys.filter((key) => !matchedKeys.has(key));
       if (extras.length > 0) {
         throw new SchemaValidationError(
           `unexpected additional properties: ${JSON.stringify(extras)}`,
@@ -482,7 +504,7 @@ export function validateJsonSchema(
       }
     } else if (isPlainObject(schema.additionalProperties)) {
       for (const key of keys) {
-        if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+        if (!matchedKeys.has(key)) {
           validateJsonSchema(
             value[key],
             schema.additionalProperties as JsonSchema,

@@ -162,6 +162,49 @@ pub fn test_fixture_driver(
 				Ok(())
 			})
 		})
+		.after_release(|connection, _| {
+			Box::pin(async move {
+				use sqlx::Executor as _;
+				let check_disposal = super::disposal::has_in_flight();
+				let mut disposal_identity = None;
+				let reusable = tokio::time::timeout(super::limits::RELEASE_LIMIT, async {
+					if check_disposal {
+						let mut select = Query::select();
+						super::disposal::select_backend_identity(&mut select);
+						let lookup = select.to_string(PostgresQueryBuilder);
+						let row: super::disposal::BackendIdentityRow =
+							sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
+						let identity = row.into_identity();
+						if super::disposal::needs_rollback(&identity) {
+							connection.execute("ROLLBACK").await?;
+						}
+						disposal_identity = Some(identity);
+					}
+					connection.execute("RESET ROLE").await?;
+					connection.execute("RESET ALL").await?;
+					sqlx::query(
+						"SELECT set_config($1, 'deployment', false), set_config($2, '', false), \
+						 set_config('application_name', 'deployment:test-fixture', false)",
+					)
+					.bind(SCOPE_SETTING)
+					.bind(TENANT_SETTING)
+					.execute(&mut *connection)
+					.await?;
+					Ok::<_, sqlx::Error>(true)
+				})
+				.await
+				.map_err(|_| sqlx::Error::PoolTimedOut)
+				.and_then(|result| result);
+				if let Some(identity) = disposal_identity {
+					if matches!(reusable, Ok(true)) {
+						super::disposal::confirm_identity(&identity);
+					} else {
+						super::disposal::await_backend_termination(&identity);
+					}
+				}
+				Ok(matches!(reusable, Ok(true)))
+			})
+		})
 		.connect_lazy_with(options)
 }
 

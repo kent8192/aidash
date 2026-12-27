@@ -21,12 +21,13 @@ impl AgentConfig {
 			projection_version: self.projection_version,
 			harness_contract: self.harness_contract,
 			prompt_cache: self.prompt_cache,
+			prompt_cache_ttl: self.prompt_cache_ttl,
 			agent_plugins: self.agent_plugins.clone(),
 			agent_plugin_settings: self.agent_plugin_settings.clone(),
 		}
 	}
 	pub fn from_definition(input: AgentBindings) -> Self {
-		let policy = input.exposure_policy();
+		let policy = crate::exposure::ExposurePolicy::latest();
 		let mut result = Self {
 			memory: input
 				.bindings
@@ -47,6 +48,7 @@ impl AgentConfig {
 			projection_version: input.projection_version,
 			harness_contract: input.harness_contract,
 			prompt_cache: input.prompt_cache,
+			prompt_cache_ttl: input.prompt_cache_ttl,
 			agent_plugins: input.agent_plugins,
 			agent_plugin_settings: input.agent_plugin_settings,
 			core_capabilities: Default::default(),
@@ -93,7 +95,8 @@ impl AgentConfig {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 			.expect("validated Agent closure");
-		let input: AgentBindings = serde_json::from_value(definition.definition.config.clone())?;
+		let input: AgentBindings =
+			AgentBindings::from_stored(definition.definition.config.clone())?;
 		let mut result = Self::from_definition(input);
 		if let Some(selection) = &snapshot.task_model {
 			result.model = Some(selection.model.clone());
@@ -229,16 +232,16 @@ impl AgentConfig {
 		// reads retain their own resource authority without requiring a local area.
 		self.core_capabilities.enabled()
 	}
-	/// The resolved Exposure policy; omitted uses immediate exposure.
-	pub fn exposure_policy(&self) -> crate::exposure::ExposurePolicy {
-		self.exposure
-			.unwrap_or_else(crate::exposure::ExposurePolicy::from_omitted)
+	/// The resolved Exposure policy; retired or omitted policies fail.
+	pub fn exposure_policy(&self) -> Result<crate::exposure::ExposurePolicy> {
+		crate::registry::execution_exposure(self.exposure).map_err(crate::Error::ExposureRetired)
 	}
 	pub fn permits_builtin(&self, name: &str) -> bool {
-		let policy = self.exposure_policy();
-		policy.required_tools().contains(&name)
-			|| policy.default_tools().contains(&name)
-				&& !self.remove_default.iter().any(|n| n == name)
+		self.exposure_policy().is_ok_and(|policy| {
+			policy.required_tools().contains(&name)
+				|| policy.default_tools().contains(&name)
+					&& !self.remove_default.iter().any(|n| n == name)
+		})
 	}
 }
 

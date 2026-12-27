@@ -127,7 +127,7 @@ async fn record_request_event(
 		.await
 }
 
-async fn request_review_for(
+pub(crate) async fn request_review_for(
 	access: &mut Access,
 	store: &crate::store::Store,
 	deployment: &aidash_domain::nodes::DeploymentId,
@@ -2255,12 +2255,14 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn issue_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		input: CredentialInput,
 	) -> Result<IssuedCredential> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
@@ -2275,7 +2277,7 @@ impl PolicyAdministration {
 				));
 			}
 			let mut issuer = routes
-				.issuer(&identity, super::credential_cells::Beside::Nothing)
+				.issuer(outside, &identity, super::credential_cells::Beside::Nothing)
 				.await?;
 			let result = async {
 				let name = aidash_domain::tenancy::TenantName::new(&tenant)?;
@@ -2304,6 +2306,7 @@ impl PolicyAdministration {
 			}
 			let mut issuer = routes
 				.issuer(
+					outside,
 					&identity,
 					super::credential_cells::Beside::Subject(&input.subject),
 				)
@@ -2415,51 +2418,74 @@ impl PolicyAdministration {
 			return issuer.finish(result).await;
 		}
 		TenantAdministrations { runtime: f.clone() }
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator
-					.issue_credential(
-						&routes,
-						&input.subject,
-						input.expires_in_seconds,
-						f.config.credential_max_seconds,
-					)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.issue_credential(
+							outside,
+							&routes,
+							&input.subject,
+							input.expires_in_seconds,
+							f.config.credential_max_seconds,
+						)
+						.await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn credentials(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 		page: CredentialPage,
 	) -> Result<Vec<Credential>> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		TenantAdministrations { runtime: f.clone() }
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator
-					.credentials(&routes, page.offset, page.mine, page.active)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.credentials(outside, &routes, page.offset, page.mine, page.active)
+						.await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn revoke_credential(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		(tenant, id): (String, Uuid),
 	) -> Result<(reinhardt::StatusCode, CredentialRevocation)> {
-		let routes = super::credential_cells::Routes::load(&self.runtime, &actor, &tenant).await?;
+		let routes =
+			super::credential_cells::Routes::load(outside, &self.runtime, &actor, &tenant).await?;
 		let f = &routes.home;
 		let credential = TenantAdministrations { runtime: f.clone() }
-			.run(actor, origin, &tenant, async |administrator| {
-				// Revocation keeps its own pool so a busy API pool cannot delay it.
-				administrator.revoke_credential(&routes, id).await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					// Revocation keeps its own pool so a busy API pool cannot delay it.
+					administrator.revoke_credential(outside, &routes, id).await
+				},
+			)
 			.await?;
 		let pending_transactions =
-			crate::transactions::authority::pending(f, &tenant, Some(id)).await?;
+			crate::transactions::authority::pending(outside, f, &tenant, Some(id)).await?;
 		let status = if pending_transactions.is_empty() {
 			reinhardt::StatusCode::OK
 		} else {
@@ -2475,18 +2501,25 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn snapshot(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
 	) -> Result<Snapshot> {
 		let f = self.runtime.clone();
 		if matches!(actor, Actor::DeploymentAdministrator) {
-			return control_service(f).snapshot(&tenant).await;
+			return control_service(f).snapshot(outside, &tenant).await;
 		}
 		self.administrations()
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator.policy_snapshot(&f.store.pool).await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator.policy_snapshot(outside, &f.store.pool).await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn replace(
@@ -2557,23 +2590,30 @@ impl PolicyAdministration {
 			Snapshot { revision, bundle }
 		} else {
 			self.administrations()
-				.run(actor, origin, &tenant, async |administrator| {
-					administrator
-						.replace_policy(
-							&f.store.control_pool,
-							&AdministrationActor::TenantAdministrator(administrator.clone()),
-							input.expected_revision,
-							&input.bundle,
-						)
-						.await
-				})
+				.run(
+					outside,
+					actor,
+					origin,
+					&tenant,
+					async |outside, administrator| {
+						administrator
+							.replace_policy(
+								outside,
+								&f.store.control_pool,
+								&AdministrationActor::TenantAdministrator(administrator.clone()),
+								input.expected_revision,
+								&input.bundle,
+							)
+							.await
+					},
+				)
 				.await?
 		};
 		// A saved policy may disable an Agent subject, which deletes the
 		// Subnodes that Agent version created (#1012).
 		super::creator_removal::sweep(outside, &f.store, &tenant).await;
 		let pending_transactions =
-			crate::transactions::authority::pending(&f, &tenant, None).await?;
+			crate::transactions::authority::pending(outside, &f, &tenant, None).await?;
 		let status = if pending_transactions.is_empty() {
 			reinhardt::StatusCode::OK
 		} else {
@@ -2588,8 +2628,12 @@ impl PolicyAdministration {
 			},
 		))
 	}
-	pub async fn transaction_revocations(&self, tenant: String) -> Result<Vec<Uuid>> {
-		crate::transactions::authority::pending(&self.runtime, &tenant, None).await
+	pub async fn transaction_revocations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: String,
+	) -> Result<Vec<Uuid>> {
+		crate::transactions::authority::pending(outside, &self.runtime, &tenant, None).await
 	}
 	pub async fn evaluate(
 		&self,
@@ -2621,6 +2665,7 @@ impl PolicyAdministration {
 	}
 	pub(crate) async fn simulate(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2628,13 +2673,20 @@ impl PolicyAdministration {
 	) -> Result<Decision> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator.simulate(&f.store.pool, &input).await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator.simulate(outside, &f.store.pool, &input).await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn revisions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2642,15 +2694,22 @@ impl PolicyAdministration {
 	) -> Result<Vec<Value>> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator
-					.policy_revisions(&f.store.pool, page.after, page.limit)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.policy_revisions(outside, &f.store.pool, page.after, page.limit)
+						.await
+				},
+			)
 			.await
 	}
 	pub(crate) async fn decisions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2658,11 +2717,23 @@ impl PolicyAdministration {
 	) -> Result<Vec<Value>> {
 		let f = self.runtime.clone();
 		self.administrations()
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator
-					.decisions(&f.store.pool, page.after, page.limit, page.include_counts)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.decisions(
+							outside,
+							&f.store.pool,
+							page.after,
+							page.limit,
+							page.include_counts,
+						)
+						.await
+				},
+			)
 			.await
 	}
 	/// Safety Stops of the Tenant's Runs (ADR 0101), for holders of
@@ -2670,6 +2741,7 @@ impl PolicyAdministration {
 	/// the Tenant's audit history, so an administrator is refused.
 	pub(crate) async fn safety_stops(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -2680,7 +2752,8 @@ impl PolicyAdministration {
 			// A deleted Tenant answers 410 to everyone before any other refusal.
 			f.store
 				.pool
-				.atomic(
+				.atomic_with(
+					outside,
 					&aidash_application::tenancy::TenancyScope::tenant(&tenant)?,
 					async |tx| {
 						crate::authorization::remote::deployment_administrator::tenant(tx, &tenant)
@@ -2693,11 +2766,17 @@ impl PolicyAdministration {
 			));
 		}
 		self.administrations()
-			.run(actor, origin, &tenant, async |administrator| {
-				administrator
-					.safety_stops(&f.store.pool, page.offset, page.limit)
-					.await
-			})
+			.run(
+				outside,
+				actor,
+				origin,
+				&tenant,
+				async |outside, administrator| {
+					administrator
+						.safety_stops(outside, &f.store.pool, page.offset, page.limit)
+						.await
+				},
+			)
 			.await
 	}
 }

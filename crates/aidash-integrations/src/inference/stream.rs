@@ -8,7 +8,7 @@
 //! before the completion is assembled. Reasoning is assembled into the same
 //! `reasoning_details` and plain reasoning fields a non-streamed message has,
 //! so `parse_openai` captures it identically (#942).
-use super::{parse_openai, provider_identity, safe_upstream_reason};
+use super::{offer_text, parse_openai, provider_identity, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::InferenceProgressSink;
 use aidash_application::upstream::Service;
@@ -665,22 +665,6 @@ fn set_identity(slot: &mut Option<String>, value: Option<&str>) -> Result<()> {
 			"read provider stream",
 			"invalid or duplicate model tool call",
 		)),
-	}
-}
-
-/// Offer text in pieces that each fit a stored progress item.
-fn offer_text(progress: &dyn InferenceProgressSink, mut text: &str) {
-	const PIECE: usize = MAX_PROGRESS_ITEM_BYTES / 2;
-	while !text.is_empty() {
-		let mut end = text.len().min(PIECE);
-		while !text.is_char_boundary(end) {
-			end -= 1;
-		}
-		let (piece, rest) = text.split_at(end);
-		progress.offer(InferenceProgress::Text {
-			text: piece.to_owned(),
-		});
-		text = rest;
 	}
 }
 

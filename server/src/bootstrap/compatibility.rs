@@ -279,17 +279,14 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 		"egress gateway",
 		super::runtime_task(|| gateway.run(stopping)),
 	);
-	tasks.spawn_service(
-		"metrics",
-		super::runtime_task(|| {
-			crate::apps::execution::services::metrics::run(
-				None,
-				None,
-				coordinator.clone(),
-				vec![("egress", store.pool.clone())],
-			)
-		}),
-	);
+	super::spawn_metrics(&mut tasks, || {
+		crate::apps::execution::services::metrics::run(
+			None,
+			None,
+			coordinator.clone(),
+			vec![("egress", store.pool.clone())],
+		)
+	});
 	tasks
 		.run_with_shutdown(
 			async {

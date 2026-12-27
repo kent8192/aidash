@@ -56,71 +56,40 @@ fn snapshot(
 	);
 	crate::test_support::resolve(NODE, &root, false, vec![tool, skill, model])
 }
-fn deferred(schema: usize, skill: usize) -> Option<Value> {
-	Some(json!({"version":"deferred@1","schema_bytes":schema,"skill_bytes":skill}))
+fn deferred() -> Option<Value> {
+	Some(json!({"version":"deferred@1"}))
 }
 
 #[rstest]
-fn deferred_registration_reserves_the_full_budgets_after_eager_exposure() {
-	let legacy = validation()
-		.bound_prompt_headroom(&snapshot(None, 10, 10, 200_000), &Value::Null)
-		.unwrap();
+fn deferred_registration_rejects_omitted_exposure_and_counts_unloaded_skills_out() {
+	let mut legacy = snapshot(None, 10, 20_000, 200_000);
+	crate::test_support::omit_exposure(&mut legacy);
+	let retired = validation()
+		.bound_prompt_headroom(&legacy, &Value::Null)
+		.unwrap_err();
+	assert!(matches!(retired, Error::ExposureRetired(_)), "{retired}");
 	let headroom = validation()
-		.bound_prompt_headroom(
-			&snapshot(deferred(16_384, 32_768), 10, 10, 200_000),
-			&Value::Null,
-		)
+		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
 		.unwrap();
-	// The unused schema and Skill budgets and the whole metadata budget stay
-	// reserved, so a deferred Agent keeps less history room than legacy.
-	assert!(headroom + 4096 < legacy, "{headroom} vs {legacy}");
+	let eager = validation()
+		.bound_prompt_headroom(&snapshot(deferred(), 10, 20_000, 200_000), &Value::Null)
+		.unwrap();
+	// Deferred registration counts only Mandatory, Eager, and the initial index,
+	// leaving the unloaded 20 KB Skill out of initial prompt headroom (ADR 0272).
+	assert_eq!(headroom, eager);
 }
 
 #[rstest]
-fn an_oversized_single_tool_schema_is_rejected_by_alias_and_size() {
-	let error = validation()
-		.bound_prompt_headroom(
-			&snapshot(deferred(16_384, 32_768), 20_000, 10, 400_000),
-			&Value::Null,
-		)
-		.unwrap_err()
-		.to_string();
-	assert!(error.contains("tool large_tool needs"), "{error}");
-	assert!(error.contains("schema_bytes budget of 16384"), "{error}");
+fn large_tools_and_skills_register_without_exposure_byte_caps() {
+	validation()
+		.bound_prompt_headroom(&snapshot(deferred(), 20_000, 40_000, 400_000), &Value::Null)
+		.unwrap();
 }
 
 #[rstest]
-fn an_oversized_registry_skill_block_is_rejected_by_alias_and_size() {
-	let error = validation()
-		.bound_prompt_headroom(
-			&snapshot(deferred(16_384, 2048), 10, 4000, 400_000),
-			&Value::Null,
-		)
-		.unwrap_err()
-		.to_string();
-	assert!(error.contains("skill skill_large_skill_"), "{error}");
-	assert!(error.contains("skill_bytes budget of 2048"), "{error}");
-}
-
-#[rstest]
-fn mandatory_exposure_over_the_schema_budget_is_impossible() {
-	let error = validation()
-		.bound_prompt_headroom(
-			&snapshot(deferred(1024, 32_768), 800, 10, 400_000),
-			&Value::Null,
-		)
-		.unwrap_err()
-		.to_string();
-	assert!(error.contains("mandatory and eager exposure"), "{error}");
-}
-
-#[rstest]
-fn deferred_budgets_over_the_planning_window_leave_no_optional_quota() {
+fn initial_exposure_over_the_planning_window_leaves_no_optional_quota() {
 	let remaining = validation()
-		.bound_prompt_headroom(
-			&snapshot(deferred(16_384, 32_768), 10, 10, 30_000),
-			&Value::Null,
-		)
+		.bound_prompt_headroom(&snapshot(deferred(), 40_000, 10, 30_000), &Value::Null)
 		.unwrap();
 	assert_eq!(remaining, 0);
 }

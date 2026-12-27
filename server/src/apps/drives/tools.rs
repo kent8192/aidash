@@ -118,14 +118,13 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
-/// `drive_copy`, which streams with no transaction open, so it takes the
-/// access. A copy places the Task Pod outside every transaction (ADR 0255
+/// `drive_copy`, which streams with no transaction open, so `access` lends its
+/// token back once the copy is admitted. A copy places the Task Pod outside every transaction (ADR 0255
 /// §4): without `placed`, what its lease's owner places, it hands the
 /// placement back as [`crate::Error::OutsideTransaction`].
 pub(crate) async fn copy(
-	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	access: Access,
+	access: crate::database::native::Open<'_, Access>,
 	run: &Run,
 	input: Value,
 	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
@@ -134,15 +133,14 @@ pub(crate) async fn copy(
 		Ok(input) => input,
 		Err(error) => return access.finish(Err(error.into())).await,
 	};
-	super::copy::copy(outside, store, access, run, input, placed).await
+	super::copy::copy(store, access, run, input, placed).await
 }
 
-pub(crate) async fn invoke(
-	outside: &mut aidash_application::OutsideTx,
+/// `access` lends its token back once it has ended, so the job goes on without it.
+pub(crate) async fn publish(
 	store: &Store,
-	mut access: Access,
+	access: crate::database::native::Open<'_, Access>,
 	run: &Run,
-	name: &str,
 	input: Value,
 	key: &str,
 ) -> Result<Value> {
@@ -153,16 +151,30 @@ pub(crate) async fn invoke(
 			)))
 			.await;
 	}
-	if name == "drive_publish" {
-		let input = serde_json::from_value(input)?;
-		return jobs::publish(outside, store, access, run, input, key)
-			.await
-			.map(publication);
-	}
-	if name == "drive_copy" {
-		return copy(outside, store, access, run, input, None).await;
+	let input = serde_json::from_value(input)?;
+	jobs::publish(store, access, run, input, key)
+		.await
+		.map(publication)
+}
+
+pub(crate) async fn invoke(
+	store: &Store,
+	mut access: Access,
+	run: &Run,
+	name: &str,
+	input: Value,
+) -> Result<Value> {
+	if !run.is_local(store.deployment.as_str()) {
+		return access
+			.finish(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			)))
+			.await;
 	}
 	let result = match name {
+		"drive_publish" | "drive_copy" => Err(Error::Invalid(
+			"Drive files must be written through their phased executor".into(),
+		)),
 		"drive_search" => Err(Error::Invalid(
 			"drive_search must run through its phased executor".into(),
 		)),

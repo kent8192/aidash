@@ -166,6 +166,7 @@ test("a stored Duty without an Agent opens in the form with its target", () => {
 test("a stored Duty round-trips through the form", () => {
   const duty = {
     title: "Weekly",
+    completion_review: false,
     mission: "Check dependencies.",
     procedure: "",
     agent: { id: "reporter", version: "1.2.0" },
@@ -175,6 +176,15 @@ test("a stored Duty round-trips through the form", () => {
     pause_after_failures: 3,
   };
   const form = formOf(duty);
+  assert.equal(definitionOf(form).completion_review, false);
+  assert.equal(
+    patchOf({ ...form, completionReview: null }, duty).completion_review,
+    null,
+  );
+  assert.equal(
+    patchOf({ ...form, completionReview: true }, duty).completion_review,
+    true,
+  );
   assert.equal(form.everyMinutes, "1440");
   assert.equal(form.approvalMode, "default");
   assert.deepEqual(definitionOf(form).trigger, duty.trigger);

@@ -79,8 +79,12 @@ pub enum Error {
 	ScratchSettings(Box<aidash_domain::scratch::ScratchSettingsRefusal>),
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
+	#[error("EXPOSURE_RETIRED: {0}")]
+	ExposureRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error("task has unresolved children")]
+	UnresolvedChildren,
 	#[error(
 		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
 	)]
@@ -165,7 +169,7 @@ pub enum Error {
 	#[error("{0}")]
 	ReadTimeout(String),
 	#[error(transparent)]
-	DependencyWait(aidash_application::recovery::DependencyWait),
+	DependencyWait(Box<aidash_application::recovery::DependencyWait>),
 	#[error(transparent)]
 	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
 	#[error(transparent)]
@@ -347,7 +351,9 @@ impl Error {
 				(status, self.to_string())
 			}
 			Self::ScratchSettings(refusal) => (StatusCode::BAD_REQUEST, refusal.to_string()),
-			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
+			Self::ProjectionRetired(_) | Self::ExposureRetired(_) | Self::UnresolvedChildren => {
+				(StatusCode::CONFLICT, self.to_string())
+			}
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
@@ -528,6 +534,10 @@ impl Error {
 					"service temporarily unavailable; retry".into(),
 				)
 			}
+			_ if self.is_task_graph_cycle() => (
+				StatusCode::BAD_REQUEST,
+				"Task parents and dependencies must not form a cycle.".into(),
+			),
 			Self::Framework(error) if error.database_error().is_some() => {
 				tracing::error!(error = %error, "request failed");
 				(
@@ -584,7 +594,23 @@ impl Error {
 			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
 			Self::ToolRefused(refusal) => {
 				use aidash_domain::agent_result::Explain as _;
-				json!({"error": message, "code": refusal.explain().code().as_str(), "tool_refusal": true})
+				let mut body = json!({
+					"error": message,
+					"code": refusal.explain().code().as_str(),
+					"tool_refusal": true,
+				});
+				if let aidash_domain::tool::ReceiptRefusal::Coordination(
+					aidash_domain::coordination::Refusal::Task(task_refusal),
+				) = refusal.as_ref()
+					&& let Some(wire) =
+						aidash_domain::federation::execution::RemoteDelegationRefusal::from_task_refusal(
+							task_refusal,
+						)
+				{
+					body["delegation_refusal"] =
+						serde_json::to_value(wire).expect("delegation refusal serializes");
+				}
+				body
 			}
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
@@ -627,6 +653,8 @@ impl Error {
 				value
 			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::ExposureRetired(_) => json!({"error": message, "code": "exposure_retired"}),
+			Self::UnresolvedChildren => json!({"error": message, "code": "unresolved_children"}),
 			Self::StaleInference => json!({
 				"error": message,
 				"code": crate::database::visibility::VISIBILITY_CHANGED_CODE,
@@ -757,6 +785,23 @@ impl Error {
 		}
 	}
 
+	// The deferred Task graph checks can reject a proposed edge at commit.
+	// Keep the underlying constraint intact until the HTTP response is built.
+	fn is_task_graph_cycle(&self) -> bool {
+		if !self.has_database_code("23514") {
+			return false;
+		}
+		let constraint = match self {
+			Self::Database(error) => error.as_database_error().and_then(|db| db.constraint()),
+			Self::Framework(error) => error.database_error().and_then(|db| db.constraint()),
+			_ => return false,
+		};
+		matches!(
+			constraint,
+			Some("tasks_parent_cycle" | "tasks_dependency_cycle")
+		)
+	}
+
 	/// Whether this came from the database at all, temporary or not. Callers
 	/// that otherwise redact or flatten an error keep these typed (#787).
 	pub(crate) fn is_database(&self) -> bool {
@@ -880,6 +925,7 @@ impl From<aidash_domain::capabilities::faults::PodFault> for Error {
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
+			aidash_domain::Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			aidash_domain::Error::Invalid(message) => Self::Invalid(message),
 			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
@@ -900,6 +946,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::UnresolvedChildren => Self::UnresolvedChildren,
 			ApplicationError::StaleTaskPodRead => Self::StaleTaskPodRead,
 			ApplicationError::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
@@ -984,6 +1031,7 @@ impl From<aidash_application::Error> for Error {
 			}
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
+			ApplicationError::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
 			ApplicationError::JournalExpired => Self::JournalExpired,
@@ -1033,12 +1081,12 @@ impl From<aidash_application::Error> for Error {
 				let wait = error
 					.downcast::<aidash_application::recovery::ProviderAdmissionWait>()
 					.expect("checked ProviderAdmissionWait type");
-				Self::DependencyWait(wait.0)
+				Self::DependencyWait(Box::new(wait.0))
 			}
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
 			{
-				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))
+				Self::DependencyWait(error.downcast().expect("checked DependencyWait type"))
 			}
 			ApplicationError::Port(error)
 				if error
@@ -1181,6 +1229,7 @@ impl From<Error> for aidash_application::Error {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::UnresolvedChildren => Self::UnresolvedChildren,
 			Error::StaleTaskPodRead => Self::StaleTaskPodRead,
 			Error::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			Error::QueueLimit => Self::QueueLimit,
@@ -1232,7 +1281,7 @@ impl From<Error> for aidash_application::Error {
 			Error::RunLockContended => Self::RunLockContended,
 			Error::Runner(refusal) => Self::Runner(refusal),
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
-			Error::DependencyWait(error) => Self::Port(Box::new(error)),
+			Error::DependencyWait(error) => Self::Port(error),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::OutsideTransaction(work) => Self::Port(Box::new(work)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
@@ -1250,11 +1299,17 @@ impl From<Error> for aidash_application::Error {
 				Self::ProviderInputTooLarge { status, reason }
 			}
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
+			Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::OrchestrationUnavailable => Self::OrchestrationUnavailable,
+			Error::OAuthClientSecretsUnavailable => Self::OAuthClientSecretsUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			// A step's error passes through here when its authority ends, and its
+			// settlement names the Provider only while the refusal keeps its type.
+			Error::ProviderRejected { status, reason } => Self::ProviderRejected { status, reason },
 			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },

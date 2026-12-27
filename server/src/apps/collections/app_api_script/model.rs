@@ -87,16 +87,19 @@ impl From<&ModelResponse> for Answer {
 	}
 }
 
+/// One admitted model request awaiting dispatch.
+struct AskRequest {
+	model: String,
+	config: ModelConfig,
+	access: aidash_application::provider_access::Context,
+	charge: budgets::Charge,
+	attempt: Attempt,
+}
+
 /// What admission found: an answer given before, or a question to ask.
 enum Admitted {
 	Answered(Uuid, String, Answer),
-	Ask {
-		model: String,
-		config: ModelConfig,
-		access: aidash_application::provider_access::Context,
-		charge: budgets::Charge,
-		attempt: Attempt,
-	},
+	Ask(Box<AskRequest>),
 }
 
 /// The envelope providers take an output schema in.
@@ -118,13 +121,22 @@ pub(super) fn require_declared(scope: &AppCallerScope, model: &str) -> Result<()
 
 /// Resolves `generateWithModel(input)`.
 pub async fn generate_with_model(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	input: GenerateWithModelInput,
 ) -> Result<GenerateWithModelResultObject> {
 	let declared = require_declared(scope, &input.model);
-	audited(f, identity, scope, ("model", &input.node), declared).await?;
+	audited(
+		outside,
+		f,
+		identity,
+		scope,
+		("model", &input.node),
+		declared,
+	)
+	.await?;
 	let node = node_of(scope, &input.node)?;
 	let named = EntityRef::parse_short(&input.model)
 		.ok_or_else(|| Error::Invalid("model must be '<id>' or '<id>@<version>'".into()))?;
@@ -170,7 +182,10 @@ pub async fn generate_with_model(
 	};
 	let tenant = &identity.tenant;
 	crate::http::waiting::admit(tenant)?;
-	let mut access = open_app_access(&f.store, identity, scope).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity, scope).await
+	})
+	.await?;
 	let admitted = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_USE).await?;
@@ -274,7 +289,7 @@ pub async fn generate_with_model(
 			)
 			.await?;
 		}
-		Ok(Admitted::Ask {
+		Ok(Admitted::Ask(Box::new(AskRequest {
 			model,
 			config,
 			access: aidash_application::provider_access::Context {
@@ -286,20 +301,23 @@ pub async fn generate_with_model(
 			},
 			charge,
 			attempt,
-		})
+		})))
 	}
 	.await;
 	let (model, config, provider, charge, attempt) = match access.finish(admitted).await? {
 		Admitted::Answered(call, model, answer) => {
 			return result(call, model, answer, schema.as_ref());
 		}
-		Admitted::Ask {
-			model,
-			config,
-			access,
-			charge,
-			attempt,
-		} => (model, config, access, charge, attempt),
+		Admitted::Ask(ask) => {
+			let AskRequest {
+				model,
+				config,
+				access,
+				charge,
+				attempt,
+			} = *ask;
+			(model, config, access, charge, attempt)
+		}
 	};
 	let call = attempt.call;
 	// The answer is paid for even when the caller hangs up, so asking and

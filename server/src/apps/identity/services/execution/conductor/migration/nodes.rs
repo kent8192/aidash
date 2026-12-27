@@ -474,14 +474,8 @@ pub(crate) async fn start_coordination_in(
 		&start.migration_id,
 	)
 	.await?;
-	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	let record = domain::CoordinatorRecord::new(start, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	let key = format!("{COORD_KEY_PREFIX}{}", record.migration_id);
 	let state = append_event(
 		tx,
@@ -898,7 +892,11 @@ async fn handle_reread_with(
 /// A prepared participant may miss the post-commit delivery. Read only
 /// unresolved preparations, including on a restarted server. A pending
 /// decision or a transport failure leaves the preparation unchanged.
-pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) -> Result<()> {
+pub(in super::super) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+) -> Result<()> {
 	use reinhardt::query::{IntoIden, SimpleExpr};
 	let field = |path: &[&str]| {
 		let mut args = vec![Expr::col(("prep", "event")).into()];
@@ -923,8 +921,7 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.and_where(Expr::col(("done", "subnode")).equals(("prep", "subnode")))
 		.and_where(Expr::col(("done", "dedup_key")).eq(outcome))
 		.to_owned();
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		let rows: Vec<(Uuid, String, String, String)> = native::query_as(
+	let rows: Vec<(Uuid, String, String, String)> = native::query_as(
 			&Query::select()
 				.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
 				.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
@@ -943,21 +940,18 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.columns(&["subnode", "tenant", "node", "migration_id"])
 		.fetch_all(f.store.pool.in_scope_with(outside, scope))
 		.await?;
-		for (subnode, tenant, node, id) in rows {
-			let Ok(local) = NodeName::parse(&node) else {
-				tracing::warn!(%subnode,"Invalid Node in pending migration");
-				continue;
-			};
-			if let Err(error) =
-				reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
-			{
-				tracing::warn!(%subnode, %error, "Node migration decision remains pending");
-				outside.continue_after(error)?;
-			}
+	for (subnode, tenant, node, id) in rows {
+		let Ok(local) = NodeName::parse(&node) else {
+			tracing::warn!(%subnode,"Invalid Node in pending migration");
+			continue;
+		};
+		if let Err(error) = reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
+		{
+			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+			outside.continue_after(error)?;
 		}
-		Ok(())
-	}))
-	.await
+	}
+	Ok(())
 }
 
 /// Participant recovery helper: re-read the durable decision from the
@@ -1084,12 +1078,7 @@ async fn resolve_affected_node_targets(
 			)
 		})?;
 		let resolved = plan.resolve(&pieces).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		for src in resolved.selected(&pieces) {
 			affected.insert(src.holder);
@@ -1281,7 +1270,7 @@ async fn coordinate_for_topology_inner(
 	let Some(id) = input["migration"]["id"].as_str() else {
 		return Ok(None);
 	};
-	let mut access = required_access_for_run(&f.store, &run.metadata(), true).await?;
+	let mut access = required_access_for_run(outside, &f.store, &run.metadata(), true).await?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;
@@ -1322,20 +1311,10 @@ async fn coordinate_for_topology_inner(
 			));
 		}
 		let plan = plan.resolve(&state.work.pieces()).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		state.work.clone().migrate(&doc, &plan).map_err(|words| {
-			Error::ToolRefused(
-				MigrationRefusal::PlanRejected {
-					words: words.into(),
-				}
-				.refused(),
-			)
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
 		})?;
 		let (targets, stop_tasks) = resolve_affected_node_targets(
 			&mut **access.tx,
@@ -1716,14 +1695,9 @@ pub(super) async fn ensure_coordinated_in(
 			MigrationRefusal::LocalStopOrBudget.refused(),
 		));
 	}
-	record.commit(true, Utc::now()).map_err(|words| {
-		Error::ToolRefused(
-			MigrationRefusal::PlanRejected {
-				words: words.into(),
-			}
-			.refused(),
-		)
-	})?;
+	record
+		.commit(true, Utc::now())
+		.map_err(|words| Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused()))?;
 	saved
 		.change(
 			tx,
@@ -1742,6 +1716,7 @@ pub(super) async fn ensure_coordinated_in(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::nodes::DeploymentId;
 	use aidash_domain::tenancy::TenantName;
 	use aidash_domain::topology::journal::{Change, Command};
@@ -2707,7 +2682,9 @@ mod tests {
 
 		// Exercises reconcile (OutsideTx root) -> reread_from_coordinator -> Wire::local
 		// -> local::call -> try_isolated_task -> local::dispatch -> handle_reread.
-		reconcile(&fed, &scope).await.unwrap();
+		crate::database::test_root(async |outside| reconcile(outside, &fed, &scope).await)
+			.await
+			.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let (_, state) = load_journal_state(&mut *tx, part_thread.id).await.unwrap();

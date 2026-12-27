@@ -53,6 +53,8 @@ pub struct DutyRecord {
 	/// space (#1274).
 	#[field(null = true)]
 	pub scratch_space_id: Option<Uuid>,
+	#[field(null = true)]
+	pub completion_review: Option<bool>,
 	/// The time trigger; None for a Duty that wakes only otherwise.
 	#[field(null = true)]
 	pub trigger: Option<Json<Value>>,

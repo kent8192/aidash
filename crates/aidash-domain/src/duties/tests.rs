@@ -34,6 +34,7 @@ fn definition(trigger: Trigger) -> Definition {
 		pause_after_failures: DEFAULT_PAUSE_AFTER_FAILURES,
 		router: None,
 		watcher: None,
+		completion_review: None,
 		router_tool: None,
 		watcher_tool: None,
 		allowed_script_tools: vec![],

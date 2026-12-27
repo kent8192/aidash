@@ -682,6 +682,8 @@ fn sample_app_target(
 		preview_id: uuid::Uuid::from_u128(1),
 		placement_id: uuid::Uuid::from_u128(2),
 		app_version_id: uuid::Uuid::from_u128(3),
+		app_id: "aidash.example".into(),
+		version: "1.0.0".into(),
 		tenant: "acme".into(),
 		session: uuid::Uuid::from_u128(4),
 		frame_ancestor: "https://dashboard.example".into(),

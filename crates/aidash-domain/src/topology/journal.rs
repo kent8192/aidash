@@ -372,6 +372,8 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		held: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
@@ -401,6 +403,45 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+		/// Scoped outage release fields (ADR 0187, ADR 0227 §6).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		dependency_scope: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		generation: Option<u64>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		continuation: Option<OutageContinuation>,
+	},
+	/// Record an Intervention on a running item, returning its slot only when
+	/// all four `SlotParkingSafety` invariants hold (ADR 0227 §6).
+	InterventionParked {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+		kind: crate::intervention::Kind,
+		reason: String,
+		safety: SlotParkingSafety,
+	},
+	/// Human Resume authorization for a parked item, separated from `Readmitted`
+	/// slot allocation and worker Activation (ADR 0227 §6, ADR 0226 §4 Prop 4).
+	InterventionResumeAuthorized {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		intervention_id: Uuid,
+		generation: i64,
+	},
+	/// Lift the separate Intervention queue hold without cancelling pending items.
+	InterventionHoldCleared {
+		queue: String,
+		reason: String,
 	},
 	ProfileHoldOpened {
 		queue: String,
@@ -671,8 +712,8 @@ pub struct AttemptParticipant {
 	/// in every item.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub held_by_hold_ids: BTreeSet<Uuid>,
-	/// The request about an external Operation with an unknown outcome. The Run
-	/// stays alive and waits for the answer.
+	/// A request about an external Operation, or the Run itself while its
+	/// saved failure awaits delivery. Only that Run can finish its delivery.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reconciling: Option<Uuid>,
 	#[serde(default)]
@@ -719,6 +760,43 @@ impl AttemptRecord {
 		}
 	}
 
+	/// A capacity return ends the whole attempt. It cannot answer a
+	/// sibling's reconciliation or cancel a seat that can still work.
+	/// The producer also knows which Participant Task hit its Pod deadline.
+	pub fn can_return_delivery_capacity(
+		&self,
+		item: &QueueItemRecord,
+		trigger: Option<Uuid>,
+	) -> bool {
+		if item.child_task_id != Some(self.item_task)
+			|| item.attempts != self.attempt
+			|| self.item_task_ended
+			|| item.status != QueueItemStatus::NeedsReconciliation
+			|| item.keeps_slot
+			|| self.has_working_participant()
+			|| !item.held_by_hold_ids.is_empty()
+			|| item.unreconciled.is_empty()
+		{
+			return false;
+		}
+		let mut triggered = trigger.is_none();
+		for request in &item.unreconciled {
+			let Some(run) = self.runs.get(request).filter(|run| run.is_live()) else {
+				return false;
+			};
+			if !self.participants.values().any(|seat| {
+				!seat.ended
+					&& seat.task == run.task
+					&& seat.run == Some(*request)
+					&& seat.reconciling == seat.run
+			}) {
+				return false;
+			}
+			triggered |= trigger == Some(run.task);
+		}
+		triggered
+	}
+
 	pub fn has_live_runs(&self) -> bool {
 		self.runs.values().any(RunRecord::is_live)
 	}
@@ -747,6 +825,14 @@ impl AttemptRecord {
 						.and_then(|run| self.runs.get(&run))
 						.is_some_and(RunRecord::is_live))
 		})
+	}
+
+	/// Whether any participant seat is still actively `Working` (not yet parked
+	/// or settled) in this attempt.
+	fn has_active_working_seat(&self) -> bool {
+		self.participants
+			.values()
+			.any(|seat| !seat.ended && seat.status == execution::ItemParticipantStatus::Working)
 	}
 }
 
@@ -1163,6 +1249,7 @@ mod routing;
 mod send_hold;
 pub use conductor_requests::ConductorRequestRef;
 pub use effects::Effect;
+pub use queues::evaluate_slot_parking_safety;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
 
@@ -1194,17 +1281,42 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// Compatibility switch of two-phase rollouts. It defaults to phase 1: readers
 /// accept the new shapes while new admissions keep writing the old ones until
 /// the writer is activated.
 ///
-/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
-/// Request ID, Conductor Questions, Work Queue item senders and stage records.
-/// Until then a Topology Request or Proposal is admitted without an ID, exactly
-/// as before.
+/// - `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+///   Request ID, Conductor Questions, Work Queue item senders and stage records.
+///   Until then a Topology Request or Proposal is admitted without an ID,
+///   exactly as before.
+/// - `image_hold_recovery` (ADR 0238 §6) admits `ItemMigrated` transitions out
+///   of an image-mismatch `JudgmentHold` (`Pending` + `judgment_hold`). Keep
+///   `false` during phase-1 reader-first rollout until every Journal reader on
+///   the deployment replays held-item migrations.
+/// - `journal_outer_edges` (ADR 0227 §6) admits `InterventionParked`,
+///   `InterventionResumeAuthorized`, `InterventionHoldCleared`, and scoped
+///   `HoldReleased` fields. Keep `false` during phase-1 reader-first rollout
+///   until every API, Worker, and recovery reader accepts the new shapes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub conductor_requests: bool,
+	pub image_hold_recovery: bool,
+	pub journal_outer_edges: bool,
+}
+
+impl AdmissionPolicy {
+	/// The Card Writer owns parking once outer edges are enabled. Even after
+	/// rollback, never bypass an Intervention that retained the slot because
+	/// another writer or an external operation was still live (ADR 0227 §6).
+	pub fn may_reconcile_blocked_delivery(self, item: &QueueItemRecord) -> bool {
+		!self.journal_outer_edges
+			&& item.parked_intervention_id.is_none()
+			&& !item.slot_parked
+			&& matches!(
+				item.status,
+				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
+			)
+	}
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -1242,7 +1354,78 @@ pub fn decide_with(
 		request_id
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
-	let admitted = conductor_requests::admit(&mut event.change, policy);
+	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
+		if !policy.image_hold_recovery {
+			let is_image_hold_write = match &event.change {
+				Change::ItemsAdvanced(progress) => {
+					progress.queues.iter().any(|(q_name, q_prog)| {
+						q_prog.executions.iter().any(|(item_id, exec_prog)| {
+							let existing = state
+								.queues
+								.get(q_name)
+								.and_then(|q| q.executions.get(item_id))
+								.map_or(0, |exec| {
+									exec.history
+										.iter()
+										.filter(|ev| ev.operation == "page_image_mismatch")
+										.count()
+								});
+							let incoming = exec_prog
+								.history
+								.iter()
+								.filter(|ev| ev.operation == "page_image_mismatch")
+								.count();
+							incoming > existing
+						})
+					})
+				}
+				Change::JudgmentHold {
+					queue,
+					item,
+					task,
+					held: true,
+					..
+				} => state.is_image_hold_entry(queue, item, *task),
+				Change::ItemMigrated { queue, item, .. } => {
+					state.is_image_hold_recovery(queue, item)
+				}
+				_ => false,
+			};
+			if is_image_hold_write {
+				return Err(Refusal::Invalid(
+					"Image-hold recovery is not active for this Deployment yet".into(),
+				));
+			}
+		}
+		if !policy.journal_outer_edges {
+			let is_outer_edge_write = matches!(
+				&event.change,
+				Change::InterventionParked { .. }
+					| Change::InterventionResumeAuthorized { .. }
+					| Change::InterventionHoldCleared { .. }
+			) || matches!(
+				&event.change,
+				Change::HoldReleased {
+					dependency_scope,
+					item,
+					attempt,
+					generation,
+					continuation,
+					..
+				} if dependency_scope.is_some()
+					|| item.is_some()
+					|| attempt.is_some()
+					|| generation.is_some()
+					|| continuation.is_some()
+			);
+			if is_outer_edge_write {
+				return Err(Refusal::Invalid(
+					"Journal outer-edge transitions are not active for this Deployment yet".into(),
+				));
+			}
+		}
+		Ok(())
+	});
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else if let Err(reason) = admitted {
@@ -2265,6 +2448,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.judgment_hold_cause = None;
 				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {

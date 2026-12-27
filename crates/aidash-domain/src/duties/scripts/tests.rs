@@ -294,6 +294,14 @@ fn the_calls_of_a_run_have_stable_distinct_keys() {
 	"\u{1e}aidash-duty-script-output\n\n\u{1e}aidash-duty-script-error 1\n",
 	Err("the script exited with code 1".to_owned())
 )]
+// A traceback names what went wrong in its last line.
+#[case(
+	&format!(
+		"\u{1e}aidash-duty-script-output\n\n\u{1e}aidash-duty-script-error 1\n{}\nRefused: no",
+		"å".repeat(600)
+	),
+	Err(format!("the script exited with code 1: …{}\nRefused: no", "å".repeat(488)))
+)]
 #[case("base64: invalid input", Err("the script did not run: base64: invalid input".to_owned()))]
 fn only_the_scripts_own_stdout_is_its_output(
 	#[case] output: &str,

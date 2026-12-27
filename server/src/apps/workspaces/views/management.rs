@@ -144,6 +144,23 @@ pub async fn task_call_acknowledge(
 	crate::http::json(service.task_call_acknowledge(actor, id, call, input).await)
 }
 
+#[get(
+	"/api/completion-reviews",
+	name = "completion-reviews",
+	auth = "protected"
+)]
+pub async fn completion_reviews(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.completion_reviews(outside, actor).await,
+		))
+		.await,
+	)
+}
+
 #[get("/api/nodes/{node}/kanban", name = "node-kanban", auth = "protected")]
 pub async fn kanban(
 	#[inject] service: Depends<CollaborationManagement>,
@@ -160,7 +177,10 @@ pub async fn reports(
 	#[inject] actor: Actor,
 	Path(node): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.node_report(actor, node).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(service.node_report(outside, actor, node).await)
+	}))
+	.await
 }
 
 #[reinhardt::put(

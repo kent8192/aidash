@@ -24,14 +24,14 @@
     ></script>
     <script src="/_aidash/bridge.js" defer></script>
   </head>
-  <body hx-ext="sse" sse-connect="/_aidash/events">
+  <body>
     <div class="app-frame">
       <p data-aidash-notice class="app-notice"></p>
       <main
         id="app-content"
         class="app-main"
         hx-get="/view"
-        hx-trigger="load, sse:data_change, app-refresh from:body"
+        hx-trigger="load, aidash:data_change from:body, app-refresh from:body"
         hx-swap="innerHTML"
         aria-live="polite"
       >

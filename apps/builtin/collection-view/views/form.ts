@@ -120,10 +120,11 @@ export function renderFormView(
     >
       ${renderViewHeader(placement, "Form")} ${banner}
       <div class="cv-surface">
+        <div id="form-error" role="alert"></div>
         <form
           class="cv-form"
           hx-post="/records"
-          hx-target="#app-content"
+          hx-target="#form-error"
           hx-swap="innerHTML"
         >
           ${heading} ${fieldsHtml}

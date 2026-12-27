@@ -31,6 +31,9 @@ const EVENTS_RETRY_MS: u32 = 15_000;
 const EVENTS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 /// How often an open page's stream looks for changes.
 const EVENTS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Strictly below the Runner's 60s `USE_STEP` / 120s `IN_USE` window so an
+/// in-flight request (up to 600s for `runAgent`) is never evicted as idle.
+const APP_ACTIVITY_RENEW_INTERVAL: Duration = Duration::from_secs(45);
 const EVENTS_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 const MAX_LAST_EVENT_ID_BYTES: usize = 128;
 
@@ -873,6 +876,34 @@ pub(super) async fn resolve(
 		}
 		tokio::time::sleep(POD_POLL).await;
 	}
+}
+
+/// Aborts the background App Pod activity lease when dropped.
+pub(super) struct InFlightPodLease(tokio::task::JoinHandle<()>);
+
+impl Drop for InFlightPodLease {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// Keeps the target App Pod marked in use until the returned guard is dropped.
+pub(super) fn keep_pod_in_use(
+	authority: std::sync::Arc<dyn aidash_application::preview::Authority>,
+	target: &AppProxyTarget,
+) -> InFlightPodLease {
+	let tenant = target.tenant.clone();
+	let app_id = target.app_id.clone();
+	let version = target.version.clone();
+	InFlightPodLease(tokio::spawn(async move {
+		let mut ticker = tokio::time::interval(APP_ACTIVITY_RENEW_INTERVAL);
+		// The request just called `ensure_app_pod`, so wait one interval first.
+		ticker.tick().await;
+		loop {
+			ticker.tick().await;
+			authority.app_touch(&tenant, &app_id, &version).await;
+		}
+	}))
 }
 
 /// Proxies one HTTP request to a Tenant App Pod, injecting the request-scoped

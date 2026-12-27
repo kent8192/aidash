@@ -3,7 +3,7 @@
 use super::{capability_objects::NewObject, store::Store};
 use crate::{Error, Result, database::native};
 use aidash_application::{capabilities::pod::files as pod_files, tenancy::TenancyScope};
-use aidash_domain::{Run, deliverable::OutsideVersion};
+use aidash_domain::{Run, deliverable::OutsideVersion, settlement::AttemptId};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -12,7 +12,43 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const MAX_OUTSIDE_VERSIONS: usize = 64;
-type Notes = BTreeMap<String, OutsideVersion>;
+// Local notes retain their original representation. A receiver has no Home
+// lineage graph, so persist the original producer with every invocation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Note {
+	Received {
+		producer: AttemptId,
+		version: OutsideVersion,
+	},
+	Plain(OutsideVersion),
+}
+
+impl Note {
+	fn version(&self) -> &OutsideVersion {
+		match self {
+			Self::Received { version, .. } | Self::Plain(version) => version,
+		}
+	}
+}
+
+type Notes = BTreeMap<String, Note>;
+
+pub(super) fn receiver_outputs(
+	row: &native::Row,
+	attempt: AttemptId,
+) -> Result<Option<Vec<OutsideVersion>>> {
+	let mut outputs = None;
+	for note in read_notes(row)?.into_values() {
+		if let Note::Received { producer, version } = note {
+			let versions = outputs.get_or_insert_with(Vec::new);
+			if producer == attempt {
+				versions.push(version);
+			}
+		}
+	}
+	Ok(outputs)
+}
 
 fn read_notes(row: &native::Row) -> Result<Notes> {
 	Ok(row
@@ -24,6 +60,7 @@ fn read_notes(row: &native::Row) -> Result<Notes> {
 
 /// Records `input` for the Run, once per `key`.
 pub(crate) async fn record(
+	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &Run,
 	key: &str,
@@ -32,9 +69,10 @@ pub(crate) async fn record(
 	input.validate()?;
 	let mut rows_query = Query::select();
 	rows_query
-		.columns(["id", "outside_versions"].map(Alias::new))
+		.columns(["id", "tenant", "outside_versions"].map(Alias::new))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 		.order_by(Alias::new("id"), Order::Asc);
 	let rows = crate::database::lock_order::query_all(
 		&mut *tx,
@@ -49,18 +87,26 @@ pub(crate) async fn record(
 	.await?;
 	let mut total = 0;
 	let mut current = None;
+	let mut prior = None;
 	for row in rows {
 		let notes = read_notes(&row)?;
 		total += notes.len();
+		for note in notes.values() {
+			if let Note::Received { producer, version } = note
+				&& version == input
+			{
+				prior = Some(*producer);
+			}
+		}
 		if row.try_get::<Uuid>("id")? == run.id {
 			if let Some(previous) = notes.get(key) {
-				return if previous == input {
+				return if previous.version() == input {
 					Ok(())
 				} else {
 					Err(Error::Conflict("Outside Version key reused".into()))
 				};
 			}
-			current = Some(notes);
+			current = Some((row.try_get::<String>("tenant")?, notes));
 		}
 	}
 	if total >= MAX_OUTSIDE_VERSIONS {
@@ -68,10 +114,30 @@ pub(crate) async fn record(
 			"A Task can record at most 64 Outside Versions".into(),
 		));
 	}
-	let mut notes = current.ok_or(Error::ForbiddenBecause(
+	let (tenant, mut notes) = current.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotVisible,
 	))?;
-	notes.insert(key.to_owned(), input.clone());
+	// Bind the note to its producing attempt in the same transaction.
+	// A receiver cannot author the lineage of a different Home.
+	let note = if run.is_local(store.deployment.as_str()) {
+		use crate::apps::workspaces::repositories::lineage::outputs;
+		outputs::record_in(
+			&mut *tx,
+			&tenant,
+			run.task_id,
+			Some(run.id),
+			&[outputs::Output::outside(input)],
+		)
+		.await?;
+		Note::Plain(input.clone())
+	} else {
+		Note::Received {
+			producer: prior
+				.unwrap_or_else(|| AttemptId::for_run(run.id, run.context.completion_attempt)),
+			version: input.clone(),
+		}
+	};
+	notes.insert(key.to_owned(), note);
 	let value = serde_json::to_value(notes)?;
 	crate::database::lock_order::execute_update_for_mode(
 		&mut *tx,
@@ -82,11 +148,31 @@ pub(crate) async fn record(
 		|update| {
 			update
 				.value_expr(Alias::new("outside_versions"), Expr::value(value))
+				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+				.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 				.and_where(Expr::col("id").eq(Expr::value(run.id)));
 		},
 	)
 	.await?;
 	Ok(())
+}
+
+pub(super) fn ordered_versions(row: &native::Row) -> Result<Vec<OutsideVersion>> {
+	let mut notes: Vec<_> = read_notes(row)?.into_iter().collect();
+	// Invocation keys begin with run ID, response epoch and call cursor.
+	notes.sort_by_key(|(key, _)| {
+		let mut parts = key.split(':').skip(1);
+		(
+			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
+			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
+		)
+	});
+	Ok(notes
+		.into_iter()
+		.map(|(_, note)| match note {
+			Note::Received { version, .. } | Note::Plain(version) => version,
+		})
+		.collect())
 }
 
 impl Store {
@@ -100,39 +186,32 @@ impl Store {
 	) -> Result<()> {
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
-				record(&mut **tx, run, key, input).await
+				record(self, &mut **tx, run, key, input).await
 			})
 			.await
 	}
 
 	pub(crate) async fn outside_versions(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
-		task: Uuid,
+		run: &Run,
 	) -> Result<Vec<OutsideVersion>> {
 		let rows = native::query(
 			&Query::select()
 				.column(Alias::new("outside_versions"))
 				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+				.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 				.order_by(Alias::new("created_at"), Order::Asc)
 				.order_by(Alias::new("id"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(self.pool.in_scope_with(outside, scope))
 		.await?;
 		let mut versions = Vec::new();
 		for row in rows {
-			let mut notes: Vec<_> = read_notes(&row)?.into_iter().collect();
-			// Invocation keys begin with run ID, response epoch and call cursor.
-			notes.sort_by_key(|(key, _)| {
-				let mut parts = key.split(':').skip(1);
-				(
-					parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-					parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-				)
-			});
-			versions.extend(notes.into_iter().map(|(_, version)| version));
+			versions.extend(ordered_versions(&row)?);
 		}
 		Ok(versions)
 	}
@@ -227,6 +306,7 @@ pub(crate) async fn stage_attachments(
 		});
 	}
 	let unchanged = super::task_pods::unchanged(
+		outside,
 		store,
 		tenant,
 		task,

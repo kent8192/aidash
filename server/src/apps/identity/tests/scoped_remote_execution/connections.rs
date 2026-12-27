@@ -5,6 +5,7 @@ use aidash_domain::{
 	agent_plugin::ConnectionCause,
 	oauth_connections::{ClientRef, ConnectionState, OAuthConnection},
 };
+use aidash_server::database::test_root;
 use aidash_server::tool::{PluginTool, Tool, ToolContext};
 use reinhardt::query::{ExprTrait, QueryStatementBuilder};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -116,13 +117,18 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 	};
 	let id = Uuid::now_v7();
 	let secret = service.store.connection_resource(id);
-	service.store.create_connection("acme", id).await.unwrap();
-	let payload = json!({"access_token":CANARY,"refresh_token":null,"expires_at":null,"scope":["read"],"redirect_uri":"https://aidash.example/callback"});
-	let version = service
-		.store
-		.add_version("acme", &secret, &payload.to_string().into())
+	test_root(async |outside| service.store.create_connection(outside, "acme", id).await)
 		.await
 		.unwrap();
+	let payload = json!({"access_token":CANARY,"refresh_token":null,"expires_at":null,"scope":["read"],"redirect_uri":"https://aidash.example/callback"});
+	let version = aidash_server::database::test_root(async |outside| {
+		service
+			.store
+			.add_version(outside, "acme", &secret, &payload.to_string().into())
+			.await
+	})
+	.await
+	.unwrap();
 	let now = chrono::Utc::now();
 	let row = OAuthConnection {
 		id,
@@ -367,12 +373,13 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	wrong["idempotency_key"] = json!("wrong-resource");
 	assert_eq!(peer(&p, "mcp.connection_call", wrong).await.0, 403);
 	// HTTP personal secrets also remain at Home; even control-shaped tool JSON is opaque.
-	let secret =
+	let secret = test_root(async |outside| {
 		p.a.store
 			.tenant_secrets
 			.as_ref()
 			.unwrap()
 			.put_owned(
+				outside,
 				"acme",
 				Some("alice"),
 				"personal-api",
@@ -384,7 +391,9 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 				"alice",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let http_tool = PluginTool {
 		entry: serde_json::from_value(http.clone()).unwrap(),
 		alias: "personal_http".into(),
@@ -530,11 +539,12 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	);
 	assert_eq!(mcp.all_calls().len(), before);
 	assert!(
-		!store
-			.versions("acme", &store.connection_resource(connection))
-			.await
-			.unwrap()
-			.is_empty()
+		!aidash_server::database::test_root(async |outside| store
+			.versions(outside, "acme", &store.connection_resource(connection))
+			.await)
+		.await
+		.unwrap()
+		.is_empty()
 	);
 	// Changing the source root to a service must bypass both personal lookup
 	// and existing replay, while preserving the executor's shared/anonymous option.

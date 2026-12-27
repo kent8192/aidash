@@ -332,7 +332,7 @@ impl RegistryManagement {
 						tenant: identity.tenant.clone(),
 						subject: identity.subject.clone(),
 					};
-					match plan_service.models(&owner).await {
+					match plan_service.models(outside, &owner).await {
 						Ok(models) => {
 							if let Some(reported) =
 								models.iter().find(|listed| listed.slug == model.model_id)
@@ -726,10 +726,10 @@ impl RegistryManagement {
 					}
 					// The remote servers of the Agent's own Agent Plugins whose secret may be the shared
 					// Tenant Secret; a personal-only one is checked against each person's row at dispatch.
-					if let Ok(bindings) = serde_json::from_value::<
-						aidash_domain::registry::bindings::AgentBindings,
-					>(agent.config.clone())
-					{
+					if let Ok(bindings) =
+						aidash_domain::registry::bindings::AgentBindings::from_stored(
+							agent.config.clone(),
+						) {
 						for plugin in &bindings.agent_plugins {
 							let Some(servers) = bindings.agent_plugin_settings.get(&plugin.name)
 							else {

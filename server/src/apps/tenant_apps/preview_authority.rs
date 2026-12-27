@@ -355,10 +355,14 @@ pub async fn handle_app(
 		}
 	}
 	let version_id = version.version_id;
+	let app_id = ctx.placement_spec.app_id.clone();
+	let version_str = version.version.clone();
 	let target = |upstream| AppProxyTarget {
 		preview_id: ctx.preview_id,
 		placement_id: ctx.placement_id,
 		app_version_id: version_id,
+		app_id: app_id.clone(),
+		version: version_str.clone(),
 		tenant: ctx.tenant.clone(),
 		session: ctx.session_id,
 		frame_ancestor: ctx.frame_ancestor.clone(),
@@ -430,6 +434,24 @@ pub async fn handle_app(
 		address,
 		viewer_token,
 	})))
+}
+
+/// Implements `aidash_application::preview::Authority::app_touch` by renewing
+/// `aidash.run/used-at` for a running, non-withdrawn App Pod (#1658).
+pub async fn touch_app(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	app_id: &str,
+	version: &str,
+) -> aidash_application::Result<()> {
+	let Some((package, always_on)) =
+		pod_runtime::load(outside, store, tenant, app_id, version).await?
+	else {
+		return Ok(());
+	};
+	pod_runtime::ensure(outside, store, &package, always_on).await?;
+	Ok(())
 }
 
 /// Implements `aidash_application::preview::Authority::app_events` for `/_aidash/events`,

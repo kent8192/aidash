@@ -30,15 +30,19 @@ async fn database_time(tx: &mut AtomicTransaction) -> Result<DateTime<Utc>> {
 impl Event {
 	/// Commit the retry deadline before publishing so concurrent publishers take
 	/// disjoint batches. PostgreSQL's clock controls leases across process hosts.
-	pub(crate) async fn claim_outbox(pool: &Pool) -> Result<Vec<Self>> {
-		pool.atomic(&OUTBOX, async |tx| {
-			let now = database_time(tx).await?;
+	pub(crate) async fn claim_outbox(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+	) -> Result<Vec<Self>> {
+		pool.atomic_with(outside, &OUTBOX, async |tx| {
+			// orm-query-exception: Claim with SKIP LOCKED and project the PostgreSQL transaction clock.
 			let mut query = Query::select();
 			query
 				.column(ColumnRef::Asterisk)
+				.expr_as(Expr::current_timestamp(), Alias::new("claimed_at"))
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("published_at").is_null())
-				.and_where(Expr::col("next_attempt_at").lte(Expr::value(now)))
+				.and_where(Expr::col("next_attempt_at").lte(Expr::current_timestamp()))
 				.order_by(Alias::new("next_attempt_at"), Order::Asc)
 				.order_by(Alias::new("sequence"), Order::Asc)
 				.limit(100);
@@ -53,6 +57,10 @@ impl Event {
 				None,
 			)
 			.await?;
+			let Some(first) = rows.first() else {
+				return Ok(Vec::new());
+			};
+			let now: DateTime<Utc> = first.try_get("claimed_at")?;
 			let mut events: Vec<Self> = rows
 				.into_iter()
 				.map(|row| {
@@ -62,15 +70,13 @@ impl Event {
 					.map_err(Into::into)
 				})
 				.collect::<crate::Result<_>>()?;
-			if !events.is_empty() {
-				let retry_at = now + Duration::seconds(30);
-				Self::objects()
-					.filter(Self::field_sequence().is_in(events.iter().map(|event| event.sequence)))
-					.update_fields_with_conn(tx, [(Self::field_next_attempt_at(), retry_at)])
-					.await?;
-				for event in &mut events {
-					event.next_attempt_at = retry_at;
-				}
+			let retry_at = now + Duration::seconds(30);
+			Self::objects()
+				.filter(Self::field_sequence().is_in(events.iter().map(|event| event.sequence)))
+				.update_fields_with_conn(tx, [(Self::field_next_attempt_at(), retry_at)])
+				.await?;
+			for event in &mut events {
+				event.next_attempt_at = retry_at;
 			}
 			Ok(events)
 		})
@@ -80,10 +86,11 @@ impl Event {
 	/// A delayed attempt must not overwrite the outcome of a newer claim.
 	pub(crate) async fn finish_publication(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
 		error: Option<String>,
 	) -> Result<bool> {
-		pool.atomic(&OUTBOX, async |tx| {
+		pool.atomic_with(outside, &OUTBOX, async |tx| {
 			let now = database_time(tx).await?;
 			let assignments: Vec<FieldAssignment> = match error {
 				None => vec![
@@ -110,9 +117,13 @@ impl Event {
 impl Inbox {
 	/// Native ORM creation has no insert-or-ignore result. Use the Query builder
 	/// for one atomic conflict-aware insert, preserving the affected-row count.
-	pub(crate) async fn receive(pool: &Pool, event: Uuid) -> Result<bool> {
+	pub(crate) async fn receive(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+		event: Uuid,
+	) -> Result<bool> {
 		// Received event ids are Deployment-wide.
-		pool.atomic(&TenancyScope::NoTenant, async |tx| {
+		pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 			let (sql, values) = Query::insert()
 				.into_table(Alias::new(Self::table_name()))
 				.columns([Alias::new("event_id")])

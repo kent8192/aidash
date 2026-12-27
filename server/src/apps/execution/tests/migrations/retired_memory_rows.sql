@@ -29,27 +29,119 @@ INSERT INTO semantic_points (id, tenant, entry_id, collection)
 SELECT gen_random_uuid(), 'acme', id, 'fixture' FROM semantic_entries;
 INSERT INTO registry (tenant, id, version, kind, metadata)
 VALUES
-    ('acme', 'model', '1.0.0', 'model', '{"id":"model","version":"1.0.0","kind":"model","config":{"provider":"openrouter","model_id":"anthropic/model","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}'),
+    ('acme', 'model', '1.0.0', 'model', '{"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Model"},"schema":{"type":"object"},"config":{"provider":"openrouter","model_id":"anthropic/model","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}'),
+    ('acme', 'custom-memory-provider', '1.0.0', 'memory', '{"id":"custom-memory-provider","version":"1.0.0","kind":"memory","name":{"en":"Legacy Memory"},"description":{"en":"Legacy"},"schema":{"type":"object"},"config":{"endpoint":"http://127.0.0.1:1/memory"}}'),
+    ('acme', 'native-conv-source', '1.0.0', 'memory', '{"id":"native-conv-source","version":"1.0.0","kind":"memory","name":{"en":"Conversation"},"description":{"en":"Native"},"schema":{"type":"object"},"config":{"schema_version":1,"source":{"adapter":"conversation_memory"}}}'),
+    ('acme', 'native-skill-source', '1.0.0', 'source', '{"id":"native-skill-source","version":"1.0.0","kind":"source","name":{"en":"Skills"},"description":{"en":"Skills"},"schema":{"type":"object"},"config":{"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}}'),
     ('acme', 'agent', '1.0.0', 'agent', '{
         "id": "agent", "version": "1.0.0", "kind": "agent",
+        "name": {"en": "Agent"}, "description": {"en": "Agent"}, "schema": {"type": "object"},
+        "binding_normalization": {"schema_version": 2, "registry_deployment": "aidash://fixture", "bindings": []},
         "config": {
             "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
-            "bindings": [{"kind": "tool", "target": {"registry_deployment": "aidash://fixture", "id": "aidash.memory_repl", "version": "1.0.0"}}],
+            "bindings": [
+                {"kind": "tool", "target": {"registry_deployment": "aidash://fixture", "id": "aidash.memory_repl", "version": "1.0.0"}},
+                {"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "custom-memory-provider", "version": "1.0.0"}},
+                {"kind": "source", "target": {"registry_deployment": "aidash://fixture", "id": "native-skill-source", "version": "1.0.0"}}
+            ],
             "remove_default": ["memory_reflect", "task_create", "memory_recall", "memory_mutate"]
         }
     }'),
-    ('acme', 'mkt-agent', '1.0.0', 'agent', '{
-        "id": "mkt-agent", "version": "1.0.0", "kind": "agent", "installation": {"contract": "1"},
+    ('acme', 'agent-auto-ctx', '1.0.0', 'agent', '{
+        "id": "agent-auto-ctx", "version": "1.0.0", "kind": "agent",
+        "name": {"en": "Auto"}, "description": {"en": "Auto"}, "schema": {"type": "object"},
         "config": {
             "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
-            "bindings": [], "remove_default": ["memory_mutate"]
+            "bindings": [
+                {"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "custom-memory-provider", "version": "1.0.0"}},
+                {"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "native-conv-source", "version": "1.0.0"}}
+            ],
+            "remove_default": []
+        }
+    }'),
+    ('acme', 'mkt-agent', '1.0.0', 'agent', '{
+        "id": "mkt-agent", "version": "1.0.0", "kind": "agent",
+        "name": {"en": "Marketplace Agent"}, "description": {"en": "Marketplace"}, "schema": {"type": "object"},
+        "installation": {"contract": 1, "tenant": "acme", "installation": "mkt-1", "revision": 1},
+        "config": {
+            "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
+            "bindings": [
+                {"kind": "memory", "target": {"registry_deployment": "aidash://fixture", "id": "custom-memory-provider", "version": "1.0.0"}}
+            ],
+            "remove_default": ["memory_mutate"]
         }
     }'),
     ('acme', 'aidash.conductor', '0.1.0', 'agent', '{
         "id": "aidash.conductor", "version": "0.1.0", "kind": "agent",
+        "name": {"en": "Conductor"}, "description": {"en": "Conductor"}, "schema": {"type": "object"},
         "config": {
             "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
             "bindings": [], "remove_default": ["memory_recall", "task_create", "memory_mutate"]
         }
     }');
+INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, context, pending, causes, created_at, updated_at)
+VALUES (
+    '00000000-0000-0000-0000-000000000101'::uuid,
+    'acme',
+    '00000000-0000-0000-0000-000000000102'::uuid,
+    '00000000-0000-0000-0000-000000000103'::uuid,
+    'node-a',
+    'aidash://fixture/node-a',
+    'agent',
+    '1.0.0',
+    'COMPLETED',
+    'ACTIVE',
+    '[]'::jsonb,
+    '{}'::jsonb,
+    '{}'::jsonb,
+    now(),
+    now()
+);
+INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id)
+VALUES (
+    '00000000-0000-0000-0000-000000000101'::uuid,
+    'acme',
+    '00000000-0000-0000-0000-000000000104'::uuid,
+    'thread',
+    '00000000-0000-0000-0000-000000000104'::uuid
+);
+INSERT INTO memory_sources (id, tenant, source_kind, source_key, source_revision, scope_kind, status, do_not_relearn, fence_epoch, metadata)
+VALUES
+    ('00000000-0000-0000-0000-000000000201'::uuid, 'acme', 'run', 'legacy-restricted-ep', 1, 'personal', 'complete', false, 0, '{
+        "origin": {
+            "origin_case_id": "00000000-0000-0000-0000-000000000109",
+            "origin_run_id": "00000000-0000-0000-0000-000000000101",
+            "third_party_restricted": true,
+            "scope": {"personal": {"subject": "alice"}}
+        },
+        "third_party_restricted": true,
+        "thread_id": "00000000-0000-0000-0000-000000000105"
+    }'::jsonb),
+    ('00000000-0000-0000-0000-000000000202'::uuid, 'acme', 'run', 'legacy-open-ep', 1, 'personal', 'complete', false, 0, '{
+        "origin": {
+            "origin_case_id": "00000000-0000-0000-0000-000000000109",
+            "origin_run_id": null,
+            "third_party_restricted": false,
+            "scope": {"personal": {"subject": "alice"}}
+        },
+        "third_party_restricted": false,
+        "thread_id": "00000000-0000-0000-0000-000000000105"
+    }'::jsonb),
+    ('00000000-0000-0000-0000-000000000203'::uuid, 'acme', 'memory_edit', 'legacy-edit', 1, 'personal', 'complete', false, 0, '{
+        "run_id": "00000000-0000-0000-0000-000000000101",
+        "thread_id": "00000000-0000-0000-0000-000000000105",
+        "owner_subject": "alice",
+        "publishable": false,
+        "read_threads": ["00000000-0000-0000-0000-000000000106"]
+    }'::jsonb),
+    ('00000000-0000-0000-0000-000000000204'::uuid, 'acme', 'run', 'legacy-missing-run-ep', 1, 'personal', 'complete', false, 0, '{
+        "origin": {
+            "origin_case_id": "00000000-0000-0000-0000-000000000109",
+            "origin_run_id": "00000000-0000-0000-0000-000000000999",
+            "third_party_restricted": true,
+            "scope": {"personal": {"subject": "alice"}}
+        },
+        "third_party_restricted": true,
+        "thread_id": "00000000-0000-0000-0000-000000000105"
+    }'::jsonb);
 SET session_replication_role = origin;

@@ -149,6 +149,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 			reset_at: Some("unknown".into()),
 			reason: "limit".into(),
 			metered_fallback_forbidden: true,
+			generation: 1,
 		}),
 	);
 	q.resume_after_outage();
@@ -223,11 +224,13 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 	item.awaiting_correction = false;
 	assert_eq!(activity(&q, &item, None), Runnable);
 	item.judgment_hold = true;
+	item.judgment_hold_cause = Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily);
 	assert_eq!(
 		activity(&q, &item, None),
 		Suspended(Wait::JudgmentHold {
+			cause: Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily),
 			judge_until: None,
-			generation: 0
+			generation: 0,
 		})
 	);
 	use QueueItemStatus::*;
@@ -253,6 +256,7 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 		(
 			JudgmentHold,
 			Wait::JudgmentHold {
+				cause: None,
 				judge_until: Some(NOW),
 				generation: 7,
 			},

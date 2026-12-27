@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  foldVerification,
   bytesFromGiB,
   isScratchUnavailable,
   millisFromCores,
@@ -401,6 +402,12 @@ function Edit({
   const fixField =
     health?.asked === "manager" ? fields[health.cause ?? ""] : undefined;
   const [settings, setSettings] = useState(space.settings);
+  const [command, setCommand] = useState(
+    settings.fold_verification?.command ?? "",
+  );
+  const [criteria, setCriteria] = useState(
+    settings.fold_verification?.integration_criteria ?? "",
+  );
   const [revision, setRevision] = useState(space.revision);
   const [hosts, setHosts] = useState(
     settings.allowed_hosts.kind === "hosts"
@@ -629,6 +636,37 @@ function Edit({
       {!limits.ceilings.docker_allowed && (
         <Hint>{t("scratchDockerUnavailable")}</Hint>
       )}
+      <label>
+        <input
+          type="checkbox"
+          checked={settings.completion_review ?? false}
+          onChange={(e) => change("completion_review", e.target.checked)}
+        />{" "}
+        {t("reviewDefault")}
+      </label>
+      <Hint>{t("reviewExplanation")}</Hint>
+      {!space.is_default && (
+        <fieldset className="grid gap-2">
+          <legend className="font-medium">{t("foldVerification")}</legend>
+          <Hint>{t("foldExplanation")}</Hint>
+          <Field label={t("foldCommand")}>
+            <Textarea
+              rows={2}
+              maxLength={2000}
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+            />
+          </Field>
+          <Field label={t("foldCriteria")}>
+            <Textarea
+              rows={3}
+              maxLength={4000}
+              value={criteria}
+              onChange={(e) => setCriteria(e.target.value)}
+            />
+          </Field>
+        </fieldset>
+      )}
       <Button
         disabled={saving}
         onClick={() =>
@@ -637,6 +675,11 @@ function Edit({
               revision,
               settings: {
                 ...settings,
+                fold_verification: foldVerification(
+                  space.is_default,
+                  command,
+                  criteria,
+                ),
                 docker_enabled:
                   settings.docker_enabled && limits.ceilings.docker_allowed,
                 allowed_hosts:

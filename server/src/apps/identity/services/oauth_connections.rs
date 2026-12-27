@@ -137,7 +137,10 @@ impl Connections {
 	) -> Result<Disconnection> {
 		let owner = self.personal_owner(outside, &actor, &tenant).await?;
 		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
-		let result = service.disconnect(&owner, id).await.map_err(Error::from);
+		let result = service
+			.disconnect(outside, &owner, id)
+			.await
+			.map_err(Error::from);
 		authority.record_refusal(outside, result).await
 	}
 	async fn authorize(
@@ -215,7 +218,7 @@ impl Connections {
 			),
 		)?;
 		let result = service
-			.force_disconnect(&Owner { tenant, subject }, id)
+			.force_disconnect(outside, &Owner { tenant, subject }, id)
 			.await
 			.map_err(Error::from);
 		authority.record_refusal(outside, result).await
@@ -250,7 +253,10 @@ impl Connections {
 		let canonical = aidash_domain::oauth_connections::canonical_resource(&resource)?;
 		let service = self.service()?;
 		let probe = service.probe(&resource).await?;
-		let scope_ceiling = service.policy.scope_ceiling(&tenant, &canonical).await?;
+		let scope_ceiling = service
+			.policy
+			.scope_ceiling(outside, &tenant, &canonical)
+			.await?;
 		Ok(Probe {
 			oauth: probe.oauth,
 			scopes_supported: probe.scopes_supported,
@@ -273,7 +279,7 @@ impl Connections {
 		let config = oidc::required_config(f)?;
 		self.personal_owner(outside, &actor, &tenant).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != origin.session()?.id {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
@@ -314,6 +320,7 @@ impl Connections {
 			}
 			service
 				.begin_configured(
+					outside,
 					&owner,
 					&issuer,
 					input.scratch_space,
@@ -331,6 +338,7 @@ impl Connections {
 			}
 			service
 				.begin(
+					outside,
 					&owner,
 					&input.resource,
 					&input.scopes,
@@ -368,7 +376,7 @@ impl Connections {
 					),
 			)
 			.finish()
-			.reserve(&f.store.control_pool)
+			.reserve(outside, &f.store.control_pool)
 			.await?;
 		let mut response = Response::ok().with_json(&Started {
 			authorization_url: request.authorization_url,
@@ -398,13 +406,14 @@ impl Connections {
 			.state
 			.filter(|s| !s.is_empty() && s.len() <= 512)
 			.ok_or(Error::Unauthorized)?;
-		let pending = OAuthAuthorization::consume(&f.store.control_pool, digest(&state)).await?;
+		let pending =
+			OAuthAuthorization::consume(outside, &f.store.control_pool, digest(&state)).await?;
 		if pending.browser_hash != digest(browser)
 			|| pending.redirect_uri != format!("{}/auth/connections/callback", config.public_origin)
 		{
 			return Err(Error::Unauthorized);
 		}
-		let session = oidc::browser_session_from_headers(f, &headers).await?;
+		let session = oidc::browser_session_from_headers(outside, f, &headers).await?;
 		if session.id != pending.session_id {
 			return Err(Error::Unauthorized);
 		}
@@ -413,7 +422,7 @@ impl Connections {
 			"x-aidash-context",
 			pending.context.parse().map_err(|_| Error::Unauthorized)?,
 		);
-		let (actor, origin) = oidc::actor_from_headers(f, &scoped, &Method::GET).await?;
+		let (actor, origin) = oidc::actor_from_headers(outside, f, &scoped, &Method::GET).await?;
 		let current = owner(&actor, Some(&origin), &pending.tenant)?;
 		self.personal_owner(outside, &actor, &pending.tenant)
 			.await?;
@@ -424,6 +433,7 @@ impl Connections {
 		let (service, authority) = self.authorized_service(&actor, still_a_person())?;
 		let completed = service
 			.complete(
+				outside,
 				pending.pending(),
 				query.code.as_deref(),
 				query.error.as_deref(),
@@ -486,6 +496,7 @@ fn popup_response(origin: &str, return_to: &str, outcome: Outcome) -> Result<Res
 }
 /// Retires grants only after the subject has no enabled Mapping left.
 pub(crate) async fn retire_unmapped(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	subject: &str,
@@ -499,7 +510,7 @@ pub(crate) async fn retire_unmapped(
 	let mapped = f
 		.store
 		.control_pool
-		.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			Ok(DashboardMapping::objects()
 				.filter(DashboardMapping::field_tenant().eq(tenant))
 				.filter(DashboardMapping::field_subject().eq(subject))
@@ -510,7 +521,7 @@ pub(crate) async fn retire_unmapped(
 		})
 		.await?;
 	if mapped == 0 {
-		service.retire_subject(tenant, subject).await?;
+		service.retire_subject(outside, tenant, subject).await?;
 	}
 	Ok(())
 }

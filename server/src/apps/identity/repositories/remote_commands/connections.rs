@@ -1,6 +1,7 @@
 //! Home-owned personal calls resolve only destinations pinned by the verified remote grant.
 use aidash_application::{
 	Error, Result,
+	authorization::commands::effects::ConnectionWork,
 	oauth_connections::Owner,
 	ports::tools::{ListFailure, PluginServer, PluginSessions, ToolTransport},
 	tenant_secrets::{CallSecret, SecretCall, endpoint_destination},
@@ -280,6 +281,7 @@ pub(super) fn unowned(
 	)
 }
 async fn auth(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	call: &ConnectionCall,
@@ -295,6 +297,7 @@ async fn auth(
 	} = target
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			resource,
@@ -319,6 +322,7 @@ async fn auth(
 			.any(|c| c.resource == call.resource && c.state == ConnectionState::Active)
 	{
 		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			outside,
 			store,
 			owner,
 			&call.resource,
@@ -454,37 +458,63 @@ fn remote_refused(replay_safe: bool) -> Value {
 	)
 }
 
-pub(super) async fn execute(
+/// Re-checks live grant, Run, target, and owner authority before starting a
+/// journal marker and again immediately before physical HTTP/MCP dispatch,
+/// without holding a database transaction across external I/O.
+#[async_trait::async_trait]
+pub(crate) trait DispatchFence: Send + Sync {
+	async fn recheck(&self, outside: &mut aidash_application::OutsideTx) -> Result<()>;
+}
+
+pub(crate) async fn execute(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	snapshot: &BindingSnapshot,
 	grant: Uuid,
 	admission: Uuid,
-	owner: &Owner,
-	call: &ConnectionCall,
-	list: bool,
+	work: &ConnectionWork,
+	fence: &dyn DispatchFence,
 ) -> Result<Value> {
+	let ConnectionWork { owner, call, list } = work;
+	let list = *list;
 	let target = target(snapshot, call, list)?;
 	// Listing changes nothing.
 	let replay_safe = list || target.replay_safe();
+	// Refuse withdrawal before writing a started journal marker.
+	fence.recheck(outside).await?;
 	let journal = if list {
 		None
 	} else {
-		match journal::start(store, owner, grant, admission, call).await? {
+		match journal::start(outside, store, owner, grant, admission, call).await? {
 			journal::Start::Replay(result) => {
 				return Ok(json!({"outcome":"result","result":result}));
 			}
 			journal::Start::Send(id) => Some(id),
 		}
 	};
-	let result = async {
-		let Some(auth) = auth(store, owner, call, &target, admission).await? else {
+	let prepared = async {
+		let Some(auth) = auth(outside, store, owner, call, &target, admission).await? else {
 			return Ok(None);
 		};
 		if let Some(id) = journal {
-			journal::authentication(store, owner, id, &auth).await?;
+			journal::authentication(outside, store, owner, id, &auth).await?;
 		}
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| match target {
+		Ok(Some(auth))
+	}
+	.await;
+	let result = match prepared {
+		Ok(None) => Ok(None),
+		Err(error) => Err(error),
+		Ok(Some(auth)) => {
+			// Recheck again after credential resolution so withdrawal winning
+			// before physical dispatch abandons the unstarted marker and sends nothing.
+			if let Err(error) = fence.recheck(outside).await {
+				if let Some(id) = journal {
+					journal::abandon(outside, store, owner, id).await?;
+				}
+				return Err(error);
+			}
+			match target {
 				Target::Registry {
 					config,
 					preinstalled,
@@ -551,17 +581,15 @@ pub(super) async fn execute(
 					sessions.close(outside, session).await;
 					result
 				}
-			},
-		))
-		.await
-		.map(Some)
-	}
-	.await;
+			}
+			.map(Some)
+		}
+	};
 	let (value, failed) = match result {
 		Ok(Some(value)) => (value, false),
 		Ok(None) => {
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Ok(json!({"outcome":"not_personal"}));
 		}
@@ -572,7 +600,7 @@ pub(super) async fn execute(
 			) =>
 		{
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			let receipt = json!({"error":"connection_required","resource":call.resource,"hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
 			let refusal = OutsideRefusal::OauthConnectionUnusable {
@@ -582,7 +610,7 @@ pub(super) async fn execute(
 		}
 		Err(Error::Connection(cause)) => {
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Ok(json!({"outcome":"connection","cause":cause}));
 		}
@@ -590,14 +618,14 @@ pub(super) async fn execute(
 			if error.is::<aidash_application::ports::tools::McpSessionMemoryShort>() =>
 		{
 			if let Some(id) = journal {
-				journal::abandon(store, owner, id).await?;
+				journal::abandon(outside, store, owner, id).await?;
 			}
 			return Err(Error::Port(error));
 		}
 		Err(error) => (error_value(&error, &call.resource, replay_safe), true),
 	};
 	if let Some(id) = journal {
-		journal::finish(store, owner, id, &value, failed).await?;
+		journal::finish(outside, store, owner, id, &value, failed).await?;
 	}
 	Ok(if list && !failed {
 		json!({"outcome":"tools","tools":value})

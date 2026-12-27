@@ -159,6 +159,9 @@ fn output_is_bounded_at_a_utf8_boundary_and_requires_a_frozen_kernel() {
 	assert_eq!(refusal["reason"], "journal_cell_failed");
 	assert_eq!(refusal["error"], "bad expression");
 	assert_eq!(refusal["stdout"], "partial");
+	let mut plain = failed;
+	plain["error"] = json!("bad expression");
+	assert_eq!(output(&plain, 100).unwrap(), result);
 }
 
 struct Refuses(ExecutionPodErrorCode);

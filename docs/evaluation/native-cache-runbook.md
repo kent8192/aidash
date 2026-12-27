@@ -88,7 +88,7 @@ when requested. Each output path must be new.
 ```sh
 cargo build --locked -p aidash-server --bin manage --bin aidash
 python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --task native-multi-call-results \
+  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --task native-multi-call-results \
   --comparison projection --arm native --native-cache-candidate \
   --parallel 1 --skip-memory --output private/cache-candidate.json
 python3 scripts/evaluate-fixed-tasks.py validate private/cache-candidate.json
@@ -146,7 +146,7 @@ sed 's/^fixture_agent = "constraint-tracker"$/fixture_agent = "journal-constrain
   tests/evaluation/corpus-context-recovery.toml >"$trial/journal.toml"
 shasum -a 256 "$trial/journal.toml"
 python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --native-cache-candidate \
+  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --native-cache-candidate \
   --corpus "$trial/journal.toml" --comparison projection --arm native \
   --task correction-mid-page --task relevance-visible-in-input \
   --task side-effect-ledger --task long-cache-ledger \
@@ -172,6 +172,16 @@ then use an authorized Native deployment with enforceable cost limits.
 The historical fixed-task live command assumes per-Agent caps removed in
 ADR 0141. Do not bypass that guard or use its reservations as a hard cap.
 Retain a separate copy of the printed digest before collecting observations.
+
+For the pilot/3 OCR comparison, freeze an `ocr_roles` map in the plan using
+the exact Agent IDs from the Run inventory, for example
+`{"reader":"ocr","conductor":"orchestration"}`. Unmapped Agents and
+unowned calls stay in `unknown`. Inspect `ocr_by_role` by input size and
+actual route for the pooled gaps to 95% hits and 99.99% previous-input
+reuse. Use `cache_breakdown` for purpose and recorded `image_compaction`.
+Missing eligibility counts distinguish absent diagnostics, unknown eligible
+token counts and unknown read attribution. Keep independent delivery quality
+at the Task level. Freeze image-cap experiments separately.
 
 ```sh
 python3 scripts/native_cache_evaluation.py freeze private/plan.json private/frozen.json

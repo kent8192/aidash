@@ -3,11 +3,14 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	TaskStatus,
 	approval_rules::ApprovalMode,
-	duties::{Definition, Duty, Halt, Tick, TickStatus},
+	duties::{Definition, Duty, Halt, Tick, TickStatus, events::EventOutcome},
 	registry::EntityRef,
 };
 use chrono::{DateTime, Utc};
-use reinhardt::db::{backends::TransactionExecutor, orm::Model};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Filter as OrmFilter, FilterOperator, FilterValue, Model, OuterRef},
+};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
@@ -15,7 +18,7 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::apps::workspaces::models::{DutyRecord, DutyTickRecord};
+use crate::apps::workspaces::models::{DutyEventRecord, DutyRecord, DutyTickRecord};
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
@@ -43,6 +46,7 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 		definition: Definition {
 			playbook: row.playbook.map(|value| value.0),
 			scratch_space_id: row.scratch_space_id,
+			completion_review: row.completion_review,
 			task_model: row.task_model.map(|value| value.0),
 			title: row.title,
 			mission: row.mission,
@@ -109,6 +113,7 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 	row.playbook = definition.playbook.clone().map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
 	row.scratch_space_id = definition.scratch_space_id;
+	row.completion_review = definition.completion_review;
 	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
 	row.agent_version = definition.agent.as_ref().map(|agent| agent.version.clone());
 	row.conductor = definition.conductor;
@@ -219,6 +224,7 @@ pub(crate) async fn insert(
 		.task_model(None)
 		.playbook(None)
 		.scratch_space_id(None)
+		.completion_review(None)
 		.trigger(None)
 		.approval_mode(None)
 		.max_lateness_seconds(0)
@@ -438,12 +444,12 @@ async fn record(
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_owned();
-		crate::database::lock_order::queries::query_optional_model::<DutyRecord>(
+		// A Conductor's wait on a Duty holds its Tasks already.
+		crate::database::lock_order::late::query_optional_model::<DutyRecord>(
 			tx,
 			crate::database::lock_order::LockResource::Duties,
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::Update,
-			None,
 			query,
 		)
 		.await
@@ -861,19 +867,57 @@ pub(crate) async fn ticks(
 	duty: Uuid,
 	limit: u32,
 ) -> Result<Vec<Tick>> {
-	ticks_page(tx, tenant, duty, 0, limit as usize).await
+	ticks_page(tx, tenant, duty, TickHistory::All, 0, limit as usize).await
+}
+
+pub(crate) enum TickHistory {
+	All,
+	/// The caller includes event starts separately in the same history.
+	Standalone,
 }
 
 pub(crate) async fn ticks_page(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	history: TickHistory,
 	offset: usize,
 	limit: usize,
 ) -> Result<Vec<Tick>> {
-	DutyTickRecord::objects()
+	let mut ticks = DutyTickRecord::objects()
 		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTickRecord::field_duty_id().eq(duty))
+		.filter(DutyTickRecord::field_duty_id().eq(duty));
+	if matches!(history, TickHistory::Standalone) {
+		// Direct and Router starts write a tick for Task settlement. Its event
+		// can fall on another page. A delivery to an existing Task, however,
+		// must leave the original firing visible. NULL Task IDs never match.
+		let task = OuterRef::new(format!(
+			"{}.{}",
+			DutyTickRecord::table_name(),
+			DutyTickRecord::field_task_id().name()
+		));
+		ticks = ticks
+			.filter_not_exists::<DutyEventRecord, _>(|events| {
+				events
+					.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+					.filter(DutyEventRecord::field_duty_id().eq(duty))
+					// Settlement changes a start to Failed but retains its Task.
+					// Deliveries target an existing Run and never own its tick.
+					.filter(DutyEventRecord::field_run_id().is_null())
+					.filter(DutyEventRecord::field_outcome().is_in([
+						EventOutcome::Started.as_str(),
+						EventOutcome::Failed.as_str(),
+					]))
+					.filter(OrmFilter::new(
+						DutyEventRecord::field_task_id().name(),
+						FilterOperator::Eq,
+						FilterValue::OuterRef(task),
+					))
+					.values(&["id"])
+			})
+			.map_err(framework)?;
+	}
+	ticks
 		.order_by(&["-scheduled_at", "-recorded_at", "-id"])
 		.offset(offset)
 		.limit(limit)
@@ -986,7 +1030,11 @@ pub(crate) struct Ended {
 }
 
 /// Started ticks whose Tasks have ended, across Tenants.
-pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
+pub(crate) async fn ended(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	limit: u64,
+) -> Result<Vec<Ended>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<TickTask> = native::query_as(
 		&tick_tasks()
@@ -999,7 +1047,7 @@ pub(crate) async fn ended(pool: &Pool, limit: u64) -> Result<Vec<Ended>> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&TICK_TASK)
-	.fetch_all(pool.in_scope(&scope))
+	.fetch_all(pool.in_scope_with(outside, &scope))
 	.await?;
 	Ok(rows
 		.into_iter()
@@ -1063,6 +1111,7 @@ pub(crate) async fn settle_tick(
 /// id)` a previous page ended at. Each is claimed again, with `SKIP LOCKED`,
 /// in its Requester's own transaction.
 pub(crate) async fn due(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	now: DateTime<Utc>,
 	after: Option<(DateTime<Utc>, Uuid)>,
@@ -1071,7 +1120,7 @@ pub(crate) async fn due(
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
 	let rows: Vec<(String, Uuid, DateTime<Utc>)> = native::query_as(&due_query(now, after, limit))
 		.columns(&["tenant", "id", "next_fire_at"])
-		.fetch_all(pool.in_scope(&scope))
+		.fetch_all(pool.in_scope_with(outside, &scope))
 		.await?;
 	Ok(rows)
 }

@@ -1,4 +1,4 @@
-//! Script tools (#1657, ADR 0249): what a call in a Task Pod
+//! Script tools (#1657, ADR 0266): what a call in a Task Pod
 //! (`execution_pod/script.rs`) and an isolated example test (`example`) share.
 //!
 //! The Runner checks each dependency file, hands the script to

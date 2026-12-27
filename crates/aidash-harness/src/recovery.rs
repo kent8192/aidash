@@ -129,16 +129,25 @@ fn stage(run: &Run) -> String {
 /// Returns whether a generic worker-retry metric should be incremented.
 /// Every write is fenced by the original worker token in the repository.
 pub async fn recover(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionRecoveryStore,
 	token: Uuid,
 	failure: impl Into<StepFailure>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let StepFailure { failure, boundary } = failure.into();
-	let Some(mut current) = store.leased_run(token).await? else {
+	let Some(mut current) = store.leased_run(outside, token).await? else {
 		return Ok(false);
 	};
-	if current.control == RunControl::Cancelled {
+	// Cancellation stops new work. A transient publication failure after
+	// the completion fence must retry only that saved delivery.
+	let retry_completion = current.context.final_completion.is_some()
+		&& current.state.tool().is_ok_and(|tool| tool.finalizing)
+		&& matches!(
+			failure,
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::Deferred
+		);
+	if current.control == RunControl::Cancelled && !retry_completion {
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).
@@ -156,6 +165,22 @@ pub async fn recover(
 			)
 			.await?;
 		}
+		return Ok(false);
+	}
+	// A saved outcome must not re-enter generic step or inference recovery.
+	// Authority still has its own pause, preserving the underlying wait.
+	let failure = match failure {
+		ExecutionFailure::Semantic(SemanticFailure::Authority)
+			if current.state.failure_delivery() =>
+		{
+			ExecutionFailure::Authority(aidash_application::recovery::AuthorityFailure::Denied(
+				None,
+			))
+		}
+		other => other,
+	};
+	if current.state.failure_delivery() && !matches!(failure, ExecutionFailure::Authority(_)) {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
 		return Ok(false);
 	}
 	let attempts = current
@@ -482,31 +507,36 @@ pub async fn recover(
 		store
 			.save(&current, token, transition.effects.event_kind)
 			.await?;
-	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
-		let outage_retries_exhausted = track_outage_exhausted(&mut current, service, now);
-		if attempts <= OUTAGE_RETRIES && !outage_retries_exhausted {
-			apply_and_save(
-				store,
-				&mut current,
-				token,
-				StepObservation::RetryScheduled {
-					retry_kind: RetryKind::Generic,
-					count: attempts,
-					at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
-					waits: 0,
-					wait_kind: WaitKind::Service,
-					detail: failure.message(),
-					transient: Some(TransientError::Service),
-					semantic_reason: None,
-					decider_retry: None,
-					node_retry: None,
-					track_outage_service: None,
-				},
-				now,
-			)
-			.await?;
-			return Ok(true);
+	} else if match &failure {
+		ExecutionFailure::ServiceOutage(service) => {
+			// Keep tracking the outage even after the retry limit.
+			!track_outage_exhausted(&mut current, service, now) && attempts <= OUTAGE_RETRIES
 		}
+		ExecutionFailure::OperatorNeeded(_) => attempts <= OUTAGE_RETRIES,
+		_ => false,
+	} {
+		apply_and_save(
+			store,
+			&mut current,
+			token,
+			StepObservation::RetryScheduled {
+				retry_kind: RetryKind::Generic,
+				count: attempts,
+				at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+				waits: 0,
+				wait_kind: WaitKind::Service,
+				detail: failure.message(),
+				transient: Some(TransientError::Service),
+				semantic_reason: None,
+				decider_retry: None,
+				node_retry: None,
+				track_outage_service: None,
+			},
+			now,
+		)
+		.await?;
+		return Ok(true);
+	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
 		if !wait_outage(
 			store,
 			&mut current,
@@ -540,29 +570,6 @@ pub async fn recover(
 		}
 	} else if let ExecutionFailure::OperatorNeeded(ref refusal) = failure {
 		// Only a person can end this: the bounded retries, then a pause.
-		if attempts <= OUTAGE_RETRIES {
-			apply_and_save(
-				store,
-				&mut current,
-				token,
-				StepObservation::RetryScheduled {
-					retry_kind: RetryKind::Generic,
-					count: attempts,
-					at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
-					waits: 0,
-					wait_kind: WaitKind::Service,
-					detail: failure.message(),
-					transient: Some(TransientError::Service),
-					semantic_reason: None,
-					decider_retry: None,
-					node_retry: None,
-					track_outage_service: None,
-				},
-				now,
-			)
-			.await?;
-			return Ok(true);
-		}
 		store
 			.pause(
 				&current,
@@ -787,9 +794,16 @@ pub async fn recover(
 			now,
 		)
 		.await?;
+		if matches!(failure, ExecutionFailure::DatabaseUnavailable) {
+			tracing::debug!(
+				run = %current.id,
+				waits,
+				retry_count = attempts - 1,
+				retry_at = %(now + delay),
+				"worker database wait saved without spending a retry"
+			);
+		}
 		return Ok(true);
-	} else if current.state.failure_delivery() {
-		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
 	} else if failure.retryable() && attempts <= 5 {
 		let backoff = chrono::Duration::seconds(2_i64.pow(attempts));
 		let stated = match &failure {
@@ -821,9 +835,11 @@ pub async fn recover(
 		return Ok(true);
 	} else if !matches!(
 		failure,
-		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
+		ExecutionFailure::ProjectionRetired(_)
+			| ExecutionFailure::ExposureRetired(_)
+			| ExecutionFailure::TaskPodCapacityExhausted(_)
 	) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
-		&& let Some(policy) = store.connection_wait_policy(&current).await?
+		&& let Some(policy) = store.connection_wait_policy(outside, &current).await?
 	{
 		let key = format!(
 			"{}:failure:connection:{}",
@@ -831,7 +847,7 @@ pub async fn recover(
 			aidash_domain::registry::rules::digest(&serde_json::json!(need.resource))
 		);
 		let request = store
-			.connection_request(&current, &need.prompt_for(&current), &key)
+			.connection_request(outside, &current, &need.prompt_for(&current), &key)
 			.await?;
 		let deadline = policy.deadline(request.created_at, 0);
 		apply_and_save(
@@ -867,17 +883,13 @@ async fn retry_failure_delivery(
 	failure: &ExecutionFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	apply_and_save(
-		store,
-		run,
-		token,
-		StepObservation::FailureDeliveryRetried {
-			wake_at: now + chrono::Duration::seconds(5),
-			error: failure.message(),
-		},
+	let transition = machine::next(
+		RunSlot::from_run(run),
+		RunEvent::FinishFailureDelivery(Err(failure.delivery_failure())),
 		now,
-	)
-	.await
+	)?;
+	transition.slot.apply_to_run(run);
+	store.save(run, token, transition.effects.event_kind).await
 }
 
 async fn enter_failure_delivery(
@@ -947,6 +959,7 @@ pub(crate) enum OutageResume {
 /// Resume a Run whose turn has come. A Run woken before its turn stays parked, and
 /// its row changes only when the saved wake no longer holds.
 pub(crate) async fn resume_outage_wait(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &mut Run,
 	token: Uuid,
@@ -967,7 +980,7 @@ pub(crate) async fn resume_outage_wait(
 		return Err(Error::Invalid("expected Outage wait state".into()));
 	};
 	let turn = match outage_id.as_deref() {
-		Some(id) => store.outage_turn(run.id, id, now).await?,
+		Some(id) => store.outage_turn(outside, run.id, id, now).await?,
 		None => OutageTurn::Now,
 	};
 	let deadline = *started_at + OUTAGE_BOUND;

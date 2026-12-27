@@ -40,6 +40,41 @@ const POLL: Duration = Duration::from_millis(250);
 const HISTORY_DEFAULT: u64 = 50;
 const HISTORY_MAX: u64 = 200;
 
+/// Whether `thread` is a Subnode Thread, whose admission admits only its declared
+/// Topology members (never `aidash.script-runner` or script-called Agents).
+pub(crate) async fn is_subnode_thread(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+) -> Result<bool> {
+	use crate::apps::execution::models::subnodes::SubnodeRecord;
+	let rows = SubnodeRecord::objects()
+		.filter(SubnodeRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(SubnodeRecord::field_thread_id().eq(thread))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(!rows.is_empty())
+}
+
+/// The Scratch Space a Thread is bound to, so a child Thread opened outside a
+/// Subnode inherits the caller's Space.
+pub(crate) async fn thread_scratch_space(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+) -> Result<Option<Uuid>> {
+	use crate::apps::workspaces::models::Thread as ThreadRecord;
+	Ok(ThreadRecord::objects()
+		.filter(ThreadRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(ThreadRecord::field_id().eq(thread))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.map(|row| row.scratch_space_id))
+}
+
 /// The Built-in agent that runs a call made outside an Agent's own Run.
 pub(crate) fn script_runner() -> EntityRef {
 	EntityRef {
@@ -280,14 +315,28 @@ pub(crate) async fn start(
 		require_approved(f, access, run, &record, &config, input).await?;
 	}
 	let title = format!("Script tool {}@{}", tool.id, tool.version);
+	let in_subnode = match &calling_run {
+		Some(run) => is_subnode_thread(&mut **access.tx, &tenant, run.thread_id).await?,
+		None => false,
+	};
+	let inherited_scratch = match &calling_run {
+		Some(run) if in_subnode => {
+			thread_scratch_space(&mut **access.tx, &tenant, run.thread_id).await?
+		}
+		_ => None,
+	};
 	let mut threads = crate::bootstrap::thread_mutations(access, &f.store);
 	threads.scratch_policy = Some(&f.config.scratch_policy);
-	let thread = match &calling_run {
-		Some(run) => run.thread_id,
-		None => {
-			mutations::create(&mut threads, record.id, &title, Some(node))
-				.await?
-				.id
+	let (thread, parent_id) = match &calling_run {
+		Some(run) if !in_subnode => (run.thread_id, scope.run_task_id),
+		_ => {
+			threads.requested_scratch = inherited_scratch;
+			(
+				mutations::create(&mut threads, record.id, &title, Some(node))
+					.await?
+					.id,
+				None,
+			)
 		}
 	};
 	let task = mutations::create_task(
@@ -300,7 +349,7 @@ pub(crate) async fn start(
 			goal: None,
 			requirements: json!({}),
 			dependencies: vec![],
-			parent_id: scope.run_task_id,
+			parent_id,
 		},
 		None,
 	)
@@ -550,6 +599,7 @@ pub(crate) async fn visible_invocations(
 /// Waits until a call has ended, or `limit` has passed, and returns it as it is
 /// then. No transaction is open while it waits.
 pub(crate) async fn wait(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
@@ -561,7 +611,7 @@ pub(crate) async fn wait(
 		let record = f
 			.store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				script_tools::get_invocation(&mut **tx, tenant, id).await
 			})
 			.await?

@@ -3,6 +3,7 @@
 //! is approved only with its recorded disclosure acknowledged.
 use crate::support::{EndpointFixture, assert_json, endpoint};
 use crate::{post, refused, tenant};
+use aidash_server::database::test_root;
 
 use aidash_domain::tool::provider_tools::warning_acknowledgment;
 use reinhardt::test::APIClient;
@@ -44,14 +45,18 @@ async fn register(client: &APIClient, entry: Value) -> (u16, Value) {
 async fn with_provider_credentials(mut fixture: EndpointFixture) -> EndpointFixture {
 	let key = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(key.path(), "11".repeat(32)).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(
-		&mut fixture.runtime.store,
-		&serde_json::from_value(json!({
-			"store":{"kind":"postgres","master_key":{"file":key.path()}},
-			"fingerprint_key":{"file":key.path()}
-		}))
-		.unwrap(),
-	)
+	test_root(async |outside| {
+		aidash_server::bootstrap::configure_provider_credentials(
+			outside,
+			&mut fixture.runtime.store,
+			&serde_json::from_value(json!({
+				"store":{"kind":"postgres","master_key":{"file":key.path()}},
+				"fingerprint_key":{"file":key.path()}
+			}))
+			.unwrap(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	fixture.runtime.registry = fixture
@@ -435,14 +440,18 @@ async fn a_risky_provider_tool_is_approved_only_with_its_disclosure_acknowledged
 async fn provider_credentials(fixture: &mut EndpointFixture) {
 	let key = tempfile::NamedTempFile::new().unwrap();
 	std::fs::write(key.path(), "11".repeat(32)).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(
-		&mut fixture.runtime.store,
-		&serde_json::from_value(json!({
-			"store":{"kind":"postgres","master_key":{"file":key.path()}},
-			"fingerprint_key":{"file":key.path()}
-		}))
-		.unwrap(),
-	)
+	test_root(async |outside| {
+		aidash_server::bootstrap::configure_provider_credentials(
+			outside,
+			&mut fixture.runtime.store,
+			&serde_json::from_value(json!({
+				"store":{"kind":"postgres","master_key":{"file":key.path()}},
+				"fingerprint_key":{"file":key.path()}
+			}))
+			.unwrap(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	fixture.runtime.registry = fixture

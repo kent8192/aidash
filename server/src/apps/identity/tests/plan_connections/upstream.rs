@@ -15,11 +15,12 @@ fn form(body: &str) -> BTreeMap<String, String> {
 		.collect()
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_grant(
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
-) {
+const SIGNING_PEM: &str =
+	include_str!("../../../execution/tests/fixtures/oidc/signing-test-only.pem");
+
+async fn setup_upstream(
+	runtime: common::RuntimeFuture,
+) -> (common::RuntimeFixture, Fixture, MockServiceWorker, String) {
 	let upstream = MockServiceWorker::new();
 	upstream.start().await;
 	let base = upstream.url();
@@ -33,9 +34,9 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 				"revocation_endpoint": format!("{base}/revoke")
 			}))),
 	);
-	let pem = include_str!("../../../execution/tests/fixtures/oidc/signing-test-only.pem");
 	let signing =
-		CoreRsaPrivateSigningKey::from_pem(pem, Some(JsonWebKeyId::new("plan".into()))).unwrap();
+		CoreRsaPrivateSigningKey::from_pem(SIGNING_PEM, Some(JsonWebKeyId::new("plan".into())))
+			.unwrap();
 	upstream.handle(rest::get("/keys").once().respond(MockResponse::json(json!(
 		CoreJsonWebKeySet::new(vec![signing.as_verification_key()])
 	))));
@@ -60,6 +61,15 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 	};
 	let (status, context) = map(&fixture, "browser-a", "alice").await;
 	assert_eq!(status, 200);
+	(owner, fixture, upstream, context)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_grant(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let (_owner, fixture, upstream, context) = setup_upstream(runtime).await;
 
 	let started = send(
 		&fixture,
@@ -85,7 +95,7 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 	let id_token = jsonwebtoken::encode(
 		&header,
 		&json!({"iss":ISSUER,"aud":client,"sub":"upstream-user","nonce":params["nonce"],"exp":now+300}),
-		&jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+		&jsonwebtoken::EncodingKey::from_rsa_pem(SIGNING_PEM.as_bytes()).unwrap(),
 	)
 	.unwrap();
 	upstream.handle(
@@ -208,52 +218,17 @@ async fn chatgpt_plan_models_refresh_once_and_disconnect_revokes_the_rotated_gra
 async fn chatgpt_plan_registration_enforces_reported_max_context_window_and_keeps_fallback(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
-	let upstream = MockServiceWorker::new();
-	upstream.start().await;
-	let base = upstream.url();
-	upstream.handle(
-		rest::get("/discovery")
-			.once()
-			.respond(MockResponse::json(json!({
-				"issuer": ISSUER,
-				"token_endpoint": format!("{base}/token"),
-				"jwks_uri": format!("{base}/keys"),
-				"revocation_endpoint": format!("{base}/revoke")
-			}))),
-	);
-	let pem = include_str!("../../../execution/tests/fixtures/oidc/signing-test-only.pem");
-	let signing =
-		CoreRsaPrivateSigningKey::from_pem(pem, Some(JsonWebKeyId::new("plan".into()))).unwrap();
-	upstream.handle(rest::get("/keys").once().respond(MockResponse::json(json!(
-		CoreJsonWebKeySet::new(vec![signing.as_verification_key()])
-	))));
-
-	let parts = Parts {
-		authorization: Some(Arc::new(ChatgptAuthorization::at(
-			reqwest::Client::new(),
-			format!("{base}/discovery"),
-			base,
-		))),
-		..Parts::default()
-	};
-	let owner = plan_runtime(parts.clone(), runtime).await;
-	let (f, url, schema) = owner.parts();
-	let fixture = Fixture {
-		app: common::application(f.clone()).await,
-		f,
-		openai: parts.openai,
-		store: parts.store,
-		url,
-		schema,
-	};
-	let (status, context) = map(&fixture, "browser-a", "alice").await;
-	assert_eq!(status, 200);
+	let (_owner, fixture, upstream, context) = setup_upstream(runtime).await;
 
 	// Grant alice registry.create in alpha.
 	let authorization = Policies {
 		pool: fixture.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("alpha").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "alpha").await
+	})
+	.await
+	.unwrap();
 	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"] = json!([{"id":"plan-reg","effect":"allow","subjects":{"any":true},
 		"actions":["*"],"resources":{"kinds":["*"]}}]);
@@ -309,7 +284,7 @@ async fn chatgpt_plan_registration_enforces_reported_max_context_window_and_keep
 	let id_token = jsonwebtoken::encode(
 		&header,
 		&json!({"iss":ISSUER,"aud":client,"sub":"upstream-user","nonce":params["nonce"],"exp":now+300}),
-		&jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+		&jsonwebtoken::EncodingKey::from_rsa_pem(SIGNING_PEM.as_bytes()).unwrap(),
 	)
 	.unwrap();
 	upstream.handle(

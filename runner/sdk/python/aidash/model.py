@@ -79,6 +79,8 @@ def _matches_type(value: Any, expected: str) -> bool:
 
 
 def _resolve_ref(ref: str, root: dict[str, Any], path: str) -> dict[str, Any] | bool:
+    if ref == "#":
+        return root
     if not ref.startswith("#/"):
         raise SchemaValidationError(f"unsupported external $ref '{ref}'", path=path)
     current: Any = root
@@ -235,12 +237,21 @@ def validate_json_schema(value: Any, schema: dict[str, Any] | bool, *, path: str
             if key not in value:
                 raise SchemaValidationError(f"missing required property '{key}'", path=path)
         properties = schema.get("properties") or {}
+        pattern_properties = schema.get("patternProperties") or {}
+        compiled_patterns = [(re.compile(pat), sub) for pat, sub in pattern_properties.items()]
+        matched_keys: set[str] = set()
         for key, prop_schema in properties.items():
             if key in value:
+                matched_keys.add(key)
                 validate_json_schema(value[key], prop_schema, path=f"{path}.{key}", root=root_schema)
+        for key, item in value.items():
+            for regex, sub_schema in compiled_patterns:
+                if regex.search(key):
+                    matched_keys.add(key)
+                    validate_json_schema(item, sub_schema, path=f"{path}.{key}", root=root_schema)
         additional = schema.get("additionalProperties", True)
         if additional is False:
-            extras = [k for k in value if k not in properties]
+            extras = [k for k in value if k not in matched_keys]
             if extras:
                 raise SchemaValidationError(
                     f"unexpected additional properties: {extras!r}",
@@ -248,7 +259,7 @@ def validate_json_schema(value: Any, schema: dict[str, Any] | bool, *, path: str
                 )
         elif isinstance(additional, dict):
             for key, item in value.items():
-                if key not in properties:
+                if key not in matched_keys:
                     validate_json_schema(item, additional, path=f"{path}.{key}", root=root_schema)
 
     if "allOf" in schema:

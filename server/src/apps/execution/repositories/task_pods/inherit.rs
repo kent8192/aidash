@@ -78,6 +78,7 @@ impl Attempts {
 	/// released.
 	pub(crate) async fn settle<T>(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		attempt: Result<Attempt<T>>,
 	) -> ControlFlow<Result<T>> {
@@ -87,7 +88,7 @@ impl Attempts {
 					release(stale).await;
 				}
 				self.preparations += 1;
-				match prepare(store, &preparation).await {
+				match prepare(outside, store, &preparation).await {
 					Ok(next) => {
 						self.prepared = Some(next);
 						return ControlFlow::Continue(());
@@ -145,13 +146,16 @@ pub(super) enum Lower {
 	},
 	/// A released Layer's base with its saved patch and then its retained
 	/// archive over it.
-	Recovered {
-		base: SpaceBaseVersion,
-		patch: Option<SpaceBaseVersion>,
-		archive: Option<SpaceBaseVersion>,
-	},
+	Recovered(Box<RecoveredLower>),
 	/// A recorded version placement can use as it is.
 	Stored(SpaceBaseVersion),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RecoveredLower {
+	base: SpaceBaseVersion,
+	patch: Option<SpaceBaseVersion>,
+	archive: Option<SpaceBaseVersion>,
 }
 
 impl Preparation {
@@ -177,7 +181,7 @@ impl Preparation {
 	pub(crate) fn checkpoint(&self) -> Option<Uuid> {
 		match &self.lower {
 			Lower::Tree { checkpoint, .. } => Some(*checkpoint),
-			Lower::Empty | Lower::Recovered { .. } | Lower::Stored(_) => None,
+			Lower::Empty | Lower::Recovered(_) | Lower::Stored(_) => None,
 		}
 	}
 }
@@ -446,14 +450,11 @@ pub(super) async fn recovered(
 	let work = locked
 		.prepared()
 		.and_then(|prepared| match (&prepared.lower, &prepared.adoption) {
-			(
-				Lower::Recovered {
-					base: from,
-					patch: laid,
-					archive: over,
-				},
-				Adoption::Patched { work, .. },
-			) if from.id == base.id && id(laid) == id(&patch) && id(over) == id(&archive) => {
+			(Lower::Recovered(lower), Adoption::Patched { work, .. })
+				if lower.base.id == base.id
+					&& id(&lower.patch) == id(&patch)
+					&& id(&lower.archive) == id(&archive) =>
+			{
 				Some(work.clone())
 			}
 			_ => None,
@@ -462,11 +463,11 @@ pub(super) async fn recovered(
 		return Ok(Err(PlacementWait::Prepare(Preparation::new(
 			tenant,
 			space,
-			Lower::Recovered {
+			Lower::Recovered(Box::new(RecoveredLower {
 				base,
 				patch,
 				archive,
-			},
+			})),
 		))));
 	};
 	locked.promote_prepared().await?;
@@ -480,14 +481,18 @@ pub(super) async fn recovered(
 /// nothing under `work/`), the patch lies over the tree. A released Layer's
 /// patch and retained archive lie over its base. Completed children lie over
 /// whichever lower results. The new blobs all this adds are staged together.
-pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<Prepared> {
+pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	preparation: &Preparation,
+) -> Result<Prepared> {
 	crate::database::provider_io::require_no_transaction("Task Layer placement preparation");
 	let tenant = preparation.tenant.as_str();
 	let mut draft = Draft::new(store, tenant).await?;
 	let mut pins = BTreeSet::new();
 	let (adoption, lower) = match &preparation.lower {
 		Lower::Empty => {
-			bases::ensure(store, tenant, preparation.space).await?;
+			bases::ensure(outside, store, tenant, preparation.space).await?;
 			return Ok(Prepared {
 				lower: Lower::Empty,
 				adoption: Adoption::Recorded,
@@ -499,11 +504,12 @@ pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<
 			let adoption = prepare_tree(&mut draft, tree, patch.as_ref(), &mut pins).await?;
 			(adoption, tree.effective_work.clone())
 		}
-		Lower::Recovered {
-			base,
-			patch,
-			archive,
-		} => {
+		Lower::Recovered(lower) => {
+			let RecoveredLower {
+				base,
+				patch,
+				archive,
+			} = lower.as_ref();
 			let mut files = draft.files(base).await?;
 			if let Some(patch) = patch {
 				fold::apply_patch(&draft, patch, &mut files).await?;
@@ -525,7 +531,16 @@ pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<
 			}
 			Adoption::Recorded => (lower.digest.clone(), draft.files(&lower).await?),
 		};
-		Some(stint::prepare_first(&mut draft, digest, files, preparation.children.clone()).await?)
+		Some(
+			stint::prepare_first(
+				outside,
+				&mut draft,
+				digest,
+				files,
+				preparation.children.clone(),
+			)
+			.await?,
+		)
 	};
 	let staged = if draft.is_empty() {
 		None
@@ -666,6 +681,7 @@ pub(super) async fn stowed(tx: &mut Transaction, layer: &TaskLayer) -> Result<St
 /// transaction. A tree paused on a full Tenant is asked for again by
 /// maintenance, not by every read.
 pub(super) async fn request_stowed(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	layer: Uuid,
@@ -675,7 +691,7 @@ pub(super) async fn request_stowed(
 	if wait.unrequested {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
 			.await?;
 		request(&mut tx, layer, wait.checkpoint).await?;
 		tx.commit().await?;
@@ -716,4 +732,12 @@ pub(super) async fn stowed_work(
 	let lower = draft.files(base).await?;
 	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
 	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
+}
+
+#[cfg(test)]
+mod layout_tests {
+	#[test]
+	fn recovered_lower_does_not_enlarge_all_placement_variants() {
+		assert!(std::mem::size_of::<super::Lower>() < 256);
+	}
 }

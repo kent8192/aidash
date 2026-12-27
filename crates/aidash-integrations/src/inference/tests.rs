@@ -1,38 +1,38 @@
 use super::*;
-use aidash_domain::projection::native::NativeContext;
+use aidash_domain::{
+	memory::closing::{ReplayRequest, WireRequest},
+	model::WireApi,
+	projection::native::NativeContext,
+};
+
+pub(super) struct RetainedRequest(pub(super) Value);
+
+impl InferenceProgressSink for RetainedRequest {
+	fn offer(&self, _: InferenceProgress) {}
+
+	fn replay_request(
+		&self,
+		wire: WireApi,
+		provider: &str,
+		model: &str,
+	) -> aidash_application::Result<Option<ReplayRequest>> {
+		let retained = WireRequest {
+			provider: provider.into(),
+			wire,
+			body: self.0.to_string(),
+			session: Some("run-session".into()),
+		};
+		Ok(retained
+			.append_user(wire, provider, model, "extract facts")?
+			.map(|body| ReplayRequest {
+				body,
+				session: retained.session,
+			}))
+	}
+}
 
 #[test]
 fn closing_replay_reuses_legacy_prefixes_only_when_reasoning_and_compression_match() {
-	use aidash_domain::{
-		memory::closing::ReplayRequest, model::WireApi, provider::progress::InferenceProgress,
-	};
-
-	struct RetainedRequest(Value);
-
-	impl InferenceProgressSink for RetainedRequest {
-		fn offer(&self, _: InferenceProgress) {}
-
-		fn replay_request(
-			&self,
-			wire: WireApi,
-			provider: &str,
-			model: &str,
-		) -> aidash_application::Result<Option<ReplayRequest>> {
-			let retained = aidash_domain::memory::closing::WireRequest {
-				provider: provider.into(),
-				wire,
-				body: self.0.to_string(),
-				session: Some("run-session".into()),
-			};
-			Ok(retained
-				.append_user(wire, provider, model, "extract facts")?
-				.map(|body| ReplayRequest {
-					body,
-					session: retained.session,
-				}))
-		}
-	}
-
 	let config: ModelConfig = serde_json::from_value(json!({
 		"provider": "openrouter",
 		"model_id": "fixture",
@@ -234,6 +234,7 @@ fn media_frames_do_not_count_base64_as_projection_text() {
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		cache_ttl: None,
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
@@ -1300,6 +1301,7 @@ mod cache_salt {
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
+			cache_ttl: None,
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
@@ -1654,36 +1656,6 @@ mod cache_salt {
 	async fn a_replayed_chat_prefix_asks_the_issuer_for_the_breakpoints_it_carries(
 		#[case] marked: bool,
 	) {
-		use aidash_domain::{
-			memory::closing::{ReplayRequest, WireRequest},
-			model::WireApi,
-			provider::progress::InferenceProgress,
-		};
-
-		struct Retained(Value);
-		impl InferenceProgressSink for Retained {
-			fn offer(&self, _: InferenceProgress) {}
-			fn replay_request(
-				&self,
-				wire: WireApi,
-				provider: &str,
-				model: &str,
-			) -> aidash_application::Result<Option<ReplayRequest>> {
-				let retained = WireRequest {
-					provider: provider.into(),
-					wire,
-					body: self.0.to_string(),
-					session: Some("run-session".into()),
-				};
-				Ok(retained
-					.append_user(wire, provider, model, "extract facts")?
-					.map(|body| ReplayRequest {
-						body,
-						session: retained.session,
-					}))
-			}
-		}
-
 		// Arrange
 		let mut upstream = Upstream::start().await;
 		let access = Arc::new(Recording(Default::default()));
@@ -1730,7 +1702,7 @@ mod cache_salt {
 			|_| {},
 			async |outside| {
 				provider
-					.infer(outside, step(false), &Retained(captured.clone()))
+					.infer(outside, step(false), &RetainedRequest(captured.clone()))
 					.await
 			},
 		))
@@ -1777,12 +1749,6 @@ mod cache_salt {
 		)]
 		wire: aidash_domain::model::WireApi,
 	) {
-		use aidash_domain::{
-			memory::closing::{ReplayRequest, WireRequest},
-			model::WireApi,
-			provider::progress::InferenceProgress,
-		};
-
 		struct Closing {
 			retained: WireRequest,
 			rebuilt: Value,
@@ -1888,6 +1854,41 @@ mod cache_salt {
 			actual.get("prompt_cache_options"),
 			plain.get("prompt_cache_options")
 		);
+	}
+
+	#[rstest::rstest]
+	#[case::anthropic("anthropic/claude-fixture", true)]
+	#[case::openai_gpt6("openai/gpt-6.1-terra", false)]
+	fn a_closing_replay_admits_1h_ttl_only_when_route_supports_extended_ttl(
+		#[case] model_id: &str,
+		#[case] expected_replay: bool,
+		#[values(
+			aidash_domain::model::WireApi::Chat,
+			aidash_domain::model::WireApi::Responses
+		)]
+		wire: aidash_domain::model::WireApi,
+	) {
+		let config: ModelConfig = serde_json::from_value(json!({
+			"provider": "openrouter",
+			"model_id": model_id,
+			"endpoint": "https://openrouter.ai/api/v1",
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+			"wire_api": wire,
+		}))
+		.unwrap();
+		let stored = match wire {
+			aidash_domain::model::WireApi::Chat => json!({
+				"messages": [{"role":"system","content":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]
+			}),
+			aidash_domain::model::WireApi::Responses => json!({
+				"input": [{"role":"developer","content":[{"type":"input_text","text":"sys","prompt_cache_breakpoint":{"mode":"explicit","ttl":"1h"}}]}]
+			}),
+		};
+		assert_eq!(caches_as_declared(&config, wire, &stored), expected_replay);
 	}
 
 	#[rstest::rstest]
@@ -2600,15 +2601,12 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 /// instruction, and it is sent without a cache hit.
 #[test]
 fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
-	use aidash_domain::{
-		memory::closing::ReplayRequest,
-		model::{CacheMode, WireApi},
-	};
+	use aidash_domain::model::CacheMode;
 
 	struct Rebuilt(ReplayRequest);
 
 	impl InferenceProgressSink for Rebuilt {
-		fn offer(&self, _: aidash_domain::provider::progress::InferenceProgress) {}
+		fn offer(&self, _: InferenceProgress) {}
 
 		fn rebuilt_request(
 			&self,

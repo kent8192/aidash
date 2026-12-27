@@ -18,10 +18,13 @@ pub async fn activate(
 	Path(id): Path<Uuid>,
 	Json(input): Json<Input>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::activate(service.runtime.clone(), peer.0, id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(api::activate(outside, service.runtime.clone(), peer.0, id, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -36,13 +39,27 @@ pub async fn control(
 	Path(id): Path<Uuid>,
 	Json(input): Json<RemoteExecutionControlInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	let Some(request) = crate::apps::identity::services::http_auth::peer_request(&request) else {
-		return Ok(crate::Error::Unauthorized.http_response());
-	};
-	crate::http::json(api::control(service.runtime.clone(), peer.0, id, input, &request).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		let Some(request) = crate::apps::identity::services::http_auth::peer_request(&request)
+		else {
+			return Ok(crate::Error::Unauthorized.http_response());
+		};
+		crate::http::json(
+			api::control(
+				outside,
+				service.runtime.clone(),
+				peer.0,
+				id,
+				input,
+				&request,
+			)
+			.await,
+		)
+	}))
+	.await
 }
 
 /// The Home declines the call a paused Run stopped on.
@@ -57,10 +74,15 @@ pub async fn decline_call(
 	Path(id): Path<Uuid>,
 	Json(input): Json<PeerDeclineCallInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::decline_call(service.runtime.clone(), peer.0, id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(
+			api::decline_call(outside, service.runtime.clone(), peer.0, id, input).await,
+		)
+	}))
+	.await
 }
 
 #[post(
@@ -74,10 +96,13 @@ pub async fn message(
 	Path(id): Path<Uuid>,
 	Json(input): Json<MessageInput>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::message(service.runtime.clone(), peer.0, id, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(api::message(outside, service.runtime.clone(), peer.0, id, input).await)
+	}))
+	.await
 }
 
 #[post(
@@ -90,8 +115,11 @@ pub async fn status(
 	#[inject] peer: InboundCall,
 	Json(input): Json<Input>,
 ) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::status(service.runtime.clone(), peer.0, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		if let Err(error) = crate::http::validate(&input) {
+			return Ok(error.http_response());
+		}
+		crate::http::json(api::status(outside, service.runtime.clone(), peer.0, input).await)
+	}))
+	.await
 }

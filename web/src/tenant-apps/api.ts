@@ -274,6 +274,7 @@ export function createAppDuty(
     draft: DutyDraftRequest;
     digest: string;
     agent: { id: string; version: string };
+    idempotency_key?: string;
   } & TaskModelFields,
 ): Promise<{ duty_id: string; thread_id: string }> {
   return apiFetch(

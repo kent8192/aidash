@@ -3,12 +3,14 @@ use crate::{Result, registry::DefinitionValidation};
 use aidash_domain::{RunMetadata, registry::Entry};
 use async_trait::async_trait;
 use serde_json::Value;
-use uuid::Uuid;
 
 /// What sizing one Run's prompt reads. A caller that already holds a
 /// transaction answers these from it (ADR 0260).
 #[async_trait]
 pub trait PromptSources: Send + Sync {
+	/// Whether the Run is an External Agent seat, which has no Binding snapshot
+	/// and no prompt that Aidash builds (ADR 0252).
+	async fn external_agent_seat(&self, run: &RunMetadata) -> Result<bool>;
 	async fn snapshot(
 		&self,
 		run: &RunMetadata,
@@ -23,7 +25,6 @@ pub trait PromptSources: Send + Sync {
 	) -> Result<Value>;
 	/// Resolve the current capability profile after definition and knowledge reads.
 	fn validation(&self) -> DefinitionValidation;
-	async fn pinned_headroom(&self, run: Uuid) -> Result<usize>;
 	/// The Tenant and Node Instructions the Run pinned at claim (#1010).
 	async fn standing_instructions(
 		&self,

@@ -775,9 +775,18 @@ impl Saved {
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 	) -> Result<()> {
+		self.append_item_progress_with_policy(tx, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(super) async fn append_item_progress_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		policy: journal::AdmissionPolicy,
+	) -> Result<()> {
 		if let Some(progress) = self.item_progress()? {
 			let key = format!("items:{}:{}", self.state.sequence, Uuid::new_v4());
-			self.change(tx, Change::ItemsAdvanced(Box::new(progress)), key)
+			self.change_with_policy(tx, Change::ItemsAdvanced(Box::new(progress)), key, policy)
 				.await?;
 		}
 		Ok(())
@@ -1218,9 +1227,20 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		self.change_with_policy(tx, change, key, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(crate) async fn change_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		policy: journal::AdmissionPolicy,
+	) -> Result<Vec<Notice>> {
 		let attempted = change_name(&change);
 		let (event, notices) = self
-			.append(tx, change, key, None, chrono::Utc::now())
+			.append_with_policy(tx, change, key, None, chrono::Utc::now(), policy)
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
@@ -1238,9 +1258,21 @@ impl Saved {
 		change: Change,
 		key: String,
 	) -> Result<Vec<Notice>> {
+		self.change_in_with_policy(store, tx, change, key, journal::AdmissionPolicy::default())
+			.await
+	}
+
+	pub(crate) async fn change_in_with_policy(
+		&mut self,
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		policy: journal::AdmissionPolicy,
+	) -> Result<Vec<Notice>> {
 		let attempted = change_name(&change);
 		let (event, notices) = self
-			.append_in(store, tx, change, key, None, chrono::Utc::now())
+			.append_in_with_policy(store, tx, change, key, None, chrono::Utc::now(), policy)
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			tracing::warn!(change = attempted, ?reason, "Subnode transition refused");
@@ -1537,6 +1569,7 @@ fn change_name(change: &Change) -> String {
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		RunPhase,
 		nodes::DeploymentId,
@@ -1614,19 +1647,7 @@ mod tests {
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
 
-	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry;
 
 	#[test]
 	fn item_progress_ignores_lifecycle_only_diffs_and_emits_delivery_progress() {
@@ -1726,41 +1747,49 @@ mod tests {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"model",
+						"model",
+						json!({
+							"provider": "openai_compatible",
+							"model_id": "fixture",
+							"endpoint": "http://127.0.0.1:9999/v1",
+							"context_window": 128000,
+							"provider_max_output_tokens": 4096,
+							"modalities": ["text"],
+							"cost": {}
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
+		let agent = crate::database::test_root(async |outside| {
+			registry
+				.register(
+					outside,
+					&acme,
+					test_entry(
+						"agent",
+						"worker",
+						json!({
+							"model": {"id": "model", "version": "1.0.0"},
+							"instructions": "Work",
+							"bindings": [],
+							"remove_default": []
+						}),
+					),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 
 		let card = store
 			.create_thread(&scope, "alice", "Journal RunEnded")
