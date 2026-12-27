@@ -15,6 +15,7 @@ fn thread() -> Thread {
 		id: id(1),
 		title: "saved thread".into(),
 		created_by: "subject".into(),
+		completion_review: None,
 		revision: 4,
 		created_at: Utc::now(),
 	}

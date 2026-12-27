@@ -324,6 +324,7 @@ async fn team_stop_on_a_thread_without_a_team_discards_nothing(
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
+			call("capability_load", json!({"alias": "team_stop"})),
 			call("team_stop", json!({"reason":"Nothing was started."})),
 			call(
 				"human_request",
@@ -1831,10 +1832,17 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		message.to_string().contains("file_read was refused"),
 		"{message}"
 	);
-	scenario.responses.lock().unwrap().push_front(call(
-		"task_plan_confirm",
-		json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_front(call(
+			"task_plan_confirm",
+			json!({"task":"verified-ocr", "result":"read-error", "message":completion}),
+		));
+		responses.push_front(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+	}
 	let root = scenario
 		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
 		.await;

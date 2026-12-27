@@ -79,6 +79,9 @@ pub enum Error {
 	/// A rule refused the operation. The message never names the reason.
 	#[error("forbidden")]
 	ForbiddenBecause(ForbiddenReason),
+	/// The Agent definition's Exposure policy has been retired (`legacy@1` or omitted).
+	#[error("{0}")]
+	ExposureRetired(String),
 	/// A rule refused a tool call before it had any effect, with the text an Agent reads
 	/// (#2199). After an effect, a tool returns a receipt that names the refusal instead.
 	#[error("{}", .0.message())]

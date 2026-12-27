@@ -332,12 +332,13 @@ mod tests {
 			assert!(!settings.deployment.floor().forbid_plan_connections);
 			assert!(!settings.deployment.conductor_requests_enabled);
 			assert!(!settings.deployment.image_hold_recovery_enabled);
+			assert!(!settings.deployment.journal_outer_edges_enabled);
 			let rules = settings.tenancy.rules(settings.deployment.offering);
 			assert_eq!(rules.personal_tenants, offering == Offering::Cloud);
 			assert_eq!(rules.tenant_creation, offering == Offering::Cloud);
 			std::fs::write(
 				directory.path().join("local.toml"),
-				"[deployment]\nforbid_plan_connections = true\nconductor_requests_enabled = true\nimage_hold_recovery_enabled = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
+				"[deployment]\nforbid_plan_connections = true\nconductor_requests_enabled = true\nimage_hold_recovery_enabled = true\njournal_outer_edges_enabled = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
 			)
 			.unwrap();
 			let resolved = build();
@@ -351,6 +352,7 @@ mod tests {
 			);
 			assert!(resolved.settings().deployment.conductor_requests_enabled);
 			assert!(resolved.settings().deployment.image_hold_recovery_enabled);
+			assert!(resolved.settings().deployment.journal_outer_edges_enabled);
 			let rules = resolved.settings().tenancy.rules(offering);
 			assert!(!rules.personal_tenants);
 			assert!(rules.tenant_creation);

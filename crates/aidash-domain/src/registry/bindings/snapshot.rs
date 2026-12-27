@@ -25,7 +25,9 @@ impl BindingSnapshot {
 		let node = &agent.identity.registry_deployment;
 		let entry = &agent.definition;
 		let mut items = entry.normalized_bindings(node)?;
-		if entry.binding_normalization.is_some() || !config.exposure_policy().is_deferred() {
+		if entry.binding_normalization.is_some()
+			|| !config.exposure_policy().is_ok_and(|p| p.is_deferred())
+		{
 			return Ok(items);
 		}
 		let required_v1 = |id: &str| {
@@ -80,7 +82,36 @@ impl BindingSnapshot {
 						"aidash.capability_describe" | "aidash.capability_load"
 					) && b.target.version != "1.0.0"
 			}) {
-			Entry::pin_historical_exposure(node, &mut items, |_| true);
+			Entry::pin_historical_exposure(node, &mut items, |_| Some("1.0.0"));
+		} else {
+			// Also preserve ADR 0272-era built-in Agents without saved normalization
+			// whose snapshots pin `capability_describe`/`capability_load` at 1.1.0
+			// and `capability_search`/`skill_asset_read` at 1.0.0.
+			let pinned_version = |id: &str| {
+				let mut pins = self
+					.definitions
+					.iter()
+					.filter(|d| d.identity.registry_deployment == *node && d.identity.id == id);
+				let pin = pins.next()?;
+				if pins.next().is_some() {
+					return None;
+				}
+				Some(pin.identity.version.as_str())
+			};
+			if matches!(pinned_version("aidash.capability_describe"), Some("1.1.0"))
+				&& matches!(pinned_version("aidash.capability_load"), Some("1.1.0"))
+				&& !self.definitions.iter().any(|d| {
+					d.identity.registry_deployment == *node
+						&& d.identity.id == "aidash.capability_unload"
+				}) {
+				Entry::pin_historical_exposure(node, &mut items, |id| match id {
+					"aidash.capability_describe" | "aidash.capability_load" => Some("1.1.0"),
+					"aidash.capability_search" | "aidash.skill_asset_read" => {
+						pinned_version(id).filter(|v| *v == "1.0.0")
+					}
+					_ => None,
+				});
+			}
 		}
 		Ok(items)
 	}
@@ -277,7 +308,6 @@ impl BindingSnapshot {
 					.members
 					.into_iter()
 					.filter(|r| binding.members.is_empty() || binding.members.contains(&r.id))
-					.map(|r| super::current_skill_tool(&self.agent.registry_deployment, r))
 				{
 					let kind = match definitions.get(&member).map(|d| d.definition.kind.as_str()) {
 						Some("tool") => BindingKind::Tool,
@@ -311,7 +341,7 @@ impl BindingSnapshot {
 			}
 			if binding.kind == BindingKind::Tool {
 				let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
-				config.exposure_policy().admit_tool(&descriptor)?;
+				config.exposure_policy()?.admit_tool(&descriptor)?;
 				let contract = descriptor.declared_contract(binding.target.clone())?;
 				if !crate::tool::conductor::permits_tool(
 					&self.agent.id,
@@ -422,27 +452,24 @@ impl BindingSnapshot {
 			}
 		}
 		if source_skill_support {
-			let policy = config.exposure_policy();
-			let support: Vec<&str> = if policy.is_deferred() {
-				EXPOSURE_TOOLS
-					.iter()
-					.copied()
-					.chain([SKILL_ASSET_READ])
-					.collect()
-			} else {
-				SKILL_TOOLS.to_vec()
-			};
-			for operation in support {
-				let key = QualifiedRef::builtin(&self.agent.registry_deployment, operation);
-				let key = if expected.contains_key(&key)
-					|| !matches!(operation, "capability_describe" | "capability_load")
-				{
-					key
+			for operation in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
+				let latest = QualifiedRef::builtin(&self.agent.registry_deployment, operation);
+				let historical: &[&str] = match operation {
+					"capability_describe" | "capability_load" => &["1.1.0", "1.0.0"],
+					"capability_search" | "skill_asset_read" => &["1.0.0"],
+					_ => &[],
+				};
+				let key = if expected.contains_key(&latest) {
+					latest
 				} else {
-					QualifiedRef {
-						version: "1.0.0".into(),
-						..key
-					}
+					historical
+						.iter()
+						.map(|version| QualifiedRef {
+							version: (*version).into(),
+							..latest.clone()
+						})
+						.find(|candidate| expected.contains_key(candidate))
+						.unwrap_or(latest)
 				};
 				let binding = expected
 					.get_mut(&key)

@@ -158,6 +158,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_pod_heartbeats", TenantOwned),
 	table("execution", "execution_staging_claims", TenantOwned),
 	table("execution", "execution_task_layers", TenantOwned),
+	table("execution", "execution_fold_verifications", TenantOwned),
+	table("execution", "execution_completion_reviews", TenantOwned),
 	table("execution", "execution_space_base_blobs", TenantOwned),
 	table("execution", "execution_layer_captures", TenantOwned),
 	table("execution", "execution_layer_checkpoints", TenantOwned),
@@ -536,6 +538,10 @@ pub const TABLES: &[Table] = &[
 	table("registry", "registry_agent_resource_refs", TenantOwned),
 	table("registry", "registry_memory_role_refs", TenantOwned),
 	table("registry", "registry_requests", TenantOwned),
+	table("registry", "script_tool_dependencies", TenantOwned),
+	table("registry", "script_tool_tests", TenantOwned),
+	table("registry", "script_tool_invocations", TenantOwned),
+	table("registry", "script_tool_agent_calls", TenantOwned),
 	// reinhardt
 	// the migration ledger
 	table("reinhardt", "reinhardt_migrations", DeploymentWide),
@@ -547,6 +553,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "channel_message_context", TenantOwned),
 	table("workspaces", "collections", TenantOwned),
 	table("workspaces", "collection_rules", TenantOwned),
+	table("workspaces", "app_request_keys", TenantOwned),
 	table("workspaces", "collection_records", TenantOwned),
 	table("workspaces", "collection_record_versions", TenantOwned),
 	table("workspaces", "collection_unique_values", TenantOwned),

@@ -89,22 +89,45 @@ impl Executor<'_> {
 	/// bound tool for the script's language fails with the reason.
 	pub(super) async fn start_duty_script(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		invocation: &Invocation,
 	) -> Result<()> {
-		let tools = self.environment.binding_resolver().tools(run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, run)
+			.await?;
 		let Some((name, _)) = bound(run, &tools, invocation.language.operation()) else {
 			return Err(Error::Invalid(unavailable(invocation.language)));
 		};
 		let directory = scripts::directory(run.task_id);
 		let field = invocation.language.code_field();
-		let tool_calls = scripts::plan(invocation, &directory)
+		let mut invocation = invocation.clone();
+		let key_scope = if let Some(feedback) = completion_review::feedback(run) {
+			// Router stdin is a JSON object. A Watcher normally has empty stdin.
+			let mut input = if invocation.stdin.trim().is_empty() {
+				json!({})
+			} else {
+				serde_json::from_str(&invocation.stdin)?
+			};
+			input
+				.as_object_mut()
+				.ok_or_else(|| Error::Invalid("invalid Duty script input".into()))?
+				.insert("completion_feedback".into(), json!(feedback));
+			invocation.stdin = serde_json::to_string(&input)?;
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt)
+				.as_uuid()
+		} else {
+			run.id
+		};
+		let tool_calls = scripts::plan(&invocation, &directory)
 			.into_iter()
 			.enumerate()
 			.map(|(index, code)| {
 				let mut arguments = json!({
-					"idempotency_key": scripts::call_key(run.id, index),
+					"idempotency_key": scripts::call_key(key_scope, index),
 					"expected_revision": 0,
 				});
 				arguments[field] = json!(code);
@@ -164,7 +187,11 @@ impl Executor<'_> {
 			));
 		};
 		let last = cursor + 1 == state.response.tool_calls.len();
-		let tools = self.environment.binding_resolver().tools(run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, run)
+			.await?;
 		let Some(tool) = tools
 			.get(&call.name)
 			.filter(|tool| runs_operation(run, tool.as_ref(), invocation.language.operation()))
@@ -175,7 +202,7 @@ impl Executor<'_> {
 		let contract = tool.contract();
 		// The script runs under the Run's current authority, as a model's call would.
 		if let Some(guard) = guard {
-			guard.tool(&call, &contract).await?;
+			guard.tool(outside, &call, &contract).await?;
 		}
 		let key = format!("{}:{}:{}", run.id, state.response_epoch, cursor);
 		let key = match state.approval {
@@ -308,16 +335,67 @@ impl Executor<'_> {
 			)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
+		self.complete_script(outside, run, token, home, guard, stdout)
+			.await
+	}
+
+	/// The one step of a Run made for a Script tool call (#1657 d9): it waits for
+	/// the command without holding authority and completes with its JSON output.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) async fn script_tool_step(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		visibility: &mut dyn ExecutionVisibility,
+		invocation: Uuid,
+	) -> Result<()> {
+		visibility.suspend().await?;
+		let output =
+			timings::tool(self.environment.run_script_tool(outside, run, invocation)).await;
+		if let Some(guard) = guard {
+			guard.release().await?;
+		}
+		let resumed = visibility.resume().await;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		resumed?;
+		let text = serde_json::to_string(&output?)?;
+		self.complete_script(outside, run, token, home, guard, text)
+			.await
+	}
+
+	/// Ends a Run without a model: `text` becomes its Task's completion.
+	async fn complete_script(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+		home: &dyn ExecutionHome,
+		guard: Option<&dyn ExecutionAuthority>,
+		text: String,
+	) -> Result<()> {
 		let key = run.completion_key();
 		let mut completion =
-			aidash_domain::deliverable::Completion::new(run.task_id, &key, stdout, None);
+			aidash_domain::deliverable::Completion::new(run.task_id, &key, text, None);
 		self.environment
 			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
 		if let Some(guard) = guard {
-			guard.action("task.complete", "task", run.task_id).await?;
+			guard
+				.action(outside, "task.complete", "task", run.task_id)
+				.await?;
 		}
-		match home.complete(&key, &completion, &[]).await {
+		if !self
+			.prepare_before_complete(outside, home, run, token, &completion)
+			.await?
+		{
+			return Ok(());
+		}
+		match home.complete(outside, &key, &completion, &[]).await {
 			// The Card Writer ends this Run; the worker no longer holds it.
 			Err(Error::Settling) => return Ok(()),
 			Err(Error::UnresolvedChildren) => {
@@ -345,7 +423,8 @@ impl Executor<'_> {
 			result => result?,
 		};
 		run.state = RunState::Completed(TerminalState {});
-		store
+		self.environment
+			.store()
 			.save_run(
 				run,
 				token,
@@ -414,7 +493,7 @@ impl Executor<'_> {
 						arguments: arguments.clone(),
 					};
 					if let Some(guard) = guard {
-						guard.tool(&call, &tool.contract()).await?;
+						guard.tool(outside, &call, &tool.contract()).await?;
 					}
 					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
@@ -422,7 +501,7 @@ impl Executor<'_> {
 					// The Agent holds no tool for this look, so the call that started
 					// the command answers for it.
 					if let Some(guard) = guard {
-						guard.tool(call, contract).await?;
+						guard.tool(outside, call, contract).await?;
 					}
 					self.environment
 						.poll_operation(outside, run, language.poll_operation(), arguments)

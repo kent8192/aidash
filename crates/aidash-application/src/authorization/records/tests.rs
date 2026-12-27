@@ -36,6 +36,7 @@ fn scope() -> Scope {
 			id: thread,
 			title: "thread".into(),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 9,
 			created_at: now,
 		},

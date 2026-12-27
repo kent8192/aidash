@@ -712,6 +712,18 @@ impl SealedObject {
 		&self.hash
 	}
 
+	/// Let a row of the caller's transaction own the blob, in place of a
+	/// published object. Keep this value until that transaction commits: it
+	/// holds the reservation that protects the bytes until then.
+	pub(crate) async fn hold_for_owner(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+	) -> Result<()> {
+		self.upload.require_tenant(tenant)?;
+		self.upload.require_live(tx, &self.hash).await
+	}
+
 	pub(crate) async fn publish(self, access: &mut Access) -> Result<(Uuid, String)> {
 		self.publish_in(access.tx.as_mut(), &access.identity.tenant)
 			.await
@@ -1950,17 +1962,6 @@ impl Runtime {
 		}
 		Ok(bytes)
 	}
-	/// Transfer chunks are provisional until the receiving side verifies the
-	/// complete size and digest; they must never be disclosed as verified text.
-	pub(crate) async fn read_chunk(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_range(access, entry, offset, 4 << 20).await
-	}
-
 	pub(crate) async fn read_range(
 		&self,
 		access: &mut Access,

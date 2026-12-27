@@ -153,7 +153,7 @@ async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result
 
 #[async_trait]
 impl BindingResolver for HarnessBackend {
-	async fn tools(&self, _: &Run) -> Result<Tools> {
+	async fn tools(&self, _outside: &mut aidash_application::OutsideTx, _: &Run) -> Result<Tools> {
 		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
@@ -230,20 +230,36 @@ impl ExecutionAuthority for HarnessBackend {
 	fn is_remote(&self) -> bool {
 		false
 	}
-	async fn action(&self, _: &str, _: &str, _: Uuid) -> Result<()> {
+	async fn action(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn inference(&self) -> Result<()> {
+	async fn inference(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		Ok(())
 	}
-	async fn tool(&self, _: &ToolCall, _: &aidash_domain::tool::ToolContract) -> Result<()> {
+	async fn tool(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &ToolCall,
+		_: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
 		Ok(())
 	}
-	async fn human_read(&self, _: Uuid) -> Result<()> {
+	async fn human_read(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn tool_call_approval(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: aidash_application::ports::capabilities::approvals::ToolCallRequest,
 	) -> Result<aidash_application::ports::capabilities::approvals::ToolCallApproval> {
@@ -251,15 +267,21 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn approval_mode(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 	) -> Result<Option<aidash_domain::approval_rules::ApprovalMode>> {
 		Ok(None)
 	}
-	async fn answer_deadline(&self, _: &Run) -> Result<Option<i64>> {
+	async fn answer_deadline(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Option<i64>> {
 		Ok(None)
 	}
 	async fn approval_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 	) -> Result<Option<aidash_application::ports::capabilities::approvals::JudgeRequest>> {
@@ -267,6 +289,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn settle_judgement(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: Uuid,
 		_: aidash_application::capabilities::approvals::Settlement,
@@ -336,6 +359,7 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn admit_inference(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
@@ -444,7 +468,12 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> SemanticContextRead {
 		unreachable!()
 	}
-	async fn recheck_source_observation(&self, _: &Run, _: &Value) -> Result<()> {
+	async fn recheck_source_observation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: &Value,
+	) -> Result<()> {
 		if *self.0.deny_source_after_dispatch.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ReadRecheckFailed,
@@ -452,10 +481,20 @@ impl ExecutionEnvironment for HarnessBackend {
 		}
 		Ok(())
 	}
-	async fn direct_skills(&self, _: &Run) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
 		Ok(vec![])
 	}
-	async fn direct_skill_body(&self, _: &Run, _: Uuid, _: &str) -> Result<Option<String>> {
+	async fn direct_skill_body(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Uuid,
+		_: &str,
+	) -> Result<Option<String>> {
 		Ok(None)
 	}
 	async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
@@ -467,7 +506,11 @@ impl ExecutionEnvironment for HarnessBackend {
 			key_version: 1,
 		})
 	}
-	async fn retrieval_scope(&self, _: &Run) -> Result<RetrievalScope> {
+	async fn retrieval_scope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+	) -> Result<RetrievalScope> {
 		Ok(RetrievalScope {
 			tenant: "tenant-a".into(),
 			subject: "alice".into(),
@@ -479,6 +522,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn source_retrieval_key(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &str,
 		_: ContextSourceFrame<'_>,
@@ -500,8 +544,13 @@ impl ExecutionEnvironment for HarnessBackend {
 	async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
 		Ok(())
 	}
-	async fn transition_terminal_run_messages(&self, _: &Run, _: TaskStatus) -> Result<()> {
-		Ok(())
+	async fn transition_terminal_run_messages(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		status: TaskStatus,
+	) -> Result<TaskStatus> {
+		Ok(status)
 	}
 	async fn wait_for_inference_interruption(
 		&self,
@@ -521,6 +570,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn summary_dependencies_current(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool> {

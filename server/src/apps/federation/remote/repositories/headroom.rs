@@ -107,17 +107,6 @@ impl PromptSources for Context<'_> {
 	async fn standing_instructions(&self, run: &RunMetadata) -> Result<StandingInstructions> {
 		Ok(pinned_instructions(&*self.execution(run.id).await?))
 	}
-	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
-		if self.1.is_some() {
-			// The new execution is still in its admission transaction.
-			return Ok(0);
-		}
-		aidash_application::capabilities::skills::context_headroom_reserve(
-			&mut crate::bootstrap::skill_headroom(&self.0.store),
-			run,
-		)
-		.await
-	}
 }
 
 /// The same reads on a transaction the caller keeps open. The receiving Run
@@ -172,13 +161,5 @@ impl PromptSources for Borrowed<'_> {
 	}
 	async fn standing_instructions(&self, _: &RunMetadata) -> Result<StandingInstructions> {
 		Ok(pinned_instructions(self.run))
-	}
-	async fn pinned_headroom(&self, run: Uuid) -> Result<usize> {
-		let mut tx = self.tx.lock().await;
-		aidash_application::capabilities::skills::context_headroom_reserve(
-			&mut crate::apps::execution::repositories::skills::BorrowedHeadroom(&mut **tx),
-			run,
-		)
-		.await
 	}
 }

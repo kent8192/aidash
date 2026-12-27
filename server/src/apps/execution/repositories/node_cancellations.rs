@@ -644,6 +644,21 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 						.fetch_one(&mut **tx)
 						.await?;
 					}
+					// Node repair has its own lease path. Respect the same retry
+					// deadline as the ordinary cancelled-delivery worker (#2268).
+					if let Ok((aidash_domain::RunState::Waiting(wait), _)) =
+						aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())
+						&& let aidash_domain::WaitingState::FailureDelivery {
+							wake_at,
+							last_delivery_error,
+							..
+						} = wait.as_ref() && *wake_at > chrono::Utc::now()
+						&& !aidash_domain::run_state::failure_delivery_immediate(
+							raw.metadata.control,
+							last_delivery_error.as_deref(),
+						) {
+						return Ok(Some((raw, None)));
+					}
 					let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
 						.repair_lease(&raw.metadata, token, 30)
 						.await?;
@@ -662,7 +677,11 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	};
 	raw.metadata = owned.clone();
 	if aidash_domain::federation::execution::settlement::has_saved_continuation(&raw) {
-		let result = settle_saved_run(f, &scope, raw, token).await;
+		let result =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| settle_saved_run(outside, f, &scope, raw, token).await,
+			))
+			.await;
 		if result.is_err() {
 			f.store.release_lease(&scope, job.work_id, token).await?;
 		}
@@ -677,19 +696,22 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 /// Resume only the saved settlement, after releasing the cancellation locks.
 /// Home ledgers make a lost reply retryable without repeating inference or effects.
 async fn settle_saved_run(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	raw: RawRun,
 	token: Uuid,
 ) -> Result<bool> {
 	use aidash_domain::{RunState, WaitingState, run_state::TerminalState};
-	let (state, _) = aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
+	let (state, recovery) =
+		aidash_domain::run_state::decode(raw.metadata.phase, raw.pending.clone())?;
 	if let RunState::Waiting(wait) = &state
 		&& let WaitingState::FailureDelivery { target, .. } = **wait
 	{
 		let delivery = super::store::run_state::FailureDelivery {
 			metadata: raw.metadata,
 			target,
+			recovery,
 		};
 		if f.store
 			.finish_cancelled_declaration(f, scope, &delivery, token)
@@ -700,6 +722,7 @@ async fn settle_saved_run(
 		let result = async {
 			f.deliver_run_message_metadata(&delivery.metadata).await?;
 			f.transition_terminal_metadata(
+				outside,
 				&delivery.metadata,
 				target.task_status(),
 				None,
@@ -725,7 +748,7 @@ async fn settle_saved_run(
 		.as_ref()
 		.ok_or_else(|| Error::Conflict("saved Completion Message is missing".into()))?;
 	let message = home
-		.complete(&run.completion_key(), completion, &abandon)
+		.complete(outside, &run.completion_key(), completion, &abandon)
 		.await?;
 	aidash_harness::agent::restore_final_turn(&mut run)?;
 	let event = if message.failed() {

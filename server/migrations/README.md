@@ -1,5 +1,28 @@
 # Aidash native migration history
 
+For #1856 and #2137 (ADR 0268), `registry/0145_deferred_exposure` follows
+`registry/0144_model_family`. It removes retired Skill defaults from saved
+definitions, requests and drafts, and wraps PostgreSQL validators to require
+deferred exposure and an instructional bootstrap. Rolling back restores
+validation only.
+
+For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+For mixed-version rollout/rollback compatibility of `tenants.goal_judge_model`,
+empty policies store `NULL`, single-model non-strict policies keep the legacy
+`EntityRef` JSON object, and the extended `{models, require_distinct_judge_family}`
+object is written only for multi-model or `require_distinct_judge_family = true`
+policies. Do not roll back to pre-ADR-0270 readers while any Tenant row holds
+that extended object. `AdoptedVerdictRef.same_family_judge` omits `false` on the
+wire so ordinary verdicts remain compatible with strict `deny_unknown_fields`
+readers; mixed-version Homes must retain `same_family_judge: true` before
+enabling fallback judgment on remote Workers.
+
 For ADR 0267, `registry/0139_prompt_cache_ttl` (after
 `registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
 to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
@@ -1900,6 +1923,8 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
 
+`registry/0140_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0141_script_tools`, `registry/0142_script_tools_rls`, and `registry/0143_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0142_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0340_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0158_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0159_duty_script_tools_state` records those columns in the ORM state. `workspaces/0160_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0160_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
+
 `identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
 reconcile logical state with the registered models (#1922, #2262). Decision
 counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
@@ -1938,3 +1963,15 @@ and `registry/0125_playbook_definition_lock`, #2298) adds a tenant-scoped
 gateway function to lock and return exact Registry pins in key order. The
 existing single-definition function remains available. Reversal drops only
 the batch function.
+
+`workspaces/0161_completion_review_overrides` (after
+`workspaces/0160_record_write_digest`) adds nullable Completion Review
+overrides to Threads and Duties. Existing records inherit the Scratch Space
+default. Reversing it drops both overrides.
+
+`execution/0341_fold_verification_and_completion_reviews` (after
+`execution/0340_script_tool_model_calls` and `workspaces/0161_completion_review_overrides`)
+stores verification attempts per Fold target and decisions per Card (ADR 0271).
+PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
+for one verification per target and one open review per Thread. Reversal drops
+both tables and their history. Drain pending verifications and reviews first.

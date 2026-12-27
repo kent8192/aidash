@@ -2962,8 +2962,14 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	};
 	let mut asked = false;
 	for _ in 0..200 {
-		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
-		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		// The worker ticks on a task of its own: this one holds the Cards (ADR 0224).
+		let federation = scenario.runtime.clone();
+		let ticked = tokio::time::timeout(
+			std::time::Duration::from_secs(30),
+			tokio::spawn(async move { tick(&Harness { federation }).await }),
+		)
+		.await;
+		ticked.expect("a worker waited for the busy Card").unwrap();
 		if count("SELECT count(*) FROM settle_requests").await > 0 {
 			asked = true;
 			break;
@@ -7084,10 +7090,17 @@ async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (
 			.unwrap();
 		tx.commit().await.unwrap();
 	}
-	scenario.responses.lock().unwrap().push_front(call(
-		"task_plan_confirm",
-		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
-	));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_front(call(
+			"task_plan_confirm",
+			json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
+		));
+		responses.push_front(call(
+			"capability_load",
+			json!({"alias": "task_plan_confirm"}),
+		));
+	}
 	let root = scenario
 		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
 		.await;

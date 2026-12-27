@@ -8,10 +8,7 @@ use aidash_domain::{
 	},
 	registry::{
 		EntityRef, Entry,
-		bindings::{
-			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_ASSET_READ,
-			pre_scratch_tool_version,
-		},
+		bindings::{DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, pre_scratch_tool_version},
 		fields::{AGENT_SYSTEM, OnSystem},
 	},
 	tool::providers::core_descriptor,
@@ -53,6 +50,10 @@ pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
 		.into_iter()
 		.map(|version| (conductor::ID, version))
 		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+		.chain(std::iter::once((
+			agents::SCRIPT_RUNNER_ID,
+			agents::SCRIPT_RUNNER_VERSION,
+		)))
 }
 
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
@@ -97,7 +98,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(DEFAULT_TOOLS)
 		.chain(EXPOSURE_TOOLS)
 		.copied()
-		.chain([SKILL_ASSET_READ, TASK_ASSIGN, "setting_request"])
+		.chain([TASK_ASSIGN, "setting_request"])
 		.chain(SUBNODE_TOOLS.iter().copied())
 		.chain(JOURNAL_TOOLS.iter().copied())
 		.chain(NODE_TOOLS.iter().copied())
@@ -520,39 +521,56 @@ pub fn legacy_task_model_entries(
 	Ok(legacy)
 }
 
-fn legacy_memory_and_skill_entries(
+pub fn legacy_exposure_entries(
 	validation: &DefinitionValidation,
 	node: &str,
 ) -> Result<Vec<Entry>> {
 	let mut legacy = Vec::new();
-	let digest_skills = validation.digest_skill_node_specifications();
 	for entry in entries(validation, node)? {
-		// The Skill tools before #1844 took and showed Skill digests.
-		let digest_version = match entry.id.as_str() {
-			"aidash.skill_list" | "aidash.skill_load" => Some("1.0.0"),
-			"aidash.skill_read" => Some("1.1.0"),
-			_ => None,
-		};
-		if let Some(version) = digest_version {
-			let mut old = entry.clone();
-			old.version = version.into();
-			if let Some(spec) = digest_skills.get(entry.id.trim_start_matches("aidash.")) {
-				old.description
-					.insert("en".into(), spec.description.clone());
-				old.schema = spec.parameters.clone();
-			}
-			legacy.push(old);
-		}
-		let archived: &[(&str, &str)] = match entry.id.as_str() {
-			"aidash.skill_read" => {
-				&[("1.0.0", include_str!("system/legacy/skill_read_1_0_0.json"))]
-			}
+		// Pre-0138 (1.0.0) and ADR 0272 (1.1.0) exposure declarations required
+		// `digest` from the model on load/asset_read and described it on search/describe.
+		let versions: &[(&str, &str, Value)] = match entry.id.as_str() {
+			"aidash.capability_search" => &[(
+				"1.0.0",
+				"Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
+				entry.schema.clone(),
+			)],
+			"aidash.capability_describe" => &[
+				(
+					"1.0.0",
+					"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+					entry.schema.clone(),
+				),
+				(
+					"1.1.0",
+					"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+					entry.schema.clone(),
+				),
+			],
+			"aidash.capability_load" => &[
+				(
+					"1.0.0",
+					"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
+					json!({"type":"object","required":["alias","digest"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"}},"additionalProperties":false}),
+				),
+				(
+					"1.1.0",
+					"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+					json!({"type":"object","required":["alias","digest"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"}},"additionalProperties":false}),
+				),
+			],
+			"aidash.skill_asset_read" => &[(
+				"1.0.0",
+				"Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
+				json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":{"type":"string"},"digest":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
+			)],
 			_ => continue,
 		};
-		for (version, schema) in archived {
+		for (version, description, schema) in versions {
 			let mut old = entry.clone();
 			old.version = (*version).into();
-			old.schema = serde_json::from_str(schema)?;
+			old.description.insert("en".into(), (*description).into());
+			old.schema = schema.clone();
 			legacy.push(old);
 		}
 	}
@@ -615,6 +633,27 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		// Restore the two document schemas first. All earlier pins derive
+		// from their pre-ADR 0271 descriptions.
+		let document = match operation {
+			"topology_check" => Some(aidash_domain::topology::task_plan::schema()),
+			"task_plan_apply" => Some(aidash_domain::topology::task_plan::change_schema()),
+			_ => None,
+		};
+		let prior_document = document.map(crate::tools::conductor::before_fold_verification);
+		if let Some((current, prior)) = document.zip(prior_document.as_ref()) {
+			let description = entry
+				.description
+				.get_mut("en")
+				.expect("English tool description");
+			*description = description.replace(
+				&serde_json::to_string(current)?,
+				&serde_json::to_string(prior)?,
+			);
+			let mut frozen = entry.clone();
+			frozen.version = "1.4.0".into();
+			legacy.push(frozen);
+		}
 		// Conductor Requests (ADR 0240) added `resolves` (and `dispositions`)
 		// to the change tools and a required reason to task_plan_reject. The
 		// declaration before them is frozen here, and every earlier version
@@ -648,11 +687,7 @@ fn legacy_conducted_tool_entries(
 					.description
 					.get_mut("en")
 					.expect("English tool description");
-				let schema = if operation == "topology_check" {
-					aidash_domain::topology::task_plan::schema()
-				} else {
-					aidash_domain::topology::task_plan::change_schema()
-				};
+				let schema = prior_document.as_ref().expect("embedded document schema");
 				*description = description.replace(
 					&serde_json::to_string(schema)?,
 					&serde_json::to_string(&prior_media_schema(schema))?,
@@ -787,30 +822,6 @@ pub fn legacy_fixed_goal_entries(
 	Ok(old)
 }
 
-/// Keep the 1.0.0 exposure tool declarations (before ADR 0272 retired
-/// exposure budgets) available to upgraded Tenant Registries byte for byte.
-pub fn legacy_exposure_entries(
-	validation: &DefinitionValidation,
-	node: &str,
-) -> Result<Vec<Entry>> {
-	let mut old = Vec::new();
-	for mut entry in entries(validation, node)? {
-		let description = match entry.id.as_str() {
-			"aidash.capability_describe" => {
-				"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget."
-			}
-			"aidash.capability_load" => {
-				"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first."
-			}
-			_ => continue,
-		};
-		entry.version = "1.0.0".into();
-		entry.description.insert("en".into(), description.into());
-		old.push(entry);
-	}
-	Ok(old)
-}
-
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -832,12 +843,11 @@ fn legacy_tool_entries(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(legacy_workspace_entries(validation, node)?
 		.into_iter()
-		.chain(legacy_exposure_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
-		.chain(legacy_memory_and_skill_entries(validation, node)?)
+		.chain(legacy_exposure_entries(validation, node)?)
 		.chain(legacy_conducted_tool_entries(validation, node)?)
 		.chain(legacy_agent_discovery_entries(validation, node)?)
 		.chain(pinned_human_entries(validation, node)?)
@@ -855,6 +865,11 @@ pub fn pinned_declarations(
 		.chain(preinstalled_entries(validation, node)?)
 		.chain(offered_entries(validation, node)?)
 		.chain(legacy_tool_entries(validation, node)?)
+		.chain(configurator::legacy_definitions(node)?)
+		.chain(conductor::definitions_for_version(
+			node,
+			conductor::TOPOLOGY_VERSION,
+		)?)
 		.chain(pre_scratch_entries(validation, node)?))
 }
 
@@ -1114,10 +1129,15 @@ pub fn is_builtin(entry: &Entry) -> bool {
 	let conductor = matches!(entry.id.as_str(), conductor::ID | conductor::GUIDE)
 		&& aidash_domain::tool::conductor::supports_version(&entry.version);
 	let configurator = matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
-		&& entry.version == configurator::VERSION;
+		&& matches!(
+			entry.version.as_str(),
+			configurator::VERSION | configurator::PREVIOUS_VERSION
+		);
 	if conductor || configurator {
 		let definitions = if conductor {
 			conductor::definitions_for_version(node, &entry.version)
+		} else if entry.version == configurator::PREVIOUS_VERSION {
+			configurator::legacy_definitions(node)
 		} else {
 			configurator::definitions(node)
 		};
@@ -1144,6 +1164,8 @@ pub fn is_builtin(entry: &Entry) -> bool {
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::{builtin_skills, memory_defaults};
 	if (reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()))
+		|| (reference.id == agents::SCRIPT_RUNNER_ID
+			&& reference.version == agents::SCRIPT_RUNNER_VERSION)
 		|| builtin_skills::contains(&reference.id, &reference.version)
 	{
 		return true;
@@ -1151,9 +1173,11 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	if (matches!(
 		reference.id.as_str(),
 		configurator::ID | configurator::GUIDE
-	) && reference.version == configurator::VERSION)
-		|| (matches!(reference.id.as_str(), conductor::ID | conductor::GUIDE)
-			&& aidash_domain::tool::conductor::supports_version(&reference.version))
+	) && matches!(
+		reference.version.as_str(),
+		configurator::VERSION | configurator::PREVIOUS_VERSION
+	)) || (matches!(reference.id.as_str(), conductor::ID | conductor::GUIDE)
+		&& aidash_domain::tool::conductor::supports_version(&reference.version))
 	{
 		return true;
 	}
@@ -1175,7 +1199,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
 		// The declarations before Conductor Requests (ADR 0240).
-		|| (reference.version == "1.4.0" && operation == "topology_apply")
+		|| (reference.version == "1.4.0" && matches!(operation, "topology_apply" | "topology_check" | "task_plan_apply"))
 		|| (reference.version == "1.3.0" && operation == "task_plan_apply")
 		|| (reference.version == aidash_domain::tool::conductor::LOST_CALL_HUMAN_REQUEST
 			&& operation == "human_request")
@@ -1213,7 +1237,6 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 			| "aidash.task_assign"
 			| "aidash.workspace_wait"
 			| "aidash.agent_discover"
-			| "aidash.skill_read"
 	) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(

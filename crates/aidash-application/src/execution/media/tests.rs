@@ -66,6 +66,7 @@ fn model() -> ModelConfig {
 		cache_mode: None,
 
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 
@@ -595,6 +596,7 @@ impl SelectedMediaScope for FileScope {
 	}
 	async fn thread_attachment(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		self.calls

@@ -292,11 +292,12 @@ impl Plugin {
 		self.contract().replay_safe()
 	}
 
-	/// A tool that leaves Aidash is read by what its transport knows; `echo` and a
+	/// A tool that leaves Aidash, or runs an author's program, is read by what its
+	/// transport knows; `echo` and a
 	/// delegation answer in Aidash's own fixed shape.
 	pub fn agent_result(&self, receipt: Value) -> aidash_domain::agent_result::AgentResult {
 		match &self.config {
-			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } | ToolConfig::Script { .. } => {
 				aidash_domain::agent_result::AgentResult::from_transport(receipt)
 			}
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
@@ -514,12 +515,13 @@ impl Plugin {
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
-					.create_task(&format!("{key}:task"), &input)
+					.create_task(outside, &format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				let delegated = ctx
 					.operations
 					.delegate_with_key(
+						outside,
 						&delegation_key,
 						task.id,
 						node_id,
@@ -534,6 +536,11 @@ impl Plugin {
 						words,
 					}
 				})
+			}
+			ToolConfig::Script { .. } => {
+				ctx.operations
+					.script_tool(outside, key, &EntityRef::from(&self.entry), input)
+					.await
 			}
 		}
 	}
@@ -624,6 +631,7 @@ impl Builtin {
 	/// See `ExecutionTool::recorded`. The input is prepared as `invoke` prepares it.
 	pub async fn recorded(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -633,7 +641,9 @@ impl Builtin {
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		arguments::omit_optional_placeholders(schema, &mut input);
-		ctx.operations.conducted(self.name, input, key).await
+		ctx.operations
+			.conducted(outside, self.name, input, key)
+			.await
 	}
 
 	pub async fn invoke(
@@ -772,7 +782,7 @@ impl Builtin {
 					},
 					_ => unreachable!(),
 				};
-				ctx.operations.subnode_command(key, &command).await
+				ctx.operations.subnode_command(outside, key, &command).await
 			}
 			"subnode_create" => {
 				let leader = agent_reference(required(&input, "leader")?)?;
@@ -801,39 +811,8 @@ impl Builtin {
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
 				};
-				let subnode = ctx.operations.subnode_create(key, &create).await?;
+				let subnode = ctx.operations.subnode_create(outside, key, &create).await?;
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
-			}
-			"skill_read" => {
-				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
-					.map_err(|error| Error::Invalid(error.to_string()))?;
-				let path = required(&input, "path")?;
-				if !ctx
-					.operations
-					.registered_skills()
-					.await?
-					.contains(&reference)
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
-				}
-				let file = ctx
-					.operations
-					.skill_files(&reference)
-					.await?
-					.into_iter()
-					.find(|file| file.path == path)
-					.ok_or_else(|| {
-						Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed())
-					})?;
-				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-				let max_chars = input["max_chars"].as_u64().unwrap_or(8000).min(16000) as usize;
-				let total = file.content.chars().count();
-				let start = offset.min(total);
-				let text: String = file.content.chars().skip(start).take(max_chars).collect();
-				let end = start + text.chars().count();
-				Ok(
-					json!({"path":path,"text":text,"encoding":file.encoding.as_deref().unwrap_or("utf8"),"offset":start,"total_chars":total,"next_offset":if end < total { Some(end) } else { None }}),
-				)
 			}
 			"agent_discover" => {
 				let mut input = input;
@@ -858,7 +837,9 @@ impl Builtin {
 				] {
 					*filter = filter.take().filter(|value| !value.trim().is_empty());
 				}
-				ctx.operations.discover(&search, target.as_ref()).await
+				ctx.operations
+					.discover(outside, &search, target.as_ref())
+					.await
 			}
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -903,9 +884,10 @@ impl Builtin {
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				let created = ctx.operations.create_task(key, &task).await?;
+				let created = ctx.operations.create_task(outside, key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key( &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
+					let delegated = async { let agent: EntityRef = serde_json::from_value(assignee["agent"].clone())?; let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent}); crate::registry::bindings::execution::validate_bound_input( binding, &arguments, )?; binding.narrow.apply(&mut arguments)?; let descriptor: aidash_domain::tool::providers::ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?; let mut contract = descriptor.declared_contract(binding.identity.clone())?; contract.behavior.concurrency = contract .behavior .concurrency .narrowed(binding.narrow.concurrency); let call = aidash_domain::provider::ToolCall { id: format!("{key}:delegate"), name: binding .alias .clone() .ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?, arguments, }; ctx.operations .authorize_delegation(outside,&call, &contract) .await?; let delegation = ctx .operations .delegate_with_key(
+							outside, &format!("{key}:delegate"), created.id, required(&assignee, "node_id")?, &agent, task.task_model.as_ref(), ) .await?; Ok::<Value, Error>(delegation) } .await;
 					return after_kept_step(
 						after_remote_effect(
 							created.id,
@@ -927,6 +909,7 @@ impl Builtin {
 				Ok(json!(
 					ctx.operations
 						.assign(
+							outside,
 							id,
 							required(&input, "policy_id")?,
 							required(&input, "reason")?,
@@ -983,7 +966,7 @@ impl Builtin {
 				}
 				let delegated = ctx
 					.operations
-					.delegate_with_key(key, id, node, &agent, selection.as_ref())
+					.delegate_with_key(outside, key, id, node, &agent, selection.as_ref())
 					.await;
 				let delegated = after_remote_effect(id, delegated);
 				match goal {
@@ -1047,6 +1030,7 @@ impl Builtin {
 			"thread_observe" => {
 				ctx.operations
 					.observation(
+						outside,
 						input["offset"].as_u64().unwrap_or(0) as usize,
 						input["limit"]
 							.as_u64()
@@ -1065,7 +1049,7 @@ impl Builtin {
 				if kind == "attachment" {
 					return ctx
 						.operations
-						.attachment(id, input["representation"] == "model_input")
+						.attachment(outside, id, input["representation"] == "model_input")
 						.await;
 				}
 				if input.get("representation").is_some() {
@@ -1077,11 +1061,11 @@ impl Builtin {
 				let maximum = input["max_chars"].as_u64().unwrap_or(8000) as usize;
 				if let Some(thread) = thread_read_subnode(ctx.run.thread_id, &input)? {
 					ctx.operations
-						.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+						.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 						.await
 				} else {
 					ctx.operations
-						.read_record_chunk(kind, id, offset, maximum)
+						.read_record_chunk(outside, kind, id, offset, maximum)
 						.await
 				}
 			}
@@ -1225,10 +1209,12 @@ impl Builtin {
 							CallRefusal::ParticipantOrUncertainCall.refused(),
 						));
 					}
-					ctx.operations.ask_lost_call(call, prompt, key).await?
+					ctx.operations
+						.ask_lost_call(outside, call, prompt, key)
+						.await?
 				} else if let Some(participant) = participant {
 					ctx.operations
-						.ask_participant(participant, kind, prompt, key)
+						.ask_participant(outside, participant, kind, prompt, key)
 						.await?
 				} else {
 					ctx.operations.human_request(kind, prompt, key).await?
@@ -1238,7 +1224,8 @@ impl Builtin {
 			"capability_search"
 			| "capability_describe"
 			| "capability_load"
-			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
+			| "capability_unload"
+			| "skill_asset_read" => exposure::invoke(outside, self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(outside, key, self.name, input).await,
 			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
@@ -1376,13 +1363,6 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Create a Run-scoped Subnode with approved members and a narrower allowance. Name built-in tools by operation and other tools as registry_deployment/tools/id@version.",
 			schema: json!({"type":"object","required":["leader","members","allowance"],"properties":{"leader":string,"members":{"type":"array","minItems":1,"items":string},"allowance":{"type":"object","required":["tools","secrets"],"properties":{"tools":{"type":"array","items":string},"secrets":{"type":"array","items":string}},"additionalProperties":false},"title":string},"additionalProperties":false}),
-		},
-		Builtin {
-			name: "skill_read",
-			contract: aidash_domain::tool::builtin_contract("skill_read")
-				.expect("declared builtin"),
-			description: "Read a file bundled with one of this agent's registered Skills. Use the exact Skill id/version and relative path listed in the Skill instructions; continue from next_offset when present. Binary files are returned as base64 text with an encoding field. The returned chunk is capped to fit the active request budget; if deferred is true, continue on a later turn.",
-			schema: json!({"type":"object","required":["skill","path"],"properties":{"skill":entity_ref,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "agent_discover",
@@ -1641,29 +1621,29 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "capability_search",
 			contract: aidash_domain::tool::builtin_contract("capability_search")
 				.expect("declared builtin"),
-			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated.",
+			description: "Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary and whether it is loaded. Continue with next_cursor when truncated.",
 			schema: json!({"type":"object","properties":{"query":string,"cursor":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_describe",
 			contract: aidash_domain::tool::builtin_contract("capability_describe")
 				.expect("declared builtin"),
-			description: "Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			description: "Describe one Discoverable capability by alias: its exact identity, the full tool definition or Skill file inventory, and its measured byte size.",
 			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "capability_load",
 			contract: aidash_domain::tool::builtin_contract("capability_load")
 				.expect("declared builtin"),
-			description: "Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
-			schema: json!({"type":"object","required":["alias","digest"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
+			description: "Load a Discoverable capability by alias. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			schema: json!({"type":"object","required":["alias"],"properties":{"alias":string,"digest":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "skill_asset_read",
 			contract: aidash_domain::tool::builtin_contract("skill_asset_read")
 				.expect("declared builtin"),
-			description: "Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
-			schema: json!({"type":"object","required":["alias","digest","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
+			description: "Read a file packaged with a Skill by its capability alias and relative path. Continue from next_offset when present. Binary files return metadata only.",
+			schema: json!({"type":"object","required":["alias","path"],"properties":{"alias":string,"digest":string,"path":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":1}},"additionalProperties":false}),
 		},
 	];
 	entries

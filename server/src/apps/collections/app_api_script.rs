@@ -1,0 +1,159 @@
+//! App API operations beyond Records and Aidash data (`POST /api/app`, #1657
+//! d12-d24): Script tools, Duty events, single model questions, Agents and logs.
+//! Every one checks what the caller's version declares and the caller's Node,
+//! then acts with the authority of the person behind the caller.
+
+pub mod agents;
+pub mod events;
+pub mod logs;
+pub mod model;
+pub mod tools;
+
+use super::repository::{WriteKey, request_keys::RequestKey};
+use crate::apps::identity::services::run_inputs::record_reads;
+use crate::apps::registry::services::script_calls::run_metadata;
+use crate::authorization::{access::Access, identity::SubjectIdentity};
+use crate::{Error, Result};
+use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
+use aidash_domain::digest::{Sha256Writer, write_canonical_value};
+use aidash_domain::nodes::NodeName;
+use aidash_domain::provenance::{Content, ContentKind};
+use async_graphql::ErrorExtensions;
+use serde_json::Value;
+use uuid::Uuid;
+
+/// A GraphQL error whose `extensions.code` names the kind of failure.
+pub fn gql_error(error: Error) -> async_graphql::Error {
+	let code = match &error {
+		Error::Unauthorized | Error::CredentialUnauthorized(_) => "UNAUTHORIZED",
+		Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::AuthorityRefused(_) => {
+			"FORBIDDEN"
+		}
+		Error::NotFound(_) => "NOT_FOUND",
+		Error::Conflict(_) => "CONFLICT",
+		Error::BudgetExhausted { .. } => "BUDGET_EXHAUSTED",
+		Error::Refused(_) | Error::ToolRefused(_) => "REFUSED",
+		Error::Unprocessable(_) => "UNPROCESSABLE",
+		Error::Invalid(_) | Error::InvalidDocument(_) => "INVALID",
+		Error::Unavailable(_) => "UNAVAILABLE",
+		_ => "INTERNAL",
+	};
+	async_graphql::Error::new(error.to_string()).extend_with(|_, ext| {
+		ext.set("code", code);
+	})
+}
+
+/// Inline Router and Watcher code only reads Records and calls the tools its
+/// Duty lists (#1657 d23).
+fn refuse_inline(scope: &AppCallerScope, what: &str) -> Result<()> {
+	if scope.caller_kind == AppCallerKind::InlineScript {
+		return Err(Error::Invalid(format!(
+			"an inline script may not {what}; call an approved Script tool instead"
+		)));
+	}
+	Ok(())
+}
+
+fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {
+	let node = NodeName::parse(raw)?;
+	scope.require_node(&node)?;
+	Ok(node)
+}
+
+/// The same caller and key always give the same ID, whoever else uses the key.
+/// A subject is a name within its Tenant only.
+fn keyed_id(
+	kind: &str,
+	scope: &AppCallerScope,
+	(tenant, subject): (&str, &str),
+	parts: &[&str],
+) -> Uuid {
+	let caller = match (scope.invocation_id, scope.run_id) {
+		(Some(invocation), _) => format!("invocation:{invocation}"),
+		(None, Some(run)) => format!("run:{run}"),
+		(None, None) => format!("subject:{subject}"),
+	};
+	let mut name = vec![];
+	for part in ["aidash-app-api", tenant, kind, &caller]
+		.iter()
+		.chain(parts)
+	{
+		name.extend((part.len() as u64).to_be_bytes());
+		name.extend(part.as_bytes());
+	}
+	Uuid::new_v5(&Uuid::NAMESPACE_OID, &name)
+}
+
+/// The key of a request that happens once for its caller and Node. The same key
+/// with another `request` is refused.
+fn request_key(
+	kind: &str,
+	scope: &AppCallerScope,
+	identity: &SubjectIdentity,
+	target: &[&str],
+	key: &str,
+	request: &Value,
+) -> Result<RequestKey> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"an idempotency key must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	let mut digest = Sha256Writer::new();
+	write_canonical_value(&mut digest, request)?;
+	Ok(RequestKey {
+		id: keyed_id(
+			kind,
+			scope,
+			(&identity.tenant, &identity.subject),
+			&[target, &[key]].concat(),
+		),
+		digest: digest.finish_prefixed(),
+	})
+}
+
+/// Makes what the Run `child` returned a source of the calling Run. Whoever
+/// loses access to what the child read then loses the caller's copy too.
+async fn record_child_read(access: &mut Access, scope: &AppCallerScope, child: Uuid) -> Result<()> {
+	let Some(reader) = scope.run_id.filter(|reader| *reader != child) else {
+		return Ok(());
+	};
+	let thread = run_metadata(access, child)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("Run {child}")))?
+		.thread_id;
+	record_reads(
+		access.tx.as_mut(),
+		reader,
+		thread,
+		&[Content::new(ContentKind::Run, child)],
+	)
+	.await
+}
+
+/// The key of a Record write. It belongs to one caller, operation, Node and
+/// Collection, like the keys of events and Agent requests. `request` is all that
+/// the caller asked for: the same key with another request is refused.
+pub(super) fn record_write_key(
+	scope: &AppCallerScope,
+	identity: &SubjectIdentity,
+	operation: &str,
+	node: &str,
+	collection: Uuid,
+	key: &str,
+	request: &Value,
+) -> Result<WriteKey> {
+	let node = node_of(scope, node)?;
+	let RequestKey { id, digest } = request_key(
+		"record",
+		scope,
+		identity,
+		&[operation, node.as_str(), &collection.to_string()],
+		key,
+		request,
+	)?;
+	Ok(WriteKey::new(id, digest))
+}
+
+#[cfg(test)]
+mod tests;
