@@ -54,7 +54,6 @@ ADDITIONS = {
     ("GET", "/api/nodes/{node}/reports"): ("node-reports", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
-    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/memory/reconciliation/counter-evidence"): ("memory-reconciliation-counter-evidence-list", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/memory/reconciliation/supersessions"): ("memory-reconciliation-supersessions-list", "server/src/apps/knowledge/views/memory.rs"),
     ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
