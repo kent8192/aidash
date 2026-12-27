@@ -1026,45 +1026,39 @@ mod tests {
 	use super::operation_error;
 	use aidash_application::{Error, tools::after_kept_step};
 	use aidash_domain::{ForbiddenReason, agent_result::PART_COMMITTED, coordination::Refusal};
+	use reinhardt::StatusCode;
 
-	#[rstest::rstest]
-	fn a_native_operation_keeps_a_visible_authority_reason() {
-		let denied = crate::Error::ForbiddenBecause(ForbiddenReason::PolicyDenied);
-
-		let error = operation_error(denied);
-
-		assert!(matches!(
-			error,
-			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
-		));
-	}
-
-	#[rstest::rstest]
-	fn a_native_operation_keeps_absence_distinct_from_invalid_input() {
-		let absent = crate::Error::NotFound("internal lookup detail".into());
-
-		let error = operation_error(absent);
-
-		assert!(matches!(error, Error::NotFound(_)));
+	fn assert_http_refusal(error: Error, status: StatusCode, message: &str) {
+		let response = crate::Error::from(error).http_response();
+		assert_eq!(response.status, status);
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body, serde_json::json!({"error": message}));
 	}
 
 	#[rstest::rstest]
 	fn a_native_conflict_is_still_an_input_refusal() {
 		let conflict = crate::Error::Conflict("stale revision".into());
 		let message = conflict.to_string();
-
 		let error = operation_error(conflict);
 
-		assert!(matches!(error, Error::Invalid(words) if words == message));
+		assert!(matches!(&error, Error::Invalid(words) if words == &message));
+		assert_http_refusal(error, StatusCode::BAD_REQUEST, &message);
 	}
 
 	#[rstest::rstest]
-	fn a_kept_step_keeps_the_reason_for_a_visible_follow_up() {
+	fn a_native_denial_keeps_its_reason_for_the_receipt_but_not_the_http_body() {
 		use aidash_domain::agent_result::Explain;
 		let reason = ForbiddenReason::PolicyDenied;
-		let error = operation_error(crate::Error::ForbiddenBecause(reason));
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = denied();
 
-		let receipt = after_kept_step(Err(error), |words| Refusal::FollowUpRefused { words })
+		assert!(matches!(
+			error,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+		));
+		assert_http_refusal(error, StatusCode::FORBIDDEN, "forbidden");
+
+		let receipt = after_kept_step(Err(denied()), |words| Refusal::FollowUpRefused { words })
 			.expect("the earlier step was committed");
 
 		assert_eq!(receipt[PART_COMMITTED], true);
@@ -1082,15 +1076,21 @@ mod tests {
 	fn a_kept_step_reports_hidden_and_missing_follow_ups_identically(
 		#[case] reason: ForbiddenReason,
 	) {
+		let absent = || operation_error(crate::Error::NotFound("missing resource".into()));
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = absent();
+		assert!(matches!(error, Error::NotFound(_)));
+		assert_http_refusal(error, StatusCode::NOT_FOUND, "missing resource");
+		assert_http_refusal(denied(), StatusCode::FORBIDDEN, "forbidden");
+
+		// The agent receipt conceals the distinction even though HTTP keeps it.
 		let receipt = |error| {
-			after_kept_step(Err(operation_error(error)), |words| {
-				Refusal::FollowUpRefused { words }
-			})
-			.expect("the earlier step was committed")
+			after_kept_step(Err(error), |words| Refusal::FollowUpRefused { words })
+				.expect("the earlier step was committed")
 		};
 
-		let hidden = receipt(crate::Error::ForbiddenBecause(reason));
-		let missing = receipt(crate::Error::NotFound("internal lookup detail".into()));
+		let hidden = receipt(denied());
+		let missing = receipt(absent());
 
 		assert_eq!(hidden[PART_COMMITTED], true);
 		assert_eq!(hidden, missing);
