@@ -18,8 +18,7 @@ def fixture():
         "interruptions": [],
         "violations": [],
         "submitted": [
-            dict(page=i, item=f"p{i}", source_digest="1" * 64)
-            for i in range(1, 361)
+            dict(page=i, item=f"p{i}", source_digest="1" * 64) for i in range(1, 361)
         ],
         "completions": [
             dict(
@@ -27,6 +26,7 @@ def fixture():
                 page=i + 1,
                 item=f"p{i + 1}",
                 task=f"t{i}",
+                receipt=f"journal:{i}",
             )
             for i in range(17)
         ],
@@ -40,7 +40,9 @@ class OcrTrial(unittest.TestCase):
         trial = fixture()
         trial["completions"][:0] = [
             dict(trial["completions"][0], seconds=2 * HOUR + 20),
-            dict(seconds=HOUR, page=100, item="p100", task="t100"),
+            dict(
+                seconds=HOUR, page=100, item="p100", task="t100", receipt="journal:100"
+            ),
             dict(seconds=END, page=101, item="p101", task="t101"),
         ]
         report = summarize(trial)
@@ -49,6 +51,62 @@ class OcrTrial(unittest.TestCase):
         self.assertIsNone(report["hours"][0]["database"])
         trial["completions"].pop()
         self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_missing_receipt_is_not_a_verified_completion(self):
+        trial = fixture()
+        del trial["completions"][0]["receipt"]
+        result = summarize(trial)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(result["hours"][0]["completed"], 9)
+
+    def test_attempt_replay_and_unknown_are_distinct_from_new_input(self):
+        trial = fixture()
+        first = dict(
+            seconds=1,
+            attempt_id="a",
+            outcome="completed",
+            input_tokens=100,
+            cache_read_tokens=0,
+            run_id="r",
+            purpose="main",
+            cache_diagnostic={"cause": "initial"},
+        )
+        second = dict(
+            first,
+            seconds=HOUR,
+            attempt_id="b",
+            input_tokens=200,
+            cache_read_tokens=150,
+            cache_diagnostic=dict(
+                previous="a", previous_input_tokens=100, cause="new_input"
+            ),
+        )
+        trial["usage"] = [
+            first,
+            first,
+            second,
+            dict(
+                second,
+                seconds=2 * HOUR,
+                attempt_id="c",
+                outcome="unknown",
+                cache_read_tokens=None,
+                input_tokens=None,
+                cache_diagnostic=None,
+            ),
+        ]
+        result = summarize(trial)
+        self.assertEqual(result["hours"][0]["provider"]["measured"], 1)
+        self.assertEqual(result["hours"][1]["provider"]["input_cache_ratio"], 0.75)
+        self.assertEqual(
+            result["hours"][1]["provider"]["cache"]["previous_input"]["rate"], 1
+        )
+        self.assertIsNone(result["provider"]["cache"]["hit"]["rate"])
+        self.assertEqual(result["provider"]["missing_diagnostics"], 1)
+        self.assertEqual(result["provider"]["outcomes"], {"completed": 2, "unknown": 1})
+        trial["usage"].append(dict(first, input_tokens=90))
+        with self.assertRaises(ValueError):
+            summarize(trial)
 
     def test_an_interrupted_or_exhausted_trial_cannot_pass(self):
         for change in [
@@ -147,6 +205,84 @@ class OcrTrial(unittest.TestCase):
         self.assertIsNone(
             provider_stats([{"outcome": "rejected"}])["input_cache_ratio"]
         )
+
+
+class Campaign(unittest.TestCase):
+    def test_same_root_receipts_drive_bytes_and_validation_are_all_required(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from ocr_transaction_trial import campaign
+
+        with TemporaryDirectory() as temp:
+            drive = Path(temp)
+            source, ocr, skill = b"pdf", b"one\ntwo", b"# SKILL"
+            for path, data in zip(("book", "pages", "SKILL.md"), (source, ocr, skill)):
+                (drive / path).write_bytes(data)
+
+            def digest(data):
+                return sha256(data).hexdigest()
+
+            item = dict(
+                root="r", item="i", task="t", receipt="journal:1", outcome="completed"
+            )
+            page = dict(
+                item,
+                book="book",
+                kind="ocr",
+                path="pages",
+                sha256=digest(ocr),
+                first=1,
+                last=2,
+            )
+            release = dict(
+                item, book="book", kind="skill", path="SKILL.md", sha256=digest(skill)
+            )
+            usage = dict(
+                root="r",
+                run_id="a",
+                purpose="main",
+                model_id="reader",
+                attempt_id="1",
+                outcome="completed",
+                input_tokens=120,
+                cache_read_tokens=0,
+                cache_diagnostic={"cause": "initial"},
+            )
+            trial = dict(
+                sha="a" * 40,
+                roots=["r"],
+                items=["i"],
+                settlements=[item, item],
+                books=[dict(path="book", sha256=digest(source), pages=2)],
+                publications=[page, release],
+                validated_skills=[digest(skill)],
+                attempts=["1"],
+                usage=[usage, usage],
+            )
+
+            def check(**changes):
+                return campaign(trial | changes, drive, expected=(1, 2))
+
+            self.assertEqual(check()["status"], "pass")
+            self.assertEqual(check()["verified_pages"], 2)
+            self.assertEqual(check()["provider"]["measured"], 1)
+            for change in [
+                dict(roots=["r", "r"]),
+                dict(usage=[]),
+                dict(validated_skills=[]),
+                dict(usage=[dict(usage, outcome="dispatched")]),
+                dict(usage=[dict(usage, root="other")]),
+                dict(settlements=[item, dict(item, receipt="journal:2")]),
+                dict(publications=[dict(page, last=1), release]),
+                dict(publications=[page, page, release]),
+                dict(publications=[dict(page, task="other"), release]),
+                dict(publications=[dict(page, path="../pages"), release]),
+            ]:
+                with self.subTest(change=change):
+                    self.assertNotEqual(check(**change)["status"], "pass")
+            (drive / "pages").write_bytes(b"replacement")
+            self.assertNotEqual(check()["status"], "pass")
 
 
 if __name__ == "__main__":
