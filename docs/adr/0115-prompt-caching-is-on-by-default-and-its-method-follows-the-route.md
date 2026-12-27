@@ -76,6 +76,8 @@ The ChatGPT plan route (Sign in with ChatGPT, `api.openai.com/v1`) gets its own 
 | `developer` message, `session-id` header, `prompt_cache_key` | 1 / –                     | 90.2 % / –    | 91.3 %                                            |
 | The same, from this change's binary                          | – / 6                     | – / 92.7 %    | 97.8 %                                            |
 
+The [acceptance check for #1188](https://github.com/kent8192/aidash/issues/1188#issuecomment-7254542292) starts at call **three**. With the header and key, 20/22 calls (90.9 %) in the solo replay and 129/132 (97.7 %) across six concurrent Runs read at least the previous input minus 1,024 tokens. Both cleared the 90 % threshold and the 85 % cache ratio threshold. The capped replays did not validate a complete Skill. That check requires an uncapped writer Run and the baseline output validator.
+
 The measurements show two separate causes.
 
 - **Instructions are never cached.** From GPT-6.2 on, OpenAI appends top-level `instructions` after `input` and never caches them, so every request left a never-read tail of exactly 5,337 tokens, the size of the instructions. Moving them into the first `input` item cut that tail to about 95 tokens.

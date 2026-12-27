@@ -41,8 +41,14 @@ The provider puts its tool definitions before any `input`, so the salt cannot co
 
 ## Amendment (2026-11-30, #1199)
 
-The OpenRouter Responses route (`wire_api = responses`) also sends the Tenant Cache Salt and the instructions together in the first `input` item, a `developer` message, and sends top-level `instructions` empty. When the request has a salt, it is the first line of that message. This puts the salt before the conversation history in the request sent to OpenRouter. OpenRouter's forwarding and the upstream cache behavior remain to be verified with a live probe.
+The OpenRouter Responses route (`wire_api = responses`) also sends the Tenant Cache Salt and the instructions together in the first `input` item, a `developer` message, and sends top-level `instructions` empty. When the request has a salt, it is the first line of that message. This puts the salt before the conversation history in the request sent to OpenRouter.
 
 The OpenRouter Chat route continues to send the salt as the first line of its `system` message.
 
 Amended by ADR 0188 (2026-12-11, #1487): on in-history routes a Load or Unload no longer ends the Stable Prefix; its change is an Exposure Entry in the conversation, and `cache_identity` digests the Request Head, which changes only at a head rewrite, a fallback or a route switch.
+
+## OpenRouter Responses measurements (2026-12-22, #1199)
+
+The [four-step probe](../operations/evidence/2026-12-22-openrouter-responses-probes/README.md#instructions-first-1199) compared both placements. On step four, GPT-6.2 Sol read 2,648 of 6,171 prompt tokens from cache with top-level instructions and 5,562 of 6,147 with the leading developer message. GPT-6.3 Astra read 2,560 of 6,070 and 5,504 of 6,090 respectively.
+
+Both models read cached tokens when the probe repeated the request and read zero when only the salt line changed. These calls measured cache behavior through OpenRouter. They did not expose the exact request forwarded upstream. [ADR 0251](0251-openrouter-responses-api-parity-and-per-family-default-promotion.md) tracks model-specific exceptions and the separate Agent Run checks.
