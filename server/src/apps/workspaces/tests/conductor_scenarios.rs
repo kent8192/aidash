@@ -1887,6 +1887,7 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 struct CompletionFault {
 	entered: tokio::sync::Notify,
 	resume: tokio::sync::Notify,
+	lost: std::sync::atomic::AtomicBool,
 	sends: Mutex<Vec<Value>>,
 }
 
@@ -1918,6 +1919,9 @@ impl reinhardt::http::Middleware for CompletionMiddleware {
 		}
 		let response = next.handle(request).await?;
 		if attempt == 2 && response.status.is_success() {
+			self.0
+				.lost
+				.store(true, std::sync::atomic::Ordering::Release);
 			return Ok(
 				reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
 					.with_json(&json!({"error":"fixture lost the Home receipt"}))
@@ -2908,8 +2912,41 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				say("All twelve receipts use yen."),
 				say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 			]);
+			let mut observed_pending = false;
 			for _ in 0..35 {
 				let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				if !observed_pending
+					&& completion_fault
+						.lost
+						.load(std::sync::atomic::Ordering::Acquire)
+				{
+					// A terminal Home is not evidence that its private counterpart committed.
+					assert_eq!(
+						a.store.task(&TEST_FIXTURE, child).await.unwrap().status,
+						aidash_domain::TaskStatus::Completed
+					);
+					assert!(!run.phase().is_terminal());
+					assert!(run.state.ending_tool().unwrap().finalizing);
+					assert!(run.context.final_settlement.is_some());
+					let private = b
+						.store
+						.snapshot(&TEST_FIXTURE, receiving_thread)
+						.await
+						.unwrap();
+					let root = private
+						.tasks
+						.iter()
+						.find(|task| task.parent_id.is_none())
+						.unwrap();
+					assert!(!root.status.is_terminal());
+					assert!(private.messages.iter().all(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_none_or(|end| end.task_id != root.id)
+					}));
+					observed_pending = true;
+				}
 				if run.phase().is_terminal() {
 					break;
 				}
@@ -2927,6 +2964,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			}
 			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
 			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			assert!(observed_pending, "the committed Home reply was not lost");
 			let key = run.completion_key();
 			{
 				let sends = completion_fault.sends.lock().unwrap();
