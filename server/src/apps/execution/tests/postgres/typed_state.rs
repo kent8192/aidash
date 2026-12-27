@@ -413,7 +413,7 @@ async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
 	let token = Uuid::new_v4();
 	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
 	assert_eq!(owned.id, run.id);
-	common::pause_leased_question(&store, &mut owned, token, Uuid::new_v4()).await;
+	common::pause_leased_question(&f, &mut owned, token).await;
 	let held = store
 		.control(&ACME, run.id, RunControlAction::Pause)
 		.await

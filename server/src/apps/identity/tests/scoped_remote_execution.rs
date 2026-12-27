@@ -781,19 +781,10 @@ async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
 ) {
 	let p = scoped_pair;
 	p.step().await;
-	let home = Home::new(p.b.clone(), p.run().await);
-	let saved = home
-		.human_request(
-			"QUESTION",
-			"Proceed?",
-			&format!("{}:resume-question", p.admission),
-		)
-		.await
-		.unwrap();
 	let token = Uuid::new_v4();
 	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
 	assert_eq!(run.id, p.admission);
-	common::pause_leased_question(&p.b.store, &mut run, token, saved.id).await;
+	common::pause_leased_question(&p.b, &mut run, token).await;
 	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	let (status, held) = request(&p.aa, &p.token, "POST", &path, json!({"action":"pause"})).await;
 	assert_eq!(status, 200, "{held}");

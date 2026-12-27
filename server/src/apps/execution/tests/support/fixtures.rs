@@ -2048,10 +2048,9 @@ pub fn fixture_json_set(
 /// writer overlay it. Only the continuation is fixture data.
 #[allow(dead_code)] // Shared by binaries that do not exercise Run control.
 pub async fn pause_leased_question(
-	store: &Store,
+	federation: &Federation,
 	run: &mut aidash_server::domain::Run,
 	token: Uuid,
-	request_id: Uuid,
 ) {
 	use aidash_application::{
 		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
@@ -2062,8 +2061,19 @@ pub async fn pause_leased_question(
 		database::lock_order::{self, LockKey, LockMode, LockResource},
 	};
 	use reinhardt::query::{Alias, Expr};
+	let store = &federation.store;
+	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
+	let question = home
+		.human_request(
+			"QUESTION",
+			"Proceed?",
+			&format!("{}:resume-question", run.id),
+		)
+		.await
+		.unwrap();
+	assert_eq!(question.run_id, run.id);
 	run.suspend(|resume| WaitingState::Human {
-		request_id,
+		request_id: question.id,
 		answer_by: None,
 		resume,
 	})
