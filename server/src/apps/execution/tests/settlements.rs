@@ -210,8 +210,8 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 		.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store.outside_versions(&acme, local.task_id).await.unwrap(),
-		vec![note]
+		store.outside_versions(&acme, &local).await.unwrap(),
+		vec![note.clone()]
 	);
 
 	// Represent a distinct, already admitted foreign Home Run in the same
@@ -233,16 +233,35 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 	assert_eq!(remote.task_id, local.task_id);
 	assert_ne!(remote.home_node, local.home_node);
 
-	// Exactly the unqualified repository lookup used by the production
-	// Completion collector in agent.rs before its local-vs-remote branch.
-	// When the repository takes qualified Run metadata, pass remote.metadata().
 	assert!(
 		store
-			.outside_versions(&acme, remote.task_id)
+			.outside_versions(&acme, &remote)
 			.await
 			.unwrap()
 			.is_empty(),
 		"a receiver must not collect a different Home's Outside Versions"
+	);
+	let foreign = aidash_domain::deliverable::OutsideVersion {
+		version: "foreign-only".into(),
+		..note.clone()
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(
+		tx.as_mut(),
+		&remote,
+		&format!("{}:1:0", remote.id),
+		&foreign,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		store.outside_versions(&acme, &remote).await.unwrap(),
+		vec![foreign]
+	);
+	assert_eq!(
+		store.outside_versions(&acme, &local).await.unwrap(),
+		vec![note]
 	);
 }
 
