@@ -76,6 +76,8 @@ pub(super) async fn shell(c: &CoreFixture, run: Uuid, revision: &Value, command:
 
 /// The second Layer is refused with the CSIStorageCapacity reason, or waits
 /// on a Pending volume where the cluster publishes none (#1384 decision 9).
+/// After the first Task ends, its final checkpoint must be saved and its
+/// PVC deleted before the second Task can run (#1423).
 #[rstest::rstest]
 #[tokio::test]
 async fn a_layer_the_cluster_cannot_hold_waits_or_is_refused_with_the_reason(
@@ -84,21 +86,7 @@ async fn a_layer_the_cluster_cannot_hold_waits_or_is_refused_with_the_reason(
 	runtime_fixture: (CoreFixture, aidash_server::domain::Run, CapabilityWorker),
 ) {
 	let (c, first, worker) = Box::pin(runtime_fixture).await;
-	room(c, first, worker, false).await;
-}
-
-/// After the refusal, ending the first Task releases its volume, and the
-/// second Layer then fits (#1384 decision 6).
-#[rstest::rstest]
-#[tokio::test]
-#[ignore = "#1423: an ended Layer that ran a Stint has no checkpoint row and is never released"]
-async fn an_ended_layers_released_volume_lets_the_refused_layer_fit(
-	#[future]
-	#[from(running_runtime)]
-	runtime_fixture: (CoreFixture, aidash_server::domain::Run, CapabilityWorker),
-) {
-	let (c, first, worker) = Box::pin(runtime_fixture).await;
-	room(c, first, worker, true).await;
+	room(c, first, worker).await;
 }
 
 /// Cancel `run`'s execution and drive its Task to a terminal status so its
@@ -146,12 +134,7 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 	}
 }
 
-async fn room(
-	c: CoreFixture,
-	first: aidash_server::domain::Run,
-	worker: CapabilityWorker,
-	release: bool,
-) {
+async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: CapabilityWorker) {
 	let stop = worker.stop.clone();
 	// The Space's own budget holds both Layers; only the cluster cannot.
 	space_capacity(&c, 80 << 30).await;
@@ -241,47 +224,9 @@ async fn room(
 	.await
 	.unwrap();
 	assert_eq!(pending, 0);
-	if !release {
-		stop.send(true).unwrap();
-		worker.await.unwrap().unwrap();
-		c.close().await;
-		return;
-	}
 
-	// Ending the first Task releases its volume once its prune checkpoint is
-	// saved; the second Task then fits.
 	end_task(&c, &first).await;
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
-	loop {
-		let released = sqlx::query_scalar::<_, bool>(
-			"SELECT state = 'released' FROM execution_task_layers WHERE task_id = $1",
-		)
-		.bind(first.task_id)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		if released {
-			eprintln!("first Layer volume released");
-			break;
-		}
-		if tokio::time::Instant::now() >= deadline {
-			let rows: Vec<(String,)> = sqlx::query_as(
-				"SELECT row_to_json(x)::text FROM (
-					SELECT 'layer' AS kind, l.task_generation, l.purpose, l.state AS retry, t.status::text AS task
-					FROM execution_task_layers l JOIN tasks t ON t.id = l.task_id WHERE l.task_id = $1
-					UNION ALL SELECT 'pod', p.generation, NULL, p.state, NULL FROM execution_task_pods p WHERE p.task_id = $1
-					UNION ALL SELECT 'checkpoint', NULL, c.kind, c.state, NULL FROM execution_layer_checkpoints c
-						JOIN execution_task_layers l ON l.id = c.layer_id WHERE l.task_id = $1
-				) x",
-			)
-			.bind(first.task_id)
-			.fetch_all(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-			panic!("the ended Task's volume was never released: {rows:?}");
-		}
-		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-	}
+	super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
 	let op = shell(&c, second.id, &retry_revision, "printf second").await;
 	let fitted = operation_until(&c, second.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(fitted["output"], "second");

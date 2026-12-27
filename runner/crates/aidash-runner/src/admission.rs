@@ -526,7 +526,8 @@ impl Controller {
 						"terminate",
 						"v2_limits",
 						"v2_ready",
-						"node-cache"
+						"node-cache",
+						"space-stream"
 					]
 				) && local
 					.sandbox

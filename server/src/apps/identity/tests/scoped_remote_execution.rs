@@ -3768,20 +3768,36 @@ async fn review_receiver_only_executor_activates_required_home(
 		)
 		.await
 		.unwrap();
-	let grant = Uuid::new_v4();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}})).await;
+	// Preparation locks the open Task and the Home index. Replaying it also
+	// has to read the existing grant while both locks are still held.
+	let path = format!("/api/tasks/{}/remote-grants", p.task);
+	let input = json!({
+		"id": p.grant,
+		"node_id": node_of(&p.b),
+		"agent": {"id":"research","version":"1.0.0"},
+		"ttl_seconds": 3600,
+		"semantic": {"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}
+	});
+	let (status, prepared) = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	assert_eq!(status, 200, "{prepared}");
+	assert_eq!(prepared["id"], p.grant.to_string());
+	assert_eq!(prepared["semantic"]["mode"], "required_home");
+	assert_eq!(
+		prepared["semantic"]["embedding"]["entry"],
+		input["semantic"]["embedding"]
+	);
+	assert!(prepared["semantic"]["index_revision"].as_i64().unwrap() > 0);
+	let (status, replay) = request(&p.aa, &p.token, "POST", &path, input).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay, prepared);
+
+	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
-		json!({}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	p.grant = grant;
 	p.admission = serde_json::from_value(body["admission_id"].clone()).unwrap();
+	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["admission_id"], p.admission.to_string());
+	assert_eq!(replay["run_id"], p.admission.to_string());
 	for _ in 0..10 {
 		if p.run().await.phase().as_str() == "COMPLETED" {
 			break;
@@ -4085,6 +4101,130 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	.await
 	.unwrap();
 	assert_eq!(grants, 1);
+	p.close().await;
+}
+
+/// An inherited model is a fallback, not authority to overwrite a person's
+/// selection made after the original command lease has committed.
+#[cfg(feature = "test-support")]
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let run = p.run().await;
+	let inherited = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	let mut selected = inherited.clone();
+	selected.reasoning_effort = Some(
+		if inherited.reasoning_effort == Some(aidash_domain::model::ReasoningEffort::Low) {
+			aidash_domain::model::ReasoningEffort::High
+		} else {
+			aidash_domain::model::ReasoningEffort::Low
+		},
+	);
+	assert_ne!(selected, inherited);
+	let home = Home::new(p.b.clone(), run);
+	let child = home
+		.create_task(
+			"model-race-child",
+			&NewTask {
+				task_model: None,
+				title: "Child with concurrent model selection".into(),
+				description: "Onward model selection race".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	assert!(child.task_model.is_none());
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let node = third.to_string();
+	let (entered, resume) = aidash_server::onward_model_regression::arm(child.id);
+	let delegate = home.delegate_with_key("model-race", child.id, &node, &agent);
+	let select = async {
+		tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+			.await
+			.unwrap()
+			.unwrap();
+		// Commit a competing selection independently. A refused Generation
+		// assignment rolls back its selection and cannot model this race.
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(json!(selected)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+					.and_where(Expr::col("task_model").is_null())
+					.and_where(Expr::col("id").eq(Expr::value(child.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
+		let (current, status): (Option<Value>, String) =
+			sqlx::query_as("SELECT task_model, status::text FROM tasks WHERE id = $1")
+				.bind(child.id)
+				.fetch_one(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(status, "OPEN");
+		assert_eq!(current, Some(json!(selected)));
+		resume.send(()).unwrap();
+	};
+	let (delegation, ()) = tokio::join!(delegate, select);
+	assert_eq!(delegation.unwrap().task_id, child.id);
+	assert_eq!(
+		home.delegate_with_key("model-race", child.id, &node, &agent)
+			.await
+			.unwrap()
+			.task_id,
+		child.id
+	);
+	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
+		.bind(child.id)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let inspections: Vec<Value> = sqlx::query_scalar(
+		"SELECT inspection->'task_model' FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	).bind(child.id).bind(&node).fetch_all(p.a.store.pool.fixture_driver()).await.unwrap();
+	// This fixture's fixed-model Agent attests the Task selection, while its
+	// own model binding remains fixed. Check persisted selection and inspection.
+	assert_eq!(
+		(current, inspections),
+		(Some(json!(selected)), vec![json!(selected)])
+	);
 	p.close().await;
 }
 
@@ -13891,5 +14031,79 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	.await;
 	assert_eq!(status, 409, "{replay}");
 	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
+	p.close().await;
+}
+
+/// A rejected generation assignment must not invalidate an activated, unclaimed
+/// Remote Grant by committing a new Task Model before request validation.
+#[rstest::rstest]
+#[tokio::test]
+async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let before = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(before.status, aidash_domain::TaskStatus::Open);
+	assert!(before.owner.is_none());
+	assert!(before.task_model.is_none());
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{description}");
+
+	// The optional Task Model is valid, but the generation reason is not.
+	// Returning 400 must leave the Task and its existing binding unchanged.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({
+			"policy_id": "missing",
+			"reason": "",
+			"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("generation reason")
+	);
+
+	// A valid reason reaches the live binding guard before policy lookup.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({"policy_id":"missing", "reason":"Select a worker",
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+
+	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(
+		after.task_model, before.task_model,
+		"rejected assignment changed the Task Model"
+	);
+	assert_eq!(after.revision, before.revision);
+	assert_eq!(after.status, before.status);
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(
+		status, 200,
+		"rejected assignment invalidated the grant: {description}"
+	);
+
+	for _ in 0..10 {
+		if p.run().await.phase().is_terminal() {
+			break;
+		}
+		p.step().await;
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let terminal = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(terminal.status, aidash_domain::TaskStatus::Completed);
 	p.close().await;
 }

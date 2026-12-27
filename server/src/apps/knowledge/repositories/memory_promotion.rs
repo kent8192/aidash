@@ -44,8 +44,8 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
 	query::{
-		Alias, BinOper, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, types::PgBinOper,
+		Alias, BinOper, ColumnRef, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SimpleExpr, types::PgBinOper,
 	},
 };
 use serde_json::{Value, json};
@@ -1147,16 +1147,54 @@ pub(crate) async fn write_promotion(
 		return Err(Error::Conflict("memory source revision changed".into()));
 	}
 
-	// Ensure the Personal original Episode exists so revoking a shared grant
-	// always leaves an intact Personal record.
-	if input.ctx.existing_episode.is_none() {
-		let personal_path = DocumentPath::parse(&format!("episodes/{source_id}.md"))?;
-		let mut personal_doc = Address {
-			tenant: input.tenant,
-			scope: &personal_scope,
-			path: &personal_path,
-		}
-		.row(
+	// Hold the sources before looking up grants, including on replay. Unshare
+	// takes the source exclusively before it withdraws any of its grants.
+	let mut personal_refs = input.inherited_provenance.clone();
+	personal_refs.insert(ProvenanceRef {
+		source_id,
+		source_revision,
+		grant_id: None,
+	});
+	if !phase2::admit(
+		tx,
+		input.tenant,
+		&personal_refs,
+		Some(input.actor_subject),
+		true,
+	)
+	.await?
+	{
+		return Err(Error::Invalid(
+			aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
+				PromotionBlockReason::SourceRevokedOrRestricted,
+			])),
+		));
+	}
+
+	// Two promotions can both have observed a missing original or grant.
+	// Serialize by the common source ID, including across target scopes,
+	// and read the winner's committed rows after acquiring the lock.
+	lock_order::advisory_xact(
+		&mut **tx,
+		lock_order::LockResource::AdvisoryMemoryPromotion,
+		lock_order::LockKey::Uuid(source_id),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("memory-promotion:{source_id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await?;
+	let personal_path = DocumentPath::parse(&format!("episodes/{source_id}.md"))?;
+	let personal = Address {
+		tenant: input.tenant,
+		scope: &personal_scope,
+		path: &personal_path,
+	};
+	if input.ctx.existing_episode.is_none() && personal.load(&mut **tx).await?.is_none() {
+		let mut personal_doc = personal.row(
 			DocumentKind::Episode,
 			input.title,
 			&input.ctx.candidate_markdown,
@@ -1170,27 +1208,6 @@ pub(crate) async fn write_promotion(
 		});
 		meta["topic"] = json!(phase2::topic(&meta));
 		personal_doc.metadata = meta.into();
-		let mut personal_refs = input.inherited_provenance.clone();
-		personal_refs.insert(ProvenanceRef {
-			source_id,
-			source_revision,
-			grant_id: None,
-		});
-		if !phase2::admit(
-			tx,
-			input.tenant,
-			&personal_refs,
-			Some(input.actor_subject),
-			true,
-		)
-		.await?
-		{
-			return Err(Error::Invalid(
-				aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
-					PromotionBlockReason::SourceRevokedOrRestricted,
-				])),
-			));
-		}
 		MemoryDocument::objects()
 			.insert_with_executor(&mut **tx, &personal_doc)
 			.await
@@ -1225,7 +1242,9 @@ pub(crate) async fn write_promotion(
 				.map_err(FrameworkError::from)?
 				.pop()
 			{
-				if existing.granted_by != input.actor_subject
+				if existing.source_id != source_id
+					|| existing.source_revision != source_revision
+					|| existing.granted_by != input.actor_subject
 					|| existing.scope_kind != target_scope_kind
 					|| existing.node != target_node
 				{
@@ -1237,21 +1256,36 @@ pub(crate) async fn write_promotion(
 					));
 				}
 				let virtual_path = format!("episodes/promoted-{}.md", existing.id);
-				let doc = MemoryDocument::objects()
-					.filter(MemoryDocument::field_tenant().eq(input.tenant))
-					.filter(MemoryDocument::field_virtual_path().eq(virtual_path.clone()))
-					.filter(MemoryDocument::field_revoked().eq(false))
-					.all_with_executor(&mut **tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.pop();
-				let topic = doc
-					.as_ref()
-					.and_then(|d| d.metadata.0["topic"].as_str().map(str::to_owned))
-					.unwrap_or_else(|| phase2::topic(&json!({"domain": [input.topic_domain]})));
+				let path = DocumentPath::parse(&virtual_path)?;
+				let doc = Address {
+					tenant: input.tenant,
+					scope: input.target_scope,
+					path: &path,
+				}
+				.load(&mut **tx)
+				.await?
+				.ok_or_else(|| Error::Conflict("promoted episode unavailable".into()))?;
+				// Phase 2 marks an Episode processed and assigns its topic path.
+				// Compare the reviewed domain, not that derived path.
+				let meta = &doc.metadata.0;
+				if doc.doc_kind != "episode"
+					|| meta["promoted_grant_id"] != json!(existing.id)
+					|| meta["promotion_source_kind"] != input.ctx.source_kind
+					|| meta["promotion_source_id"] != json!(input.ctx.source_key_uuid)
+					|| meta["promotion_idempotency_key"] != key
+					|| doc.title != input.title
+					|| doc.body != input.markdown
+					|| meta["domain"][0] != input.topic_domain
+				{
+					return Err(Error::Conflict("promotion idempotency key conflict".into()));
+				}
+				let topic = meta["topic"]
+					.as_str()
+					.map(str::to_owned)
+					.unwrap_or_else(|| phase2::topic(meta));
 				return Ok(PromotionWriteOutcome {
 					grant: existing,
-					document_id: doc.map(|d| d.id),
+					document_id: Some(doc.id),
 					virtual_path,
 					topic,
 					reused: true,
@@ -1287,7 +1321,9 @@ pub(crate) async fn write_promotion(
 		source_revision,
 		grant_id: Some(grant_id),
 	});
-	if !phase2::admit(tx, input.tenant, &refs, Some(input.actor_subject), true).await? {
+	// All sources in these refs are already held by the original's admission.
+	// Recheck the new grant without reacquiring sources after the promotion lock.
+	if !phase2::admit(tx, input.tenant, &refs, Some(input.actor_subject), false).await? {
 		return Err(Error::Invalid(
 			aidash_domain::memory::promotion::format_blocked_error(&BTreeSet::from([
 				PromotionBlockReason::MemoryDocumentSourceUnavailable,

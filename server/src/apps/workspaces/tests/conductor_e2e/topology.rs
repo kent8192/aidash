@@ -158,6 +158,15 @@ async fn require_call_approval(scenario: &Scenario) {
 		.unwrap()
 		.retain(|rule| rule["id"] != "call-unapproved");
 	common::replace_policy(&f.store, "acme", policy).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
 }
 
 /// Store an Agent Plugin copy and return the reference an Agent pins.
@@ -1344,6 +1353,121 @@ async fn a_model_less_agent_needs_a_named_model_and_a_pinned_agent_refuses_one(
 	);
 }
 
+/// A pinned model's Catalog restriction names its consuming Agent, not the
+/// Conductor planning that Agent (ADR 0095 and ADR 0192).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conducted_agent_can_use_its_own_restricted_pinned_model(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let seat = |agent: &str| {
+		let mut team = document();
+		team["participants"][0]["agent"] = json!(agent);
+		team
+	};
+	let intended = seat("model-worker@1.0.0");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call(
+				"topology_check",
+				json!({"document":seat("other-worker@1.0.0").to_string()}),
+			),
+			call("topology_check", json!({"document":intended.to_string()})),
+			call("topology_apply", json!({"document":intended.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Verify the restricted report."}),
+			),
+			ask_user("The team is in place; continue?"),
+		],
+	)
+	.await;
+
+	// Keep the Conductor's model unrestricted. Only the new child's model
+	// has a Catalog restriction, so a refused plan is not a failed Root Run.
+	let f = &scenario.runtime;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "child-model".into();
+	f.registry.register(&tenant, model).await.unwrap();
+	let reference = json!({"id":"child-model","version":"1.0.0"});
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	// Direct Agent approvals require their dependencies to be approved;
+	// a restriction can only name an existing subject or a co-approved
+	// Agent. Stage both approvals before the worker is ticked at all.
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":0,"enabled":true,"scope":"deployment"
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["revision"], 1, "{approved}");
+	register_agents(
+		&scenario,
+		&[
+			("model-worker", json!({"model":reference})),
+			("other-worker", json!({"model":reference})),
+		],
+	)
+	.await;
+	let subject = aidash_domain::qualified_agent(&address, "model-worker", "1.0.0");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node":address.node,"approvals":[{
+			"entry":reference,"expected_revision":1,"enabled":true,"scope":"deployment",
+			"restriction":{"subjects":[subject],"groups":[]}
+		}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	assert_eq!(approved[0]["restriction"]["subjects"], json!([subject]));
+
+	script_participants(&scenario, vec![], vec![say("Restricted report verified.")]);
+	scenario
+		.advance_until(|run| run.recovery.team_wait || run.recovery.handoff_task.is_some())
+		.await;
+	scenario
+		.advance_until(|run| {
+			!run.recovery.team_wait
+				&& run.recovery.handoff_task.is_none()
+				&& run.phase() == RunPhase::Waiting
+		})
+		.await;
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		!request["tools"].to_string().contains("goal_propose")
+			&& request["messages"]
+				.to_string()
+				.contains("Verify the restricted report.")
+	}));
+	// A different approved Agent using the same model is not a consumer
+	// named by its Catalog restriction.
+	assert_violation(&result_of(&scenario, 1), "models", "model_unavailable", "");
+	for index in [2, 3] {
+		let result = result_of(&scenario, index);
+		assert!(
+			violations(&result).is_empty() && result.contains("violations"),
+			"the intended Agent's model is approved: {result}"
+		);
+	}
+	let card = scenario.card().await;
+	assert_eq!(card["topology"]["revision"], 1, "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"][0]["agent"], "model-worker@1.0.0",
+		"{card}"
+	);
+}
+
 /// Rules 7 and 10 for a Node seat: it must consent, and work never returns to
 /// the Node it came from.
 #[rstest::rstest]
@@ -1610,6 +1734,90 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 
 // -------------------------------------------------------- approvals and edits
 
+/// Only the planned worker needs approval. A question on the Conductor
+/// would put the Card in Your turn even if the board missed the worker.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_planned_workers_approval_moves_the_owning_card_to_your_turn(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"source","deliverable":"Report","completion_criteria":"Cite the report.",
+		"topology":document(),"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+		],
+	)
+	.await;
+	// Only a participant may spend the worker reply. A Conductor can
+	// wake before the scheduler starts the planned Task.
+	let responses = scenario.responses.clone();
+	scenario.respond_with(move |request| {
+		if let Some(read) = required_read(request) {
+			return Some(read);
+		}
+		if request["tools"].as_array().is_some_and(|tools| {
+			tools
+				.iter()
+				.any(|tool| tool["function"]["name"] == "work_return")
+		}) {
+			return Some(call("plugin_0", json!({})));
+		}
+		responses
+			.lock()
+			.unwrap()
+			.is_empty()
+			.then(|| call("task_plan_read", json!({})))
+	});
+	require_call_approval(&scenario).await;
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	let (status, decision) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let store = &scenario.runtime.store;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+		if runs.iter().any(|run| {
+			run.id != scenario.run
+				&& common::awaited_tool_call(run).is_some_and(|(_, call)| call.name == "plugin_0")
+		}) {
+			break;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "no worker approval");
+		tick(&worker).await;
+	}
+
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let cards = board["your_turn"]["cards"].as_array().unwrap();
+	assert_eq!(cards.len(), 1, "{board}");
+	assert_eq!(cards[0]["thread_id"], json!(scenario.thread));
+	assert_eq!(cards[0]["open_questions"], 0);
+	assert_eq!(cards[0]["open_approvals"], 1);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
@@ -1627,15 +1835,6 @@ async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
 	.await;
 	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
 	require_call_approval(&scenario).await;
-	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
-	let (status, mode) = admin
-		.send(
-			"PUT",
-			&format!("/api/threads/{}/approval-mode", scenario.thread),
-			json!({"mode":"manual"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{mode}");
 	let waiting = scenario
 		.advance_until(|run| common::awaited_tool_call(run).is_some())
 		.await;
@@ -1680,15 +1879,6 @@ async fn the_requester_decides_whether_the_goal_is_written(
 	)
 	.await;
 	require_call_approval(&scenario).await;
-	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
-	let (status, mode) = admin
-		.send(
-			"PUT",
-			&format!("/api/threads/{}/approval-mode", scenario.thread),
-			json!({"mode":"manual"}),
-		)
-		.await;
-	assert_eq!(status, 200, "{mode}");
 	let waiting = scenario
 		.advance_until(|run| common::awaited_tool_call(run).is_some())
 		.await;
@@ -6151,6 +6341,10 @@ async fn set_agent_policy(
 }
 
 async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
+	confirm_manifest(scenario, None).await
+}
+
+async fn confirm_manifest(scenario: &Scenario, file: Option<(Uuid, &[u8])>) -> (Uuid, Uuid) {
 	let producer = json!({"revision": 0, "operations": [{"operation": "append", "task": {
 		"id": "threadlist",
 		"deliverable": "Manifest",
@@ -6206,6 +6400,52 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 			Some((thread.parse().unwrap(), msg.parse().unwrap()))
 		})
 		.unwrap_or_else(|| panic!("threadlist completion_message_id missing: {read}"));
+	if let Some((id, bytes)) = file {
+		use aidash_server::collaboration::models::ChannelAttachment;
+		use reinhardt::db::{associations::ForeignKeyField, orm::Model};
+
+		// This fixture has no Task Pod. Seed the source file before confirmation,
+		// leaving admission, delivery and the recipient's reads to the worker.
+		let attachment = ChannelAttachment {
+			id,
+			tenant: "acme".into(),
+			thread: ForeignKeyField::new(),
+			thread_id: result_thread,
+			uploaded_by: "worker".into(),
+			idempotency_key: id,
+			filename: "manifest.txt".into(),
+			media_type: "text/plain".into(),
+			sha256: aidash_server::capabilities::objects::digest(bytes),
+			size_bytes: bytes.len() as i64,
+			position: 0,
+			content: Some(bytes.to_vec()),
+			object: ForeignKeyField::new(),
+			object_id: None,
+			width: None,
+			height: None,
+			duration_ms: None,
+			wav_object: ForeignKeyField::new(),
+			wav_object_id: None,
+			wav_sha256: None,
+			wav_size_bytes: None,
+			message_key: Some(msg_id),
+			planned_completion: None,
+			description: None,
+			deliverable_id: None,
+		};
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.begin(&TEST_FIXTURE)
+			.await
+			.unwrap();
+		ChannelAttachment::objects()
+			.insert_with_executor(&mut *tx, &attachment)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
 	scenario.responses.lock().unwrap().push_front(call(
 		"task_plan_confirm",
 		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
@@ -6218,6 +6458,58 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		msg_id.to_string()
 	);
 	(result_thread, msg_id)
+}
+
+/// A dependent Entry Point reads the confirmed source, whose text carries
+/// no recipient-specific exchange notice. The digest must precede any copy.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_confirmed_result_exposes_the_attachment_digest_to_the_receiving_entry(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let id = Uuid::new_v4();
+	let bytes = b"volume-7,chapter-1";
+	let (_, message) = confirm_manifest(&scenario, Some((id, bytes))).await;
+	let receiver = doc(&["inspector"], json!([]), &["inspector"], &["inspector"]);
+	append_ocrsource(&scenario, &receiver, message);
+	let reads = vec![
+		call("thread_read", json!({"kind":"message","id":message})),
+		call(
+			"thread_read",
+			json!({"kind":"attachment","id":id,"representation":"metadata"}),
+		),
+	];
+	script_participants(&scenario, vec![("inspector", reads)], vec![]);
+	let metadata = || async {
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.filter_map(|run| root_tool_result(run, "thread_read"))
+			.find(|result| result["metadata"]["id"] == json!(id))
+	};
+	super::work_queue_items::tick_until_pred(&scenario, "confirmed file read", 80, || async {
+		metadata().await.is_some()
+	})
+	.await;
+	let result = metadata().await.unwrap();
+	assert_eq!(
+		result["metadata"],
+		json!({
+			"id": id,
+			"filename": "manifest.txt",
+			"media_type": "text/plain",
+			"size_bytes": bytes.len(),
+			"sha256": aidash_server::capabilities::objects::digest(bytes)
+		}),
+		"{result}"
+	);
 }
 
 fn plan_input_key(message: Uuid) -> String {

@@ -245,6 +245,27 @@ fn native_database_errors_preserve_retry_signals_without_exposing_diagnostics(
 }
 
 #[rstest]
+fn transaction_peer_distinguishes_a_refused_lock_from_an_occupied_gate(
+	database_error: DatabaseError,
+) {
+	use crate::apps::federation::transactions::services::protocol::peer_error;
+
+	let refusal = Error::Framework(database_error.with_code("55P03").into());
+	let through_port = Error::from(aidash_application::Error::from(refusal));
+	let busy = peer_error(through_port).http_response();
+	assert_eq!(busy.status.as_u16(), 503);
+	assert_eq!(busy.headers["retry-after"], "1");
+	assert!(!busy.headers.contains_key("x-aidash-transaction-pending"));
+	let body: Value = serde_json::from_slice(&busy.body).unwrap();
+	assert!(!body.to_string().contains("private database diagnostic"));
+
+	let pending = peer_error(Error::TransactionPending).http_response();
+	assert_eq!(pending.status.as_u16(), 503);
+	assert_eq!(pending.headers["retry-after"], "1");
+	assert_eq!(pending.headers["x-aidash-transaction-pending"], "1");
+}
+
+#[rstest]
 #[case("23514", "tasks_parent_cycle", 400)]
 #[case("23514", "tasks_dependencies_managed", 500)]
 #[case("23503", "tasks_dependency_cycle", 500)]
