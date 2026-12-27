@@ -3666,6 +3666,25 @@ impl WorkerAuthority {
 		input: Value,
 		key: &'a str,
 	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+		self.drive_tool_before_restore(
+			outside,
+			store,
+			run,
+			(name, key),
+			input,
+			std::future::ready(()),
+		)
+	}
+
+	fn drive_tool_before_restore<'a>(
+		&'a self,
+		outside: &'a mut aidash_application::OutsideTx,
+		store: &'a Store,
+		run: &'a Run,
+		(name, key): (&'a str, &'a str),
+		input: Value,
+		before_restore: impl std::future::Future<Output = ()> + Send + 'a,
+	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 		Box::pin(async move {
 			if !run.is_local(store.deployment.as_str()) {
 				return Err(Error::ForbiddenBecause(
@@ -3811,8 +3830,13 @@ impl WorkerAuthority {
 					.await
 			};
 			if was_active && !outer.is_active() {
+				// A Drive copy or publication may already have committed. Loss
+				// of the step's authority must leave the invocation STARTED
+				// and withhold its receipt, never report a rejected call.
+				before_restore.await;
 				self.refresh_pod_file_authority(&mut outer, store, run)
-					.await?;
+					.await
+					.map_err(authority_gone_after_effect)?;
 			} else if !was_active && outer.is_active() {
 				outer.release().await?;
 			}
