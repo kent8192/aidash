@@ -106,7 +106,7 @@ pub(crate) struct Output {
 }
 
 impl Output {
-	fn outside(version: &OutsideVersion) -> Self {
+	pub(crate) fn outside(version: &OutsideVersion) -> Self {
 		Self {
 			place: Place::Outside(version.clone()),
 			digest: None,
@@ -199,6 +199,24 @@ impl Output {
 			Place::Outside(version) => format!("outside:{}", serde_json::to_string(version)?),
 		};
 		Ok(DeliverableId::of_output(attempt, &locator))
+	}
+
+	/// Resolve retained notes by their exact pinned version within this Task.
+	/// The existing graph also covers ledgers written before note-time recording.
+	fn prior_outside(&self, graph: &LineageGraph, task: Uuid) -> Option<DeliverableId> {
+		let Place::Outside(version) = &self.place else {
+			return None;
+		};
+		let task = task.to_string();
+		graph
+			.produced()
+			.values()
+			.find(|made| {
+				made.producer_task()==task && graph.bindings_for(made.id()).iter().any(|binding| {
+matches!(binding, DeliverableBinding::OutsideVersion { version: saved, .. } if saved == version)
+})
+			})
+			.map(ProducedDeliverable::id)
 	}
 
 	fn produced(&self, attempt: AttemptId, task: Uuid) -> Result<ProducedDeliverable> {
@@ -609,6 +627,8 @@ impl Recorder {
 		let id = output.id(self.attempt)?;
 		let known = if self.graph.produced().contains_key(&id) {
 			Some(id)
+		} else if let Some(prior) = output.prior_outside(&self.graph, self.task) {
+			Some(prior)
 		} else if let Some(named) = self.named_by_attachment(output) {
 			Some(named)
 		} else if from_children.is_empty() {
@@ -1019,7 +1039,7 @@ pub(crate) async fn published_in(
 /// every file the completion publishes or attaches, whoever made it. A file of
 /// another Task that the attempt only passed on in an earlier Message is left out
 /// on purpose. It went to whoever that Message was for, whose own work rests on it.
-/// An Outside Version is always the work of the Run that declares it.
+/// Retained Outside Versions keep the attempt that first declared them.
 pub(crate) async fn completed_in(
 	tx: &mut dyn TransactionExecutor,
 	graph: &LineageGraph,
@@ -1027,6 +1047,13 @@ pub(crate) async fn completed_in(
 	completion: &Completion,
 ) -> Result<BTreeSet<DeliverableId>> {
 	let mut all = made_in(&mut *tx, graph, task).await?;
+	all.extend(
+		completion
+			.deliverable
+			.outside_versions
+			.iter()
+			.filter_map(|version| Output::outside(version).prior_outside(graph, task)),
+	);
 	all.extend(
 		published_in(
 			tx,
@@ -1369,6 +1396,10 @@ pub(crate) async fn hand_over_completion_in(
 	let mut bindings = Vec::new();
 	for version in &completion.deliverable.outside_versions {
 		let output = Output::outside(version);
+		if let Some(prior) = output.prior_outside(&graph, task.id) {
+			handed.insert(prior);
+			continue;
+		}
 		let expected = output.produced(attempt, task.id)?;
 		let id = expected.id();
 		if graph.produced().get(&id) != Some(&expected) || !handed.insert(id) {
@@ -1447,25 +1478,30 @@ pub(crate) async fn confirm_in(
 	append_events_in(tx, tenant, root, vec![event]).await
 }
 
+/// The receiver has no local Task for this Run. Only its durable note
+/// ledger can name the outputs this attempt produced.
+pub(crate) fn receiver_manifest(
+	task: Uuid,
+	attempt: AttemptId,
+	versions: &[OutsideVersion],
+) -> Result<Vec<ProducedDeliverable>> {
+	let mut produced = BTreeMap::new();
+	for version in versions {
+		let output = Output::outside(version).produced(attempt, task)?;
+		produced.insert(output.id(), output);
+	}
+	Ok(produced.into_values().collect())
+}
+
 /// What the settlement of `attempt` lists as its output.
 pub(crate) async fn manifest_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	task: Uuid,
 	attempt: AttemptId,
-	completion: Option<&Completion>,
 ) -> Result<Vec<ProducedDeliverable>> {
 	let Some(task) = local_task(&mut *tx, task).await? else {
-		// Only Home has the Task and its lineage graph. Freeze the same
-		// attempt-scoped IDs here before sending the completion to Home.
-		let mut produced = BTreeMap::new();
-		if let Some(completion) = completion {
-			for version in &completion.deliverable.outside_versions {
-				let output = Output::outside(version).produced(attempt, task)?;
-				produced.insert(output.id(), output);
-			}
-		}
-		return Ok(produced.into_values().collect());
+		return Ok(Vec::new());
 	};
 	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
 	else {

@@ -143,3 +143,120 @@ async fn revoking_before_a_receiver_note_keeps_it_out_of_the_run(#[future(awt)] 
 	assert_eq!(noted, 0);
 	p.close().await;
 }
+
+pub(super) struct NoteProbe {
+	receiver: sqlx::PgPool,
+	home: sqlx::PgPool,
+	run: Uuid,
+	grant: Uuid,
+	committed: std::sync::OnceLock<Value>,
+}
+
+impl NoteProbe {
+	// The Home request that restores the lease cannot proceed until this
+	// independent connection sees the note and the revocation commits.
+	pub(super) async fn before_refresh(&self) {
+		if self.committed.get().is_some() {
+			return;
+		}
+		// orm-query-exception: observe committed JSON from an independent fixture connection.
+		let notes: Option<Value> = sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("outside_versions"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(self.run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&self.receiver)
+		.await
+		.unwrap();
+		if let Some(notes) = notes {
+			// orm-query-exception: inject Home revocation before serving the lease refresh.
+			let changed = sqlx::query(
+				&Query::update()
+					.table(Alias::new("authorization_remote_grants"))
+					.value(Alias::new("revoked"), true)
+					.and_where(Expr::col("id").eq(Expr::value(self.grant)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&self.home)
+			.await
+			.unwrap();
+			assert_eq!(changed.rows_affected(), 1);
+			self.committed.set(notes).unwrap();
+		}
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revocation_after_note_commit_pauses_without_a_false_receipt(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.model
+		.material_calls
+		.lock()
+		.await
+		.push_back(("deliverable_note".into(), json!(version("first"))));
+	step_to_model_request(&p, 1).await;
+	assert_eq!(p.run().await.phase(), RunPhase::ToolCall);
+	let probe = p.peers.note_probe.get_or_init(|| NoteProbe {
+		receiver: p.b.store.pool.fixture_driver().clone(),
+		home: p.a.store.pool.fixture_driver().clone(),
+		run: p.admission,
+		grant: p.grant,
+		committed: Default::default(),
+	});
+	p.step().await;
+	let notes = probe
+		.committed
+		.get()
+		.expect("committed before refresh")
+		.as_object()
+		.unwrap();
+	assert_eq!(notes.len(), 1);
+	let run = p.run().await;
+	assert_eq!(run.control, RunControl::Paused, "{:?}", run.causes);
+	assert_eq!(run.phase(), RunPhase::ToolCall);
+	// orm-query-exception: inspect durable receipt state independently of the paused worker.
+	let calls: Vec<(String, String, Option<Value>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["idempotency_key", "status", "result"].map(Alias::new))
+			.from(Alias::new("invocations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(p.admission)))
+			.and_where(Expr::col("tool").eq("deliverable_note"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&probe.receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		calls,
+		vec![(notes.keys().next().unwrap().clone(), "STARTED".into(), None)]
+	);
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let snapshot =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert!(
+		snapshot
+			.messages
+			.iter()
+			.all(|message| message.completion.is_none())
+	);
+	let graph = LineageRepository {
+		store: p.a.store.clone(),
+	}
+	.load_graph(&TenancyScope::tenant("acme").unwrap(), p.task)
+	.await
+	.unwrap();
+	assert!(
+		graph
+			.produced_by(AttemptId::for_run(p.admission, 0))
+			.is_empty()
+	);
+	p.close().await;
+}
