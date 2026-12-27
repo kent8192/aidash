@@ -1139,7 +1139,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			.find(|(call, _)| {
 				call["name"] == "capability_search" && call["arguments"].get("query").is_none()
 			})
-			.map(|(_, result)| *result);
+			.map(|(_, result)| crate::common::tool_receipt(result));
 		match page {
 			None => return Reply::Call("capability_search", json!({})),
 			Some(page) if page["next_cursor"].is_string() => {
@@ -1173,9 +1173,20 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 				.iter()
 				.any(|alias| text.contains(&format!("\"alias\":\"{alias}\"")))
 	};
+	let mut cursor = Value::Null;
+	let mut pages = 0;
 	for (call, result) in events(&context) {
 		match call["name"].as_str().unwrap() {
-			"capability_search" => assert!(!leaked(result), "{result}"),
+			"capability_search" => {
+				assert!(!leaked(result), "{result}");
+				if call["arguments"].get("query").is_none() {
+					let page = crate::common::tool_receipt(result);
+					assert_eq!(call["arguments"]["cursor"], cursor);
+					assert!(page["results"].is_array(), "{page}");
+					cursor = page["next_cursor"].clone();
+					pages += 1;
+				}
+			}
 			"capability_describe"
 				if FORGED.contains(&call["arguments"]["alias"].as_str().unwrap()) =>
 			{
@@ -1185,6 +1196,12 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			name => panic!("unexpected call {name}"),
 		}
 	}
+	assert!(pages > 1, "the fixture must exercise paginated discovery");
+	assert_eq!(
+		cursor,
+		Value::Null,
+		"discovery stopped before the last page"
+	);
 	let zebra_page = events(&context)
 		.into_iter()
 		.find(|(call, _)| call["arguments"]["query"] == "zebra ledger")
@@ -2541,6 +2558,19 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	// Replay a real alias and digest. An invented alias would be rejected even
+	// if the participant had accidentally retained the default Skill.
+	d.script(|_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
+		_ => Reply::Text("Found the default Skill."),
+	});
+	let bound = d.delegate(d.c.task, DEFERRED).await;
+	let bound = d.drive(bound.id).await;
+	completed(&bound);
+	let authoring = skill_named(&durable(&bound), "Skill authoring")
+		.pop()
+		.expect("the default Agent can discover Skill authoring");
+
 	// Register an agent WITHOUT any Skill bindings (remove default skills).
 	let mut plain =
 		d.c.f
@@ -2600,23 +2630,32 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 	.await
 	.unwrap();
 
-	d.script(|_, context| match events(context).len() {
-		0 => Reply::Call("capability_search", json!({"query":"skill creator"})),
+	d.script(move |_, context| match events(context).len() {
+		0 => Reply::Call("capability_search", json!({"query":"Skill authoring"})),
 		1 => Reply::Call(
 			"capability_load",
-			json!({"alias":"aidash.skill-creator@1.0.0","digest":"bogus"}),
+			json!({"alias":authoring["alias"],"digest":authoring["digest"]}),
 		),
 		_ => Reply::Text("Refused as expected."),
 	});
 	let finished = d.drive(handoff.agent_run.id).await;
 	let context = durable(&finished);
-	assert_eq!(results(&context, "capability_search").len(), 1);
+	let searches = results(&context, "capability_search");
+	assert_eq!(searches.len(), 1, "{:?}", finished.causes);
+	assert!(searches[0]["results"].is_array(), "{searches:?}");
 	assert!(found(&context).iter().all(|entry| entry["kind"] != "skill"));
-	let loaded = results(&context, "capability_load");
-	assert_eq!(loaded.len(), 1);
-	assert!(
-		loaded[0]["status"] == "rejected",
-		"unbound capability_load must be refused: {loaded:?}"
+	// Check the original refusal, including its typed code. A quoted
+	// diagnostic can be unwrapped into plain text by tool_receipt.
+	let loaded: Vec<_> = events(&context)
+		.into_iter()
+		.filter(|(call, _)| call["name"] == "capability_load")
+		.map(|(_, result)| result)
+		.collect();
+	assert_eq!(loaded.len(), 1, "{:?}", finished.causes);
+	assert_eq!(loaded[0]["status"], "rejected", "{loaded:?}");
+	assert_eq!(
+		loaded[0]["error"]["code"], "capability_unknown",
+		"{loaded:?}"
 	);
 	d.close().await;
 }

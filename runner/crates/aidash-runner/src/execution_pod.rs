@@ -657,11 +657,9 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
 		}
 		let _lock = self.execution_lock.lock().await;

@@ -39,6 +39,102 @@ async fn wait_until_running(p: &Pod, placement: &Value) {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn drive_copy_withholds_its_committed_receipt_when_the_step_loses_authority(
+	#[future] pod: Pod,
+) {
+	use aidash_domain::tool::RefusalCheck;
+	use aidash_server::authorization::services::execution::Step;
+	let p = pod.await;
+	let worker = CapabilityWorker::start(&p);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let bytes = b"Chapter one";
+	let upload = common::tus_upload(&p.app, &p.token, "book.txt", "text/plain", bytes).await;
+	let (status, body) = p
+		.post(
+			&format!("/api/nodes/{node}/drive/uploads"),
+			json!({"upload_id":upload,"path":"books/book.txt","base_version":"new","index":false}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let run = p.admit().await;
+	let key = Uuid::new_v4();
+	let arguments = json!({"drive":{"node":node,"path":"books/book.txt"},"idempotency_key":key});
+	let (committed, reached) = tokio::sync::oneshot::channel();
+	let (resume, revoked) = tokio::sync::oneshot::channel();
+	let copy = {
+		let (f, run, input) = (p.f.clone(), run.clone(), arguments.clone());
+		tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				let step = Step::begin(&f, &run).await.unwrap();
+				step.drive_copy(outside, &f.store, input, async move {
+					committed.send(()).unwrap();
+					revoked.await.unwrap();
+				})
+				.await
+			}),
+		))
+	};
+	tokio::time::timeout(Duration::from_secs(90), reached)
+		.await
+		.unwrap()
+		.unwrap();
+	// A different connection must see the durable receipt before revocation.
+	let receipt: Value =
+		sqlx::query_scalar("SELECT result FROM core_requests WHERE tenant='acme' AND key=$1")
+			.bind(key)
+			.fetch_one(p.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(receipt["run"], json!(run.id));
+	assert_eq!(receipt["result"]["status"], "completed");
+	let path = "shared/drive/books/book.txt";
+	assert_eq!(p.runner.lock().files[path].as_slice(), bytes);
+	let writes = p.runner.calls("/v2/files/write");
+	assert!(writes > 0);
+	let mut policy = p.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"withdraw-thread-read","effect":"deny","subjects":{"any":true},
+		"actions":["thread.read"],"resources":{"kinds":["thread"]}
+	}));
+	common::replace_policy(&p.f.store, "acme", policy).await;
+	resume.send(()).unwrap();
+	// RunAuthority leaves STARTED intact, even for a replay-safe tool.
+	let error = copy.await.unwrap().unwrap_err();
+	assert!(
+		matches!(&error, aidash_server::Error::AuthorityRefused(r)
+		if r.check == RefusalCheck::RunAuthority),
+		"{error:?}"
+	);
+	let replay = async || {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			let step = Step::begin(&p.f, &run).await?;
+			let result = step
+				.drive_copy(
+					outside,
+					&p.f.store,
+					arguments.clone(),
+					std::future::ready(()),
+				)
+				.await;
+			step.commit().await?;
+			result
+		}))
+		.await
+	};
+	assert!(
+		replay().await.is_err(),
+		"a denied worker saw a cached receipt"
+	);
+	common::replace_policy(&p.f.store, "acme", p.policy.clone()).await;
+	assert_eq!(replay().await.unwrap(), receipt["result"]);
+	assert_eq!(p.runner.calls("/v2/files/write"), writes);
+	assert_eq!(p.runner.lock().files[path].as_slice(), bytes);
+	worker.stop().await;
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[future] pod: Pod) {
 	let p = pod.await;
 	let worker = CapabilityWorker::start(&p);
@@ -66,6 +162,7 @@ async fn file_read_opens_the_path_returned_by_drive_copy_in_the_same_run(#[futur
 	let copy = participant_tool_result(&p, &harness, &run.agent_id, "drive_copy", 0).await;
 	assert_eq!(copy["status"], "completed", "{copy}");
 	assert_eq!(copy["path"], "shared/drive/books/book.txt");
+	assert_eq!(copy["size"], bytes.len(), "{copy}");
 
 	p.runner.script([call(
 		"file_read",
@@ -648,9 +745,38 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		p.runner.script_for(
 			"hub",
 			[call(
+				"thread_read",
+				json!({"kind":"attachment","id":attachment,"representation":"metadata"}),
+			)],
+		);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let metadata = loop {
+			let hub = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
+			if let Some((_, read)) = tool_results(&hub)
+				.into_iter()
+				.find(|(name, result)| {
+					name == "thread_read" && result["metadata"]["id"] == json!(attachment)
+				})
+			{
+				break read["metadata"].clone();
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"No metadata for {filename}: {:?}",
+				tool_results(&hub)
+			);
+			if !harness.worker_once().await.unwrap() {
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		};
+		assert_eq!(metadata["sha256"], sha256, "{metadata}");
+		p.runner.script_for(
+			"hub",
+			[call(
 				"attachment_copy",
 				json!({
-					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
+					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path,
+					"expected_sha256":metadata["sha256"]
 				}),
 			)],
 		);
@@ -723,7 +849,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	.await
 	.unwrap();
 	assert_eq!(archives.len(), 2, "{archives:?}");
-	let client = p.app.client();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	for (archive, bytes) in archives
 		.iter()
@@ -733,35 +858,46 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			archive["destination"],
 			format!("private/alice/tasks/{}/exchanges", root.task_id)
 		);
-		let changes: Vec<aidash_application::drive::Change> =
-			serde_json::from_value(archive["changes"].clone()).unwrap();
-		let [change] = changes.as_slice() else {
-			panic!("Expected one archived file: {archive}");
-		};
-		let digest = aidash_server::capabilities::objects::digest(bytes);
-		assert_eq!(change.digest(), Some(digest.as_str()), "{archive}");
-		let path = change.path();
-		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
-		loop {
-			let response = client
-				.request(http::Method::GET, &download)
-				.header(http::header::AUTHORIZATION, format!("Bearer {}", p.token))
-				.send()
-				.await
-				.unwrap();
-			if response.status_code() == 200 {
-				assert_eq!(response.body().as_ref(), bytes);
-				break;
-			}
-			assert_eq!(response.status_code(), 404, "{}", response.text());
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"Drive file {path} was never published."
-			);
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
+		assert_archived_file(&p, &address.node, archive, bytes, deadline).await;
 	}
 	p.close().await;
+}
+
+async fn assert_archived_file(
+	p: &Pod,
+	node: &aidash_domain::nodes::NodeName,
+	archive: &Value,
+	bytes: &[u8],
+	deadline: tokio::time::Instant,
+) {
+	let changes: Vec<aidash_application::drive::Change> =
+		serde_json::from_value(archive["changes"].clone()).unwrap();
+	let [change] = changes.as_slice() else {
+		panic!("Expected one archived file: {archive}");
+	};
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	assert_eq!(change.digest(), Some(digest.as_str()), "{archive}");
+	let path = change.path();
+	let download = format!("/api/nodes/{node}/drive/file?path={path}");
+	let client = p.app.client();
+	loop {
+		let response = client
+			.request(http::Method::GET, &download)
+			.header(http::header::AUTHORIZATION, format!("Bearer {}", p.token))
+			.send()
+			.await
+			.unwrap();
+		if response.status_code() == 200 {
+			assert_eq!(response.body().as_ref(), bytes);
+			break;
+		}
+		assert_eq!(response.status_code(), 404, "{}", response.text());
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Drive file {path} was never published."
+		);
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
 }
 
 /// #1344 end to end (ADR 0253 Section 6): the Conductor checks a member's file
@@ -922,6 +1058,25 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 	)]);
 	let copy = participant_tool_result(&p, &harness, conductor, "thread_read", 0).await;
 	assert!(copy.to_string().contains("report.txt"), "{copy}");
+	// Stopping the capability worker also stopped Drive publication. The
+	// Conductor can finish with its Thread Attachment alone (ADR 0191).
+	let archive = {
+		use aidash_server::apps::drives::models::DriveJobsRow;
+		use reinhardt::db::orm::Model;
+
+		let mut tx = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let jobs = DriveJobsRow::objects()
+			.filter(DriveJobsRow::field_task_id().eq(writer))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let [job] = jobs.as_slice() else {
+			panic!("Expected one exchange job, found {}", jobs.len());
+		};
+		assert_eq!(job.state, "pending");
+		json!(job.plan)
+	};
 	p.runner.script([
 		json!({"role":"assistant","content":"The report is ready."}),
 		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report was returned."}"#}),
@@ -934,6 +1089,19 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 		ended.causes
 	);
 	assert_eq!(p.runner.calls("/v2/files/search"), 1);
+	assert_eq!(archive["exchange"]["root"], json!(ended.task_id));
+
+	// Completion must leave the queued copy available to the next worker.
+	let capabilities = CapabilityWorker::start(&p);
+	assert_archived_file(
+		&p,
+		&address.node,
+		&archive,
+		b"settled numbers",
+		tokio::time::Instant::now() + Duration::from_secs(90),
+	)
+	.await;
+	capabilities.stop().await;
 	p.close().await;
 }
 
