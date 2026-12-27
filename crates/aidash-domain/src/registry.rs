@@ -242,6 +242,17 @@ pub struct AgentConfig {
 	pub operations: std::collections::BTreeSet<String>,
 	pub skills: Vec<EntityRef>,
 }
+impl AgentConfig {
+	/// Decode an already-stored or snapshotted Agent configuration, ignoring
+	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
+	/// validating the rest of the definition. New registrations must use strict
+	/// `serde_json::from_value::<AgentConfig>`.
+	pub fn from_stored(value: Value) -> crate::Result<Self> {
+		let input = bindings::AgentBindings::from_stored(value)?;
+		input.validate()?;
+		Ok(Self::from_definition(input))
+	}
+}
 impl<'de> Deserialize<'de> for AgentConfig {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let input = bindings::AgentBindings::deserialize(deserializer)?;

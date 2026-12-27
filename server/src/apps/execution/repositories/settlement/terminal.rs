@@ -94,6 +94,8 @@ struct RunFacts {
 struct SavedContext {
 	completion_attempt: u32,
 	task_outcome: Option<OutcomeDeclaration>,
+	/// Even an unreadable terminal intent must not be treated as unsent.
+	has_terminal_intent: bool,
 	final_completion: Option<Completion>,
 	final_settlement: Option<FrozenSettlement>,
 	goal_judging: JudgingProgress,
@@ -114,6 +116,8 @@ impl SavedContext {
 		Self {
 			completion_attempt: field(context, "completion_attempt").unwrap_or_default(),
 			task_outcome: field(context, "task_outcome"),
+			has_terminal_intent: !context["final_completion"].is_null()
+				|| !context["final_settlement"].is_null(),
 			final_completion: field(context, "final_completion"),
 			final_settlement: field(context, "final_settlement"),
 			goal_judging: field(context, "goal_judging").unwrap_or_default(),
@@ -1166,6 +1170,20 @@ pub(crate) async fn run_end_in(
 impl RunEnd {
 	pub(crate) fn phase(&self) -> RunPhase {
 		self.phase
+	}
+
+	pub(crate) fn can_reconcile_cancellation(&self, attempt: Uuid) -> bool {
+		self.attempt.id().is_some_and(|id| id.as_uuid() == attempt)
+			&& self.has_unsettled_declaration()
+	}
+
+	/// Check under the Run lock. Freezing a request updates its Context
+	/// without changing the revision the delivery worker claimed.
+	pub(crate) fn has_unsettled_declaration(&self) -> bool {
+		let saved = &self.attempt.facts.saved;
+		self.stored.is_none()
+			&& !saved.has_terminal_intent
+			&& TerminalCause::declared(saved.task_outcome.as_ref()).is_some()
 	}
 
 	/// Write the Run's end. `update` carries the caller's fences and other

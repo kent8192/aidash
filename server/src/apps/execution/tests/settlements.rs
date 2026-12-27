@@ -2135,6 +2135,46 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 }
 
 #[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
+	#[future] database: DatabaseFixture,
+	mut run: Record,
+	#[case] version: SettlementVersion,
+) {
+	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
+	let w = World::new(database.await, run).await;
+	let phase = aidash_domain::RunPhase::Cancelled;
+	let mut tx = w.begin().await;
+	assert!(
+		terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	terminal::freeze_in(
+		tx.as_mut(),
+		w.run,
+		aidash_domain::RunPhase::Failed,
+		&Ending::default(),
+		version,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut tx = w.begin().await;
+	assert!(
+		!terminal::run_end_in(tx.as_mut(), w.run, phase)
+			.await
+			.unwrap()
+			.has_unsettled_declaration()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
 #[case::owner(true)]
 #[case::revision(false)]
 #[tokio::test]

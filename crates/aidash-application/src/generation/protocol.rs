@@ -59,8 +59,9 @@ fn exact_provider(description: &Description, usage: &Usage) -> Result<()> {
 			}
 		}
 		Purpose::Inference | Purpose::Summary => {
-			let agent: aidash_domain::registry::AgentConfig =
-				serde_json::from_value(description.inspection.agent.config.clone())?;
+			let agent = aidash_domain::registry::AgentConfig::from_stored(
+				description.inspection.agent.config.clone(),
+			)?;
 			let model = agent
 				.model
 				.as_ref()
@@ -270,8 +271,9 @@ pub async fn admit(
 	let description = repository.description(run.id, &run.home_node).await?;
 	let provider = match request.purpose {
 		Purpose::Inference | Purpose::Summary => {
-			let agent: aidash_domain::registry::AgentConfig =
-				serde_json::from_value(description.inspection.agent.config.clone())?;
+			let agent = aidash_domain::registry::AgentConfig::from_stored(
+				description.inspection.agent.config.clone(),
+			)?;
 			let model = agent
 				.model
 				.as_ref()

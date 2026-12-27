@@ -67,7 +67,6 @@ pub const EXPOSURE_TOOLS: &[&str] = &[
 	"capability_search",
 	"capability_describe",
 	"capability_load",
-	"capability_unload",
 ];
 /// Replaces `SKILL_TOOLS` in the `deferred@1` default set.
 pub const SKILL_ASSET_READ: &str = "skill_asset_read";
@@ -78,6 +77,16 @@ pub fn definition_references(
 	identity: &QualifiedRef,
 	entry: &Entry,
 ) -> Result<Vec<(QualifiedRef, String)>> {
+	definition_references_with(identity, entry, |_| {
+		entry.normalized_bindings(&identity.registry_deployment)
+	})
+}
+
+fn definition_references_with(
+	identity: &QualifiedRef,
+	entry: &Entry,
+	normalize: impl FnOnce(&AgentBindings) -> Result<Vec<NormalizedBinding>>,
+) -> Result<Vec<(QualifiedRef, String)>> {
 	let mut result = vec![];
 	let local = |reference: &EntityRef| QualifiedRef {
 		registry_deployment: identity.registry_deployment.clone(),
@@ -86,7 +95,7 @@ pub fn definition_references(
 	};
 	match entry.kind.as_str() {
 		"agent" => {
-			let config: AgentBindings = serde_json::from_value(entry.config.clone())?;
+			let config: AgentBindings = AgentBindings::from_stored(entry.config.clone())?;
 			config.validate()?;
 			result.extend(
 				config
@@ -97,7 +106,7 @@ pub fn definition_references(
 			if let Some(embedding) = &config.reference_embedding {
 				result.push((local(embedding), "embedding".into()));
 			}
-			for normalized in entry.normalized_bindings(&identity.registry_deployment)? {
+			for normalized in normalize(&config)? {
 				let kind = match normalized.binding.kind {
 					BindingKind::Tool => "tool",
 					BindingKind::Bundle => "bundle",
@@ -255,6 +264,21 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
+	/// Decode an already-stored or snapshotted Agent configuration, ignoring
+	/// only the deferred exposure byte-cap keys retired in ADR 0272 while still
+	/// rejecting any other unknown field. New Agent registrations must use
+	/// strict `serde_json::from_value::<AgentBindings>`.
+	pub fn from_stored(mut value: Value) -> Result<Self> {
+		if let Some(exposure) = value.get_mut("exposure").and_then(Value::as_object_mut)
+			&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+		{
+			for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+				exposure.remove(retired);
+			}
+		}
+		Ok(serde_json::from_value(value)?)
+	}
+
 	/// Lookup is the common prerequisite for navigation and semantic search. The
 	/// legacy recall tools follow it for every Agent; document reads and L0 use
 	/// [`Self::excludes_document_lookup`].
@@ -301,6 +325,17 @@ impl AgentBindings {
 	/// saved normalization, just like release Skills. The Conductor removed the
 	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
 	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
+		self.internal_memory_targets(agent)
+			.into_iter()
+			.filter(|target| !self.bindings.iter().any(|item| &item.target == target))
+			.map(|target| NormalizedBinding {
+				binding: Binding::tool(target),
+				origin: BindingOrigin::Default,
+			})
+			.collect()
+	}
+
+	fn internal_memory_targets(&self, agent: &QualifiedRef) -> Vec<QualifiedRef> {
 		use crate::tool::preinstalled::MemoryGroup;
 		if !self.exposure_policy().is_deferred() {
 			return vec![];
@@ -308,16 +343,38 @@ impl AgentBindings {
 		MemoryGroup::ALL
 			.into_iter()
 			.flat_map(MemoryGroup::operations)
-			.filter_map(|operation| {
-				let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
-				(!self.excludes_memory_tool(agent, &target.id)
-					&& !self.bindings.iter().any(|item| item.target == target))
-				.then(|| NormalizedBinding {
-					binding: Binding::tool(target),
-					origin: BindingOrigin::Default,
-				})
-			})
+			.map(|operation| QualifiedRef::builtin(&agent.registry_deployment, operation))
+			.filter(|target| !self.excludes_memory_tool(agent, &target.id))
 			.collect()
+	}
+
+	/// A Home mapping covers all Lookup operations on both banks. It cannot
+	/// carry per-operation restrictions or the Conductor's shared-only access.
+	pub fn participant_lookups(
+		&self,
+		agent: &QualifiedRef,
+		disabled: &[String],
+	) -> Vec<QualifiedRef> {
+		use crate::tool::{conductor, preinstalled::MEMORY_LOOKUP};
+		if agent.id == conductor::ID || self.memory_lookup_disabled(disabled) {
+			return vec![];
+		}
+		let targets = self.internal_memory_targets(agent);
+		let mut lookups = Vec::new();
+		for operation in MEMORY_LOOKUP {
+			let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
+			if !targets.contains(&target)
+				|| self.bindings.iter().any(|binding| {
+					binding.target == target
+						&& (binding.kind != BindingKind::Tool
+							|| !binding.narrow.scope.is_empty()
+							|| !binding.narrow.limits.is_empty())
+				}) {
+				return vec![];
+			}
+			lookups.push(target);
+		}
+		lookups
 	}
 
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill
@@ -519,6 +576,7 @@ impl AgentBindings {
 				"skill_list" | "skill_load" => &["1.0.0"],
 				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"capability_describe" | "capability_load" => &["1.0.0"],
 				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
@@ -629,6 +687,63 @@ impl Entry {
 		}
 	}
 
+	// Preserve historical 1.0.0 exposure pins (including retired
+	// `capability_unload`) recorded in pre-0138 immutable Agent normalizations
+	// so persisted BindingSnapshots remain verifiable across rolling upgrades
+	// (ADR 0272).
+	fn pin_historical_exposure(
+		node: &str,
+		bindings: &mut Vec<NormalizedBinding>,
+		required_v1: impl Fn(&str) -> bool,
+	) {
+		for id in ["aidash.capability_describe", "aidash.capability_load"] {
+			if required_v1(id)
+				&& let Some(item) = bindings.iter_mut().find(|item| {
+					item.origin == BindingOrigin::Required
+						&& item.binding.target.registry_deployment == node
+						&& item.binding.target.id == id
+				}) {
+				item.binding.target.version = "1.0.0".into();
+			}
+		}
+		let unload = QualifiedRef {
+			registry_deployment: node.into(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		};
+		if required_v1(&unload.id)
+			&& bindings.iter().any(|item| {
+				item.origin == BindingOrigin::Required
+					&& item.binding.target.registry_deployment == node
+					&& item.binding.target.id == "aidash.capability_load"
+			}) {
+			// If the historical Agent explicitly configured `aidash.capability_unload@1.0.0`,
+			// `normalize_mode()` appended it at the tail as `Explicit`; hoist that exact
+			// configured binding (preserving alias and narrowing) back into its pre-0138
+			// Required slot right after `aidash.capability_load`.
+			let explicit = bindings
+				.iter()
+				.position(|item| {
+					item.origin == BindingOrigin::Explicit && item.binding.target == unload
+				})
+				.map(|pos| bindings.remove(pos).binding);
+			if !bindings.iter().any(|item| item.binding.target == unload)
+				&& let Some(index) = bindings.iter().position(|item| {
+					item.origin == BindingOrigin::Required
+						&& item.binding.target.registry_deployment == node
+						&& item.binding.target.id == "aidash.capability_load"
+				}) {
+				bindings.insert(
+					index + 1,
+					NormalizedBinding {
+						binding: explicit.unwrap_or_else(|| Binding::tool(unload)),
+						origin: BindingOrigin::Required,
+					},
+				);
+			}
+		}
+	}
+
 	pub fn normalize_agent(&mut self, node: &str) -> Result<()> {
 		if self.kind != "agent" {
 			if self.binding_normalization.is_some() {
@@ -649,7 +764,7 @@ impl Entry {
 		Ok(())
 	}
 	pub fn normalized_bindings(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
-		let config: AgentBindings = serde_json::from_value(self.config.clone())?;
+		let config: AgentBindings = AgentBindings::from_stored(self.config.clone())?;
 		if let Some(saved) = &self.binding_normalization {
 			if saved.schema_version != BINDING_SCHEMA || saved.registry_deployment != node {
 				return Err(Error::Invalid(
@@ -665,6 +780,14 @@ impl Entry {
 						.normalize_mode(node, mode, previous_scratch_tools)
 						.is_ok_and(|mut expected| {
 							self.pin_discovery(&mut expected, Some(saved));
+							Self::pin_historical_exposure(node, &mut expected, |id| {
+								saved.bindings.iter().any(|item| {
+									item.origin == BindingOrigin::Required
+										&& item.binding.target.registry_deployment == node
+										&& item.binding.target.id == id
+										&& item.binding.target.version == "1.0.0"
+								})
+							});
 							upgraded(node, expected) == saved_bindings
 						})
 				})
@@ -752,6 +875,258 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 		);
 	}
 	bindings
+}
+
+/// Exact canonical Registry `Entry` for the built-in exposure tools across
+/// `1.0.0` (pre-0138) and `1.1.0` (ADR 0272). Used to verify exact historical
+/// identities and digests without accepting arbitrary operation-name metadata.
+pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> Option<Entry> {
+	let (description, schema) = match (operation, version) {
+		("capability_describe", "1.0.0") => (
+			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_describe", "1.1.0") => (
+			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_load", "1.0.0") => (
+			"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias", "digest"],
+				"properties": {"alias": {"type": "string"}, "digest": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_load", "1.1.0") => (
+			"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias", "digest"],
+				"properties": {"alias": {"type": "string"}, "digest": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_unload", "1.0.0") => (
+			"Unload a loaded or eager capability by alias to free its exposure budget from the next request. Mandatory capabilities cannot be unloaded.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		_ => return None,
+	};
+	let descriptor = crate::tool::providers::ToolDescriptor {
+		registry_deployment: node.into(),
+		provider: "core.exposure@1".into(),
+		operation: operation.into(),
+		default_alias: operation.into(),
+		tier: crate::tool::providers::ToolTier::Builtin,
+		narrow: Narrowing::default(),
+		transport: None,
+		lifecycle: None,
+	};
+	Some(Entry {
+		binding_normalization: None,
+		installation: None,
+		id: format!("aidash.{operation}"),
+		version: version.into(),
+		kind: "tool".into(),
+		name: BTreeMap::from([("en".into(), operation.into())]),
+		description: BTreeMap::from([("en".into(), description.into())]),
+		capabilities: vec![operation.into()],
+		tags: vec!["system".into()],
+		languages: vec![],
+		schema,
+		config: serde_json::to_value(descriptor).expect("canonical exposure descriptor serializes"),
+	})
+}
+
+/// Exact canonical Registry `Entry` for the retired pre-0138 built-in
+/// `aidash.capability_unload@1.0.0` tool on `node` (ADR 0272).
+pub fn canonical_retired_capability_unload(node: &str) -> Entry {
+	canonical_exposure_entry(node, "capability_unload", "1.0.0")
+		.expect("canonical capability_unload@1.0.0 entry is defined")
+}
+
+/// Exact canonical `ToolContract` digest of the retired pre-0138 built-in
+/// `aidash.capability_unload@1.0.0` tool on `node` (ADR 0272), matching
+/// `ToolDescriptor::declared_contract()` (which stamps `ToolIdentity::Descriptor`).
+pub fn retired_capability_unload_contract_digest(node: &str) -> String {
+	// Load and unload shared the same behavior before 0138. A Run pinned
+	// the descriptor, including its Deployment and version (not a Builtin ID).
+	crate::tool::providers::core_descriptor(node, "capability_load")
+		.expect("capability_load descriptor is declared")
+		.declared_contract(QualifiedRef {
+			registry_deployment: node.into(),
+			id: "aidash.capability_unload".into(),
+			version: "1.0.0".into(),
+		})
+		.expect("historical exposure contract")
+		.digest()
+		.expect("canonical capability_unload contract digest serializes")
+}
+
+/// Whether `entry` is the exact canonical retired built-in
+/// `aidash.capability_unload@1.0.0` tool (ADR 0272). Historical
+/// `BindingSnapshot` records from before migration 0138 may still hold it;
+/// closure verification, dispatch, exposure, and authorization skip only this
+/// exact trusted builtin, never arbitrary peer operation-name metadata.
+pub fn is_retired_capability_unload(entry: &Entry) -> bool {
+	if entry.kind != "tool" || entry.id != "aidash.capability_unload" || entry.version != "1.0.0" {
+		return false;
+	}
+	let Some(node) = entry
+		.config
+		.get("registry_deployment")
+		.and_then(Value::as_str)
+	else {
+		return false;
+	};
+	crate::nodes::DeploymentId::parse(node).is_ok()
+		&& *entry == canonical_retired_capability_unload(node)
+}
+
+/// [`is_retired_capability_unload`] plus exact canonical digest verification.
+pub fn is_retired_capability_unload_pinned(entry: &Entry, recorded_digest: &str) -> bool {
+	is_retired_capability_unload(entry)
+		&& serde_json::to_value(entry)
+			.is_ok_and(|value| crate::registry::rules::digest(&value) == recorded_digest)
+}
+
+/// Canonical view of a serialized Registry `Entry` for idempotency replay and
+/// immutability checks across server-owned `binding_normalization` migrations
+/// (ADR 0272). Strips only the read-only server-derived `binding_normalization`
+/// and fields retired by migration 0138 (deferred budget keys and explicit
+/// `aidash.capability_unload` bindings, normalizing an empty `bindings` array)
+/// on Agents while preserving every other caller-authored field verbatim.
+/// Used only when comparing against an already-stored matching `(tenant,
+/// principal, key)` or `(tenant, id, version)` record; new admissions remain
+/// strictly validated.
+pub fn canonical_registration_value(value: &Value) -> Value {
+	let mut canonical = value.clone();
+	if let Some(obj) = canonical.as_object_mut()
+		&& obj.get("kind").and_then(Value::as_str) == Some("agent")
+	{
+		obj.remove("binding_normalization");
+		if let Some(config) = obj.get_mut("config").and_then(Value::as_object_mut) {
+			if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+				&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+			{
+				for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+					exposure.remove(retired);
+				}
+			}
+			if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+				bindings.retain(|binding| {
+					binding
+						.get("target")
+						.and_then(|target| target.get("id"))
+						.and_then(Value::as_str)
+						!= Some("aidash.capability_unload")
+				});
+				if bindings.is_empty() {
+					config.remove("bindings");
+				}
+			}
+		}
+	}
+	canonical
+}
+
+/// Applies the exact JSON rewrite of PostgreSQL migration
+/// `registry/0138_retire_exposure_budgets_and_unload` to a serialized Agent
+/// `Entry`: strips the three retired deferred budget keys and any explicit
+/// `aidash.capability_unload` binding, and clears `binding_normalization` when
+/// `config` changed or when the saved normalization still pinned retired
+/// `aidash.capability_unload`.
+pub(crate) fn retire_exposure_budgets_0138_value(entry: &Value) -> Value {
+	let mut rewritten = entry.clone();
+	let Some(obj) = rewritten.as_object_mut() else {
+		return rewritten;
+	};
+	if obj.get("kind").and_then(Value::as_str) != Some("agent") {
+		return rewritten;
+	}
+	let Some(config) = obj.get_mut("config").and_then(Value::as_object_mut) else {
+		return rewritten;
+	};
+	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+	{
+		for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+			exposure.remove(retired);
+		}
+	}
+	if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+		bindings.retain(|binding| {
+			binding
+				.get("target")
+				.and_then(|target| target.get("id"))
+				.and_then(Value::as_str)
+				!= Some("aidash.capability_unload")
+		});
+	}
+	let has_retired_norm = rewritten
+		.get("binding_normalization")
+		.and_then(|norm| norm.get("bindings"))
+		.and_then(Value::as_array)
+		.is_some_and(|bindings| {
+			bindings.iter().any(|item| {
+				item.get("binding")
+					.and_then(|binding| binding.get("target"))
+					.and_then(|target| target.get("id"))
+					.and_then(Value::as_str)
+					== Some("aidash.capability_unload")
+			})
+		});
+	if (rewritten != *entry || has_retired_norm)
+		&& let Some(obj) = rewritten.as_object_mut()
+	{
+		obj.remove("binding_normalization");
+	}
+	rewritten
+}
+
+/// Whether `current` is the exact result of migration 0138 rewriting `saved`
+/// (with `binding_normalization` either cleared by 0138 or copied back from
+/// `saved` by `authorization::execution::guard::check_binding`). Any other
+/// difference in `current` returns `false`, preserving tamper detection.
+pub fn is_migrated_0138_agent(current: &Entry, saved: &Entry) -> bool {
+	if current.kind != "agent" || saved.kind != "agent" || current == saved {
+		return false;
+	}
+	if current.binding_normalization.is_some()
+		&& current.binding_normalization != saved.binding_normalization
+	{
+		return false;
+	}
+	let (Ok(saved_val), Ok(mut current_val)) =
+		(serde_json::to_value(saved), serde_json::to_value(current))
+	else {
+		return false;
+	};
+	let expected = retire_exposure_budgets_0138_value(&saved_val);
+	if expected == saved_val {
+		return false;
+	}
+	if let Some(obj) = current_val.as_object_mut() {
+		obj.remove("binding_normalization");
+	}
+	current_val == expected
 }
 
 /// The Skill tool that `target` names, at the version that selects a pinned
@@ -876,10 +1251,22 @@ impl QualifiedRef {
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
-				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
-				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
-				| "task_plan_reject" => "1.1.0",
+				"workspace_observe"
+				| "thread_observe"
+				| "thread_search"
+				| "thread_message"
+				| "attachment_copy"
+				| "task_assign"
+				| "workspace_wait"
+				| "human_request"
+				| "skill_list"
+				| "skill_load"
+				| "work_handoff"
+				| "pass"
+				| "playbook_read"
+				| "task_plan_reject"
+				| "capability_describe"
+				| "capability_load" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1432,9 +1819,7 @@ impl BindingSnapshot {
 			}
 		}
 		for definition in &self.definitions {
-			for (reference, kind) in
-				definition_references(&definition.identity, &definition.definition)?
-			{
+			for (reference, kind) in self.references(definition)? {
 				// An unavailable optional tool has no snapshot
 				// definition or dispatch. All retained edges must match their type.
 				if definition.identity == self.agent
@@ -1460,13 +1845,14 @@ impl BindingSnapshot {
 			return Err(Error::Invalid("snapshot root is not an Agent".into()));
 		}
 		let config: AgentBindings =
-			serde_json::from_value(agent_definition.definition.config.clone())?;
+			AgentBindings::from_stored(agent_definition.definition.config.clone())?;
 		config.validate()?;
 		self.validate_closure(&config, &definitions)?;
 		// An Agent cannot bind an Agent on another Node; work for one is handed
 		// over with a Remote Grant instead.
 		for definition in &self.definitions {
-			if definition_references(&definition.identity, &definition.definition)?
+			if self
+				.references(definition)?
 				.into_iter()
 				.any(|(reference, kind)| {
 					kind == "agent"
@@ -1632,12 +2018,16 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							)) || (*name == "human_request"
-						&& binding.identity
-							== QualifiedRef {
-								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
-								..identity
-							})) && binding.alias.as_deref() == Some(*name)
+							)) || (matches!(*name, "capability_describe" | "capability_load")
+						&& binding.identity.registry_deployment == identity.registry_deployment
+						&& binding.identity.id == identity.id
+						&& matches!(binding.identity.version.as_str(), "1.0.0" | "1.1.0"))
+						|| (*name == "human_request"
+							&& binding.identity
+								== QualifiedRef {
+									version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+									..identity
+								})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {
@@ -1651,4 +2041,4 @@ impl BindingSnapshot {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

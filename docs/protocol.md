@@ -512,11 +512,8 @@ Automatic semantic retrieval skips budgets too small to contain provenance.
 
 Agent registration uses the registered window to size optional context.
 Under `deferred@1`, registration measures Mandatory exposure, Eager tool
-definitions and eager Skill blocks plus the full `metadata_bytes`,
-`schema_bytes` and `skill_bytes` budgets. Exceeding the planning window leaves no optional quota.
-Registration rejects any single tool
-definition over `schema_bytes`, or any Registry or attached Skill block over
-`skill_bytes`, naming the alias and size.
+definitions, Eager Skill blocks, and the initial unloaded capability index.
+Exceeding the planning window leaves no optional quota.
 
 ### Unconfirmed items
 
@@ -578,6 +575,16 @@ if they block termination, consumption rolls back too. The executor sends the ID
 of the settlement it saved before the first send as `key`. The home answers a
 repeated `key` with its first result, although `revision` and `through_seq` may
 have changed since. Legacy key-based terminal requests remain supported.
+
+A receiver stop can come from local Node deletion. Before closing an unsent
+`could_not` declaration as cancelled, the receiver asks the Home for
+`run_message_cancelled_attempt` with the original `attempt_id`. This read-only
+command returns a boolean. The Home confirms only a committed cancellation
+without a Completion for the authenticated Node pair, Tenant, revoked grant,
+admission, Task and attempt. The receiver rechecks the attempt under its Run
+lock. A negative answer, a lost reply or an older Home leaves the existing
+failure delivery and retry path in charge. Frozen requests retain their
+original disposition and key.
 
 The fence migration backfills well-formed peer-prefixed corrections for active
 home tasks without requiring a local run row. Scoped admission fetches home

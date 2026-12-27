@@ -44,6 +44,19 @@ pub mod onward_model_regression {
 
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	if input.operation == "run_message_cancelled_attempt" {
+		let attempt = serde_json::from_value(input.data["attempt_id"].clone())?;
+		return Ok(serde_json::Value::Bool(
+			crate::apps::identity::repositories::remote_commands::cancelled_attempt(
+				&f,
+				&admitted,
+				input.grant_id,
+				input.admission_id,
+				attempt,
+			)
+			.await?,
+		));
+	}
 	if matches!(
 		input.operation.as_str(),
 		"transition"

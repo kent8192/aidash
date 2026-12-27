@@ -295,7 +295,7 @@ async fn reference_collections(
 		.iter()
 		.find(|definition| definition.identity == snapshot.agent)
 		.ok_or_else(|| Error::Invalid("Run has no pinned Agent definition".into()))?;
-	let bindings: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+	let bindings: AgentBindings = AgentBindings::from_stored(agent.definition.config.clone())?;
 	let Some(reference) = bindings.reference_embedding else {
 		return Ok(None);
 	};
