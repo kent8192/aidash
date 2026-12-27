@@ -155,6 +155,9 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0158_duty_script_tools"),
+	("workspaces", "0159_duty_script_tools_state"),
+	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
@@ -224,6 +227,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0154_task_abandoned_by_run"),
 	("workspaces", "0155_deliverable_lineage_taint"),
 	("workspaces", "0156_queue_limit_tombstones"),
+	("workspaces", "0158_duty_script_tools"),
+	("workspaces", "0159_duty_script_tools_state"),
+	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
@@ -332,6 +338,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
 	("execution", "0335_journal_maintenance"),
+	("execution", "0340_script_tool_model_calls"),
 	("execution", "0336_cancelled_failure_delivery_backoff"),
 	("execution", "0337_pod_heartbeats"),
 	("execution", "0338_staging_claims"),
@@ -14937,6 +14944,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		run_id: id,
 		phase: RemoteExecutionPhase::Failed,
 		control: RemoteExecutionControlState::Active,
+		wait_resolver: None,
+		intervention: None,
 		causes: serde_json::from_value::<aidash_domain::run_state::RunCauses>(causes(id).await)
 			.unwrap()
 			.redact(REMOTE_WAIT_SENTENCE),
@@ -14944,8 +14953,6 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
-		wait_resolver: None,
-		intervention: None,
 	};
 	let mut seed = pool.begin().await.unwrap();
 	sqlx::query("SET LOCAL session_replication_role = replica")

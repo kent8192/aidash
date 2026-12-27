@@ -898,8 +898,6 @@ mod tests {
 			);
 		}
 		expected_current["bindings"][0]["target"]["version"] = json!(VERSION);
-		expected_current["exposure"]["schema_bytes"] = json!(48_000);
-		expected_current["exposure"]["skill_bytes"] = json!(32_768);
 		for binding in expected_current["bindings"].as_array_mut().unwrap() {
 			if let Some(alias) = binding["alias"].as_str()
 				&& DEFERRED_TOOLS.contains(&alias)

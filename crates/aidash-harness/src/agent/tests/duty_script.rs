@@ -328,6 +328,35 @@ async fn a_script_run_whose_script_is_gone_mid_run_fails_without_a_call(
 	);
 }
 
+/// A Run made for one Script tool call, which ends with `end`.
+fn script_tool_run(fixture: &mut Fixture, end: Result<Value>) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.duty_script = TaskScript::Tool(Uuid::new_v4());
+	state.script_tool = Mutex::new(Some(end));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_script_tool_run_completes_with_the_calls_json_without_a_model(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Ok(json!({"total":3})));
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	assert_eq!(
+		*fixture.backend.0.published.lock().unwrap(),
+		vec![r#"{"total":3}"#]
+	);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_script_tool_call_fails_its_run_with_the_reason(mut fixture: Fixture) {
+	script_tool_run(&mut fixture, Err(Error::Invalid("no such report".into())));
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert_eq!(error.to_string(), "no such report");
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
 #[rstest]
 #[case::truncated("completed",json!({"truncated":true}),"cut at the Runner")]
 #[case::failed("failed",json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]

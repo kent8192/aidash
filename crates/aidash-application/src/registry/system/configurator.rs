@@ -49,7 +49,10 @@ fn build_definitions(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	if deferred {
 		guide_binding["exposure"] = json!("eager");
 	}
-	let mut bindings = vec![guide_binding];
+	let mut bindings = vec![
+		guide_binding,
+		json!({"kind":"skill","target":{"registry_deployment":node,"id":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID,"version":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION}}),
+	];
 	for &operation in [
 		"node_create",
 		"setting_request",
@@ -96,12 +99,7 @@ fn build_definitions(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 		"config":{"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
 			"bindings":bindings}});
 	if deferred {
-		agent["config"]["exposure"] = json!({
-			"version": "deferred@1",
-			"metadata_bytes": 16_384,
-			"schema_bytes": 32_768,
-			"skill_bytes": 32_768
-		});
+		agent["config"]["exposure"] = json!({"version": "deferred@1"});
 	}
 	Ok([
 		serde_json::from_value(guide)?,
@@ -204,6 +202,13 @@ mod tests {
 		}
 		assert!(guidance.contains("capability_load"));
 		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
+		assert!(bindings.iter().any(|binding| {
+			binding["kind"] == "skill"
+				&& binding["target"]["id"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID
+				&& binding["target"]["version"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION
+		}));
 		for tool in super::super::COLLECTION_TOOLS {
 			assert!(guidance.contains(tool), "{tool}");
 		}

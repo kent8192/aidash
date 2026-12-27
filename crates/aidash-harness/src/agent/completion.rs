@@ -66,6 +66,35 @@ impl Executor<'_> {
 			.await
 	}
 
+	/// The Task refused the form of the final answer (#1657 d21). The Agent
+	/// reads why and answers again; keep the current Goal revision's judging
+	/// budget and evidence intact because the Goal itself did not change.
+	pub(super) async fn correct_answer(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		reason: &str,
+	) -> Result<()> {
+		let text = run.state.tool()?.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+		run.context.push(ContextEvent::GoalFeedback {
+			notice: GoalNotice::AnswerFormRefused {
+				reason: reason.to_owned(),
+			},
+		});
+		clear_completion_draft(&mut run.context);
+		run.step += 1;
+		run.state = RunState::Thinking(ThinkingState::default());
+		self.environment
+			.store()
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::AnswerInvalid,
+			)
+			.await
+	}
+
 	/// Outer `None` means this step saved a continuation. Inner `None`
 	/// means the Task has no Goal and may complete.
 	#[allow(clippy::too_many_arguments)]

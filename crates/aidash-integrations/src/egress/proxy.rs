@@ -2049,6 +2049,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		}
 	}
 
@@ -2858,6 +2859,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let (mut client, gateway_client) = tokio::io::duplex(32);
@@ -3080,6 +3082,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3398,6 +3401,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: true,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3833,6 +3837,7 @@ mod tests {
 			anomaly: AnomalyRule::default(),
 			operator_allows_all: false,
 			tunnel_limits: Default::default(),
+			services: None,
 		};
 		let scopes = Arc::new(MemoryScopes::new("token".into(), settings.clone()));
 		let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
