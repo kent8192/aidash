@@ -1342,6 +1342,10 @@ async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_a
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		// An ended Task's Layer is released by its own machine at the
 		// Task's stop time, never stowed for room.
 		crate::database::lock_order::execute_update_for_mode(
@@ -1431,6 +1435,10 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let paused_runs =
 			crate::database::lock_order::SortedIds::new([leased_paused_run, live_paused_run]);
 		crate::database::lock_order::execute_update_for_mode(
