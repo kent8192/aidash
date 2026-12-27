@@ -3997,7 +3997,7 @@ class RunLifecycleWritesTests(unittest.TestCase):
             "NEW.control_source := 'system';\n",
         )
         tree.write(
-            "server/migrations/execution/sql/forward/0339_explicit_run_control_provenance.sql",
+            "server/migrations/execution/sql/forward/0340_explicit_run_control_provenance.sql",
             "IF NEW.control_revision < OLD.control_revision THEN RAISE EXCEPTION 'bad'; END IF;\n",
         )
         tree.commit()

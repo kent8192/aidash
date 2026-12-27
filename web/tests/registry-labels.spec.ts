@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { fixture, setup } from "./collaboration-fixture";
 import {
+  minimalAgentConfig,
   registryVersion,
   routeRegistryVersions,
   tenantSubject,
@@ -39,7 +40,7 @@ const registry = [
   {
     ...entry(4, "agent", "Researcher", "調査担当"),
     config: {
-      schema_version: 1,
+      ...minimalAgentConfig(),
       model: { id: ids[0], version: "9.0.0" },
       bindings: [
         {

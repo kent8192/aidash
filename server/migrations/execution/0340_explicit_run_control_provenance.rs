@@ -6,13 +6,13 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0339_explicit_run_control_provenance", "execution")
-		.add_dependency("execution", "0338_staging_claims")
+	Migration::new("0340_explicit_run_control_provenance", "execution")
+		.add_dependency("execution", "0339_pinned_definition_locks")
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0339_explicit_run_control_provenance.sql").into(),
+			sql: include_str!("sql/forward/0340_explicit_run_control_provenance.sql").into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0339_explicit_run_control_provenance.sql").into(),
+				include_str!("sql/backward/0340_explicit_run_control_provenance.sql").into(),
 			),
 		})
 }
