@@ -67,8 +67,8 @@ class MemoryProviderFixtureTests(unittest.TestCase):
                               "result": {"matches": [{**shared_match, "entry_id": "invented", "revision": 77}], "thread_id": "thread"}}
                     both_stale = {"sources": [{**shared_entry, "revision": 77}],
                                   "result": {"matches": [{**shared_match, "revision": 77}], "thread_id": "thread"}}
-                    def send(path, body):
-                        client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    def send(path, body, port=server.server_port):
+                        client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                         try:
                             client.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
                             response = client.getresponse()
