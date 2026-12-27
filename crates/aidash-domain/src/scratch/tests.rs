@@ -108,7 +108,7 @@ fn settings_cannot_expand_tenant_hosts_or_enable_disallowed_docker() {
 }
 
 #[test]
-fn named_space_membership_uses_the_conversation_starter() {
+fn named_space_checks_membership_and_refuses_access_after_deletion() {
 	use chrono::{TimeZone, Utc};
 	let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 	let mut space = ScratchSpace {
@@ -126,8 +126,8 @@ fn named_space_membership_uses_the_conversation_starter() {
 		created_at: now,
 		last_used_at: now,
 	};
-	assert!(space.agent_may_use("bob"));
-	assert!(!space.agent_may_use("eve"));
+	assert!(space.may_use("bob"));
+	assert!(!space.may_use("eve"));
 	space.tombstone();
 	assert_eq!(space.state, ScratchState::Deleted);
 	assert!(!space.may_use("alice"));

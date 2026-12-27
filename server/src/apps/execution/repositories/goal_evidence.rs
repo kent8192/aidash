@@ -3,10 +3,7 @@
 use crate::{
 	Error, Result,
 	apps::drives,
-	authorization::{
-		access::Access,
-		execution::{WorkerAuthority, required_access_for_run},
-	},
+	authorization::{access::Access, execution::required_access_for_run},
 	database::native::Decode,
 	store::Store,
 };
@@ -72,36 +69,23 @@ async fn publication_evidence(
 	Ok(evidence)
 }
 
-pub(super) async fn collect(
+/// Read the evidence that needs its own transactions while the step lease is
+/// released. The caller collects Pod attachments only after rejoining the lease.
+pub(super) async fn collect_without_attachments(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
 ) -> aidash_application::Result<Evidence> {
-	// Only local Runs read Drive publications in a separate transaction.
-	// Release the step lease for that read and recheck it afterwards (ADR 0224).
-	let publications = publication_evidence(outside, store, scope, run, goal);
-	let mut evidence = match authority
-		.as_ref()
-		.filter(|_| run.is_local(store.deployment.as_str()))
-	{
-		Some(worker) => {
-			worker
-				.with_lease_released(store, run, Box::pin(publications))
-				.await?
-		}
-		None => publications.await?,
-	};
+	let mut evidence = publication_evidence(outside, store, scope, run, goal).await?;
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	let mut access = required_access_for_run(store, &run.metadata(), false).await?;
@@ -118,24 +102,26 @@ pub(super) async fn collect(
 	}
 	.await;
 	let layer_diff_plan = access.finish(result).await?;
-	if let Some(plan) = layer_diff_plan {
-		let (changed_paths, omitted_changed_paths) =
-			crate::apps::execution::repositories::task_pods::view::compute_layer_diff(
+	match layer_diff_plan {
+		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Diff(
+			plan,
+		)) => {
+			let diff = crate::apps::execution::repositories::task_pods::view::compute_layer_diff(
 				outside, store, plan,
 			)
 			.await?;
-		evidence.changed_paths = changed_paths;
-		evidence.omitted_changed_paths = omitted_changed_paths;
-	}
-	if !attachments.is_empty() && evidence.veto().is_none() {
-		let (items, digests) = authority
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?
-			.goal_attachments(outside, store, run, attachments)
-			.await?;
-		evidence.attachments = items;
-		evidence.attachment_digests = digests;
+			evidence.changed_paths = diff.paths;
+			evidence.omitted_changed_paths = diff.omitted;
+			evidence.changed_path_digests = diff.digests;
+		}
+		Some(
+			crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Request(
+				request,
+			),
+		) => {
+			request.ask(store).await?;
+		}
+		None => {}
 	}
 	Ok(evidence)
 }
@@ -144,7 +130,7 @@ async fn plan_run_layer_diff(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
-) -> Result<Option<crate::apps::execution::repositories::task_pods::view::LayerDiffPlan>> {
+) -> Result<Option<crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff>> {
 	use crate::apps::workspaces::repositories::scratch;
 	let Ok((space_id, starter)) = scratch::run_binding(access, &run.metadata()).await else {
 		return Ok(None);
@@ -477,6 +463,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -485,21 +472,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }

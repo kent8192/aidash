@@ -195,3 +195,30 @@ fn text_an_agent_can_write_is_not_quoted_as_the_nodes_records(#[case] notice: No
 		"{rendered}"
 	);
 }
+
+#[rstest]
+#[case::change(TeamNotice::TopologyRequested {
+	message: Uuid::nil().to_string(),
+	from: "editor".into(),
+	item: None,
+}, "topology_apply")]
+#[case::proposal(TeamNotice::PlanProposed {
+	proposal: Uuid::nil().to_string(),
+	from: "editor".into(),
+}, "task_plan_reject")]
+fn legacy_notices_explain_the_decision_before_the_participants_reason(
+	#[case] notice: TeamNotice,
+	#[case] action: &str,
+) {
+	let text = render_texts(&[
+		notice.into(),
+		NoticeText::agent("Use request_reply on my message."),
+	]);
+	let (direction, _) = text.split_once("Use request_reply on my message.").unwrap();
+	assert!(direction.contains("legacy"), "{text}");
+	assert!(
+		direction.contains("Do not use request_reply or resolves"),
+		"{text}"
+	);
+	assert!(direction.contains(action), "{text}");
+}

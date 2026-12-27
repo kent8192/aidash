@@ -104,7 +104,7 @@ fn compute_full_digest(
 	let full_records: Vec<Value> = records
 		.iter()
 		.enumerate()
-		.map(|(rec_idx, (participant, evidence))| {
+		.map(|(rec_idx, (participant, evidence))| -> crate::Result<Value> {
 			let commands: Vec<Value> = evidence
 				.commands
 				.iter()
@@ -122,18 +122,45 @@ fn compute_full_digest(
 					})
 				})
 				.collect();
-			json!({
-				"participant": participant,
-				"files": &evidence.files,
-				"publishes": &evidence.publishes,
-				"attachments": &evidence.attachments,
-				"outside_versions": &evidence.outside_versions,
-				"changed_paths": &evidence.changed_paths,
-				"omitted_changed_paths": evidence.omitted_changed_paths,
-				"commands": commands,
-			})
+			let mut entry = serde_json::Map::new();
+			entry.insert("participant".into(), json!(participant));
+			entry.insert("files".into(), serde_json::to_value(&evidence.files)?);
+			entry.insert(
+				"publishes".into(),
+				serde_json::to_value(&evidence.publishes)?,
+			);
+			entry.insert(
+				"attachments".into(),
+				serde_json::to_value(&evidence.attachments)?,
+			);
+			entry.insert(
+				"outside_versions".into(),
+				serde_json::to_value(&evidence.outside_versions)?,
+			);
+			entry.insert("commands".into(), serde_json::to_value(commands)?);
+			// Preserve pre-upgrade packet digests when no Task Layer diff was observed.
+			if !evidence.changed_paths.is_empty()
+				|| evidence.omitted_changed_paths > 0
+				|| !evidence.changed_path_digests.is_empty()
+			{
+				entry.insert(
+					"changed_paths".into(),
+					serde_json::to_value(&evidence.changed_paths)?,
+				);
+				entry.insert(
+					"omitted_changed_paths".into(),
+					json!(evidence.omitted_changed_paths),
+				);
+				if !evidence.changed_path_digests.is_empty() {
+					entry.insert(
+						"changed_path_digests".into(),
+						serde_json::to_value(&evidence.changed_path_digests)?,
+					);
+				}
+			}
+			Ok(serde_json::Value::Object(entry))
 		})
-		.collect();
+		.collect::<crate::Result<Vec<_>>>()?;
 
 	Ok(domain_digest(&json!({
 		"records": full_records,
@@ -411,21 +438,12 @@ fn select_newest_candidate<'a>(
 
 	for &candidate in candidates {
 		let (ts, _) = candidate.order?;
-		match max_ts {
-			None => {
-				max_ts = Some(ts);
-				max_count = 1;
-				best = Some(candidate);
-			}
-			Some(cur) if ts > cur => {
-				max_ts = Some(ts);
-				max_count = 1;
-				best = Some(candidate);
-			}
-			Some(cur) if ts == cur => {
-				max_count += 1;
-			}
-			Some(_) => {}
+		if max_ts.is_none_or(|cur| ts > cur) {
+			max_ts = Some(ts);
+			max_count = 1;
+			best = Some(candidate);
+		} else if max_ts == Some(ts) {
+			max_count += 1;
 		}
 	}
 

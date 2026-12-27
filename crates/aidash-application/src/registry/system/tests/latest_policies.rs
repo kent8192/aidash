@@ -51,6 +51,7 @@ fn agent_lag(config: &Value) -> Vec<&'static str> {
 		projection_version,
 		harness_contract,
 		prompt_cache,
+		prompt_cache_ttl: _,
 		agent_plugins: _,
 		agent_plugin_settings: _,
 	} = serde_json::from_value(config.clone()).unwrap();

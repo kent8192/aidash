@@ -91,7 +91,7 @@ pub(crate) async fn scratch_source(
 			return Ok(ScratchSource::Own);
 		}
 		let tenant = access.identity.tenant.clone();
-		let version = current_base(&mut **access.tx, space).await?;
+		let version = bases::current_version(&mut **access.tx, space).await?;
 		let unfolded = unfolded(access, space, run).await?;
 		let read = |named: &Named| {
 			json!({
@@ -458,7 +458,7 @@ impl Read {
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		let files = sized(&mut *tx, tenant, &files).await?;
+		let files = sized(&mut *tx, tenant, files).await?;
 		tx.commit().await?;
 		let context = stored(store, tenant, self.space, files).await?;
 		Ok(Drawn {
@@ -536,19 +536,6 @@ async fn task_layer(
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.limit(1)
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
-}
-
-async fn current_base(
-	tx: &mut dyn TransactionExecutor,
-	space: Uuid,
-) -> Result<Option<SpaceBaseVersion>> {
-	Ok(SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
@@ -715,42 +702,95 @@ async fn unfolded(
 	Ok(listed)
 }
 
-/// The stored files of `files`, sized from the blob catalogue. A file whose
-/// blob is gone is left out.
+/// Preserve the manifest even if the catalogue cannot size every file.
+/// Only a query that needs one of those files should fail.
 async fn sized(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	files: &BTreeMap<String, Digest>,
-) -> Result<BTreeMap<String, StoredFile>> {
-	let keys: Vec<String> = files
+	files: fold::Files,
+) -> Result<BTreeMap<String, Option<StoredFile>>> {
+	let keys: Vec<_> = files
 		.values()
 		.map(ToString::to_string)
-		.collect::<std::collections::BTreeSet<String>>()
+		.collect::<BTreeSet<_>>()
 		.into_iter()
 		.collect();
 	let sizes = blob_sizes(tx, tenant, &keys).await?;
 	Ok(files
-		.iter()
-		.filter_map(|(path, digest)| {
-			let size = *sizes.get(&digest.to_string())?;
-			Some((
-				path.clone(),
-				StoredFile {
-					digest: *digest,
-					size: size as u64,
-				},
-			))
+		.into_iter()
+		.map(|(path, digest)| {
+			let file = sizes
+				.get(&digest.to_string())
+				.and_then(|&size| u64::try_from(size).ok())
+				.map(|size| StoredFile { digest, size });
+			(path, file)
 		})
 		.collect())
 }
 
 const MAX_CHANGED_PATHS: usize = 100;
 
+/// Proof tying an observed [`LayerDiff`] to the exact Scratch Space,
+/// BaseVersion, and live placement or saved tree that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LayerDiffKey {
+	pub space: Uuid,
+	pub base_version_id: Uuid,
+	pub source: LayerDiffKeySource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LayerDiffKeySource {
+	LivePod {
+		layer: Uuid,
+		pod: Uuid,
+		pod_generation: u64,
+		task: Uuid,
+		task_generation: u64,
+	},
+	Saved(SavedTreeKey),
+}
+
+/// Result of comparing a Task Layer against its baseline Space Base version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LayerDiff {
+	pub paths: Vec<ChangedPath>,
+	pub omitted: usize,
+	/// Internal `(old_digest, new_digest)` content identity for every changed
+	/// path, including paths beyond `MAX_CHANGED_PATHS`.
+	pub digests: BTreeMap<String, (Option<String>, Option<String>)>,
+}
+
+pub(crate) enum PlannedLayerDiff {
+	Diff(LayerDiffPlan),
+	Request(TreeRequest),
+}
+
 pub(crate) struct LayerDiffPlan {
 	tenant: String,
 	space: Uuid,
 	base: SpaceBaseVersion,
 	source: LayerDiffSource,
+}
+
+impl LayerDiffPlan {
+	pub(crate) fn proof(&self) -> LayerDiffKey {
+		let source = match &self.source {
+			LayerDiffSource::LivePod { binding } => LayerDiffKeySource::LivePod {
+				layer: binding.layer_id,
+				pod: binding.fence.pod_id,
+				pod_generation: binding.fence.pod_generation.get(),
+				task: binding.fence.task_id,
+				task_generation: binding.fence.task_generation.get(),
+			},
+			LayerDiffSource::Saved(tree) => LayerDiffKeySource::Saved(tree.key()),
+		};
+		LayerDiffKey {
+			space: self.space,
+			base_version_id: self.base.id,
+			source,
+		}
+	}
 }
 
 enum LayerDiffSource {
@@ -768,7 +808,7 @@ pub(crate) async fn plan_layer_diff(
 	tenant: &str,
 	space: Uuid,
 	task_id: Uuid,
-) -> Result<Option<LayerDiffPlan>> {
+) -> Result<Option<PlannedLayerDiff>> {
 	let Some(layer) = task_layer(&mut **tx, space, task_id).await? else {
 		return Ok(None);
 	};
@@ -804,12 +844,12 @@ pub(crate) async fn plan_layer_diff(
 			) => return Ok(None),
 			Err(error) => return Err(error),
 		};
-		return Ok(Some(LayerDiffPlan {
+		return Ok(Some(PlannedLayerDiff::Diff(LayerDiffPlan {
 			tenant: tenant.to_owned(),
 			space,
 			base,
 			source: LayerDiffSource::LivePod { binding },
-		}));
+		})));
 	}
 	let draining_pod = pod.as_ref().is_some_and(|pod| {
 		pod.state == aidash_domain::scratch::lifecycle::PodState::Draining.as_str()
@@ -822,23 +862,25 @@ pub(crate) async fn plan_layer_diff(
 		return Ok(None);
 	}
 	match saved_tree(tx, &layer).await? {
-		Ok(tree) => Ok(Some(LayerDiffPlan {
+		Ok(tree) => Ok(Some(PlannedLayerDiff::Diff(LayerDiffPlan {
 			tenant: tenant.to_owned(),
 			space,
 			base,
 			source: LayerDiffSource::Saved(Box::new(tree)),
-		})),
-		Err(_) => Ok(None),
+		}))),
+		Err(Unserved::Pending(Some(request))) => Ok(Some(PlannedLayerDiff::Request(request))),
+		Err(Unserved::Pending(None) | Unserved::Answer(_)) => Ok(None),
 	}
 }
 
 /// Compare the Task Layer against its baseline outside any transaction,
-/// returning up to 100 sorted [`ChangedPath`] entries and the omitted count.
+/// returning up to 100 sorted [`ChangedPath`] entries, the omitted count, and
+/// internal content digests for every changed path.
 pub(crate) async fn compute_layer_diff(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	plan: LayerDiffPlan,
-) -> Result<(Vec<ChangedPath>, usize)> {
+) -> Result<LayerDiff> {
 	use aidash_application::ports::capabilities::execution_pod::{
 		ExecutionPodRuntime, FileManifestRequest,
 	};
@@ -853,7 +895,7 @@ pub(crate) async fn compute_layer_diff(
 	.await
 	{
 		Ok(files) => files,
-		Err(Error::NotFound(_)) => return Ok((Vec::new(), 0)),
+		Err(Error::NotFound(_)) => return Ok(LayerDiff::default()),
 		Err(error) => return Err(error),
 	};
 
@@ -868,7 +910,7 @@ pub(crate) async fn compute_layer_diff(
 					| Error::ForbiddenBecause(_)
 					| Error::Unavailable(_)
 					| Error::Invalid(_),
-				) => return Ok((Vec::new(), 0)),
+				) => return Ok(LayerDiff::default()),
 				Err(error) => return Err(error),
 			};
 			let mut request = FileManifestRequest {
@@ -884,7 +926,7 @@ pub(crate) async fn compute_layer_diff(
 			loop {
 				let result = match runner.file_manifest(outside, &request).await {
 					Ok(result) => result,
-					Err(_) => return Ok((Vec::new(), 0)),
+					Err(_) => return Ok(LayerDiff::default()),
 				};
 				let next = result.files.last().map(|file| file.path.clone());
 				for file in result.files {
@@ -896,7 +938,7 @@ pub(crate) async fn compute_layer_diff(
 				}
 				// An incomplete inventory cannot establish which files were deleted.
 				if next.is_none() || next == request.after {
-					return Ok((Vec::new(), 0));
+					return Ok(LayerDiff::default());
 				}
 				request.after = next;
 			}
@@ -904,7 +946,7 @@ pub(crate) async fn compute_layer_diff(
 		LayerDiffSource::Saved(tree) => {
 			let (files, _special) = match tree.draw(store).await {
 				Ok(drawn) => drawn,
-				Err(Error::NotFound(_)) => return Ok((Vec::new(), 0)),
+				Err(Error::NotFound(_)) => return Ok(LayerDiff::default()),
 				Err(error) => return Err(error),
 			};
 			for (path, digest) in files {
@@ -913,9 +955,9 @@ pub(crate) async fn compute_layer_diff(
 		}
 	}
 
-	let (pending, omitted) = build_pending_layer_diff(&baseline, &current);
+	let (pending, omitted, digests) = build_pending_layer_diff(&baseline, &current);
 	if pending.is_empty() {
-		return Ok((Vec::new(), 0));
+		return Ok(LayerDiff::default());
 	}
 	let needed_digests = needed_layer_diff_digests(&pending);
 	let sizes = if needed_digests.is_empty() {
@@ -924,7 +966,11 @@ pub(crate) async fn compute_layer_diff(
 		let keys: Vec<String> = needed_digests.into_iter().collect();
 		blob_sizes_in_scope(&store.control_pool, &plan.tenant, &keys).await?
 	};
-	Ok((finalize_layer_diff(pending, &sizes), omitted))
+	Ok(LayerDiff {
+		paths: finalize_layer_diff(pending, &sizes),
+		omitted,
+		digests,
+	})
 }
 
 struct PendingLayerChange {
@@ -938,7 +984,11 @@ struct PendingLayerChange {
 fn build_pending_layer_diff(
 	baseline: &BTreeMap<String, Digest>,
 	current: &BTreeMap<String, (Option<Digest>, Option<u64>)>,
-) -> (Vec<PendingLayerChange>, usize) {
+) -> (
+	Vec<PendingLayerChange>,
+	usize,
+	BTreeMap<String, (Option<String>, Option<String>)>,
+) {
 	let mut pending = Vec::new();
 	for (path, (new_digest, new_size)) in current {
 		match baseline.get(path) {
@@ -973,10 +1023,24 @@ fn build_pending_layer_diff(
 		}
 	}
 	pending.sort_by(|a, b| a.path.cmp(&b.path));
+	// Preserve observed content identity for every changed path before applying
+	// the judge-facing display cap.
+	let digests = pending
+		.iter()
+		.map(|change| {
+			(
+				change.path.clone(),
+				(
+					change.old_digest.map(|d| d.to_string()),
+					change.new_digest.map(|d| d.to_string()),
+				),
+			)
+		})
+		.collect();
 	let total = pending.len();
 	let omitted = total.saturating_sub(MAX_CHANGED_PATHS);
 	pending.truncate(MAX_CHANGED_PATHS);
-	(pending, omitted)
+	(pending, omitted, digests)
 }
 
 fn needed_layer_diff_digests(pending: &[PendingLayerChange]) -> BTreeSet<String> {
@@ -1489,11 +1553,11 @@ async fn stored(
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
-	files: BTreeMap<String, StoredFile>,
+	files: BTreeMap<String, Option<StoredFile>>,
 ) -> Result<PodContext> {
 	let blobs = store.capabilities.blob_store().await?;
 	Ok(PodContext {
-		runtime: Arc::new(StoredTree::new(blobs, tenant, files)),
+		runtime: Arc::new(StoredTree::from_catalogue(blobs, tenant, files)),
 		admission: None,
 		settings: ExecutionPodSettings {
 			fallback_images: Vec::new(),
@@ -1513,6 +1577,9 @@ async fn stored(
 		browser_credential: String::new(),
 	})
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod layer_diff_tests {
@@ -1544,8 +1611,12 @@ mod layer_diff_tests {
 			(d_del.to_string(), 40),
 			(d_new.to_string(), 250),
 		]);
-		let (pending, omitted) = build_pending_layer_diff(&baseline, &current);
+		let (pending, omitted, digests) = build_pending_layer_diff(&baseline, &current);
 		assert_eq!(omitted, 0);
+		assert_eq!(
+			digests.get("modified.rs"),
+			Some(&(Some(d_old.to_string()), Some(d_new.to_string())))
+		);
 		let paths = finalize_layer_diff(pending, &sizes);
 		assert_eq!(
 			paths,
@@ -1579,8 +1650,10 @@ mod layer_diff_tests {
 			current.insert(name, (Some(d_new), Some(10)));
 		}
 		baseline.insert("z_removed.txt".into(), d_del);
-		let (capped, omitted) = build_pending_layer_diff(&baseline, &current);
+		let (capped, omitted, all_digests) = build_pending_layer_diff(&baseline, &current);
 		assert_eq!(capped.len(), MAX_CHANGED_PATHS);
 		assert_eq!(omitted, 9);
+		assert_eq!(all_digests.len(), MAX_CHANGED_PATHS + omitted);
+		assert!(all_digests.contains_key("z_removed.txt"));
 	}
 }

@@ -368,6 +368,10 @@ pub struct Evidence {
 	pub commands: Vec<(String, Option<CommandResult>)>,
 	pub changed_paths: Vec<ChangedPath>,
 	pub omitted_changed_paths: usize,
+	/// Internal observed `(old_digest, new_digest)` content identity for each
+	/// changed path (including paths beyond the judge-facing display cap).
+	/// Never rendered in the judge-facing deliverable summary.
+	pub changed_path_digests: BTreeMap<String, (Option<String>, Option<String>)>,
 }
 
 impl Evidence {
@@ -583,6 +587,7 @@ fn feed_evidence_full(
 		hasher,
 		&evidence.changed_paths,
 		evidence.omitted_changed_paths,
+		&evidence.changed_path_digests,
 	);
 }
 
@@ -606,6 +611,7 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 			hasher,
 			&evidence.changed_paths,
 			evidence.omitted_changed_paths,
+			&evidence.changed_path_digests,
 		);
 	} else {
 		hasher.update([0]);
@@ -756,7 +762,16 @@ impl CommandResult {
 	}
 }
 
-fn feed_changed_paths(hasher: &mut Sha256, changed_paths: &[ChangedPath], omitted: usize) {
+fn feed_changed_paths(
+	hasher: &mut Sha256,
+	changed_paths: &[ChangedPath],
+	omitted: usize,
+	digests: &BTreeMap<String, (Option<String>, Option<String>)>,
+) {
+	// Keep empty pre-upgrade evidence fingerprints unchanged.
+	if changed_paths.is_empty() && omitted == 0 && digests.is_empty() {
+		return;
+	}
 	let mut sorted: Vec<_> = changed_paths.iter().collect();
 	sorted.sort();
 	feed_u64(hasher, sorted.len() as u64);
@@ -783,6 +798,26 @@ fn feed_changed_paths(hasher: &mut Sha256, changed_paths: &[ChangedPath], omitte
 			None => hasher.update([0]),
 		}
 		feed_opt_i64(hasher, entry.byte_delta);
+	}
+	if !digests.is_empty() {
+		feed_u64(hasher, digests.len() as u64);
+		for (path, (old_digest, new_digest)) in digests {
+			feed_str(hasher, path);
+			match old_digest {
+				Some(value) => {
+					hasher.update([1]);
+					feed_str(hasher, value);
+				}
+				None => hasher.update([0]),
+			}
+			match new_digest {
+				Some(value) => {
+					hasher.update([1]);
+					feed_str(hasher, value);
+				}
+				None => hasher.update([0]),
+			}
+		}
 	}
 }
 
@@ -1003,5 +1038,38 @@ mod tests {
 			..Default::default()
 		});
 		assert_ne!(fp_added, fp_edited);
+
+		// Same byte_delta with a different observed content digest must still
+		// advance the progress fingerprint even though the summary is identical.
+		let mut same_size_a = Evidence {
+			changed_paths: vec![ChangedPath {
+				path: "src/lib.rs".into(),
+				change: PathChangeKind::Modified,
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(0),
+			}],
+			omitted_changed_paths: 0,
+			changed_path_digests: BTreeMap::from([(
+				"src/lib.rs".into(),
+				(Some("a".repeat(64)), Some("b".repeat(64))),
+			)]),
+			..Default::default()
+		};
+		let fp_same_size_a = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		same_size_a.changed_path_digests.insert(
+			"src/lib.rs".into(),
+			(Some("a".repeat(64)), Some("c".repeat(64))),
+		);
+		let fp_same_size_b = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&same_size_a),
+			attachment_digests: &[],
+			..Default::default()
+		});
+		assert_ne!(fp_same_size_a, fp_same_size_b);
 	}
 }

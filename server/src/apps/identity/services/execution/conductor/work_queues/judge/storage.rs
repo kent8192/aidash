@@ -95,6 +95,7 @@ pub(in super::super) enum FileTarget {
 	/// Observed Task Layer diff against its baseline Space Base version.
 	Diff {
 		run_id: Uuid,
+		proof: task_pods::view::LayerDiffKey,
 		plan: Box<task_pods::view::LayerDiffPlan>,
 	},
 }
@@ -133,8 +134,17 @@ pub(crate) struct FetchedFiles {
 	/// The digest of each path read from a saved tree, `None` when the tree
 	/// has no such file. The whole tree is `None` when it is not readable.
 	saved: BTreeMap<SavedTreeKey, Option<BTreeMap<String, Option<Digest>>>>,
-	/// Observed Task Layer changed paths per Run ID.
-	diffs: BTreeMap<Uuid, (Vec<aidash_domain::goal::evidence::ChangedPath>, usize)>,
+	/// Observed Task Layer diffs keyed by `(run_id, proof)` so adoption
+	/// rejects stale or replaced placements/saved trees.
+	diffs: BTreeMap<(Uuid, task_pods::view::LayerDiffKey), task_pods::view::LayerDiff>,
+}
+
+/// Outcome of revalidating an observed Task Layer diff at evidence adoption.
+pub(super) enum DiffCheck {
+	Found(task_pods::view::LayerDiff),
+	Empty,
+	Unavailable,
+	Stale,
 }
 
 /// What a saved tree holds at a path.
@@ -174,13 +184,8 @@ impl FetchedFiles {
 		}
 	}
 
-	pub(super) fn changed_paths(
-		&self,
-		run_id: Uuid,
-	) -> (&[aidash_domain::goal::evidence::ChangedPath], usize) {
-		self.diffs
-			.get(&run_id)
-			.map_or((&[], 0), |(paths, omitted)| (paths.as_slice(), *omitted))
+	fn has_diff(&self, run_id: Uuid) -> bool {
+		self.diffs.keys().any(|(id, _)| *id == run_id)
 	}
 }
 
@@ -406,7 +411,47 @@ pub(super) async fn plan_run_diff(
 		return Ok(None);
 	};
 	let tenant = access.identity.tenant.clone();
-	let Some(plan) = task_pods::view::plan_layer_diff(
+	Ok(
+		match task_pods::view::plan_layer_diff(
+			access.tx.native_mut(),
+			&f.store,
+			&tenant,
+			space_id,
+			run.task_id,
+		)
+		.await?
+		{
+			Some(task_pods::view::PlannedLayerDiff::Diff(plan)) => Some(FileTarget::Diff {
+				run_id: run.id,
+				proof: plan.proof(),
+				plan: Box::new(plan),
+			}),
+			Some(task_pods::view::PlannedLayerDiff::Request(request)) => {
+				Some(FileTarget::Request(request))
+			}
+			None => None,
+		},
+	)
+}
+
+/// Revalidate Scratch membership, Run visibility, and exact Task Layer proof
+/// under the current `access` before adopting a prefetched diff.
+pub(super) async fn check_run_diff(
+	f: &Federation,
+	access: &mut Access,
+	run: &Run,
+	files: &FetchedFiles,
+) -> Result<DiffCheck> {
+	let had_diff = files.has_diff(run.id);
+	let Some(space_id) = verify_access(f, access, run).await? else {
+		return Ok(if had_diff {
+			DiffCheck::Unavailable
+		} else {
+			DiffCheck::Empty
+		});
+	};
+	let tenant = access.identity.tenant.clone();
+	match task_pods::view::plan_layer_diff(
 		access.tx.native_mut(),
 		&f.store,
 		&tenant,
@@ -414,13 +459,20 @@ pub(super) async fn plan_run_diff(
 		run.task_id,
 	)
 	.await?
-	else {
-		return Ok(None);
-	};
-	Ok(Some(FileTarget::Diff {
-		run_id: run.id,
-		plan: Box::new(plan),
-	}))
+	{
+		Some(task_pods::view::PlannedLayerDiff::Diff(plan)) => {
+			let key = (run.id, plan.proof());
+			Ok(match files.diffs.get(&key) {
+				Some(diff) => DiffCheck::Found(diff.clone()),
+				None => DiffCheck::Stale,
+			})
+		}
+		Some(task_pods::view::PlannedLayerDiff::Request(_)) | None => Ok(if had_diff {
+			DiffCheck::Stale
+		} else {
+			DiffCheck::Empty
+		}),
+	}
 }
 
 /// Name the files a judgment reads, using the database alone.
@@ -527,9 +579,13 @@ pub(in super::super) async fn fetch_files(
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
 			FileTarget::Request(request) => request.ask(&f.store).await?,
-			FileTarget::Diff { run_id, plan } => {
+			FileTarget::Diff {
+				run_id,
+				proof,
+				plan,
+			} => {
 				let diff = task_pods::view::compute_layer_diff(outside, &f.store, *plan).await?;
-				fetched.diffs.insert(run_id, diff);
+				fetched.diffs.insert((run_id, proof), diff);
 			}
 		}
 	}

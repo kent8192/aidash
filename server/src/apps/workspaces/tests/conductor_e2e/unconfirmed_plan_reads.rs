@@ -189,9 +189,7 @@ async fn attach_remote_registry_read_to_run(
 }
 
 async fn latest_run_on_thread_or_child(a: &Federation, thread_id: Uuid) -> Option<(Uuid, String)> {
-	let mut tx = a.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(a.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let found = sqlx::query_as(
@@ -342,9 +340,7 @@ async fn answer_pending_human_request_for_run(
 	run_id: Uuid,
 	answer: Value,
 ) {
-	let mut tx = runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let question_id: Uuid = sqlx::query_scalar(

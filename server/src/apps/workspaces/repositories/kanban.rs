@@ -190,8 +190,8 @@ pub(crate) async fn card_columns(
 		if !access.allowed(row.id, "thread.read").await? {
 			continue;
 		}
-		if let Some(card) = card(access, row, None).await? {
-			out.insert(card.thread_id, card.column);
+		if let Some(root) = visible_root(access, row.id).await? {
+			out.insert(row.id, classify(access, &row, &root).await?.column);
 		}
 	}
 	Ok(out)
@@ -266,10 +266,7 @@ pub(crate) async fn space_card_total(
 		if !access.allowed(id, "thread.read").await? {
 			continue;
 		}
-		let Some(root) = super::conducted::latest_root(access, id).await? else {
-			continue;
-		};
-		if access.task_visible(&root).await? {
+		if visible_root(access, id).await?.is_some() {
 			total += 1;
 		}
 	}
@@ -670,17 +667,21 @@ async fn progress(
 	Ok((summaries, blocked, can_act))
 }
 
+async fn visible_root(access: &mut Access, thread: Uuid) -> Result<Option<Task>> {
+	let Some(root) = super::conducted::latest_root(access, thread).await? else {
+		return Ok(None);
+	};
+	Ok(access.task_visible(&root).await?.then_some(root))
+}
+
 async fn card(
 	access: &mut Access,
 	row: Candidate,
 	cutoff: Option<DateTime<Utc>>,
 ) -> Result<Option<Card>> {
-	let Some(root) = super::conducted::latest_root(access, row.id).await? else {
+	let Some(root) = visible_root(access, row.id).await? else {
 		return Ok(None);
 	};
-	if !access.task_visible(&root).await? {
-		return Ok(None);
-	}
 	let ended = ended_at(access, undated(&row, &root).into_iter().collect())
 		.await?
 		.remove(&root.id);
@@ -752,40 +753,24 @@ pub(super) async fn ended_at(
 	Ok(rows.into_iter().map(|row| (row.root, row.at)).collect())
 }
 
-/// Place a Card whose Thread and Root the caller has checked. `ended` is what
-/// [`ended_at`] knows of it. `None` means the Card ended before `cutoff`, or that
-/// nothing says when it did.
-pub(super) async fn place(
-	access: &mut Access,
-	row: Candidate,
-	root: Task,
-	ended: Option<DateTime<Utc>>,
-	cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<Placed>> {
-	let ending = Ending::from_root(root.status);
-	let at = if !row.conducted && ending.is_some() {
-		ended
-	} else {
-		row.closed_at
-	};
-	// The Scratch Space list (no cutoff) shows a closed Card until it is
-	// archived, however old its closing is. The Kanban keeps hiding an ended
-	// Card it cannot date from its task events.
-	let at = if cutoff.is_none() {
-		at.or(row.closed_at)
-	} else {
-		at
-	};
-	if let Some(cutoff) = cutoff
-		&& ending.is_some()
-		&& at.is_none_or(|at| at < cutoff)
-	{
-		return Ok(None);
-	}
+/// The App API needs only the column. Full Cards also show the work that
+/// determined it, and reports keep the sources for that work.
+struct Classification {
+	column: Column,
+	root_paused: bool,
+	team: Option<Saved>,
+	work: CardWork,
+	waits: Waits,
+	sources: Sources,
+	interventions: Vec<aidash_domain::intervention::Summary>,
+	playbooks: Option<aidash_domain::threads::playbooks::PlaybookView>,
+}
+
+async fn classify(access: &mut Access, row: &Candidate, root: &Task) -> Result<Classification> {
 	let playbooks = crate::apps::identity::services::execution::conductor::plan::playbooks(
 		access,
 		row.id,
-		ending.is_none(),
+		Ending::from_root(root.status).is_none(),
 	)
 	.await?;
 	let team = if row.has_team {
@@ -796,16 +781,12 @@ pub(super) async fn place(
 	let work = CardWork::read(
 		access,
 		row.id,
-		&root,
+		root,
 		team.as_ref().and_then(|team| team.subnode).map(|id| id.0),
 	)
 	.await?;
-	let waits = Waits::read(access, &root, &work).await?;
+	let waits = Waits::read(access, root, &work).await?;
 	let ids: HashSet<Uuid> = work.tasks.keys().copied().collect();
-	let mut counts = BTreeMap::new();
-	for task in work.tasks.values() {
-		*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
-	}
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
@@ -842,6 +823,62 @@ pub(super) async fn place(
 		has_team: row.has_team || !interventions.is_empty(),
 	}
 	.column();
+	Ok(Classification {
+		column,
+		root_paused,
+		team,
+		work,
+		waits,
+		sources,
+		interventions,
+		playbooks,
+	})
+}
+
+/// Place a Card whose Thread and Root the caller has checked. `ended` is what
+/// [`ended_at`] knows of it. `None` means the Card ended before `cutoff`, or that
+/// nothing says when it did.
+pub(super) async fn place(
+	access: &mut Access,
+	row: Candidate,
+	root: Task,
+	ended: Option<DateTime<Utc>>,
+	cutoff: Option<DateTime<Utc>>,
+) -> Result<Option<Placed>> {
+	let ending = Ending::from_root(root.status);
+	let at = if !row.conducted && ending.is_some() {
+		ended
+	} else {
+		row.closed_at
+	};
+	// The Scratch Space list (no cutoff) shows a closed Card until it is
+	// archived, however old its closing is. The Kanban keeps hiding an ended
+	// Card it cannot date from its task events.
+	let at = if cutoff.is_none() {
+		at.or(row.closed_at)
+	} else {
+		at
+	};
+	if let Some(cutoff) = cutoff
+		&& ending.is_some()
+		&& at.is_none_or(|at| at < cutoff)
+	{
+		return Ok(None);
+	}
+	let Classification {
+		column,
+		root_paused,
+		team,
+		work,
+		waits,
+		sources,
+		interventions,
+		playbooks,
+	} = classify(access, &row, &root).await?;
+	let mut counts = BTreeMap::new();
+	for task in work.tasks.values() {
+		*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
+	}
 	let sql = Query::select()
 		.column(Alias::new("created_at"))
 		.from(Alias::new("events"))
@@ -857,7 +894,7 @@ pub(super) async fn place(
 		&Query::select()
 			.column(Alias::new("reason"))
 			.from(Alias::new("execution_task_capacity_waits"))
-			.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("task_id").is_in(work.tasks.keys().copied().map(Expr::value)))
 			.order_by(Alias::new("since"), reinhardt::query::Order::Asc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),

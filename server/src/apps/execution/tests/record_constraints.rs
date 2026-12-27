@@ -64,22 +64,10 @@ async fn insert_entry(pool: &sqlx::PgPool, entry: &Value) -> Result<(), sqlx::Er
 				.from_subquery(
 					Query::select()
 						.expr(Expr::value("acme"))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.to_owned(),
 				)
 				.to_string(PostgresQueryBuilder),

@@ -917,27 +917,11 @@ impl Gateway {
 }
 
 impl Gateway {
-	async fn live_native(
+	async fn checked_session(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
-		host: &str,
+		resolved: &Resolved,
 		cookie: &str,
-		activity: bool,
-	) -> NativeResult<Option<application::Proxy>> {
-		let resolved = match self.resolve(host).await {
-			Ok(resolved) => resolved,
-			Err(NativeError::ForbiddenBecause(_)) => return Ok(None),
-			Err(error) => return Err(error),
-		};
-		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
-			return self
-				.handover_native(outside, resolved, cookie)
-				.await
-				.map(Some);
-		}
-		let live_id = resolved
-			.live_preview_id
-			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+	) -> NativeResult<PreviewSessionRow> {
 		let secret = PreviewSecret::parse(cookie)?;
 		let session: Option<PreviewSessionRow> = crate::database::native::query_as(
 			&Query::select()
@@ -976,28 +960,55 @@ impl Gateway {
 				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
 		)
 		.await?;
-		let Some(PreviewSessionRow {
-			id: session_id,
-			subject,
-			credential_id,
-			origin,
-			expires_at,
-			peer_sender: sender,
-			peer_receiver: receiver,
-			peer_subject: source,
-			peer_run_id: run_id,
-		}) = session
-		else {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		};
-		if (Session { expires_at }).accept(Utc::now()).is_err() {
+		let session = session.ok_or(NativeError::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		))?;
+		if (Session {
+			expires_at: session.expires_at,
+		})
+		.accept(Utc::now())
+		.is_err()
+		{
 			return Err(NativeError::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			));
 		}
 		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
+		Ok(session)
+	}
+
+	async fn live_native(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		host: &str,
+		cookie: &str,
+		activity: bool,
+	) -> NativeResult<Option<application::Proxy>> {
+		let resolved = match self.resolve(host).await {
+			Ok(resolved) => resolved,
+			Err(NativeError::ForbiddenBecause(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
+			return self
+				.handover_native(outside, resolved, cookie)
+				.await
+				.map(Some);
+		}
+		let live_id = resolved
+			.live_preview_id
+			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+		let PreviewSessionRow {
+			id: session_id,
+			subject,
+			credential_id,
+			origin,
+			peer_sender: sender,
+			peer_receiver: receiver,
+			peer_subject: source,
+			peer_run_id: run_id,
+			..
+		} = self.checked_session(&resolved, cookie).await?;
 		let live = match self
 			.with_viewer_access(
 				outside,
@@ -1123,66 +1134,17 @@ impl Gateway {
 		let port = resolved
 			.target_port
 			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
-		let secret = PreviewSecret::parse(cookie)?;
-		let session: Option<PreviewSessionRow> = crate::database::native::query_as(
-			&Query::select()
-				.columns([
-					Alias::new("id"),
-					Alias::new("subject"),
-					Alias::new("credential_id"),
-					Alias::new("origin"),
-					Alias::new("expires_at"),
-					Alias::new("peer_sender"),
-					Alias::new("peer_receiver"),
-					Alias::new("peer_subject"),
-					Alias::new("peer_run_id"),
-				])
-				.from(Alias::new("core_preview_sessions"))
-				.and_where(Expr::col(Alias::new("preview_id")).eq(Expr::value(resolved.preview_id)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(secret.digest())))
-				.and_where(Expr::cust("expires_at > CURRENT_TIMESTAMP"))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&[
-			"id",
-			"subject",
-			"credential_id",
-			"origin",
-			"expires_at",
-			"peer_sender",
-			"peer_receiver",
-			"peer_subject",
-			"peer_run_id",
-		])
-		.fetch_optional(
-			self.store
-				.pool
-				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
-		)
-		.await?;
-		let Some(PreviewSessionRow {
+		let PreviewSessionRow {
 			id: session_id,
 			subject,
 			credential_id,
 			origin,
-			expires_at,
 			peer_sender: sender,
 			peer_receiver: receiver,
 			peer_subject: source,
 			peer_run_id: run_id,
-		}) = session
-		else {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		};
-		if (Session { expires_at }).accept(Utc::now()).is_err() {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
+			..
+		} = self.checked_session(&resolved, cookie).await?;
 		let screen_token = self
 			.with_viewer_access(
 				outside,

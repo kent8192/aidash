@@ -1,4 +1,41 @@
 use crate::Error;
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancellation_only_poll_skips_the_input_lookup(#[future] database: DatabaseFixture) {
+	use crate::apps::workspaces::repositories::topology::test_fixtures::FixtureEnv;
+	use crate::egress_tests::statements::recorded;
+
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "acme").await;
+	let mut tx = env.begin().await;
+	let (_, run) = env.seed_conducted_card(&mut tx, "Polling").await;
+	tx.commit().await.unwrap();
+
+	let poll = |seq| super::inference_interruption(&env.store, &env.tenancy, run.id, seq);
+	for (seq, input_reads) in [(i64::MAX, 0), (i64::MAX - 1, 1)] {
+		let (result, sql) = recorded(poll(seq)).await;
+		assert_eq!(result.unwrap(), None);
+		let reads = |table: &str| sql.iter().filter(|s| s.contains(table)).count();
+		assert_eq!(reads("task_executions"), 1);
+		assert_eq!(reads("run_inputs"), input_reads);
+	}
+
+	env.store
+		.control(
+			&env.tenancy,
+			run.id,
+			aidash_domain::RunControlAction::Cancel,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		poll(i64::MAX).await.unwrap(),
+		Some(super::InferenceInterruption::Cancelled)
+	);
+}
+
 #[rstest::rstest]
 
 fn transient_provider_statuses_keep_the_worker_retry_path() {
@@ -132,6 +169,7 @@ async fn interruption_store(
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		image_hold_recovery: Default::default(),
 		journal_cache: Default::default(),
 	}
 }

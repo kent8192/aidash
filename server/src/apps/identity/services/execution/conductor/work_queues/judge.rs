@@ -139,6 +139,15 @@ enum ParseRetry {
 	Discarded,
 }
 
+/// Pre-dispatch audit metadata pinned atomically with each physical Judge
+/// attempt so operator reconciliation recovers the exact model and
+/// same-family stamp rather than re-reading current Tenant settings (ADR 0270).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct JudgeAttemptMeta {
+	model: EntityRef,
+	same_family_judge: bool,
+}
+
 /// A paid verdict can outlive an attempt to deliver it. Persist only the parsed
 /// result and the digest of the evidence, alongside the model usage receipt.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1296,6 +1305,13 @@ impl JudgeCandidate {
 		format!(
 			"wq-judge-parse:{}:a{}:g{}",
 			self.item_task_id, self.attempt, self.exec.judge_generation
+		)
+	}
+
+	fn attempt_meta_key(&self, attempt_index: u8) -> String {
+		format!(
+			"wq-judge-meta:{}:a{}:g{}:i{}",
+			self.item_task_id, self.attempt, self.exec.judge_generation, attempt_index
 		)
 	}
 
@@ -3566,11 +3582,25 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 						.into(),
 				));
 			}
+			let pinned: Option<JudgeAttemptMeta> = SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				&candidate.tenant,
+				creator_run_id,
+				&candidate.attempt_meta_key(latest.attempt_index),
+				&candidate.receipt_identity(),
+			)
+			.await?
+			.map(serde_json::from_value)
+			.transpose()?;
+			let (model, same_family_judge, meta_note) = match pinned {
+				Some(meta) => (Some(meta.model), meta.same_family_judge, ""),
+				None => (None, false, " (pre-pinning attempt: judge model/family unknown)"),
+			};
 			let receipt = JudgeReceipt {
 				fingerprint,
 				outcome,
-				model: None,
-				same_family_judge: false,
+				model,
+				same_family_judge,
 			};
 			SubnodeOperationReceipt::save(
 				&mut **access.tx,
@@ -3592,7 +3622,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 						None,
 						None,
 						Some(format!(
-							"Operator {actor} reconciled Judge generation {} (attempt {}, evidence {evidence_ref}) on Card {}.",
+							"Operator {actor} reconciled Judge generation {} (attempt {}, evidence {evidence_ref}) on Card {}{meta_note}.",
 							target.generation, target.attempt_id, target.card_id
 						)),
 					);
@@ -4176,7 +4206,13 @@ async fn run_item_goal_judge(
 		{
 			Ok(Some(PreparedJudge::Call(prepared))) => *prepared,
 			Ok(Some(PreparedJudge::Hold(cause, reason))) => {
-				return Ok(Some(Decision::HoldWithCause(cause, reason)));
+				let decision = Decision::HoldWithCause(cause, reason);
+				if index > 0 {
+					// Discard the Ready parse retry and hand off the paid generation
+					// instead of falling through to `hand_off_undispatched` (ADR 0233/0270).
+					discard_retry(outside, f, scope, candidate, &decision, Some(snapshot)).await?;
+				}
+				return Ok(Some(decision));
 			}
 			Err(error) if !outside.is_usable() => return Err(error),
 			// Failed admission may be a rollback or an uncertain commit. Keep
@@ -4422,7 +4458,7 @@ async fn prepare_judge_call(
 								config,
 							});
 						}
-						Err(Error::NotFound(_)) => {}
+						Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {}
 						Err(error) => return Err(error),
 					}
 				}
@@ -4435,11 +4471,20 @@ async fn prepare_judge_call(
 					.and_then(|cfg| cfg.required_model().ok().cloned());
 				let working_fallback = match fallback_agent {
 					Some(reference) => {
-						let entry =
-							crate::authorization::catalog::entry(access, &reference, "model.infer")
-								.await?;
-						let config = ModelConfig::from_stored(entry.config)?;
-						Some(JudgeCandidateModel { reference, config })
+						match crate::authorization::catalog::entry(
+							access,
+							&reference,
+							"model.infer",
+						)
+						.await
+						{
+							Ok(entry) => {
+								let config = ModelConfig::from_stored(entry.config)?;
+								Some(JudgeCandidateModel { reference, config })
+							}
+							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => None,
+							Err(error) => return Err(error),
+						}
 					}
 					None => None,
 				};
@@ -4494,6 +4539,7 @@ async fn prepare_judge_call(
 						&tenant,
 					)?,
 					cache_breakpoints: false,
+					cache_ttl: None,
 					tool_choice_none: false,
 					in_history_exposure: false,
 				};
@@ -4579,6 +4625,18 @@ async fn prepare_judge_call(
 					},
 					attempt_id,
 					&prior_attempts,
+				)
+				.await?;
+				SubnodeOperationReceipt::save(
+					&mut **access.tx,
+					&tenant,
+					candidate.creator_run_id,
+					&candidate.attempt_meta_key(attempt_index),
+					&candidate.receipt_identity(),
+					serde_json::to_value(JudgeAttemptMeta {
+						model: model.clone(),
+						same_family_judge,
+					})?,
 				)
 				.await?;
 
@@ -5953,7 +6011,6 @@ mod tests {
 	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use crate::apps::identity::services::execution::conductor::journal::reconcile::tests::test_federation as judge_test_federation;
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{
 		self,
@@ -6521,19 +6578,7 @@ mod tests {
 		);
 	}
 
-	fn judge_test_entry(kind: &str, id: &str, config: Value) -> crate::registry::Entry {
-		serde_json::from_value(json!({
-			"id": id,
-			"version": "1.0.0",
-			"kind": kind,
-			"name": {"en": id, "ja": id},
-			"description": {"en": "test fixture"},
-			"capabilities": ["web.search"],
-			"languages": ["en"],
-			"config": config
-		}))
-		.unwrap()
-	}
+	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry as judge_test_entry;
 
 	#[test]
 	fn judge_retry_delay_matches_1_2_4_minute_schedule() {

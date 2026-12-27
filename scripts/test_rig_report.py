@@ -91,3 +91,14 @@ class Reports(unittest.TestCase):
             self.assertEqual(count_events([previous, log], offsets), 3)
             log.write_bytes(b"INFO truncated file was rewritten\n")
             self.assertEqual(count_events([log, previous], offsets), 2)
+
+    def test_malformed_usage_is_not_measured_zero(self):
+        root = uuid4()
+        for usage in ({}, "", False, 0):
+            with self.subTest(usage=usage):
+                counts = {"root": str(root), "runs": [], "usage": usage}
+                row = json.dumps({"epoch": 1, "counts": counts})
+                report = summarize([row], root, 2, 5)
+                self.assertIsNone(report["cache"])
+                self.assertTrue(report["collector_error"])
+                self.assertEqual(report["malformed_rows"], 1)

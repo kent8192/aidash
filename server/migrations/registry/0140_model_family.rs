@@ -3,12 +3,12 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0138_model_family", "registry")
-		.add_dependency("registry", "0137_retire_memory_providers_and_normalization")
+	Migration::new("0140_model_family", "registry")
+		.add_dependency("registry", "0139_prompt_cache_ttl")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0138_model_family.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0138_model_family.sql").into()),
+			sql: include_str!("sql/forward/0140_model_family.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0140_model_family.sql").into()),
 		})
 }

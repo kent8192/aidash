@@ -451,6 +451,15 @@ pub struct PendingItemNotice {
 }
 
 impl ItemExecution {
+	/// An active item can still need a reply from a member outside its own team.
+	pub fn awaits_external_reply_from(&self, member: &str) -> bool {
+		!self.phase.is_terminal()
+			&& self
+				.open_requests
+				.iter()
+				.any(|req| req.target == member && req.kind == OpenRequestKind::ExternalMember)
+	}
+
 	/// The phase a running item enters once no Participant can still deliver.
 	pub fn ready_phase(&self) -> Option<ItemPhase> {
 		if self.phase != ItemPhase::Running

@@ -184,19 +184,6 @@ impl DeclaredEffects {
 		self.0.contains(&DeclaredEffect::Notify)
 	}
 
-	pub fn allows_external(&self, service: &str) -> bool {
-		self.0
-			.contains(&DeclaredEffect::ExternalService(service.to_owned()))
-	}
-
-	pub fn allows_model(&self, model: &str) -> bool {
-		self.0.contains(&DeclaredEffect::Model(model.to_owned()))
-	}
-
-	pub fn allows_agent(&self, agent: &str) -> bool {
-		self.0.contains(&DeclaredEffect::Agent(agent.to_owned()))
-	}
-
 	pub fn union(&self, other: &Self) -> Self {
 		Self(self.0.union(&other.0).cloned().collect())
 	}

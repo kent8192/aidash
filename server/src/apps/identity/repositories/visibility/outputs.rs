@@ -7,7 +7,7 @@ use aidash_application::{
 	ports::authorization::visibility::provenance::{LocalOutputScope, OutputScope},
 };
 use async_trait::async_trait;
-use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
+use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
@@ -31,10 +31,11 @@ async fn relay_producers(
 		.build(PostgresQueryBuilder);
 	let mut runs = Vec::new();
 	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let relays = QueryRow::from_backend_row(row)
-			.get::<Vec<Uuid>>("relay_runs")
-			.ok_or_else(|| crate::Error::Internal("Invalid publication relay runs".into()))?;
-		runs.extend(relays);
+		if let Some(relays) =
+			super::super::node_registrations::optional_json::<Vec<Uuid>>(&row, "relay_runs")?
+		{
+			runs.extend(relays);
+		}
 	}
 	Ok(runs)
 }

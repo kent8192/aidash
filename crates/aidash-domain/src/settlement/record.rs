@@ -280,7 +280,7 @@ pub struct AdoptedVerdictRef {
 	attempt_id: AttemptId,
 	goal_revision: u64,
 	evidence_fingerprint: EvidenceFingerprint,
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	same_family_judge: bool,
 }
 

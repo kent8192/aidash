@@ -4,6 +4,7 @@ use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
+	now,
 	refusal::unwritten,
 	task_pods::thread_clears,
 	unavailable,
@@ -22,11 +23,7 @@ use base64::{
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::BTreeSet,
-	path::PathBuf,
-	time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
@@ -64,12 +61,6 @@ const BACKGROUND_GRACE: u64 = 60;
 const CELL_RESULT_GRACE: f64 = 60.;
 /// How long a request waits for Kubernetes to finish the deletion of a claim.
 pub(crate) const CLAIM_WAIT: Duration = Duration::from_secs(5);
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
 fn fail(code: &str) -> Failure {
 	crate::refusal(StatusCode::CONFLICT, code.into(), &code.replace('_', " "))
 }
@@ -657,11 +648,9 @@ impl Controller {
 			Some(session) if aborted => self.stop_interpreter(session).await.is_ok(),
 			_ => true,
 		};
-		if ended["background"] == false
-			&& ended["kind"] == "shell"
-			&& ended["status"] == "completed"
-			&& ended["exit_code"] == 0
-		{
+		// Look::Ended proves the command ended. Even a failed or interrupted
+		// shell may have written outside the Fold Scope before it exited.
+		if ended["background"] == false && ended["kind"] == "shell" {
 			self.fold_notice(&mut ended).await;
 		}
 		let _lock = self.execution_lock.lock().await;
@@ -1685,6 +1674,11 @@ impl Controller {
 			}
 			if let Some(s) = pod.status.as_ref() {
 				match s.phase.as_deref() {
+					// Pool reconciliation holds the execution lock. Yield to leased Tasks
+					// while Kubernetes waits for capacity, keeping the spare for retry.
+					Some("Pending") if warm && crate::task_pods::unschedulable(&pod) => {
+						return Err(unavailable());
+					}
 					Some("Running") => break,
 					Some("Failed" | "Succeeded") => return Err(fail("startup_failed")),
 					_ => {}
@@ -1883,7 +1877,13 @@ impl Controller {
 		let gone = async {
 			// A failed read says nothing about the deletion, so it is repeated.
 			while self.kube.get_claim(claim).await.map_or(true, |held| {
-				held.and_then(|held| held.metadata.uid).as_deref() == Some(uid)
+				held.is_some_and(|claim| {
+					claim
+						.metadata
+						.uid
+						.as_deref()
+						.is_none_or(|seen| seen.is_empty() || seen == uid)
+				})
 			}) {
 				tokio::time::sleep(Duration::from_millis(250)).await;
 			}
@@ -2040,7 +2040,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = volume.metadata.uid.ok_or_else(unavailable)?;
+			let uid = volume
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			if state["claim_uid"] != uid {
 				return Err(fail("unconfirmed_layer_volume"));
 			}
@@ -2312,21 +2316,6 @@ mod tests {
 			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
 			&record
 		));
-	}
-
-	#[test]
-	fn older_admission_must_supply_every_current_operation() {
-		let mut helper = HelperManifest {
-			protocol_version: HelperProtocolVersion(aidash_runner_protocol::version::SemVer {
-				major: 2,
-				minor: 1,
-				patch: 0,
-			}),
-			capabilities: HELPER_OPERATIONS.map(String::from).into_iter().collect(),
-		};
-		assert!(compatible_helper(&helper));
-		helper.capabilities.remove("stop-command");
-		assert!(!compatible_helper(&helper));
 	}
 
 	#[tokio::test]

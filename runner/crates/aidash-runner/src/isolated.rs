@@ -8,7 +8,7 @@ use crate::{
 	allocation::Origin,
 	bad, changed, conflict,
 	journal::{mkdir, read, save},
-	refusal,
+	now, refusal,
 	refusal::unwritten,
 	unavailable,
 };
@@ -27,7 +27,7 @@ use std::{
 	io::{Read, Seek, SeekFrom, Write},
 	os::unix::fs::{MetadataExt, OpenOptionsExt},
 	path::{Path, PathBuf},
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -133,12 +133,6 @@ enum IsolatedRun {
 	Completed(Option<V>, CreatedAttempt),
 	DiskFull(crate::Failure),
 	Superseded,
-}
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
 }
 fn persist(path: &Path, value: &V) -> Reply<()> {
 	#[cfg(test)]
@@ -782,7 +776,16 @@ impl Controller {
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
 		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
-		let gone = crate::allocation::node_lost(&json!(pod));
+		let evidence = json!(pod);
+		let gone = crate::allocation::node_lost(&evidence);
+		if !proven
+			&& !gone && container.is_none()
+			&& (evidence["status"]["phase"] == "Running"
+				|| crate::allocation::has_start_evidence(&evidence))
+		{
+			// Wait for an identity the guard can use. Deletion could lose it for good.
+			return Err(unavailable());
+		}
 		if let Some((role, container)) = container
 			&& !proven
 			&& !gone

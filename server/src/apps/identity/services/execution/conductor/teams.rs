@@ -83,7 +83,7 @@ pub(crate) struct Member {
 	pub(super) model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) role_prompt: Option<RolePrompt>,
-	/// The member returned its work and waits to be asked again. Cleared when
+	/// The member returned or passed on its work and waits again. Cleared when
 	/// it receives a notice. A settled team completes such members (ADR 0195).
 	#[serde(default)]
 	pub(super) returned: bool,
@@ -299,23 +299,7 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 }
 
 pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	parent_thread_in(&mut **access.tx, thread).await
-}
-
-async fn parent_thread_in(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	thread: Uuid,
-) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
+	super::requests::parent_card(&mut **access.tx, thread).await
 }
 
 /// The recorded source and its enclosing Threads. Use only during a proof
@@ -379,7 +363,7 @@ pub(crate) async fn node_input_candidate(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<(Uuid, Uuid)>> {
-	let Some(card) = parent_thread_in(tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(state) = journal::read(tx, card).await? else {
@@ -1517,11 +1501,16 @@ pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 			&& thread.participants.iter().any(|member| member == id)
 			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
 	});
+	let asks = doc.threads.iter().any(|thread| {
+		thread.writers.iter().any(|writer| writer == id)
+			&& thread.ask.iter().any(|[asker, _]| asker == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
 		moderator,
 		board,
+		asks,
 	})
 }
 
@@ -1836,6 +1825,15 @@ async fn complete_member_tasks(
 		let Some(owner) = task.owner.clone() else {
 			continue;
 		};
+		// Once the Home refused, the original Run owns the retry after the
+		// person answers. Another settlement must not cancel that continuation.
+		if let Some(run) = run
+			&& crate::store::Store::member_review(&mut **tx, run)
+				.await?
+				.is_some()
+		{
+			continue;
+		}
 		let key = format!("team-settled:{id}");
 		let completion = aidash_domain::deliverable::Completion::new(
 			id,
@@ -1867,6 +1865,13 @@ async fn complete_member_tasks(
 			}
 			tx.rollback_to_savepoint(savepoint).await?;
 			tx.release_savepoint(savepoint).await?;
+			if matches!(error, Error::UnresolvedChildren)
+				&& let Some(run) = run
+			{
+				// The failed completion (including its Fold) is gone. Record
+				// the refusal in the outer Card transaction before releasing it.
+				Box::pin(store.request_member_review(tx, id, run)).await?;
+			}
 			continue;
 		}
 		tx.release_savepoint(savepoint).await?;
@@ -2799,7 +2804,7 @@ async fn stage_and_archive_exchange(
 	plan_root: Option<Uuid>,
 	key: &str,
 	text: &str,
-	exchange_id: Option<Uuid>,
+	exchange: Option<&ExchangeFiles>,
 	input: &Value,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<(aidash_domain::Message, Vec<ChannelAttachment>)> {
@@ -2807,14 +2812,21 @@ async fn stage_and_archive_exchange(
 		.require_thread(run.thread_id, "message.create")
 		.await?;
 	let sender = run.executor_subject(f.config.deployment.as_str());
-	let publication_key = if exchange_id.is_some() {
+	let publication_key = if exchange.is_some() {
 		format!("team-file-source:{key}")
 	} else {
 		format!("team-result:{key}")
 	};
-	let audience =
+	// An exchange's source is the sender's archive copy. The link post and
+	// addressed notices deliver the reply. Publishing the source to the whole
+	// Subnode also puts it in unrelated participants' Thread previews.
+	let audience = if exchange.is_some() && input.get("result").is_none() {
+		aidash_domain::provenance::Audience::Run(run.id)
+	} else {
+		// A named Task Plan result uses this very message as its confirmed version.
 		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
-			.await?;
+			.await?
+	};
 	let message = Message::publish_message(
 		&mut **access.tx,
 		crate::apps::workspaces::models::NewMessage {
@@ -2828,17 +2840,10 @@ async fn stage_and_archive_exchange(
 		audience,
 	)
 	.await?;
-	let Some(id) = exchange_id else {
+	let Some(exchange) = exchange else {
 		return Ok((message, Vec::new()));
 	};
-	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
-	let ids = paths
-		.iter()
-		.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-		.collect::<Vec<_>>();
-	let files =
-		ChannelAttachment::attach_exchange(&mut **access.tx, &message, id, &ids, &f.store.capacity)
-			.await?;
+	let files = exchange.attach(access, f, run, &message).await?;
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -2850,8 +2855,15 @@ async fn stage_and_archive_exchange(
 	} else {
 		task.id
 	};
-	crate::apps::drives::jobs::archive_exchange(access, run, root_task, id, &message, &files)
-		.await?;
+	crate::apps::drives::jobs::archive_exchange(
+		access,
+		run,
+		root_task,
+		exchange.id,
+		&message,
+		&files,
+	)
+	.await?;
 	Ok((message, files))
 }
 
@@ -2882,6 +2894,23 @@ pub(super) async fn post_to_thread(
 	Ok((message, inserted))
 }
 
+/// Publishing the source message and scheduling its Drive copy take a shared
+/// Subnode lock. Pending item delivery then needs the creator Run and the same
+/// Subnode for update. Take that pair first, since even NOWAIT cannot upgrade
+/// a shared lock in this transaction (ADR 0256).
+async fn prelock_item_publication(access: &mut Access, state: &Saved) -> Result<()> {
+	let subnode = state
+		.subnode
+		.ok_or_else(|| Error::Internal("a Queue has no Subnode".into()))?;
+	crate::apps::identity::repositories::subnodes::lock_for_queue(
+		&mut **access.tx,
+		&access.identity.tenant,
+		subnode,
+	)
+	.await?;
+	Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn participate_external_item_reply(
 	access: &mut Access,
@@ -2894,7 +2923,7 @@ async fn participate_external_item_reply(
 	who: &str,
 	text: &str,
 	input: &Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&ExchangeFiles>,
 	target: ExternalItemTarget,
 ) -> Result<Value> {
 	let named_result = parse_named_result(input)?;
@@ -2943,6 +2972,7 @@ async fn participate_external_item_reply(
 		.executor_subject(f.config.deployment.as_str());
 
 	if file_exchange.is_some() || named_result.is_some() {
+		prelock_item_publication(access, state).await?;
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
 				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
@@ -3010,7 +3040,7 @@ async fn participate_external_item_reply(
 		)
 		.await?;
 		files = attached;
-		archive = file_exchange;
+		archive = file_exchange.map(|files| files.id);
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
 			dispatch =
 				super::plan::confirm_exit(access, f, plan_root, root, who, name, &source_msg)
@@ -3436,7 +3466,7 @@ pub(super) fn participate<'a>(
 	run: &'a Run,
 	op: &'a str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &'a Submission,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(participate_inner(access, f, run, op, input, submitted, key))
@@ -3450,7 +3480,7 @@ async fn participate_inner(
 	run: &Run,
 	op: &str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &Submission,
 	key: &str,
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
@@ -3523,9 +3553,7 @@ async fn participate_inner(
 	if op == "queue_delivery_decide" {
 		work_queues::deliveries::authorize(&state, run, &who, &input)?;
 	}
-	let file_exchange = input
-		.get("files")
-		.map(|_| file_exchange_id(run.id, key, &input));
+	let file_exchange = submitted.files.as_ref();
 	let key = format!("{}:{key}", run.id);
 	let signature = crate::registry::digest(&json!([op, input]));
 	if let Some(result) = SubnodeOperationReceipt::replay(
@@ -3568,6 +3596,9 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if in_queue_item {
+		if file_exchange.is_some() {
+			prelock_item_publication(access, &state).await?;
+		}
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
 			.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -3602,7 +3633,15 @@ async fn participate_inner(
 	}
 	if op == "queue_enqueue" {
 		let output = work_queues::enqueue(
-			access, f, &mut state, run, root, &who, &input, submitted, &key,
+			access,
+			f,
+			&mut state,
+			run,
+			root,
+			&who,
+			&input,
+			submitted.items.clone(),
+			&key,
 		)
 		.await?;
 		persist(access, root, &mut state).await?;
@@ -4347,8 +4386,8 @@ async fn participate_inner(
 			state.cause(),
 		)
 		.await?;
-		if let Some(id) = file_exchange {
-			archive = Some(id);
+		if let Some(prepared) = file_exchange {
+			archive = Some(prepared.id);
 			exchange = Some(FileExchange {
 				conductor: to_conductor,
 				recipients,
@@ -4513,12 +4552,15 @@ async fn participate_inner(
 		.is_some_and(|member| member.task == run.task_id);
 	let more_requests = !state.runtime.work.held_requests(&who).is_empty()
 		|| work_queues::holds_external_item_request(&state.runtime, &who);
+	// Passing the last piece parks this member even when the Pass sent
+	// nothing back to the Conductor. Only the team settling ends its Task.
+	if returned_work || op == "pass" {
+		let idle = !more_requests && (op != "pass" || !state.runtime.work.unfinished(&who));
+		update_member_returned(&mut state, &who, run.task_id, idle);
+	}
 	let mut team_settled = false;
 	if op == "work_return" || returned_work || (caller_is_draining && op == "pass") {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if returned_work {
-			update_member_returned(&mut state, &who, run.task_id, !more_requests);
-		}
 		if !continue_work && !more_requests {
 			complete_draining_members_except(
 				&f.store,
@@ -4626,16 +4668,7 @@ async fn participate_inner(
 
 /// Return a nested Thread's open parent.
 pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	let root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?
-	.flatten();
+	let root = parent_thread(access, thread).await?;
 	if let Some(root) = root {
 		require_open_root(access, root).await?;
 	}

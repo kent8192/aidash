@@ -536,9 +536,22 @@ pub(super) async fn assemble(
 			.collect();
 		let (mut record, positions) =
 			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
-		let (changed_paths, omitted_changed_paths) = files.changed_paths(run.id);
-		record.changed_paths = changed_paths.to_vec();
-		record.omitted_changed_paths = omitted_changed_paths;
+		match storage::check_run_diff(f, access, &run, files).await? {
+			storage::DiffCheck::Found(diff) => {
+				record.changed_paths = diff.paths;
+				record.omitted_changed_paths = diff.omitted;
+				record.changed_path_digests = diff.digests;
+			}
+			storage::DiffCheck::Empty => {}
+			storage::DiffCheck::Unavailable => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
+			}
+			storage::DiffCheck::Stale => {
+				return Err(Error::Conflict(STALE_MANIFEST.into()));
+			}
+		}
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);

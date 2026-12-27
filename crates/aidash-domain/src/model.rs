@@ -1,5 +1,9 @@
 //! Model configuration and accepted media-route invariants.
-use crate::{Error, Result, projection::PromptCache, provider::cache::CacheResolution};
+use crate::{
+	Error, Result,
+	projection::{PromptCache, PromptCacheTtl},
+	provider::cache::{CacheResolution, ResolvedCacheTtl},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -255,6 +259,10 @@ pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
 /// breakpoints. A declaration alone never sends them elsewhere (ADR 0019,
 /// ADR 0115). Each prefix here was confirmed on a live route.
 pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "openai/gpt-6"];
+
+/// OpenRouter model slug prefixes whose explicit cache breakpoints accept
+/// the extended one-hour TTL (`"1h"`) (ADR 0267).
+pub const EXTENDED_CACHE_TTL_PREFIXES: &[&str] = &["anthropic/"];
 
 /// Other OpenRouter slug prefixes whose providers cache matching prefixes
 /// without markers (ADR 0019, ADR 0115).
@@ -698,6 +706,15 @@ impl ModelConfig {
 				.any(|prefix| self.model_id.starts_with(prefix))
 	}
 
+	/// Whether this route supports one-hour explicit cache TTL (`"1h"`)
+	/// (ADR 0267). Only OpenRouter `anthropic/` explicit-cache routes do.
+	pub fn supports_extended_cache_ttl(&self) -> bool {
+		self.accepts_cache_breakpoints()
+			&& EXTENDED_CACHE_TTL_PREFIXES
+				.iter()
+				.any(|prefix| self.model_id.starts_with(prefix))
+	}
+
 	/// Whether this route needs `prompt_cache_options: {mode: "explicit"}`. Its
 	/// implicit write would otherwise cover the volatile last message of every
 	/// request, which the next request can never read. Declaring `none` sends it
@@ -826,6 +843,51 @@ impl ModelConfig {
 		}
 	}
 
+	/// Resolve the effective explicit prompt-cache TTL for a main Run step on
+	/// this model (ADR 0267). Returns `None` when explicit breakpoints are
+	/// inactive. Routes that only support 5-minute markers (`openai/gpt-5.6`,
+	/// `openai/gpt-6`) or non-marker modes ignore/clamp an explicit `1h`
+	/// request without failing admission.
+	pub fn resolve_prompt_cache_ttl(
+		&self,
+		agent_cache: Option<PromptCache>,
+		agent_ttl: Option<PromptCacheTtl>,
+		long_lived_role: bool,
+	) -> Option<ResolvedCacheTtl> {
+		if self.resolve_prompt_cache(agent_cache) != CacheResolution::Markers {
+			return None;
+		}
+		let requested = match agent_ttl.unwrap_or_default() {
+			PromptCacheTtl::Auto => {
+				if long_lived_role {
+					ResolvedCacheTtl::OneHour
+				} else {
+					ResolvedCacheTtl::FiveMinutes
+				}
+			}
+			PromptCacheTtl::FiveMinutes => ResolvedCacheTtl::FiveMinutes,
+			PromptCacheTtl::OneHour => ResolvedCacheTtl::OneHour,
+		};
+		Some(match requested {
+			ResolvedCacheTtl::OneHour if self.supports_extended_cache_ttl() => {
+				ResolvedCacheTtl::OneHour
+			}
+			_ => ResolvedCacheTtl::FiveMinutes,
+		})
+	}
+
+	/// Resolve the effective explicit prompt-cache TTL for a standalone `Model Call`
+	/// (Goal judgment, compaction summary, auxiliary inference, MCP sampling,
+	/// memory calls). Standalone calls never sleep across Stints and always use
+	/// `5m` when explicit breakpoints are active (ADR 0267).
+	pub fn resolve_standalone_prompt_cache_ttl(
+		&self,
+		agent_cache: Option<PromptCache>,
+	) -> Option<ResolvedCacheTtl> {
+		(self.resolve_prompt_cache(agent_cache) == CacheResolution::Markers)
+			.then_some(ResolvedCacheTtl::FiveMinutes)
+	}
+
 	pub fn require_media_types<'a>(
 		&self,
 		media_types: impl IntoIterator<Item = &'a str>,
@@ -875,12 +937,6 @@ impl ModelConfig {
 				.iter()
 				.filter_map(crate::provider::ContentPart::route_format),
 		)
-	}
-
-	/// Whether a current route accepts `media_type` (an image MIME type or an
-	/// audio format name).
-	pub fn has_current_media_route_for_type(&self, media_type: &str) -> bool {
-		self.has_current_media_route([media_type])
 	}
 
 	pub fn has_current_media_route<'a>(&self, formats: impl IntoIterator<Item = &'a str>) -> bool {
