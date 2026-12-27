@@ -7511,15 +7511,15 @@ tx.as_mut(),
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<(Invocation, bool)> {
-		let created = {
+		let inserted: Option<Invocation> = {
 			let query_bind_1 = key;
 			let query_bind_2 = run.id;
 			let query_bind_3 = tool;
 			let query_bind_4 = input;
 			let query_bind_5 = replay_safe;
-			crate::database::native::query(&format!(
-				"{} ON CONFLICT DO NOTHING",
-				reinhardt::query::Query::insert()
+			crate::database::native::query_as(
+				// orm-query-exception: Return the row only when the idempotency key is new.
+				&reinhardt::query::Query::insert()
 					.into_table(reinhardt::query::Alias::new("invocations"))
 					.columns([
 						reinhardt::query::Alias::new("idempotency_key"),
@@ -7534,43 +7534,47 @@ tx.as_mut(),
 						reinhardt::query::Query::select()
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()]
+								vec![Expr::value(query_bind_1.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()]
+								vec![Expr::value(query_bind_2.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()]
+								vec![Expr::value(query_bind_3.to_owned()).into()],
 							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()]
+								vec![Expr::value(query_bind_4.to_owned()).into()],
 							))
 							.expr(reinhardt::query::Expr::cust("'STARTED'"))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()]
+								vec![Expr::value(query_bind_5.to_owned()).into()],
 							))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
-								run.id
+								run.id,
 							))
-							.to_owned()
+							.to_owned(),
 					)
-					.to_owned()
-					.to_string(reinhardt::query::PostgresQueryBuilder)
-			))
-			.execute(&mut *tx)
+					.on_conflict(OnConflict::new().do_nothing())
+					.returning_all()
+					.to_string(reinhardt::query::PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
 			.await?
-		}
-		.rows_affected()
-			== 1;
-		let mut invocation: Invocation = {
+		};
+		let created = inserted.is_some();
+		let mut invocation = if let Some(row) = inserted {
+			row
+		} else {
+			// A concurrent winner may only be visible to a new statement.
 			let query_bind_1 = key;
 			crate::database::native::query_as(
+				// orm-query-exception: Read the journal entry on the caller's native transaction.
 				&reinhardt::query::Query::select()
 					.expr(reinhardt::query::SimpleExpr::from(
 						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),

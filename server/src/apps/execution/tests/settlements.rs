@@ -786,6 +786,45 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	assert_eq!(body, json!({"error": "forbidden"}));
 }
 
+#[rstest]
+#[tokio::test]
+async fn new_invocation_requires_one_journal_statement(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let run = w.run().await;
+	let mut tx = w.begin().await;
+	let key = format!("{}:second", run.id);
+	let input = json!({"path":"file"});
+	let (opened, sql) = crate::egress_tests::statements::recorded(w.store.start_invocation_in(
+		&mut tx,
+		&run,
+		&key,
+		"workspace_write",
+		&input,
+		false,
+	))
+	.await;
+	let (first, unexecuted) = opened.unwrap();
+	assert!(unexecuted);
+	assert_eq!(first.status, "STARTED");
+	assert_eq!(sql.iter().filter(|s| s.contains("invocations")).count(), 1);
+	tx.commit().await.unwrap();
+
+	// The first attempt may already have had its effect.
+	let mut tx = w.begin().await;
+	let (retry, unexecuted) = w
+		.store
+		.start_invocation_in(&mut tx, &run, &key, "workspace_write", &input, false)
+		.await
+		.unwrap();
+	assert!(!unexecuted);
+	assert_eq!(retry.status, "UNCERTAIN");
+	assert_eq!(retry.created_at, first.created_at);
+	tx.rollback().await.unwrap();
+}
+
 /// The port believes the caller only about how the attempt ended.
 #[rstest]
 #[tokio::test]
