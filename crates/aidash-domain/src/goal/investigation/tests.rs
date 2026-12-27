@@ -172,3 +172,82 @@ fn duplicate_or_invalid_reads_cannot_bridge_a_gap() {
 	assert_eq!(ranges[0]["retrieved_half_open"], json!([[0, 6], [9, 12]]));
 	assert!(!ranges[0].to_string().contains("界"));
 }
+
+#[test]
+fn scoped_limits_and_active_time_survive_an_interrupted_tool_turn() {
+	let task = Uuid::new_v4();
+	let root = Uuid::new_v4();
+	let mut policy = Settings::default();
+	let scoped = Limits {
+		dispatches: 4,
+		active_seconds: 2,
+	};
+	policy
+		.queues
+		.entry(root)
+		.or_default()
+		.insert("pages".into(), scoped);
+	policy.validate().unwrap();
+	assert_eq!(
+		policy.limits(task, Some((root, "other"))),
+		Limits::default()
+	);
+	assert_eq!(policy.limits(task, Some((root, "pages"))), scoped);
+	let own = Limits {
+		dispatches: 1,
+		active_seconds: 1,
+	};
+	policy.tasks.insert(task, own);
+	assert_eq!(policy.limits(task, Some((root, "pages"))), own);
+	let mut s = Investigation::new(Uuid::new_v4(), "fixture".into(), own);
+	let attempt = dispatch(&mut s);
+	s.settle(
+		attempt,
+		Outcome::Tools,
+		750,
+		None,
+		vec![ToolCall {
+			id: "tests".into(),
+			name: "rerun_tests".into(),
+			arguments: json!({}),
+		}],
+	)
+	.unwrap();
+	let mut s = restart(&s);
+	s.observe(
+		Observation {
+			turn: 0,
+			ordinal: 0,
+			source_run: Some(Uuid::new_v4()),
+			operation: "rerun_tests".into(),
+			target: None,
+			result: json!({"exit_code":1}),
+		},
+		250,
+	)
+	.unwrap();
+	assert_eq!(s.remaining(), (0, 0));
+	assert!(
+		s.extension(Limits {
+			dispatches: 2,
+			..own
+		})
+		.is_none()
+	);
+	let increment = s.extension(scoped).unwrap();
+	assert_eq!(
+		increment,
+		Limits {
+			dispatches: 3,
+			active_seconds: 1
+		}
+	);
+	let request = Uuid::new_v4();
+	s.pending = Some(Extension { request, increment });
+	let mut s = restart(&s);
+	assert!(s.answer(request, true, scoped));
+	assert_eq!(s.remaining(), (3, 1000));
+	assert_eq!(s.observations.len(), 1);
+	assert_eq!(s.turn, 1);
+	assert!(!s.answer(request, true, scoped));
+}
