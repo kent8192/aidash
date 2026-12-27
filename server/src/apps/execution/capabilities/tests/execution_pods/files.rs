@@ -487,6 +487,150 @@ async fn a_patch_without_an_answer_is_returned_to_the_caller(
 	p.close().await;
 }
 
+/// A queue Ask starts a new reviewer, then the reply wakes the same reader.
+/// Both deliveries must commit in the transaction that archives the files.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
+	use aidash_server::apps::drives::models::DriveJobsRow;
+	use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
+	use reinhardt::db::orm::Model;
+
+	let p = pod.await;
+	let capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	let files = [
+		("pages/p1/reviewer", "question.txt", "Check the total: 42"),
+		("pages/p1/reader", "answer.txt", "Verified: 42"),
+	];
+	for (_, filename, text) in files {
+		p.runner
+			.lock()
+			.files
+			.insert(filename.into(), text.as_bytes().to_vec());
+	}
+	let participants = ["feeder", "reader", "reviewer", "collector"].map(|id| {
+		json!({"id":id,"agent":"research@1.1.0","why":"Review one page"})
+	});
+	let doc = json!({
+		"participants":participants,
+		"threads":[
+			{"id":"feed","participants":["feeder","reader"],"writers":["feeder","reader"],"ask":[],"pass":[["feeder","reader"]],"why":"Submit pages"},
+			{"id":"review","participants":["reader","reviewer"],"writers":["reader","reviewer"],"ask":[["reader","reviewer"]],"pass":[],"why":"Check each page"},
+			{"id":"collect","participants":["reader","collector"],"writers":["reader","collector"],"ask":[],"pass":[["reader","collector"]],"why":"Collect results"}
+		],
+		"load_balancing":[{"queue":"pages","members":["reader","reviewer"],
+			"completion_criteria":"Verify the total.","why":"One independent review per page"}],
+		"entry_points":["feeder"],"exit_points":["collector"],"why_entry_exit":"Collect all reviews."
+	});
+	p.runner.script([
+		call("goal_propose", json!({"goal":"Review the page."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Process page one."})),
+	]);
+	p.runner.script_for(
+		"feeder",
+		[call(
+			"queue_enqueue",
+			json!({"queue":"pages","final":true,"items":[{"item_id":"p1","instruction":"Check the total."}]}),
+		)],
+	);
+	p.runner.script_for(
+		"reader",
+		[call(
+			"ask",
+			json!({"thread":"review","to":"reviewer","content":"Please check.","files":["question.txt"]}),
+		)],
+	);
+	p.runner.script_for(
+		"reviewer",
+		[call(
+			"work_return",
+			json!({"content":"Review finished.","files":["answer.txt"]}),
+		)],
+	);
+	common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"request":"Review the page.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await,
+		200,
+	);
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let store = &p.f.store;
+	for (recipient, filename, text) in files {
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let deliveries = 'wait: loop {
+			let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+			for run in &runs {
+				assert_ne!(
+					run.phase(),
+					aidash_domain::RunPhase::Failed,
+					"{:?}",
+					run.causes
+				);
+				let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+				if task.title != recipient {
+					continue;
+				}
+				let inputs = store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+				let delivered: Vec<_> = inputs
+					.into_iter()
+					.filter(|i| i.is_thread_record() && i.content.contains(filename))
+					.collect();
+				if !delivered.is_empty() {
+					break 'wait delivered;
+				}
+			}
+			assert!(
+				tokio::time::Instant::now() < deadline,
+				"{recipient} did not receive {filename}"
+			);
+			if !harness.worker_once().await.unwrap() {
+				Box::pin(work_queue_evaluation_pass(&p.f, chrono::Utc::now()))
+					.await
+					.unwrap();
+				tokio::time::sleep(Duration::from_millis(30)).await;
+			}
+		};
+		let [input] = deliveries.as_slice() else {
+			panic!("Expected one delivery to {recipient}: {deliveries:?}");
+		};
+		assert!(input.message_id.is_some());
+		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
+		assert!(input.content.contains(&digest), "{input:?}");
+	}
+	capabilities.stop().await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let jobs = DriveJobsRow::objects()
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(jobs.len(), 2);
+	for (_, filename, text) in files {
+		let digest = aidash_server::capabilities::objects::digest(text.as_bytes());
+		assert!(jobs.iter().any(|job| {
+			let plan = json!(job.plan);
+			let put = &plan["changes"][0]["Put"];
+			put["digest"] == digest
+				&& put["path"].as_str().is_some_and(|path| path.ends_with(filename))
+		}));
+	}
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
