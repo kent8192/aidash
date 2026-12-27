@@ -271,11 +271,13 @@ pub(crate) enum Settling {
 }
 
 /// Who may save a Run: the worker holding its lease, or the Card Writer
-/// ending a Run in Settle Wait (#1847, ADR 0227 §1).
+/// ending a Settle Wait or converting a parked member to a Human wait.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RunFence {
 	Worker(Uuid),
 	Settle(Uuid),
+	/// Revision read under the Run lock while parked without a worker.
+	TeamWait(i64),
 }
 
 /// High-rank tail of `Store::claim_in`, deferred until after
@@ -5047,6 +5049,26 @@ impl Store {
 		Vec<aidash_domain::provider::progress::ProgressOutcome>,
 		super::interventions::PostCommitWakes,
 	)> {
+		// Settlement can race the worker between committing work_return
+		// and saving its wait. Serialize on the same Run as the Card Writer.
+		if run.recovery.team_wait
+			&& run.agent_id != aidash_domain::tool::conductor::ID
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			HumanRequestRecord::require_active_run(&mut **tx, run.id).await?;
+			if let Some(request) = Self::member_review(&mut **tx, run.id).await? {
+				let mut held = run.clone();
+				Self::install_member_review(&mut held, request);
+				return self
+					.save_run_fenced(
+						tx,
+						&held,
+						RunFence::Worker(worker),
+						aidash_domain::run_state::RunEventKind::Waiting,
+					)
+					.await;
+			}
+		}
 		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
 			.await
 	}
@@ -5089,7 +5111,7 @@ impl Store {
 		};
 		let worker = match fence {
 			RunFence::Worker(worker) => Some(worker),
-			RunFence::Settle(_) => None,
+			RunFence::Settle(_) | RunFence::TeamWait(_) => None,
 		};
 		let aidash_domain::run_state::RunTransition {
 			mut slot,
@@ -5302,6 +5324,11 @@ impl Store {
 						Expr::value(effects.allow_cancelled)
 							.or(Expr::col("control").ne(Expr::value("CANCELLED"))),
 					),
+				RunFence::TeamWait(revision) => Expr::col("lease_owner")
+					.is_null()
+					.and(Expr::col("revision").eq(Expr::value(revision)))
+					.and(Expr::col("phase").eq(Expr::value(RunPhase::Waiting.as_str())))
+					.and(Expr::col("control").ne(Expr::value("CANCELLED"))),
 				// Settle Wait: no worker holds the Run, and only the Card
 				// Writer ends it, fenced by WaitingState::Settle.request_id.
 				RunFence::Settle(request_id) => {
@@ -5472,7 +5499,7 @@ impl Store {
 			InferenceCloseEffect::Keep => Vec::new(),
 		};
 		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
-		if worker.is_none() {
+		if matches!(fence, RunFence::Settle(_)) {
 			data["settled_by"] = json!("card_writer");
 		}
 		match effects.event_payload {
@@ -6614,6 +6641,82 @@ tx.as_mut(),
 		.await
 		.map_err(|_| Error::Conflict("node is draining".into()))?
 		.value
+	}
+
+	/// This request also transfers responsibility for completion to the
+	/// worker. Keep recognizing it after the answer, until the Task ends.
+	pub(crate) async fn member_review(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<Option<Uuid>> {
+		use reinhardt::db::orm::Model as _;
+		Ok(HumanRequestRecord::objects()
+			.filter(
+				HumanRequestRecord::field_request_key().eq(format!("team-settled:{run}:children")),
+			)
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.filter(|row| row.run_id() == run)
+			.map(|row| row.id))
+	}
+
+	fn install_member_review(run: &mut Run, request_id: Uuid) {
+		let RunState::Waiting(wait) = &mut run.state else {
+			return;
+		};
+		let WaitingState::TaskWait { resume, .. } = wait.as_mut() else {
+			return;
+		};
+		// The action is already committed. Supply a wake receipt so the
+		// suspended tool adopts its invocation instead of parking again.
+		if let ResumeState::ToolCall(tool) = resume {
+			tool.wait_result = Some(json!({"reason":"human_answer","changes":[],"has_more":false}));
+		}
+		**wait = WaitingState::Human {
+			request_id,
+			answer_by: None,
+			resume: resume.clone(),
+		};
+		run.recovery.team_wait = false;
+		run.recovery.team_tasks.clear();
+		run.recovery.wait_continuation = None;
+	}
+
+	pub(crate) async fn request_member_review(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		id: Uuid,
+	) -> Result<()> {
+		let mut run = InputRecord::late_run(&mut **tx, id).await?;
+		if run.task_id != task || run.phase().is_terminal() || run.control == RunControl::Cancelled
+		{
+			return Ok(());
+		}
+		let request = self.human_request_in(
+			&mut **tx, &run, "INFORMATION_REQUEST",
+			"Please review the subtasks before this Task can finish. Assign or resolve any outstanding work, then answer this request to continue, or cancel the parent Task.",
+			&format!("team-settled:{id}:children"),
+		).await?;
+		if run.lease_owner.is_none()
+			&& run.recovery.team_wait
+			&& matches!(&run.state, RunState::Waiting(w) if matches!(**w, WaitingState::TaskWait { .. }))
+		{
+			RunRecord::worker_context(tx.as_mut()).await?;
+			Self::install_member_review(&mut run, request.id);
+			let (_, _, wakes) = self
+				.save_run_fenced(
+					tx,
+					&run,
+					RunFence::TeamWait(run.revision),
+					aidash_domain::run_state::RunEventKind::Waiting,
+				)
+				.await?;
+			wakes.defer_to_sweep();
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn human_request_in(
