@@ -459,7 +459,18 @@ impl ToolOperations for Operations {
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let (store, run) = (&self.0.store, &self.0.run);
-		if self.0.home.tool_authority().is_none() {
+		if !self.0.home.local() {
+			let receiver = self.0.home.receiver.as_ref().ok_or(
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				),
+			)?;
+			return receiver
+				.note_receiver_version(store, run, key, input)
+				.await
+				.map_err(Into::into);
+		}
+		if self.0.home.authority.is_none() {
 			let scope = self.0.home.tenancy().await?;
 			return store
 				.record_outside_version(outside, &scope, run, key, input)

@@ -157,7 +157,13 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 /// Outside Version evidence belongs to the qualified Home Task, not a bare
 /// UUID that another registered Home can independently use (ADR 0139/0253).
 #[rstest]
-fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, run: Record) {
+#[case::continued(false)]
+#[case::resumed_after_failure(true)]
+fn outside_versions_do_not_cross_home_task_identity(
+	database: DatabaseFuture,
+	run: Record,
+	#[case] first_failed: bool,
+) {
 	const STACK: usize = 64 * 1024 * 1024;
 	std::thread::Builder::new()
 		.stack_size(STACK)
@@ -168,14 +174,20 @@ fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, ru
 				.enable_all()
 				.build()
 				.unwrap()
-				.block_on(async move { outside_versions_home_scope(database.await, run).await });
+				.block_on(async move {
+					outside_versions_home_scope(database.await, run, first_failed).await
+				});
 		})
 		.unwrap()
 		.join()
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn outside_versions_home_scope(database: DatabaseFixture, template: Record) {
+async fn outside_versions_home_scope(
+	database: DatabaseFixture,
+	template: Record,
+	first_failed: bool,
+) {
 	use crate::apps::execution::repositories::deliverables;
 	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
 
@@ -264,12 +276,157 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 	tx.commit().await.unwrap();
 	assert_eq!(
 		store.outside_versions(&acme, &remote).await.unwrap(),
-		vec![foreign]
+		vec![foreign.clone()]
 	);
 	assert_eq!(
 		store.outside_versions(&acme, &local).await.unwrap(),
 		vec![note]
 	);
+	// Simulate the Home adopting the two frozen records after each freeze.
+	// The receiver also hosts an unrelated local Task with this exact UUID.
+	use crate::apps::workspaces::repositories::lineage::outputs;
+	let mut first = None;
+	let mut remote = remote;
+	for index in 0..2 {
+		let attempt = AttemptId::for_run(remote.id, index);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// A lost receipt can cause the same invocation key to return again.
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&remote,
+			&format!("{}:1:0", remote.id),
+			&foreign,
+		)
+		.await
+		.unwrap();
+		if index == 1 {
+			let next = OutsideVersion {
+				version: "next".into(),
+				..foreign.clone()
+			};
+			deliverables::record(
+				&store,
+				tx.as_mut(),
+				&remote,
+				&format!("{}:2:0", remote.id),
+				&next,
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		let mut completion = aidash_domain::deliverable::Completion::new(
+			task.id,
+			&remote.completion_key(),
+			"Done.".into(),
+			None,
+		);
+		completion.deliverable.outside_versions =
+			store.outside_versions(&acme, &remote).await.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions.len(),
+			index as usize + 1
+		);
+		let failed = first_failed && index == 0;
+		let failure = summary_rejected();
+		let ending = Ending {
+			evidence: AttemptEvidence {
+				completion: (!failed).then_some(&completion),
+				causes: failed.then_some(&failure),
+				..Default::default()
+			},
+			message: (!failed).then_some(completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let frozen = terminal::freeze_in(
+			tx.as_mut(),
+			&remote.metadata(),
+			if failed {
+				aidash_domain::RunPhase::Failed
+			} else {
+				aidash_domain::RunPhase::Completed
+			},
+			&ending,
+			SettlementVersion::Frozen,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let produced = frozen.record.produced_deliverables();
+		assert_eq!(produced.len(), 1);
+		assert_eq!(produced[0].producer_attempt(), attempt);
+		let id = produced[0].id();
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let before = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		assert!(
+			!before.produced().contains_key(&id),
+			"a remote freeze must not write local lineage"
+		);
+		outputs::adopt_in(tx.as_mut(), "acme", &task, produced)
+			.await
+			.unwrap();
+		if !failed {
+			outputs::hand_over_completion_in(tx.as_mut(), "acme", &task, attempt, &completion)
+				.await
+				.unwrap();
+		}
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		if let Some(previous) = first {
+			assert_ne!(id, previous);
+			assert_eq!(
+				graph.handed_over(completion.message_id),
+				BTreeSet::from([previous, id])
+			);
+			assert_eq!(
+				graph.bindings_for(previous),
+				&[
+					aidash_domain::settlement::DeliverableBinding::OutsideVersion {
+						deliverable_id: previous,
+						version: foreign.clone()
+					}
+				]
+			);
+			assert!(graph.is_tainted(previous));
+			assert!(!graph.is_tainted(id));
+		} else {
+			if failed {
+				assert!(graph.bindings_for(id).is_empty());
+				assert!(graph.handed_over(completion.message_id).is_empty());
+			} else {
+				assert_eq!(
+					graph.handed_over(completion.message_id),
+					BTreeSet::from([id])
+				);
+			}
+			lineage::apply_replace_in(
+				tx.as_mut(),
+				"acme",
+				task.id,
+				&task.id.to_string(),
+				&[id],
+				Uuid::new_v4(),
+				&NonEmptyReason::parse("Revision retracted").unwrap(),
+				Utc::now(),
+			)
+			.await
+			.unwrap();
+			first = Some(id);
+		}
+		tx.commit().await.unwrap();
+		if index == 0 {
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			remote = goals::restart(tx.as_mut(), remote, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+	}
 }
 
 /// A Task whose Run is under way with one call of a tool that is not

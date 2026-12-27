@@ -13,6 +13,8 @@ mod common;
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
+#[path = "scoped_remote_execution/outside_versions.rs"]
+mod outside_versions;
 #[path = "scoped_remote_execution/parent_lease.rs"]
 mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]
@@ -341,6 +343,7 @@ struct PeerActivity {
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
 	spool_probe: std::sync::OnceLock<SpoolProbe>,
+	note_probe: std::sync::OnceLock<outside_versions::NoteProbe>,
 	/// Opt in for the two-Node privacy check only. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
@@ -384,6 +387,7 @@ impl PeerActivity {
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
 			spool_probe: std::sync::OnceLock::new(),
+			note_probe: std::sync::OnceLock::new(),
 			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
@@ -417,6 +421,9 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		let federation = request.uri.path().starts_with("/federation/");
 		if federation {
 			self.0.observe(request.body());
+			if let Some(probe) = self.0.note_probe.get() {
+				probe.before_refresh().await;
+			}
 		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
