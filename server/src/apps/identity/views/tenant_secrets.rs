@@ -1,11 +1,9 @@
 //! Tenant-scoped Tenant Secret endpoints; all responses forbid caching and
 //! none returns a value (ADR 0051).
 use super::super::{serializers::tenant_secrets::*, services::tenant_secrets::Management};
+use super::no_store_json as response;
 use crate::{authorization::identity::Actor, http::json::Json};
 use reinhardt::{Depends, Path, Query, Response, delete, get, http::ViewResult, put};
-fn response<T: serde::Serialize>(result: crate::Result<T>) -> ViewResult<Response> {
-	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
-}
 #[get(
 	"/api/tenants/{tenant}/secrets",
 	name = "tenant-secret-list",

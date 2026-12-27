@@ -1980,7 +1980,7 @@ pub(crate) fn marketplace_provenance_scope<'a>(
 pub(crate) fn catalog_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::catalog::NativeCatalog<'_> {
-	crate::apps::identity::repositories::catalog::NativeCatalog(access)
+	crate::apps::identity::repositories::catalog::NativeCatalog::new(access)
 }
 
 pub(crate) fn catalog_mutation_scope<'a>(
@@ -2434,8 +2434,9 @@ pub(crate) fn registry_verification_scope<'a>(
 
 pub(crate) fn stream_authority_store(
 	threads: &crate::apps::identity::services::thread::Threads,
+	check: crate::apps::identity::services::thread::StreamCheck,
 ) -> crate::apps::identity::repositories::visibility::stream::Authority<'_> {
-	crate::apps::identity::repositories::visibility::stream::Authority { threads }
+	crate::apps::identity::repositories::visibility::stream::Authority { threads, check }
 }
 
 /// Thread policies and atomic writes share the caller's existing authority transaction.
@@ -2906,11 +2907,7 @@ pub(crate) fn reference_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::repositories::references::Scope<'a> {
-	use crate::apps::execution::repositories::references::{Authority, Scope};
-	Scope {
-		store,
-		authority: Authority::Borrowed(access),
-	}
+	crate::apps::execution::repositories::references::Scope { store, access }
 }
 
 pub(crate) fn approval_scope<'a>(
@@ -2984,9 +2981,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 ) -> crate::apps::knowledge::repositories::remote_journal::Scope<'a> {
 	crate::apps::knowledge::repositories::remote_journal::Scope {
 		store,
-		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
-			tx,
-		),
+		transaction: tx,
 		deadline: None,
 	}
 }

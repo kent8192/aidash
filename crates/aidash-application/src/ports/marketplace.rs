@@ -338,8 +338,6 @@ pub trait DeploymentAdministratorScope: StagingScope {
 	) -> Result<()>;
 	async fn save_installation(&mut self, installation: &Installation) -> Result<()>;
 	async fn event(&mut self, kind: &str, payload: serde_json::Value) -> Result<()>;
-	async fn adoption_replay(&mut self, key: &str) -> Result<Option<serde_json::Value>>;
-	async fn remember_adoption(&mut self, key: &str, record: serde_json::Value) -> Result<()>;
 	async fn raw_definition(&mut self, reference: &EntityRef) -> Result<Entry>;
 	async fn provenance(
 		&mut self,

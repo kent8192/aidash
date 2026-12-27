@@ -1101,35 +1101,6 @@ impl RunnerHttp {
 		.await
 	}
 
-	/// Only the typed refusal confirms absence. A successful prune response is
-	/// insufficient, including from a Runner that does not support this check.
-	pub async fn confirm_missing_layer(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-	) -> Result<bool> {
-		match self
-			.at_placement(
-				outside,
-				"/v2/layer/prune",
-				&json!({"confirm_missing":true}),
-				binding,
-			)
-			.await
-		{
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::LayerGone,
-				..
-			}) => Ok(true),
-			Err(ExecutionPodError::Remote {
-				code:
-					ExecutionPodErrorCode::LayerPresent | ExecutionPodErrorCode::UnconfirmedLayerVolume,
-				..
-			}) => Ok(false),
-			result => result.map(|_| false),
-		}
-	}
-
 	/// A missing volume still needs preservation and a second check.
 	pub async fn prune_layer(
 		&self,

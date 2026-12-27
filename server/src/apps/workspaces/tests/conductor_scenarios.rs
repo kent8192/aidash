@@ -4,6 +4,7 @@ use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
+use aidash_server::database::scope::begin_fixture_deployment;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
 use reinhardt::query::ExprTrait as _;
@@ -13,7 +14,7 @@ use reinhardt::{
 };
 use serde_json::{Value, json};
 use std::{
-	collections::VecDeque,
+	collections::{BTreeMap, BTreeSet, VecDeque},
 	sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -118,6 +119,90 @@ fn message_text_content(content: &Value) -> String {
 		.filter_map(|part| part["text"].as_str())
 		.collect::<Vec<_>>()
 		.join("\n")
+}
+
+fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
+	match value {
+		Value::String(s) => {
+			if let Ok(nested) = serde_json::from_str::<Value>(s)
+				&& (nested.is_object() || nested.is_array())
+			{
+				collect_string_leaves(&nested, out);
+			} else {
+				out.push(s.clone());
+			}
+		}
+		Value::Array(items) => {
+			for item in items {
+				collect_string_leaves(item, out);
+			}
+		}
+		Value::Object(map) => {
+			for val in map.values() {
+				collect_string_leaves(val, out);
+			}
+		}
+		_ => {}
+	}
+}
+
+/// Unwrap all `user`-role message text leaves from a provider request body.
+/// Native projection wraps team notices in JSON `Envelope` strings, so JSON
+/// string leaves must be decoded before scanning line prefixes.
+fn user_text_leaves(body: &Value) -> Vec<String> {
+	let mut leaves = Vec::new();
+	for msg in body["messages"].as_array().into_iter().flatten() {
+		if msg["role"] != "user" {
+			continue;
+		}
+		collect_string_leaves(&msg["content"], &mut leaves);
+	}
+	leaves
+}
+
+/// The unique delivery_refs that the `user` notices name, in arrival order.
+fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
+	let mut seen = BTreeSet::new();
+	user_text_leaves(body)
+		.iter()
+		.flat_map(|leaf| conductor_requests::delivery_refs(leaf))
+		.filter(|id| seen.insert(*id))
+		.collect()
+}
+
+/// Return unwrapped tool results in chronological order for `tool_name`.
+fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
+	let messages = body["messages"].as_array().into_iter().flatten();
+	let mut call_names: BTreeMap<String, String> = BTreeMap::new();
+	let mut out = Vec::new();
+	for msg in messages {
+		if msg["role"] == "assistant" {
+			for tc in msg["tool_calls"].as_array().into_iter().flatten() {
+				if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str())
+				{
+					call_names.insert(id.to_owned(), name.to_owned());
+				}
+			}
+			continue;
+		}
+		if msg["role"] != "tool" {
+			continue;
+		}
+		let raw = match msg["content"].as_str() {
+			Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.into())),
+			None => msg["content"].clone(),
+		};
+		let provenance_tool = raw["provenance"]["tool"].as_str();
+		let matched_by_id = msg["tool_call_id"]
+			.as_str()
+			.and_then(|id| call_names.get(id))
+			.is_some_and(|name| name == tool_name);
+		if provenance_tool == Some(tool_name) || matched_by_id {
+			let result = raw.get("content").cloned().unwrap_or(raw);
+			out.push(receipt(&result));
+		}
+	}
+	out
 }
 
 // During Run input pagination the model only gets thread_read. This
@@ -640,16 +725,7 @@ impl Scenario {
 		);
 	}
 	async fn attempts(&self) -> i64 {
-		let mut tx = self
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(self.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let count = sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
@@ -663,16 +739,7 @@ impl Scenario {
 	/// Provider calls the Conductor started, accepted or discarded. Unlike
 	/// [`Self::attempts`] this records an attempt before usage exists.
 	async fn inference_attempts(&self) -> i64 {
-		let mut tx = self
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(self.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		let count = sqlx::query_scalar("SELECT count(*) FROM inference_attempts WHERE run_id = $1")
@@ -914,9 +981,7 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 	);
 	let store = &scenario.runtime.store;
 	aidash_server::semantic::worker::sweep(store).await.unwrap();
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let learned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE input->>'run' = $1 OR input->>'origin_run' = $1)")
@@ -1372,16 +1437,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 		let active = scenario.card().await;
 		if !answered && active["participants"][0]["open_questions"] == 1 {
 			assert_eq!(active["participants"][0]["state"], "waiting_on_person");
-			let mut tx = scenario
-				.runtime
-				.store
-				.pool
-				.fixture_driver()
-				.begin()
-				.await
-				.unwrap();
-			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-				.execute(&mut *tx)
+			let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 				.await
 				.unwrap();
 			let question_id: Uuid = sqlx::query_scalar(
@@ -1430,16 +1486,7 @@ async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
 	assert_eq!(card["participants"][0]["open_questions"], 0);
 	assert_eq!(card["thread_ids"], json!({}));
 	// Use the team runtime's stored link map without starting another Node.
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let (sent, matched): (i64,i64) = sqlx::query_as("SELECT count(*),count(j.sequence) FROM messages m LEFT JOIN subnode_journal_events j ON j.subnode=$1 AND j.sequence=m.causing_event AND j.dedup_key=m.dedup_key AND j.card=m.trace_id WHERE m.thread_id IN ($1,$2) AND m.idempotency_key LIKE 'team-notice:%'")
@@ -1671,9 +1718,7 @@ async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
 	let credential = common::issued_credential(store, "acme", "alice").await;
 	let credential_id: Uuid =
 		serde_json::from_value(credential["credential"]["id"].clone()).unwrap();
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	// Substitute a durable runner result so the worker and judge run without a Pod.
@@ -2864,11 +2909,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	);
 	if by_member || via_queue {
 		let expected = if by_member {
-			let mut tx = aidash_server::database::scope::begin_fixture_deployment(
-				a.store.pool.fixture_driver(),
-			)
-			.await
-			.unwrap();
+			let mut tx = begin_fixture_deployment(a.store.pool.fixture_driver())
+				.await
+				.unwrap();
 			let committed = Query::select()
 				.column("event")
 				.from("subnode_journal_events")
@@ -3877,16 +3920,7 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 	edit["reason"] = json!("Use the reviewer.");
 	let (status, posted) = common::post(&scenario.app, &scenario.token, &path, edit).await;
 	assert_eq!(status, 200, "{posted}");
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let rows:Vec<(Uuid,String,Option<Uuid>)>=sqlx::query_as("SELECT id, content, run_id FROM messages WHERE thread_id=$1 AND content LIKE 'The person edited the team%'")
@@ -4170,16 +4204,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	};
 	let mut request = None;
 	for _ in 0..60 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		request=sqlx::query_scalar::<_,Uuid>("SELECT (data->>'message_id')::uuid FROM events WHERE kind='topology.requested' AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$1)").bind(scenario.thread).fetch_optional(&mut *tx).await.unwrap();
@@ -4191,16 +4216,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		tick(&worker).await;
 	}
 	let request = request.expect("Participant sent the Conductor its reason");
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let invalid_posts:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content=$1 AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$2)")
@@ -4330,16 +4346,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	// applies the document that declares the queue (ADR 0193). The stored value
 	// is what the scaler dispatches under.
 	{
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		sqlx::query(
@@ -4420,16 +4427,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 
 	// ...but a Run's child credential acts for an Agent, so it cannot.
 	{
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		sqlx::query(
@@ -4702,16 +4700,7 @@ async fn a_threads_writers_widen_only_with_the_requesters_approval(
 	};
 	let mut request = None;
 	for _ in 0..120 {
-		let mut tx = scenario
-			.runtime
-			.store
-			.pool
-			.fixture_driver()
-			.begin()
-			.await
-			.unwrap();
-		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-			.execute(&mut *tx)
+		let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
 		request = sqlx::query_scalar::<_, Uuid>(
@@ -5253,16 +5242,7 @@ async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
 		.unwrap();
 	assert!(!open.status.is_terminal(), "{:?}", open.status);
 
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let question: Uuid = sqlx::query_scalar(
@@ -5373,16 +5353,7 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 		json!({}),
 		"a dropped link is no longer part of the Card"
 	);
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let (dropped, closed): (Uuid, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
@@ -5457,16 +5428,7 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 	}))
 	.await
 	.unwrap();
-	let mut tx = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(scenario.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let archived: Vec<(Uuid, Option<chrono::DateTime<Utc>>)> =

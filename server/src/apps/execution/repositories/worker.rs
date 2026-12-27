@@ -23,7 +23,7 @@ use aidash_application::{
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
 use aidash_domain::{
-	Run, RunControl, RunMetadata, Task, TaskStatus,
+	Run, RunMetadata, Task, TaskStatus,
 	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
 };
 use async_trait::async_trait;
@@ -92,11 +92,6 @@ impl WorkerLeases for Leases {
 	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
 		self.store.run_drains.worker_slot_for(slot)
 	}
-	fn worker_drain(
-		&self,
-	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.store.run_drains.worker_slot()
-	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
 		let store = self.store.clone();
 		crate::database::provider_io::try_isolated_task(async move {
@@ -116,21 +111,6 @@ impl WorkerLeases for Leases {
 			error,
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
-	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
-		// A cancellation poll beside the step: it must not swallow the step's
-		// one Stale report (ADR 0153) or count against the step task's open
-		// transactions (ADR 0224, #1967).
-		let store = self.store.clone();
-		crate::database::provider_io::try_isolated_task(async move {
-			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
-				super::super::models::Run::committed_control(tx, run).await
-			}))
-			.await
-			.map_err(Into::into)
-		})
-		.await
-		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
 }
 
@@ -574,6 +554,16 @@ impl WorkerStep for Step {
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::Thinking
+			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
+			&& self
+				.federation
+				.store
+				.hold_unaccepted_response(outside, &self.run, token, attempt, included)
+				.await?
+		{
+			return Ok(());
+		}
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()

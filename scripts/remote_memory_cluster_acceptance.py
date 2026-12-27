@@ -73,12 +73,6 @@ class RemoteMemory(Cluster):
         assert status == 200, (status, value)
         return value
 
-    @staticmethod
-    def created_response(response):
-        status, value = response
-        assert status == 201, (status, value)
-        return value
-
     def db(self, node, key, task=None, run=None):
         null = "00000000-0000-0000-0000-000000000000"
         result = self.kube("exec", "-i", f"tx-{node}-postgres-0", "--", "psql", "-U", "aidash", "-d", f"tx_{node}",

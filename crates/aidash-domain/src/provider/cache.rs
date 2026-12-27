@@ -2,6 +2,7 @@
 //! token intervals only. Serialized lengths and estimates never become tokens.
 
 pub mod report;
+pub use crate::projection::PromptCacheTtl;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -263,6 +264,18 @@ pub enum CacheResolution {
 	Off,
 }
 
+/// The effective explicit prompt-cache TTL resolved for one attempt (ADR 0267).
+#[derive(
+	Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub enum ResolvedCacheTtl {
+	#[default]
+	#[serde(rename = "5m")]
+	FiveMinutes,
+	#[serde(rename = "1h")]
+	OneHour,
+}
+
 /// The caching decision of one attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +284,10 @@ pub struct CacheDecision {
 	/// Whether this request carried breakpoints. A `markers` attempt can go
 	/// without them, as catch-up and media-deferral steps do.
 	pub breakpoints: bool,
+	/// Resolved explicit TTL when `breakpoints` is active (ADR 0267).
+	/// Absent on non-marker routes, unmarked attempts, and legacy rows.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_ttl: Option<ResolvedCacheTtl>,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -781,6 +798,7 @@ mod tests {
 				prompt_cache: Some(CacheDecision {
 					resolution: CacheResolution::ProviderAutomatic,
 					breakpoints: false,
+					cache_ttl: Some(ResolvedCacheTtl::OneHour),
 				}),
 				previous: Some(Uuid::nil()),
 				previous_input_tokens: maximum,
@@ -1042,5 +1060,35 @@ mod tests {
 		assert_eq!(totals.attempts, 2);
 		assert_eq!(totals.pre_dispatch_rejections, 1);
 		assert_eq!(totals.reuse.report(99).verdict, Verdict::Insufficient);
+	}
+
+	#[rstest]
+	fn cache_decision_preserves_legacy_rows_and_records_optional_ttl() {
+		let legacy = serde_json::json!({
+			"resolution": "markers",
+			"breakpoints": true
+		});
+		let decoded: CacheDecision = serde_json::from_value(legacy.clone()).unwrap();
+		assert_eq!(
+			decoded,
+			CacheDecision {
+				resolution: CacheResolution::Markers,
+				breakpoints: true,
+				cache_ttl: None,
+			}
+		);
+		assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+		let one_hour = CacheDecision {
+			resolution: CacheResolution::Markers,
+			breakpoints: true,
+			cache_ttl: Some(ResolvedCacheTtl::OneHour),
+		};
+		let encoded = serde_json::to_value(one_hour).unwrap();
+		assert_eq!(encoded["cache_ttl"], "1h");
+		assert_eq!(
+			serde_json::from_value::<CacheDecision>(encoded).unwrap(),
+			one_hour
+		);
 	}
 }

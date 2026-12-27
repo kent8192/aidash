@@ -21,6 +21,7 @@ impl AgentConfig {
 			projection_version: self.projection_version,
 			harness_contract: self.harness_contract,
 			prompt_cache: self.prompt_cache,
+			prompt_cache_ttl: self.prompt_cache_ttl,
 			agent_plugins: self.agent_plugins.clone(),
 			agent_plugin_settings: self.agent_plugin_settings.clone(),
 		}
@@ -47,6 +48,7 @@ impl AgentConfig {
 			projection_version: input.projection_version,
 			harness_contract: input.harness_contract,
 			prompt_cache: input.prompt_cache,
+			prompt_cache_ttl: input.prompt_cache_ttl,
 			agent_plugins: input.agent_plugins,
 			agent_plugin_settings: input.agent_plugin_settings,
 			core_capabilities: Default::default(),

@@ -299,23 +299,7 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 }
 
 pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	parent_thread_in(&mut **access.tx, thread).await
-}
-
-async fn parent_thread_in(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	thread: Uuid,
-) -> Result<Option<Uuid>> {
-	native::query_scalar::<Option<Uuid>>(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await
-	.map(Option::flatten)
+	super::requests::parent_card(&mut **access.tx, thread).await
 }
 
 /// The recorded source and its enclosing Threads. Use only during a proof
@@ -379,7 +363,7 @@ pub(crate) async fn node_input_candidate(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<(Uuid, Uuid)>> {
-	let Some(card) = parent_thread_in(tx, run.thread_id).await? else {
+	let Some(card) = super::requests::parent_card(tx, run.thread_id).await? else {
 		return Ok(None);
 	};
 	let Some(state) = journal::read(tx, card).await? else {
@@ -1517,11 +1501,16 @@ pub(super) fn participant_position(doc: &Topology, id: &str) -> Position {
 			&& thread.participants.iter().any(|member| member == id)
 			&& !matches!(&thread.wake, Some(topology::Wake::Moderator(member)) if member == id)
 	});
+	let asks = doc.threads.iter().any(|thread| {
+		thread.writers.iter().any(|writer| writer == id)
+			&& thread.ask.iter().any(|[asker, _]| asker == id)
+	});
 	Position::Participant(RoleSeat {
 		entry: doc.entry_points.iter().any(|member| member == id),
 		exit: doc.exit_points.iter().any(|member| member == id),
 		moderator,
 		board,
+		asks,
 	})
 }
 
@@ -2815,7 +2804,7 @@ async fn stage_and_archive_exchange(
 	plan_root: Option<Uuid>,
 	key: &str,
 	text: &str,
-	exchange_id: Option<Uuid>,
+	exchange: Option<&ExchangeFiles>,
 	input: &Value,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<(aidash_domain::Message, Vec<ChannelAttachment>)> {
@@ -2823,7 +2812,7 @@ async fn stage_and_archive_exchange(
 		.require_thread(run.thread_id, "message.create")
 		.await?;
 	let sender = run.executor_subject(f.config.deployment.as_str());
-	let publication_key = if exchange_id.is_some() {
+	let publication_key = if exchange.is_some() {
 		format!("team-file-source:{key}")
 	} else {
 		format!("team-result:{key}")
@@ -2831,7 +2820,7 @@ async fn stage_and_archive_exchange(
 	// An exchange's source is the sender's archive copy. The link post and
 	// addressed notices deliver the reply. Publishing the source to the whole
 	// Subnode also puts it in unrelated participants' Thread previews.
-	let audience = if exchange_id.is_some() && input.get("result").is_none() {
+	let audience = if exchange.is_some() && input.get("result").is_none() {
 		aidash_domain::provenance::Audience::Run(run.id)
 	} else {
 		// A named Task Plan result uses this very message as its confirmed version.
@@ -2851,17 +2840,10 @@ async fn stage_and_archive_exchange(
 		audience,
 	)
 	.await?;
-	let Some(id) = exchange_id else {
+	let Some(exchange) = exchange else {
 		return Ok((message, Vec::new()));
 	};
-	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
-	let ids = paths
-		.iter()
-		.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-		.collect::<Vec<_>>();
-	let files =
-		ChannelAttachment::attach_exchange(&mut **access.tx, &message, id, &ids, &f.store.capacity)
-			.await?;
+	let files = exchange.attach(access, f, run, &message).await?;
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or_else(|| Error::Internal("the Card of a team is missing".into()))?;
@@ -2873,8 +2855,15 @@ async fn stage_and_archive_exchange(
 	} else {
 		task.id
 	};
-	crate::apps::drives::jobs::archive_exchange(access, run, root_task, id, &message, &files)
-		.await?;
+	crate::apps::drives::jobs::archive_exchange(
+		access,
+		run,
+		root_task,
+		exchange.id,
+		&message,
+		&files,
+	)
+	.await?;
 	Ok((message, files))
 }
 
@@ -2934,7 +2923,7 @@ async fn participate_external_item_reply(
 	who: &str,
 	text: &str,
 	input: &Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&ExchangeFiles>,
 	target: ExternalItemTarget,
 ) -> Result<Value> {
 	let named_result = parse_named_result(input)?;
@@ -3051,7 +3040,7 @@ async fn participate_external_item_reply(
 		)
 		.await?;
 		files = attached;
-		archive = file_exchange;
+		archive = file_exchange.map(|files| files.id);
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
 			dispatch =
 				super::plan::confirm_exit(access, f, plan_root, root, who, name, &source_msg)
@@ -3477,7 +3466,7 @@ pub(super) fn participate<'a>(
 	run: &'a Run,
 	op: &'a str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &'a Submission,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(participate_inner(access, f, run, op, input, submitted, key))
@@ -3491,7 +3480,7 @@ async fn participate_inner(
 	run: &Run,
 	op: &str,
 	input: Value,
-	submitted: Option<Vec<topology::QueueItemSpec>>,
+	submitted: &Submission,
 	key: &str,
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
@@ -3564,9 +3553,7 @@ async fn participate_inner(
 	if op == "queue_delivery_decide" {
 		work_queues::deliveries::authorize(&state, run, &who, &input)?;
 	}
-	let file_exchange = input
-		.get("files")
-		.map(|_| file_exchange_id(run.id, key, &input));
+	let file_exchange = submitted.files.as_ref();
 	let key = format!("{}:{key}", run.id);
 	let signature = crate::registry::digest(&json!([op, input]));
 	if let Some(result) = SubnodeOperationReceipt::replay(
@@ -3646,7 +3633,15 @@ async fn participate_inner(
 	}
 	if op == "queue_enqueue" {
 		let output = work_queues::enqueue(
-			access, f, &mut state, run, root, &who, &input, submitted, &key,
+			access,
+			f,
+			&mut state,
+			run,
+			root,
+			&who,
+			&input,
+			submitted.items.clone(),
+			&key,
 		)
 		.await?;
 		persist(access, root, &mut state).await?;
@@ -4391,8 +4386,8 @@ async fn participate_inner(
 			state.cause(),
 		)
 		.await?;
-		if let Some(id) = file_exchange {
-			archive = Some(id);
+		if let Some(prepared) = file_exchange {
+			archive = Some(prepared.id);
 			exchange = Some(FileExchange {
 				conductor: to_conductor,
 				recipients,
@@ -4673,16 +4668,7 @@ async fn participate_inner(
 
 /// Return a nested Thread's open parent.
 pub(crate) async fn link_root(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
-	let root: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("card_thread_id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?
-	.flatten();
+	let root = parent_thread(access, thread).await?;
 	if let Some(root) = root {
 		require_open_root(access, root).await?;
 	}

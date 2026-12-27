@@ -1950,11 +1950,12 @@ fn summary_continuation_prefix_matches_grouped_history() {
 	run.push(tool("b"));
 	let through_seq = run.history[3].seq;
 	let pinned = json!({"task": {"id": "t"}});
-	let main = native_context(&run, &pinned).chat_messages(
+	let main = native_context(&run, &pinned).chat_messages_with_ttl(
 		std::iter::empty(),
 		&Default::default(),
 		false,
 		false,
+		None,
 	);
 	let continuation = summary_continuation(
 		&run,
@@ -1963,7 +1964,7 @@ fn summary_continuation_prefix_matches_grouped_history() {
 		json!({"call_ids": ["a"]}),
 		"Summarize",
 	)
-	.chat_messages(std::iter::empty(), &Default::default(), false, false);
+	.chat_messages_with_ttl(std::iter::empty(), &Default::default(), false, false, None);
 	assert_eq!(
 		&continuation[..continuation.len() - 1],
 		&main[..continuation.len() - 1]

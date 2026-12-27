@@ -419,6 +419,7 @@ impl Executor<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::agent::page_fixture::{NoVisibility, PageHome, PageReservation, page_store};
 	use aidash_application::ports::{
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
@@ -524,53 +525,30 @@ mod tests {
 
 	struct TestState {
 		token: Uuid,
-		task: Mutex<Task>,
+		home: PageHome,
 		tools: Mutex<Tools>,
 		start_memory_called: AtomicBool,
 		semantic_source_called: AtomicBool,
-		complete_called: AtomicBool,
 		infer_outcomes: Mutex<VecDeque<Result<ModelResponse>>>,
 		requests: Mutex<Vec<ModelRequest>>,
 		cache_probes: Mutex<Vec<CapturedProbe>>,
 		last_diagnostic: Mutex<Option<(Uuid, aidash_domain::provider::cache::Diagnostic)>>,
 		writes: Mutex<Vec<(String, Run)>>,
-		inputs: Mutex<Vec<RunInput>>,
 	}
 
 	impl TestBackend {
 		fn new(run: &Run, tools: Tools) -> Self {
-			let now = run.updated_at;
 			Self(Arc::new(TestState {
 				token: run.lease_owner.unwrap(),
-				task: Mutex::new(Task {
-					id: run.task_id,
-					thread_id: run.thread_id,
-					title: "OCR item".into(),
-					description: "Read assigned page".into(),
-					status: TaskStatus::Open,
-					goal: Some("Verify reading".into()),
-					outcome: None,
-					outcome_reason: None,
-					requirements: json!({}),
-					owner: None,
-					created_by: "human".into(),
-					dependencies: vec![],
-					parent_id: None,
-					task_model: None,
-					started_by_duty: None,
-					revision: 0,
-					created_at: now,
-				}),
+				home: PageHome::new(run, "Read assigned page", Some("Verify reading".into())),
 				tools: Mutex::new(tools),
 				start_memory_called: AtomicBool::new(false),
 				semantic_source_called: AtomicBool::new(false),
-				complete_called: AtomicBool::new(false),
 				infer_outcomes: Mutex::new(VecDeque::new()),
 				requests: Mutex::new(vec![]),
 				cache_probes: Mutex::new(vec![]),
 				last_diagnostic: Mutex::new(None),
 				writes: Mutex::new(vec![]),
-				inputs: Mutex::new(vec![]),
 			}))
 		}
 
@@ -603,18 +581,6 @@ mod tests {
 		}
 	}
 
-	struct NoVisibility;
-
-	#[async_trait]
-	impl ExecutionVisibility for NoVisibility {
-		async fn suspend(&mut self) -> Result<()> {
-			Ok(())
-		}
-		async fn resume(&mut self) -> Result<()> {
-			Ok(())
-		}
-	}
-
 	#[async_trait]
 	impl BindingResolver for TestBackend {
 		async fn tools(&self, _: &Run) -> Result<Tools> {
@@ -622,43 +588,7 @@ mod tests {
 		}
 	}
 
-	#[async_trait]
-	impl ExecutionCatalog for TestBackend {
-		async fn get_for_run(&self, _: &Run, id: &str, _: &str) -> Result<Entry> {
-			if id == "model" {
-				return Ok(self.model_entry());
-			}
-			Ok(serde_json::from_value(json!({
-				"id": id,
-				"version": "1.0.0",
-				"kind": "agent",
-				"name": {"en": id},
-				"description": {"en": "Fixture"},
-				"config": {}
-			}))
-			.unwrap())
-		}
-		fn skill_instructions(&self, _: &Entry) -> Result<String> {
-			Ok(String::new())
-		}
-		fn content_digest(&self, content: &str) -> String {
-			aidash_domain::registry::rules::digest(&json!(content))
-		}
-	}
-
-	#[async_trait]
-	impl ExecutionStore for TestBackend {
-		async fn wait_events(
-			&self,
-			_: &Run,
-			_: i64,
-			_: &aidash_domain::WaitFilter,
-		) -> Result<WaitEvents> {
-			Ok(WaitEvents::default())
-		}
-		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
-			Ok(0)
-		}
+	page_store!(TestBackend {
 		async fn save_run(
 			&self,
 			run: &Run,
@@ -671,101 +601,6 @@ mod tests {
 				.lock()
 				.unwrap()
 				.push((event.as_str().to_owned(), run.clone()));
-			Ok(())
-		}
-		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
-			Ok(())
-		}
-		async fn append_inference_progress(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: InferenceAttemptId,
-			_: &[aidash_domain::provider::progress::InferenceProgress],
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn finish_inference(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: InferenceAttemptId,
-			_: ProgressOutcome,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
-			Ok(Event {
-				sequence: 1,
-				id: Uuid::new_v4(),
-				node: None,
-				thread_id: thread,
-				kind: kind.into(),
-				data,
-				created_at: chrono::Utc::now(),
-			})
-		}
-		async fn run_inputs(&self, _: Uuid) -> Result<Vec<RunInput>> {
-			Ok(self.0.inputs.lock().unwrap().clone())
-		}
-		async fn begin_final_completion(&self, _: &Run, _: Uuid) -> Result<bool> {
-			Ok(true)
-		}
-		async fn human_request(&self, _: &Run, _: &str, _: &str, _: &str) -> Result<HumanRequest> {
-			unreachable!()
-		}
-		async fn human_request_by_id(&self, _: Uuid) -> Result<HumanRequest> {
-			unreachable!()
-		}
-		async fn invocation_start(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &str,
-			_: &str,
-			_: &Value,
-			_: bool,
-		) -> Result<InvocationOutcome> {
-			Ok(InvocationOutcome {
-				agent_refusal: false,
-				status: "STARTED".into(),
-				result: None,
-				uncertain_reason: None,
-				retrying: false,
-				unexecuted: true,
-			})
-		}
-		async fn invocation_dispatched(&self, _: &Run, _: Uuid, _: &str) -> Result<bool> {
-			Ok(false)
-		}
-		async fn invocation_start_batch(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &[BatchInvocation<'_>],
-		) -> Result<Vec<InvocationOutcome>> {
-			unreachable!()
-		}
-		async fn finish_tool_result(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &str,
-			output: &Value,
-			_: bool,
-		) -> Result<Value> {
-			Ok(output.clone())
-		}
-		async fn reconciliation_request(
-			&self,
-			_: &mut Run,
-			_: Uuid,
-			_: &str,
-			_: &str,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn record_usage_dispatch(&self, _: &Run, _: Uuid, _: &UsageDispatch) -> Result<()> {
 			Ok(())
 		}
 		async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
@@ -813,135 +648,7 @@ mod tests {
 		async fn journal_context(&self, _: &Run, _: Uuid) -> Result<()> {
 			Ok(())
 		}
-		async fn begin_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Attempt,
-			_: aidash_domain::context::recovery::SummaryAllowance,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn settle_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Settlement,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn adopt_compaction(
-			&self,
-			_: &Run,
-			_: Uuid,
-			_: Uuid,
-			_: &aidash_domain::context::recovery::Settlement,
-		) -> Result<()> {
-			Ok(())
-		}
-	}
-
-	#[async_trait]
-	impl ExecutionHome for TestBackend {
-		fn local(&self) -> bool {
-			true
-		}
-		fn has_local_authority(&self) -> bool {
-			true
-		}
-		async fn task(&self) -> Result<Task> {
-			Ok(self.0.task.lock().unwrap().clone())
-		}
-		async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
-			Ok(self.0.task.lock().unwrap().clone())
-		}
-		async fn transition(&self, next: TaskStatus) -> Result<Task> {
-			let mut task = self.0.task.lock().unwrap();
-			task.status = next;
-			Ok(task.clone())
-		}
-		async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
-			let id: Uuid = id.parse().unwrap();
-			let inputs = self.0.inputs.lock().unwrap();
-			let input = inputs
-				.iter()
-				.find(|input| input.message_id == Some(id))
-				.expect("run input");
-			Ok(json!(Message {
-				causing_event: None,
-				dedup_key: None,
-				trace_id: None,
-				id,
-				thread_id: self.0.task.lock().unwrap().thread_id,
-				sender: input.sender.clone(),
-				content: input.content.clone(),
-				completion: None,
-				idempotency_key: Some(input.idempotency_key.clone()),
-				created_at: "2026-10-02T00:00:00Z".parse().unwrap(),
-				run_id: None,
-			}))
-		}
-		async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
-			unreachable!()
-		}
-		async fn observation(&self, _: usize, _: usize) -> Result<Value> {
-			Ok(json!({}))
-		}
-		async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
-			Ok(json!({}))
-		}
-		async fn observation_fitted(
-			&self,
-			_: usize,
-			_: usize,
-			_: &ObservationFit<'_>,
-		) -> Result<Option<(usize, Value)>> {
-			unreachable!()
-		}
-		async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
-			Ok(ChildTaskSummary::default())
-		}
-		async fn complete(
-			&self,
-			_: &str,
-			completion: &aidash_domain::deliverable::Completion,
-			_: &[Uuid],
-		) -> Result<aidash_domain::deliverable::Completion> {
-			self.0.complete_called.store(true, Ordering::SeqCst);
-			Ok(completion.clone())
-		}
-		async fn abandon_unassigned(&self, _: Uuid, _: &[Uuid]) -> Result<Vec<Uuid>> {
-			Ok(vec![])
-		}
-		async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
-			Ok(())
-		}
-		async fn response_message(
-			&self,
-			_: &mut aidash_application::OutsideTx,
-			_: Uuid,
-			_: i64,
-			_: &str,
-			_: &str,
-		) -> Result<()> {
-			Ok(())
-		}
-	}
-
-	#[async_trait]
-	impl InferenceReservation for TestBackend {
-		async fn settle(
-			self: Box<Self>,
-			_: &mut aidash_application::OutsideTx,
-			_: &ModelResponse,
-		) -> Result<()> {
-			Ok(())
-		}
-		async fn abort(self: Box<Self>) -> Result<()> {
-			Ok(())
-		}
-	}
+	});
 
 	#[async_trait]
 	impl ExecutionAuthority for TestBackend {
@@ -1034,7 +741,7 @@ mod tests {
 			_: Uuid,
 			_: &ModelRequest,
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
-			Ok(Some(Box::new(self.clone())))
+			Ok(Some(Box::new(PageReservation)))
 		}
 		async fn release(&self) -> Result<()> {
 			Ok(())
@@ -1113,7 +820,7 @@ mod tests {
 			Some(self)
 		}
 		fn home(&self, _: &Run) -> Box<dyn ExecutionHome> {
-			Box::new(self.clone())
+			Box::new(self.0.home.clone())
 		}
 		fn agent(&self, _: &Entry) -> Result<ExecutionAgent> {
 			Ok(ExecutionAgent {
@@ -1131,6 +838,7 @@ mod tests {
 				tool_parallelism: 2,
 				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
+				prompt_cache_ttl: Default::default(),
 			})
 		}
 		fn provider(&self, _: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
@@ -1369,7 +1077,7 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let msg_id = Uuid::new_v4();
 		let peer_msg_id = Uuid::new_v4();
-		*backend.0.inputs.lock().unwrap() = vec![
+		*backend.0.home.inputs.lock().unwrap() = vec![
 			RunInput {
 				seq: 1,
 				sender: "host".into(),
@@ -1611,7 +1319,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		assert!(!backend.0.complete_called.load(Ordering::SeqCst));
+		assert!(!backend.0.home.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(run.context.events().any(|event| matches!(

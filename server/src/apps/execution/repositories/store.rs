@@ -15,6 +15,7 @@ use crate::apps::workspaces::models::{
 use crate::apps::workspaces::serializers::tasks::TaskPage;
 use crate::apps::workspaces::services::snapshots;
 use crate::authorization::execution::conductor::settlement;
+use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementPolicy, SettlingPrepared};
 use crate::database::native::Pool;
 use crate::{
 	Error, Result,
@@ -38,6 +39,18 @@ use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::future::Future;
 use uuid::Uuid;
+
+// A complete provider response can carry a large Context. Use the same
+// bounded retry window as for an already obtained Judge receipt.
+const RESPONSE_SAVE_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: crate::database::retry::Bounded {
+		max_attempts: 8,
+		first: std::time::Duration::from_millis(25),
+		cap: std::time::Duration::from_millis(250),
+		budget: std::time::Duration::from_secs(5),
+	},
+	..DEFAULT_POLICY
+};
 
 /// The Store as one Run's executor sees it: every transaction opens in the
 /// Run's Tenant scope, learned from its authority when the step began.
@@ -1753,43 +1766,19 @@ impl Store {
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(Expr::value(goal.clone()))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_5.to_owned()))
+								.expr(Expr::value(query_bind_6.to_owned()))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
 									vec![crate::database::uuid_array(query_bind_7.to_owned())],
 								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_8.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_9.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_8.to_owned()))
+								.expr(Expr::value(query_bind_9.to_owned()))
 								.expr(Expr::value(duty_id))
 								.expr(Expr::value(started_by_duty))
 								.expr(Expr::value(task_model))
@@ -1923,6 +1912,72 @@ impl Store {
 			.await?;
 		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
 	}
+	async fn publish_claimed_task(
+		tx: &mut crate::database::native::Transaction,
+		claimed: &Task,
+		run_id: Uuid,
+	) -> Result<()> {
+		use crate::apps::identity::services::run_inputs;
+		use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+		let producer: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		let work_queue_item: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+			&Query::select()
+				.column(Alias::new("work_queue_item_task_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.flatten();
+		let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+			crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+					.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?
+		} else {
+			None
+		};
+		let (audience, subnode_handoff) = match subnode_handoff_id {
+			Some(subnode_id) => (
+				match work_queue_item {
+					Some(item) => Audience::Item(item),
+					None => Audience::Subnode(subnode_id),
+				},
+				true,
+			),
+			None => (Audience::Run(run_id), false),
+		};
+		run_inputs::publish(
+			&mut **tx,
+			claimed.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Task, claimed.id),
+				producer,
+				audience,
+				subnode_handoff,
+			},
+		)
+		.await?;
+		let audiences = run_inputs::audiences_of(&mut **tx, run_id).await?;
+		run_inputs::admit(&mut **tx, run_id, &audiences).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -2264,69 +2319,7 @@ impl Store {
 				)
 				.await?;
 			}
-			{
-				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-				let producer: Option<Uuid> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("source_run_id"))
-						.from(Alias::new("authorization_task_origins"))
-						.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
-				let work_queue_item: Option<Uuid> =
-					crate::database::native::query_scalar::<Option<Uuid>>(
-						&Query::select()
-							.column(Alias::new("work_queue_item_task_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-					.flatten();
-				let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("subnodes"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-							.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?
-				} else {
-					None
-				};
-				let (audience, subnode_handoff) = match subnode_handoff_id {
-					Some(subnode_id) => (
-						match work_queue_item {
-							Some(item) => Audience::Item(item),
-							None => Audience::Subnode(subnode_id),
-						},
-						true,
-					),
-					None => (Audience::Run(run_id), false),
-				};
-				crate::apps::identity::services::run_inputs::publish(
-					&mut **tx,
-					claimed.thread_id,
-					&Publication {
-						content: Content::new(ContentKind::Task, claimed.id),
-						producer,
-						audience,
-						subnode_handoff,
-					},
-				)
-				.await?;
-				let audiences =
-					crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-						.await?;
-				crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-					.await?;
-			}
+			Self::publish_claimed_task(tx, &claimed, run_id).await?;
 			Some(ClaimFinalization {
 				run_id,
 				binding_snapshot: context
@@ -2574,69 +2567,7 @@ impl Store {
 			&aidash_domain::registry::EntityRef::from(entry),
 		)
 		.await?;
-		{
-			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-			let producer: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("source_run_id"))
-					.from(Alias::new("authorization_task_origins"))
-					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let work_queue_item: Option<Uuid> =
-				crate::database::native::query_scalar::<Option<Uuid>>(
-					&Query::select()
-						.column(Alias::new("work_queue_item_task_id"))
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-				.flatten();
-			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
-						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			} else {
-				None
-			};
-			let (audience, subnode_handoff) = match subnode_handoff_id {
-				Some(subnode_id) => (
-					match work_queue_item {
-						Some(item) => Audience::Item(item),
-						None => Audience::Subnode(subnode_id),
-					},
-					true,
-				),
-				None => (Audience::Run(run_id), false),
-			};
-			crate::apps::identity::services::run_inputs::publish(
-				&mut **tx,
-				claimed.thread_id,
-				&Publication {
-					content: Content::new(ContentKind::Task, claimed.id),
-					producer,
-					audience,
-					subnode_handoff,
-				},
-			)
-			.await?;
-			let audiences =
-				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
-					.await?;
-			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
-				.await?;
-		}
+		Self::publish_claimed_task(tx, &claimed, run_id).await?;
 		// Inbox heads rank above every row this claim locked before (ADR 0256).
 		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
@@ -4996,26 +4927,64 @@ impl Store {
 		let mut run_cloned = run.clone();
 		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				match store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						crate::authorization::execution::conductor::requests::observe_replies(
-							&store,
-							&mut **tx,
-							&run_cloned,
-						)
-						.await?;
-						let Some(kind) = store.prepare_step_in(tx, &mut run_cloned, save).await?
-						else {
-							return Ok(None);
+				let mut attempt = async |outside: &mut aidash_application::OutsideTx,
+				                         save: RunSave| {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							crate::authorization::execution::conductor::requests::observe_replies(
+								&store,
+								&mut **tx,
+								&run_cloned,
+							)
+							.await?;
+							let Some(kind) =
+								store.prepare_step_in(tx, &mut run_cloned, save).await?
+							else {
+								return Ok(None);
+							};
+							store
+								.save_run_in(tx, &run_cloned, worker, kind)
+								.await
+								.map(Some)
+						})
+						.await
+				};
+				use aidash_domain::run_state::RunEventKind::ModelCompleted;
+				let result = if matches!(save, RunSave::ExecutorStep(ModelCompleted)) {
+					// Usage is already recorded. Retry only a rolled-back save of this
+					// reply. Each fresh transaction checks the lease and inbox again.
+					let mut pass =
+						SettlingPrepared::new("model_response_save", RESPONSE_SAVE_POLICY);
+					let mut first = true;
+					loop {
+						let clock = pass.next();
+						// The first save keeps its ordinary database deadline.
+						// Only retries share the short window after a refusal.
+						let write = attempt(outside, RunSave::ExecutorStep(ModelCompleted));
+						let result = if first {
+							first = false;
+							write.await
+						} else {
+							clock.start();
+							clock.cover(write).await
 						};
-						store
-							.save_run_in(tx, &run_cloned, worker, kind)
-							.await
-							.map(Some)
-					})
-					.await
-				{
+						match result {
+							Err(error)
+								if error.has_database_code("55P03") && outside.is_usable() =>
+							{
+								if let Some(end) = pass.failed(&clock, error).await {
+									break Err(end.into_error());
+								}
+							}
+							Err(error) => break Err(error),
+							Ok(saved) => break Ok(pass.settled(saved)),
+						}
+					}
+				} else {
+					attempt(outside, save).await
+				};
+				match result {
 					// The stale response's attempt closes as discarded once the save
 					// that would have accepted it is rolled back.
 					Err(Error::StaleInference) => {
@@ -5347,6 +5316,9 @@ impl Store {
 			slot.state = terminal_port::ended_state(end.phase())?;
 			effects.cancel_subnodes = end.phase() == RunPhase::Cancelled;
 		}
+		if effects.inference_close == InferenceCloseEffect::Accepted {
+			slot.recovery.main_inference = None;
+		}
 		let pending = aidash_domain::run_state::encode(&slot.state, &slot.recovery)?;
 		// Only the row knows what this Node froze for the Home. A Run that is
 		// still ending keeps it; one that goes on will end another way.
@@ -5594,11 +5566,6 @@ impl Store {
 		if effects.detach_outages {
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
-		if effects.accept_sources
-			&& let Some(worker) = worker
-		{
-			super::source_delivery::accept(self, tx, &saved, worker).await?;
-		}
 		super::context_journal::append(tx, run.id, &safe_context, saved.phase().is_terminal())
 			.await?;
 		let closed = match effects.inference_close {
@@ -5699,6 +5666,78 @@ impl Store {
 			.await?;
 		super::outages::turn(row, run, now)
 	}
+	/// A previous worker obtained a response but could not commit acceptance.
+	/// A sweep may have closed its display stream as lease_lost. Neither that
+	/// bookkeeping nor a database retry authorizes another charge (ADR 0233).
+	pub(super) async fn hold_unaccepted_response(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		worker: Uuid,
+		attempt: Uuid,
+		included: i64,
+	) -> Result<bool> {
+		use aidash_application::recovery::Pause;
+		let scope = self.run_tenancy_with(outside, run.id).await?;
+		let safe_to_retry = self
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				if InputRecord::newer_than(tx.as_mut(), run.id, included).await? {
+					return Ok(true);
+				}
+				// A replacement lease can turn dispatched usage into unknown
+				// before the original worker reports its bill. Require affirmative
+				// evidence that this attempt no longer needs response settlement.
+				let released = Query::select()
+					.expr(Expr::value(1_i64))
+					.from("inference_usage")
+					.inner_join(
+						"inference_attempts",
+						Expr::col(("inference_attempts", "id"))
+							.equals(("inference_usage", "attempt_id")),
+					)
+					.and_where(Expr::col(("inference_usage", "run_id")).eq(Expr::value(run.id)))
+					.and_where(
+						Expr::col(("inference_usage", "attempt_id")).eq(Expr::value(attempt)),
+					)
+					.and_where(Expr::col(("inference_usage", "purpose")).eq("main"))
+					.and_where(
+						Expr::col(("inference_usage", "outcome"))
+							.eq("rejected")
+							.or(Expr::col(("inference_attempts", "outcome")).eq("discarded"))
+							.or(Expr::col(("inference_attempts", "outcome"))
+								.eq("interrupted")
+								.and(Expr::col(("inference_attempts", "reason")).ne("lease_lost"))),
+					)
+					.to_owned();
+				crate::database::native::query_scalar::<bool>(
+					&Query::select()
+						.expr(Expr::exists(released))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(tx.as_mut())
+				.await
+			})
+			.await?;
+		if safe_to_retry {
+			return Ok(false);
+		}
+		let pause = Pause::OperatorNeeded;
+		// Consume the fence only when the Intervention commits under the new lease.
+		// An explicit Resume can then authorize another attempt.
+		let reason = "A model request has no saved response. Check its usage before resuming, as another request may incur a second charge.";
+		self.pause_for_execution_reason(
+			run,
+			worker,
+			reason,
+			(pause.kind(), pause.event()),
+			None,
+			Some(PauseAction::UnacceptedResponse),
+		)
+		.await?;
+		Ok(true)
+	}
+
 	pub(crate) async fn pause_for_execution(
 		&self,
 		run: impl Into<RunMetadata>,
@@ -6351,8 +6390,7 @@ tx.as_mut(),
 			)?;
 		}
 		let control = action.control();
-		let mut resumed_pending = None;
-		let mut semantic_retry = None;
+		let mut resume = aidash_domain::run_state::ResumeUpdate::default();
 		if action == RunControlAction::Resume {
 			let raw_row = {
 				let mut run_query = reinhardt::query::Query::select();
@@ -6371,14 +6409,25 @@ tx.as_mut(),
 				.await?
 			};
 			let raw: RawRun = crate::database::Record::decode(&raw_row)?;
-			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
-			if manual_recompaction.is_some() && resumed_pending.is_none() {
+			resume = raw.resume_update(manual_recompaction)?;
+			if manual_recompaction.is_some() && resume.pending.is_none() {
 				return Err(Error::Conflict(
 					"run is not paused for manual recompaction".into(),
 				));
 			}
-			semantic_retry = raw.manual_semantic_retry()?;
 		}
+		use aidash_domain::run_state::ResumeWait;
+		let causes = match resume.wait {
+			ResumeWait::Clear => Expr::cust("causes - 'current_wait'").into(),
+			ResumeWait::Restore(wait) => SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+				vec![Expr::value(serde_json::to_value(wait)?).into()],
+			),
+			ResumeWait::Keep if control == RunControl::Paused => Expr::cust(
+				"CASE WHEN causes->'current_wait'->>'kind' = 'identity_status' THEN causes - 'current_wait' ELSE causes END",
+			).into(),
+			ResumeWait::Keep => Expr::col(Alias::new("causes")).into(),
+		};
 		// Control-plane updates are emitted by upgraded code and must remain
 		// available while a pre-upgrade worker lease is fenced by run_inputs.
 		crate::database::native::query_scalar::<String>(
@@ -6395,13 +6444,11 @@ tx.as_mut(),
 			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			|update| {
-				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resumed_pending.clone()).into()],
+				update.value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(resume.pending).into()],
 						),
 					).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(control.as_str()).into()],
 						),
-					).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(resumed_pending).into(), Expr::value(control.as_str()).into(),
-							],
-						),
+					).value_expr(reinhardt::query::Alias::new("causes"), causes,
 					).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1"),
 					).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(source.as_str()).into()],
@@ -6461,7 +6508,7 @@ tx.as_mut(),
 		}
 		let thread =
 			(r.metadata.is_local(self.deployment.as_str())).then_some(r.metadata.thread_id);
-		if let Some(reason) = semantic_retry {
+		if let Some(reason) = resume.semantic_retry {
 			// An authorized manual retry of a semantic pause opens the Run's next
 			// Retry Cycle, so its memory operations get a fresh retry ledger while
 			// keeping their operation IDs and durable budgets (ADR 0057).
@@ -7532,27 +7579,12 @@ tx.as_mut(),
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
 							.expr(reinhardt::query::Expr::cust("'STARTED'"))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_5.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
@@ -7938,11 +7970,13 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+						let Some(leased) =
+							RunRecord::hold_usage_run(tx.as_mut(), run.id, worker).await?
+						else {
 							return Err(Error::Conflict(
 								"worker lease lost before dispatching inference".into(),
 							));
-						}
+						};
 						// Every model call passes the Budgets that cover its Run (#1012).
 						let (gate, _) = crate::apps::identity::repositories::budgets::gate(
 							tx.as_mut(),
@@ -7951,7 +7985,7 @@ tx.as_mut(),
 						)
 						.await?;
 						crate::apps::identity::repositories::budgets::admit(gate)?;
-						InferenceUsage::dispatch(tx.as_mut(), run.id, &dispatch).await
+						InferenceUsage::dispatch(tx.as_mut(), leased, &dispatch).await
 					})
 					.await
 			})
@@ -8473,22 +8507,10 @@ tx.as_mut(),
 						])
 						.from_subquery(
 							reinhardt::query::Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								))
-								.expr(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
-								))
+								.expr(Expr::value(query_bind_1.to_owned()))
+								.expr(Expr::value(query_bind_2.to_owned()))
+								.expr(Expr::value(query_bind_3.to_owned()))
+								.expr(Expr::value(query_bind_4.to_owned()))
 								.expr(if terminal {
 									reinhardt::query::Expr::cust("NULL")
 								} else {
@@ -8776,6 +8798,7 @@ use reinhardt::query::{ArrayType, Value as SqlValue};
 
 #[derive(Clone)]
 enum PauseAction<'a> {
+	UnacceptedResponse,
 	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
 	ContextRetry(ContextRetryIntervention),
 }
@@ -9015,10 +9038,11 @@ impl Store {
 		mut recovery_reason: Option<Value>,
 		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
+		let unaccepted = matches!(action, Some(PauseAction::UnacceptedResponse));
 		let (refusal, context_retry) = match action {
 			Some(PauseAction::Refusal(refusal)) => (Some(refusal.clone()), None),
 			Some(PauseAction::ContextRetry(details)) => (None, Some(details)),
-			None => (None, None),
+			Some(PauseAction::UnacceptedResponse) | None => (None, None),
 		};
 		let store = self.clone();
 		let reason = reason.to_owned();
@@ -9104,6 +9128,12 @@ await? == "ACTIVE";
 		// Patch only the worker's diagnostics. Control and input processing
 		// may have changed unrelated pending fields since the worker read them.
 		let pending = match recovery_reason {
+			None if unaccepted => Expr::cust(concat!(
+				"CASE WHEN control = 'ACTIVE' THEN jsonb_set(",
+				"pending #- '{recovery,main_inference}' #- '{recovery,retry}', ",
+				"'{requires}', COALESCE(pending->'requires', '[]'::jsonb) - 'main_inference', true) ",
+				"ELSE pending END"
+			)).into(),
 			Some(fields) => SimpleExpr::CustomWithExpr(
 				"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
 				vec![Expr::value(fields).into()],
@@ -9309,30 +9339,12 @@ impl Store {
 					])
 					.from_subquery(
 						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_6.to_owned()).into()],
-							))
+							.expr(Expr::value(query_bind_1.to_owned()))
+							.expr(Expr::value(query_bind_2.to_owned()))
+							.expr(Expr::value(query_bind_3.to_owned()))
+							.expr(Expr::value(query_bind_4.to_owned()))
+							.expr(Expr::value(query_bind_5.to_owned()))
+							.expr(Expr::value(query_bind_6.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
 								"id",
