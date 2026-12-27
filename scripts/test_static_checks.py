@@ -682,6 +682,65 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
 
+    def test_rejects_outside_work_in_a_fork_of_the_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn held(outside: &mut OutsideTx, call: &CallLease) -> Result<()> {
+                let mut access = Access::under_lease(call.access()?).await?;
+                let written = files::write(outside, &pod).await;
+                access.finish(written).await
+            }
+
+            async fn phased(outside: &mut OutsideTx, call: &mut CallLease) -> Result<()> {
+                let mut access = Access::under_lease(call.access()?).await?;
+                scope.outside = placed;
+                let admitted = admit(&mut access).await;
+                access.finish(admitted).await?;
+                call.release().await?;
+                files::write(outside, &pod).await
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root)
+        self.assertEqual([e.split(": ")[0] for e in errors], ["server/src/app.rs:4"], errors)
+
+    def test_rejects_outside_work_in_eager_closing_arg_and_after_other_close(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn eager(outside: &mut OutsideTx, call: &CallLease) -> Result<()> {
+                let access = Access::under_lease(call.access()?).await?;
+                access.finish(files::write(outside, &pod).await).await
+            }
+
+            async fn wrong_receiver(outside: &mut OutsideTx, call: &CallLease, other: Access) -> Result<()> {
+                let access = Access::under_lease(call.access()?).await?;
+                other.finish(Ok(())).await?;
+                let written = files::write(outside, &pod).await;
+                access.finish(written).await
+            }
+
+            async fn released(outside: &mut OutsideTx, call: &mut CallLease) -> Result<()> {
+                let access = Access::under_lease(call.access()?).await?;
+                let result = work(&access).await;
+                access.finish(result).await?;
+                call.release().await?;
+                files::write(outside, &pod).await
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root)
+        self.assertEqual(
+            [e.split(": ")[0] for e in errors],
+            ["server/src/app.rs:4", "server/src/app.rs:10"],
+            errors,
+        )
+
     def test_rejects_clients_in_transaction_scopes(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3462,6 +3521,20 @@ class ServiceLoopTests(unittest.TestCase):
             "server/src/apps/drives/maintenance.rs:6",
         ])
 
+    def test_rejects_fallible_assert_current_task_without_require_disposed(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/repositories/provider_credentials.rs",
+            "async fn bad(outside: &mut OutsideTx) -> Result<()> { outside.assert_current_task(\"op\"); Ok(()) }\n"
+            "async fn ok(outside: &mut OutsideTx) -> Result<()> { outside.require_disposed(\"op\")?; outside.assert_current_task(\"op\"); Ok(()) }\n"
+            "fn drain(outside: &mut OutsideTx) -> std::result::Result<(), DrainError> { outside.assert_current_task(\"spawn\"); Ok(()) }\n"
+            "fn void(outside: &mut OutsideTx) { outside.assert_current_task(\"spawn\"); }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/identity/repositories/provider_credentials.rs:1",
+        ])
+
     def test_rejects_ignored_preloop_and_disjoint_disposal_checks(self):
         tree = Tree()
         path = "server/src/apps/drives/maintenance.rs"
@@ -3594,7 +3667,7 @@ class DeploymentAdministratorRevocationTests(unittest.TestCase):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
-        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        tree.write("server/src/apps/identity/services/execution/lease.rs", lend)
         self.assertEqual(static_checks.check_lent_lease(tree.root), [])
         tree.write("server/src/apps/demo/service.rs", lend)
         errors = static_checks.check_lent_lease(tree.root)
