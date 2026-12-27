@@ -114,11 +114,9 @@ pub(super) async fn collect_without_attachments(
 			evidence.omitted_changed_paths = diff.omitted;
 			evidence.changed_path_digests = diff.digests;
 		}
-		Some(
-			crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Request(
-				request,
-			),
-		) => {
+		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Request(
+			request,
+		)) => {
 			request.ask(store).await?;
 		}
 		None => {}

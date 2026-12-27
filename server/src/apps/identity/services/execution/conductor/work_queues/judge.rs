@@ -3594,7 +3594,11 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			.transpose()?;
 			let (model, same_family_judge, meta_note) = match pinned {
 				Some(meta) => (Some(meta.model), meta.same_family_judge, ""),
-				None => (None, false, " (pre-pinning attempt: judge model/family unknown)"),
+				None => (
+					None,
+					false,
+					" (pre-pinning attempt: judge model/family unknown)",
+				),
 			};
 			let receipt = JudgeReceipt {
 				fingerprint,

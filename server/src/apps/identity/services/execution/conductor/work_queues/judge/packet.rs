@@ -104,62 +104,64 @@ fn compute_full_digest(
 	let full_records: Vec<Value> = records
 		.iter()
 		.enumerate()
-		.map(|(rec_idx, (participant, evidence))| -> crate::Result<Value> {
-			let commands: Vec<Value> = evidence
-				.commands
-				.iter()
-				.enumerate()
-				.map(|(cmd_idx, (span, result))| {
-					let ord = order
-						.get(rec_idx)
-						.and_then(|entries| entries.get(cmd_idx))
-						.copied()
-						.flatten();
-					json!({
-						"span": span,
-						"result": result,
-						"order": ord,
+		.map(
+			|(rec_idx, (participant, evidence))| -> crate::Result<Value> {
+				let commands: Vec<Value> = evidence
+					.commands
+					.iter()
+					.enumerate()
+					.map(|(cmd_idx, (span, result))| {
+						let ord = order
+							.get(rec_idx)
+							.and_then(|entries| entries.get(cmd_idx))
+							.copied()
+							.flatten();
+						json!({
+							"span": span,
+							"result": result,
+							"order": ord,
+						})
 					})
-				})
-				.collect();
-			let mut entry = serde_json::Map::new();
-			entry.insert("participant".into(), json!(participant));
-			entry.insert("files".into(), serde_json::to_value(&evidence.files)?);
-			entry.insert(
-				"publishes".into(),
-				serde_json::to_value(&evidence.publishes)?,
-			);
-			entry.insert(
-				"attachments".into(),
-				serde_json::to_value(&evidence.attachments)?,
-			);
-			entry.insert(
-				"outside_versions".into(),
-				serde_json::to_value(&evidence.outside_versions)?,
-			);
-			entry.insert("commands".into(), serde_json::to_value(commands)?);
-			// Preserve pre-upgrade packet digests when no Task Layer diff was observed.
-			if !evidence.changed_paths.is_empty()
-				|| evidence.omitted_changed_paths > 0
-				|| !evidence.changed_path_digests.is_empty()
-			{
+					.collect();
+				let mut entry = serde_json::Map::new();
+				entry.insert("participant".into(), json!(participant));
+				entry.insert("files".into(), serde_json::to_value(&evidence.files)?);
 				entry.insert(
-					"changed_paths".into(),
-					serde_json::to_value(&evidence.changed_paths)?,
+					"publishes".into(),
+					serde_json::to_value(&evidence.publishes)?,
 				);
 				entry.insert(
-					"omitted_changed_paths".into(),
-					json!(evidence.omitted_changed_paths),
+					"attachments".into(),
+					serde_json::to_value(&evidence.attachments)?,
 				);
-				if !evidence.changed_path_digests.is_empty() {
+				entry.insert(
+					"outside_versions".into(),
+					serde_json::to_value(&evidence.outside_versions)?,
+				);
+				entry.insert("commands".into(), serde_json::to_value(commands)?);
+				// Preserve pre-upgrade packet digests when no Task Layer diff was observed.
+				if !evidence.changed_paths.is_empty()
+					|| evidence.omitted_changed_paths > 0
+					|| !evidence.changed_path_digests.is_empty()
+				{
 					entry.insert(
-						"changed_path_digests".into(),
-						serde_json::to_value(&evidence.changed_path_digests)?,
+						"changed_paths".into(),
+						serde_json::to_value(&evidence.changed_paths)?,
 					);
+					entry.insert(
+						"omitted_changed_paths".into(),
+						json!(evidence.omitted_changed_paths),
+					);
+					if !evidence.changed_path_digests.is_empty() {
+						entry.insert(
+							"changed_path_digests".into(),
+							serde_json::to_value(&evidence.changed_path_digests)?,
+						);
+					}
 				}
-			}
-			Ok(serde_json::Value::Object(entry))
-		})
+				Ok(serde_json::Value::Object(entry))
+			},
+		)
 		.collect::<crate::Result<Vec<_>>>()?;
 
 	Ok(domain_digest(&json!({
