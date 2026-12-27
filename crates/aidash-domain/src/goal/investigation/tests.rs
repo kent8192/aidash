@@ -194,7 +194,7 @@ fn scoped_limits_and_active_time_survive_an_interrupted_tool_turn() {
 	);
 	assert_eq!(policy.limits(task, Some((root, "pages"))), scoped);
 	let own = Limits {
-		dispatches: 1,
+		dispatches: 2,
 		active_seconds: 1,
 	};
 	policy.tasks.insert(task, own);
@@ -206,11 +206,13 @@ fn scoped_limits_and_active_time_survive_an_interrupted_tool_turn() {
 		Outcome::Tools,
 		750,
 		None,
-		vec![ToolCall {
-			id: "tests".into(),
-			name: "rerun_tests".into(),
-			arguments: json!({}),
-		}],
+		(0..2)
+			.map(|i| ToolCall {
+				id: i.to_string(),
+				name: "rerun_tests".into(),
+				arguments: json!({}),
+			})
+			.collect(),
 	)
 	.unwrap();
 	let mut s = restart(&s);
@@ -226,7 +228,10 @@ fn scoped_limits_and_active_time_survive_an_interrupted_tool_turn() {
 		250,
 	)
 	.unwrap();
-	assert_eq!(s.remaining(), (0, 0));
+	assert_eq!(s.remaining(), (1, 0));
+	assert!(s.next().is_none());
+	assert_eq!(s.turn, 0);
+	assert_eq!(s.calls.len(), 2);
 	assert!(
 		s.extension(Limits {
 			dispatches: 2,
@@ -238,16 +243,27 @@ fn scoped_limits_and_active_time_survive_an_interrupted_tool_turn() {
 	assert_eq!(
 		increment,
 		Limits {
-			dispatches: 3,
+			dispatches: 0,
 			active_seconds: 1
 		}
 	);
 	let request = Uuid::new_v4();
 	s.pending = Some(Extension { request, increment });
+	let mut denied = restart(&s);
+	assert!(denied.answer(request, false, scoped));
+	assert!(denied.incomplete && denied.next().is_none());
 	let mut s = restart(&s);
 	assert!(s.answer(request, true, scoped));
-	assert_eq!(s.remaining(), (3, 1000));
+	assert_eq!(s.remaining(), (1, 1000));
 	assert_eq!(s.observations.len(), 1);
+	assert_eq!(s.next().unwrap().0, 1);
+	let mut second = s.observations[0].clone();
+	assert!(s.observe(second.clone(), 1).is_err());
+	second.ordinal = 1;
+	s.observe(second, 100).unwrap();
+	assert_eq!(s.remaining(), (1, 900));
+	assert_eq!(s.observations.len(), 2);
+	assert!(s.calls.is_empty());
 	assert_eq!(s.turn, 1);
 	assert!(!s.answer(request, true, scoped));
 }

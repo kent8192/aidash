@@ -265,7 +265,12 @@ impl Investigation {
 		Ok(())
 	}
 
+	/// A result may consume the last millisecond halfway through a batch.
+	/// Leave the remaining calls durable but ineligible until an approved extension.
 	pub fn next(&self) -> Option<(usize, &ToolCall)> {
+		if self.incomplete || self.pending.is_some() || self.uncertain() || self.exhausted() {
+			return None;
+		}
 		let i = self
 			.observations
 			.iter()
@@ -282,8 +287,9 @@ impl Investigation {
 			return Err(Error::Conflict("Stale investigation result".into()));
 		}
 		self.active_ms = self.active_ms.saturating_add(active_ms);
+		let last = observation.ordinal + 1 == self.calls.len();
 		self.observations.push(observation);
-		if self.next().is_none() {
+		if last {
 			self.calls.clear();
 			self.turn += 1;
 		}

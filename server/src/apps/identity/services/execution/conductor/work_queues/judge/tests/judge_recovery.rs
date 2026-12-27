@@ -4318,7 +4318,7 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
 }
 
-struct InvestigatingJudge(AtomicUsize, bool);
+struct InvestigatingJudge(AtomicUsize, bool, bool);
 
 #[async_trait::async_trait]
 impl aidash_application::ports::ModelProvider for InvestigatingJudge {
@@ -4338,7 +4338,13 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 		let progress = &packet["investigation"];
 		assert_eq!(
 			progress["remaining_dispatches"],
-			if self.1 { 1 } else { 40 - n }
+			if self.2 {
+				2 - n
+			} else if self.1 {
+				1
+			} else {
+				40 - n
+			}
 		);
 		let mut reply = model_text_response(r#"{"verdict":"met","reason":"criteria_satisfied"}"#);
 		if n == 0 {
@@ -4347,6 +4353,11 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 				name: "journal_read".into(),
 				arguments: json!({"run":Uuid::nil(),"from":1,"through":1}),
 			});
+			if self.2 {
+				let mut next = reply.tool_calls[0].clone();
+				next.id = "remaining".into();
+				reply.tool_calls.push(next);
+			}
 		} else {
 			assert_eq!(n, 1);
 			assert_eq!(progress["turn"], 1);
@@ -4361,13 +4372,16 @@ impl aidash_application::ports::ModelProvider for InvestigatingJudge {
 }
 
 #[rstest::rstest]
-#[case::within_allowance(None)]
-#[case::human_approves(Some(true))]
-#[case::human_refuses(Some(false))]
+#[case::within_allowance(None, false)]
+#[case::human_approves(Some(true), false)]
+#[case::human_refuses(Some(false), false)]
+#[case::half_done_approved(Some(true), true)]
+#[case::half_done_refused(Some(false), true)]
 #[tokio::test]
 async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	#[future] database: DatabaseFixture,
 	#[case] approval: Option<bool>,
+	#[case] timed: bool,
 ) {
 	let database = database.await;
 	let JudgePair {
@@ -4390,8 +4404,12 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	let person = access.identity.clone();
 	if approval.is_some() {
 		let mut settings = aidash_domain::goal::investigation::Settings::default();
-		settings.defaults.dispatches = 1;
+		settings.defaults.dispatches = if timed { 2 } else { 1 };
 		settings.ceilings.dispatches = 2;
+		if timed {
+			settings.defaults.active_seconds = 10;
+			settings.ceilings.active_seconds = 20;
+		}
 		goal_judge::set_settings(&mut **access.tx, "acme", &settings)
 			.await
 			.unwrap();
@@ -4402,7 +4420,11 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
-	let stub = Arc::new(InvestigatingJudge(AtomicUsize::new(0), approval.is_some()));
+	let stub = Arc::new(InvestigatingJudge(
+		AtomicUsize::new(0),
+		approval.is_some(),
+		timed,
+	));
 	rooted(async |outside| {
 		let snapshot = evidence::collect(outside, &fed, &scope, &candidate, false).await?;
 		let initial = investigation::resume(outside, &fed, &scope, &candidate, &snapshot)
@@ -4421,6 +4443,22 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		)
 		.await?;
 		assert!(step.is_none());
+		if timed {
+			// Simulate a worker loss immediately after the first tool consumed the last millisecond.
+			fed.store
+				.control_pool
+				.atomic_with(outside, &scope, async |tx| {
+					let prior = candidate.checkpoint(tx).await?.unwrap();
+					let mut half = prior.clone();
+					let mut first =
+						aidash_application::ports::execution::investigation::refused(0, 0);
+					first.result["refused"] = json!("checkpointed once");
+					let remaining = half.state.remaining().1;
+					half.state.observe(first, remaining)?;
+					candidate.write_checkpoint(tx, Some(&prior), &half).await
+				})
+				.await?;
+		}
 		let saved = investigation::resume(outside, &fed, &scope, &candidate, &snapshot).await?;
 		assert_eq!(saved.is_none(), approval.is_some());
 		Ok::<_, Error>(())
@@ -4436,7 +4474,11 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		saved.state
 	};
 	let before = read_checkpoint().await;
-	assert_eq!(before.observations.len(), 1);
+	assert_eq!(
+		before.observations.len(),
+		usize::from(approval.is_none() || timed)
+	);
+	assert_eq!(before.turn, u32::from(approval.is_none()));
 	assert_eq!(before.spent, 1);
 	let evaluate = async || {
 		rooted(async |outside| {
@@ -4466,15 +4508,20 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 		.await
 		.unwrap();
 		assert_eq!(answer.answered_by.as_deref(), Some("alice"));
-		assert!(answer.prompt.contains("1 of 1 dispatches"));
+		assert!(answer.prompt.contains(if timed {
+			"1 of 2 dispatches and 10000 of 10000"
+		} else {
+			"1 of 1 dispatches"
+		}));
 		evaluate().await;
 		let after = read_checkpoint().await;
 		assert_eq!(after.id, before.id);
 		assert!(after.answered.contains(&id));
 		assert!(after.pending.is_none());
-		assert_eq!(after.observations, before.observations);
+		assert!(after.observations.starts_with(&before.observations));
 		if !approved {
 			evaluate().await;
+			assert_eq!(read_checkpoint().await.observations, before.observations);
 			assert!(after.incomplete);
 			assert_eq!(after.spent, 1);
 			assert_eq!(stub.0.load(Ordering::SeqCst), 1);
@@ -4495,7 +4542,16 @@ async fn item_investigation_recovers_a_tool_result_before_the_next_dispatch(
 	assert_ne!(attempts[0].attempt_id, attempts[1].attempt_id);
 	let saved = candidate.checkpoint(&mut *tx).await.unwrap().unwrap();
 	assert_eq!(saved.state.activity().costs, vec![Some(17), Some(17)]);
-	assert_eq!(saved.state.observations.len(), 1);
+	assert_eq!(saved.state.observations.len(), 1 + usize::from(timed));
+	assert_eq!(saved.state.turn, 1);
+	assert!(saved.state.calls.is_empty());
+	if timed {
+		assert_eq!(
+			saved.state.observations[0].result["refused"],
+			"checkpointed once"
+		);
+		assert_eq!(saved.state.observations[1].ordinal, 1);
+	}
 	tx.rollback().await.unwrap();
 	let request = only_request(&fed.store, &scope, first).await.unwrap();
 	assert!(request.is_paid && request.applied && !request.failed);

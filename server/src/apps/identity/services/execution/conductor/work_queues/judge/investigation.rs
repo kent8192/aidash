@@ -344,23 +344,28 @@ pub(super) async fn resume(
 	{
 		return Ok(None);
 	}
-	while progress.state.remaining().1 > 0 && progress.state.next().is_some() {
-		let o = lookup(outside, f, scope, c, &progress).await?;
-		let before = progress.clone();
-		let elapsed = if o.operation == "rerun_tests" {
-			o.result["active_ms"].as_u64().unwrap_or_default()
-		} else {
-			0
-		};
-		progress.state.observe(o, elapsed)?;
-		f.store
-			.control_pool
-			.atomic_with(outside, scope, async |tx| {
-				c.write_checkpoint(tx, Some(&before), &progress).await
-			})
-			.await?;
-	}
-	if progress.state.exhausted() {
+	// An extension can unblock an interrupted batch. Drain that batch
+	// before reserving a new dispatch, even after a second time limit.
+	loop {
+		while progress.state.next().is_some() {
+			let o = lookup(outside, f, scope, c, &progress).await?;
+			let before = progress.clone();
+			let elapsed = if o.operation == "rerun_tests" {
+				o.result["active_ms"].as_u64().unwrap_or_default()
+			} else {
+				0
+			};
+			progress.state.observe(o, elapsed)?;
+			f.store
+				.control_pool
+				.atomic_with(outside, scope, async |tx| {
+					c.write_checkpoint(tx, Some(&before), &progress).await
+				})
+				.await?;
+		}
+		if !progress.state.exhausted() {
+			return Ok(Some(progress));
+		}
 		let creator = f.store.run(scope, c.creator_run_id).await?;
 		let metadata = creator.metadata();
 		let held = Access::scoped_with_setup(
@@ -473,5 +478,4 @@ pub(super) async fn resume(
 			return Ok(None);
 		}
 	}
-	Ok(Some(progress))
 }

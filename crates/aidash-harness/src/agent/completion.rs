@@ -584,13 +584,19 @@ impl Executor<'_> {
 			.context
 			.investigation
 			.as_deref()
-			.filter(|s| s.remaining().1 > 0)
 			.and_then(|s| s.next().map(|(i, c)| (s, i, c)))
 		{
 			if let Some(g) = self.environment.authority() {
 				g.recheck_inference().await?;
 				g.action("run.read", "run", run.id).await?;
 			}
+			let attempt = state
+				.attempts
+				.last()
+				.ok_or_else(|| Error::Conflict("Missing Judgment tool dispatch".into()))?;
+			self.environment
+				.recheck_judgment(run, &attempt.model)
+				.await?;
 			let turn = state.turn;
 			let mut active = 0;
 			let mut observation = investigate::refused(turn, ordinal);

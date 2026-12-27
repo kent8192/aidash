@@ -1935,15 +1935,31 @@ async fn a_judge_tool_turn_resumes_at_the_next_dispatch_without_publishing_twice
 /// Exercise real waiting, restart and completion against a synthetic versioned file.
 #[tokio::test]
 async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_requests() {
-	for (approved, revoked) in [(true, false), (false, false), (true, true)] {
+	for (approved, revoked, timed) in [
+		(true, false, false),
+		(false, false, false),
+		(true, true, false),
+		(true, false, true),
+		(false, false, true),
+		(true, true, true),
+	] {
 		let mut f = goal_fixture();
 		let backend = Arc::get_mut(&mut f.backend.0).unwrap();
-		backend.judgment_limits.defaults.dispatches = 1;
+		backend.judgment_limits.defaults.dispatches = if timed { 2 } else { 1 };
 		backend.judgment_limits.ceilings.dispatches = 2;
+		let mut calls = Vec::new();
+		if timed {
+			backend.judgment_limits.defaults.active_seconds = 10;
+			backend.judgment_limits.ceilings.active_seconds = 20;
+			calls.push(
+				json!({"id":"tests","name":"rerun_tests","arguments":{"run":f.run.id,"suite":"cargo"}}),
+			);
+		}
+		calls.push(json!({"id":"inspect","name":"file_read","arguments":{"run":f.run.id,"version":2,"path":"result.json","max_bytes":4096}}));
 		backend.goal_replies.lock().unwrap().extend([
-            json!([{"id":"inspect","name":"file_read","arguments":{"run":f.run.id,"version":2,"path":"result.json","max_bytes":4096}}]).to_string(),
-            json!({"verdict":"met","reason":"criteria_satisfied 0 synthetic-source"}).to_string(),
-        ]);
+			json!(calls).to_string(),
+			json!({"verdict":"met","reason":"criteria_satisfied 0 synthetic-source"}).to_string(),
+		]);
 		advance_sources(&mut f).await.unwrap();
 		advance_sources(&mut f).await.unwrap();
 		assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
@@ -1952,8 +1968,9 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 		f.run = last_write(&f).1;
 		let checkpoint = f.run.context.investigation.as_ref().unwrap();
 		assert_eq!(checkpoint.spent, 1);
-		assert_eq!(checkpoint.turn, 1);
-		assert_eq!(checkpoint.observations.len(), 1);
+		assert_eq!(checkpoint.turn, 0);
+		assert!(f.backend.0.judge_reads.lock().unwrap().is_empty());
+		assert_eq!(checkpoint.observations.len(), usize::from(timed));
 		let id = checkpoint.id;
 		let pending = checkpoint.pending.as_ref().unwrap().request;
 		{
@@ -1961,7 +1978,11 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 			let request = request.as_mut().unwrap();
 			assert_eq!(request.id, pending);
 			assert_eq!(request.kind, "APPROVAL_REQUIRED");
-			assert!(request.prompt.contains("Used 1 of 1"));
+			assert!(request.prompt.contains(if timed {
+				"Used 1 of 2 dispatches and 10000 of 10000"
+			} else {
+				"Used 1 of 1"
+			}));
 			request.response = Some(json!({"approved":approved}));
 			request.answered_by = Some("alice".into());
 		}
@@ -1975,8 +1996,16 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 		let state = f.run.context.investigation.as_ref().unwrap();
 		assert_eq!(state.id, id);
 		assert_eq!(
-			f.backend.0.judge_reads.lock().unwrap().as_slice(),
-			&[f.run.id]
+			f.backend.0.judge_checks.lock().unwrap().len(),
+			usize::from(timed)
+		);
+		assert_eq!(
+			*f.backend.0.judge_reads.lock().unwrap(),
+			if approved && !revoked {
+				vec![f.run.id]
+			} else {
+				vec![]
+			}
 		);
 		assert!(f.run.context.goal_judging.budget.is_none());
 		if approved && !revoked {

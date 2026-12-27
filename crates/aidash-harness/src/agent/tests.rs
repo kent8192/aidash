@@ -278,6 +278,7 @@ struct State {
 	goal_replies: Mutex<VecDeque<String>>,
 	judgment_limits: aidash_domain::goal::investigation::Settings,
 	judge_reads: Mutex<Vec<Uuid>>,
+	judge_checks: Mutex<Vec<Uuid>>,
 	deny_judge_read: AtomicBool,
 	edits_during_judgment: Mutex<Vec<String>>,
 	edits_after_record: Mutex<Vec<String>>,
@@ -2011,6 +2012,17 @@ impl ExecutionEnvironment for Backend {
 	) -> Result<aidash_domain::goal::investigation::Settings> {
 		Ok(self.0.judgment_limits.clone())
 	}
+	async fn judge_check(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: aidash_application::ports::execution::investigation::Suite,
+		operation: Uuid,
+		remaining: u64,
+	) -> Result<Option<(Value, u64)>> {
+		self.0.judge_checks.lock().unwrap().push(operation);
+		Ok(Some((json!({"exit_code":1}), remaining)))
+	}
 	async fn judge_file(
 		&self,
 		_: &mut aidash_application::OutsideTx,
@@ -2594,6 +2606,7 @@ fn fixture() -> Fixture {
 		goal_replies: Mutex::new(VecDeque::new()),
 		judgment_limits: Default::default(),
 		judge_reads: Default::default(),
+		judge_checks: Default::default(),
 		deny_judge_read: Default::default(),
 		edits_during_judgment: Mutex::new(Vec::new()),
 		edits_after_record: Mutex::new(Vec::new()),
