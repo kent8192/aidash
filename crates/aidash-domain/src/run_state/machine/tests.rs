@@ -738,6 +738,10 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 			answer_by: None,
 			resume: ResumeState::Ready(Default::default()),
 		},
+		WaitingState::CompletionReview {
+			review_id: Uuid::from_u128(4),
+			resume: ResumeState::ToolCall(Box::default()),
+		},
 		WaitingState::Approval {
 			approval: crate::run_state::ApprovalRef::Capability {
 				approval_id: Uuid::from_u128(3),
@@ -752,6 +756,9 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		let mut held = initial_slot();
 		let (kind, detail) = match &wait {
 			WaitingState::Human { .. } => (WaitKind::Person, "Waiting for an answer"),
+			WaitingState::CompletionReview { .. } => {
+				(WaitKind::Person, "Waiting for completion review")
+			}
 			WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
 			_ => (WaitKind::Service, wait.reason()),
 		};
