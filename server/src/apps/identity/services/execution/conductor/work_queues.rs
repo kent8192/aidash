@@ -1286,15 +1286,11 @@ pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topolog
 /// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
 /// request from any running Work Queue Item.
 pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
-	runtime.queues.values().any(|queue_rt| {
-		queue_rt.executions.values().any(|exec| {
-			!exec.phase.is_terminal()
-				&& exec
-					.open_requests
-					.iter()
-					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
-		})
-	})
+	runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.any(|item| item.awaits_external_reply_from(who))
 }
 
 fn group_pass_notices_by_queue(
