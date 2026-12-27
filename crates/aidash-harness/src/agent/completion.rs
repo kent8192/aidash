@@ -253,7 +253,7 @@ impl Executor<'_> {
 						}));
 						// Never contact Home with a paid result until another worker can recover it.
 						store.checkpoint_goal(run, token).await?;
-						if goal_changed(home, &goal, revision).await? {
+						if goal_changed(outside, home, &goal, revision).await? {
 							self.restart_after_goal_edit(run, token).await?;
 							return Ok(None);
 						}
@@ -304,7 +304,7 @@ impl Executor<'_> {
 				.as_ref()
 				.is_some_and(|identity| identity.goal_revision != revision)
 			{
-				if goal_changed(home, &goal, revision).await? {
+				if goal_changed(outside, home, &goal, revision).await? {
 					self.restart_after_goal_edit(run, token).await?;
 					return Ok(None);
 				}
@@ -443,7 +443,7 @@ impl Executor<'_> {
 			}
 		} else {
 			// The remote Home fences its commands with the grant's Task revision.
-			if goal_changed(home, &goal, revision).await? {
+			if goal_changed(outside, home, &goal, revision).await? {
 				self.restart_after_goal_edit(run, token).await?;
 				return Ok(None);
 			}

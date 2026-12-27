@@ -1232,7 +1232,7 @@ impl<'a> Executor<'a> {
 		run: &mut Run,
 		token: Uuid,
 	) -> Result<()> {
-		let children = home.child_summary(run.task_id).await?;
+		let children = home.child_summary(outside, run.task_id).await?;
 		let decision = unassigned::after_refusal(&children, &told_tasks(run));
 		let progress = run.state.tool_mut()?;
 		progress.finalizing = false;
@@ -2222,7 +2222,11 @@ impl<'a> Executor<'a> {
 	/// A receiving Conductor can lose the Home receipt before its private
 	/// Card commits. Only the frozen command can recover that receipt and
 	/// authorize the private publication. Keep it pending if replay fails.
-	async fn reconcile_receiving_card(home: &dyn ExecutionHome, run: &mut Run) -> Result<()> {
+	async fn reconcile_receiving_card(
+		outside: &mut aidash_application::OutsideTx,
+		home: &dyn ExecutionHome,
+		run: &mut Run,
+	) -> Result<()> {
 		if !home.local()
 			&& conductor_gate::is_conductor(run)
 			&& run.context.final_settlement.is_some()
@@ -2236,7 +2240,7 @@ impl<'a> Executor<'a> {
 				.map(|task| task.id)
 				.collect::<Vec<_>>();
 			let receipt = home
-				.complete(&run.completion_key(), completion, &abandon)
+				.complete(outside, &run.completion_key(), completion, &abandon)
 				.await?;
 			run.context.final_completion = Some(Box::new(receipt));
 			run.context.goal_transcript = None;
@@ -2260,7 +2264,7 @@ impl<'a> Executor<'a> {
 		self.environment.deliver_run_messages(run).await?;
 		let task = home.task(outside).await?;
 		if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed) {
-			Box::pin(Self::reconcile_receiving_card(home.as_ref(), run)).await?;
+			Box::pin(Self::reconcile_receiving_card(outside, home.as_ref(), run)).await?;
 		}
 		if task.status.is_terminal() {
 			if run.state.failure_delivery() {
@@ -2394,7 +2398,7 @@ impl<'a> Executor<'a> {
 					.map(|task| task.id)
 					.collect::<Vec<_>>();
 				match home
-					.complete(&run.completion_key(), &completion, &abandon)
+					.complete(outside, &run.completion_key(), &completion, &abandon)
 					.await
 				{
 					Ok(message) => {
@@ -6306,7 +6310,7 @@ impl<'a> Executor<'a> {
 								returned = home.handoff_answer(outside,child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote = if !home.local() { Some(home.child_summary(outside, run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);

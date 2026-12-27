@@ -62,18 +62,27 @@ impl ExecutionHome for PageHome {
 	fn has_local_authority(&self) -> bool {
 		true
 	}
-	async fn task(&self) -> Result<Task> {
+	async fn task(&self, _: &mut aidash_application::OutsideTx) -> Result<Task> {
 		Ok(self.task.lock().unwrap().clone())
 	}
 	async fn claim(&self, _: &Task, _: &Entry) -> Result<Task> {
 		Ok(self.task.lock().unwrap().clone())
 	}
-	async fn transition(&self, next: TaskStatus) -> Result<Task> {
+	async fn transition(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		next: TaskStatus,
+	) -> Result<Task> {
 		let mut task = self.task.lock().unwrap();
 		task.status = next;
 		Ok(task.clone())
 	}
-	async fn read_record(&self, _: &str, id: &str) -> Result<Value> {
+	async fn read_record(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		id: &str,
+	) -> Result<Value> {
 		let id: Uuid = id.parse().unwrap();
 		let inputs = self.inputs.lock().unwrap();
 		let input = inputs
@@ -94,28 +103,51 @@ impl ExecutionHome for PageHome {
 			run_id: None,
 		}))
 	}
-	async fn read_record_chunk(&self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
+	async fn read_record_chunk(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: &str,
+		_: &str,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		unreachable!()
 	}
-	async fn observation(&self, _: usize, _: usize) -> Result<Value> {
+	async fn observation(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		Ok(json!({}))
 	}
-	async fn step_observation(&self, _: usize, _: usize) -> Result<Value> {
+	async fn step_observation(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: usize,
+		_: usize,
+	) -> Result<Value> {
 		Ok(json!({}))
 	}
 	async fn observation_fitted(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: usize,
 		_: usize,
 		_: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>> {
 		unreachable!()
 	}
-	async fn child_summary(&self, _: Uuid) -> Result<ChildTaskSummary> {
+	async fn child_summary(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+	) -> Result<ChildTaskSummary> {
 		Ok(ChildTaskSummary::default())
 	}
 	async fn complete(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		_: &[Uuid],

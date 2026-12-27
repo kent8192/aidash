@@ -850,7 +850,7 @@ impl Executor<'_> {
 				));
 			}
 		};
-		let survey = self.survey(run, last.as_ref()).await?;
+		let survey = self.survey(outside, run, last.as_ref()).await?;
 		self.prepare_turn(
 			outside,
 			run,
@@ -1229,7 +1229,9 @@ impl Executor<'_> {
 			Err(Error::Settling) => return Ok(()),
 			Err(Error::UnresolvedChildren) => {
 				if let Some(guard) = step.guard {
-					guard.action("human.request", "run", run.id).await?;
+					guard
+						.action(outside, "human.request", "run", run.id)
+						.await?;
 				}
 				let resume = match turn {
 					Some(turn) => ResumeState::ToolCall(turn.state(run)?),

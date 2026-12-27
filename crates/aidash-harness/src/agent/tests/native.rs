@@ -604,15 +604,22 @@ async fn recovering_a_fenced_completion_journals_one_citable_answer(
 	checkpoint.context.final_completion = fixture.run.context.final_completion.take();
 	if home_committed {
 		// A retry reached Home but the worker stopped before saving the Run.
-		fixture
-			.backend
-			.complete(
-				&checkpoint.completion_key(),
-				checkpoint.context.final_completion.as_deref().unwrap(),
-				&[],
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				fixture
+					.backend
+					.complete(
+						outside,
+						&checkpoint.completion_key(),
+						checkpoint.context.final_completion.as_deref().unwrap(),
+						&[],
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	fixture.run = checkpoint;
 	advance_sources(&mut fixture).await.unwrap();

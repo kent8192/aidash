@@ -1208,8 +1208,11 @@ impl ExecutionHome for Backend {
 		self.record("home.task");
 		Ok(self.task_value())
 	}
-	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
-		let task = self.task().await?;
+	async fn task_for_judgment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		let task = self.task(outside).await?;
 		if *self.0.legacy_judgment_reply.lock().unwrap() {
 			return aidash_application::authorization::commands::effects::remote_judgment_target(
 				json!(task),
@@ -1756,15 +1759,17 @@ impl ExecutionAuthority for Backend {
 impl ExecutionEnvironment for Backend {
 	async fn submit_external_agent_seat_job(
 		&self,
-		_: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request: ExternalAgentSeatJobRequest,
 	) -> Result<ExternalAgentSeatJobStatus> {
 		self.0.seat_jobs.lock().unwrap().push(request);
-		self.poll_external_agent_seat_job(run, Uuid::new_v4()).await
+		self.poll_external_agent_seat_job(outside, run, Uuid::new_v4())
+			.await
 	}
 	async fn poll_external_agent_seat_job(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		run: &Run,
 		operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
@@ -6287,7 +6292,13 @@ async fn observation_hints_name_only_the_runs_reader(
 	}
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
-	let tools = fixture.backend.tools(&fixture.run).await.unwrap();
+	let tools =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| fixture.backend.tools(outside, &fixture.run).await,
+		))
+		.await
+		.unwrap();
 	let result = boundary::Outcome::Receipt(page)
 		.envelope(
 			&Observer,
