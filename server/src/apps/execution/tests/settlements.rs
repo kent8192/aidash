@@ -1750,7 +1750,47 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 	let detail = goals::detail(tx.as_mut(), &task).await.unwrap();
 	assert_eq!(detail.verdicts.len(), 1);
 	assert_eq!(detail.verdicts[0].judgment.verdict, Verdict::Met);
-	tx.rollback().await.unwrap();
+	tx.commit().await.unwrap();
+
+	// Reuse the very same response epoch for a fresh prompt. A stale Human
+	// Request would conflict on the key even if the Run save had been skipped.
+	use crate::apps::execution::repositories::store::RunSave;
+	let run = w.run().await;
+	let stale = RunSave::LocalGoal {
+		revision: previous,
+		prompt: Some("Obsolete question".into()),
+	};
+	assert!(
+		w.store
+			.save_step(&w.acme, &run, w.worker, stale)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(w.run().await.phase(), run.phase());
+	let fresh = RunSave::LocalGoal {
+		revision: current,
+		prompt: Some("What is the new target?".into()),
+	};
+	let saved = w
+		.store
+		.save_step(&w.acme, &run, w.worker, fresh)
+		.await
+		.unwrap()
+		.unwrap();
+	let id = saved.context.goal_judging.pending_goal_request.unwrap();
+	assert_eq!(
+		w.run().await.context.goal_judging.pending_goal_request,
+		Some(id)
+	);
+	assert_eq!(
+		w.store
+			.human_request_by_id(&w.acme, id)
+			.await
+			.unwrap()
+			.prompt,
+		"What is the new target?"
+	);
 }
 
 /// A worker may stop after closing the inbox but before freezing the result.

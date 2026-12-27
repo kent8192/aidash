@@ -391,6 +391,19 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(None)
 	}
+	/// Commit a local Goal continuation and any Human Request under the Task
+	/// edit lock and Run lease. Return None without changing either on an edit.
+	async fn save_local_goal_progress(
+		&self,
+		_candidate: &Run,
+		_token: Uuid,
+		_revision: aidash_domain::goal::scope::GoalRevision,
+		_prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		Err(crate::Error::Internal(
+			"Local Goal progress storage is unavailable".into(),
+		))
+	}
 	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
 	/// Inference Attempt as accepted, in the same transaction. When the
 	/// stale-input check rejects the save, the pending attempt is closed as
