@@ -288,7 +288,9 @@ impl WorkQueueState {
 		let generation = exec.map_or(0, |e| e.judge_generation);
 		if item.judgment_hold {
 			return Suspended(Wait::JudgmentHold {
-				cause: exec.and_then(ItemExecution::hold_cause),
+				cause: exec
+					.and_then(ItemExecution::hold_cause)
+					.or(item.judgment_hold_cause),
 				judge_until: exec.and_then(|e| e.judge_until),
 				generation,
 			});
@@ -333,7 +335,7 @@ impl WorkQueueState {
 			}),
 			ItemPhase::WaitingForCorrection => Suspended(Wait::AwaitingCorrection),
 			ItemPhase::JudgmentHold => Suspended(Wait::JudgmentHold {
-				cause: exec.hold_cause(),
+				cause: exec.hold_cause().or(item.judgment_hold_cause),
 				judge_until: exec.judge_until,
 				generation,
 			}),

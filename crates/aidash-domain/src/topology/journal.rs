@@ -372,6 +372,8 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		held: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		cause: Option<crate::goal::machine::HoldCause>,
 	},
 	/// One eligible item, replayed against the queue at this position (ADR 0215).
 	ItemDispatched {
@@ -1330,6 +1332,7 @@ pub fn decide_with(
 					item,
 					task,
 					held: true,
+					..
 				} => state.is_image_hold_entry(queue, item, *task),
 				Change::ItemMigrated { queue, item, .. } => {
 					state.is_image_hold_recovery(queue, item)
@@ -2393,6 +2396,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.judgment_hold_cause = None;
 				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {

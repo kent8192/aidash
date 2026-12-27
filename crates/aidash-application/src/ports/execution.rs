@@ -94,6 +94,13 @@ pub struct InvocationOutcome {
 	/// attempt was not delivered.
 	pub unexecuted: bool,
 }
+/// Tenant-configured Goal judge models and cross-family policy (ADR 0270).
+#[derive(Debug, Clone, Default)]
+pub struct TenantGoalJudgeConfig {
+	pub models: Vec<Entry>,
+	pub require_distinct_judge_family: bool,
+}
+
 /// One call journaled by Tool Batch admission.
 pub struct BatchInvocation<'a> {
 	pub key: &'a str,
@@ -1461,8 +1468,8 @@ pub trait ExecutionEnvironment: Send + Sync {
 			..Default::default()
 		})
 	}
-	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
-		Ok(None)
+	async fn goal_judge_config(&self, _run: &Run) -> Result<TenantGoalJudgeConfig> {
+		Ok(TenantGoalJudgeConfig::default())
 	}
 	/// Current revision of the Run's pinned OpenRouter credential. Absence
 	/// withholds strict delivery evidence without blocking inference.
@@ -1491,6 +1498,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
+		))
+	}
+	/// Runs the Script tool call this Run was made for and returns its output
+	/// (#1657 d9). A repeated step gets the same call's answer. The caller holds
+	/// no authority transaction while it waits.
+	async fn run_script_tool(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_invocation: Uuid,
+	) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Script tools are unavailable to this Run".into(),
 		))
 	}
 	async fn deliverable_correction(&self, _run: &Run, _task: &Task) -> Result<Option<Value>> {

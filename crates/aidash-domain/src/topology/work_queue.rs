@@ -714,6 +714,8 @@ pub struct QueueItemRecord {
 	pub awaiting_correction: bool,
 	#[serde(default)]
 	pub judgment_hold: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	/// True when the item's slot was safely returned after a Run pause (ADR 0227 §6).
 	/// Stays ineligible for Activation until Resume authorization and `Readmitted`.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1021,6 +1023,7 @@ impl WorkQueueState {
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
 					judgment_hold: false,
+					judgment_hold_cause: None,
 					slot_parked: false,
 					resume_authorized: false,
 					parked_intervention_id: None,
