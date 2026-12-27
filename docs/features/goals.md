@@ -9,7 +9,9 @@ Set the Goal before preparing a Remote Grant. An edit before activation
 invalidates the old grant. While the receiver's Run has a live grant, changing
 or clearing the Goal would invalidate the Task revision the receiver holds.
 `PATCH /api/tasks/{id}/goal` returns 409 for such a change, and
-`task_delegate` reports `remote_goal_pinned` to the parent Agent. Sending the
+`task_delegate` reports `remote_goal_pinned` to the parent Agent. Older workers receive
+a definite generic `target_refused` tool result. Upgraded workers recognize
+the specific Goal conflict from the Home's tool refusal code. Sending the
 same Goal leaves the Task revision and edit history unchanged. An eligible
 failed Task can still resume with a rewritten Goal after the usual authority
 and settlement checks.

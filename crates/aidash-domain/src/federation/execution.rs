@@ -284,7 +284,6 @@ pub enum RemoteDelegationRefusal {
 	NotVisible,
 	OriginDiffers,
 	DelegatedUnderOtherAuthority,
-	RemoteGoalPinned,
 	TargetRefused {
 		reason: Refusal,
 	},
@@ -307,7 +306,11 @@ impl RemoteDelegationRefusal {
 			TaskRefusal::NotVisible => Some(Self::NotVisible),
 			TaskRefusal::OriginDiffers => Some(Self::OriginDiffers),
 			TaskRefusal::DelegatedUnderOtherAuthority => Some(Self::DelegatedUnderOtherAuthority),
-			TaskRefusal::RemoteGoalPinned => Some(Self::RemoteGoalPinned),
+			// Older workers accept only the original closed set. The Home
+			// retains the precise cause in the surrounding tool refusal code.
+			TaskRefusal::RemoteGoalPinned => Some(Self::TargetRefused {
+				reason: Refusal::ReceiverRefused(ReceiverRefusal::Unclassified),
+			}),
 			TaskRefusal::TargetRefused(reason) => Some(Self::TargetRefused {
 				reason: reason.clone(),
 			}),
@@ -334,7 +337,6 @@ impl RemoteDelegationRefusal {
 			Self::NotVisible => TaskRefusal::NotVisible,
 			Self::OriginDiffers => TaskRefusal::OriginDiffers,
 			Self::DelegatedUnderOtherAuthority => TaskRefusal::DelegatedUnderOtherAuthority,
-			Self::RemoteGoalPinned => TaskRefusal::RemoteGoalPinned,
 			Self::TargetRefused { reason } => TaskRefusal::TargetRefused(reason),
 			Self::AdmissionUnanswered { task } => TaskRefusal::AdmissionUnanswered { task },
 			Self::DelegationUnrecorded {
