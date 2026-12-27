@@ -344,10 +344,42 @@ struct PeerActivity {
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	spool_probe: std::sync::OnceLock<SpoolProbe>,
 	/// Opt in for the two-Node privacy check only. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
+}
+struct SpoolProbe {
+	directory: std::path::PathBuf,
+	requests: Arc<Mutex<Vec<Value>>>,
+	second_part: std::sync::OnceLock<(u64, usize)>,
+}
+impl SpoolProbe {
+	fn spool_files(&self) -> impl Iterator<Item = std::fs::DirEntry> {
+		std::fs::read_dir(&self.directory)
+			.unwrap()
+			.map(|entry| entry.unwrap())
+			.filter(|entry| {
+				entry
+					.file_name()
+					.to_string_lossy()
+					.starts_with(aidash_application::worker_budget::SPOOL_FILE_PREFIX)
+			})
+	}
+	fn image_bytes_written(&self) -> u64 {
+		use std::io::Read as _;
+		let prefix = &include_bytes!("../../execution/tests/support/media/pixel.png")[..32];
+		self.spool_files()
+			.filter_map(|entry| {
+				let mut file = std::fs::File::open(entry.path()).unwrap();
+				let mut header = [0; 32];
+				(file.read_exact(&mut header).is_ok() && header == prefix)
+					.then(|| entry.metadata().unwrap().len())
+			})
+			.max()
+			.unwrap_or(0)
+	}
 }
 impl PeerActivity {
 	fn new() -> Self {
@@ -356,6 +388,7 @@ impl PeerActivity {
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			spool_probe: std::sync::OnceLock::new(),
 			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
@@ -392,6 +425,15 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
+			if let Some(probe) = self.0.spool_probe.get() {
+				let input: Value = serde_json::from_slice(request.body()).unwrap();
+				if input["offset"].as_u64() == Some(4 * 1024 * 1024) {
+					let _ = probe.second_part.set((
+						probe.image_bytes_written(),
+						probe.requests.lock().await.len(),
+					));
+				}
+			}
 		}
 		let activation = request
 			.uri
@@ -1266,6 +1308,129 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	p.close().await;
 }
 
+/// A valid one-pixel PNG whose ancillary text makes it span two peer parts.
+fn multipart_png() -> Vec<u8> {
+	let mut bytes = include_bytes!("../../execution/tests/support/media/pixel.png").to_vec();
+	let iend = bytes.split_off(bytes.len() - 12);
+	assert_eq!(&iend[4..8], b"IEND");
+	let len = 4 * 1024 * 1024 + 64;
+	bytes.extend_from_slice(&(len as u32).to_be_bytes());
+	let start = bytes.len();
+	bytes.extend_from_slice(b"tEXtpadding\0");
+	bytes.resize(start + 4 + len, b'x');
+	let mut crc = !0u32;
+	for &byte in &bytes[start..] {
+		crc ^= u32::from(byte);
+		for _ in 0..8 {
+			crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
+		}
+	}
+	bytes.extend_from_slice(&(!crc).to_be_bytes());
+	bytes.extend(iend);
+	bytes
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
+	#[future(awt)]
+	#[with(false, false, false, false, false, false, true, true)]
+	scoped_pair: Pair,
+) {
+	use base64::Engine as _;
+	let mut p = scoped_pair;
+	let directory = tempfile::tempdir().unwrap();
+	let memory = p.b.store.step_admission.memory().clone();
+	let spool = aidash_application::worker_budget::WorkerSpool::new(
+		directory.path().to_path_buf(),
+		16 * 1024 * 1024,
+	)
+	.unwrap();
+	p.b.store.step_admission = Arc::new(
+		aidash_server::database::admission::StepAdmission::with_budgets(32, 1, memory, spool),
+	);
+	p.peers
+		.spool_probe
+		.set(SpoolProbe {
+			directory: directory.path().to_path_buf(),
+			requests: p.requests.clone(),
+			second_part: std::sync::OnceLock::new(),
+		})
+		.ok()
+		.unwrap();
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let bytes = multipart_png();
+	let upload = common::tus_upload_in_parts(
+		&p.aa,
+		&p.token,
+		"multipart.png",
+		"image/png",
+		&bytes,
+		1024 * 1024,
+	)
+	.await;
+	let (status, attachment) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/attachments"),
+		json!({"upload_id":upload}),
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
+	let (status, message) = request(
+		&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"),
+		json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]}),
+	).await;
+	assert_eq!(status, 200, "{message}");
+	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
+	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
+	for _ in 0..8 {
+		let run = p.run().await;
+		if p.requests.lock().await.len() >= 3
+			|| run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
+		{
+			break;
+		}
+		p.step().await;
+	}
+	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+	let sent = p
+		.requests
+		.lock()
+		.await
+		.get(2)
+		.is_some_and(|request| request.to_string().contains(&encoded));
+	let probe = p.peers.spool_probe.get().unwrap();
+	let observed = probe.second_part.get().copied();
+	let remaining = probe.spool_files().count();
+	p.close().await;
+	assert!(
+		sent,
+		"the real provider must receive the verified original attachment"
+	);
+	let (written, calls) = observed.expect("Home must serve a second byte part");
+	assert_eq!(
+		calls, 2,
+		"provider cannot receive this request before whole verification"
+	);
+	assert!(
+		written >= 3 * 1024 * 1024,
+		"first part must reach disk before another is fetched; on-disk bytes: {written}"
+	);
+	assert_eq!(
+		remaining, 0,
+		"the verified remote spool is removed after send"
+	);
+}
+
 /// An image-capable Agent approved on both nodes.
 async fn media_receiver_agent(
 	a: &Federation,
@@ -2011,6 +2176,29 @@ async fn describe_from_receiver(p: &Pair) -> (u16, Value) {
 
 /// Hold and fail the first inspect. The second command must fill the cache
 /// while the first inspection is still outstanding.
+struct PauseFirstInspection {
+	entered: Arc<Notify>,
+	release: Arc<Notify>,
+	first: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl reinhardt::Middleware for PauseFirstInspection {
+	async fn process(
+		&self,
+		request: reinhardt::Request,
+		next: Arc<dyn reinhardt::Handler>,
+	) -> reinhardt::Result<reinhardt::Response> {
+		if request.uri.path() == "/federation/v0.1/scoped/execution/inspect"
+			&& self.first.swap(false, Ordering::AcqRel)
+		{
+			self.entered.notify_one();
+			self.release.notified().await;
+		}
+		next.handle(request).await
+	}
+}
+
 struct HoldFirstInspection {
 	entered: Arc<Notify>,
 	release: Arc<Notify>,
@@ -3761,20 +3949,36 @@ async fn review_receiver_only_executor_activates_required_home(
 		)
 		.await
 		.unwrap();
-	let grant = Uuid::new_v4();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}})).await;
+	// Preparation locks the open Task and the Home index. Replaying it also
+	// has to read the existing grant while both locks are still held.
+	let path = format!("/api/tasks/{}/remote-grants", p.task);
+	let input = json!({
+		"id": p.grant,
+		"node_id": node_of(&p.b),
+		"agent": {"id":"research","version":"1.0.0"},
+		"ttl_seconds": 3600,
+		"semantic": {"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}
+	});
+	let (status, prepared) = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	assert_eq!(status, 200, "{prepared}");
+	assert_eq!(prepared["id"], p.grant.to_string());
+	assert_eq!(prepared["semantic"]["mode"], "required_home");
+	assert_eq!(
+		prepared["semantic"]["embedding"]["entry"],
+		input["semantic"]["embedding"]
+	);
+	assert!(prepared["semantic"]["index_revision"].as_i64().unwrap() > 0);
+	let (status, replay) = request(&p.aa, &p.token, "POST", &path, input).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay, prepared);
+
+	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
-		json!({}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	p.grant = grant;
 	p.admission = serde_json::from_value(body["admission_id"].clone()).unwrap();
+	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["admission_id"], p.admission.to_string());
+	assert_eq!(replay["run_id"], p.admission.to_string());
 	for _ in 0..10 {
 		if p.run().await.phase().as_str() == "COMPLETED" {
 			break;
@@ -4078,6 +4282,130 @@ async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	.await
 	.unwrap();
 	assert_eq!(grants, 1);
+	p.close().await;
+}
+
+/// An inherited model is a fallback, not authority to overwrite a person's
+/// selection made after the original command lease has committed.
+#[cfg(feature = "test-support")]
+#[rstest::rstest]
+#[tokio::test]
+async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let run = p.run().await;
+	let inherited = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	let mut selected = inherited.clone();
+	selected.reasoning_effort = Some(
+		if inherited.reasoning_effort == Some(aidash_domain::model::ReasoningEffort::Low) {
+			aidash_domain::model::ReasoningEffort::High
+		} else {
+			aidash_domain::model::ReasoningEffort::Low
+		},
+	);
+	assert_ne!(selected, inherited);
+	let home = Home::new(p.b.clone(), run);
+	let child = home
+		.create_task(
+			"model-race-child",
+			&NewTask {
+				task_model: None,
+				title: "Child with concurrent model selection".into(),
+				description: "Onward model selection race".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	assert!(child.task_model.is_none());
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let node = third.to_string();
+	let (entered, resume) = aidash_server::onward_model_regression::arm(child.id);
+	let delegate = home.delegate_with_key("model-race", child.id, &node, &agent);
+	let select = async {
+		tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+			.await
+			.unwrap()
+			.unwrap();
+		// Commit a competing selection independently. A refused Generation
+		// assignment rolls back its selection and cannot model this race.
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(json!(selected)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+					.and_where(Expr::col("task_model").is_null())
+					.and_where(Expr::col("id").eq(Expr::value(child.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
+		let (current, status): (Option<Value>, String) =
+			sqlx::query_as("SELECT task_model, status::text FROM tasks WHERE id = $1")
+				.bind(child.id)
+				.fetch_one(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(status, "OPEN");
+		assert_eq!(current, Some(json!(selected)));
+		resume.send(()).unwrap();
+	};
+	let (delegation, ()) = tokio::join!(delegate, select);
+	assert_eq!(delegation.unwrap().task_id, child.id);
+	assert_eq!(
+		home.delegate_with_key("model-race", child.id, &node, &agent)
+			.await
+			.unwrap()
+			.task_id,
+		child.id
+	);
+	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
+		.bind(child.id)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let inspections: Vec<Value> = sqlx::query_scalar(
+		"SELECT inspection->'task_model' FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	).bind(child.id).bind(&node).fetch_all(p.a.store.pool.fixture_driver()).await.unwrap();
+	// This fixture's fixed-model Agent attests the Task selection, while its
+	// own model binding remains fixed. Check persisted selection and inspection.
+	assert_eq!(
+		(current, inspections),
+		(Some(json!(selected)), vec![json!(selected)])
+	);
 	p.close().await;
 }
 
@@ -4856,16 +5184,18 @@ async fn onward_delegation_preserves_target_refusal_and_uncertain_admission_acro
 		}
 		assert!(target_worker.worker_once().await.unwrap());
 	}
-	assert_eq!(
+	let claimed =
 		p.a.store
 			.task(&TEST_FIXTURE, child_uncertain.id)
 			.await
-			.unwrap()
-			.status
-			.as_str(),
+			.unwrap();
+	assert_eq!(
+		claimed.status.as_str(),
 		"RUNNING",
 		"Target C must claim child_uncertain before exact-key replay"
 	);
+	let parent = run.context.binding_snapshot.as_deref().unwrap();
+	assert_eq!(claimed.task_model, Some(parent.inherited_model().unwrap()));
 
 	let served_before_replay = target_peers.served();
 	let home_after = Home::new(p.b.clone(), p.run().await);
@@ -5178,9 +5508,14 @@ async fn a_hop_needs_both_lists_to_name_the_tool(#[future(awt)] scoped_pair: Pai
 async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 	#[future(awt)] scoped_pair: Pair,
 ) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+
 	let p = scoped_pair;
 	p.list_onward_tools().await;
-	let home = Home::new(p.b.clone(), p.run().await);
+	let run = p.run().await;
+	let parent = run.context.binding_snapshot.as_deref().unwrap();
+	let model = parent.inherited_model().unwrap();
+	let home = Home::new(p.b.clone(), run);
 	let child = home
 		.create_task(
 			"scoped-child-create",
@@ -5200,7 +5535,54 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	// The second call is the durable replay of the first.
+	// The command already holds the parent's execution binding. It must back
+	// out if the child is busy, leaving the same key available for a retry.
+	assert!(child.task_model.is_none());
+	let mut other = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::query_one(
+		other.as_mut(),
+		LockResource::Tasks,
+		vec![LockKey::Uuid(child.id)],
+		LockMode::Update,
+		None,
+		// orm-query-exception: hold the child row across the peer request.
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(child.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let address = common::default_node(&p.a.store, "acme").await;
+	let command = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&address,
+		"",
+		"/federation/v0.1/scoped/execution/commands",
+		json!({
+			"grant_id": p.grant,
+			"admission_id": p.admission,
+			"operation": "delegate",
+			"data": {
+				"key": "scoped-child-delegate",
+				"task_id": child.id,
+				"node_id": address.to_string(),
+				"agent": agent,
+				"inherited_task_model": model
+			}
+		}),
+	);
+	let busy = tokio::time::timeout(std::time::Duration::from_secs(30), command).await;
+	other.rollback().await.unwrap();
+	let (status, body) = busy.expect("the Home must not wait for the child lock");
+	assert_eq!(status, 503, "{body}");
+	let unchanged = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert_eq!(unchanged.status.as_str(), "OPEN");
+	assert!(unchanged.task_model.is_none());
+
+	// The second successful call is the durable replay of the first.
 	for _ in 0..2 {
 		let delegation = home
 			.delegate_with_key("scoped-child-delegate", child.id, &node_of(&p.a), &agent)
@@ -5218,13 +5600,402 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 			.count(),
 		1
 	);
-	assert!(
+	let assigned = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert!(assigned.owner.is_some());
+	assert_eq!(assigned.task_model, Some(model));
+	p.close().await;
+}
+
+async fn install_flexible_agent_and_chosen_model(
+	f: &Federation,
+	app: &common::TestApplication,
+	token: &str,
+	extra_subjects: &[String],
+) -> aidash_domain::TaskModel {
+	let (status, mut model_entry) =
+		request(app, token, "GET", "/api/registry/model/1.0.0", Value::Null).await;
+	assert_eq!(status, 200, "{model_entry}");
+	model_entry
+		.as_object_mut()
+		.unwrap()
+		.remove("binding_normalization");
+	model_entry["id"] = json!("chosen-model");
+
+	let (status, mut agent_entry) = request(
+		app,
+		token,
+		"GET",
+		"/api/registry/research/1.0.0",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{agent_entry}");
+	agent_entry
+		.as_object_mut()
+		.unwrap()
+		.remove("binding_normalization");
+	agent_entry["id"] = json!("flexible");
+	agent_entry["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("model");
+
+	for entry in [model_entry, agent_entry] {
+		let id = entry["id"].as_str().unwrap().to_owned();
+		let (status, body) = request(app, token, "POST", "/api/registry", entry).await;
+		assert_eq!(status, 200, "{body}");
+		let (status, body) = request(
+			app,
+			token,
+			"POST",
+			"/api/authorization/acme/catalog",
+			json!({
+				"node": aidash_domain::nodes::NodeName::derived("acme"),
+				"entry": {"id": id, "version": "1.0.0"},
+				"expected_revision": 0,
+				"enabled": true
+			}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	let admin = common::administrator_token(&f.store.pool).await;
+	let (status, current) =
+		request(app, &admin, "GET", "/api/authorization/acme", Value::Null).await;
+	assert_eq!(status, 200, "{current}");
+	let mut bundle = current["bundle"].clone();
+	for subject in extra_subjects {
+		bundle["subjects"][subject] = json!({
+			"kind": "agent",
+			"node": aidash_domain::nodes::NodeName::derived("acme")
+		});
+	}
+	let (status, updated) = request(
+		app,
+		&admin,
+		"POST",
+		"/api/authorization/acme",
+		json!({"expected_revision": current["revision"], "bundle": bundle}),
+	)
+	.await;
+	assert_eq!(status, 200, "{updated}");
+	aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and_replay(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::ExprTrait as _;
+
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let home_addr = common::default_node(&p.a.store, "acme").await;
+	let chosen_model = install_flexible_agent_and_chosen_model(
+		&p.a,
+		&p.aa,
+		&p.token,
+		&[
+			qualified_agent(&home_addr, "flexible", "1.0.0"),
+			aidash_domain::agent_subject(p.a.config.deployment.as_str(), "flexible", "1.0.0"),
+		],
+	)
+	.await;
+	let run = p.run().await;
+	let inherited_model = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	assert_ne!(chosen_model, inherited_model);
+	let home = Home::new(p.b.clone(), run);
+	let child = home
+		.create_task(
+			"local-model-race-create",
+			&NewTask {
+				task_model: None,
+				title: "Local model race child".into(),
+				description: "Preserve concurrent person model selection".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let flexible = EntityRef {
+		id: "flexible".into(),
+		version: "1.0.0".into(),
+	};
+
+	// Connection 2 locks the OPEN child and writes the person's chosen model
+	// uncommitted, so Connection 1's unlocked read still sees None and its late
+	// NOWAIT lock returns 503 without consuming the idempotency key.
+	let mut person_tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let chosen_value = serde_json::to_value(&chosen_model).unwrap();
+	lock_order::execute_update_for_mode(
+		person_tx.as_mut(),
+		LockResource::Tasks,
+		vec![LockKey::Uuid(child.id)],
+		LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("task_model"), Expr::value(chosen_value))
+				.and_where(Expr::col("id").eq(Expr::value(child.id)))
+				.and_where(Expr::col("status").eq(Expr::value("OPEN")));
+		},
+	)
+	.await
+	.unwrap();
+
+	let delegate_body = json!({
+		"grant_id": p.grant,
+		"admission_id": p.admission,
+		"operation": "delegate",
+		"data": {
+			"key": "local-model-race-delegate",
+			"task_id": child.id,
+			"node_id": home_addr.to_string(),
+			"agent": flexible,
+			"inherited_task_model": inherited_model
+		}
+	});
+	let (status, busy) = tokio::time::timeout(
+		std::time::Duration::from_secs(30),
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&home_addr,
+			"",
+			"/federation/v0.1/scoped/execution/commands",
+			delegate_body.clone(),
+		),
+	)
+	.await
+	.expect("scoped local delegate must not wait on busy child");
+	assert_eq!(status, 503, "{busy}");
+
+	// Commit the person's chosen model, then execute and replay with the same key.
+	person_tx.commit().await.unwrap();
+	for _ in 0..2 {
+		let (status, delegated) = common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&home_addr,
+			"",
+			"/federation/v0.1/scoped/execution/commands",
+			delegate_body.clone(),
+		)
+		.await;
+		assert_eq!(status, 200, "{delegated}");
+		assert_eq!(delegated["task_id"], child.id.to_string());
+	}
+
+	let assigned = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert_eq!(assigned.status.as_str(), "RUNNING");
+	assert_eq!(assigned.task_model, Some(chosen_model.clone()));
+	let child_runs: Vec<_> =
 		p.a.store
-			.task(&TEST_FIXTURE, child.id)
+			.runs(&TEST_FIXTURE)
 			.await
 			.unwrap()
-			.owner
-			.is_some()
+			.into_iter()
+			.filter(|r| r.task_id == child.id)
+			.collect();
+	assert_eq!(child_runs.len(), 1);
+	assert_eq!(
+		child_runs[0]
+			.context
+			.binding_snapshot
+			.as_deref()
+			.unwrap()
+			.task_model,
+		Some(chosen_model)
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn scoped_onward_delegate_preserves_concurrent_person_model_across_lease_boundary(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::ExprTrait as _;
+
+	let mut p = scoped_pair;
+	p.list_onward_tools().await;
+	let home_addr = common::default_node(&p.a.store, "acme").await;
+	let receiver_addr = common::default_node(&p.b.store, "acme").await;
+	let chosen_model = install_flexible_agent_and_chosen_model(
+		&p.a,
+		&p.aa,
+		&p.token,
+		&[
+			qualified_agent(&home_addr, "flexible", "1.0.0"),
+			aidash_domain::agent_subject(&node_of(&p.b), "flexible", "1.0.0"),
+		],
+	)
+	.await;
+	let _ = install_flexible_agent_and_chosen_model(
+		&p.b,
+		&p.ba,
+		&p.receiver_token,
+		&[
+			qualified_agent(&receiver_addr, "flexible", "1.0.0"),
+			aidash_domain::agent_subject(p.b.config.deployment.as_str(), "flexible", "1.0.0"),
+		],
+	)
+	.await;
+
+	let run = p.run().await;
+	let inherited_model = run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.unwrap()
+		.inherited_model()
+		.unwrap();
+	assert_ne!(chosen_model, inherited_model);
+	let home = Home::new(p.b.clone(), run);
+	let child = home
+		.create_task(
+			"onward-model-race-create",
+			&NewTask {
+				task_model: None,
+				title: "Onward model race child".into(),
+				description: "Preserve concurrent person model across onward lease".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+
+	// Pause the first onward /inspect on Node B so Connection 2 commits the
+	// person's chosen model strictly between the unlocked read and locked_task.
+	let receiver = p.servers.pop().unwrap();
+	receiver.shutdown().await;
+	let entered = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let router = aidash_server::routes()
+		.into_server()
+		.with_di_context(p.ba.context.clone())
+		.with_middleware(PauseFirstInspection {
+			entered: entered.clone(),
+			release: release.clone(),
+			first: AtomicBool::new(true),
+		});
+	let endpoint = reqwest::Url::parse(&p.b.config.endpoint).unwrap();
+	let listener = tokio::net::TcpListener::bind(("127.0.0.1", endpoint.port().unwrap()))
+		.await
+		.unwrap();
+	p.servers.push(upstream_fixtures::FixedServerGuard::spawn(
+		Arc::new(listener),
+		Arc::new(router),
+		Some(p.ba.context.clone()),
+	));
+	let flexible = EntityRef {
+		id: "flexible".into(),
+		version: "1.0.0".into(),
+	};
+	let onward_body = json!({
+		"grant_id": p.grant,
+		"admission_id": p.admission,
+		"operation": "delegate",
+		"data": {
+			"key": "onward-model-race-delegate",
+			"task_id": child.id,
+			"node_id": receiver_addr.to_string(),
+			"agent": flexible,
+			"inherited_task_model": inherited_model
+		}
+	});
+
+	let ((status, delegated), ()) = tokio::join!(
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&home_addr,
+			"",
+			"/federation/v0.1/scoped/execution/commands",
+			onward_body.clone(),
+		),
+		async {
+			tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+				.await
+				.expect("onward preparation must reach /inspect barrier");
+			let mut person_tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let chosen_value = serde_json::to_value(&chosen_model).unwrap();
+			lock_order::execute_update_for_mode(
+				person_tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(child.id)],
+				LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(Alias::new("task_model"), Expr::value(chosen_value))
+						.and_where(Expr::col("id").eq(Expr::value(child.id)))
+						.and_where(Expr::col("status").eq(Expr::value("OPEN")));
+				},
+			)
+			.await
+			.unwrap();
+			person_tx.commit().await.unwrap();
+			release.notify_one();
+		}
+	);
+	assert_eq!(status, 200, "{delegated}");
+	assert_eq!(delegated["task_id"], child.id.to_string());
+
+	// Same-key replay must return 200 without altering Home Task or admitted Run.
+	let (replay_status, replay_body) = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&home_addr,
+		"",
+		"/federation/v0.1/scoped/execution/commands",
+		onward_body,
+	)
+	.await;
+	assert_eq!(replay_status, 200, "{replay_body}");
+	assert_eq!(replay_body["task_id"], child.id.to_string());
+
+	let home_task = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert_eq!(home_task.task_model, Some(chosen_model.clone()));
+	let admitted_runs: Vec<_> =
+		p.b.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|r| r.task_id == child.id)
+			.collect();
+	assert_eq!(admitted_runs.len(), 1);
+	assert_eq!(
+		admitted_runs[0]
+			.context
+			.binding_snapshot
+			.as_deref()
+			.unwrap()
+			.task_model,
+		Some(chosen_model)
 	);
 	p.close().await;
 }
@@ -13441,5 +14212,79 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	.await;
 	assert_eq!(status, 409, "{replay}");
 	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
+	p.close().await;
+}
+
+/// A rejected generation assignment must not invalidate an activated, unclaimed
+/// Remote Grant by committing a new Task Model before request validation.
+#[rstest::rstest]
+#[tokio::test]
+async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let before = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(before.status, aidash_domain::TaskStatus::Open);
+	assert!(before.owner.is_none());
+	assert!(before.task_model.is_none());
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{description}");
+
+	// The optional Task Model is valid, but the generation reason is not.
+	// Returning 400 must leave the Task and its existing binding unchanged.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({
+			"policy_id": "missing",
+			"reason": "",
+			"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("generation reason")
+	);
+
+	// A valid reason reaches the live binding guard before policy lookup.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({"policy_id":"missing", "reason":"Select a worker",
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+
+	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(
+		after.task_model, before.task_model,
+		"rejected assignment changed the Task Model"
+	);
+	assert_eq!(after.revision, before.revision);
+	assert_eq!(after.status, before.status);
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(
+		status, 200,
+		"rejected assignment invalidated the grant: {description}"
+	);
+
+	for _ in 0..10 {
+		if p.run().await.phase().is_terminal() {
+			break;
+		}
+		p.step().await;
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let terminal = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(terminal.status, aidash_domain::TaskStatus::Completed);
 	p.close().await;
 }

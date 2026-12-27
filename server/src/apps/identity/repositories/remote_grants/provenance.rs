@@ -58,20 +58,24 @@ impl SemanticSourceScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn disclosed_entry(&mut self, id: Uuid) -> Result<Option<Entry>> {
-		let entry: Option<crate::semantic::Entry> =
-			crate::database::lock_order::queries::query_optional_as(
-				&mut **self.access.tx,
-				crate::database::lock_order::LockResource::SemanticEntries,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::Share,
-				None,
-				Query::select()
-					.column(Asterisk)
-					.from(Alias::new("semantic_entries"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.to_owned(),
-			)
-			.await?;
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		// A generated executor's authority can already hold its intent when
+		// the disclosure journal identifies the entries to recheck (ADR 0256).
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late(&mut self.access.tx, LockResource::SemanticEntries, &keys);
+		let entry: Option<crate::semantic::Entry> = lock_order::queries::query_optional_as(
+			&mut **self.access.tx,
+			LockResource::SemanticEntries,
+			keys,
+			LockMode::Share,
+			behavior,
+			Query::select()
+				.column(Asterisk)
+				.from(Alias::new("semantic_entries"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?;
 		Ok(entry.map(Into::into))
 	}
 	async fn source_permitted(&mut self, entry: &Entry) -> Result<bool> {

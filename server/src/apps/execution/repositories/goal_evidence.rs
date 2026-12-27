@@ -101,7 +101,7 @@ pub(super) async fn collect(
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
@@ -442,6 +442,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)

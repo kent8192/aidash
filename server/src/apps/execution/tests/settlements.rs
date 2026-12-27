@@ -154,6 +154,124 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 	tx.commit().await.unwrap();
 }
 
+/// Outside Version evidence belongs to the qualified Home Task, not a bare
+/// UUID that another registered Home can independently use (ADR 0139/0253).
+#[rstest]
+fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, run: Record) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { outside_versions_home_scope(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_versions_home_scope(database: DatabaseFixture, template: Record) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
+
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Local outside note")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let (local_id, _) =
+		insert_running_run(&database, &store, template.clone(), &task, Uuid::new_v4()).await;
+	let local = store.run(&acme, local_id).await.unwrap();
+	assert!(local.is_local(store.deployment.as_str()));
+	let note = OutsideVersion {
+		system: "Notebook".into(),
+		item: "local-home-canary".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(
+		&store,
+		tx.as_mut(),
+		&local,
+		&format!("{local_id}:1:0"),
+		&note,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		store.outside_versions(&acme, &local).await.unwrap(),
+		vec![note.clone()]
+	);
+
+	// Represent a distinct, already admitted foreign Home Run in the same
+	// receiver Tenant. The exact schema permits both qualified Task IDs.
+	// No foreign deliverable_note call is needed to expose the local note.
+	let remote_record = Record {
+		id: Uuid::new_v4(),
+		task_id: task.id,
+		thread_id: Uuid::new_v4(),
+		home_node: NodeAddress::derived("aidash://other-home", "acme").to_string(),
+		..template
+	};
+	Record::objects()
+		.create_with_conn(&mut database.lease.handle(), &remote_record)
+		.await
+		.unwrap();
+	let remote = store.run(&acme, remote_record.id).await.unwrap();
+	assert!(!remote.is_local(store.deployment.as_str()));
+	assert_eq!(remote.task_id, local.task_id);
+	assert_ne!(remote.home_node, local.home_node);
+
+	assert!(
+		store
+			.outside_versions(&acme, &remote)
+			.await
+			.unwrap()
+			.is_empty(),
+		"a receiver must not collect a different Home's Outside Versions"
+	);
+	let foreign = aidash_domain::deliverable::OutsideVersion {
+		version: "foreign-only".into(),
+		..note.clone()
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	deliverables::record(
+		&store,
+		tx.as_mut(),
+		&remote,
+		&format!("{}:1:0", remote.id),
+		&foreign,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		store.outside_versions(&acme, &remote).await.unwrap(),
+		vec![foreign]
+	);
+	assert_eq!(
+		store.outside_versions(&acme, &local).await.unwrap(),
+		vec![note]
+	);
+}
+
 /// A Task whose Run is under way with one call of a tool that is not
 /// replay-safe still open.
 struct World {
@@ -1632,11 +1750,12 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 			.unwrap()
 	);
 
+	let writer = w.run().await.metadata();
 	// Freeze from the committed row alone, without a worker's in-memory verdict.
 	let mut tx = w.begin().await;
 	let frozen = terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		phase,
 		&Ending::default(),
 		SettlementVersion::Frozen,
@@ -1645,6 +1764,84 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(frozen.record.outcome().verdict_ref(), Some(&expected));
+}
+
+#[rstest]
+#[case::owner(true)]
+#[case::revision(false)]
+#[tokio::test]
+async fn a_superseded_freeze_cannot_recover_calls(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] replace_owner: bool,
+) {
+	let w = World::new(database.await, run).await;
+	let mut stale = w.run().await.metadata();
+	if replace_owner {
+		stale.lease_owner = Some(Uuid::new_v4());
+	} else {
+		stale.revision -= 1;
+	}
+	let mut tx = w.begin().await;
+	assert!(matches!(
+		terminal::freeze_in(
+			tx.as_mut(),
+			&stale,
+			aidash_domain::RunPhase::Failed,
+			&Ending::default(),
+			SettlementVersion::Frozen
+		)
+		.await,
+		Err(crate::Error::Conflict(_))
+	));
+	tx.commit().await.unwrap();
+	assert!(w.run().await.context.final_settlement.is_none());
+}
+
+/// A former delivery owner cannot freeze a contradictory new intent after
+/// the attempt has already settled (ADR 0253 Section 1).
+#[rstest]
+#[case::legacy(SettlementVersion::HomeOnly)]
+#[case::current(SettlementVersion::Frozen)]
+#[tokio::test]
+async fn a_late_freeze_cannot_replace_an_already_settled_attempt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] version: SettlementVersion,
+) {
+	let w = World::new(database.await, run).await;
+	let writer = w.run().await.metadata();
+	let settled = w.fail().await;
+	let before = w.run().await;
+	assert_eq!(before.phase(), aidash_domain::RunPhase::Failed);
+	assert!(before.context.final_settlement.is_none());
+
+	// A former worker got its Home capability reply before losing ownership.
+	// Its deferred freeze must not create another intent for this ended attempt.
+	let mut tx = w.begin().await;
+	let stale = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		aidash_domain::RunPhase::Cancelled,
+		&Ending::cancelled(CancelReason::AuthorityRevoked),
+		version,
+	)
+	.await;
+	if stale.is_ok() {
+		tx.commit().await.unwrap();
+	} else {
+		tx.rollback().await.unwrap();
+	}
+	let after = w.run().await;
+	assert_eq!(after.phase(), before.phase());
+	assert_eq!(after.revision, before.revision);
+	assert!(after.context.final_settlement.is_none());
+	assert_eq!(w.settled().await, settled);
+	// A canonical, already-settled receipt is also safe; a contradictory
+	// successful freeze is not.
+	if let Ok(frozen) = stale {
+		assert_eq!(frozen.record, settled);
+	}
 }
 
 /// The settlement a Home hears is fixed before the first send, with the version
@@ -1664,6 +1861,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 		},
 		..Ending::default()
 	};
+	let writer = w.run().await.metadata();
 	let failed = aidash_domain::RunPhase::Failed;
 	let mut tx = w.begin().await;
 	assert!(
@@ -1674,7 +1872,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 	);
 	let first = terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		failed,
 		&ending,
 		SettlementVersion::HomeOnly,
@@ -1688,7 +1886,7 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 	let mut tx = w.begin().await;
 	let again = terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		failed,
 		&Ending::default(),
 		SettlementVersion::Frozen,
@@ -1714,6 +1912,22 @@ async fn a_frozen_settlement_keeps_its_content_and_version(
 		.await
 		.unwrap();
 	assert_eq!(w.settled().await, first.record);
+
+	// An exact already-frozen replay after terminal commit remains safe and
+	// keeps the first negotiated version, even if the peer upgraded meanwhile.
+	let mut tx = w.begin().await;
+	let ended_replay = terminal::freeze_in(
+		tx.as_mut(),
+		&writer,
+		failed,
+		&Ending::default(),
+		SettlementVersion::Frozen,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(ended_replay.version, first.version);
+	assert_eq!(ended_replay.record, first.record);
 }
 
 /// The Home's side of a resume for a Run on another Node: it is kept, sent
@@ -2497,4 +2711,189 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 		.unwrap();
 	assert!(early_rec.early_abandonment);
 	assert!(!late_rec.early_abandonment);
+}
+
+/// ADR 0253 Section 3: a continued Task may hand on an Outside Version
+/// from its earlier attempt, but cannot create another producing identity for it.
+#[rstest]
+fn continued_task_hands_over_earlier_outside_version_without_reproducing_it(
+	database: DatabaseFuture,
+	run: Record,
+) {
+	const STACK: usize = 64 * 1024 * 1024;
+	std::thread::Builder::new()
+		.stack_size(STACK)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(STACK)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { outside_version_origin(database.await, run).await });
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn outside_version_origin(database: DatabaseFixture, run: Record) {
+	use crate::apps::execution::repositories::deliverables;
+	use aidash_domain::{
+		deliverable::{Completion, OutsideVersion},
+		run_state::RunEventKind,
+		settlement::DeliverableBinding,
+	};
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Outside Origin")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Report", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let (run_id, owner) = insert_running_run(&database, &store, run, &task, worker).await;
+	let first = OutsideVersion {
+		system: "Notebook".into(),
+		item: "sample".into(),
+		version: "revision-1".into(),
+		url: None,
+	};
+	let second = OutsideVersion {
+		version: "revision-2".into(),
+		..first.clone()
+	};
+	let repo = SettlementRepository {
+		store: store.clone(),
+	};
+	let mut first_id = None;
+
+	for (index, note) in [first.clone(), second.clone()].into_iter().enumerate() {
+		let run = store.run(&acme, run_id).await.unwrap();
+		let attempt = AttemptId::for_run(run_id, index as u32);
+		assert_eq!(
+			AttemptId::for_run(run_id, run.context.completion_attempt),
+			attempt
+		);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// The production note ledger stores the invocation key and pinned version.
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&run,
+			&format!("{run_id}:{index}:0"),
+			&note,
+		)
+		.await
+		.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		assert!(
+			graph
+				.produced_by(attempt)
+				.into_iter()
+				.any(|made| made.kind() == DeliverableKind::OutsideReference)
+		);
+		tx.commit().await.unwrap();
+
+		let key = format!("outside-origin:{index}");
+		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
+		// The production collector uses this Task-wide read.
+		completion.deliverable.outside_versions =
+			store.outside_versions(&acme, &run).await.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions,
+			if index == 0 {
+				vec![first.clone()]
+			} else {
+				vec![first.clone(), second.clone()]
+			}
+		);
+		let (ended, completion) = store
+			.complete_from_run(
+				&acme,
+				task.id,
+				&owner,
+				&key,
+				&completion,
+				crate::store::Publication::by(run_id, false),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+		assert_eq!(ended.status, TaskStatus::Completed);
+		let settlement = repo.latest_for_task(&acme, task.id).await.unwrap().unwrap();
+		assert_eq!(settlement.outcome().attempt_id(), Some(attempt));
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let handed = graph.handed_over(completion.message_id);
+		let output = settlement
+			.produced_deliverables()
+			.iter()
+			.find(|output| {
+				graph
+					.bindings_for(output.id())
+					.contains(&DeliverableBinding::OutsideVersion {
+						deliverable_id: output.id(),
+						version: note.clone(),
+					})
+			})
+			.expect("new note is recorded at its producing attempt");
+		assert_eq!(output.kind(), DeliverableKind::OutsideReference);
+		assert_eq!(output.producer_attempt(), attempt);
+		assert_eq!(graph.produced().get(&output.id()), Some(output));
+		if let Some(first_id) = first_id {
+			assert_eq!(handed, BTreeSet::from([first_id, output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			assert_eq!(
+				graph.bindings_for(first_id),
+				&[DeliverableBinding::OutsideVersion {
+					deliverable_id: first_id,
+					version: first.clone(),
+				}]
+			);
+		} else {
+			assert_eq!(handed, BTreeSet::from([output.id()]));
+			assert_eq!(
+				settlement.produced_deliverables(),
+				std::slice::from_ref(output)
+			);
+			first_id = Some(output.id());
+
+			// End the Run after Home completion, then use the production restart
+			// used by accepted Root continuations. The fixture supplies the
+			// already accepted continuation and reopens its Task, not an HTTP/UI gate.
+			let mut run = store.run(&acme, run_id).await.unwrap();
+			run.state = RunState::Completed(TerminalState {});
+			run.context.final_completion = Some(Box::new(completion));
+			let ended_run = store
+				.save_run(&acme, &run, worker, RunEventKind::Completed)
+				.await
+				.unwrap();
+			start(&store, task.id, &owner).await;
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			let restarted = goals::restart(tx.as_mut(), ended_run, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(restarted.id, run_id);
+			assert_eq!(restarted.context.completion_attempt, 1);
+		}
+	}
 }
