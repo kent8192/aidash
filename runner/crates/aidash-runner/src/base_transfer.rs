@@ -204,6 +204,32 @@ fn transfer(parts: &Parts, body: Bytes, path: &Path) -> Reply<Response> {
 	res.headers_mut().insert("upload-offset", offset.into());
 	Ok(res)
 }
+fn installed(output: &crate::kube_transport::Output) -> bool {
+	!output.truncated
+		&& serde_json::from_slice::<Value>(&output.data).is_ok_and(|reply| reply["has"] == true)
+}
+
+#[test]
+fn only_an_explicit_cache_hit_skips_the_transfer() {
+	use crate::kube_transport::Output;
+	for (data, truncated, expected) in [
+		(r#"{"has":true}"#, false, true),
+		(r#"{"has":false}"#, false, false),
+		(r#"{"has":"true"}"#, false, false),
+		(r#"{"has":true}"#, true, false),
+		("{}", false, false),
+		("", false, false),
+	] {
+		assert_eq!(
+			installed(&Output {
+				data: data.as_bytes().to_vec(),
+				truncated
+			}),
+			expected
+		);
+	}
+}
+
 impl Controller {
 	pub(crate) async fn tus(
 		&self,
@@ -245,10 +271,42 @@ impl Controller {
 		}
 		let files: serde_json::Map<String, Value> =
 			serde_json::from_slice(&manifest).map_err(|_| bad())?;
-		let paths = files
+		let mut paths = files
 			.values()
 			.map(|v| Ok(folder.join(digest(v.as_str().ok_or_else(bad)?)?)))
 			.collect::<Reply<Vec<_>>>()?;
+		let config = &self.config["node_guard"];
+		let guards = self
+			.kube
+			.namespace(config["namespace"].as_str().ok_or_else(unavailable)?)
+			.ok_or_else(unavailable)?;
+		// The caller pinned this Space and version on this guard. On a hit
+		// the guard exits after the manifest, so feeding it a large body
+		// can block the exec transport before it reports completion.
+		let probe = guards
+			.exec(Exec {
+				pod: guard.into(),
+				container: config["container"].as_str().unwrap_or("guard").into(),
+				command: vec![
+					"/opt/aidash/aidash-node-guard".into(),
+					"node-cache".into(),
+					"has".into(),
+				],
+				input: serde_json::json!({"space":space,"version":version})
+					.to_string()
+					.into_bytes(),
+				cap: 8192,
+				deadline: Duration::from_secs(45),
+			})
+			.await;
+		if matches!(probe.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
+			&& installed(&probe.stdout)
+		{
+			// Still send the manifest. The guard validates the marker
+			// and updates its usage time under the cache lock. A lost
+			// entry fails the transfer rather than yielding a receipt.
+			paths.clear();
+		}
 		request["manifest_bytes"] = manifest.len().into();
 		let (mut writer, reader) = tokio::io::duplex(1 << 20);
 		let send = async move {
@@ -262,11 +320,6 @@ impl Controller {
 			}
 			writer.shutdown().await
 		};
-		let config = &self.config["node_guard"];
-		let guards = self
-			.kube
-			.namespace(config["namespace"].as_str().ok_or_else(unavailable)?)
-			.ok_or_else(unavailable)?;
 		let exec = guards.exec_stream(
 			Exec {
 				pod: guard.into(),
