@@ -2,6 +2,7 @@
 //! trigger-maintained activations and the ordinary invocation journal.
 use super::*;
 use crate::apps::execution::repositories::placement::monitor::Observer;
+use crate::database::test_root;
 use crate::{
 	apps::execution::{
 		models::Run as RunRecord,
@@ -28,7 +29,9 @@ async fn admitted(rig: &Rig) -> (Uuid, Uuid) {
 }
 
 async fn current(rig: &Rig, id: Uuid) -> Run {
-	rig.store.run(&rig.scope, id).await.unwrap()
+	crate::database::test_root(async |outside| rig.store.run(outside, &rig.scope, id).await)
+		.await
+		.unwrap()
 }
 
 async fn claim(rig: &Rig, id: Uuid, capabilities: &'static [PersistedCapability]) -> Option<Run> {
@@ -89,10 +92,10 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
-	waits::defer(&rig.store, older, first, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, older, first, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, younger, second, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, second, rig.space).await)
 		.await
 		.unwrap();
 	let original = parked(&rig, older, 55, -3).await;
@@ -101,9 +104,18 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	assert!(claim(&rig, older, &[]).await.is_none());
 	assert!(claim(&rig, younger, supported).await.is_none());
 	let (independent, independent_token) = admitted(&rig).await;
-	waits::defer(&rig.store, independent, independent_token, Uuid::new_v4())
+	test_root(async |outside| {
+		waits::defer(
+			outside,
+			&rig.store,
+			independent,
+			independent_token,
+			Uuid::new_v4(),
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	parked(&rig, independent, 3, -1).await;
 	assert!(claim(&rig, independent, supported).await.is_some());
 	rig.store
@@ -112,7 +124,7 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 		.unwrap();
 	let active = claim(&rig, younger, supported).await.unwrap();
 	let token = active.lease_owner.unwrap();
-	waits::defer(&rig.store, younger, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, token, rig.space).await)
 		.await
 		.unwrap();
 	let fresh = current(&rig, younger).await.recovery.placement.unwrap();
@@ -120,9 +132,11 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	assert_eq!(fresh.collisions, 4);
 	// Replaying either the original or the last completion must be a no-op.
 	for stale in [second, token] {
-		waits::defer(&rig.store, younger, stale, rig.space)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			waits::defer(outside, &rig.store, younger, stale, rig.space).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(
 			current(&rig, younger).await.recovery.placement.as_ref(),
 			Some(&fresh)
@@ -146,22 +160,29 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	let rig = Rig::new(&db).await;
 	let (live, token) = admitted(&rig).await;
 	let (cancel, other) = admitted(&rig).await;
-	waits::defer(&rig.store, live, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, live, token, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, cancel, other, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, cancel, other, rig.space).await)
 		.await
 		.unwrap();
 	parked(&rig, live, 65, 30).await;
 	parked(&rig, cancel, 10, 30).await;
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
 	let commits = std::sync::Arc::new(tokio::sync::Notify::new());
 	let mut first = Observer::new(commits.clone());
 	let mut duplicate = Observer::default();
-	first.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| first.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	let warned = current(&rig, live).await;
 	assert!(
 		warned
@@ -181,7 +202,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.released_at
 			.is_none()
 	);
-	duplicate.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| duplicate.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(current(&rig, live).await.revision, warned.revision);
 	assert!(
 		claim(&rig, live, PersistedCapability::supported())
@@ -196,7 +219,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	// No broker runs here: the release alone must wake this process.
 	let mut woken = std::pin::pin!(commits.notified());
 	assert!(!woken.as_mut().enable(), "nothing was released yet");
-	first.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| first.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert!(
 		futures_util::FutureExt::now_or_never(woken).is_some(),
 		"a committed release wakes the local worker"
@@ -212,7 +237,9 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.is_some()
 	);
 	assert_eq!(released.revision, warned.revision + 1);
-	duplicate.scan(&rig.store).await.unwrap();
+	crate::database::test_root(async |outside| duplicate.scan(outside, &rig.store).await)
+		.await
+		.unwrap();
 	assert_eq!(current(&rig, live).await.revision, released.revision);
 	let cancelled = current(&rig, cancel).await;
 	assert_eq!(cancelled.control, RunControl::Cancelled);
@@ -230,9 +257,18 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 			.await
 			.is_none()
 	);
-	waits::defer(&rig.store, live, active.lease_owner.unwrap(), rig.space)
+	test_root(async |outside| {
+		waits::defer(
+			outside,
+			&rig.store,
+			live,
+			active.lease_owner.unwrap(),
+			rig.space,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let latest = current(&rig, live).await.recovery.placement.unwrap();
 	assert_eq!(latest.collisions, 4);
 	assert!(latest.released_at.is_none());
@@ -250,7 +286,7 @@ async fn placement_keeps_the_queue_slot_without_capacity_or_worker_delay(
 	let db = database.await;
 	let rig = Rig::new(&db).await;
 	let (id, token) = admitted(&rig).await;
-	waits::defer(&rig.store, id, token, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, id, token, rig.space).await)
 		.await
 		.unwrap();
 	parked(&rig, id, 70, -1).await;
@@ -359,11 +395,13 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 		.invocation_finish(&rig.scope, &run, token, &recorded, &receipt)
 		.await
 		.unwrap();
-	waits::unsent(&rig.store, &rig.scope, id, token, &key)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		waits::unsent(outside, &rig.store, &rig.scope, id, token, &key).await
+	})
+	.await
+	.unwrap();
 	if after {
-		waits::defer(&rig.store, id, token, rig.space)
+		test_root(async |outside| waits::defer(outside, &rig.store, id, token, rig.space).await)
 			.await
 			.unwrap();
 		parked(&rig, id, 12, -1).await;
@@ -389,9 +427,12 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 	let owner = resumed.lease_owner.unwrap();
 	assert_ne!(owner, token);
 	assert!(
-		waits::unsent(&rig.store, &rig.scope, id, token, &shipped)
-			.await
-			.is_err()
+		test_root(async |outside| waits::unsent(
+			outside, &rig.store, &rig.scope, id, token, &shipped
+		)
+		.await)
+		.await
+		.is_err()
 	);
 	for (k, status) in [
 		(&shipped, "UNCERTAIN"),
@@ -503,18 +544,43 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let (run, _) = admitted(&rig).await;
 	let repository = Repository { store: &rig.store };
 	let id = prepared_command(&rig, run).await;
-	let op = repository.load(id).await.unwrap();
+	let op = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	let mut stale = op.clone();
 	stale.generation += 1;
-	repository.defer_placement(&stale, rig.space).await.unwrap();
-	assert_eq!(repository.load(id).await.unwrap(), op);
+	test_root(async |outside| repository.defer_placement(outside, &stale, rig.space).await)
+		.await
+		.unwrap();
+	assert_eq!(
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap(),
+		op
+	);
 	let (left, right) = tokio::join!(
-		repository.defer_placement(&op, rig.space),
-		repository.defer_placement(&op, rig.space)
+		async {
+			tokio::spawn({
+				let (store, op, space) = (rig.store.clone(), op.clone(), rig.space);
+				async move {
+					test_root(async |outside| {
+						Repository { store: &store }
+							.defer_placement(outside, &op, space)
+							.await
+					})
+					.await
+				}
+			})
+			.await
+			.unwrap()
+		},
+		test_root(async |outside| repository.defer_placement(outside, &op, rig.space).await)
 	);
 	left.unwrap();
 	right.unwrap();
-	let current = repository.load(id).await.unwrap();
+	let current = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(current.result["placement_wait"]["collisions"], 1);
 	assert!(current.result.get("waiting_reason").is_none());
 	assert!(
@@ -532,11 +598,16 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		.await
 		.unwrap()
 	);
-	repository
-		.defer_placement(&current, rig.space)
+	test_root(async |outside| {
+		repository
+			.defer_placement(outside, &current, rig.space)
+			.await
+	})
+	.await
+	.unwrap();
+	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
 		.unwrap();
-	let cancelled = repository.load(id).await.unwrap();
 	assert_eq!(cancelled.state, OperationState::Cancelled);
 	assert!(cancelled.result.get("placement_wait").is_none());
 
@@ -557,7 +628,9 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		tx.commit().await.unwrap();
 	};
 	ended(json!({"left_running":"job","stdout":"private"})).await;
-	let loaded = repository.load(id).await.unwrap();
+	let loaded = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	ended(json!({"left_running":"[erased]","stdout":"[erased]","erased":true})).await;
 	let mut confirmed = loaded.result.clone();
 	confirmed["run_stop_confirmed"] = json!(true);
@@ -567,7 +640,10 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 			.unwrap()
 	);
 	assert_eq!(
-		repository.load(id).await.unwrap().result,
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap()
+			.result,
 		json!({
 			"left_running": "[erased]",
 			"stdout": "[erased]",
@@ -605,13 +681,17 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 
 	// With an observation: the prepared row's exact image is attested.
 	let id = prepared_command(&rig, run).await;
-	let prepared = repository.load(id).await.unwrap();
+	let prepared = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert!(
 		save_attempt(&repository, &prepared, OperationState::Submitted, &intent)
 			.await
 			.unwrap()
 	);
-	let submitted = repository.load(id).await.unwrap();
+	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(submitted.state, OperationState::Submitted);
 	assert_eq!(submitted.result["dispatch_pending"], true);
 
@@ -622,7 +702,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	let completed = repository.load(id).await.unwrap();
+	let completed = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(completed.state, OperationState::Completed);
 	assert_eq!(completed.result["pod_status"], "completed");
 	assert!(completed.result.get("dispatch_pending").is_none());
@@ -631,7 +713,12 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	assert_eq!(repository.load(id).await.unwrap(), completed);
+	assert_eq!(
+		crate::database::test_root(async |outside| repository.load(outside, id).await)
+			.await
+			.unwrap(),
+		completed
+	);
 
 	// A receipt that arrives after cancellation is refused.
 	let id = prepared_command(&rig, run).await;
@@ -646,7 +733,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 		.await
 		.unwrap()
 	);
-	let submitted = repository.load(id).await.unwrap();
+	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert!(
 		save(
 			&repository,
@@ -664,7 +753,9 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 			.await
 			.unwrap()
 	);
-	let cancelled = repository.load(id).await.unwrap();
+	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
+		.await
+		.unwrap();
 	assert_eq!(cancelled.state, OperationState::Cancelled);
 	assert!(cancelled.result.get("pod_status").is_none());
 }
@@ -676,10 +767,10 @@ async fn skip_a_locked_older_owner_without_losing_its_age(#[future] database: Da
 	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
-	waits::defer(&rig.store, older, first, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, older, first, rig.space).await)
 		.await
 		.unwrap();
-	waits::defer(&rig.store, younger, second, rig.space)
+	test_root(async |outside| waits::defer(outside, &rig.store, younger, second, rig.space).await)
 		.await
 		.unwrap();
 	let original = parked(&rig, older, 50, -2).await;
@@ -729,12 +820,21 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 	let recovery = crate::apps::execution::repositories::RecoveryRepository {
 		store: rig.store.clone(),
 	};
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
 	let stint_id = Uuid::new_v4();
-	let start = || stint::start_task(&rig.store, task.id, "acme", stint_id);
+	let start = || {
+		test_root(async |outside| {
+			stint::start_task(outside, &rig.store, task.id, "acme", stint_id).await
+		})
+	};
 	for waits in 1..=3 {
 		let busy = tokio::time::timeout(std::time::Duration::from_secs(5), start())
 			.await
@@ -747,9 +847,12 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 		// Schedule in the past so each real claim can run without sleeping.
 		let now = Utc::now() - Duration::minutes(1);
 		assert!(
-			aidash_harness::recovery::recover(&recovery, token, failure, now)
-				.await
-				.unwrap()
+			test_root(async |outside| aidash_harness::recovery::recover(
+				outside, &recovery, token, failure, now
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 		let saved = current(&rig, run).await;
 		let retry = saved.recovery.retry.unwrap();

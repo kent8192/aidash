@@ -52,7 +52,12 @@ async fn run_to_end(fixture: &ApplicationFixture, endpoint: &str, limit: Duratio
 	};
 	let started = Instant::now();
 	loop {
-		let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		let run = aidash_server::database::test_root(async |outside| {
+			f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0);
 		if matches!(
 			run.phase(),
 			RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled

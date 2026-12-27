@@ -333,7 +333,16 @@ impl Runtime {
 							break;
 						}
 						if broker.rotation_due() && Instant::now() >= retry_rotation {
-							match self.connector.connect().await {
+							let connector = self.connector.clone();
+							let Some(result) =
+								race_with_stop(outside, &mut stopping, move |_child| {
+									Box::pin(async move { connector.connect().await })
+								})
+								.await
+							else {
+								break;
+							};
+							match result {
 								Ok(replacement) => {
 									self.install(replacement.clone());
 									broker = replacement;
@@ -514,7 +523,7 @@ impl Runtime {
 					// soon: only a complete walk earns the full interval.
 					let mut next_page = activation::MIN_RETRY_FLOOR;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						let started = Instant::now();
 						let page = repository.audit_waiting(outside).await?;
 						let elapsed = started.elapsed();
@@ -558,7 +567,7 @@ impl Runtime {
 					let mut claimed = None;
 					let mut idle_delay = None;
 					let result = async {
-						let visibility = repository.visibility().await?;
+						let visibility = repository.visibility(outside).await?;
 						metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
 						let started = Instant::now();
 						let outcome = repository.recover_outcome(outside).await?;

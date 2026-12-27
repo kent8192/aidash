@@ -6,6 +6,8 @@ mod sender_schedule;
 #[path = "../../../execution/tests/support/worker_process.rs"]
 mod worker_process;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
 	apps::federation::transactions::{
@@ -427,11 +429,11 @@ impl Drop for Node {
 // cross-node submission suspension. Production Deployment Administrator admission creates the
 // coordinator; ORM fixture records retain its immutable subject authority.
 async fn fixture_origin(node: &Node) -> Value {
-	let credential = aidash_server::authorization::Authorization {
+	let credential = test_root(async |outside| aidash_server::authorization::Authorization {
 		pool: node.f.store.control_pool.clone(),
 	}
-	.credentials("acme")
-	.await
+	.credentials(outside,"acme")
+	.await).await
 	.unwrap()
 	.into_iter()
 	// Listed newest first: the Subject Credential the requests carry is the newest.
@@ -469,7 +471,10 @@ async fn seed_existing_scoped_transaction(
 	assert_eq!(participants.len(), manifest.participants.len());
 	// Admitted as the host does: a Deployment Administrator has no HTTP route to
 	// submit a transaction (#484).
-	let seed = coordinator::submit(&source.f, manifest).await.unwrap().seed;
+	let seed = test_root(async |outside| coordinator::submit(outside, &source.f, manifest).await)
+		.await
+		.unwrap()
+		.seed;
 	let origin = fixture_origin(source).await;
 	let lease =
 		DatabaseConnectionLease::register(source.f.store.control_pool.connection()).unwrap();
@@ -633,19 +638,32 @@ async fn assert_only_own_parts(nodes: &[&Node], manifest: &Manifest) {
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
 	for _ in 0..count {
-		coordinator::advance(&node.f, id).await.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 	}
 }
 async fn complete(node: &Node, id: Uuid) -> aidash_server::transactions::Status {
 	for _ in 0..40 {
-		let state = coordinator::advance(&node.f, id).await.unwrap();
+		let state = aidash_server::database::test_root(async |outside| {
+			coordinator::advance(outside, &node.f, id).await
+		})
+		.await
+		.unwrap();
 		if state.complete {
 			return state;
 		}
 	}
 	panic!(
 		"transaction did not finish: {:?}",
-		coordinator::status(&node.f, id).await.unwrap()
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside, &node.f, id
+		)
+		.await)
+		.await
+		.unwrap()
 	);
 }
 async fn unavailable(node: &Node, thread: Uuid) {
@@ -672,7 +690,10 @@ async fn unavailable(node: &Node, thread: Uuid) {
 		Err(Error::TransactionPending)
 	));
 	assert!(matches!(
-		aidash_server::generation::provision::reconcile(&node.f).await,
+		test_root(async |outside| {
+			aidash_server::generation::provision::reconcile(outside, &node.f).await
+		})
+		.await,
 		Err(Error::TransactionPending)
 	));
 	assert!(
@@ -691,12 +712,14 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	#[future(awt)] pair: Pair,
 ) {
 	let (a, b, manifest, wa, wb) = pair;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 4).await; // Both votes are prepared, still undecided.
 	let mut transition =
 		a.f.store
 			.control_pool
-			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.begin_elsewhere(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
@@ -715,12 +738,14 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	.unwrap();
 	// A recovery step can hold this lease during slow peer I/O. A durable abort
 	// must not be lost merely because that step is in flight.
-	let aborted = coordinator::abort(&a.f, manifest.id).await.unwrap();
+	let aborted = test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
+		.await
+		.unwrap();
 	transition.commit().await.unwrap();
 	assert_eq!(aborted.decision.as_deref(), Some("ABORT"));
 	assert!(!aborted.complete);
 	assert_eq!(
-		coordinator::abort(&a.f, manifest.id)
+		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
 			.await
 			.unwrap()
 			.decision
@@ -730,11 +755,25 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	let final_state = complete(&a, manifest.id).await;
 	assert_eq!(final_state.decision.as_deref(), Some("ABORT"));
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	let decisions: i64 = { let query_bind_1 = manifest.id; sqlx::query_scalar(&reinhardt::query::Query::select()
@@ -756,7 +795,9 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	#[future(awt)] pair: Pair,
 ) {
 	let (a, b, manifest, wa, wb) = pair;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 2).await;
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
@@ -773,69 +814,130 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	));
 	steps(&a, manifest.id, 2).await; // Both prepared; speculative writes rolled back.
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	steps(&a, manifest.id, 1).await; // Durable commit precedes any application.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
-	assert!(coordinator::abort(&a.f, manifest.id).await.is_err());
 	assert!(
-		!coordinator_records::transition(
+		test_root(async |outside| coordinator::abort(outside, &a.f, manifest.id).await)
+			.await
+			.is_err()
+	);
+	assert!(
+		!test_root(async |outside| coordinator_records::transition(
+			outside,
 			&a.f.store.control_pool,
 			manifest.id,
 			CoordinatorTransition::Decide(AtomicCoordinatorDecision::Abort),
 			"late conflicting decision",
 		)
+		.await)
 		.await
 		.unwrap()
 	);
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().title,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.title,
 		"new-a"
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().title,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.title,
 		"new-b"
 	);
 	assert!(
-		!coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		!aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.visible
 	);
 	steps(&a, manifest.id, 1).await; // Visibility certificate, barriers still retained.
 	assert!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.visible
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.visible
 	);
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(a.get(&format!("/api/threads/{wa}")).await.0, 200);
@@ -845,12 +947,14 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&common::share(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -890,40 +994,46 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 	{
 		*expected_revision = 9;
 	}
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	let done = complete(&a, manifest.id).await;
 	assert_eq!(done.decision.as_deref(), Some("ABORT"));
 	assert!(!done.visible);
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			0
 		);
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			participant::reserve(
-				&node.f,
-				None,
-				a.address.as_str(),
-				&common::share(&a.f, &manifest, &node.address).await
-			)
-			.await
+			{
+				let before = common::share(&a.f, &manifest, &node.address).await;
+				test_root(async |outside| {
+					participant::reserve(outside, &node.f, None, a.address.as_str(), &before).await
+				})
+				.await
+			}
 			.unwrap()
 			.phase,
 			"ABORTED"
 		);
 		assert_eq!(
-			participant::finish(
+			aidash_server::database::test_root(async |outside| participant::finish(
+				outside,
 				&node.f,
 				None,
 				a.address.as_str(),
 				&common::share(&a.f, &manifest, &node.address).await
 			)
+			.await)
 			.await
 			.unwrap()
 			.phase,
@@ -946,11 +1056,17 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	let mut b_keys = sender_schedule::SenderSchedule::install(&mut b.f, b_file).await;
 	a.application.context.set_singleton(a.f.clone());
 	b.application.context.set_singleton(b.f.clone());
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
-	let waiting = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let waiting = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(waiting.decision.as_deref(), Some("COMMIT"));
 	assert!(!waiting.visible);
 	assert!(waiting.last_error.is_some());
@@ -968,7 +1084,11 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	// Real remote Finish and its reverse durable-decision read must learn B
 	// before virtualizing only the sender's retirement clock.
 	steps(&a, manifest.id, 1).await;
-	let applied = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let applied = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		applied.last_error.is_none(),
 		"first pending-COMMIT Finish failed: recorded last_error={:?}",
@@ -1013,11 +1133,25 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 		Some("COMMIT")
 	);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	a.cleanup().await;
@@ -1033,11 +1167,19 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 	let mut second = first.clone();
 	second.id = Uuid::new_v4();
 	second.coordinator = b.address.clone();
-	coordinator::submit(&a.f, &first).await.unwrap();
-	coordinator::submit(&b.f, &second).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &first).await)
+		.await
+		.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &b.f, &second).await)
+		.await
+		.unwrap();
 	steps(&a, first.id, 1).await;
 	steps(&b, second.id, 1).await;
-	let waiting = coordinator::status(&b.f, second.id).await.unwrap();
+	let waiting = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &b.f, second.id).await
+	})
+	.await
+	.unwrap();
 	assert!(waiting.decision.is_none());
 	assert!(waiting.last_error.is_some());
 	assert_eq!(
@@ -1049,11 +1191,25 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	a.cleanup().await;
@@ -1072,20 +1228,28 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 	let (a, b, mut manifest, wa, _wb) = pair;
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","bindings":[],"remove_default":[]}})).unwrap();
 	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
-	b.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
-	b.f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			agent.clone(),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		b.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				model,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		b.f.registry
+			.register(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				agent.clone(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let owner = qualified_agent(&b.node_address(), &agent.id, &agent.version);
 	let task =
@@ -1107,10 +1271,13 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 			)
 			.await
 			.unwrap();
-	a.f.store
-		.claim(&TEST_FIXTURE, task.id, 0, &owner, &agent)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		a.f.store
+			.claim(outside, &TEST_FIXTURE, task.id, 0, &owner, &agent)
+			.await
+	})
+	.await
+	.unwrap();
 	let task =
 		a.f.store
 			.transition(
@@ -1209,25 +1376,37 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		.await
 	}
 	.unwrap();
-	coordinator::submit(&a.f, &invalid).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &invalid).await)
+		.await
+		.unwrap();
 	assert_eq!(
 		complete(&a, invalid.id).await.decision.as_deref(),
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Running
 	);
 	assert!(
-		a.f.store
-			.snapshot(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
-			.is_empty()
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.into_iter()
+		.filter(|message| message.completion.is_some())
+		.collect::<Vec<_>>()
+		.is_empty()
 	);
 	{
 		let query_bind_1 = run.id;
@@ -1250,7 +1429,9 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		.await
 	}
 	.unwrap();
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	let committed = complete(&a, manifest.id).await;
 	assert_eq!(
 		committed.decision.as_deref(),
@@ -1258,45 +1439,63 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		"{committed:?}"
 	);
 	for _ in 0..2 {
-		participant::finish(
-			&a.f,
-			None,
-			a.address.as_str(),
-			&common::share(&a.f, &manifest, &a.address).await,
-		)
+		aidash_server::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&a.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &a.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
-		participant::finish(
-			&b.f,
-			None,
-			a.address.as_str(),
-			&common::share(&a.f, &manifest, &b.address).await,
-		)
+		aidash_server::database::test_root(async |outside| {
+			participant::finish(
+				outside,
+				&b.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &b.address).await,
+			)
+			.await
+		})
 		.await
 		.unwrap();
 	}
 	assert_eq!(
-		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, task.id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_server::domain::TaskStatus::Completed
 	);
 	assert_eq!(
-		b.f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"COMPLETED"
 	);
-	let completions =
-		a.f.store
-			.snapshot(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>();
+	let completions = aidash_server::database::test_root(async |outside| {
+		a.f.store.snapshot(outside, &TEST_FIXTURE, wa).await
+	})
+	.await
+	.unwrap()
+	.messages
+	.into_iter()
+	.filter(|message| message.completion.is_some())
+	.collect::<Vec<_>>();
 	assert_eq!(completions.len(), 1);
 	assert_eq!(completions[0].sender, owner);
 	a.cleanup().await;
@@ -1309,21 +1508,47 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 	#[future(awt)] pair: Pair,
 ) {
 	let (mut a, b, manifest, wa, wb) = pair;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 4).await;
 	a.stop().await;
-	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 0);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		test_root(async |outside| participant::recover_once(outside, &b.f).await)
+			.await
+			.unwrap(),
+		0
+	);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	unavailable(&b, wb).await;
 	a.restart().await;
 	steps(&a, manifest.id, 1).await;
 	// The coordinator has not sent apply, but a participant can recover its vote.
-	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 1);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		test_root(async |outside| participant::recover_once(outside, &b.f).await)
+			.await
+			.unwrap(),
+		1
+	);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	unavailable(&a, wa).await;
@@ -1368,7 +1593,9 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 		.unwrap()
 		.unwrap();
 	assert!(String::from_utf8_lossy(&first).contains("thread.created"));
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 6).await;
 	tokio::time::timeout(std::time::Duration::from_secs(3), async {
 		while event_streams.snapshot().visibility_waiters != 1 {
@@ -1402,24 +1629,45 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 ) {
 	let (a, b, manifest, wa, wb) = pair;
 	assert_eq!(b.set_trust(&a, false, 1).await, 200);
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 2).await;
 	// A terminal peer rejection must abort immediately, without waiting for the deadline.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("ABORT")
 	);
 	complete(&a, manifest.id).await;
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 
@@ -1453,7 +1701,9 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	let response = request.send().await.unwrap();
 	assert_eq!(response.status(), 403);
 	assert_eq!(b.get(&format!("/api/threads/{wb}")).await.0, 200);
-	coordinator::submit(&a.f, &admitted).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &admitted).await)
+		.await
+		.unwrap();
 	steps(&a, admitted.id, 2).await;
 	// The registration is guarded like any other Tenant data: while `b` holds
 	// the transaction's barrier it cannot be revoked, so the admitted
@@ -1464,11 +1714,25 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 		Some("COMMIT")
 	);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	a.cleanup().await;
@@ -1481,7 +1745,9 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future(awt)] pair: Pair) {
 	let (mut a, mut b, manifest, wa, wb) = pair;
 	let environment = a.runtime.environment();
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	let mut transitions = 0;
 	loop {
 		// Restarts bound their own steps; name the protocol steps between them (#308).
@@ -1491,7 +1757,9 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 		let state = environment
 			.bounded(
 				format!("transition {transitions}: advance"),
-				coordinator::advance(&a.f, manifest.id),
+				aidash_server::database::test_root(async |outside| {
+					coordinator::advance(outside, &a.f, manifest.id).await
+				}),
 			)
 			.await
 			.unwrap();
@@ -1520,11 +1788,25 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 	}
 	assert_eq!(transitions, 11);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	a.cleanup().await;
@@ -1538,7 +1820,9 @@ async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
 ) {
 	let (a, b, mut manifest, wa, wb) = pair;
 	manifest.deadline = Utc::now() + Duration::seconds(2);
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 4).await;
 	let remaining = (manifest.deadline - Utc::now())
 		.to_std()
@@ -1549,11 +1833,25 @@ async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	assert_eq!(
-		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| b
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wb)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		0
 	);
 	a.cleanup().await;
@@ -1570,7 +1868,9 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	#[from(reinhardt::test::fixtures::temp_dir)] restart_b_directory: tempfile::TempDir,
 ) {
 	let (a, mut b, manifest, wa, wb) = pair;
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	// Act: start recovery after the committed transaction and peer partition.
@@ -1611,11 +1911,16 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	drop(worker); // SIGKILL the real coordinator worker, including its recovery loops.
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	unavailable(&a, wa).await;
@@ -1635,10 +1940,12 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
 		loop {
-			if coordinator::status(&a.f, manifest.id)
-				.await
-				.unwrap()
-				.complete
+			if aidash_server::database::test_root(async |outside| {
+				coordinator::status(outside, &a.f, manifest.id).await
+			})
+			.await
+			.unwrap()
+			.complete
 			{
 				break;
 			}
@@ -1658,12 +1965,14 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	drop(restarted_b);
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			1
 		);
 		let events: i64 = {
@@ -1697,24 +2006,53 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 	for _ in 0..33 {
 		let mut old = manifest.clone();
 		old.id = Uuid::new_v4();
-		coordinator::submit(&a.f, &old).await.unwrap();
-		coordinator::abort(&a.f, old.id).await.unwrap();
+		test_root(async |outside| coordinator::submit(outside, &a.f, &old).await)
+			.await
+			.unwrap();
+		test_root(async |outside| coordinator::abort(outside, &a.f, old.id).await)
+			.await
+			.unwrap();
 		steps(&a, old.id, 1).await;
 	}
 	b.stop().await;
 	let mut local = manifest.clone();
 	local.id = Uuid::new_v4();
 	local.participants.truncate(1);
-	coordinator::submit(&a.f, &local).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &local).await)
+		.await
+		.unwrap();
 	for _ in 0..20 {
-		coordinator::recover_once(&a.f).await.unwrap();
-		if coordinator::status(&a.f, local.id).await.unwrap().complete {
+		test_root(async |outside| coordinator::recover_once(outside, &a.f).await)
+			.await
+			.unwrap();
+		if aidash_server::database::test_root(async |outside| {
+			coordinator::status(outside, &a.f, local.id).await
+		})
+		.await
+		.unwrap()
+		.complete
+		{
 			break;
 		}
 	}
-	assert!(coordinator::status(&a.f, local.id).await.unwrap().complete);
+	assert!(
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside, &a.f, local.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.complete
+	);
 	assert_eq!(
-		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		aidash_server::database::test_root(async |outside| a
+			.f
+			.store
+			.thread(outside, &TEST_FIXTURE, wa)
+			.await)
+		.await
+		.unwrap()
+		.revision,
 		1
 	);
 	a.cleanup().await;
@@ -1755,33 +2093,31 @@ async fn mapped_transaction_admission_and_revocation(
 	let app_b = b.application.clone();
 	let (_, mut token_a, task_a) = common::bootstrap(&a.f, &app_a, "http://127.0.0.1:9").await;
 	let (_, _, task_b) = common::bootstrap(&b.f, &app_b, "http://127.0.0.1:9").await;
-	let wa =
-		a.f.store
-			.task(&TEST_FIXTURE, task_a)
-			.await
-			.unwrap()
-			.thread_id;
-	let wb =
-		b.f.store
-			.task(&TEST_FIXTURE, task_b)
-			.await
-			.unwrap()
-			.thread_id;
+	let wa = aidash_server::database::test_root(async |outside| {
+		a.f.store.task(outside, &TEST_FIXTURE, task_a).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
+	let wb = aidash_server::database::test_root(async |outside| {
+		b.f.store.task(outside, &TEST_FIXTURE, task_b).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let auth_a = Authorization {
 		pool: a.f.store.control_pool.clone(),
 	};
 	let auth_b = Authorization {
 		pool: b.f.store.control_pool.clone(),
 	};
-	let mut credential_a = auth_a
-		.credentials("acme")
+	let mut credential_a = test_root(async |outside| auth_a.credentials(outside, "acme").await)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|c| c.subject == "alice")
 		.unwrap();
-	let credential_b = auth_b
-		.credentials("acme")
+	let credential_b = test_root(async |outside| auth_b.credentials(outside, "acme").await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -1812,8 +2148,7 @@ async fn mapped_transaction_admission_and_revocation(
 		// would no longer be A's newest. Requests and the revocation cases name the
 		// newest, so issue the Subject's credential again now (#484).
 		token_a = common::subject_credential(&a.f.store, "acme", "alice").await;
-		credential_a = auth_a
-			.credentials("acme")
+		credential_a = test_root(async |outside| auth_a.credentials(outside, "acme").await)
 			.await
 			.unwrap()
 			.into_iter()
@@ -1821,13 +2156,18 @@ async fn mapped_transaction_admission_and_revocation(
 			.unwrap();
 		let app_c = c.application.clone();
 		let (_, _, task) = common::bootstrap(&c.f, &app_c, "http://127.0.0.1:9").await;
-		let thread = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let auth = Authorization {
 			pool: c.f.store.control_pool.clone(),
 		};
-		let credential = auth
-			.credentials("acme")
-			.await
+		let credential = test_root(async |outside| auth
+			.credentials(outside,"acme")
+			.await).await
 			.unwrap()
 			.into_iter()
 			// Registering the pair issued Mapping credentials too; a Peer Mapping
@@ -1850,7 +2190,11 @@ async fn mapped_transaction_admission_and_revocation(
 		third = Some((c, thread));
 	}
 	if revocation == "denied" {
-		let snapshot = auth_b.snapshot("acme").await.unwrap();
+		let snapshot = aidash_server::database::test_root(async |outside| {
+			auth_b.snapshot(outside, "acme").await
+		})
+		.await
+		.unwrap();
 		let mut policy = json!(snapshot.bundle);
 		policy["policies"].as_array_mut().unwrap().push(json!({"id":"no-transactions","effect":"deny","subjects":{"any":true},"actions":["transaction.submit"],"resources":{"kinds":["*"]}}));
 		auth_b
@@ -1897,7 +2241,13 @@ async fn mapped_transaction_admission_and_revocation(
 		.await;
 		assert_eq!(status, 403, "{body}");
 		assert!(matches!(
-			coordinator::status(&a.f, manifest.id).await,
+			aidash_server::database::test_root(async |outside| coordinator::status(
+				outside,
+				&a.f,
+				manifest.id
+			)
+			.await)
+			.await,
 			Err(Error::NotFound(_))
 		));
 		for node in [&a, &b] {
@@ -2005,7 +2355,13 @@ async fn mapped_transaction_admission_and_revocation(
 			a.f.client = http_client;
 			let f = a.f.clone();
 			let id = manifest.id;
-			let pending = tokio::spawn(async move { coordinator::advance(&f, id).await.unwrap() });
+			let pending = tokio::spawn(async move {
+				aidash_server::database::test_root(async |outside| {
+					coordinator::advance(outside, &f, id).await
+				})
+				.await
+				.unwrap()
+			});
 			tokio::time::timeout(std::time::Duration::from_secs(10), admitted.notified())
 				.await
 				.unwrap();
@@ -2060,7 +2416,17 @@ async fn mapped_transaction_admission_and_revocation(
 				assert_eq!(ticket["id"], json!(manifest.id));
 				assert_eq!(
 					ticket["digest"],
-					json!(coordinator::status(&a.f, manifest.id).await.unwrap().digest)
+					json!(
+						aidash_server::database::test_root(async |outside| coordinator::status(
+							outside,
+							&a.f,
+							manifest.id
+						)
+						.await)
+						.await
+						.unwrap()
+						.digest
+					)
 				);
 			}
 
@@ -2098,17 +2464,23 @@ async fn mapped_transaction_admission_and_revocation(
 			reconciliation_check = Some(path);
 		}
 		"source" => {
-			auth_a
-				.revoke_credential("acme", credential_a.id)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				auth_a
+					.revoke_credential(outside, "acme", credential_a.id)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 		// B withdraws the authority its preflight checked before its reservation.
 		"receiver" | "withdrawn" => {
-			auth_b
-				.revoke_credential("acme", credential_b.id)
-				.await
-				.unwrap();
+			test_root(async |outside| {
+				auth_b
+					.revoke_credential(outside, "acme", credential_b.id)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 		"fresh" => {}
 		"mapping" => {
@@ -2161,23 +2533,28 @@ async fn mapped_transaction_admission_and_revocation(
 	}
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			i64::from(expected == "COMMIT")
 		);
 		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 	}
 	if let Some((c, thread)) = third {
 		assert_eq!(
-			c.f.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+			aidash_server::database::test_root(async |outside| c
+				.f
+				.store
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			i64::from(expected == "COMMIT")
 		);
 		assert_eq!(c.get(&format!("/api/threads/{thread}")).await.0, 200);
@@ -2343,16 +2720,23 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	let mut b_keys = sender_schedule::SenderSchedule::install(&mut b.f, b_file).await;
 	a.application.context.set_singleton(a.f.clone());
 	b.application.context.set_singleton(b.f.clone());
-	coordinator::submit(&a.f, &manifest).await.unwrap();
+	test_root(async |outside| coordinator::submit(outside, &a.f, &manifest).await)
+		.await
+		.unwrap();
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
 	steps(&a, manifest.id, 2).await;
 	assert_eq!(
-		coordinator::status(&a.f, manifest.id)
-			.await
-			.unwrap()
-			.decision
-			.as_deref(),
+		aidash_server::database::test_root(async |outside| coordinator::status(
+			outside,
+			&a.f,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap()
+		.decision
+		.as_deref(),
 		Some("COMMIT")
 	);
 	b.restart().await;
@@ -2369,7 +2753,11 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 			.await;
 		assert_eq!(status, 200, "{value}");
 	}
-	let pending = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let pending = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pending.decision.as_deref(), Some("COMMIT"));
 	assert!(!pending.visible && !pending.complete);
 	// The real closed Nodes retain their exact already-decided obligation.
@@ -2383,7 +2771,11 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	a.application.context.set_singleton(a.f.clone());
 	b.application.context.set_singleton(b.f.clone());
 	steps(&a, manifest.id, 1).await;
-	let learned = coordinator::status(&a.f, manifest.id).await.unwrap();
+	let learned = aidash_server::database::test_root(async |outside| {
+		coordinator::status(outside, &a.f, manifest.id).await
+	})
+	.await
+	.unwrap();
 	assert!(
 		learned.last_error.is_none(),
 		"first closed-node Finish failed: recorded last_error={:?}",
@@ -2401,12 +2793,14 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	assert_eq!(done.decision.as_deref(), Some("COMMIT"));
 	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
-			node.f
+			aidash_server::database::test_root(async |outside| node
+				.f
 				.store
-				.thread(&TEST_FIXTURE, thread)
-				.await
-				.unwrap()
-				.revision,
+				.thread(outside, &TEST_FIXTURE, thread)
+				.await)
+			.await
+			.unwrap()
+			.revision,
 			1
 		);
 	}
@@ -2501,7 +2895,12 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 		let f = a.f.clone();
 		let caller = a.address.clone();
 		let share = common::share(&a.f, &manifest, &a.address).await;
-		async move { participant::reserve(&f, None, &caller, &share).await }
+		async move {
+			test_root(async |outside| {
+				participant::reserve(outside, &f, None, &caller, &share).await
+			})
+			.await
+		}
 	});
 	let waiting = Query::select()
 		.column(Alias::new("pid"))
@@ -2556,13 +2955,14 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 		"a pre-deletion snapshot admitted new work: {admitted:?}"
 	);
 	assert!(
-		matches!(&participant::reserve(
-				&a.f,
-				None,
-				&a.address,
-				&common::share(&a.f, &manifest, &a.address).await
-			)
-			.await, Err(error) if error.is_forbidden()),
+		matches!(
+			{
+				let before =common::share(&a.f, &manifest, &a.address).await;
+				test_root(async |outside| {
+					participant::reserve(outside, &a.f, None, &a.address, &before).await
+})
+.await
+}, Err(error) if error.is_forbidden()),
 		"a fresh retry must observe the closed Node"
 	);
 	a.cleanup().await;

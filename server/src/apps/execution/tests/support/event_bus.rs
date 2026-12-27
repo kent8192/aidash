@@ -43,7 +43,10 @@ impl BusFixture {
 	pub fn consumer(&self) -> ConsumerTask {
 		let bus = self.bus.clone();
 		let runtime = self.app.runtime.clone();
-		ConsumerTask(tokio::spawn(async move { bus.consumer(runtime).await }))
+		ConsumerTask(tokio::spawn(async move {
+			aidash_server::database::test_root(async |outside| bus.consumer(outside, runtime).await)
+				.await
+		}))
 	}
 }
 

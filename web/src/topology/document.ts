@@ -26,6 +26,7 @@ export type QueueScaling = {
   mode?: "dynamic";
 };
 export type LoadBalancing = {
+  fold_verification?: import("../generated/models").FoldVerificationPolicy;
   queue: string;
   members: string[];
   source?: QueueSource;

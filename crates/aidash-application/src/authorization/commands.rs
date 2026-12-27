@@ -20,6 +20,7 @@ pub enum Admission {
 	Replay(Value),
 	Ready(Box<Prepared>),
 }
+#[derive(Clone, Copy)]
 pub struct Command<'a> {
 	pub grant_id: Uuid,
 	pub admission_id: Uuid,

@@ -25,6 +25,8 @@ struct Runner {
 	patches: Mutex<Vec<(String, u64, usize, bool)>>,
 	conflicts: AtomicU32,
 	corrupt_once: AtomicBool,
+	corrupt_always: AtomicBool,
+	lose_replies_for: Mutex<Option<String>>,
 	failing: AtomicBool,
 	head_delays: Mutex<HashMap<String, std::collections::VecDeque<Duration>>>,
 	patch_delay: Mutex<Duration>,
@@ -93,6 +95,22 @@ async fn head_blob(
 
 async fn patch_blob(
 	State(runner): State<Arc<Runner>>,
+	Path(path): Path<(String, String)>,
+	headers: HeaderMap,
+	body: Bytes,
+) -> Response {
+	let lose = runner.lose_replies_for.lock().unwrap().as_ref() == Some(&path.1);
+	let reply = receive_patch(State(runner), Path(path), headers, body).await;
+	if lose && reply.status() == StatusCode::NO_CONTENT {
+		// Simulate a connection that stops delivering replies after the write.
+		std::future::pending().await
+	} else {
+		reply
+	}
+}
+
+async fn receive_patch(
+	State(runner): State<Arc<Runner>>,
 	Path((_, digest)): Path<(String, String)>,
 	headers: HeaderMap,
 	body: Bytes,
@@ -152,6 +170,7 @@ async fn patch_blob(
 	blob.data.extend_from_slice(&body);
 	if Some(blob.data.len() as u64) == blob.length
 		&& (hex(&Sha256::digest(&blob.data)) != digest
+			|| runner.corrupt_always.load(Ordering::SeqCst)
 			|| runner.corrupt_once.swap(false, Ordering::SeqCst))
 	{
 		blobs.remove(&digest);
@@ -300,6 +319,7 @@ impl TaskPodDirectory for Leases {
 	}
 	async fn lease(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::scratch::space_base::TaskPlacement,
 		_: bool,
 	) -> Result<(i64, Option<String>)> {
@@ -307,6 +327,7 @@ impl TaskPodDirectory for Leases {
 	}
 	async fn placements(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: Option<Uuid>,
 		_: Option<Uuid>,
 		_: Option<Uuid>,
@@ -467,6 +488,27 @@ async fn staging_resumes_a_partial_blob_at_the_offset_the_runner_reports() {
 }
 
 #[tokio::test]
+async fn head_confirms_progress_after_lost_patch_replies() {
+	let rig = rig_with_files(vec![vec![7; 96]]).await;
+	let file = digest_of(&rig.files[0]);
+	*rig.runner.lose_replies_for.lock().unwrap() = Some(file.clone());
+	let staging = Staging::new(StagingConfig {
+		request_timeout: Duration::from_millis(250),
+		stall_after: Duration::from_millis(1100),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	let patches = rig.runner.patches.lock().unwrap();
+	let offsets: Vec<_> = patches
+		.iter()
+		.filter(|p| p.0 == file)
+		.map(|p| p.1)
+		.collect();
+	assert_eq!(offsets, [0, 16, 32, 48, 64, 80]);
+	assert_eq!(rig.runner.blobs.lock().unwrap()[&file].data, rig.files[0]);
+}
+
+#[tokio::test]
 async fn an_offset_conflict_rereads_head_and_continues() {
 	let rig = rig().await;
 	rig.runner.conflicts.store(2, Ordering::SeqCst);
@@ -490,6 +532,20 @@ async fn a_460_restarts_that_blob_from_zero() {
 	}
 	assert!(zero_starts.values().any(|n| *n == 2), "{zero_starts:?}");
 	assert_eq!(rig.runner.blobs.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn replaying_a_discarded_prefix_does_not_mask_a_stall() {
+	let rig = rig_with_files(vec![vec![7; 96]]).await;
+	rig.runner.corrupt_always.store(true, Ordering::SeqCst);
+	let staging = Staging::new(StagingConfig {
+		stall_after: Duration::from_millis(800),
+		retry_pause: Duration::from_millis(100),
+		..fast()
+	});
+	assert_eq!(until_settled(&staging, &rig).await, Status::Stalled);
+	let patches = rig.runner.patches.lock().unwrap();
+	assert!(patches.iter().filter(|p| p.1 == 16).count() > 1);
 }
 
 #[tokio::test]

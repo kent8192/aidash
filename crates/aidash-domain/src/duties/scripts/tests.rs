@@ -32,18 +32,58 @@ fn a_script_has_source_within_64_kib_and_no_nul(#[case] script: Script, #[case] 
 #[case(super::super::MAX_INTERVAL_SECONDS + 1, false)]
 fn a_watcher_runs_every_minute_to_one_year(#[case] every_seconds: i64, #[case] valid: bool) {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds,
+		cron: None,
 		while_busy: super::super::events::WhileBusy::Skip,
 	};
 	assert_eq!(watcher.validate().is_ok(), valid);
 }
 
+/// The next clock time that is at least the gap away; without one, the gap.
+#[rstest]
+#[case(None, "2026-12-23T01:15:00Z")]
+#[case(Some(("0 3 * * *", "Asia/Tokyo")), "2026-12-23T18:00:00Z")]
+#[case(Some(("5 * * * *", "UTC")), "2026-12-23T02:05:00Z")]
+#[case(Some(("15 * * * *", "UTC")), "2026-12-23T01:15:00Z")]
+fn a_watcher_runs_at_clock_times(#[case] cron: Option<(&str, &str)>, #[case] next: &str) {
+	let watcher = Watcher {
+		script: None,
+		every_seconds: 900,
+		cron: cron.map(|(expression, time_zone)| WatcherCron {
+			expression: expression.into(),
+			time_zone: time_zone.into(),
+		}),
+		while_busy: super::super::events::WhileBusy::Skip,
+	};
+	watcher.validate().unwrap();
+	assert_eq!(
+		watcher
+			.next_after("2026-12-23T01:00:00Z".parse().unwrap())
+			.unwrap(),
+		Some(next.parse().unwrap())
+	);
+}
+
+#[rstest]
+#[case("0 3 * *", "UTC")]
+#[case("0 3 31 2 *", "UTC")]
+#[case("0 3 * * *", "Mars/Base")]
+fn a_watcher_refuses_a_clock_time_that_never_comes(#[case] expression: &str, #[case] zone: &str) {
+	let watcher: Watcher = serde_json::from_value(json!({
+		"every_seconds": 900,
+		"cron": {"expression": expression, "time_zone": zone},
+	}))
+	.unwrap();
+	assert!(watcher.validate().is_err());
+}
+
 #[rstest]
 fn a_watcher_refuses_latest_per_key() {
 	let watcher = Watcher {
-		script: script(Language::Shell, "echo '[]'"),
+		script: Some(script(Language::Shell, "echo '[]'")),
 		every_seconds: 60,
+		cron: None,
 		while_busy: super::super::events::WhileBusy::LatestPerKey,
 	};
 	assert!(watcher.validate().is_err());
@@ -66,11 +106,39 @@ fn a_script_choice_sets_or_removes() {
 #[case("  {\"action\":\"act\"}\n", RouterAction::Act {})]
 #[case(
 	r#"{"action":"task","title":"Fix CI","description":"Run 42 failed"}"#,
-	RouterAction::Task { title: "Fix CI".into(), description: "Run 42 failed".into() }
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: "Run 42 failed".into(),
+		key: None,
+		conductor: None,
+	}
 )]
 #[case(
 	r#"{"action":"task","title":"Fix CI"}"#,
-	RouterAction::Task { title: "Fix CI".into(), description: String::new() }
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: None,
+		conductor: None,
+	}
+)]
+#[case(
+	r#"{"action":"task","title":"Fix CI","key":" run-42 ","conductor":{"goal":"CI is green."}}"#,
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: Some("run-42".into()),
+		conductor: Some(ConductorWork { goal: "CI is green.".into() }),
+	}
+)]
+#[case(
+	r#"{"action":"task","title":"Fix CI","key":"  "}"#,
+	RouterAction::Task {
+		title: "Fix CI".into(),
+		description: String::new(),
+		key: None,
+		conductor: None,
+	}
 )]
 #[case(
 	r#"{"action":"deliver","task_id":"00000000-0000-0000-0000-000000000001","input":"CI passed"}"#,
@@ -87,6 +155,9 @@ fn a_router_prints_one_action(#[case] stdout: &str, #[case] expected: RouterActi
 #[case(r#"{"action":"drop","extra":1}"#)]
 #[case(r#"{"action":"task"}"#)]
 #[case(r#"{"action":"task","title":"  "}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":{"goal":" "}}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":{}}"#)]
+#[case(r#"{"action":"task","title":"Fix CI","conductor":true}"#)]
 #[case(r#"{"action":"deliver","task_id":"not-a-uuid","input":"x"}"#)]
 #[case(r#"{"action":"deliver","task_id":"00000000-0000-0000-0000-000000000001","input":""}"#)]
 #[case(r#"{"action":"drop"} {"action":"act"}"#)]
@@ -99,16 +170,14 @@ fn anything_else_a_router_prints_is_refused_with_a_reason(#[case] stdout: &str) 
 
 #[rstest]
 fn a_router_reads_the_event_its_trigger_and_the_open_tasks() {
-	let stdin = router_stdin(
+	let value = router_input(
 		&json!({"conclusion":"failure"}),
 		(Uuid::from_u128(7), "webhook"),
 		&[OpenTask {
 			task_id: Uuid::from_u128(9),
 			title: "Fix CI".into(),
 		}],
-	)
-	.unwrap();
-	let value: Value = serde_json::from_str(&stdin).unwrap();
+	);
 	assert_eq!(value["event"]["conclusion"], "failure");
 	assert_eq!(value["trigger"]["kind"], "webhook");
 	assert_eq!(value["trigger"]["id"], Uuid::from_u128(7).to_string());
@@ -164,6 +233,7 @@ fn decode_writes(commands: &[String], name: &str) -> Vec<u8> {
 #[rstest]
 #[case(Language::Shell)]
 #[case(Language::Python)]
+#[case(Language::TypeScript)]
 fn a_small_script_runs_in_one_call(#[case] language: Language) {
 	let invocation = Invocation {
 		language,
@@ -224,6 +294,14 @@ fn the_calls_of_a_run_have_stable_distinct_keys() {
 	"\u{1e}aidash-duty-script-output\n\n\u{1e}aidash-duty-script-error 1\n",
 	Err("the script exited with code 1".to_owned())
 )]
+// A traceback names what went wrong in its last line.
+#[case(
+	&format!(
+		"\u{1e}aidash-duty-script-output\n\n\u{1e}aidash-duty-script-error 1\n{}\nRefused: no",
+		"å".repeat(600)
+	),
+	Err(format!("the script exited with code 1: …{}\nRefused: no", "å".repeat(488)))
+)]
 #[case("base64: invalid input", Err("the script did not run: base64: invalid input".to_owned()))]
 fn only_the_scripts_own_stdout_is_its_output(
 	#[case] output: &str,
@@ -237,6 +315,7 @@ fn only_the_scripts_own_stdout_is_its_output(
 #[rstest]
 #[case(Language::Python, "code_interpreter", "code")]
 #[case(Language::Shell, "shell", "command")]
+#[case(Language::TypeScript, "shell", "command")]
 fn each_language_names_its_operation_and_code_field(
 	#[case] language: Language,
 	#[case] operation: &str,
@@ -244,4 +323,87 @@ fn each_language_names_its_operation_and_code_field(
 ) {
 	assert_eq!(language.operation(), operation);
 	assert_eq!(language.code_field(), field);
+}
+
+#[rstest]
+fn script_tool_references_require_exact_unique_versions() {
+	assert_eq!(
+		script_tool("normalize-invoice@1.2.0").unwrap(),
+		crate::registry::EntityRef {
+			id: "normalize-invoice".into(),
+			version: "1.2.0".into(),
+		}
+	);
+	validate_allowed_script_tools(&["reports.summary@1.0.0".into()]).unwrap();
+	for bad in [
+		"normalize-invoice",
+		"normalize-invoice@latest",
+		"normalize-invoice@^1.0.0",
+		"@1.0.0",
+		"bad name@1.0.0",
+	] {
+		assert!(validate_script_tool_ref(bad).is_err(), "{bad}");
+	}
+	assert!(
+		validate_allowed_script_tools(&[
+			"normalize-invoice@1.0.0".into(),
+			"normalize-invoice@1.0.0".into(),
+		])
+		.is_err()
+	);
+	assert_eq!(
+		serde_json::to_value(Language::TypeScript).unwrap(),
+		json!("typescript")
+	);
+	assert_eq!(
+		Language::from(ScriptLanguage::TypeScript),
+		Language::TypeScript
+	);
+	assert_eq!(
+		ScriptLanguage::from(Language::TypeScript),
+		ScriptLanguage::TypeScript
+	);
+}
+
+/// The variables Deno may read are the ones the TypeScript SDK reads, and the
+/// same as for a registered Script tool.
+#[rstest]
+fn an_inline_typescript_script_may_read_what_the_sdk_reads() {
+	let invocation = Invocation {
+		language: Language::TypeScript,
+		source: "console.log('[]')".into(),
+		stdin: String::new(),
+	};
+	let command = plan(&invocation, &directory(Uuid::nil())).concat();
+	let allowed: Vec<&str> = command
+		.split_once("--allow-env=")
+		.and_then(|(_, rest)| rest.split(['"', ' ']).next())
+		.unwrap()
+		.split(',')
+		.collect();
+	assert_eq!(
+		allowed,
+		[
+			"HTTP_PROXY",
+			"NO_PROXY",
+			"AIDASH_API_URL",
+			"AIDASH_APP_TOKEN",
+			"AIDASH_NODE",
+			"AIDASH_SDK_MOCK_MODELS",
+		]
+	);
+	let sdk = include_str!("../../../../../runner/sdk/ts/aidash/client.ts");
+	let runner = include_str!("../../../../../runner/script_exec.py");
+	for name in allowed.iter().filter(|name| name.starts_with("AIDASH_")) {
+		assert!(sdk.contains(&format!("\"{name}\"")), "{name}");
+	}
+	for name in allowed {
+		assert!(runner.contains(&format!("    \"{name}\",\n")), "{name}");
+	}
+}
+
+#[rstest]
+fn a_key_longer_than_its_index_allows_is_refused() {
+	let stdout = json!({"action": "task", "title": "Fix CI", "key": "k".repeat(257)}).to_string();
+	assert!(parse_router(&stdout).unwrap_err().contains("256 bytes"));
 }

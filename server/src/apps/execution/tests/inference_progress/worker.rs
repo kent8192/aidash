@@ -5,6 +5,7 @@ use super::{
 	stream::{Frame, Stream, until},
 };
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{domain::qualified_agent, federation::Federation, harness::Harness, sse};
 use common::upstream_fixtures::{reply, upstream};
 use common::{bootstrap, cleanup, request};
@@ -165,26 +166,32 @@ async fn admit_streaming_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut model = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"model",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut model = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"model",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	model.version = "1.0.1".into();
 	model.config["streaming"] = json!(true);
-	let mut agent = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");
@@ -249,7 +256,12 @@ async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 		federation: f.clone(),
 	};
 	assert!(harness.worker_once().await.unwrap());
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.phase().as_str(), "THINKING");
 	let owner = if refusals > 0 {
 		let owner = common::owner_pool(f.store.pool.fixture_driver()).await;
@@ -424,7 +436,11 @@ async fn a_streamed_reply_is_shown_live_and_never_dispatched_twice(
 	}
 	resumed.quiet(Duration::from_millis(750)).await;
 
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert!(current.recovery.main_inference.is_none());
 	assert_eq!(current.phase().as_str(), "TOOL_CALL");
 	let response = &json!(current.state)["data"]["response"];

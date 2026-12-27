@@ -525,7 +525,7 @@ pub fn map_execution_failure(failure: &ExecutionFailure) -> BoundaryFailure {
 		ExecutionFailure::Inference {
 			transport: false, ..
 		} => BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable),
-		ExecutionFailure::ProjectionRetired(_) => {
+		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::ExposureRetired(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
 		ExecutionFailure::Database(_) => {
@@ -623,7 +623,8 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 		| Error::TaskModel(_)
 		| Error::Refused(_)
 		| Error::ToolRefused(_)
-		| Error::ProjectionRetired(_) => {
+		| Error::ProjectionRetired(_)
+		| Error::ExposureRetired(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
 		// The harness turns a denied wait into Goal Feedback. One that escapes it
@@ -684,7 +685,7 @@ fn map_domain_error(error: &aidash_domain::Error) -> BoundaryFailure {
 		| aidash_domain::Error::ToolRefused(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest)
 		}
-		aidash_domain::Error::Conflict(_) => {
+		aidash_domain::Error::ExposureRetired(_) | aidash_domain::Error::Conflict(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::Conflict)
 		}
 		aidash_domain::Error::UnsupportedState(_) => {

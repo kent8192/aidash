@@ -161,7 +161,12 @@ impl SenderSchedule {
 			node: aidash_domain::nodes::NodeAddress::parse(node).unwrap().node,
 			source_node: aidash_domain::nodes::NodeAddress::parse(source).unwrap(),
 		};
-		let current = receiver.receiving_keys(&owner).await.unwrap().unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			receiver.receiving_keys(outside, &owner).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
 		assert_eq!(current.keys.current.key_id.as_str(), self.successor_id);
 		assert!(!current.keys.quarantined);
 	}

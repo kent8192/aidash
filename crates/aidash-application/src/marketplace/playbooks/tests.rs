@@ -153,7 +153,7 @@ fn agent(scope: &mut Fixture, id: &str, version: &str) -> Entry {
 		"kind": "agent",
 		"name": {"en": id},
 		"description": {"en": "A fixture agent."},
-		"config": {"model": null, "instructions": "Fixture instructions."}
+		"config": {"model": null, "exposure":{"version":"deferred@1"},"instructions": "Fixture instructions."}
 	}))
 	.expect("an Agent entry");
 	scope.entries.insert(entry.id.clone(), entry.clone());

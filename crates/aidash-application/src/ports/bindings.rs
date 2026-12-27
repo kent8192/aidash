@@ -67,7 +67,11 @@ pub trait ProviderSet: ProviderCatalog {
 #[async_trait]
 pub trait BindingResolver: Send + Sync {
 	/// Runtime reconstruction is from a previously persisted complete snapshot.
-	async fn tools(&self, run: &Run) -> Result<super::execution::Tools>;
+	async fn tools(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+	) -> Result<super::execution::Tools>;
 }
 
 /// Resource policy and retained installation approval are evaluated live. An
@@ -76,14 +80,24 @@ pub trait BindingResolver: Send + Sync {
 #[async_trait]
 pub trait BindingAuthority: Send + Sync {
 	/// Acquire current authority once per assembly or invocation boundary.
-	async fn refresh(&self, _run: &Run) -> Result<()> {
+	async fn refresh(&self, _outside: &mut crate::OutsideTx, _run: &Run) -> Result<()> {
 		Ok(())
 	}
-	async fn check(&self, run: &Run, binding: &ResolvedBinding) -> Result<()>;
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		binding: &ResolvedBinding,
+	) -> Result<()>;
 	/// Current metadata policy and exact digest, without granting invocation or
 	/// requiring a dormant Decider's Catalog Approval. Adapters that cannot
 	/// separate these authorities retain their stricter full check.
-	async fn check_metadata(&self, run: &Run, binding: &ResolvedBinding) -> Result<()> {
-		self.check(run, binding).await
+	async fn check_metadata(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		binding: &ResolvedBinding,
+	) -> Result<()> {
+		self.check(outside, run, binding).await
 	}
 }

@@ -106,6 +106,13 @@ pub struct DeploymentSettings {
 	/// recovery process replays held-item `ItemMigrated` Journal transitions.
 	#[setting(default = "false")]
 	pub image_hold_recovery_enabled: bool,
+	/// Enable phase-2 Journal outer-edge transitions (ADR 0227 §6). Keep `false`
+	/// during the phase-1 reader-first rollout until every API, Worker and
+	/// recovery process replays `InterventionParked`,
+	/// `InterventionResumeAuthorized`, `InterventionHoldCleared`, and scoped
+	/// `HoldReleased` shapes.
+	#[setting(default = "false")]
+	pub journal_outer_edges_enabled: bool,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,

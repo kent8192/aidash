@@ -47,7 +47,10 @@ impl OperationProcessingRepository for Repository<'_> {
 		self.store.capabilities.0.runner.is_some().then_some(pods)
 	}
 
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
 			// orm-query-exception: filters with custom JSONB `non_pod()` predicate on `PoolScope`
 			let ids: Vec<Uuid> = crate::database::native::query_scalar(
@@ -64,14 +67,18 @@ impl OperationProcessingRepository for Repository<'_> {
 					.limit(16)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+			.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 			.await?;
 			Ok(ids)
 		}
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>> {
+	async fn receipts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Receipt>> {
 		let result: NativeResult<Vec<(Uuid, String, Option<String>, OperationState, String)>> =
 			async {
 				let rows: Vec<(Uuid, String, Option<String>, OperationState, String)> = {
@@ -128,7 +135,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["id", "digest", "runner_instance", "state", "kind"])
-				.fetch_all(self.store.pool.in_scope(&MAINTENANCE))
+				.fetch_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 				};
 				Ok(rows)
@@ -148,7 +155,11 @@ impl OperationProcessingRepository for Repository<'_> {
 			})
 			.map_err(Into::into)
 	}
-	async fn mark_acknowledged(&self, id: Uuid) -> Result<()> {
+	async fn mark_acknowledged(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -169,7 +180,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())
@@ -177,7 +188,12 @@ impl OperationProcessingRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn storage_blocked(&self, id: Uuid, detail: Value) -> Result<()> {
+	async fn storage_blocked(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		detail: Value,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -202,7 +218,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())

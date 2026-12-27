@@ -177,6 +177,7 @@ pub trait DiscoveryScope: Send {
 			"placement ordering unavailable".into(),
 		))
 	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// See [`SchedulingScope::input_after`].
 	async fn input_after(
@@ -266,6 +267,7 @@ pub trait SchedulingScope: Send {
 	/// while re-checking eligibility and `revision`. Returns `Ok(None)` when the
 	/// row is busy, changed, or no longer eligible.
 	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>>;
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool>;
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool>;
 	/// Whether the Run accepted an input after sequence `seq`.
 	async fn input_after(
@@ -387,7 +389,7 @@ pub trait ActivationRepository: Send + Sync {
 	fn publication_pool_size(&self) -> usize;
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
+	async fn visibility(&self, outside: &mut crate::OutsideTx) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_envelope(
 		&self,
 		outside: &mut OutsideTx,

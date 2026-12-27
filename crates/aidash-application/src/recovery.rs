@@ -203,6 +203,7 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	ProjectionRetired(String),
+	ExposureRetired(String),
 	/// A database failure that waiting cannot fix. The Run ends with it as
 	/// its Terminal Cause (#1848).
 	Database(String),
@@ -235,6 +236,29 @@ impl From<ExecutionFailure> for StepFailure {
 }
 
 impl ExecutionFailure {
+	/// Both the background delivery worker and normal execution recover
+	/// through the same typed decision. No diagnostic text is interpreted.
+	pub fn delivery_failure(&self) -> aidash_domain::run_state::machine::DeliveryFailure {
+		use aidash_domain::run_state::machine::DeliveryFailure;
+		if self.retryable()
+			|| matches!(
+				self,
+				Self::DatabaseUnavailable
+					| Self::Deferred
+					| Self::NodeUnreachable { .. }
+					| Self::ServiceOutage(_)
+					| Self::DependencyWait(_)
+					| Self::TaskPodCapacityPending(_)
+					| Self::ToolRetry { .. }
+					| Self::DeciderOutage
+					| Self::Semantic(SemanticFailure::Unavailable | SemanticFailure::Pending)
+			) {
+			DeliveryFailure::Transient(self.message())
+		} else {
+			DeliveryFailure::Refused(self.message())
+		}
+	}
+
 	/// The fixed code a retry after this failure records as the Run's Last
 	/// Transient Error (#1848). None for a failure the Run does not retry.
 	pub fn transient_error(&self) -> Option<aidash_domain::run_state::TransientError> {
@@ -280,6 +304,7 @@ impl ExecutionFailure {
 			| Self::MediaRoute(_)
 			| Self::QueueLimit
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::Boundary { .. }
 			| Self::Other(_) => WaitKind::Person,
 		}
@@ -316,6 +341,7 @@ impl ExecutionFailure {
 			| Self::Boundary { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
+			Self::ExposureRetired(reason) => format!("EXPOSURE_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {
 				format!("Waiting for Task Pod capacity: {}", pending.reason)
 			}
