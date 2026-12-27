@@ -130,7 +130,7 @@ async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 }
 
 async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
-	let query = required(input, "query")?.to_lowercase();
+	let query = required(input, "query")?;
 	if query.is_empty() {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::JournalQueryEmpty.boxed(),
@@ -141,6 +141,7 @@ async fn journal_search(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 			KnowledgeRefusal::JournalQueryTooLong.boxed(),
 		));
 	}
+	let query = query.to_lowercase();
 	let offset = input
 		.get("cursor")
 		.map(|v| {
