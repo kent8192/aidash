@@ -88,7 +88,7 @@ when requested. Each output path must be new.
 ```sh
 cargo build --locked -p aidash-server --bin manage --bin aidash
 python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --task native-multi-call-results \
+  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --task native-multi-call-results \
   --comparison projection --arm native --native-cache-candidate \
   --parallel 1 --skip-memory --output private/cache-candidate.json
 python3 scripts/evaluate-fixed-tasks.py validate private/cache-candidate.json
@@ -146,7 +146,7 @@ sed 's/^fixture_agent = "constraint-tracker"$/fixture_agent = "journal-constrain
   tests/evaluation/corpus-context-recovery.toml >"$trial/journal.toml"
 shasum -a 256 "$trial/journal.toml"
 python3 scripts/evaluate-fixed-tasks.py deterministic \
-  --binary target/debug/manage --native-cache-candidate \
+  --binary target/debug/manage --server-revision "$(git rev-parse HEAD)" --native-cache-candidate \
   --corpus "$trial/journal.toml" --comparison projection --arm native \
   --task correction-mid-page --task relevance-visible-in-input \
   --task side-effect-ledger --task long-cache-ledger \
