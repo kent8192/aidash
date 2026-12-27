@@ -2814,10 +2814,7 @@ async fn apply_next_group(
 		.await?
 		{
 			return Err(Error::ToolRefused(
-				PlanRefusal::OpenConductorRequests {
-					words: format!("{} {open}", denial.message()),
-				}
-				.refused(),
+				PlanRefusal::wait_denied(&denial, &open).refused(),
 			));
 		}
 		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {
