@@ -4634,6 +4634,22 @@
       ],
       "type": "string"
     },
+    "432d604a5e6e93308737eb98753fbf9070452ef4c78eec76f916a1969933b999": {
+      "properties": {
+        "task_id": {
+          "description": "The Root Task started by this request.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "thread_id": {
+          "description": "The new Card's Thread. The Duty retains its registration Thread.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": ["task_id", "thread_id"],
+      "type": "object"
+    },
     "4368c3940a6f6bd333d04e9b2d253f2191db229c1668b5af9c2715b0913fabcd": {
       "additionalProperties": false,
       "description": "Exact Context Journal range folded into the summary.",
@@ -6059,6 +6075,193 @@
         "current_concurrency",
         "circuit_broken",
         "items"
+      ],
+      "type": "object"
+    },
+    "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc": {
+      "description": "A Duty as its list and page show it.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "approval_mode": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/ApprovalMode" },
+            { "type": "null" }
+          ],
+          "description": "None follows the Requester's own default mode."
+        },
+        "consecutive_failures": { "format": "int32", "type": "integer" },
+        "created_at": { "format": "date-time", "type": "string" },
+        "created_by_run_id": {
+          "description": "The Run whose Agent registered it, if an Agent did.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "goal": { "type": ["string", "null"] },
+        "halt": {
+          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
+        },
+        "halt_reason": {
+          "description": "Why it stopped, in words, when the halt alone does not say it all.",
+          "type": ["string", "null"]
+        },
+        "halted_at": { "format": "date-time", "type": ["string", "null"] },
+        "id": { "format": "uuid", "type": "string" },
+        "max_lateness_seconds": { "format": "int64", "type": "integer" },
+        "may_edit": {
+          "description": "What the viewer may do with it.",
+          "type": "boolean"
+        },
+        "may_manage": {
+          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
+          "type": "boolean"
+        },
+        "may_resume": {
+          "description": "Resume it: its Requester.",
+          "type": "boolean"
+        },
+        "may_take_over": {
+          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
+          "type": "boolean"
+        },
+        "mine": {
+          "description": "The viewer is its Requester.",
+          "type": "boolean"
+        },
+        "mission": { "description": "What the Duty is for.", "type": "string" },
+        "next_scheduled_at": {
+          "description": "The next scheduled time; the viewer's time zone renders it.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "origin_thread_id": {
+          "description": "The Thread it was registered from; None for a Duty from before #1008.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "pause_after_failures": {
+          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "playbook": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/EntityRef" },
+            { "type": "null" }
+          ]
+        },
+        "procedure": {
+          "description": "The checklist its Agent follows on every Task.",
+          "type": "string"
+        },
+        "requester": {
+          "description": "The person every Run of the Duty acts as.",
+          "type": "string"
+        },
+        "revision": { "format": "int64", "type": "integer" },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Script" },
+            { "type": "null" }
+          ],
+          "description": "The script that decides what each event no Task booked does (#1011)."
+        },
+        "scratch_space_id": {
+          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "status": {
+          "description": "`active`, `paused` or `stopped`.",
+          "type": "string"
+        },
+        "successor": { "type": ["string", "null"] },
+        "task_model": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/TaskModel" },
+            { "type": "null" }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/DutyTemplateSource" },
+            { "type": "null" }
+          ],
+          "description": "The Marketplace template version it was installed from (#1011 D4)."
+        },
+        "thread_deleted": {
+          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
+          "type": "boolean"
+        },
+        "thread_id": {
+          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": { "type": "string" },
+        "trigger": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Trigger" },
+            { "type": "null" }
+          ],
+          "description": "When it wakes by the clock, if it does."
+        },
+        "updated_at": { "format": "date-time", "type": "string" },
+        "watcher": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/Watcher" },
+            { "type": "null" }
+          ],
+          "description": "The script that polls an outside service on its own interval."
+        },
+        "watcher_next_at": {
+          "description": "When the Watcher runs next.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "thread_id",
+        "thread_deleted",
+        "origin_thread_id",
+        "requester",
+        "mine",
+        "title",
+        "mission",
+        "procedure",
+        "goal",
+        "agent",
+        "playbook",
+        "task_model",
+        "trigger",
+        "approval_mode",
+        "max_lateness_seconds",
+        "pause_after_failures",
+        "router",
+        "watcher",
+        "scratch_space_id",
+        "watcher_next_at",
+        "status",
+        "halt",
+        "halted_at",
+        "halt_reason",
+        "successor",
+        "next_scheduled_at",
+        "consecutive_failures",
+        "created_by_run_id",
+        "template",
+        "revision",
+        "created_at",
+        "updated_at",
+        "may_edit",
+        "may_manage",
+        "may_resume",
+        "may_take_over"
       ],
       "type": "object"
     },
@@ -7649,6 +7852,44 @@
       "required": ["observed_at", "items", "next_offset", "source_boundary"],
       "type": "object"
     },
+    "72b173fbc5e3d3107259ad6147bb1634fb766d02017949c33cb75ebdb137c609": {
+      "description": "One tick of a Duty, as its history shows it.",
+      "properties": {
+        "duty_id": { "format": "uuid", "type": "string" },
+        "id": { "format": "uuid", "type": "string" },
+        "reason": {
+          "description": "Why it was skipped or failed.",
+          "type": ["string", "null"]
+        },
+        "recorded_at": { "format": "date-time", "type": "string" },
+        "scheduled_at": {
+          "description": "The time it was scheduled for, without jitter. For \"Run now\", when it\nwas clicked.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "started_by": {
+          "description": "The person who clicked \"Run now\"; None for a scheduled tick.",
+          "type": ["string", "null"]
+        },
+        "status": { "$ref": "#/components/schemas/TickStatus" },
+        "task_id": {
+          "description": "The Root Task on this tick's Card, if a Task started.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "duty_id",
+        "scheduled_at",
+        "recorded_at",
+        "status",
+        "reason",
+        "task_id",
+        "started_by"
+      ],
+      "type": "object"
+    },
     "7386273168b205b284fca60fdbd62048c317079ce1ccce9c0f56be1a7060b12d": {
       "properties": {
         "note": { "type": "string" },
@@ -8675,6 +8916,59 @@
         "limit",
         "last_reduction_tokens",
         "needed_tokens"
+      ],
+      "type": "object"
+    },
+    "815aa9df1e78ae1f3a4888466fd27a2b72cf4cad83cc78763c849807c2f09fbd": {
+      "description": "One event a Duty received.",
+      "properties": {
+        "attempts": { "format": "int32", "type": "integer" },
+        "cause_duty_id": { "format": "uuid", "type": ["string", "null"] },
+        "cause_task_id": { "format": "uuid", "type": ["string", "null"] },
+        "chain_depth": { "format": "int32", "type": "integer" },
+        "duty_id": { "format": "uuid", "type": "string" },
+        "event_id": { "format": "uuid", "type": "string" },
+        "event_key": { "type": ["string", "null"] },
+        "id": { "format": "uuid", "type": "string" },
+        "next_retry_at": { "format": "date-time", "type": ["string", "null"] },
+        "outcome": { "$ref": "#/components/schemas/EventOutcome" },
+        "payload": {},
+        "payload_visible": { "type": "boolean" },
+        "reason": { "type": ["string", "null"] },
+        "received_at": { "format": "date-time", "type": "string" },
+        "redelivered_from": { "format": "uuid", "type": ["string", "null"] },
+        "router": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/RouterAction" },
+            { "type": "null" }
+          ],
+          "description": "What the Duty's Router decided, once it has (#1011 D3)."
+        },
+        "seq": { "format": "int64", "type": "integer" },
+        "source": { "$ref": "#/components/schemas/EventSource" },
+        "task_id": {
+          "description": "A started event names its new Root Task. A delivered event names the existing Task.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "topic": { "type": ["string", "null"] },
+        "trigger_id": { "format": "uuid", "type": "string" }
+      },
+      "required": [
+        "id",
+        "duty_id",
+        "trigger_id",
+        "seq",
+        "source",
+        "event_id",
+        "chain_depth",
+        "attempts",
+        "received_at",
+        "payload",
+        "payload_visible",
+        "outcome",
+        "reason",
+        "task_id"
       ],
       "type": "object"
     },
@@ -9716,55 +10010,6 @@
       ],
       "type": "object"
     },
-    "92360502b8f66fcf47a098dfec46b71402ae58dbfc81768a96e9fbeb5bc728c4": {
-      "description": "One event a Duty received.",
-      "properties": {
-        "attempts": { "format": "int32", "type": "integer" },
-        "cause_duty_id": { "format": "uuid", "type": ["string", "null"] },
-        "cause_task_id": { "format": "uuid", "type": ["string", "null"] },
-        "chain_depth": { "format": "int32", "type": "integer" },
-        "duty_id": { "format": "uuid", "type": "string" },
-        "event_id": { "format": "uuid", "type": "string" },
-        "event_key": { "type": ["string", "null"] },
-        "id": { "format": "uuid", "type": "string" },
-        "next_retry_at": { "format": "date-time", "type": ["string", "null"] },
-        "outcome": { "$ref": "#/components/schemas/EventOutcome" },
-        "payload": {},
-        "payload_visible": { "type": "boolean" },
-        "reason": { "type": ["string", "null"] },
-        "received_at": { "format": "date-time", "type": "string" },
-        "redelivered_from": { "format": "uuid", "type": ["string", "null"] },
-        "router": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/RouterAction" },
-            { "type": "null" }
-          ],
-          "description": "What the Duty's Router decided, once it has (#1011 D3)."
-        },
-        "seq": { "format": "int64", "type": "integer" },
-        "source": { "$ref": "#/components/schemas/EventSource" },
-        "task_id": { "format": "uuid", "type": ["string", "null"] },
-        "topic": { "type": ["string", "null"] },
-        "trigger_id": { "format": "uuid", "type": "string" }
-      },
-      "required": [
-        "id",
-        "duty_id",
-        "trigger_id",
-        "seq",
-        "source",
-        "event_id",
-        "chain_depth",
-        "attempts",
-        "received_at",
-        "payload",
-        "payload_visible",
-        "outcome",
-        "reason",
-        "task_id"
-      ],
-      "type": "object"
-    },
     "92870e7b49649a771756f38b7bc1a6610080100f96ac186cbfcc2b732e892fbf": {
       "additionalProperties": false,
       "description": "Model-generated part of an Execution Summary.",
@@ -10705,193 +10950,6 @@
       "required": ["reference_id", "status"],
       "type": "object"
     },
-    "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88": {
-      "description": "A Duty as its list and page show it.",
-      "properties": {
-        "agent": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "approval_mode": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/ApprovalMode" },
-            { "type": "null" }
-          ],
-          "description": "None follows the Requester's own default mode."
-        },
-        "consecutive_failures": { "format": "int32", "type": "integer" },
-        "created_at": { "format": "date-time", "type": "string" },
-        "created_by_run_id": {
-          "description": "The Run whose Agent registered it, if an Agent did.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "goal": { "type": ["string", "null"] },
-        "halt": {
-          "anyOf": [{ "$ref": "#/components/schemas/Halt" }, { "type": "null" }]
-        },
-        "halt_reason": {
-          "description": "Why it stopped, in words, when the halt alone does not say it all.",
-          "type": ["string", "null"]
-        },
-        "halted_at": { "format": "date-time", "type": ["string", "null"] },
-        "id": { "format": "uuid", "type": "string" },
-        "max_lateness_seconds": { "format": "int64", "type": "integer" },
-        "may_edit": {
-          "description": "What the viewer may do with it.",
-          "type": "boolean"
-        },
-        "may_manage": {
-          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
-          "type": "boolean"
-        },
-        "may_resume": {
-          "description": "Resume it: its Requester.",
-          "type": "boolean"
-        },
-        "may_take_over": {
-          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
-          "type": "boolean"
-        },
-        "mine": {
-          "description": "The viewer is its Requester.",
-          "type": "boolean"
-        },
-        "mission": { "description": "What the Duty is for.", "type": "string" },
-        "next_scheduled_at": {
-          "description": "The next scheduled time; the viewer's time zone renders it.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "origin_thread_id": {
-          "description": "The Thread it was registered from; None for a Duty from before #1008.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "pause_after_failures": {
-          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
-          "format": "int32",
-          "type": "integer"
-        },
-        "playbook": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/EntityRef" },
-            { "type": "null" }
-          ]
-        },
-        "procedure": {
-          "description": "The checklist its Agent follows on every Task.",
-          "type": "string"
-        },
-        "requester": {
-          "description": "The person every Run of the Duty acts as.",
-          "type": "string"
-        },
-        "revision": { "format": "int64", "type": "integer" },
-        "router": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Script" },
-            { "type": "null" }
-          ],
-          "description": "The script that decides what each event no Task booked does (#1011)."
-        },
-        "scratch_space_id": {
-          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "status": {
-          "description": "`active`, `paused` or `stopped`.",
-          "type": "string"
-        },
-        "successor": { "type": ["string", "null"] },
-        "task_model": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/TaskModel" },
-            { "type": "null" }
-          ]
-        },
-        "template": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/DutyTemplateSource" },
-            { "type": "null" }
-          ],
-          "description": "The Marketplace template version it was installed from (#1011 D4)."
-        },
-        "thread_deleted": {
-          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
-          "type": "boolean"
-        },
-        "thread_id": {
-          "description": "The Duty's own Thread, where its Tasks belong (#1008).",
-          "format": "uuid",
-          "type": "string"
-        },
-        "title": { "type": "string" },
-        "trigger": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Trigger" },
-            { "type": "null" }
-          ],
-          "description": "When it wakes by the clock, if it does."
-        },
-        "updated_at": { "format": "date-time", "type": "string" },
-        "watcher": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/Watcher" },
-            { "type": "null" }
-          ],
-          "description": "The script that polls an outside service on its own interval."
-        },
-        "watcher_next_at": {
-          "description": "When the Watcher runs next.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        }
-      },
-      "required": [
-        "id",
-        "thread_id",
-        "thread_deleted",
-        "origin_thread_id",
-        "requester",
-        "mine",
-        "title",
-        "mission",
-        "procedure",
-        "goal",
-        "agent",
-        "playbook",
-        "task_model",
-        "trigger",
-        "approval_mode",
-        "max_lateness_seconds",
-        "pause_after_failures",
-        "router",
-        "watcher",
-        "scratch_space_id",
-        "watcher_next_at",
-        "status",
-        "halt",
-        "halted_at",
-        "halt_reason",
-        "successor",
-        "next_scheduled_at",
-        "consecutive_failures",
-        "created_by_run_id",
-        "template",
-        "revision",
-        "created_at",
-        "updated_at",
-        "may_edit",
-        "may_manage",
-        "may_resume",
-        "may_take_over"
-      ],
-      "type": "object"
-    },
     "9eecef3f421050e4e1d40c80d7cd349ea2d3a7e48dbc95010b4fe07625030dca": {
       "description": "Where an approver's Catalog Approval applies on this Deployment.",
       "enum": ["node", "deployment"],
@@ -11337,40 +11395,6 @@
         }
       },
       "required": ["generation"],
-      "type": "object"
-    },
-    "a87cd7feb8d6c45bcff197a892f5f77354b12f08d55d830e6a68230cff7858d6": {
-      "description": "One tick of a Duty, as its history shows it.",
-      "properties": {
-        "duty_id": { "format": "uuid", "type": "string" },
-        "id": { "format": "uuid", "type": "string" },
-        "reason": {
-          "description": "Why it was skipped or failed.",
-          "type": ["string", "null"]
-        },
-        "recorded_at": { "format": "date-time", "type": "string" },
-        "scheduled_at": {
-          "description": "The time it was scheduled for, without jitter. For \"Run now\", when it\nwas clicked.",
-          "format": "date-time",
-          "type": "string"
-        },
-        "started_by": {
-          "description": "The person who clicked \"Run now\"; None for a scheduled tick.",
-          "type": ["string", "null"]
-        },
-        "status": { "$ref": "#/components/schemas/TickStatus" },
-        "task_id": { "format": "uuid", "type": ["string", "null"] }
-      },
-      "required": [
-        "id",
-        "duty_id",
-        "scheduled_at",
-        "recorded_at",
-        "status",
-        "reason",
-        "task_id",
-        "started_by"
-      ],
       "type": "object"
     },
     "a9dff012ba381f1911cae5ba1895ccac6b0d72a1f8aa584b0c514a483bcb5d8c": {
@@ -12562,14 +12586,6 @@
       ],
       "type": "object"
     },
-    "b5e9b6714c02523698454ec1077c4b96b1014723cb558aa37ec165f011328366": {
-      "properties": {
-        "task_id": { "format": "uuid", "type": "string" },
-        "thread_id": { "format": "uuid", "type": "string" }
-      },
-      "required": ["task_id", "thread_id"],
-      "type": "object"
-    },
     "b60603e1147d95ef29cdd5b6a0df5c6f8fc799d64980ec2a8b00c4ad6d052449": {
       "additionalProperties": false,
       "properties": {
@@ -12916,6 +12932,47 @@
       },
       "required": ["ready", "hidden", "total", "approvable"],
       "type": "object"
+    },
+    "b82f75f74c40c6d63dd43bd6d7fc9b97fe88473aeb5dd1455e755c48503a2cb0": {
+      "description": "What a Router decided about one event.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
+          "properties": { "action": { "enum": ["drop"], "type": "string" } },
+          "required": ["action"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The script did the work itself.",
+          "properties": { "action": { "enum": ["act"], "type": "string" } },
+          "required": ["action"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+          "properties": {
+            "action": { "enum": ["task"], "type": "string" },
+            "description": { "default": "", "type": "string" },
+            "title": { "type": "string" }
+          },
+          "required": ["action", "title", "description"],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hand the input to an open Task of the Duty and wake it.",
+          "properties": {
+            "action": { "enum": ["deliver"], "type": "string" },
+            "input": { "type": "string" },
+            "task_id": { "format": "uuid", "type": "string" }
+          },
+          "required": ["action", "task_id", "input"],
+          "type": "object"
+        }
+      ]
     },
     "b83d6578937e16f845d849d2efda24ec627d001d0c4078be7df320729672b775": {
       "additionalProperties": false,
@@ -16078,47 +16135,6 @@
         "eager"
       ],
       "type": "object"
-    },
-    "eb01ac7efee40cfb8da9e38cf2c5a8da3fd607e761be83cf4258115602dd792a": {
-      "description": "What a Router decided about one event.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Nothing more happens. (Struct variants, so `deny_unknown_fields`\nrefuses extra fields beside the tag.)",
-          "properties": { "action": { "enum": ["drop"], "type": "string" } },
-          "required": ["action"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The script did the work itself.",
-          "properties": { "action": { "enum": ["act"], "type": "string" } },
-          "required": ["action"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
-          "properties": {
-            "action": { "enum": ["task"], "type": "string" },
-            "description": { "default": "", "type": "string" },
-            "title": { "type": "string" }
-          },
-          "required": ["action", "title", "description"],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Hand the input to an open Task of the Duty and wake it.",
-          "properties": {
-            "action": { "enum": ["deliver"], "type": "string" },
-            "input": { "type": "string" },
-            "task_id": { "format": "uuid", "type": "string" }
-          },
-          "required": ["action", "task_id", "input"],
-          "type": "object"
-        }
-      ]
     },
     "eba5d5ba70f599f4059a0a43a05d010416a41b857eca1f4ce463c6d26977a42b": {
       "description": "Why a Plan Connection cannot serve a call. Messages name the owner's next\nstep and never carry OpenAI's own text.",
@@ -25122,7 +25138,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25152,7 +25168,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25179,7 +25195,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25229,14 +25245,14 @@
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DetailView": "175d43fc4b8b90a87c725d7dba2d050be70475c10f796a8bd1c36796e70de21a",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
             "Role2": "b686d87caf2a359cace901bb9e3f6832a8cd5b838a1c3c63bde294ee932a1957",
             "Script": "ba943c3a9485ef3c0a9a83da4c9a214345a7cbbf7ac1b9f40e7fd81dcbb47b2b",
             "TaskModel": "8bb40ae7d9e4cba88fcca391fe46bef0d3dbab5fd20d2c108ca3c8180f1868ad",
-            "Tick": "a87cd7feb8d6c45bcff197a892f5f77354b12f08d55d830e6a68230cff7858d6",
+            "Tick": "72b173fbc5e3d3107259ad6147bb1634fb766d02017949c33cb75ebdb137c609",
             "TickStatus": "ac5ae6fa5be50f6cf706029887d49f4febb7b4f9638bb6cb4b2c7ddb65fd81bd",
             "Trigger": "02ac27bd693808a6aba4a5b378508e2980a0e6e4cc612980efa5834d20e5adc6",
             "Version": "fef2ea39fa0c133a589cfd9241850b3495ae69f7874301dcf4fb28455101e277",
@@ -25260,7 +25276,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25287,7 +25303,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25314,7 +25330,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25341,7 +25357,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25366,7 +25382,7 @@
       "responses": {
         "200": {
           "definitions": {
-            "RunNowView": "b5e9b6714c02523698454ec1077c4b96b1014723cb558aa37ec165f011328366"
+            "RunNowView": "432d604a5e6e93308737eb98753fbf9070452ef4c78eec76f916a1969933b999"
           },
           "schema": { "$ref": "#/components/schemas/RunNowView" }
         }
@@ -25605,10 +25621,10 @@
       "responses": {
         "200": {
           "definitions": {
-            "DutyEvent": "92360502b8f66fcf47a098dfec46b71402ae58dbfc81768a96e9fbeb5bc728c4",
+            "DutyEvent": "815aa9df1e78ae1f3a4888466fd27a2b72cf4cad83cc78763c849807c2f09fbd",
             "EventOutcome": "030b0495dad6aa26d81695ef78987c226c31dc7607f5790150bf756ff1e2b74b",
             "EventSource": "441ef5f2f961d32b04182e0f05d0c8d28b01738e8dd05c4a1eaefec446afc89c",
-            "RouterAction": "eb01ac7efee40cfb8da9e38cf2c5a8da3fd607e761be83cf4258115602dd792a"
+            "RouterAction": "b82f75f74c40c6d63dd43bd6d7fc9b97fe88473aeb5dd1455e755c48503a2cb0"
           },
           "schema": {
             "items": { "$ref": "#/components/schemas/DutyEvent" },
@@ -25818,7 +25834,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25847,7 +25863,7 @@
             "DutyTemplateInstalled": "0cee5b1ac11501051b8568869219f3ae14a245cc8218c0f7825df301762b81b4",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
             "DutyTemplateTrigger": "b1c1c8528289b1b51bf31bfc3fb88b6844acfab2d1eb322773def0a87d86f52b",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -25894,7 +25910,7 @@
           "definitions": {
             "ApprovalMode": "79acc71ad46324ccd2b6eb5f7a44dbe829b56166dd681ed3e1f19447b6327840",
             "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
-            "DutyView": "9edb5cc404d7b1174c0e0a5bc35705f1a9b258bb9b327c20d3b56c61e0b24b88",
+            "DutyView": "599a322382d8307b519296a0e35a06af441ce4c14797507a999b76e5e5faa8fc",
             "EntityRef": "1aec2e152a85d331439dc7548a81cd2040b65adc6323b135523ffc02f964f9c9",
             "Halt": "2f3c484fe016113e385e47442275fa16319b90ef4b2fc0620034d7c4ccb254b1",
             "Language": "174cb238bc58184cd357db5a4f24bbd312d6c5c2091bbd60501decf14272246d",
@@ -27594,10 +27610,10 @@
       "responses": {
         "200": {
           "definitions": {
-            "DutyEvent": "92360502b8f66fcf47a098dfec46b71402ae58dbfc81768a96e9fbeb5bc728c4",
+            "DutyEvent": "815aa9df1e78ae1f3a4888466fd27a2b72cf4cad83cc78763c849807c2f09fbd",
             "EventOutcome": "030b0495dad6aa26d81695ef78987c226c31dc7607f5790150bf756ff1e2b74b",
             "EventSource": "441ef5f2f961d32b04182e0f05d0c8d28b01738e8dd05c4a1eaefec446afc89c",
-            "RouterAction": "eb01ac7efee40cfb8da9e38cf2c5a8da3fd607e761be83cf4258115602dd792a"
+            "RouterAction": "b82f75f74c40c6d63dd43bd6d7fc9b97fe88473aeb5dd1455e755c48503a2cb0"
           },
           "schema": { "$ref": "#/components/schemas/DutyEvent" }
         }
