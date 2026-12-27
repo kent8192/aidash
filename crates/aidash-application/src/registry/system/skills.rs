@@ -82,7 +82,48 @@ pub fn definitions() -> Result<Vec<Entry>> {
 			json!([]),
 		)?,
 		skill_creator()?,
+		configuring_apps_and_scripts()?,
 	])
+}
+
+/// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
+/// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
+#[cfg(test)]
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
+#[cfg(test)]
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
+	"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5";
+
+pub fn configuring_apps_and_scripts() -> Result<Entry> {
+	let mut files = Vec::new();
+	macro_rules! file {
+		($path:literal) => {
+			files.push(json!({
+				"path": $path,
+				"content": include_str!(concat!("skills/configuring-apps-and-scripts/", $path))
+			}));
+		};
+	}
+	file!("apps.md");
+	file!("duties-and-events.md");
+	file!("examples.md");
+	file!("script-tools.md");
+	file!("sdk-python.md");
+	file!("sdk-shell.md");
+	file!("sdk-typescript.md");
+	Ok(serde_json::from_value(json!({
+		"id": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID,
+		"kind": "skill",
+		"version": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION,
+		"name": {"en": "Configuring apps and scripts"},
+		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and answer requests for Tenant Apps."},
+		"tags": ["system"],
+		"schema": {},
+		"config": {
+			"instructions": include_str!("skills/configuring-apps-and-scripts/SKILL.md"),
+			"files": files
+		}
+	}))?)
 }
 
 fn skill(
@@ -135,4 +176,96 @@ fn skill_creator() -> Result<Entry> {
 	entry.config["license"] = json!("Apache-2.0");
 	entry.config["upstream_revision"] = json!("b9e19e6f44773509fbdd7001d77ff41a49a486c1");
 	Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sha2::{Digest, Sha256};
+
+	#[test]
+	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		aidash_domain::registry::rules::validate_skill(&entry).unwrap();
+		let body = entry.config["instructions"].as_str().unwrap();
+		assert!(
+			body.len() <= 2048,
+			"SKILL.md is {} bytes, exceeding 2048 bytes",
+			body.len()
+		);
+	}
+
+	/// The Skill and the guide speak to the Configurator, so every tool they
+	/// name must be one it is really given.
+	#[test]
+	fn the_configurator_has_every_tool_its_skill_and_guide_name() {
+		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS};
+		use aidash_domain::tool::configurator::SANDBOX;
+		use std::collections::BTreeSet;
+
+		let [guide, configurator] =
+			super::super::configurator::definitions("aidash://node").unwrap();
+		let bound = configurator.config["bindings"].as_array().unwrap();
+		let given: BTreeSet<&str> = REQUIRED_TOOLS
+			.iter()
+			.chain(DEFAULT_TOOLS)
+			.copied()
+			.chain(
+				bound
+					.iter()
+					.filter(|binding| binding["kind"] == "tool")
+					.filter_map(|binding| binding["alias"].as_str()),
+			)
+			.collect();
+		let known: BTreeSet<&str> = super::super::operations()
+			.chain(SANDBOX.iter().copied())
+			.collect();
+
+		let entry = configuring_apps_and_scripts().unwrap();
+		let mut texts = vec![
+			guide.config["instructions"].as_str().unwrap().to_owned(),
+			entry.config["instructions"].as_str().unwrap().to_owned(),
+		];
+		texts.extend(
+			aidash_domain::registry::rules::skill_files(&entry)
+				.unwrap()
+				.into_iter()
+				.map(|file| file.content),
+		);
+		let named: BTreeSet<&str> = texts
+			.iter()
+			.flat_map(|text| text.split(|c: char| !c.is_ascii_lowercase() && c != '_'))
+			// Names of app tools (#1866) stay out until such tools exist.
+			.filter(|word| known.contains(word) || word.starts_with("app_"))
+			.collect();
+		assert!(named.contains("tool_add") && named.contains("catalog_review_approve"));
+		assert_eq!(
+			named.difference(&given).collect::<Vec<_>>(),
+			Vec::<&&str>::new(),
+			"named to the Configurator, which is not given them"
+		);
+	}
+
+	#[test]
+	fn configuring_apps_and_scripts_bytes_require_version_bump() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		assert_eq!(entry.version, CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION);
+		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
+		files.sort_by(|a, b| a.path.cmp(&b.path));
+		let mut hasher = Sha256::new();
+		hasher.update(b"SKILL.md\0");
+		hasher.update(entry.config["instructions"].as_str().unwrap().as_bytes());
+		hasher.update(b"\0");
+		for file in files {
+			hasher.update(file.path.as_bytes());
+			hasher.update(b"\0");
+			hasher.update(file.content.as_bytes());
+			hasher.update(b"\0");
+		}
+		assert_eq!(
+			format!("{:x}", hasher.finalize()),
+			CONFIGURING_APPS_AND_SCRIPTS_DIGEST,
+			"configuring-apps-and-scripts bytes changed without updating version and digest"
+		);
+	}
 }

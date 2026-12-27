@@ -5,9 +5,9 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0340_fold_verification_and_completion_reviews", "execution")
-		.add_dependency("execution", "0339_pinned_definition_locks")
-		.add_dependency("workspaces", "0158_completion_review_overrides")
+	Migration::new("0341_fold_verification_and_completion_reviews", "execution")
+		.add_dependency("execution", "0340_script_tool_model_calls")
+		.add_dependency("workspaces", "0161_completion_review_overrides")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "execution_fold_verifications".into(),
@@ -77,10 +77,10 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0340_fold_verification_and_completion_reviews.sql")
+			sql: include_str!("sql/forward/0341_fold_verification_and_completion_reviews.sql")
 				.into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0340_fold_verification_and_completion_reviews.sql")
+				include_str!("sql/backward/0341_fold_verification_and_completion_reviews.sql")
 					.into(),
 			),
 		})

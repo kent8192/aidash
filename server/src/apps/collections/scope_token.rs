@@ -17,11 +17,49 @@ const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn signing_key(f: &Federation) -> Result<[u8; 32]> {
-	let mut mac = HmacSha256::new_from_slice(&f.config.transaction_seed_key)
+/// The key of the App API tokens alone. A gateway apart from the server gets this
+/// one, not `core.secret_key`, which protects more than these tokens.
+pub const DEDICATED_KEY: &str = "AIDASH_APP_API_TOKEN_KEY";
+const DEDICATED_KEY_BYTES: usize = 32;
+
+/// Derives the HMAC-SHA256 signing key from [`DEDICATED_KEY`], or from a 32-byte
+/// seed key where the Deployment sets none.
+pub fn signing_key_from_seed(seed: &[u8]) -> Result<[u8; 32]> {
+	signing_key_of(std::env::var(DEDICATED_KEY).ok().as_deref(), seed)
+}
+
+/// Says at startup why a gateway apart from the server would refuse every app.
+pub fn warn_without_dedicated_key() {
+	if std::env::var_os(DEDICATED_KEY).is_none_or(|key| key.is_empty()) {
+		tracing::warn!(
+			"{DEDICATED_KEY} is not set: App API tokens hold only if this process has the server's core.secret_key"
+		);
+	}
+}
+
+fn signing_key_of(dedicated: Option<&str>, seed: &[u8]) -> Result<[u8; 32]> {
+	let seed = match dedicated.map(str::trim).filter(|key| !key.is_empty()) {
+		Some(key) if key.len() < DEDICATED_KEY_BYTES => {
+			return Err(Error::Invalid(format!(
+				"{DEDICATED_KEY} must have at least {DEDICATED_KEY_BYTES} bytes"
+			)));
+		}
+		Some(key) => key.as_bytes(),
+		None => seed,
+	};
+	if seed.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
+	let mut mac = HmacSha256::new_from_slice(seed)
 		.map_err(|_| Error::Invalid("invalid signing key".into()))?;
 	mac.update(KEY_LABEL);
 	Ok(mac.finalize().into_bytes().into())
+}
+
+fn signing_key(f: &Federation) -> Result<[u8; 32]> {
+	signing_key_from_seed(&f.config.transaction_seed_key)
 }
 
 /// Returns whether a bearer token uses the App API scoped-token format.
@@ -37,6 +75,9 @@ fn valid_caller(claims: &AppTokenClaims) -> bool {
 		AppCallerKind::BrowserSession => false,
 		AppCallerKind::ViewerToken => {
 			claims.app_version_id.is_some()
+				&& claims.app.is_some()
+				&& claims.node.is_none()
+				&& claims.invocation_id.is_none()
 				&& claims
 					.placement
 					.as_ref()
@@ -48,25 +89,34 @@ fn valid_caller(claims: &AppTokenClaims) -> bool {
 		}
 		AppCallerKind::ScriptRun => {
 			claims.run_id.is_some()
+				&& claims.node.is_some()
+				&& claims.invocation_id.is_some()
 				&& claims
 					.script_tool_version
 					.as_ref()
 					.is_some_and(|version| !version.trim().is_empty())
 		}
 		AppCallerKind::InlineScript => {
-			claims.run_id.is_some() && claims.script_tool_version.is_none()
+			claims.run_id.is_some()
+				&& claims.node.is_some()
+				&& claims.invocation_id.is_none()
+				&& claims.script_tool_version.is_none()
 		}
 	}
 }
 
-/// Mints a signed bearer token carrying the caller's Placement and Declared Effects.
-pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
+/// Mints a signed bearer token using an already-derived signing key.
+pub fn mint_with_key(key: &[u8], claims: &AppTokenClaims) -> Result<String> {
+	if key.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
 	if !valid_caller(claims) {
 		return Err(Error::Invalid("Invalid App API bearer caller scope".into()));
 	}
 	let payload = serde_json::to_vec(claims)?;
-	let key = signing_key(f)?;
-	let mut mac = HmacSha256::new_from_slice(&key)
+	let mut mac = HmacSha256::new_from_slice(key)
 		.map_err(|_| Error::Invalid("invalid signing key".into()))?;
 	mac.update(&payload);
 	let tag = mac.finalize().into_bytes();
@@ -79,8 +129,19 @@ pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
 	Ok(token)
 }
 
-/// Verifies signature and expiration, returning the acting subject identity and caller scope.
-pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+/// Mints a signed bearer token carrying the caller's Placement and Declared Effects.
+pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
+	let key = signing_key(f)?;
+	mint_with_key(&key, claims)
+}
+
+/// Verifies signature and expiration using an already-derived signing key.
+pub fn verify_with_key(key: &[u8], token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+	if key.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
 	if token.len() > MAX_TOKEN_BYTES {
 		return Err(Error::Unauthorized);
 	}
@@ -99,8 +160,7 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 	let tag = URL_SAFE_NO_PAD
 		.decode(encoded_tag)
 		.map_err(|_| Error::Unauthorized)?;
-	let key = signing_key(f)?;
-	let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| Error::Unauthorized)?;
+	let mut mac = HmacSha256::new_from_slice(key).map_err(|_| Error::Unauthorized)?;
 	mac.update(&payload);
 	mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
 
@@ -120,4 +180,29 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 	};
 	let scope = claims.into_scope();
 	Ok((identity, scope))
+}
+
+/// Verifies signature and expiration, returning the acting subject identity and caller scope.
+pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+	let key = signing_key(f)?;
+	verify_with_key(&key, token)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_dedicated_key_replaces_the_one_from_the_secret_key() {
+		let own = "k".repeat(DEDICATED_KEY_BYTES);
+		let dedicated = signing_key_of(Some(&own), &[1; 32]).unwrap();
+		// The gateway has another secret key than the server, and that is no matter.
+		assert_eq!(dedicated, signing_key_of(Some(&own), &[2; 32]).unwrap());
+		assert_ne!(dedicated, signing_key_of(None, &[1; 32]).unwrap());
+		assert_eq!(
+			signing_key_of(Some(" "), &[1; 32]).unwrap(),
+			signing_key_of(None, &[1; 32]).unwrap()
+		);
+		assert!(signing_key_of(Some("short"), &[1; 32]).is_err());
+	}
 }

@@ -1309,6 +1309,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 	};
 	let context = Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant: "beta".into(),
 		run: Some(run.id),
 		maintenance: None,
@@ -1594,6 +1595,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	};
 	let mut context = Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant: "beta".into(),
 		run: Some(run),
 		maintenance: None,
@@ -1603,6 +1605,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	};
 	let mut maintenance = Context {
 		data_protection: Default::default(),
+		asked_by: None,
 		tenant: "beta".into(),
 		run: None,
 		maintenance: None,

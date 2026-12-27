@@ -1900,6 +1900,8 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
 
+`registry/0140_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0141_script_tools`, `registry/0142_script_tools_rls`, and `registry/0143_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0142_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0340_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0158_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0159_duty_script_tools_state` records those columns in the ORM state. `workspaces/0160_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0160_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
+
 `identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
 reconcile logical state with the registered models (#1922, #2262). Decision
 counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
@@ -1939,13 +1941,13 @@ gateway function to lock and return exact Registry pins in key order. The
 existing single-definition function remains available. Reversal drops only
 the batch function.
 
-`workspaces/0158_completion_review_overrides` (after
-`workspaces/0157_task_updated_at`) adds nullable Completion Review
+`workspaces/0161_completion_review_overrides` (after
+`workspaces/0160_record_write_digest`) adds nullable Completion Review
 overrides to Threads and Duties. Existing records inherit the Scratch Space
 default. Reversing it drops both overrides.
 
-`execution/0340_fold_verification_and_completion_reviews` (after
-`execution/0339_pinned_definition_locks` and `workspaces/0158_completion_review_overrides`)
+`execution/0341_fold_verification_and_completion_reviews` (after
+`execution/0340_script_tool_model_calls` and `workspaces/0161_completion_review_overrides`)
 stores verification attempts per Fold target and decisions per Card (ADR 0271).
 PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
 for one verification per target and one open review per Thread. Reversal drops
