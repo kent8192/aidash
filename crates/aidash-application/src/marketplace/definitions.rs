@@ -309,6 +309,58 @@ pub async fn resolve(
 	.await
 }
 
+/// Adapts a digest-verified pre-0138 frozen Marketplace Agent manifest entry so
+/// existing published packages remain installable and configurable after
+/// migration 0138 without mutating their signed manifest bytes or digest
+/// (ADR 0272). Runs strictly BEFORE `overlay_config` so caller-supplied retired
+/// budget keys are still rejected by strict fresh validation.
+fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) {
+	if entry.kind != "agent" {
+		return;
+	}
+	// Only adapt configs that were valid under the historical pre-0138 schema;
+	// unknown/malformed keys stay untouched so strict validation still rejects them.
+	if aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone()).is_err()
+	{
+		return;
+	}
+	let Some(config) = entry.config.as_object_mut() else {
+		return;
+	};
+	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
+		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
+	{
+		for retired in ["metadata_bytes", "schema_bytes", "skill_bytes"] {
+			exposure.remove(retired);
+		}
+	}
+	if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
+		bindings.retain(|binding| {
+			!(binding
+				.pointer("/target/registry_deployment")
+				.and_then(Value::as_str)
+				== Some(repository)
+				&& binding.pointer("/target/id").and_then(Value::as_str)
+					== Some("aidash.capability_unload")
+				&& binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0"))
+		});
+		for binding in bindings.iter_mut() {
+			if binding
+				.pointer("/target/registry_deployment")
+				.and_then(Value::as_str)
+				== Some(repository)
+				&& matches!(
+					binding.pointer("/target/id").and_then(Value::as_str),
+					Some("aidash.capability_describe" | "aidash.capability_load")
+				) && binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0")
+				&& let Some(target) = binding.get_mut("target").and_then(Value::as_object_mut)
+			{
+				target.insert("version".into(), Value::String("1.1.0".into()));
+			}
+		}
+	}
+}
+
 pub(super) async fn resolve_with(
 	scope: &mut dyn DefinitionScope,
 	validation: &DefinitionValidation,
@@ -320,6 +372,7 @@ pub(super) async fn resolve_with(
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
 	let package = manifest(source)?;
 	let mut entry = package.entity;
+	adapt_historical_package_entry(&mut entry, &source.repository);
 	// Whoever installs picks which of their Tenant Secrets fills each one the
 	// package declares; the installed copy names those (ADR 0051).
 	if config.get("secret").is_some() || config.pointer("/transport/secret").is_some() {
@@ -593,7 +646,7 @@ pub async fn private_context(scope: &mut dyn DefinitionScope, entry: &Entry) -> 
 	if entry.kind != "agent" {
 		return Ok(());
 	}
-	let config: AgentConfig = serde_json::from_value(entry.config.clone())?;
+	let config: AgentConfig = AgentConfig::from_stored(entry.config.clone())?;
 	for binding in config.bindings.iter().filter(|b| {
 		matches!(
 			b.kind,

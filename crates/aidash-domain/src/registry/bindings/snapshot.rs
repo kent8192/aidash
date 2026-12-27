@@ -52,21 +52,14 @@ impl BindingSnapshot {
 				canonical_exposure_entry(node, operation, "1.0.0")
 					.is_some_and(|canonical| pin.definition == canonical)
 			};
-			let expected_origin = if config
-				.bindings
-				.iter()
-				.any(|b| b.kind == BindingKind::Tool && b.target == pin.identity)
-			{
-				BindingOrigin::Explicit
-			} else {
-				BindingOrigin::Required
-			};
 			// A delegated Agent retains metadata, without root dispatch bindings.
+			// Even when a pre-0138 Agent explicitly configured an exposure tool,
+			// `normalize_mode` gave `Required` precedence over `Explicit`.
 			exact
 				&& (agent.identity != self.agent
 					|| self.bindings.iter().any(|b| {
 						b.identity == pin.identity
-							&& b.origin == expected_origin
+							&& b.origin == BindingOrigin::Required
 							&& b.excluded_reason.is_none()
 							&& b.definition == pin.definition
 							&& b.digest == pin.digest

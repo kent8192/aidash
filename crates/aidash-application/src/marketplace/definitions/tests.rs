@@ -972,3 +972,238 @@ async fn local_accepts_marketplace_agent_rewritten_by_migration_0138_and_rejects
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 }
+
+#[tokio::test]
+async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_agents() {
+	use aidash_domain::marketplace::Version;
+	use aidash_domain::registry::Package;
+	use sha2::{Digest, Sha256};
+
+	// 1. Reading an immutable pre-0138 Marketplace revision carrying retired budget
+	// keys via `private_context` succeeds, while bogus unknown keys still fail.
+	let pre_0138_revision_entry = entry(
+		"mkt-pre-0138",
+		"agent",
+		json!({
+			"model": r("model"),
+			"instructions": "Original frozen instructions",
+			"exposure": {
+				"version": "deferred@1",
+				"metadata_bytes": 4096,
+				"schema_bytes": 16384,
+				"skill_bytes": 32768
+			},
+			"remove_default": [],
+		}),
+	);
+	private_context(&mut Fixture::default(), &pre_0138_revision_entry)
+		.await
+		.unwrap();
+
+	let mut bogus = pre_0138_revision_entry.clone();
+	bogus.config["exposure"]["unknown_key"] = json!(1);
+	assert!(
+		private_context(&mut Fixture::default(), &bogus)
+			.await
+			.is_err()
+	);
+
+	// 2. Installing or configuring an existing digest-verified pre-0138 frozen
+	// Marketplace Agent package (carrying retired budget keys and explicit
+	// capability_unload@1.0.0) across deployments preserves signed manifest
+	// bytes/digest and adapts only the receiving projection.
+	let publisher = "aidash://publisher";
+	let mut frozen_cross = pre_0138_revision_entry.clone();
+	frozen_cross.config["bindings"] = json!([{
+		"kind": "tool",
+		"target": {"registry_deployment": publisher, "id": "aidash.capability_unload", "version": "1.0.0"},
+		"narrow": {}
+	}]);
+	let manifest_source = serde_json::to_string(&Package {
+		entity: frozen_cross,
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	let digest = format!("sha256:{:x}", Sha256::digest(manifest_source.as_bytes()));
+	let model_entry = entry(
+		"model",
+		"model",
+		json!({
+			"provider": "openai_compatible",
+			"model_id": "fixture-model",
+			"endpoint": "https://model.example/v1",
+			"context_window": 128000,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}),
+	);
+	let source = Version {
+		key: "pre-0138-agent-package".into(),
+		repository: publisher.into(),
+		owner_tenant: "publisher".into(),
+		package_id: "pre-0138-agent".into(),
+		version: "1.0.0".into(),
+		kind: "agent".into(),
+		publisher: "fixture".into(),
+		source: r("mkt-pre-0138"),
+		digest: digest.clone(),
+		manifest_source,
+		dependencies: vec![aidash_domain::marketplace::Dependency {
+			reference: r("model"),
+			kind: "model".into(),
+			digest: content(&model_entry),
+			package: None,
+		}],
+		lineage: BTreeSet::new(),
+	};
+	let seed_builtins = |node: &str, model: Entry| {
+		let mut entries = BTreeMap::from([("model".into(), model)]);
+		for builtin in crate::test_support::builtin_entries(node) {
+			if !matches!(
+				builtin.id.as_str(),
+				"aidash.capability_describe" | "aidash.capability_load"
+			) || builtin.version == "1.1.0"
+			{
+				entries.entry(builtin.id.clone()).or_insert(builtin);
+			}
+		}
+		for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+			let mut tool = entry(
+				&format!("aidash.{op}"),
+				"tool",
+				json!(aidash_domain::tool::providers::core_descriptor(node, op).unwrap()),
+			);
+			tool.version =
+				aidash_domain::registry::bindings::QualifiedRef::builtin(node, op).version;
+			entries.entry(tool.id.clone()).or_insert(tool);
+		}
+		entries
+	};
+	let validation = crate::marketplace::installations::tests::validation();
+	let mut scope = Fixture {
+		entries: seed_builtins("aidash://receiver", model_entry.clone()),
+		..Fixture::default()
+	};
+	let (resolved_entry, deps, _bindings) = resolve_with(
+		&mut scope,
+		&validation,
+		&source,
+		&json!({"instructions": "Configured in another tenant"}),
+		Resolution::Submitted(&[]),
+		&BTreeMap::new(),
+		"aidash://receiver",
+	)
+	.await
+	.unwrap();
+	// Original manifest digest stays intact and receiving projection is clean post-0138.
+	assert_eq!(source.digest, digest);
+	assert_eq!(
+		resolved_entry.config["instructions"],
+		"Configured in another tenant"
+	);
+	assert_eq!(
+		resolved_entry.config["exposure"],
+		json!({"version": "deferred@1"})
+	);
+	assert!(
+		resolved_entry.config["bindings"]
+			.as_array()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(deps.contains(&r("model")));
+
+	// 3. Same-deployment frozen pre-0138 package with explicit 1.0.0 describe/load
+	// pins re-pins them to 1.1.0 against the receiving tenant's seeded built-ins.
+	let local_node = "aidash://local";
+	let mut frozen_local = pre_0138_revision_entry;
+	frozen_local.config["bindings"] = json!([
+		{
+			"kind": "tool",
+			"target": {"registry_deployment": local_node, "id": "aidash.capability_unload", "version": "1.0.0"},
+			"narrow": {}
+		},
+		{
+			"kind": "tool",
+			"target": {"registry_deployment": local_node, "id": "aidash.capability_describe", "version": "1.0.0"},
+			"narrow": {}
+		},
+		{
+			"kind": "tool",
+			"target": {"registry_deployment": local_node, "id": "aidash.capability_load", "version": "1.0.0"},
+			"narrow": {}
+		}
+	]);
+	let local_manifest = serde_json::to_string(&Package {
+		entity: frozen_local,
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	let local_source = Version {
+		key: "pre-0138-local-package".into(),
+		repository: local_node.into(),
+		owner_tenant: "publisher".into(),
+		package_id: "pre-0138-local".into(),
+		version: "1.0.0".into(),
+		kind: "agent".into(),
+		publisher: "fixture".into(),
+		source: r("mkt-pre-0138"),
+		digest: format!("sha256:{:x}", Sha256::digest(local_manifest.as_bytes())),
+		manifest_source: local_manifest,
+		dependencies: vec![aidash_domain::marketplace::Dependency {
+			reference: r("model"),
+			kind: "model".into(),
+			digest: content(&model_entry),
+			package: None,
+		}],
+		lineage: BTreeSet::new(),
+	};
+	let mut local_scope = Fixture {
+		entries: seed_builtins(local_node, model_entry),
+		..Fixture::default()
+	};
+	let (resolved_local, _, _) = resolve_with(
+		&mut local_scope,
+		&validation,
+		&local_source,
+		&json!({}),
+		Resolution::Submitted(&[]),
+		&BTreeMap::new(),
+		local_node,
+	)
+	.await
+	.unwrap();
+	let resolved_bindings = resolved_local.config["bindings"].as_array().unwrap();
+	assert_eq!(resolved_bindings.len(), 2);
+	assert!(resolved_bindings.iter().all(|b| {
+		matches!(
+			b["target"]["id"].as_str(),
+			Some("aidash.capability_describe" | "aidash.capability_load")
+		) && b["target"]["version"] == "1.1.0"
+	}));
+
+	// Caller-supplied retired budget keys in `config` must still be strictly rejected.
+	let mut caller_scope = Fixture {
+		entries: BTreeMap::from([("model".into(), entry("model", "model", json!({})))]),
+		..Fixture::default()
+	};
+	let err = resolve_with(
+		&mut caller_scope,
+		&validation,
+		&source,
+		&json!({"exposure": {"version": "deferred@1", "schema_bytes": 4096}}),
+		Resolution::Submitted(&[]),
+		&BTreeMap::new(),
+		"aidash://receiver",
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(err, Error::Invalid(_)), "{err}");
+}
