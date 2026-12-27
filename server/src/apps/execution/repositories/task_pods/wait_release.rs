@@ -416,7 +416,7 @@ enum SpaceFit {
 /// freed is gone: Layers that are being saved or released give theirs back
 /// when their volume goes, so a second holder is not stowed for the same
 /// room.
-async fn space_fit(
+async fn can_fit_in_space(
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
@@ -715,7 +715,7 @@ async fn release_for_request(
 			match sweep::attempt(
 				"capacity_check",
 				space,
-				space_fit(store, tenant, space, waiting_task, settings),
+				can_fit_in_space(store, tenant, space, waiting_task, settings),
 			)
 			.await
 			{

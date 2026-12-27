@@ -177,7 +177,7 @@ impl Request<'_> {
 			Some(reason)
 		} else {
 			if matches!(
-				space_fit(store, self.tenant, self.space, self.task, &settings).await?,
+				can_fit_in_space(store, self.tenant, self.space, self.task, &settings).await?,
 				SpaceFit::Fits
 			) {
 				return Ok(());
