@@ -177,6 +177,11 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                   {t("kanbanTainted")}
                 </p>
               )}
+              {card.same_family_judge && (
+                <p className="w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                  {t("kanbanSameFamilyJudge")}
+                </p>
+              )}
               {column === "ended" && card.ending && (
                 <span className="w-fit rounded border border-border px-2 py-0.5 text-xs">
                   {t(`kanban_${card.ending}`)}

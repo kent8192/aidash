@@ -580,6 +580,8 @@ pub struct QueueItemRecord {
 	pub awaiting_correction: bool,
 	#[serde(default)]
 	pub judgment_hold: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	pub attempts: u32,
 	/// How many times the item went back to Pending because its Task waited out
 	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
@@ -860,6 +862,7 @@ impl WorkQueueState {
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
 					judgment_hold: false,
+					judgment_hold_cause: None,
 					attempts: 0,
 					capacity_returns: 0,
 					child_task_id: None,

@@ -117,6 +117,7 @@ async fn interruption_store(
 	let keyless = aidash_application::provider_access::KeylessAccess::default();
 	crate::store::Store {
 		cells: Default::default(),
+		image_hold_recovery: Default::default(),
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),

@@ -281,6 +281,8 @@ struct State {
 	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	goal_judge_config: Mutex<aidash_application::ports::execution::TenantGoalJudgeConfig>,
+	working_model_override: Mutex<Option<Value>>,
 	// Fail the next Home verdict write before it records anything.
 	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
@@ -418,9 +420,15 @@ impl Backend {
 		} else {
 			("agent", 128_000, 4096)
 		};
-		let mut config = json!({
-			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
-		});
+		let mut config = if id == "model"
+			&& let Some(override_cfg) = self.0.working_model_override.lock().unwrap().clone()
+		{
+			override_cfg
+		} else {
+			json!({
+				"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"provider_max_output_tokens":output,"modalities":["text"],"cost":{}
+			})
+		};
 		if id == "model"
 			&& let Some(threshold) = &self.0.compaction_threshold
 		{
@@ -2074,6 +2082,12 @@ impl ExecutionEnvironment for Backend {
 			prompt_cache_ttl: self.0.prompt_cache_ttl,
 		})
 	}
+	async fn goal_judge_config(
+		&self,
+		_run: &Run,
+	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
+		Ok(self.0.goal_judge_config.lock().unwrap().clone())
+	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
@@ -2630,6 +2644,8 @@ fn fixture() -> Fixture {
 		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
+		goal_judge_config: Mutex::new(Default::default()),
+		working_model_override: Mutex::new(None),
 		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],

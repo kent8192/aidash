@@ -223,12 +223,13 @@ fn record_holds_survive_absent_execution_and_terminal_status_wins() {
 	item.awaiting_correction = false;
 	assert_eq!(activity(&q, &item, None), Runnable);
 	item.judgment_hold = true;
+	item.judgment_hold_cause = Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily);
 	assert_eq!(
 		activity(&q, &item, None),
 		Suspended(Wait::JudgmentHold {
-			cause: None,
+			cause: Some(crate::goal::machine::HoldCause::NoDistinctJudgeFamily),
 			judge_until: None,
-			generation: 0
+			generation: 0,
 		})
 	);
 	use QueueItemStatus::*;

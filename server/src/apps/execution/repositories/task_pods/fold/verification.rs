@@ -266,12 +266,51 @@ async fn judge(
 				&agent,
 			)
 			.await?;
-			let model = match goal_judge::read(&mut **access.tx, tenant).await? {
-				Some(model) => model,
-				None => agent.required_model()?.clone(),
+			let policy = goal_judge::read_policy(&mut **access.tx, tenant).await?;
+			let mut candidates = Vec::with_capacity(policy.models.len());
+			for reference in &policy.models {
+				match crate::authorization::catalog::entry(access, reference, "model.infer").await {
+					Ok(entry) => candidates.push(aidash_domain::goal::JudgeCandidateModel {
+						reference: reference.clone(),
+						config: ModelConfig::from_stored(entry.config)?,
+					}),
+					Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {}
+					Err(error) => return Err(error),
+				}
+			}
+			let working_ref = agent.required_model()?.clone();
+			let working_fallback =
+				match crate::authorization::catalog::entry(access, &working_ref, "model.infer")
+					.await
+				{
+					Ok(entry) => Some(aidash_domain::goal::JudgeCandidateModel {
+						reference: working_ref,
+						config: ModelConfig::from_stored(entry.config)?,
+					}),
+					Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => None,
+					Err(error) => return Err(error),
+				};
+			let working_families = [working_fallback
+				.as_ref()
+				.and_then(|c| c.config.model_family())];
+			let (model, config) = match aidash_domain::goal::select_goal_judge(
+				&working_families,
+				&candidates,
+				working_fallback.as_ref(),
+				policy.require_distinct_judge_family,
+			) {
+				Some(aidash_domain::goal::JudgeSelection::Selected {
+					reference, config, ..
+				}) => (reference, config),
+				Some(aidash_domain::goal::JudgeSelection::Hold { reason }) => {
+					return Err(Error::Conflict(reason.into()));
+				}
+				None => {
+					return Err(Error::Conflict(
+						"No authorized Goal judge model available for Fold Verification".into(),
+					));
+				}
 			};
-			let entry = crate::authorization::catalog::entry(access, &model, "model.infer").await?;
-			let config = ModelConfig::from_stored(entry.config)?;
 			let request = ModelRequest {
 				instructions: PROMPT.into(),
 				context: ModelContext::native_data(&data),

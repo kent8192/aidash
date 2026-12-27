@@ -666,6 +666,7 @@ export function EntityForm({
             if (thresholdError) throw new Error(thresholdError);
             const modelConfigInput: {
               model_id: string;
+              model_family?: string;
               endpoint: string;
               reasoning_effort: string | null;
               context_window: number;
@@ -676,6 +677,9 @@ export function EntityForm({
               cost: unknown;
             } = {
               model_id: s("model_id"),
+              ...(modelSource === "keyless" && s("model_family")
+                ? { model_family: s("model_family") }
+                : {}),
               endpoint: s("endpoint"),
               reasoning_effort: s("reasoning_effort") || null,
               context_window: windowCheck.value,
@@ -1060,6 +1064,10 @@ export function EntityForm({
                       onChange={(event) => setModelName(event.target.value)}
                     />
                   </Field>
+                  <Field label={t("modelFamily")}>
+                    <Input name="model_family" placeholder="qwen" />
+                  </Field>
+                  <Hint>{t("modelFamilyHelp")}</Hint>
                   <div className={pairClass}>
                     <Field label={t("contextWindow")}>
                       <Input

@@ -55073,6 +55073,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -55081,6 +55085,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],
@@ -88379,6 +88384,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -88387,6 +88396,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],
@@ -88676,6 +88686,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -88684,6 +88698,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],
@@ -88724,6 +88739,14 @@
           "GoalJudgeModel": {
             "additionalProperties": false,
             "properties": {
+              "goal_judge_models": {
+                "default": [],
+                "description": "Ordered Goal judge models (up to 3), checked in order for a distinct Model Family (ADR 0270).",
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              },
               "model": {
                 "anyOf": [
                   {
@@ -88732,10 +88755,20 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "Backward-compatible first Goal judge model (`goal_judge_models.first()`)."
+              },
+              "require_distinct_judge_family": {
+                "default": false,
+                "description": "When true, hold Goal judgment instead of falling back to a same-family judge (ADR 0270).",
+                "type": "boolean"
               }
             },
-            "required": ["model"],
+            "required": [
+              "model",
+              "goal_judge_models",
+              "require_distinct_judge_family"
+            ],
             "type": "object"
           }
         },
@@ -88773,6 +88806,14 @@
           "GoalJudgeModel": {
             "additionalProperties": false,
             "properties": {
+              "goal_judge_models": {
+                "default": [],
+                "description": "Ordered Goal judge models (up to 3), checked in order for a distinct Model Family (ADR 0270).",
+                "items": {
+                  "$ref": "#/components/schemas/EntityRef"
+                },
+                "type": "array"
+              },
               "model": {
                 "anyOf": [
                   {
@@ -88781,10 +88822,20 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "Backward-compatible first Goal judge model (`goal_judge_models.first()`)."
+              },
+              "require_distinct_judge_family": {
+                "default": false,
+                "description": "When true, hold Goal judgment instead of falling back to a same-family judge (ADR 0270).",
+                "type": "boolean"
               }
             },
-            "required": ["model"],
+            "required": [
+              "model",
+              "goal_judge_models",
+              "require_distinct_judge_family"
+            ],
             "type": "object"
           }
         },
@@ -91204,6 +91255,10 @@
               },
               "requester": {
                 "type": "string"
+              },
+              "same_family_judge": {
+                "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
+                "type": ["boolean", "null"]
               },
               "tasks_by_status": {
                 "additionalProperties": {
@@ -94159,6 +94214,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -94167,6 +94226,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],
@@ -96527,6 +96587,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -96535,6 +96599,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],
@@ -99118,6 +99183,10 @@
               },
               "requester": {
                 "type": "string"
+              },
+              "same_family_judge": {
+                "description": "Whether the Root Task's latest/adopted Goal verdict fell back to a\njudge from the same Model Family (ADR 0270). `None` when no Goal\nverdict exists.",
+                "type": ["boolean", "null"]
               },
               "tasks_by_status": {
                 "additionalProperties": {
@@ -103251,6 +103320,10 @@
               "run_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "same_family_judge": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -103259,6 +103332,7 @@
               "goal",
               "judgment",
               "model",
+              "same_family_judge",
               "cost_nanocredits",
               "judged_at"
             ],

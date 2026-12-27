@@ -963,6 +963,7 @@ pub(super) async fn place(
 		.is_empty(),
 		None => false,
 	};
+	let same_family_judge = root_same_family_judge(&mut **access.tx, &root).await?;
 	let card = Card {
 		thread_id: row.id,
 		number: row.card_number,
@@ -993,6 +994,7 @@ pub(super) async fn place(
 		budget_limit_nanocredits: None,
 		your_turn_reason: (column == Column::YourTurn)
 			.then(|| waits.reason.unwrap_or(YourTurnReason::Intervention)),
+		same_family_judge,
 	};
 	Ok(Some(Placed {
 		card,
@@ -1003,6 +1005,32 @@ pub(super) async fn place(
 		waits,
 		sources,
 	}))
+}
+
+/// Whether the Root Task's latest/adopted Goal verdict used a same-family
+/// judge fallback (ADR 0270). `None` when no Goal verdict exists.
+async fn root_same_family_judge(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root: &Task,
+) -> Result<Option<bool>> {
+	if root.status.is_terminal()
+		&& let Some(settlement) =
+			crate::apps::execution::repositories::settlement::latest_for_task_in(tx, root.id)
+				.await?
+	{
+		return Ok(settlement
+			.outcome()
+			.verdict_ref()
+			.map(|verdict| verdict.same_family_judge()));
+	}
+	let Some(goal) = root.goal.as_deref() else {
+		return Ok(None);
+	};
+	let verdicts = super::goals::detail(tx, root).await?.verdicts;
+	Ok(verdicts
+		.into_iter()
+		.rfind(|verdict| verdict.goal == goal)
+		.map(|verdict| verdict.same_family_judge))
 }
 
 /// A Card's last write, whether it waits on a person, its Root's failure time
