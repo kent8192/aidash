@@ -1142,7 +1142,7 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 
 	// A fresh owner reconciles the retained paid handoff and sibling request
 	// without dispatching a second provider call or double-charging spend.
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	tokio::time::timeout(
 		Duration::from_secs(10),
 		rooted(async |outside| {
@@ -1452,7 +1452,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	assert!(!sibling.applied && !sibling.failed);
 
 	// A fresh owner settles both the SettleRequest and the sibling Judge request.
-	let restarted = judge_test_federation(fed.store.clone());
+	let restarted = Federation::fixture(fed.store.clone());
 	tokio::time::timeout(
 		Duration::from_secs(10),
 		rooted(async |outside| {
