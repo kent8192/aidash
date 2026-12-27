@@ -976,7 +976,7 @@ impl PodFault {
 				"copy_would_disclose",
 				agent_code!("copy_would_disclose"),
 				statement!(
-					"Someone who can read the Scratch Space cannot read this file, so it was not copied. Reading the file in place makes no copy."
+					"The attachment was not copied because some Scratch Space readers may lack access to it. In a Thread read, kind=attachment and representation=metadata select only the metadata for the given id."
 				),
 				FailsAgain,
 			),
@@ -1879,9 +1879,9 @@ pub fn covers(name: &str) -> bool {
 	) || crate::browser::is_browser_tool(name)
 }
 
-/// The host operations that are a way forward from the result code `code`. A result offers
-/// the ones the Run has in `available`, so no statement names a tool the Run may not have.
-pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
+/// The host operations that are a way forward from `code`. The two copy operations share
+/// a refusal code but need different readers. Only tools the Run has appear in `available`.
+pub fn ways(code: AgentCode, source: Option<BuiltinTool>) -> &'static [BuiltinTool] {
 	match code.as_str() {
 		"command_not_found" | "not_background" | "process_unavailable" => {
 			&[BuiltinTool::ProcessList]
@@ -1889,7 +1889,10 @@ pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
 		"command_conflict" => &[BuiltinTool::ShellPoll],
 		"retired_tool" => &[BuiltinTool::Shell, BuiltinTool::ApplyPatch],
 		"scratch_disk_full" | "python_unavailable" => &[BuiltinTool::Shell],
-		"copy_would_disclose" => &[BuiltinTool::FileRead],
+		"copy_would_disclose" if source == Some(BuiltinTool::AttachmentCopy) => {
+			&[BuiltinTool::ThreadRead]
+		}
+		"copy_would_disclose" if source == Some(BuiltinTool::DriveCopy) => &[BuiltinTool::FileRead],
 		_ => &[],
 	}
 }

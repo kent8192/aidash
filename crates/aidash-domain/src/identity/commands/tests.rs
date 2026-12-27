@@ -49,6 +49,20 @@ fn delegation_requires_an_explicit_string_key(#[case] data: Value) {
 	);
 }
 #[rstest]
+fn identical_goal_text_at_a_new_revision_has_a_distinct_command_identity() {
+	let mut data = json!({
+		"key": "verdict", "run_id": Uuid::from_u128(1),
+		"verdict": {"response_epoch": 2, "goal": "Review the report"},
+		"goal_revision": 1
+	});
+	let first = prepare("goal_verdict", &data).unwrap();
+	data["verdict"]["judged_at"] = json!("later");
+	assert_eq!(prepare("goal_verdict", &data).unwrap().digest, first.digest);
+	data["goal_revision"] = json!(3);
+	assert_ne!(prepare("goal_verdict", &data).unwrap().digest, first.digest);
+}
+
+#[rstest]
 fn metadata_digest_retains_the_original_serialized_input() {
 	let metadata = prepare("message", &json!({"key":"id","content":"saved"})).unwrap();
 	assert_eq!(

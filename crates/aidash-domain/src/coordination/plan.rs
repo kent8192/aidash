@@ -50,13 +50,13 @@ impl Explain for PlanRefusal {
 		match self {
 			Self::TaskStillActive { words } => quoting(
 				agent_code!("plan_task_still_active"),
-				statement!("The Task quoted here is still active in the committed plan."),
+				statement!("A Task in the committed plan is still active."),
 				MaySucceed,
 				words,
 			),
 			Self::ObservationOwed { words } => quoting(
 				agent_code!("plan_task_owes_observation"),
-				statement!("The Task quoted here still needs its declared Duty observation."),
+				statement!("A planned Task still needs its declared Duty observation."),
 				MaySucceed,
 				words,
 			),
@@ -252,12 +252,12 @@ mod tests {
 	#[case::task_still_active(
 		PlanRefusal::TaskStillActive { words: "w".into() },
 		"plan_task_still_active",
-		"The Task quoted here is still active in the committed plan."
+		"A Task in the committed plan is still active."
 	)]
 	#[case::observation_owed(
 		PlanRefusal::ObservationOwed { words: "w".into() },
 		"plan_task_owes_observation",
-		"The Task quoted here still needs its declared Duty observation."
+		"A planned Task still needs its declared Duty observation."
 	)]
 	#[case::unresolved_taint(
 		PlanRefusal::UnresolvedTaint { count: 1 },

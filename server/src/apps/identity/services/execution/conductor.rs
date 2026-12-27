@@ -259,7 +259,7 @@ fn after_commit(result: Result<Value>, committed: bool) -> Result<Value> {
 		return result;
 	}
 	aidash_application::tools::after_kept_step(
-		result.map_err(crate::apps::execution::repositories::tools::kept_step_error),
+		result.map_err(crate::apps::execution::repositories::tools::operation_error),
 		|words| aidash_domain::coordination::Refusal::FollowUpRefused { words },
 	)
 	.map_err(Into::into)
@@ -558,7 +558,23 @@ async fn check(
 				let mut needs_image = readers.contains(id.as_str());
 				let mut selection = None;
 				if let Some(model_ref) = actual_model {
-					match catalog::resolve(access, &model_ref, "model", "registry.read").await {
+					// A pinned Model is a dependency of the named Agent. A
+					// caller-selected Model still requires the caller's own approval.
+					let consumer = entry
+						.as_ref()
+						.filter(|_| pinned.is_some())
+						.map(EntityRef::from);
+					let resolved: Result<_> =
+						aidash_application::authorization::catalog::resolve_for(
+							&mut crate::bootstrap::catalog_scope(access),
+							&model_ref,
+							"model",
+							"registry.read",
+							consumer.as_slice(),
+						)
+						.await
+						.map_err(Into::into);
+					match resolved {
 						Ok(entry) if pinned.is_none() => {
 							let reference = EntityRef::from(&entry);
 							*model = Some(format_reference(&reference));
@@ -1009,7 +1025,9 @@ impl WorkerAuthority {
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-	) -> Result<()> {
+		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
+		+ Send,
+	) -> Result<aidash_domain::deliverable::Completion> {
 		let mut slot = self.access.write().await;
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
@@ -1063,9 +1081,20 @@ impl WorkerAuthority {
 			result.map(|_| ())
 		})
 		.await?;
-		// Make the receiver's result durable before the Home callback. A
-		// retry uses the same completion key and returns the existing row.
-		slot.release().await?;
+		// The Run already holds the durable answer, key and frozen settlement.
+		// Detach the staged Card transaction before awaiting the Home so even
+		// cancellation cannot leave a result for the step finisher to commit.
+		// Only a successful Home receipt authorizes the private publication.
+		let staged = slot.take().await.ok_or(Error::TransactionPending)?;
+		let result = match deliver.await {
+			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
+				// The Home committed. Never treat a local commit failure as a
+				// refusal that permits the harness to discard this answer.
+				tracing::warn!(%error, run = %run.id, "retrying receiving Card after Home acceptance");
+				Error::TransactionPending
+			}),
+			Err(error) => staged.finish(Err(error)).await,
+		};
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?
@@ -1073,7 +1102,7 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?;
 		slot.install(fresh);
-		Ok(())
+		result
 	}
 
 	pub(crate) async fn handoff_answer(

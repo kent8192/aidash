@@ -335,6 +335,11 @@ async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8>
 	bytes
 }
 
+pub(super) async fn verify_volume_release(c: &CoreFixture, task_id: Uuid) {
+	let cluster = load_cluster_profile();
+	verify_released_layer_and_read_blob(c, &cluster.runner, task_id).await;
+}
+
 async fn verify_released_layer_and_read_blob(
 	c: &CoreFixture,
 	runner: &aidash_server::capabilities::RunnerProfile,
