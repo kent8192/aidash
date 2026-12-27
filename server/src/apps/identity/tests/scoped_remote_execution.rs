@@ -3768,20 +3768,36 @@ async fn review_receiver_only_executor_activates_required_home(
 		)
 		.await
 		.unwrap();
-	let grant = Uuid::new_v4();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}})).await;
+	// Preparation locks the open Task and the Home index. Replaying it also
+	// has to read the existing grant while both locks are still held.
+	let path = format!("/api/tasks/{}/remote-grants", p.task);
+	let input = json!({
+		"id": p.grant,
+		"node_id": node_of(&p.b),
+		"agent": {"id":"research","version":"1.0.0"},
+		"ttl_seconds": 3600,
+		"semantic": {"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}
+	});
+	let (status, prepared) = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	assert_eq!(status, 200, "{prepared}");
+	assert_eq!(prepared["id"], p.grant.to_string());
+	assert_eq!(prepared["semantic"]["mode"], "required_home");
+	assert_eq!(
+		prepared["semantic"]["embedding"]["entry"],
+		input["semantic"]["embedding"]
+	);
+	assert!(prepared["semantic"]["index_revision"].as_i64().unwrap() > 0);
+	let (status, replay) = request(&p.aa, &p.token, "POST", &path, input).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay, prepared);
+
+	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
-		json!({}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	p.grant = grant;
 	p.admission = serde_json::from_value(body["admission_id"].clone()).unwrap();
+	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["admission_id"], p.admission.to_string());
+	assert_eq!(replay["run_id"], p.admission.to_string());
 	for _ in 0..10 {
 		if p.run().await.phase().as_str() == "COMPLETED" {
 			break;
@@ -13891,5 +13907,79 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	.await;
 	assert_eq!(status, 409, "{replay}");
 	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
+	p.close().await;
+}
+
+/// A rejected generation assignment must not invalidate an activated, unclaimed
+/// Remote Grant by committing a new Task Model before request validation.
+#[rstest::rstest]
+#[tokio::test]
+async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let before = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(before.status, aidash_domain::TaskStatus::Open);
+	assert!(before.owner.is_none());
+	assert!(before.task_model.is_none());
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{description}");
+
+	// The optional Task Model is valid, but the generation reason is not.
+	// Returning 400 must leave the Task and its existing binding unchanged.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({
+			"policy_id": "missing",
+			"reason": "",
+			"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+		}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("generation reason")
+	);
+
+	// A valid reason reaches the live binding guard before policy lookup.
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{}/assign", p.task),
+		json!({"policy_id":"missing", "reason":"Select a worker",
+			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+
+	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(
+		after.task_model, before.task_model,
+		"rejected assignment changed the Task Model"
+	);
+	assert_eq!(after.revision, before.revision);
+	assert_eq!(after.status, before.status);
+	let (status, description) = describe_from_receiver(&p).await;
+	assert_eq!(
+		status, 200,
+		"rejected assignment invalidated the grant: {description}"
+	);
+
+	for _ in 0..10 {
+		if p.run().await.phase().is_terminal() {
+			break;
+		}
+		p.step().await;
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	let terminal = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(terminal.status, aidash_domain::TaskStatus::Completed);
 	p.close().await;
 }

@@ -4812,9 +4812,12 @@ async fn agent_duty_delete_leaves_only_managed_webhooks_for_server_recovery(
 	let webhook = add_trigger(&c, id, json!({"kind":"webhook"})).await;
 	let trigger: Uuid = serde_json::from_value(webhook["id"].clone()).unwrap();
 
-	let pool = sqlx::PgPool::connect(&common::with_login(&c.url, "aidash_worker"))
-		.await
-		.unwrap();
+	let pool =
+		aidash_server::database::runtime::connect(&common::with_login(&c.url, "aidash_worker"), 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 	let mut worker = c.f.clone();
 	worker.store = aidash_server::store::Store::from_pool(pool, c.f.config.deployment.clone())
 		.await
