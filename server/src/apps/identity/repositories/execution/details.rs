@@ -43,7 +43,18 @@ impl Scope<'_> {
 		self.access
 	}
 }
+#[async_trait]
 impl RunDetailsRepository for Details<'_> {
+	async fn media_input_routes(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<Vec<Vec<String>>> {
+		self.federation
+			.run_media_input_routes(outside, run)
+			.await
+			.map_err(Into::into)
+	}
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
@@ -428,12 +439,6 @@ impl RunDetailsScope for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_domain::memory::Binding>> {
 		crate::semantic::repositories::bindings::load(&mut self.access_mut().tx, run)
-			.await
-			.map_err(Into::into)
-	}
-	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
-		self.federation
-			.run_media_input_routes(run)
 			.await
 			.map_err(Into::into)
 	}

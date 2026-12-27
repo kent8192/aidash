@@ -25,7 +25,6 @@ struct Trace {
 	observed: Value,
 	download: Value,
 	files: Vec<MountedFile>,
-	chunks: Vec<Vec<u8>>,
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
@@ -117,7 +116,6 @@ fn repository() -> Repository {
 		observed: json!({"status":"running","stdout":""}),
 		download: Value::Null,
 		files: vec![],
-		chunks: vec![],
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
@@ -194,7 +192,7 @@ impl OperationReconciliationRepository for Repository {
 			None => Ok(()),
 		}
 	}
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())

@@ -536,7 +536,11 @@ async fn tenant_office_preinstalls_are_subject_to_catalog_withdrawal(
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body[0]["enabled"], enabled);
 	}
-	d.federation.registry.seed_system().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		d.federation.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
 	let (status, catalog) = d
 		.as_person(
 			&alice,

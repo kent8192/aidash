@@ -13,7 +13,7 @@ import uuid
 from urllib.request import urlopen
 
 import tool_call_approvals
-from fixed_task_evaluation import (DEFAULT_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS, canonical_sha256, task_description,
+from fixed_task_evaluation import (DEFAULT_TOOLS, SKILL_ASSET_READ, canonical_sha256, task_description,
                                    task_tools, execution_schedule)
 from run_causes import run_explanation
 
@@ -244,13 +244,8 @@ def minimal_defaults(config):
     operations may call memory models, none of which the ledger reserves or the
     evaluator cancels.
     """
-    exposure = config.get("exposure")
-    deferred = isinstance(exposure, dict) and exposure.get("version") == "deferred@1"
-    defaults = [name for name in DEFAULT_TOOLS if not (deferred and name in SKILL_TOOLS)]
-    defaults += [SKILL_ASSET_READ] if deferred else []
-    support = (SKILL_ASSET_READ,) if deferred else SKILL_TOOLS
     skills = any(binding["kind"] == "skill" for binding in config["bindings"])
-    removed = [name for name in defaults if not (skills and name in support)]
+    removed = [name for name in DEFAULT_TOOLS if not (skills and name == SKILL_ASSET_READ)]
     return removed
 
 

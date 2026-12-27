@@ -4,22 +4,23 @@ use aidash_domain::generation::{intent::Intent, requests::Request};
 use uuid::Uuid;
 
 pub async fn deliver_cancel(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ForeignGenerationMaintenance,
 	id: Uuid,
 	target: &str,
 ) -> Result<()> {
-	let visibility = repository.begin_visibility().await?;
-	let reserved = repository.reserve_retry(id).await?;
+	let visibility = repository.begin_visibility(outside).await?;
+	let reserved = repository.reserve_retry(outside, id).await?;
 	drop(visibility);
 	if reserved == 0 {
 		return Ok(());
 	}
-	if !repository.send_cancel(target, id).await? {
+	if !repository.send_cancel(outside, target, id).await? {
 		return Err(Error::Conflict(
 			"remote generation cancellation was not acknowledged".into(),
 		));
 	}
-	repository.mark_delivered(id).await
+	repository.mark_delivered(outside, id).await
 }
 
 pub async fn terminate(
@@ -63,7 +64,7 @@ pub async fn cancel_at(
 	source: &str,
 	id: Uuid,
 ) -> Result<bool> {
-	if let Some(job) = repository.cancel_job(source, id).await? {
+	if let Some(job) = repository.cancel_job(outside, source, id).await? {
 		terminate(outside, repository, &job, "STOPPED").await?;
 	}
 	Ok(true)
@@ -73,22 +74,22 @@ pub async fn reconcile(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn ForeignGenerationMaintenance,
 ) -> Result<()> {
-	let visibility = repository.begin_visibility().await?;
-	let pending = repository.pending().await?;
+	let visibility = repository.begin_visibility(outside).await?;
+	let pending = repository.pending(outside).await?;
 	drop(visibility);
 	for (id, binding) in pending {
 		let intent: Intent = serde_json::from_value(binding)?;
-		if let Err(error) = deliver_cancel(repository, id, &intent.target_node).await {
+		if let Err(error) = deliver_cancel(outside, repository, id, &intent.target_node).await {
 			repository.warn_cancel(id, &error, true);
 		}
 	}
 	// Start a new Visibility Epoch for the local job scan.
-	let _visibility = repository.begin_visibility().await?;
-	for job in repository.jobs().await? {
+	let _visibility = repository.begin_visibility(outside).await?;
+	for job in repository.jobs(outside).await? {
 		let status = if job.expires_at <= repository.now() {
 			"EXPIRED"
 		} else if let Some(id) = job.admission_id {
-			match repository.run_phase(id).await?.as_str() {
+			match repository.run_phase(outside, id).await?.as_str() {
 				"COMPLETED" => "COMPLETED",
 				"CANCELLED" => "STOPPED",
 				_ => "FAILED",

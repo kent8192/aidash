@@ -30,26 +30,17 @@ pub(super) fn recipient_run(
 }
 
 pub(super) async fn turn(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	outside: Option<&mut aidash_application::OutsideTx>,
 	scope: &TenancyScope,
 	card: Uuid,
 ) -> Result<()> {
-	match outside {
-		Some(outside) => {
-			store
-				.pool
-				.scoped_with(outside, scope, async |tx| {
-					turn_in(store, tx, scope, card).await
-				})
-				.await
-		}
-		None => {
-			let mut tx = store.pool.begin(scope).await?;
-			turn_in(store, &mut tx, scope, card).await?;
-			tx.commit().await
-		}
-	}
+	store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			turn_in(store, tx, scope, card).await
+		})
+		.await
 }
 
 async fn turn_in(
@@ -84,6 +75,61 @@ async fn turn_in(
 		)
 		.await?
 		.unwrap_or(false);
+	if open && store.journal_outer_edges_enabled() {
+		// Read candidate rows without locking `card_intervention_requests` so
+		// `sync_card_interventions_in_tx` acquires `TaskExecutions` (1720) and
+		// `SubnodeJournalEvents` (1790) strictly before `CardInterventionRequests` (1820).
+		let candidate_rows = native::query(
+			&Query::select()
+				.columns(["run_id", "intervention_id", "generation", "change_kind"].map(Alias::new))
+				.from(REQUESTS)
+				.and_where(Expr::col("card_id").eq(Expr::value(card)))
+				.and_where(Expr::col("obsolete").eq(false))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **tx)
+		.await?;
+		if !candidate_rows.is_empty() {
+			let run_ids: Vec<Uuid> = candidate_rows
+				.iter()
+				.map(|row| row.try_get::<Uuid>("run_id"))
+				.collect::<std::result::Result<_, _>>()?;
+			let open_summaries = interventions::summaries(&mut **tx, &run_ids).await?;
+			let mut transitions = Vec::with_capacity(candidate_rows.len());
+			for row in candidate_rows {
+				let run_id: Uuid = row.try_get("run_id")?;
+				let intervention_id: Uuid = row.try_get("intervention_id")?;
+				let generation: i64 = row.try_get("generation")?;
+				let change_kind: String = row.try_get("change_kind")?;
+				let kind = open_summaries
+					.get(&run_id)
+					.filter(|s| s.intervention_id == intervention_id)
+					.map(|s| s.kind);
+				let reason = match kind {
+					Some(k) => format!("Intervention {intervention_id} ({k:?})"),
+					None => format!("Intervention {intervention_id} ({change_kind})"),
+				};
+				transitions.push(
+					crate::authorization::execution::conductor::work_queues::CardInterventionTransition {
+						run_id,
+						intervention_id,
+						generation,
+						kind,
+						change_kind,
+						reason,
+					},
+				);
+			}
+			transitions.sort_by_key(|tr| (tr.run_id, tr.generation, tr.change_kind != "open"));
+			crate::authorization::execution::conductor::work_queues::sync_card_interventions_in_tx(
+				store,
+				&mut **tx,
+				card,
+				&transitions,
+			)
+			.await?;
+		}
+	}
 	let rows = crate::database::lock_order::query_all(
 		&mut **tx,
 		crate::database::lock_order::LockResource::CardInterventionRequests,

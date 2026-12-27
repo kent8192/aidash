@@ -66,14 +66,14 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 				if !access.allowed(row.id, "thread.read").await? {
 					continue;
 				}
-				if let Some(card) = card(access, row, Some(cutoff)).await?
-					&& card.column == column
+				if let Some(placed) = card(access, row, Some(cutoff)).await?
+					&& placed.card.column == column
 				{
 					if page.cards.len() == CARD_WINDOW {
 						page.next_cursor = page.cards.last().map(|card| card.number);
 						break 'scan;
 					}
-					page.cards.push(card);
+					page.cards.push(placed.into_tile(access).await?);
 				}
 			}
 			if !more {
@@ -230,12 +230,12 @@ pub(crate) async fn space_cards(
 				continue;
 			}
 			let duty = row.duty_id;
-			if let Some(card) = card(access, row, None).await? {
+			if let Some(placed) = card(access, row, None).await? {
 				if cards.len() == CARD_WINDOW {
 					let next = cards.last().map(|(card, _): &(Card, _)| card.number);
 					return Ok((cards, next));
 				}
-				cards.push((card, duty));
+				cards.push((placed.into_tile(access).await?, duty));
 			}
 		}
 		if !more {
@@ -278,9 +278,13 @@ async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) 
 		return Ok(false);
 	};
 	if access.allowed(row.id, "thread.read").await?
-		&& let Some(card) = card(access, row, Some(DateTime::<Utc>::MIN_UTC)).await?
+		&& let Some(placed) = card(access, row, Some(DateTime::<Utc>::MIN_UTC)).await?
 	{
-		board.duty_stacks.entry(duty).or_default().push(card);
+		board
+			.duty_stacks
+			.entry(duty)
+			.or_default()
+			.push(placed.into_tile(access).await?);
 		return Ok(true);
 	}
 	Ok(false)
@@ -413,6 +417,24 @@ pub(crate) fn last_write(
 	.into()
 }
 
+fn open_review(card: reinhardt::query::SimpleExpr) -> reinhardt::query::SimpleExpr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from_as("execution_completion_reviews", Alias::new("review"))
+			.inner_join(
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("review", "run_id")),
+			)
+			.and_where(Expr::col(("review", "thread_id")).eq(card))
+			.and_where(Expr::col(("review", "status")).is_in(super::outcome::OPEN))
+			.and_where(Expr::col(("task_executions", "phase")).eq("WAITING"))
+			.and_where(Expr::col(("task_executions", "control")).ne("CANCELLED"))
+			.to_owned(),
+	)
+	.into()
+}
+
 /// Whether an unanswered question or a pending approval anywhere in the Card
 /// of `card` still waits on a person who can act. A question whose Run no
 /// longer waits for it and that names no participant is owed by nobody, so it
@@ -422,36 +444,37 @@ pub(crate) fn waits_on_person(
 ) -> reinhardt::query::SimpleExpr {
 	let card = card.into();
 	let request = Alias::new("human_requests");
-	Expr::exists(
-		Query::select()
-			.expr(Expr::value(1))
-			.from(request.clone())
-			.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
-			.and_where(Expr::col("response").is_null())
-			.and_where(
-				Expr::col((request.clone(), Alias::new("participant_recipient")))
-					.is_not_null()
-					.or(Expr::exists(
-						Query::select()
-							.expr(Expr::value(1))
-							.from(Alias::new("task_executions"))
-							.and_where(
-								Expr::col("pending_human_request_id")
-									.eq(Expr::col((request, Alias::new("id")))),
-							)
-							.to_owned(),
-					)),
-			)
-			.to_owned(),
-	)
-	.or(Expr::exists(
-		Query::select()
-			.expr(Expr::value(1))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
-			.and_where(approval_wait())
-			.to_owned(),
-	))
+	open_review(card.clone())
+		.or(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(request.clone())
+				.and_where(Expr::col("thread_id").in_subquery(card_threads(card.clone())))
+				.and_where(Expr::col("response").is_null())
+				.and_where(
+					Expr::col((request.clone(), Alias::new("participant_recipient")))
+						.is_not_null()
+						.or(Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from(Alias::new("task_executions"))
+								.and_where(
+									Expr::col("pending_human_request_id")
+										.eq(Expr::col((request, Alias::new("id")))),
+								)
+								.to_owned(),
+						)),
+				)
+				.to_owned(),
+		))
+		.or(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("thread_id").in_subquery(card_threads(card)))
+				.and_where(approval_wait())
+				.to_owned(),
+		))
 }
 
 pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
@@ -524,6 +547,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 			.or(has_intervention())
 			.and(ended.not()),
 		Column::YourTurn => has_intervention()
+			.or(open_review(Expr::col(thread_id.clone()).into()))
 			.or(Expr::exists(
 				Query::select()
 					.expr(Expr::value(1))
@@ -678,16 +702,23 @@ async fn card(
 	access: &mut Access,
 	row: Candidate,
 	cutoff: Option<DateTime<Utc>>,
-) -> Result<Option<Card>> {
+) -> Result<Option<Placed>> {
 	let Some(root) = visible_root(access, row.id).await? else {
 		return Ok(None);
 	};
 	let ended = ended_at(access, undated(&row, &root).into_iter().collect())
 		.await?
 		.remove(&root.id);
-	Ok(place(access, row, root, ended, cutoff)
-		.await?
-		.map(|placed| placed.card))
+	place(access, row, root, ended, cutoff).await
+}
+
+impl Placed {
+	/// Compute badges only after a column has admitted this row. Reports and
+	/// column-only callers never need a Budget or Drive read.
+	async fn into_tile(mut self, access: &mut Access) -> Result<Card> {
+		super::outcome::badges(access, &self.root, &self.work, &mut self.card).await?;
+		Ok(self.card)
+	}
 }
 
 /// A Card in its column, with the work the viewer can read in it.
@@ -785,7 +816,13 @@ async fn classify(access: &mut Access, row: &Candidate, root: &Task) -> Result<C
 		team.as_ref().and_then(|team| team.subnode).map(|id| id.0),
 	)
 	.await?;
-	let waits = Waits::read(access, root, &work).await?;
+	let mut waits = Waits::read(access, root, &work).await?;
+	if super::outcome::awaiting_viewer(access, root).await? {
+		waits.actionable = true;
+		waits.tasks.insert(root.id);
+		waits.sources.owned = true;
+		waits.reason = Some(YourTurnReason::CompletionReview);
+	}
 	let ids: HashSet<Uuid> = work.tasks.keys().copied().collect();
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
@@ -926,6 +963,7 @@ pub(super) async fn place(
 		.is_empty(),
 		None => false,
 	};
+	let same_family_judge = root_same_family_judge(&mut **access.tx, &root).await?;
 	let card = Card {
 		thread_id: row.id,
 		number: row.card_number,
@@ -949,6 +987,14 @@ pub(super) async fn place(
 		capacity_wait,
 		playbooks,
 		has_tainted_deliverables,
+		changed_file_count: None,
+		fold_status: None,
+		goal_verdict: None,
+		flow_spend_nanocredits: None,
+		budget_limit_nanocredits: None,
+		your_turn_reason: (column == Column::YourTurn)
+			.then(|| waits.reason.unwrap_or(YourTurnReason::Intervention)),
+		same_family_judge,
 	};
 	Ok(Some(Placed {
 		card,
@@ -959,6 +1005,32 @@ pub(super) async fn place(
 		waits,
 		sources,
 	}))
+}
+
+/// Whether the Root Task's latest/adopted Goal verdict used a same-family
+/// judge fallback (ADR 0270). `None` when no Goal verdict exists.
+async fn root_same_family_judge(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	root: &Task,
+) -> Result<Option<bool>> {
+	if root.status.is_terminal()
+		&& let Some(settlement) =
+			crate::apps::execution::repositories::settlement::latest_for_task_in(tx, root.id)
+				.await?
+	{
+		return Ok(settlement
+			.outcome()
+			.verdict_ref()
+			.map(|verdict| verdict.same_family_judge()));
+	}
+	let Some(goal) = root.goal.as_deref() else {
+		return Ok(None);
+	};
+	let verdicts = super::goals::detail(tx, root).await?.verdicts;
+	Ok(verdicts
+		.into_iter()
+		.rfind(|verdict| verdict.goal == goal)
+		.map(|verdict| verdict.same_family_judge))
 }
 
 /// A Card's last write, whether it waits on a person, its Root's failure time

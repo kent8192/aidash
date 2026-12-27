@@ -188,6 +188,9 @@ impl tokio::io::AsyncRead for SnapshotStream<'_> {
 		buf: &mut tokio::io::ReadBuf<'_>,
 	) -> std::task::Poll<std::io::Result<()>> {
 		let this = self.get_mut();
+		if let Err(refusal) = this.outside.require_disposed("SnapshotStream::poll_read") {
+			return std::task::Poll::Ready(Err(std::io::Error::other(refusal)));
+		}
 		this.outside
 			.assert_current_task("SnapshotStream::poll_read");
 		std::pin::Pin::new(&mut this.reader).poll_read(cx, buf)
@@ -300,7 +303,7 @@ impl RunnerHttp {
 			)?;
 			let run = parse(body.get("run_id"))?;
 			let op = parse(body.get("operation_id"))?;
-			let placements = directory.placements(space, run, op).await?;
+			let placements = directory.placements(outside, space, run, op).await?;
 			let mut replies = Vec::new();
 			for placement in placements {
 				replies.push(self.at_placement(outside, path, &body, &placement).await?);
@@ -321,7 +324,8 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
-		let (route, body, deadline, fence) = self.placement_request(path, body, binding).await?;
+		let (route, body, deadline, fence) =
+			self.placement_request(outside, path, body, binding).await?;
 		self.pod_http(outside, &route, &body, deadline, &fence)
 			.await
 	}
@@ -329,6 +333,7 @@ impl RunnerHttp {
 	/// The route, body and wait limit of a call at `binding`'s placement.
 	async fn placement_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		path: &str,
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
@@ -374,7 +379,7 @@ impl RunnerHttp {
 							| "/v2/layer/prune-chunk"
 							| "/v2/files/usage"
 					);
-				let (expires, claim) = directory.lease(binding, cleanup).await?;
+				let (expires, claim) = directory.lease(outside, binding, cleanup).await?;
 				// Workers hold a placement, which predates the first claim observation.
 				// Only the lifecycle command may authorize creating a new volume.
 				if path == "/v2/pods/ensure" && !fields.contains_key("pod_generation") {
@@ -1212,7 +1217,7 @@ impl RunnerHttp {
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<SnapshotStream<'a>> {
 		let (route, body, deadline, fence) = self
-			.placement_request("/v2/layer/checkpoint", body, binding)
+			.placement_request(outside, "/v2/layer/checkpoint", body, binding)
 			.await?;
 		let reader = self
 			.pod_stream(outside, &route, &body, deadline, &fence)

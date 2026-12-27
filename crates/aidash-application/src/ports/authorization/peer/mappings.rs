@@ -91,12 +91,17 @@ pub trait MappingRepository: Send + Sync {
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn resolved(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &TenantName,
 		node: &NodeName,
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>>;
-	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>>;
+	async fn credential_subject(
+		&self,
+		outside: &mut crate::OutsideTx,
+		mapping: &Mapping,
+	) -> Result<Option<String>>;
 	fn with_access<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,

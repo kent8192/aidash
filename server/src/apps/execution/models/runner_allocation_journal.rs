@@ -51,8 +51,13 @@ async fn confirmed(
 	Ok(true)
 }
 
-pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uuid) -> Result<()> {
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+pub(crate) async fn confirm(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	deployment: &DeploymentId,
+	instance: Uuid,
+) -> Result<()> {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		if confirmed(tx, deployment, instance).await? {
 			return Ok(());
 		}

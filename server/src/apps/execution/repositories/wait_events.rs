@@ -247,7 +247,10 @@ mod postgres {
 		.await
 		.unwrap();
 		let id = crate::tenant_roots::egress_run(&store, "acme").await;
-		let mut run = store.run(&scope, id).await.unwrap();
+		let mut run =
+			crate::database::test_root(async |outside| store.run(outside, &scope, id).await)
+				.await
+				.unwrap();
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let task = Uuid::new_v4();
 		for reason in [
@@ -303,7 +306,11 @@ mod postgres {
 				.await
 				.unwrap();
 			tx.commit().await.unwrap();
-			let page = reader.wait_events(&run, cursor, &filter).await.unwrap();
+			let page = crate::database::test_root(async |outside| {
+				reader.wait_events(outside, &run, cursor, &filter).await
+			})
+			.await
+			.unwrap();
 			if next.is_none() {
 				assert!(page.events.is_empty());
 				break;
@@ -311,7 +318,11 @@ mod postgres {
 			assert!(!page.events.is_empty() && page.next_cursor > cursor);
 			sizes.push(page.events.len());
 			if !page.has_more {
-				let terminal = reader.wait_events(&run, cursor, &team).await.unwrap();
+				let terminal = crate::database::test_root(async |outside| {
+					reader.wait_events(outside, &run, cursor, &team).await
+				})
+				.await
+				.unwrap();
 				assert_eq!(terminal.events.len(), 1);
 				assert_eq!(terminal.events[0].task_id, task);
 				assert_eq!(terminal.events[0].status, "COMPLETED");

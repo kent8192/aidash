@@ -56,7 +56,7 @@ fn agent(model: &str, dependencies: &[(&str, &str)]) -> Entry {
 		"writer",
 		json!({
 			"model": {"id": model, "version": "1.0.0"},
-			"instructions": "Write",
+			"exposure":{"version":"deferred@1"},"instructions": "Write",
 			"bindings": dependencies.iter().map(|(kind, id)| json!({
 				"kind": kind,
 				"target": {"registry_deployment": "aidash://test-deployment", "id": id, "version": "1.0.0"},

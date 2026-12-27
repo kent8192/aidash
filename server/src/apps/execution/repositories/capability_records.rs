@@ -9,6 +9,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 pub(super) async fn snapshot(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	id: Uuid,
 	scope: &TenancyScope,
@@ -18,7 +19,7 @@ pub(super) async fn snapshot(
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(store.pool.in_scope(scope))
+	.fetch_one(store.pool.in_scope_with(outside, scope))
 	.await?;
 	Ok(domain(record))
 }

@@ -116,7 +116,9 @@ async fn the_first_step_pins_the_plugin_tools_once_before_the_run_starts(mut fix
 
 #[rstest]
 #[tokio::test]
-async fn mandatory_plugin_tools_over_the_soft_threshold_reach_inference(mut fixture: Fixture) {
+async fn discoverable_plugin_tools_over_the_soft_threshold_stay_out_of_inference(
+	mut fixture: Fixture,
+) {
 	let plugin = AgentPluginRef {
 		digest: digest(),
 		name: plugin(),
@@ -162,26 +164,11 @@ async fn mandatory_plugin_tools_over_the_soft_threshold_reach_inference(mut fixt
 		);
 	}
 	with_plugin(&mut fixture, Some(pinned));
-	let snapshot = fixture.run.context.binding_snapshot.as_mut().unwrap();
-	let agent = snapshot
-		.definitions
-		.iter_mut()
-		.find(|definition| definition.identity == snapshot.agent)
-		.unwrap();
-	// Without an Exposure policy every bound tool is mandatory (legacy@1 is
-	// no longer written; registry 0098 removed it).
-	agent
-		.definition
-		.config
-		.as_object_mut()
-		.unwrap()
-		.remove("exposure");
-
 	advance(&mut fixture).await.unwrap();
 	advance(&mut fixture).await.unwrap();
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	assert!(requests[0].projection_bytes() > window * 4);
+	assert!(requests[0].projection_bytes() < window * 4);
 }
 
 #[rstest]
