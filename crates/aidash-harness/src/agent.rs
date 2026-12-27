@@ -2203,6 +2203,11 @@ impl<'a> Executor<'a> {
 				draft.harness_failure = Some(reason.clone());
 				draft.outcome_reason = Some(reason.clone());
 			}
+			// A lost acknowledgement can leave the original answer only in
+			// the checkpoint. Adopt it before replacing the pending state.
+			if task.status == TaskStatus::Completed && run.context.final_completion.is_some() {
+				record_final_turn(run)?;
+			}
 			run.state = match task.status {
 				TaskStatus::Completed => RunState::Completed(TerminalState {}),
 				TaskStatus::Failed => RunState::Failed(TerminalState {}),
@@ -2308,6 +2313,51 @@ impl<'a> Executor<'a> {
 			.await?;
 		}
 		if run.control == RunControl::Cancelled {
+			// Scoped revocation has already been handled before admission.
+			// Replay only the exact fenced publication, never another model turn.
+			if let Ok(tool) = run.state.tool()
+				&& tool.finalizing
+				&& let Some(completion) = run.context.final_completion.clone()
+			{
+				let abandon = tool
+					.abandoning
+					.iter()
+					.map(|task| task.id)
+					.collect::<Vec<_>>();
+				match home
+					.complete(&run.completion_key(), &completion, &abandon)
+					.await
+				{
+					Ok(message) => {
+						let failed = message.failed();
+						record_final_turn(run)?;
+						run.context.final_completion = Some(Box::new(message));
+						run.context.goal_transcript = None;
+						run.state = if failed {
+							RunState::Failed(TerminalState {})
+						} else {
+							RunState::Completed(TerminalState {})
+						};
+						run.end_from_completion(None);
+						return store
+							.save_run(
+								run,
+								token,
+								if failed {
+									RunEventKind::Failed
+								} else {
+									RunEventKind::Completed
+								},
+							)
+							.await;
+					}
+					Err(Error::Settling) => return Ok(()),
+					// A definitive rejection leaves no accepted outcome to preserve.
+					Err(Error::UnresolvedChildren | Error::ConductorWaitDenied(_)) => {}
+					Err(error) => return Err(error),
+				}
+			}
+
 			self.environment
 				.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 				.await?;
@@ -4313,6 +4363,7 @@ impl<'a> Executor<'a> {
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
 							let impossible = message.failed();
+							record_final_turn(run)?;
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
