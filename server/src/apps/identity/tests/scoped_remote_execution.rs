@@ -774,6 +774,60 @@ async fn home_resume_releases_a_media_pause_before_the_receiver_runs_again(
 	p.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn home_resume_after_a_second_pause_keeps_the_receivers_question(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let saved = home
+		.human_request(
+			"QUESTION",
+			"Proceed?",
+			&format!("{}:resume-question", p.admission),
+		)
+		.await
+		.unwrap();
+	let token = Uuid::new_v4();
+	let mut run = p.b.store.lease_run(token, 180).await.unwrap().unwrap();
+	assert_eq!(run.id, p.admission);
+	common::pause_leased_question(&p.b.store, &mut run, token, saved.id).await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, held) = request(&p.aa, &p.token, "POST", &path, json!({"action":"pause"})).await;
+	assert_eq!(status, 200, "{held}");
+	assert_eq!(
+		p.run().await.causes.wait_detail(),
+		Some("authority withdrawn")
+	);
+	let (status, resumed) =
+		request(&p.aa, &p.token, "POST", &path, json!({"action":"resume"})).await;
+	assert_eq!(status, 200, "{resumed}");
+	let (status, listed) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	for view in [&resumed, &listed[0]["execution"]] {
+		assert_eq!(view["control"], "ACTIVE", "{view}");
+		assert_eq!(view["wait_resolver"]["kind"], "human_request", "{view}");
+		assert_eq!(view["causes"]["current_wait"]["kind"], "person", "{view}");
+		assert!(!view.to_string().contains("authority withdrawn"));
+	}
+	let stored = p.run().await;
+	assert_eq!(stored.causes.wait_detail(), Some("Waiting for an answer"));
+	assert_eq!(
+		stored.stored_pending().unwrap(),
+		run.stored_pending().unwrap()
+	);
+	p.close().await;
+}
+
 /// The receiving Node starts a second Run while the first still holds its lease.
 #[rstest::rstest]
 #[tokio::test]

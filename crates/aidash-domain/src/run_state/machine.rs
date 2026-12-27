@@ -1377,8 +1377,7 @@ fn apply_control(
 	)?;
 	let resuming = action == RunControlAction::Resume && slot.control == RunControl::Paused;
 	let released = if resuming {
-		slot.recovery
-			.release_pause(&slot.state, &slot.causes, slot.control_source)
+		slot.recovery.release_pause(&slot.state, &slot.causes)
 	} else {
 		Default::default()
 	};

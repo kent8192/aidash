@@ -309,7 +309,7 @@ impl RawRun {
 			return Ok(ResumeUpdate::default());
 		}
 		let semantic_retry = recovery.semantic_reason;
-		let released = recovery.release_pause(&state, &self.causes, self.control_source);
+		let released = recovery.release_pause(&state, &self.causes);
 		Ok(ResumeUpdate {
 			pending: released
 				.rewrite_pending
@@ -329,12 +329,7 @@ pub(super) struct ReleasedPause {
 
 impl RecoveryState {
 	/// Apply the recovery changes shared by the control writer and state machine.
-	pub(super) fn release_pause(
-		&mut self,
-		state: &RunState,
-		causes: &RunCauses,
-		source: crate::ControlSource,
-	) -> ReleasedPause {
+	pub(super) fn release_pause(&mut self, state: &RunState, causes: &RunCauses) -> ReleasedPause {
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
 		let egress = std::mem::take(&mut self.egress_budget_paused);
@@ -364,7 +359,7 @@ impl RecoveryState {
 		};
 		ReleasedPause {
 			rewrite_pending,
-			wait: causes.resumed_wait(state, self, source, egress),
+			wait: causes.resumed_wait(state, self, egress),
 		}
 	}
 }

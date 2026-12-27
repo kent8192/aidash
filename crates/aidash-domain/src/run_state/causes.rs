@@ -240,14 +240,13 @@ impl TerminalCause {
 }
 
 impl RunCauses {
-	/// A worker pause replaced the displayed reason, while a human stop left
-	/// the previous wait intact. Rebuild only the released diagnostic, after
-	/// applying retry resets, using the same precedence as RunActivity.
+	/// A second Pause can replace the control source without changing the
+	/// diagnostic. Even for a live question the Person text can belong to
+	/// a released pause. Derive it from the typed continuation after resets.
 	pub(super) fn resumed_wait(
 		&self,
 		state: &RunState,
 		recovery: &RecoveryState,
-		source: crate::ControlSource,
 		egress: bool,
 	) -> ResumeWait {
 		let Some(current) = &self.current_wait else {
@@ -258,9 +257,7 @@ impl RunCauses {
 			return ResumeWait::Clear;
 		}
 		match current.kind {
-			WaitKind::Person
-				if source == crate::ControlSource::System || activity.waits_on_system() => {}
-			WaitKind::IdentityStatus | WaitKind::AccountSuspended => {}
+			WaitKind::Person | WaitKind::IdentityStatus | WaitKind::AccountSuspended => {}
 			WaitKind::Budget if egress => {}
 			_ => return ResumeWait::Keep,
 		}

@@ -731,12 +731,12 @@ fn resume_drops_only_the_released_wait_and_retains_live_resolvers() {
 		},
 	] {
 		let mut held = initial_slot();
-		let kind = if matches!(wait, WaitingState::Timer { .. }) {
-			WaitKind::Service
-		} else {
-			WaitKind::Person
+		let (kind, detail) = match &wait {
+			WaitingState::Human { .. } => (WaitKind::Person, "Waiting for an answer"),
+			WaitingState::Approval { .. } => (WaitKind::Person, "Waiting for approval"),
+			_ => (WaitKind::Service, wait.reason()),
 		};
-		held.causes.wait(kind, wait.reason(), None);
+		held.causes.wait(kind, detail, None);
 		held.state = RunState::Waiting(Box::new(wait));
 		let resumed = resume(held.clone());
 		assert!(!resumed.effects.clear_current_wait);
@@ -823,6 +823,53 @@ fn authority_pause_releases_its_diagnostic_before_the_next_worker_step() {
 		);
 		assert_eq!(json!(resumed.state), json!(original.state));
 	}
+}
+
+#[test]
+fn a_second_pause_cannot_turn_a_system_diagnostic_into_an_answer_wait() {
+	let mut slot = initial_slot();
+	slot.state = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id: Uuid::from_u128(42),
+		answer_by: None,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	let pending = json!(slot.state);
+	let system = next(
+		slot,
+		RunEvent::Observed(StepObservation::PauseRequested {
+			kind: intervention::Kind::AuthorityPause,
+			event_kind: RunEventKind::AuthorizationBlocked,
+			source: ControlSource::System,
+			detail: "authority withdrawn".into(),
+			identity_refresh_scheduled: false,
+			account_suspension_epoch: None,
+			semantic_reason: None,
+			context_reason: None,
+		}),
+		now(),
+	)
+	.unwrap()
+	.slot;
+	let control = |slot, action| {
+		next(
+			slot,
+			RunEvent::ControlApplied {
+				action,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			now(),
+		)
+		.unwrap()
+		.slot
+	};
+	let held = control(system, RunControlAction::Pause);
+	assert_eq!(held.control_source, ControlSource::Tenant);
+	assert_eq!(held.causes.wait_detail(), Some("authority withdrawn"));
+	let resumed = control(held, RunControlAction::Resume);
+	assert_eq!(resumed.control, RunControl::Active);
+	assert_eq!(json!(resumed.state), pending);
+	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
 }
 
 #[test]
