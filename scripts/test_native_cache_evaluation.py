@@ -87,6 +87,37 @@ class AcceptanceTests(unittest.TestCase):
             self.assertIsNone(limits["previous_input_ceiling"])
             self.assertIsNone(limits["reads_needed_beyond_previous_input"])
 
+    def test_books_keep_reader_and_orchestration_losses_on_the_same_route_separate(self):
+        manifest = plan()
+        manifest["ocr_roles"] = {"worker": "orchestration", "reader": "ocr"}
+        self.frozen = cache.freeze(manifest)
+        self.rows = evidence(self.frozen)
+        row = next(row for row in self.rows if row["job"]["task"] == "books37")
+        row["runs"]["pages"] = "reader"
+        first = dict(row["records"][0], run_id="pages", attempt_id="first")
+        second = dict(first, attempt_id="second", observation="continuation",
+                      cache_read_tokens=70, cache_diagnostic=dict(
+                          cause="image_compaction", previous="first", previous_input_tokens=100))
+        row["records"].extend([first, second])
+        row["attempts"].extend(["first", "second"])
+        arm = self.score()["arms"][row["job"]["arm"]]
+        groups = {g["role"]: g for g in arm["ocr_by_role"]
+                  if g["size"] == "books37" and g["route"] == row["job"]["route"]}
+        self.assertEqual(set(groups), {"ocr", "orchestration"})
+        reader = groups["ocr"]
+        self.assertEqual(reader["attempts"], 2)
+        self.assertEqual(reader["charges"]["actual"], 16)
+        self.assertEqual(reader["reuse_limits"]["hit_gap"], 25)
+        self.assertEqual(reader["reuse_limits"]["previous_input_gap"], 30)
+        self.assertEqual(reader["metrics"]["reuse"]["unknown"], 1)
+        self.assertEqual(reader["missing_eligibility"], {"denominator": 1})
+        self.assertEqual(groups["orchestration"]["metrics"]["hit"]["verdict"], "pass")
+        self.assertEqual(groups["orchestration"]["charges"]["actual"], 8)
+        image, = [g for g in arm["cache_breakdown"] if g["cause"] == "image_compaction"]
+        self.assertEqual((image["role"], image["purpose"]), ("ocr", "main"))
+        self.assertEqual(arm["by_primary_route"][row["job"]["route"]]["by_workload"]["ocr"]
+                         ["verified"], 7)
+
     def test_cache_breakdown_keeps_image_rewrites_separate_from_other_work(self):
         row = self.rows[0]
         first = row["records"][0]

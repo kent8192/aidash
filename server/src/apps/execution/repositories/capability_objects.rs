@@ -722,10 +722,22 @@ impl SealedObject {
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		tenant: &str,
 	) -> Result<(Uuid, String)> {
+		let id = self.publish_reserved(tx, tenant).await?;
+		Ok((id, self.hash))
+	}
+
+	/// Keep ownership of the reservation across a Journal transaction retry.
+	/// A rolled-back attempt wrote no object. The next one must check the live
+	/// reservation again and insert the same object ID.
+	pub(crate) async fn publish_reserved(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+	) -> Result<Uuid> {
 		let Self { upload, hash } = self;
 		upload.require_tenant(tenant)?;
 		if upload.lease.is_some() {
-			upload.require_live(&mut *tx, &hash).await?;
+			upload.require_live(&mut *tx, hash).await?;
 		}
 		// Without a lease, the transaction that began the upload retains its
 		// object lock until this publication commits or rolls back.
@@ -746,7 +758,7 @@ impl SealedObject {
 		)
 		.execute(tx)
 		.await?;
-		Ok((upload.id, hash))
+		Ok(upload.id)
 	}
 }
 

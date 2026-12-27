@@ -1,4 +1,6 @@
 import http.server
+import http.client
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -21,17 +23,29 @@ class Preflight(unittest.TestCase):
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                         "-days", "1", "-keyout", key, "-out", cert],
                        check=True, stderr=subprocess.PIPE)
+        self.key, self.cert = key, cert
         documents = self.documents = {}
+        posts = self.posts = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(self.path)
+                self.send_response(201)
+                self.send_header("Set-Cookie", "session=active")
+                self.end_headers()
+
             def do_GET(self):
+                if self.path == "/progress" and self.headers.get("Cookie") != "session=active":
+                    self.send_error(401)
+                    return
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps(documents[self.path]).encode())
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.server = server
+        context = self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -65,3 +79,47 @@ class Preflight(unittest.TestCase):
             refused("NATS is unhealthy")
             ready.side_effect = subprocess.CalledProcessError(2, "pg_isready")
             refused("pg_isready")
+
+    def test_stale_launcher_and_invalid_discovery_cannot_pass_with_a_live_issuer(self):
+        with patch("rig_preflight.subprocess.run"), patch("sys.stderr", new_callable=io.StringIO) as errors:
+            with patch("sys.argv", self.argv + ["--issuer-script", str(self.cert.parent / "missing.py")]):
+                with self.assertRaises(SystemExit) as failure:
+                    rig_preflight.main()
+                self.assertEqual(failure.exception.code, 1)
+                self.assertIn("issuer script", errors.getvalue())
+
+    @patch("rig_preflight.subprocess.run")
+    def test_invalid_discovered_endpoint(self, ready):
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.discovery["token_endpoint"] = "missing"
+            with patch("sys.argv", self.argv), self.assertRaises(SystemExit):
+                rig_preflight.main()
+            self.assertIn("endpoint", errors.getvalue())
+
+    def test_renewal_keeps_the_existing_session_without_a_second_submission(self):
+        def probe(minimum):
+            args = self.argv.copy()
+            args[-1] = str(minimum)
+            with patch("rig_preflight.subprocess.run"), patch("sys.argv", args):
+                rig_preflight.main()
+
+        def request(method, path, headers):
+            client = http.client.HTTPSConnection("localhost", self.server.server_port, timeout=5,
+                                                 context=ssl.create_default_context(cafile=self.cert))
+            with closing(client):
+                client.request(method, path, headers=headers)
+                response = client.getresponse()
+                response.read()
+                return response
+
+        probe(600)
+        session = request("POST", "/submit", {}).getheader("Set-Cookie")
+        self.documents["/progress"] = {"root": "original"}
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-days", "3", "-keyout", self.key, "-out", self.cert],
+                       check=True, stderr=subprocess.PIPE)
+        self.context.load_cert_chain(self.cert, self.key)
+        probe(172800)
+        self.assertEqual(request("GET", "/progress", {"Cookie": session}).status, 200)
+        self.assertEqual(self.posts, ["/submit"])
