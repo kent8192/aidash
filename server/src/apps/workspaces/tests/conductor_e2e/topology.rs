@@ -4908,9 +4908,9 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	#[case] action: &str,
 ) {
 	let drafts: Vec<_> = (1..=6)
-		.map(|i| {
-			json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")})
-		})
+		.map(
+			|i| json!({"item_id": format!("draft-{i}"), "instruction": format!("Review draft {i}.")}),
+		)
 		.collect();
 	let reviews = (0..5)
 		.flat_map(|_| failed_review())
@@ -4965,7 +4965,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	} else {
 		assert_eq!(summary["failed"], 5, "{summary}");
 		assert_eq!(summary["cancelled"], 1, "{summary}");
-		assert_eq!(items_with(&summary, "cancelled"), items_with(held, "pending"));
+		assert_eq!(
+			items_with(&summary, "cancelled"),
+			items_with(held, "pending")
+		);
 	}
 
 	let root = tick_until(&scenario, |root| {
