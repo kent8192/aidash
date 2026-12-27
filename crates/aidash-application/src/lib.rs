@@ -89,6 +89,7 @@ impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ExposureRetired(reason) => Self::ExposureRetired(reason),
 			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			error => Self::Domain(error),
 		}
@@ -324,6 +325,9 @@ pub enum Error {
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
+	/// A stored Agent definition or Binding snapshot pins a retired or omitted Exposure policy.
+	#[error("EXPOSURE_RETIRED: {0}")]
+	ExposureRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
 	/// An Atomic Transaction committed while the work was in progress: it
@@ -424,6 +428,7 @@ impl Error {
 				| aidash_domain::Error::ToolRefused(_) => true,
 				aidash_domain::Error::ScratchSettings(_)
 				| aidash_domain::Error::Conflict(_)
+				| aidash_domain::Error::ExposureRetired(_)
 				| aidash_domain::Error::UnsupportedState(_) => false,
 			},
 			Self::InvalidDocument(_)
@@ -474,6 +479,7 @@ impl Error {
 			| Self::BrokerRequestBodyTooLarge
 			| Self::ProviderInputTooLarge { .. }
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::TransactionPending
 			| Self::VisibilityChanged
 			| Self::PolicyBusy { .. }

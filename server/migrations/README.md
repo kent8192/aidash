@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+For #1856 and #2137 (ADR 0268), `registry/0145_deferred_exposure` follows
+`registry/0144_model_family`. It removes retired Skill defaults from saved
+definitions, requests and drafts, and wraps PostgreSQL validators to require
+deferred exposure and an instructional bootstrap. Rolling back restores
+validation only.
+
 For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
 extends the `registry_model_config` key allowlist with `model_family` and adds
 the `registry_model_family` CHECK constraint allowing optional lowercase family

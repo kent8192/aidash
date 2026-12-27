@@ -421,8 +421,8 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 	assert_eq!(status, 200, "claim: {body}");
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let response = json!({"text":"","tool_calls":[
-		{"id":"read-missing","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/missing.md"}},
-		{"id":"read-guide","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/guide.md"}}
+		{"id":"read-missing","name":"skill_asset_read","arguments":{"alias":aidash_domain::exposure::skill_alias("guide", &aidash_domain::exposure::CapabilityIdentity::Registry(aidash_domain::registry::bindings::QualifiedRef {registry_deployment:f.config.deployment.to_string(),id:"guide".into(),version:"1.0.0".into()})),"path":"references/missing.md"}},
+		{"id":"read-guide","name":"skill_asset_read","arguments":{"alias":aidash_domain::exposure::skill_alias("guide", &aidash_domain::exposure::CapabilityIdentity::Registry(aidash_domain::registry::bindings::QualifiedRef {registry_deployment:f.config.deployment.to_string(),id:"guide".into(),version:"1.0.0".into()})),"path":"references/guide.md"}}
 	],"input_tokens":0,"output_tokens":0});
 	seed_tool_call(
 		&f.store.pool,
@@ -7188,18 +7188,14 @@ impl SubnodeRig {
 				// including `drive_search`, a default tool since Node Drives (#1021).
 				let narrow: &[&str] = if files {
 					&[
-						"skill_list",
-						"skill_load",
-						"skill_read",
+						"skill_asset_read",
 						"thread_search",
 						"drive_search",
 						"drive_copy",
 					]
 				} else {
 					&[
-						"skill_list",
-						"skill_load",
-						"skill_read",
+						"skill_asset_read",
 						"attachment_copy",
 						"thread_search",
 						"drive_search",

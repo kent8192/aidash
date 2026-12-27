@@ -645,7 +645,7 @@ async fn a_plan_run_separates_previous_input_reuse_from_all_input_hits(
 		model_id,
 		&openai.url(),
 	);
-	const LOOKUPS: [&str; 2] = ["skill_list", "agent_discover"];
+	const LOOKUPS: [&str; 2] = ["capability_search", "agent_discover"];
 	openai.handle(rest::post("/responses").respond_with(|request| {
 		let body: Value = request.body_json().unwrap();
 		let turn = body["input"]

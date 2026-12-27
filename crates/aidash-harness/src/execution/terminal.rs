@@ -48,9 +48,11 @@ pub async fn deliver(
 
 pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) -> Result<()> {
 	let failure = match &result {
-		Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
-			Some(AuthorityFailure::Denied(None))
-		}
+		Err(
+			Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::RemoteSemantic(aidash_domain::semantic::Failure::Authority),
+		) => Some(AuthorityFailure::Denied(None)),
 		Err(Error::AuthorityRefused(refusal)) => {
 			Some(AuthorityFailure::Denied(Some((**refusal).clone())))
 		}

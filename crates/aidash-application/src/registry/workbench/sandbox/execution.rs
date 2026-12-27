@@ -49,8 +49,8 @@ pub struct Job {
 	/// A pinned tool is answered by its explicit fixture and never dispatched.
 	pub plugin_tools: PluginTools,
 	/// `deferred@1`: the session's Exposure set and the request text around
-	/// its per-turn Skill blocks and capability index. `None` under `legacy@1`.
-	pub exposure: Option<SessionExposure>,
+	/// its per-turn Skill blocks and capability index.
+	pub exposure: SessionExposure,
 }
 
 #[derive(Clone)]
@@ -81,7 +81,7 @@ pub async fn simulate(
 	};
 	let mut data: Value = serde_json::from_str(&context.volatile)?;
 	let mut conversation = job.initial_conversation.clone();
-	let mut exposure = job.exposure.clone();
+	let mut session = job.exposure.clone();
 	let mut calls = Vec::new();
 	let mut input_tokens = 0_u64;
 	let mut output_tokens = 0_u64;
@@ -138,10 +138,7 @@ pub async fn simulate(
 			},
 		)
 		.await?;
-		let discoverable = match &exposure {
-			Some(_) => deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?,
-			None => None,
-		};
+		let discoverable = deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?;
 		if exceeds_limits(&request, limits, 0) {
 			error = Some("test context exceeds configured input limit".into());
 			break;
@@ -187,8 +184,8 @@ pub async fn simulate(
 				None if pinned_plugin_tool(&job.plugin_tools, &call.name) => Ok(()),
 				None => Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted)),
 			};
-			let evaluated = match (&discoverable, exposure.as_mut(), &admitted) {
-				(Some(discoverable), Some(session), Ok(())) => {
+			let evaluated = match &admitted {
+				Ok(()) => {
 					// The next request resends the whole conversation, so a
 					// result must leave it within the session's limits.
 					let fits = |output: &Value, reserve: usize| {
@@ -196,7 +193,7 @@ pub async fn simulate(
 						let mut retained = conversation.clone();
 						retained.push(json!({"role":"tool","content":{"id":call.id,"name":call.name,"arguments":call.arguments,"result":output,"outcome":deferred::EVALUATED}}));
 						let mut next_data = data.clone();
-						next_data["conversation"] = json!(retained);
+						next_data["conversation"] = deferred::model_conversation(&retained);
 						next.context = ModelContext::native_data(&next_data);
 						!exceeds_limits(&next, limits, reserve)
 					};
@@ -297,10 +294,10 @@ pub async fn simulate(
 			}
 			break;
 		}
-		data["conversation"] = json!(conversation);
+		data["conversation"] = deferred::model_conversation(&conversation);
 		request.context = ModelContext::native_data(&data);
 		// Load results of this response shape the next request.
-		if let (Some(discoverable), Some(session)) = (&discoverable, exposure.as_mut()) {
+		{
 			session.state.activate();
 			let (text, tools) = discoverable.request(&snapshot, &session.state)?;
 			request.instructions = format!("{}{text}{}", session.prefix, session.suffix);

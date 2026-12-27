@@ -166,6 +166,22 @@ pub async fn recover(
 		}
 		return Ok(false);
 	}
+	// A saved outcome must not re-enter generic step or inference recovery.
+	// Authority still has its own pause, preserving the underlying wait.
+	let failure = match failure {
+		ExecutionFailure::Semantic(SemanticFailure::Authority)
+			if current.state.failure_delivery() =>
+		{
+			ExecutionFailure::Authority(aidash_application::recovery::AuthorityFailure::Denied(
+				None,
+			))
+		}
+		other => other,
+	};
+	if current.state.failure_delivery() && !matches!(failure, ExecutionFailure::Authority(_)) {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+		return Ok(false);
+	}
 	let attempts = current
 		.recovery
 		.retry
@@ -787,8 +803,6 @@ pub async fn recover(
 			);
 		}
 		return Ok(true);
-	} else if current.state.failure_delivery() {
-		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
 	} else if failure.retryable() && attempts <= 5 {
 		let backoff = chrono::Duration::seconds(2_i64.pow(attempts));
 		let stated = match &failure {
@@ -820,7 +834,9 @@ pub async fn recover(
 		return Ok(true);
 	} else if !matches!(
 		failure,
-		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
+		ExecutionFailure::ProjectionRetired(_)
+			| ExecutionFailure::ExposureRetired(_)
+			| ExecutionFailure::TaskPodCapacityExhausted(_)
 	) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
 		&& let Some(policy) = store.connection_wait_policy(&current).await?
 	{
@@ -866,17 +882,13 @@ async fn retry_failure_delivery(
 	failure: &ExecutionFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	apply_and_save(
-		store,
-		run,
-		token,
-		StepObservation::FailureDeliveryRetried {
-			wake_at: now + chrono::Duration::seconds(5),
-			error: failure.message(),
-		},
+	let transition = machine::next(
+		RunSlot::from_run(run),
+		RunEvent::FinishFailureDelivery(Err(failure.delivery_failure())),
 		now,
-	)
-	.await
+	)?;
+	transition.slot.apply_to_run(run);
+	store.save(run, token, transition.effects.event_kind).await
 }
 
 async fn enter_failure_delivery(

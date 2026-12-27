@@ -27,7 +27,7 @@ fn spec() -> Spec {
 	serde_json::from_value(json!({
         "enabled": true,
         "template": {"id":"template", "version":"1.0.0", "kind":"agent", "name":{"en":"Template"}, "description":{"en":""},
-            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Do useful work."}},
+            "config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"exposure":{"version":"deferred@1"},"instructions":"Do useful work."}},
         "permissions":{"roles":["role"], "groups":["group"], "attributes":{"team":"research"}},
         "limits":{"max_agents":5, "max_concurrent":2, "max_depth":2, "lifetime_seconds":600},
         "approval_required":true

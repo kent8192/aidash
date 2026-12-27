@@ -312,7 +312,7 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		status: TaskStatus,
-	) -> Result<()> {
+	) -> Result<TaskStatus> {
 		self.inner
 			.transition_terminal_run_messages(outside, run, status)
 			.await

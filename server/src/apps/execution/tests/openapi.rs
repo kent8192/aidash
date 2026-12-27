@@ -654,19 +654,15 @@ fn openapi_exposes_thread_back_passes_and_work_queue_members(document: Value) {
 }
 
 #[rstest]
-fn openapi_skill_response_types_exclude_integrity_fields(document: Value) {
-	let schemas = &document["components"]["schemas"];
-	for name in [
-		"PublicSkillMetadata",
-		"PublicSkillFileEntry",
-		"PublicSkillFileMetadata",
-		"SkillLoadOutcome",
-		"SkillReadOutcome",
-		"SkillListOutcome",
-	] {
-		assert!(schemas[name].is_object(), "missing {name}");
-		assert!(!schemas[name].to_string().contains(r#""digest""#), "{name}");
+fn retired_skill_endpoints_are_absent(document: Value) {
+	for op in ["list", "load", "read"] {
+		assert!(
+			document["paths"]
+				.get(format!("/api/executions/{{id}}/skills/{op}"))
+				.is_none()
+		);
 	}
+	assert!(document["paths"]["/api/skills/import"]["post"].is_object());
 }
 
 #[rstest]

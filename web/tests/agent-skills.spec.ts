@@ -153,7 +153,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
     "required",
     "",
   );
-  for (const name of ["skill_list", "skill_load", "skill_read"])
+  for (const name of ["skill_asset_read"])
     await dialog.getByLabel(name, { exact: true }).uncheck();
   await dialog
     .getByLabel("追加するもの")
@@ -166,7 +166,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
       exact: true,
     }),
   ).toHaveCount(0);
-  for (const name of ["skill_list", "skill_load", "skill_read"]) {
+  for (const name of ["skill_asset_read"]) {
     await expect(dialog.getByLabel(name, { exact: true })).toBeChecked();
     await expect(dialog.getByLabel(name, { exact: true })).toBeDisabled();
   }
@@ -199,6 +199,7 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
     bindings: [
       {
         kind: "skill",
+        exposure: "eager",
         target: {
           registry_deployment: "aidash://test",
           id: "research-skill",
