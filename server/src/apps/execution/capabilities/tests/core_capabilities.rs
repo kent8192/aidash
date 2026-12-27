@@ -18,6 +18,28 @@ use futures_util::{
 use serde_json::json;
 use std::sync::Arc;
 
+/// Polls pass through the untagged Envelope before reaching HTTP and model
+/// callers. RuntimeResult silently drops any missing operation fields (#1384).
+#[test]
+fn runtime_envelopes_preserve_all_operation_fields() {
+	use aidash_server::capabilities::serializers::contracts::{OperationResult, RuntimeResult};
+	let mut operation = json!(schemars::schema_for!(OperationResult));
+	let runtime = json!(schemars::schema_for!(RuntimeResult));
+	let fields = operation["properties"].as_object_mut().unwrap();
+	// Envelope carries these separately from its flattened result.
+	for field in [
+		"operation_id",
+		"status",
+		"area_id",
+		"generation",
+		"revision",
+		"policy_revision",
+	] {
+		fields.remove(field).unwrap();
+	}
+	assert_eq!(operation["properties"], runtime["properties"]);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn working_files_require_explicit_agent_settings(
@@ -352,9 +374,22 @@ fn core_runtime(
 	#[default("aidash://execution-test")] node: &str,
 	core_storage: Arc<tempfile::TempDir>,
 	#[default(FixtureRunner::Disabled)] runner: FixtureRunner,
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[from(common::execution_database)] database: common::DatabaseFuture,
+	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
 ) -> common::RuntimeFuture {
 	let node = aidash_domain::nodes::DeploymentId::parse(node).unwrap();
+	// bind_in_process snapshots the policy for the Store. Set the one-minute
+	// live capacity deadline before the fixture binds it (#1384).
+	let policy = match &runner {
+		#[cfg(feature = "capability-runtime-tests")]
+		FixtureRunner::Profile => {
+			let mut policy = aidash_server::config::ScratchOperatorPolicy::default();
+			policy.task_pods.capacity_wait_minutes = Some(1);
+			policy
+		}
+		_ => Default::default(),
+	};
+	let runtime = common::runtime_with_scratch_policy(database, http_client, policy);
 	async move {
 		let mut owner = runtime.await;
 		let f = &mut owner.federation;
@@ -375,12 +410,7 @@ fn core_runtime(
 		};
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
-			FixtureRunner::Profile => {
-				// A live capacity check should not wait the default ten minutes
-				// before a tool call gives up on cluster room (#1384).
-				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
-				(*Runtime::from_env().unwrap().0).clone()
-			}
+			FixtureRunner::Profile => (*Runtime::from_env().unwrap().0).clone(),
 			FixtureRunner::Disabled | FixtureRunner::Stub(_) | FixtureRunner::Preview => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],

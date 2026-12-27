@@ -11940,6 +11940,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -12012,6 +12018,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -12717,6 +12727,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -12789,6 +12805,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -13706,6 +13726,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -13778,6 +13804,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -15045,6 +15075,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -15117,6 +15153,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -15822,6 +15862,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -15894,6 +15940,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -16599,6 +16649,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -16671,6 +16727,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -17448,6 +17508,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -17520,6 +17586,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -18812,6 +18882,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -18884,6 +18960,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -19589,6 +19669,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -19661,6 +19747,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"
@@ -20366,6 +20456,12 @@
           },
           "RuntimeResult": {
             "properties": {
+              "corrected_offset": {
+                "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "deadline_expired": {
                 "description": "True when the command was still running at its time limit. Absent otherwise.",
                 "type": ["boolean", "null"]
@@ -20438,6 +20534,10 @@
               },
               "truncated": {
                 "type": "boolean"
+              },
+              "waiting_reason": {
+                "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+                "type": ["string", "null"]
               },
               "writer_frozen": {
                 "type": "boolean"

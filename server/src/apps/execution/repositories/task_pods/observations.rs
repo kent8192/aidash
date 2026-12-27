@@ -796,7 +796,15 @@ pub(super) async fn ingest(
 			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation.clone()), now).await?;
 			if applied.step.ignored.is_none() {
-				record_capacity(tx, &tenant, task, current, report).await?;
+				record_capacity(
+					tx,
+					&tenant,
+					applied.rows.layer.scratch_space_id,
+					task,
+					current,
+					report,
+				)
+				.await?;
 				if current
 					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
 					&& let Some(base) = &report.base
@@ -914,13 +922,14 @@ fn identify_bare_node(row: &mut TaskPod, uid: &str, seen: &str) {
 async fn record_capacity(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
+	space: Uuid,
 	task: Uuid,
 	current: bool,
 	report: &Report,
 ) -> Result<()> {
 	match (&report.observation.kind, report.capacity) {
 		(ObservationKind::PodStarted { .. }, Some(Some(capacity))) if current => {
-			waits::record_reported(tx, tenant, task, capacity.kind(), capacity.reason()).await
+			waits::record_pod_capacity(tx, tenant, space, task, capacity).await
 		}
 		(ObservationKind::PodStarted { .. }, Some(None)) if current => {
 			waits::clear_reported(tx, task).await

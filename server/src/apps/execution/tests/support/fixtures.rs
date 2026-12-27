@@ -1931,6 +1931,14 @@ pub async fn configure_webhook_store(f: &mut Federation) {
 
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
+	runtime_with_scratch_policy(execution_database, http_client, Default::default())
+}
+
+pub fn runtime_with_scratch_policy(
+	execution_database: DatabaseFuture,
+	http_client: reqwest::Client,
+	scratch_policy: aidash_server::config::ScratchOperatorPolicy,
+) -> RuntimeFuture {
 	async move {
 		let database = execution_database.await;
 		// Establish the fixture default once. The page-reading target opts in
@@ -1971,7 +1979,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			registry,
 			config: Config {
 				smtp: None,
-				scratch_policy: Default::default(),
+				scratch_policy,
 				egress_prices: Default::default(),
 				credential_max_seconds: 90 * 24 * 60 * 60,
 				deployment: aidash_domain::nodes::DeploymentId::parse("aidash://execution-test")
