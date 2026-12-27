@@ -546,8 +546,7 @@ async fn stop_generation(
 		.scoped_with(outside, &scope, async |tx| {
 			crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true).await?;
 			crate::transactions::gate::read_in(tx).await?;
-			let request =
-				crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
+			let request = crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
 			if request.node.as_str() != job.node {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::WrongScope,
