@@ -445,6 +445,14 @@ async fn a_release_deletes_only_the_claim_it_names() {
 	assert_eq!(rig.claim_uid(&claim), uid);
 	accepted(&rig.server, &request("pod_stop")).await;
 
+	// An incomplete read does not identify a replacement.
+	let held = rig.cluster.claim(&claim).unwrap();
+	let mut partial = held.clone();
+	partial.metadata.uid = Some(String::new());
+	rig.cluster.put_claim(partial);
+	assert_eq!(send(&rig.server, &release).await.0, 503);
+	rig.cluster.put_claim(held);
+
 	// The claim it means is gone already; the one in its place stays.
 	let other = rig.release("00000000-0000-0000-0000-0000000000aa");
 	assert_eq!(accepted(&rig.server, &other).await, gone);
@@ -471,6 +479,29 @@ async fn a_release_deletes_only_the_claim_it_names() {
 		.store(false, Ordering::SeqCst);
 	rig.cluster.lose_claim(&claim);
 	assert_eq!(accepted(&rig.server, &release).await, gone);
+}
+
+#[tokio::test]
+async fn a_deleting_claim_without_a_uid_does_not_confirm_release() {
+	let rig = Rig::new().await;
+	let (_, claim) = rig.running().await;
+	let release = rig.release(&rig.claim_uid(&claim));
+	accepted(&rig.server, &request("pod_stop")).await;
+	rig.cluster
+		.keep_deleted_claims
+		.store(true, Ordering::SeqCst);
+	rig.cluster
+		.omit_deleting_claim_uid
+		.store(true, Ordering::SeqCst);
+	refused(&rig.server, &release, "purge_unconfirmed").await;
+	assert!(
+		rig.cluster
+			.claim(&claim)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_some()
+	);
 }
 
 #[tokio::test]

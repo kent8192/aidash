@@ -539,7 +539,12 @@ impl Controller {
 		let Some(claim) = self.kube.get_claim(name).await.map_err(|_| unavailable())? else {
 			return Ok(None);
 		};
-		let uid = claim.metadata.uid.clone().ok_or_else(unavailable)?;
+		let uid = claim
+			.metadata
+			.uid
+			.clone()
+			.filter(|uid| !uid.is_empty())
+			.ok_or_else(unavailable)?;
 		if named.is_some_and(|named| named != uid) {
 			return Ok(None);
 		}
