@@ -170,12 +170,11 @@ fn map_error(err: TenantAppsError) -> aidash_application::Error {
 /// Tenant Configurator acting as the administrator in its Thread.
 pub(crate) async fn execute(
 	f: &Federation,
-	run: &aidash_domain::Run,
+	caller: &Caller,
 	builtins: &[BuiltinAppPackage],
 	name: &str,
 	input: Value,
 ) -> aidash_application::Result<Value> {
-	let caller = Caller::from_run(f, run).await?;
 	let identity = caller.actor();
 	let crate::authorization::identity::Actor::Subject(subject_identity) = identity else {
 		return Err(aidash_application::Error::ForbiddenBecause(

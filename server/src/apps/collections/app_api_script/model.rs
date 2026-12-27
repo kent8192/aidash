@@ -121,13 +121,14 @@ pub(super) fn require_declared(scope: &AppCallerScope, model: &str) -> Result<()
 
 /// Resolves `generateWithModel(input)`.
 pub async fn generate_with_model(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	input: GenerateWithModelInput,
 ) -> Result<GenerateWithModelResultObject> {
 	let declared = require_declared(scope, &input.model);
-	audited(f, identity, scope, ("model", &input.node), declared).await?;
+	audited(outside, f, identity, scope, ("model", &input.node), declared).await?;
 	let node = node_of(scope, &input.node)?;
 	let named = EntityRef::parse_short(&input.model)
 		.ok_or_else(|| Error::Invalid("model must be '<id>' or '<id>@<version>'".into()))?;

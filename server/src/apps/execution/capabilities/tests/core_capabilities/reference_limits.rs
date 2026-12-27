@@ -42,15 +42,18 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		assert!(ready["extraction"].is_null());
 		bindings.push(added["attachment"].clone());
 	}
-	let before =
+	let before = aidash_server::database::test_root(async |outside| {
 		c.f.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0",
 			)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let source = register_reference_source(&c, "fixture-reference-set", &bindings).await;
 	let input = json!({"idempotency_key":Uuid::new_v4(),"source_version":"1.1.0","new_version":"1.2.0","bindings":[source],"remove_default":[]});
 	let path = "/api/agents/research/capabilities";
@@ -62,14 +65,18 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		json!("fixture-reference-set")
 	);
 	assert_eq!(
-		c.f.registry
+		aidash_server::database::test_root(async |outside| c
+			.f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				"research",
 				"1.1.0"
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		before
 	);
 	stop.send(true).unwrap();
@@ -214,7 +221,11 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	let bytes = extraction_case.bytes;
 	let upload = tus_upload(&c.app, &c.token, "blank.pdf", "application/pdf", &bytes).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = c.f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	let mut model = aidash_server::database::test_root(async |outside| {
+		c.f.registry.get(outside, &tenant, "model", "1.0.0").await
+	})
+	.await
+	.unwrap();
 	model.id = "document-vision".into();
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{"tag":"fixture/verified","formats":["image/png"],"source":"fixture","verified_at":chrono::Utc::now() - chrono::Duration::minutes(1),"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
@@ -244,8 +255,12 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	.await;
 	assert_eq!(status, 200, "{result}");
 	assert!(
-		work_once(&c.f.store, async |claimed| extract(&c.f.store, claimed)
-			.await)
+		aidash_server::database::test_root(async |outside| work_once(
+			outside,
+			&c.f.store,
+			async |claimed| extract(&c.f.store, claimed).await
+		)
+		.await)
 		.await
 		.unwrap()
 	);
@@ -258,7 +273,12 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{claim}");
-	let run = c.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let file = aidash_domain::registry::knowledge::delivery::file_id(
 		source["id"].as_str().unwrap(),
 		source["version"].as_str().unwrap(),

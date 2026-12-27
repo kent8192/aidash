@@ -295,7 +295,11 @@ impl SendPhases for Local<'_> {
 		// began to move.
 		let current = self
 			.store
-			.run(&TenancyScope::tenant(&admitted.tenant)?, self.run.id)
+			.run(
+				outside,
+				&TenancyScope::tenant(&admitted.tenant)?,
+				self.run.id,
+			)
 			.await?;
 		if current.metadata().phase.is_terminal()
 			|| current.control != aidash_domain::RunControl::Active
@@ -303,6 +307,7 @@ impl SendPhases for Local<'_> {
 			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 		}
 		let unchanged = task_pods::unchanged(
+			outside,
 			self.store,
 			&admitted.tenant,
 			self.run.task_id,

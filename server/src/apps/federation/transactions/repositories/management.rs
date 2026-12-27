@@ -37,18 +37,25 @@ impl ManagementRepository for Repository {
 	}
 	async fn candidates(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		identity: &ExecutionPrincipal,
 		cursor: Option<(DateTime<Utc>, Uuid)>,
 	) -> Result<Vec<Status>> {
-		plumbing(&self.runtime, async |tx| {
+		plumbing(outside, &self.runtime, async |tx| {
 			coordinator_records::visible_candidates(tx, identity, cursor).await
 		})
 		.await
 		.map(|rows| rows.into_iter().map(Into::into).collect())
 		.map_err(Into::into)
 	}
-	async fn require_owner(&self, identity: &ExecutionPrincipal, id: Uuid) -> Result<()> {
+	async fn require_owner(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		identity: &ExecutionPrincipal,
+		id: Uuid,
+	) -> Result<()> {
 		control::require_owner(
+			outside,
 			&crate::bootstrap::transaction_authority_repository(&self.runtime),
 			identity,
 			id,
@@ -58,11 +65,13 @@ impl ManagementRepository for Repository {
 	}
 	async fn authorize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		identity: &ExecutionPrincipal,
 		state: &Status,
 		action: &str,
 	) -> Result<()> {
 		control::manage(
+			outside,
 			Arc::new(crate::bootstrap::transaction_authority_repository(
 				&self.runtime,
 			)),
@@ -77,13 +86,21 @@ impl ManagementRepository for Repository {
 			Error::from(error).into()
 		})
 	}
-	async fn status(&self, id: Uuid) -> Result<Status> {
+	async fn status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Status> {
 		crate::bootstrap::transaction_coordinator(&self.runtime)
-			.status(id)
+			.status(outside, id)
 			.await
 	}
-	async fn history(&self, id: Uuid) -> Result<(Vec<Vote>, Vec<History>)> {
-		Ok(plumbing(&self.runtime, async |db| {
+	async fn history(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<(Vec<Vote>, Vec<History>)> {
+		Ok(plumbing(outside, &self.runtime, async |db| {
 			let votes = coordinator_records::votes(db, id)
 				.await?
 				.into_iter()
@@ -98,10 +115,15 @@ impl ManagementRepository for Repository {
 		})
 		.await?)
 	}
-	async fn participants(&self) -> Result<Vec<LocalStatus>> {
-		plumbing(&self.runtime, async |tx| AtomicParticipant::page(tx).await)
-			.await
-			.map(|rows| rows.into_iter().map(Into::into).collect())
-			.map_err(Into::into)
+	async fn participants(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<LocalStatus>> {
+		plumbing(outside, &self.runtime, async |tx| {
+			AtomicParticipant::page(tx).await
+		})
+		.await
+		.map(|rows| rows.into_iter().map(Into::into).collect())
+		.map_err(Into::into)
 	}
 }

@@ -7,6 +7,7 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias, schema_digest,
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::Authorization,
 	domain::{Run, RunControlAction},
@@ -187,11 +188,15 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	tenant_root(&f, "acme").await;
 	if secret.is_some() {
 		let store = Arc::new(
-			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
-				f.store.control_pool.clone(),
-				"11".repeat(32).into(),
-				vec![],
-			)
+			test_root(async |outside| {
+				aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+					outside,
+					f.store.control_pool.clone(),
+					"11".repeat(32).into(),
+					vec![],
+				)
+				.await
+			})
 			.await
 			.unwrap(),
 		);
@@ -212,19 +217,23 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.host_str()
 			.unwrap()
 			.to_owned();
-		service
-			.put(
-				"acme",
-				"docs-token",
-				aidash_application::tenant_secrets::Put {
-					expected_revision: 0,
-					value: Some(SECRET_VALUE.into()),
-					hosts: Some(vec![host]),
-				},
-				"fixture",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			service
+				.put(
+					outside,
+					"acme",
+					"docs-token",
+					aidash_application::tenant_secrets::Put {
+						expected_revision: 0,
+						value: Some(SECRET_VALUE.into()),
+						hosts: Some(vec![host]),
+					},
+					"fixture",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		f.store.tenant_secrets = Some(service);
 		f.registry = f.registry.clone().with_tenant_secrets(true);
 		// HTTP routes resolve the runtime the application injects.
@@ -291,10 +300,13 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		f.registry
-			.register(&tenant, serde_json::from_value(entry).unwrap())
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			f.registry
+				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
+				.await
+		})
+		.await
+		.unwrap();
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -355,7 +367,12 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	World {
 		f,
 		token,
@@ -374,22 +391,28 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run) -> bool) -> Run {
 	for _ in 0..60 {
 		harness.worker_once().await.unwrap();
-		let current = world
-			.f
-			.store
-			.run(&TEST_FIXTURE, world.run.id)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world
+				.f
+				.store
+				.run(outside, &TEST_FIXTURE, world.run.id)
+				.await
+		})
+		.await
+		.unwrap();
 		if done(&current) {
 			return current;
 		}
 	}
-	let current = world
-		.f
-		.store
-		.run(&TEST_FIXTURE, world.run.id)
-		.await
-		.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, world.run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
@@ -399,16 +422,19 @@ async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run)
 }
 
 async fn events(world: &World, kind: &str) -> Vec<Value> {
-	world
-		.f
-		.store
-		.events(&TEST_FIXTURE, 0, Some(world.run.thread_id), 1000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| event.kind == kind)
-		.map(|event| event.data)
-		.collect()
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.events(outside, &TEST_FIXTURE, 0, Some(world.run.thread_id), 1000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| event.kind == kind)
+	.map(|event| event.data)
+	.collect()
 }
 
 fn results(run: &Run) -> Vec<(String, Value)> {
@@ -458,12 +484,15 @@ impl Drop for WorkerTask {
 async fn wait_for_run(world: &World, mut done: impl FnMut(&Run) -> bool) -> Run {
 	tokio::time::timeout(std::time::Duration::from_secs(20), async {
 		loop {
-			let run = world
-				.f
-				.store
-				.run(&TEST_FIXTURE, world.run.id)
-				.await
-				.unwrap();
+			let run = aidash_server::database::test_root(async |outside| {
+				world
+					.f
+					.store
+					.run(outside, &TEST_FIXTURE, world.run.id)
+					.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				run.causes.current_wait.is_none(),
 				"worker failed: {:?}",
@@ -746,12 +775,15 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 	let finished = loop {
 		let step_started = chrono::Utc::now();
 		harness.worker_once().await.unwrap();
-		let current = world
-			.f
-			.store
-			.run(&TEST_FIXTURE, world.run.id)
-			.await
-			.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			world
+				.f
+				.store
+				.run(outside, &TEST_FIXTURE, world.run.id)
+				.await
+		})
+		.await
+		.unwrap();
 		if current.phase().as_str() == "COMPLETED" || current.control.as_str() == "PAUSED" {
 			break current;
 		}
@@ -852,7 +884,11 @@ async fn add_policy(world: &World, policy: Value) {
 	let authorization = Authorization {
 		pool: world.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"].as_array_mut().unwrap().push(policy);
 	authorization
@@ -896,10 +932,13 @@ async fn secret_readiness_reports_a_plugin_servers_shared_secret(
 	let ready = readiness().await;
 	let service = world.f.store.tenant_secrets.clone().unwrap();
 	let stored = service.get("acme", "docs-token").await.unwrap();
-	service
-		.delete("acme", "docs-token", stored.revision, "fixture")
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		service
+			.delete(outside, "acme", "docs-token", stored.revision, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
 	let missing = readiness().await;
 
 	assert_eq!(ready["kind"], "agent_plugin_server");
@@ -1044,25 +1083,29 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 	let after_refusal = row_counts(&world).await;
 
 	// With a personal secret of that name, the listing carries it.
-	world
-		.f
-		.store
-		.tenant_secrets
-		.as_ref()
-		.unwrap()
-		.put_owned(
-			"acme",
-			Some("alice"),
-			"docs-token",
-			aidash_application::tenant_secrets::Put {
-				expected_revision: 0,
-				value: Some(PERSONAL_VALUE.into()),
-				hosts: Some(vec!["127.0.0.1".into()]),
-			},
-			"alice",
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.tenant_secrets
+			.as_ref()
+			.unwrap()
+			.put_owned(
+				outside,
+				"acme",
+				Some("alice"),
+				"docs-token",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some(PERSONAL_VALUE.into()),
+					hosts: Some(vec!["127.0.0.1".into()]),
+				},
+				"alice",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let with_personal = row_counts(&world).await;
 	let (status, listed) = request(
 		&world.app,
@@ -1126,7 +1169,11 @@ async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
 	let authorization = Authorization {
 		pool: world.f.store.pool.clone(),
 	};
-	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["subjects"]["bob"] = json!({"kind":"user"});
 	bundle["policies"]
@@ -1311,12 +1358,15 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 	if action == RunControlAction::Cancel {
 		step_until(&harness, &world, |run| run.phase().as_str() == "CANCELLED").await;
 	}
-	let controlled = world
-		.f
-		.store
-		.run(&TEST_FIXTURE, world.run.id)
-		.await
-		.unwrap();
+	let controlled = aidash_server::database::test_root(async |outside| {
+		world
+			.f
+			.store
+			.run(outside, &TEST_FIXTURE, world.run.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(controlled.control, action.control());
 	// A pause runs no worker: control must close the quiet retained session itself.
 	for _ in 0..50 {
@@ -1776,20 +1826,26 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 	let WaitingState::Human { request_id, .. } = wait.as_ref() else {
 		unreachable!()
 	};
-	let limit = world.f.run_message_limit(&waiting).await.unwrap();
-	world
-		.f
-		.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			waiting.id,
-			"human",
-			"Follow-up while waiting",
-			"during-mcp-wait",
-			limit,
-		)
+	let limit = test_root(async |outside| world.f.run_message_limit(outside, &waiting).await)
 		.await
 		.unwrap();
+	test_root(async |outside| {
+		world
+			.f
+			.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				waiting.id,
+				"human",
+				"Follow-up while waiting",
+				"during-mcp-wait",
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, response) = request(
 		&world.app,
 		&world.token,

@@ -12,13 +12,17 @@ async fn host_key_rotation_preserves_the_active_binding(#[future(awt)] endpoint:
 	let mut service = real_service(&f, store.clone());
 	service.supplied_keys = true;
 	let write = async |target, key: &str| {
-		store_key_for_test(
-			&service,
-			"alpha",
-			Provider::Openrouter,
-			target,
-			key.to_owned().into(),
-		)
+		aidash_server::database::test_root(async |outside| {
+			store_key_for_test(
+				outside,
+				&service,
+				"alpha",
+				Provider::Openrouter,
+				target,
+				key.to_owned().into(),
+			)
+			.await
+		})
 		.await
 	};
 	let first = Uuid::now_v7();
@@ -53,14 +57,18 @@ async fn host_key_rotation_preserves_the_active_binding(#[future(awt)] endpoint:
 		));
 		let row = service.repository.get("alpha", id).await.unwrap();
 		assert!(row.key_digest.is_none());
-		let pinned = store
-			.read(
-				"alpha",
-				&row.secret_resource,
-				row.pinned_version.as_deref().unwrap(),
-			)
-			.await
-			.unwrap();
+		let pinned = aidash_server::database::test_root(async |outside| {
+			store
+				.read(
+					outside,
+					"alpha",
+					&row.secret_resource,
+					row.pinned_version.as_deref().unwrap(),
+				)
+				.await
+		})
+		.await
+		.unwrap();
 		assert_eq!(pinned.expose_secret(), format!("{key}-rotated"));
 	}
 	let bindings = service.repository.bindings("alpha").await.unwrap();

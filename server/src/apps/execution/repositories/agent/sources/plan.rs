@@ -204,7 +204,7 @@ impl Environment<'_> {
 					.map(|block| block.text.as_str())
 					.collect::<String>()
 			))),
-			Slot::References => self.documents(frame.entry).await.map(Some),
+			Slot::References => self.documents(outside, frame.entry).await.map(Some),
 			Slot::ReferenceImages => {
 				async {
 					let authority = self.authority.as_ref().ok_or(

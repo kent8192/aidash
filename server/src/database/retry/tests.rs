@@ -2,6 +2,22 @@ use super::*;
 use rstest::rstest;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Drives [`Waits`] as its callers do.
+async fn until<T>(
+	what: &'static str,
+	retryable: impl Fn(&Error) -> bool,
+	mut attempt: impl AsyncFnMut() -> Result<T>,
+) -> Result<T> {
+	let mut waits = Waits::begin(what);
+	loop {
+		match attempt().await {
+			Ok(value) => return Ok(value),
+			Err(error) if retryable(&error) => waits.refused(&error).await,
+			Err(error) => return Err(error),
+		}
+	}
+}
+
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn waits_out_temporary_failures_until_the_attempt_succeeds() {

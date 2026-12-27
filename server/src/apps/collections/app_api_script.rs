@@ -63,6 +63,7 @@ const UNDECLARED: Error =
 /// Records in the read audit that the caller asked for what its version does not
 /// declare, as Records, Aidash data and notices do.
 async fn audited(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -71,6 +72,7 @@ async fn audited(
 ) -> Result<()> {
 	if declared.as_ref().is_err_and(Error::is_forbidden) {
 		audit_refusal(
+			outside,
 			&f.store,
 			identity,
 			scope.app_version_id,

@@ -16,6 +16,7 @@ use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand,
 	test_database::{DatabaseFixture, database},
 };
+use crate::database::test_root;
 use aidash_application::{ports::blob_store::BlobStore, scratch::space_base::TaskPlacement};
 use aidash_domain::{
 	capabilities::Digest,
@@ -220,8 +221,12 @@ async fn forget_layer(rig: &Rig, layer: Uuid, placed: &TaskPlacement) {
 
 /// Claim the command that is due first, as a worker does.
 async fn claim_due(rig: &Rig, timing: Timing) -> Option<Claimed> {
-	let (command, _) = claim::peek(&rig.store).await.unwrap()?;
-	claim::claim(&rig.store, command, timing).await.unwrap()
+	let (command, _) = test_root(async |outside| claim::peek(outside, &rig.store).await)
+		.await
+		.unwrap()?;
+	test_root(async |outside| claim::claim(outside, &rig.store, command, timing).await)
+		.await
+		.unwrap()
 }
 
 /// Claim the due command and build its tree, stopping before Phase C.
@@ -229,14 +234,18 @@ async fn mid_flight(rig: &Rig, timing: Timing) -> (Claimed, construct::Built) {
 	let (_stop, stopping) = watch::channel(false);
 	let permit = snapshot::spool_permit(1 << 20).await.unwrap();
 	let claimed = claim_due(rig, timing).await.expect("the command is due");
-	let built = construct::run(
-		&rig.store,
-		&claimed,
-		Some(permit),
-		snapshot::spool_capacity(),
-		Arc::new(AtomicBool::new(false)),
-		&stopping,
-	)
+	let built = test_root(async |outside| {
+		construct::run(
+			outside,
+			&rig.store,
+			&claimed,
+			Some(permit),
+			snapshot::spool_capacity(),
+			Arc::new(AtomicBool::new(false)),
+			&stopping,
+		)
+		.await
+	})
 	.await
 	.unwrap_or_else(|failure| panic!("the build succeeds: {failure:?}"));
 	(claimed, built)
@@ -374,8 +383,15 @@ async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 async fn drain(rig: &Rig) {
 	let (_stop, stopping) = watch::channel(false);
 	for _ in 0..16 {
-		if !once(&rig.store, FAST, &stopping).await.unwrap() {
-			return super::super::events::folds(&rig.store).await.unwrap();
+		if !test_root(async |outside| once(outside, &rig.store, FAST, &stopping).await)
+			.await
+			.unwrap()
+		{
+			return test_root(async |outside| {
+				super::super::events::folds(outside, &rig.store).await
+			})
+			.await
+			.unwrap();
 		}
 	}
 	panic!("the Materializer kept finding work");
@@ -383,7 +399,9 @@ async fn drain(rig: &Rig) {
 
 /// Collect the Space's unreferenced versions under its locks.
 async fn collect(rig: &Rig) {
-	collect_abandoned(&rig.store, rig.space).await.unwrap();
+	test_root(async |outside| collect_abandoned(outside, &rig.store, rig.space).await)
+		.await
+		.unwrap();
 }
 
 /// A version of `files` that nothing names yet.
@@ -602,8 +620,12 @@ async fn the_layer_outbox_never_runs_a_materialize_command(#[future] database: D
 	let queued = materialize_commands(&rig).await;
 	assert_eq!(queued.len(), 1);
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
-	outbox::run(&rig.store).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
+	test_root(async |outside| outbox::run(outside, &rig.store).await)
+		.await
+		.unwrap();
 
 	let commands = materialize_commands(&rig).await;
 	assert_eq!(commands.len(), 1);
@@ -758,11 +780,16 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 		let now = lifecycle::clock(Utc::now());
 		rig.step(layer, Event::ThreadDeleted, now).await;
 	}
-	let failure = construct::finalize(&rig.store, &claimed, built)
-		.await
-		.expect_err("nothing publishes");
+	let failure =
+		test_root(async |outside| construct::finalize(outside, &rig.store, &claimed, built).await)
+			.await
+			.expect_err("nothing publishes");
 	assert!(matches!(failure, Failure::Stale), "{failure:?}");
-	settle(&rig.store, &claimed, failure, FAST).await.unwrap();
+	crate::database::test_root(async |outside| {
+		settle(outside, &rig.store, &claimed, failure, FAST).await
+	})
+	.await
+	.unwrap();
 
 	assert!(materialize_commands(&rig).await.is_empty());
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
@@ -776,7 +803,9 @@ async fn a_tree_invalidated_mid_flight_publishes_nothing_and_its_versions_are_co
 			"the request ended: {status:?}"
 		);
 	}
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	for version in begun {
 		assert!(
 			!version_exists(&rig, version).await,
@@ -810,14 +839,18 @@ async fn coalesced_requests_a_crash_and_a_lost_command_converge_on_one_tree(
 	let (_stop, stopping) = watch::channel(false);
 	let permit = snapshot::spool_permit(1 << 20).await.unwrap();
 	let claimed = claim_due(&rig, short).await.expect("the command is due");
-	let built = construct::run(
-		&rig.store,
-		&claimed,
-		Some(permit),
-		snapshot::spool_capacity(),
-		Arc::new(AtomicBool::new(false)),
-		&stopping,
-	)
+	let built = test_root(async |outside| {
+		construct::run(
+			outside,
+			&rig.store,
+			&claimed,
+			Some(permit),
+			snapshot::spool_capacity(),
+			Arc::new(AtomicBool::new(false)),
+			&stopping,
+		)
+		.await
+	})
 	.await
 	.unwrap_or_else(|failure| panic!("the build succeeds: {failure:?}"));
 	let crashed = built.tree;
@@ -844,12 +877,16 @@ async fn coalesced_requests_a_crash_and_a_lost_command_converge_on_one_tree(
 		.execute(rig.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	let requeued = materialize_commands(&rig).await;
 	assert_eq!(requeued.len(), 1);
 	assert_eq!(requeued[0].checkpoint_id, Some(id));
 	// Maintenance is idempotent: a second pass adds nothing.
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert_eq!(materialize_commands(&rig).await.len(), 1);
 
 	drain(&rig).await;
@@ -894,7 +931,9 @@ async fn concurrent_workers_on_identical_archives_share_one_tree(
 	let worker = || {
 		let store = rig.store.clone();
 		let stopping = stopping.clone();
-		tokio::spawn(async move { once(&store, FAST, &stopping).await })
+		tokio::spawn(async move {
+			test_root(async |outside| once(outside, &store, FAST, &stopping).await).await
+		})
 	};
 	let (a, b) = tokio::join!(worker(), worker());
 	a.unwrap().unwrap();
@@ -954,16 +993,22 @@ async fn a_worker_claims_only_the_archive_it_reserved_for(#[future] database: Da
 	.await
 	.unwrap();
 
-	let (first, _) = claim::peek(&rig.store).await.unwrap().unwrap();
-	let (second, _) = claim::peek(&rig.store).await.unwrap().unwrap();
+	let (first, _) = test_root(async |outside| claim::peek(outside, &rig.store).await)
+		.await
+		.unwrap()
+		.unwrap();
+	let (second, _) = test_root(async |outside| claim::peek(outside, &rig.store).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(first, second, "both workers see the oversized archive");
-	let claimed = claim::claim(&rig.store, first, FAST)
+	let claimed = test_root(async |outside| claim::claim(outside, &rig.store, first, FAST).await)
 		.await
 		.unwrap()
 		.expect("the first worker claims it");
 	assert_eq!(claimed.checkpoint, oversized);
 	assert!(
-		claim::claim(&rig.store, second, FAST)
+		test_root(async |outside| claim::claim(outside, &rig.store, second, FAST).await)
 			.await
 			.unwrap()
 			.is_none(),
@@ -1028,7 +1073,9 @@ async fn a_taken_over_claim_outlives_its_first_worker_and_a_late_recovery(
 	assert_eq!(claim_of(&rig, id).await.unwrap().0, Some(new.token));
 
 	expire_in(&rig, 5).await;
-	claim::renew(&rig.store, FAST).await.unwrap();
+	test_root(async |outside| claim::renew(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	let (token, expires) = claim_of(&rig, id).await.unwrap();
 	assert_eq!(token, Some(new.token));
 	assert!(
@@ -1248,12 +1295,16 @@ async fn a_long_materialization_keeps_its_claim_without_holding_the_layer(
 	let heartbeat = {
 		let store = rig.store.clone();
 		let stopping = stopping.clone();
-		tokio::spawn(async move { heartbeat_with(&store, stopping, timing).await })
+		tokio::spawn(async move {
+			test_root(async |outside| heartbeat_with(outside, &store, stopping, timing).await).await
+		})
 	};
 	let worker = {
 		let store = rig.store.clone();
 		let stopping = stopping.clone();
-		tokio::spawn(async move { once(&store, timing, &stopping).await })
+		tokio::spawn(async move {
+			test_root(async |outside| once(outside, &store, timing, &stopping).await).await
+		})
 	};
 	timeout(PROMPT, gate.entered.notified())
 		.await
@@ -1276,24 +1327,33 @@ async fn a_long_materialization_keeps_its_claim_without_holding_the_layer(
 	assert!(matches!(tree(&rig, held).await, read::TreeStatus::Pending));
 
 	// The Layer outbox runs without waiting and leaves the command alone.
-	timeout(PROMPT, outbox::run(&rig.store))
-		.await
-		.expect("the Layer outbox is not blocked")
-		.unwrap();
-	timeout(PROMPT, outbox::run_layer_now(&rig.store, layer))
-		.await
-		.expect("the Layer's own commands are not blocked")
-		.unwrap();
+	timeout(
+		PROMPT,
+		test_root(async |outside| outbox::run(outside, &rig.store).await),
+	)
+	.await
+	.expect("the Layer outbox is not blocked")
+	.unwrap();
+	timeout(
+		PROMPT,
+		test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await),
+	)
+	.await
+	.expect("the Layer's own commands are not blocked")
+	.unwrap();
 	assert_eq!(claim_of(&rig, held).await.unwrap().0, Some(token));
 
 	// Another tree of the same Space publishes meanwhile.
 	request(&rig, layer, other).await;
 	let (_other_stop, other_stopping) = watch::channel(false);
 	assert!(
-		timeout(PROMPT, once(&rig.store, timing, &other_stopping))
-			.await
-			.expect("another tree is not blocked")
-			.unwrap()
+		timeout(
+			PROMPT,
+			test_root(async |outside| once(outside, &rig.store, timing, &other_stopping).await)
+		)
+		.await
+		.expect("another tree is not blocked")
+		.unwrap()
 	);
 	ready(&rig, other).await;
 
@@ -1350,13 +1410,17 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	assert_eq!(paused.materialization_attempts, 0);
 	assert!(materialize_commands(&rig).await.is_empty());
 	// A paused tree's half-built versions are not pending; collect them.
-	maintain(
-		&rig.store,
-		Timing {
-			quota_retry: Duration::from_secs(3600),
-			..FAST
-		},
-	)
+	crate::database::test_root(async |outside| {
+		maintain(
+			outside,
+			&rig.store,
+			Timing {
+				quota_retry: Duration::from_secs(3600),
+				..FAST
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -1371,7 +1435,9 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	);
 
 	set_retained_limit(&rig, None).await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
 	assert_eq!(materialize_commands(&rig).await.len(), 1);
 
@@ -1463,7 +1529,9 @@ async fn collection_keeps_what_trees_name_and_drops_abandoned_construction(
 		now,
 	)
 	.await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	assert!(!version_exists(&rig, constructing.id).await);
 	assert!(version_exists(&rig, published.effective_work.id).await);
 	assert!(version_exists(&rig, patch.id).await);
@@ -1535,7 +1603,9 @@ async fn a_checkpoint_wait_progresses_only_while_its_tree_is_pending(
 	let new = claim_due(&rig, FAST)
 		.await
 		.expect("the lapsed claim is due");
-	conclude(&rig.store, &old, Ok(built), FAST).await.unwrap();
+	test_root(async |outside| conclude(outside, &rig.store, &old, Ok(built), FAST).await)
+		.await
+		.unwrap();
 	assert!(progressing(&rig).await, "the successor still builds it");
 	assert!(!due(&rig).await, "the waiter keeps its backoff");
 	assert_eq!(claim_of(&rig, id).await.unwrap().0, Some(new.token));
@@ -1576,9 +1646,11 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 	let seen = rig.rows(layer).await.layer;
 	let capture = lifecycle::Capture::of(&seen, placed.fence.task_generation);
 
-	preservation::pin_inputs(&rig.store, &seen, placed.fence)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		preservation::pin_inputs(outside, &rig.store, &seen, placed.fence).await
+	})
+	.await
+	.unwrap();
 
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let pins = crate::apps::execution::models::task_pods::LayerCapture::objects()
@@ -1608,9 +1680,11 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 	assert!(version_exists(&rig, patch.id).await);
 
 	// The stale read no longer names what the Layer does.
-	let refused = preservation::pin_inputs(&rig.store, &seen, placed.fence)
-		.await
-		.expect_err("a moved Layer is not pinned from a stale read");
+	let refused = test_root(async |outside| {
+		preservation::pin_inputs(outside, &rig.store, &seen, placed.fence).await
+	})
+	.await
+	.expect_err("a moved Layer is not pinned from a stale read");
 	assert!(matches!(refused, crate::Error::Conflict(_)), "{refused:?}");
 
 	// The finished copy is recorded against the versions it was taken from,

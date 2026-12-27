@@ -3,6 +3,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::database::test_root;
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 use std::time::Duration;
 
@@ -484,10 +485,13 @@ async fn conductor(store: &Store) -> (Run, Uuid) {
 		conductor::VERSION,
 	)
 	.await;
-	let credential = Authorization {
-		pool: store.pool.clone(),
-	}
-	.issue_credential(TENANT, "alice", 3600, "fixture")
+	let credential = test_root(async |outside| {
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.issue_credential(outside, TENANT, "alice", 3600, "fixture")
+		.await
+	})
 	.await
 	.unwrap();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -565,7 +569,12 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let receiver = root.id;
 	let blocked = while_held(
@@ -591,7 +600,12 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	assert_eq!(saved(&database, job.id).await.state, "pending");
-	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
+	assert!(
+		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let failure = with_outside(async |outside| {
 		owner
@@ -616,7 +630,9 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap(),
 		None
 	);
-	let notices = store.run_inputs(&scope, root.id).await.unwrap();
+	let notices = test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
+		.await
+		.unwrap();
 	assert_eq!(notices.len(), 1);
 	assert_eq!(
 		notices[0].idempotency_key,
@@ -672,7 +688,13 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
-		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
+		test_root(async |outside| {
+			crate::apps::execution::repositories::task_pods::ensure_base(
+				outside, &store, TENANT, space,
+			)
+			.await
+		})
+		.await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,
@@ -867,11 +889,14 @@ impl Publication {
 				.unwrap()
 		})
 		.await;
-		self.store
-			.capabilities
-			.reap_transfers(&self.store.pool, None, Duration::from_secs(30))
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			self.store
+				.capabilities
+				.reap_transfers(outside, &self.store.pool, None, Duration::from_secs(30))
+				.await
+		})
+		.await
+		.unwrap();
 		reaped
 	}
 

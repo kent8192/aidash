@@ -23,13 +23,21 @@ pub struct Meter {
 
 #[async_trait]
 impl UsageEvents for Meter {
-	async fn pod_time(&self, event: PodTime) -> aidash_application::Result<()> {
-		store::facts::pod_time(&self.pool, event)
+	async fn pod_time(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		event: PodTime,
+	) -> aidash_application::Result<()> {
+		store::facts::pod_time(outside, &self.pool, event)
 			.await
 			.map_err(Into::into)
 	}
-	async fn storage_sampled(&self, samples: Vec<StorageSample>) -> aidash_application::Result<()> {
-		store::facts::storage_sampled(&self.pool, samples)
+	async fn storage_sampled(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		samples: Vec<StorageSample>,
+	) -> aidash_application::Result<()> {
+		store::facts::storage_sampled(outside, &self.pool, samples)
 			.await
 			.map_err(Into::into)
 	}
@@ -57,6 +65,7 @@ const TICK: Duration = Duration::from_secs(3600);
 /// `billing` is what serves the requests, so that a Tier change is settled with
 /// the processor that got it.
 pub async fn maintain(
+	outside: &mut aidash_application::OutsideTx,
 	store: Store,
 	billing: Billing,
 	mut stopping: watch::Receiver<bool>,
@@ -68,10 +77,12 @@ pub async fn maintain(
 		}
 		let now = Utc::now();
 		if sampled != Some(now.date_naive()) {
-			match aidash_server::apps::execution::services::storage_usage::samples(&store, now)
-				.await
+			match aidash_server::apps::execution::services::storage_usage::samples(
+				outside, &store, now,
+			)
+			.await
 			{
-				Ok(samples) => match store.usage.storage_sampled(samples).await {
+				Ok(samples) => match store.usage.storage_sampled(outside, samples).await {
 					Ok(()) => sampled = Some(now.date_naive()),
 					Err(error) => tracing::warn!(%error, "recording the storage sample failed"),
 				},
@@ -79,6 +90,7 @@ pub async fn maintain(
 			}
 		}
 		if let Err(error) = store::sweep(
+			outside,
 			&store.control_pool,
 			cutoff(now, billing.settings.usage_retention_years),
 			now,
@@ -87,9 +99,12 @@ pub async fn maintain(
 		{
 			tracing::warn!(%error, "the usage retention sweep failed");
 		}
-		if let Err(error) = billing.reconcile_tier_changes().await {
+		if let Err(error) = billing.reconcile_tier_changes(outside).await {
 			tracing::warn!(%error, "reconciling the Tier changes failed");
 		}
+		outside
+			.require_disposed("the next pass")
+			.map_err(aidash_application::Error::from)?;
 		let _ = tokio::time::timeout(TICK, stopping.changed()).await;
 	}
 }

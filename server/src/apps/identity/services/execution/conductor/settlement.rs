@@ -1521,9 +1521,18 @@ mod tests {
 		if let Some(source) = pause {
 			use super::journal::reconcile::reconcile_subnode;
 			let fed = crate::federation::Federation::fixture(store.clone());
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				RunControl::Paused
 			);
 			if parent {
@@ -1544,11 +1553,20 @@ mod tests {
 					.await
 					.unwrap();
 			}
-			reconcile_subnode(&fed, &scope, card.id).await.unwrap();
+			crate::database::test_root(async |outside| {
+				reconcile_subnode(outside, &fed, &scope, card.id).await
+			})
+			.await
+			.unwrap();
 			let preserve =
 				parent && source == aidash_domain::ControlSource::DeploymentAdministrator;
 			assert_eq!(
-				store.run(&scope, peer_run.id).await.unwrap().control,
+				crate::database::test_root(async |outside| store
+					.run(outside, &scope, peer_run.id)
+					.await)
+				.await
+				.unwrap()
+				.control,
 				if preserve {
 					RunControl::Paused
 				} else {
@@ -1556,7 +1574,12 @@ mod tests {
 				}
 			);
 			assert_eq!(
-				store.task(&scope, peer_task.id).await.unwrap().status,
+				crate::database::test_root(async |outside| store
+					.task(outside, &scope, peer_task.id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				if preserve {
 					TaskStatus::Running
 				} else {

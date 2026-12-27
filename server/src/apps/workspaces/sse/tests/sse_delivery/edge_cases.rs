@@ -144,13 +144,12 @@ async fn buffered_resource_revocation_filters_without_rewinding(
 		.message(&TEST_FIXTURE, ws, "alice", "protected message", None)
 		.await
 		.unwrap();
-	let message = fixture
-		.f
-		.store
-		.snapshot(&TEST_FIXTURE, ws)
-		.await
-		.unwrap()
-		.messages[0]
+	let message = aidash_server::database::test_root(async |outside| {
+		fixture.f.store.snapshot(outside, &TEST_FIXTURE, ws).await
+	})
+	.await
+	.unwrap()
+	.messages[0]
 		.id;
 	let (status, visible) = request(
 		&fixture.app,
@@ -268,10 +267,13 @@ async fn duplicate_flood_preserves_fallback_and_idle_revocation(
 	// After revocation, a reader may detect denial and close the stream before
 	// the next monitor tick, so that tick is not a condition of safe closure.
 	until(|| fixture.service.snapshot().authority_checks > before.authority_checks).await;
-	aidash_server::authorization::Authorization {
-		pool: fixture.f.store.control_pool.clone(),
-	}
-	.revoke_credential("acme", fixture.credential)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.f.store.control_pool.clone(),
+		}
+		.revoke_credential(outside, "acme", fixture.credential)
+		.await
+	})
 	.await
 	.unwrap();
 	// Neither body is polled while notifications continue. Revocation must

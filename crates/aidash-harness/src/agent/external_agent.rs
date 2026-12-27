@@ -60,7 +60,7 @@ impl Executor<'_> {
 			.await?;
 		let config = run_model_config(run, entry.config)?;
 		let cache_scope = if run.context.cache_features().model_calls {
-			Some(self.environment.cache_scope(run).await?)
+			Some(self.environment.cache_scope(outside, run).await?)
 		} else {
 			None
 		};

@@ -12,17 +12,24 @@ use uuid::Uuid;
 pub trait FailureScope: Send {
 	fn metadata(&self) -> &RunMetadata;
 	fn target(&self) -> TaskStatus;
-	async fn remote_grant(&mut self) -> Result<bool>;
+	async fn remote_grant(&mut self, outside: &mut crate::OutsideTx) -> Result<bool>;
 	/// Finish an unfrozen declaration under a permanent receiver stop.
 	/// False leaves the claim intact for ordinary delivery.
-	async fn finish_cancelled_declaration(&mut self) -> Result<bool>;
-	async fn admit(&mut self) -> Result<()>;
+	async fn finish_cancelled_declaration(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+	) -> Result<bool>;
+	async fn admit(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	/// Reconcile an already-frozen remote terminal transition receipt when Home
 	/// ended the grant on the first commit and only the reply was lost.
-	async fn recover_terminal_transition(&mut self, _error: &Error) -> Result<Option<TaskStatus>> {
+	async fn recover_terminal_transition(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		_error: &Error,
+	) -> Result<Option<TaskStatus>> {
 		Ok(None)
 	}
-	async fn deliver_inputs(&mut self) -> Result<()>;
+	async fn deliver_inputs(&mut self, outside: &mut crate::OutsideTx) -> Result<()>;
 	async fn task(&mut self, outside: &mut crate::OutsideTx) -> Result<Task>;
 	async fn transition(
 		&mut self,
@@ -48,10 +55,12 @@ pub trait TerminalRepository: Send + Sync {
 	/// Claim failure responsibility and retain the Visibility Epoch for delivery.
 	async fn claim_failure(
 		&self,
+		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>>;
-	async fn pending_inputs(&self) -> Result<Option<RunMetadata>>;
-	async fn deliver_inputs(&self, run: &RunMetadata) -> Result<()>;
-	async fn defer_inputs(&self, run: Uuid) -> Result<()>;
+	async fn pending_inputs(&self, outside: &mut crate::OutsideTx) -> Result<Option<RunMetadata>>;
+	async fn deliver_inputs(&self, outside: &mut crate::OutsideTx, run: &RunMetadata)
+	-> Result<()>;
+	async fn defer_inputs(&self, outside: &mut crate::OutsideTx, run: Uuid) -> Result<()>;
 }

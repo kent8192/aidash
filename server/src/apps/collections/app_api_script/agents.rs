@@ -262,6 +262,7 @@ async fn thread_of(
 }
 
 async fn dispatch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -277,7 +278,7 @@ async fn dispatch(
 	let input = &input;
 	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
 		let declared = require_declared(scope, asked);
-		audited(f, identity, scope, ("agent", &input.node), declared).await?;
+		audited(outside, f, identity, scope, ("agent", &input.node), declared).await?;
 	}
 	let target = target(scope, input)?;
 	let node = node_of(scope, &input.node)?;
@@ -446,6 +447,7 @@ async fn create(
 /// Resolves `startAgent`: returns at once. The answer arrives as the event
 /// `agent.completed` under `event_key`.
 pub async fn start_agent(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -454,7 +456,7 @@ pub async fn start_agent(
 	let event_key = normalize_event_key(input.event_key.as_deref())?.ok_or_else(|| {
 		Error::Invalid("startAgent requires a non-empty event_key for agent.completed".into())
 	})?;
-	let call = dispatch(f, identity, scope, input, Some(event_key)).await?;
+	let call = dispatch(outside, f, identity, scope, input, Some(event_key)).await?;
 	Ok(ScriptAgentResultObject {
 		task_id: call.task_id.into(),
 		run_id: call.run_id.map(Into::into),
@@ -470,6 +472,7 @@ pub async fn start_agent(
 /// Resolves `runAgent`: waits for the Agent's answer. The Agent stops when the
 /// wait ends without one.
 pub async fn run_agent(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -483,7 +486,7 @@ pub async fn run_agent(
 	}
 	crate::http::waiting::admit(&identity.tenant)?;
 	let deadline = tokio::time::Instant::now() + timeout;
-	let call = dispatch(f, identity, scope, input, None).await?;
+	let call = dispatch(outside, f, identity, scope, input, None).await?;
 	loop {
 		match progress(f, &call).await {
 			Ok(Progress::Answered) => return answered(f, identity, scope, &call).await,

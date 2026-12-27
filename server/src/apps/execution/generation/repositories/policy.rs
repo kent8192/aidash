@@ -38,7 +38,11 @@ impl GenerationPolicies for NativePolicies {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn ids(&self, tenant: &str) -> aidash_application::Result<Vec<String>> {
+	async fn ids(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> aidash_application::Result<Vec<String>> {
 		let ids: Vec<String> = {
 			let query_bind_1 = &tenant;
 			crate::database::native::query_scalar(
@@ -52,7 +56,11 @@ impl GenerationPolicies for NativePolicies {
 					.order_by_expr(SimpleExpr::from(Expr::col(Alias::new("id"))), Order::Asc)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_all(self.store.pool.in_scope(&TenancyScope::tenant(tenant)?))
+			.scalar_all(
+				self.store
+					.pool
+					.in_scope_with(outside, &TenancyScope::tenant(tenant)?),
+			)
 			.await?
 		};
 

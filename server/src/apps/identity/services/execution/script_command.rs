@@ -42,6 +42,7 @@ impl WorkerAuthority {
 	/// The Run's authority as it is now. The caller ends it with `CallLease::end`.
 	async fn hold_for_script(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 	) -> Result<(CallLease, VisibilityEpoch)> {
@@ -50,7 +51,7 @@ impl WorkerAuthority {
 				"a Script tool runs only on the Deployment that owns its Run".into(),
 			));
 		}
-		let visibility = VisibilityEpoch::begin_for(store, "tool").await?;
+		let visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
 		let mut call = self.call().await?;
 		if let Err(error) = Self::remember_file_catalog(call.access_mut()?, run, None).await {
 			return call.end(Err(error)).await;
@@ -62,11 +63,12 @@ impl WorkerAuthority {
 	/// `UncertainConflict` is a call nobody may repeat.
 	pub(crate) async fn script_invocation(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		call: ScriptCall<'_>,
 	) -> Result<StartInvocationOutcome> {
-		let (lease, _visibility) = self.hold_for_script(store, run).await?;
+		let (lease, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			let mut access = Access::under_lease(lease.access()?).await?;
 			let result = find(&mut access, run, call).await;
@@ -94,7 +96,7 @@ impl WorkerAuthority {
 		)
 		.await?;
 		pods::require_app_writable_storage(store, &record.tenant, run.task_id).await?;
-		let (mut lease, _visibility) = self.hold_for_script(store, run).await?;
+		let (mut lease, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			// A refused call places no Pod.
 			checked(lease.access()?, run, record).await?;

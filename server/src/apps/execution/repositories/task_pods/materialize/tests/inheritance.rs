@@ -233,7 +233,9 @@ async fn a_slow_archive_of_stored_members_locks_nothing_and_uploads_only_what_is
 		held,
 		async move {
 			let (_stop, stopping) = watch::channel(false);
-			once(&store, FAST, &stopping).await.unwrap()
+			crate::database::test_root(async |outside| once(outside, &store, FAST, &stopping).await)
+				.await
+				.unwrap()
 		},
 		async {
 			assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
@@ -583,7 +585,9 @@ async fn a_paused_tree_is_waited_on_without_asking_again(#[future] database: Dat
 	}
 
 	set_retained_limit(&rig, None).await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	drain(&rig).await;
 	let tree = ready(&rig, id).await;
 	assert!(

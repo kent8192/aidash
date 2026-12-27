@@ -212,11 +212,14 @@ impl Api<'_> {
 			None => {
 				let scope =
 					aidash_application::tenancy::TenancyScope::tenant(self.caller.tenant())?;
-				self.runtime
-					.store
-					.thread(&scope, run.thread_id)
-					.await?
-					.scratch_space_id
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					self.runtime
+						.store
+						.thread(outside, &scope, run.thread_id)
+						.await
+				}))
+				.await?
+				.scratch_space_id
 			}
 		};
 		let path = format!("/api/scratch-spaces/{id}");
@@ -636,7 +639,10 @@ pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value)
 async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Result<Value> {
 	let api = Api {
 		runtime: f,
-		caller: Caller::from_run(f, run).await?,
+		caller: crate::database::run_owner(crate::database::run_root(async |outside| {
+			Caller::from_run(outside, f, run).await
+		}))
+		.await?,
 		applied: AtomicBool::new(false),
 		unanswered: AtomicBool::new(false),
 	};
@@ -658,7 +664,7 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		"app_find" | "app_request" | "app_place" | "app_scaffold" | "app_validate"
 		| "app_register" => {
 			let builtins = crate::apps::tenant_apps::builtins::shipped()?;
-			crate::apps::tenant_apps::tools::execute(f, run, builtins, name, input)
+			crate::apps::tenant_apps::tools::execute(f, &api.caller, builtins, name, input)
 				.await
 				.map_err(Into::into)
 		}

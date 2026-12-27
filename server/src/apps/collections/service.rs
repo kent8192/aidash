@@ -22,6 +22,7 @@ use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
 use crate::apps::workspaces::services::duty_events as duty_event_service;
 use crate::authorization::models::{AdministrationActor, AdministrationEvent};
 use crate::authorization::{access::Access, identity::SubjectIdentity};
+use crate::database::native::Open;
 use crate::federation::Federation;
 use aidash_domain::app_api::{
 	AppCallerScope,
@@ -85,15 +86,16 @@ impl<'a> RecordsCaller<'a> {
 
 	/// Opens a request that writes Records of `collection`. `None` changes the
 	/// Collections of the Node themselves, which no data flow can name.
-	async fn open_write(
+	async fn open_write<'o>(
 		self,
+		outside: &'o mut aidash_application::OutsideTx,
 		f: &Federation,
 		node: &str,
 		action: &str,
 		collection: Option<Uuid>,
-	) -> CollectionsResult<(Access, NodeName)> {
+	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let scope = self.scope;
-		let (mut access, name) = self.open(f, node, action).await?;
+		let (mut access, name) = self.open(outside, f, node, action).await?;
 		let Some(scope) = scope else {
 			return Ok((access, name));
 		};
@@ -107,17 +109,19 @@ impl<'a> RecordsCaller<'a> {
 		}
 	}
 
-	async fn open(
+	async fn open<'o>(
 		self,
+		outside: &'o mut aidash_application::OutsideTx,
 		f: &Federation,
 		node: &str,
 		action: &str,
-	) -> CollectionsResult<(Access, NodeName)> {
+	) -> CollectionsResult<(Open<'o, Access>, NodeName)> {
 		let name = NodeName::parse(node)?;
-		let mut access = match self.scope {
-			Some(scope) => open_app_access(&f.store, self.identity, scope).await?,
-			None => begin_app_access(&f.store, self.identity).await?,
-		};
+		let mut access = Open::with(outside, async || match self.scope {
+			Some(scope) => open_app_access(&f.store, self.identity, scope).await,
+			None => begin_app_access(&f.store, self.identity).await,
+		})
+		.await?;
 		let revision = access.snapshot.revision;
 		let tenant = &self.identity.tenant;
 		let subject = &self.identity.subject;
@@ -170,9 +174,10 @@ impl<'a> RecordsCaller<'a> {
 		.await;
 		if let Err(error) = result {
 			let denied = error.is_forbidden();
-			let failure = access.finish(Err(error)).await;
+			let (failure, outside) = access.finish_with(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
+					outside,
 					&f.store,
 					tenant,
 					revision,
@@ -215,7 +220,10 @@ async fn record_admin_audit(
 		.map_err(CollectionsError::from)
 }
 
-async fn finish_access<T>(access: Access, result: CollectionsResult<T>) -> CollectionsResult<T> {
+async fn finish_access<T>(
+	access: Open<'_, Access>,
+	result: CollectionsResult<T>,
+) -> CollectionsResult<T> {
 	// Preserve structured domain errors across Access::finish rollback.
 	match result {
 		Ok(value) => access
@@ -370,6 +378,7 @@ impl NodeCollections {
 }
 
 pub async fn create_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -379,7 +388,7 @@ pub async fn create_collection<'a>(
 	let parsed_name = CollectionName::parse(name)?;
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, None)
+		.open_write(outside, f, node, NODE_ADMINISTER, None)
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -402,12 +411,13 @@ pub async fn create_collection<'a>(
 }
 
 pub async fn list_collections<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	include_deleted: bool,
 ) -> CollectionsResult<Vec<CollectionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_collections(
 		&mut **access.tx,
@@ -420,40 +430,44 @@ pub async fn list_collections<'a>(
 }
 
 pub async fn get_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_READ).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_READ).await
 }
 
 pub async fn get_collection_for_write<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_USE).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_USE).await
 }
 
 pub async fn get_collection_for_admin<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	get_collection_with_action(f, caller, node, collection_ref, NODE_ADMINISTER).await
+	get_collection_with_action(outside, f, caller, node, collection_ref, NODE_ADMINISTER).await
 }
 
 async fn get_collection_with_action<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 	action: &str,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, action).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, action).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_collection(
 		&mut **access.tx,
@@ -466,6 +480,7 @@ async fn get_collection_with_action<'a>(
 }
 
 pub async fn delete_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -473,7 +488,7 @@ pub async fn delete_collection<'a>(
 ) -> CollectionsResult<CollectionView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, None)
+		.open_write(outside, f, node, NODE_ADMINISTER, None)
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -495,6 +510,7 @@ pub async fn delete_collection<'a>(
 }
 
 pub async fn restore_collection<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -502,7 +518,7 @@ pub async fn restore_collection<'a>(
 ) -> CollectionsResult<CollectionView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, None)
+		.open_write(outside, f, node, NODE_ADMINISTER, None)
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<CollectionView> = async {
@@ -521,12 +537,13 @@ pub async fn restore_collection<'a>(
 }
 
 pub async fn list_rules<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<Vec<CollectionRuleView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result =
 		repository::list_rules(&mut **access.tx, &tenant, node_name.as_str(), collection_id).await;
@@ -534,6 +551,7 @@ pub async fn list_rules<'a>(
 }
 
 pub async fn set_rule<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -544,7 +562,7 @@ pub async fn set_rule<'a>(
 	let parsed_path = FieldPath::parse(field_path)?;
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, None)
+		.open_write(outside, f, node, NODE_ADMINISTER, None)
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -568,6 +586,7 @@ pub async fn set_rule<'a>(
 }
 
 pub async fn remove_rule<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -576,7 +595,7 @@ pub async fn remove_rule<'a>(
 ) -> CollectionsResult<()> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, None)
+		.open_write(outside, f, node, NODE_ADMINISTER, None)
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<()> = async {
@@ -596,6 +615,7 @@ pub async fn remove_rule<'a>(
 }
 
 pub async fn list_rule_violations<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -603,7 +623,10 @@ pub async fn list_rule_violations<'a>(
 	field_path: Option<&str>,
 ) -> CollectionsResult<Vec<RecordRuleViolationView>> {
 	let parsed_path = field_path.map(FieldPath::parse).transpose()?;
-	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
+	let (mut access, node_name) = caller
+		.into()
+		.open(outside, f, node, NODE_ADMINISTER)
+		.await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_rule_violations(
 		&mut **access.tx,
@@ -618,6 +641,7 @@ pub async fn list_rule_violations<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -629,7 +653,7 @@ pub async fn insert_record<'a>(
 ) -> CollectionsResult<RecordView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_USE, Some(collection_id))
+		.open_write(outside, f, node, NODE_USE, Some(collection_id))
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -656,6 +680,7 @@ pub async fn insert_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn update_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -668,7 +693,7 @@ pub async fn update_record<'a>(
 ) -> CollectionsResult<RecordView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_USE, Some(collection_id))
+		.open_write(outside, f, node, NODE_USE, Some(collection_id))
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -696,6 +721,7 @@ pub async fn update_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -707,7 +733,7 @@ pub async fn delete_record<'a>(
 ) -> CollectionsResult<RecordView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_USE, Some(collection_id))
+		.open_write(outside, f, node, NODE_USE, Some(collection_id))
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -734,6 +760,7 @@ pub async fn delete_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn restore_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -744,7 +771,7 @@ pub async fn restore_record<'a>(
 ) -> CollectionsResult<RecordView> {
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_ADMINISTER, Some(collection_id))
+		.open_write(outside, f, node, NODE_ADMINISTER, Some(collection_id))
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -772,6 +799,7 @@ pub async fn restore_record<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn batch_write<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -785,7 +813,7 @@ pub async fn batch_write<'a>(
 		.any(|op| matches!(op, BatchOp::Restore { .. }));
 	let (mut access, node_name) = caller
 		.into()
-		.open_write(f, node, NODE_USE, Some(collection_id))
+		.open_write(outside, f, node, NODE_USE, Some(collection_id))
 		.await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
@@ -818,6 +846,7 @@ pub async fn batch_write<'a>(
 }
 
 pub async fn get_record<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -825,7 +854,7 @@ pub async fn get_record<'a>(
 	record_id: Uuid,
 	include_deleted: bool,
 ) -> CollectionsResult<RecordView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_record(
 		&mut **access.tx,
@@ -840,13 +869,14 @@ pub async fn get_record<'a>(
 }
 
 pub async fn query_records<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	params: &RecordQueryParams,
 ) -> CollectionsResult<RecordPage> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::query_records(
 		&mut **access.tx,
@@ -861,6 +891,7 @@ pub async fn query_records<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn list_record_versions<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -869,7 +900,7 @@ pub async fn list_record_versions<'a>(
 	limit: Option<usize>,
 	offset: Option<usize>,
 ) -> CollectionsResult<Vec<RecordVersionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::list_record_versions(
 		&mut **access.tx,
@@ -885,6 +916,7 @@ pub async fn list_record_versions<'a>(
 }
 
 pub async fn get_record_version<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
@@ -892,7 +924,7 @@ pub async fn get_record_version<'a>(
 	record_id: Uuid,
 	version: i64,
 ) -> CollectionsResult<Option<RecordVersionView>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_record_version(
 		&mut **access.tx,
@@ -907,13 +939,14 @@ pub async fn get_record_version<'a>(
 }
 
 pub async fn aggregate_records<'a>(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	params: &AggregateParams,
 ) -> CollectionsResult<Vec<AggregateRowResult>> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let (mut access, node_name) = caller.into().open(outside, f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::aggregate_records(
 		&mut **access.tx,

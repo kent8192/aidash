@@ -12,6 +12,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::provider::progress::{
 	InferenceAttemptId, InferenceProgress, InterruptionReason, ProgressOutcome,
 };
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunState, TerminalState},
 	error::Error,
@@ -79,14 +80,17 @@ impl Conversation {
 
 	// Capture what the request saw before any correction in the stale case.
 	async fn handoff_seq(&self) -> i64 {
-		self.f
-			.store
-			.run_inputs(&TEST_FIXTURE, self.run.id)
-			.await
-			.unwrap()
-			.last()
-			.expect("conducted handoff input")
-			.seq
+		test_root(async |outside| {
+			self.f
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, self.run.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.last()
+		.expect("conducted handoff input")
+		.seq
 	}
 
 	async fn start(&self, worker: Uuid) -> InferenceAttemptId {
@@ -223,11 +227,24 @@ async fn every_attempt_records_exactly_one_outcome(
 		}
 		Closure::StaleDiscard => {
 			let key = format!("human:{}:{}", c.run.id, Uuid::new_v4());
-			let limit = c.f.run_message_limit(&c.run).await.unwrap();
-			c.f.store
-				.accept_run_message(&TEST_FIXTURE, c.run.id, "human", "correction", &key, limit)
+			let limit = test_root(async |outside| c.f.run_message_limit(outside, &c.run).await)
 				.await
 				.unwrap();
+			test_root(async |outside| {
+				c.f.store
+					.accept_run_message(
+						outside,
+						&TEST_FIXTURE,
+						c.run.id,
+						"human",
+						"correction",
+						&key,
+						limit,
+					)
+					.await
+			})
+			.await
+			.unwrap();
 			assert!(matches!(
 				c.f.store
 					.save_run(
