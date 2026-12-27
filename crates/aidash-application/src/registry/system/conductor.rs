@@ -452,12 +452,13 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		}
 		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_some() {
-			binding["exposure"] =
-				json!(if uses_modular_guide(version) && DEFERRED_TOOLS.contains(&name) {
-					"deferred"
-				} else {
-					"eager"
-				});
+			binding["exposure"] = json!(if uses_modular_guide(version)
+				&& DEFERRED_TOOLS.contains(&name)
+			{
+				"deferred"
+			} else {
+				"eager"
+			});
 		}
 		bindings.push(binding);
 	}

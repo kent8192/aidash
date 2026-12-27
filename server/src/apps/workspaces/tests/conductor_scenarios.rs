@@ -5894,11 +5894,12 @@ async fn catch_up_retries_stale_credential_refusal(
 	.await;
 	assert_eq!(status, 200, "{trigger}");
 	let driver = scenario.runtime.store.pool.fixture_driver();
-	let stale_credential: Uuid = sqlx::query_scalar("SELECT credential_id FROM duties WHERE id = $1")
-		.bind(duty_id)
-		.fetch_one(driver)
-		.await
-		.unwrap();
+	let stale_credential: Uuid =
+		sqlx::query_scalar("SELECT credential_id FROM duties WHERE id = $1")
+			.bind(duty_id)
+			.fetch_one(driver)
+			.await
+			.unwrap();
 	let fresh_issued = common::issued_credential(&scenario.runtime.store, "acme", "alice").await;
 	let fresh_credential: Uuid =
 		serde_json::from_value(fresh_issued["credential"]["id"].clone()).unwrap();
@@ -6012,11 +6013,13 @@ async fn catch_up_retries_stale_credential_refusal(
 		.await
 		.unwrap();
 	}
-	sqlx::query("UPDATE authorization_credentials SET revoked_at = clock_timestamp() WHERE id = $1")
-		.bind(stale_credential)
-		.execute(&mut *auth_barrier)
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE authorization_credentials SET revoked_at = clock_timestamp() WHERE id = $1",
+	)
+	.bind(stale_credential)
+	.execute(&mut *auth_barrier)
+	.await
+	.unwrap();
 	auth_barrier.commit().await.unwrap();
 	pass_task.await.unwrap().unwrap();
 

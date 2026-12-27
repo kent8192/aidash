@@ -621,7 +621,9 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 		("aidash.human_request", &["1.0.0", "1.1.0", "1.2.0"][..]),
 		(
 			"aidash.topology_check",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0"][..],
+			&[
+				"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+			][..],
 		),
 		(
 			"aidash.topology_apply",
@@ -629,7 +631,9 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 		),
 		(
 			"aidash.task_plan_apply",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0"][..],
+			&[
+				"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+			][..],
 		),
 	] {
 		for version in versions {
@@ -706,11 +710,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				},
 				true,
 			),
-			(
-				conductor::MODULAR_GUIDE_VERSION,
-				"1.5.0",
-				true,
-			),
+			(conductor::MODULAR_GUIDE_VERSION, "1.5.0", true),
 			// A Topology holds Duties (ADR 0266).
 			(
 				conductor::VERSION,
