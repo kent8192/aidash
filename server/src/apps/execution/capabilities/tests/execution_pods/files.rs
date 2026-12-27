@@ -629,7 +629,10 @@ async fn a_queue_item_exchanges_files_with_its_reviewer(#[future] pod: Pod) {
 		};
 		assert_eq!(attachment.filename, filename);
 		assert_eq!(attachment.sha256, digest);
-		assert!(input.content.contains(&attachment.id.to_string()), "{input:?}");
+		assert!(
+			input.content.contains(&attachment.id.to_string()),
+			"{input:?}"
+		);
 	}
 	capabilities.stop().await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
