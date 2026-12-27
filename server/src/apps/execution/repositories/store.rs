@@ -5441,6 +5441,10 @@ impl Store {
 						.and(wait("request_id").eq(Expr::value(request_id.to_string())))
 				}
 			});
+		// Fence duplicate continuations even if both carry the same live worker token.
+		if effects.event_kind == aidash_domain::run_state::RunEventKind::GoalCheckpoint {
+			update.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+		}
 		let saved: Option<Run> = match end {
 			Some(end) => {
 				let ending = Ending {

@@ -275,6 +275,8 @@ struct State {
 	legacy_judgment_reply: Mutex<bool>,
 	goal_revision: Mutex<aidash_domain::goal::scope::GoalRevision>,
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
+	// Fail the next Home verdict write before it records anything.
+	fail_goal_verdict_write: AtomicBool,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
 	/// URL intents recorded beside the Run's Task and inputs.
@@ -1331,6 +1333,11 @@ impl ExecutionHome for Backend {
 		verdict: &aidash_domain::goal::VerdictRecord,
 		revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
+		if self.0.fail_goal_verdict_write.swap(false, Ordering::SeqCst) {
+			return Err(Error::Unavailable(
+				"Home verdict write temporarily unavailable".into(),
+			));
+		}
 		assert_eq!(revision, *self.0.goal_revision.lock().unwrap());
 		self.0.goal_verdicts.lock().unwrap().push(verdict.clone());
 		self.apply_goal_edits(&self.0.edits_after_record);
@@ -2486,6 +2493,7 @@ fn fixture() -> Fixture {
 		legacy_judgment_reply: Mutex::new(false),
 		goal_revision: Mutex::new(aidash_domain::goal::scope::GoalRevision::INITIAL),
 		goal_verdicts: Mutex::new(Vec::new()),
+		fail_goal_verdict_write: AtomicBool::new(false),
 		reported_input_tokens: None,
 		url_intents: vec![],
 		plugin_listing: None,
@@ -10612,6 +10620,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			ContextSummaryRevoked,
 			ExposureFallback,
 			AnswerInvalid,
+			GoalCheckpoint,
 			GoalChanged,
 			GoalNotYet,
 			GoalWaiting,

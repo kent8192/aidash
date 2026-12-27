@@ -1696,6 +1696,111 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 
 #[rstest]
 #[tokio::test]
+async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{
+			Judgment, JudgmentOutcome, PendingJudgment, Verdict, VerdictRecord,
+			evidence::JudgmentValidityFingerprint,
+			judge_input_digest,
+			settlement::{JudgmentSubject, LogicalJudgmentKey},
+		},
+		identity::commands,
+		run_state::RunEventKind,
+	};
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let mut tx = w.begin().await;
+	let (goal, revision) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	tx.commit().await.unwrap();
+	let digest = judge_input_digest(&Default::default(), "Report", revision).unwrap();
+	let epoch = run.state.tool().unwrap().response_epoch;
+	let key = LogicalJudgmentKey {
+		subject: JudgmentSubject::StandaloneRun { run_id: run.id },
+		response_epoch: epoch,
+		goal_revision: revision,
+		validity: JudgmentValidityFingerprint::parse(digest.as_str()).unwrap(),
+	};
+	run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+		key,
+		attempt_index: 0,
+		outcome: JudgmentOutcome::InFlightUnknown,
+	}));
+	let checkpoint = RunEventKind::GoalCheckpoint;
+	let mut claimed = w
+		.store
+		.save_run(&w.acme, &run, w.worker, checkpoint)
+		.await
+		.unwrap();
+	// Even a duplicate continuation with the same live lease cannot overwrite the winner.
+	assert!(matches!(
+		w.store.save_run(&w.acme, &run, w.worker, checkpoint).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let paid = VerdictRecord {
+		run_id: run.id,
+		response_epoch: epoch,
+		goal: goal.unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Met,
+			reason: "Reviewed".into(),
+		},
+		model: Some(aidash_domain::registry::EntityRef {
+			id: "judge".into(),
+			version: "1".into(),
+		}),
+		cost_nanocredits: Some(123),
+		judged_at: Utc::now(),
+		input_digest: Some(digest),
+		identity: None,
+	};
+	claimed
+		.context
+		.goal_judging
+		.pending
+		.as_mut()
+		.unwrap()
+		.outcome = JudgmentOutcome::Recorded(Box::new(paid.clone()));
+	w.store
+		.save_run(&w.acme, &claimed, w.worker, checkpoint)
+		.await
+		.unwrap();
+	let first = commands::goal_verdict(run.id, &paid, revision);
+	let mut tx = w.begin().await;
+	let receipt = goals::record_at(tx.as_mut(), w.task, &paid, revision)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// Lose the acknowledgment, recover from PostgreSQL and resend through the scoped wire format.
+	let restored = w.run().await.context.goal_judging.pending.unwrap();
+	let JudgmentOutcome::Recorded(recovered) = restored.outcome else {
+		panic!("missing paid verdict")
+	};
+	let replay = commands::goal_verdict(run.id, &recovered, restored.key.goal_revision);
+	let a = commands::prepare("goal_verdict", &first).unwrap();
+	let b = commands::prepare("goal_verdict", &replay).unwrap();
+	assert_eq!((a.request_key, a.digest), (b.request_key, b.digest));
+	let proposed = serde_json::from_value(replay["verdict"].clone()).unwrap();
+	assert_eq!(paid, proposed);
+	let mut tx = w.begin().await;
+	assert_eq!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, revision)
+			.await
+			.unwrap(),
+		receipt
+	);
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	assert_eq!(
+		goals::detail(tx.as_mut(), &task).await.unwrap().verdicts,
+		vec![receipt]
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 	#[future] database: DatabaseFixture,
 	run: Record,

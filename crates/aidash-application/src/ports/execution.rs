@@ -495,6 +495,15 @@ pub trait ExecutionStore: Send + Sync {
 		)
 		.await
 	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
+		)
+		.await
+	}
 	/// Persist updated `MemoryRecall` hydration digests and authorization
 	/// rewrite counter without ending the lease.
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
