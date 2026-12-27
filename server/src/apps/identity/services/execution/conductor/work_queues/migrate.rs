@@ -249,11 +249,11 @@ pub(in super::super) async fn prefetch_recovery_files(
 				else {
 					return Ok(Vec::new());
 				};
-				// Pin the requester-visible Catalog and run the same read-only
+				// Pin the Catalog for delegation and run the same read-only
 				// authoritative Topology/Agent/Model/route check as commit so a
 				// semantically invalid revision never schedules storage fetches.
 				access.set_node(run.node.clone());
-				crate::authorization::catalog::list_in(access, &Default::default()).await?;
+				crate::authorization::catalog::pin_for_delegation(access).await?;
 				let (violations, _) =
 					super::super::check(access, &f.store, &mut doc, Some((f, run))).await?;
 				if !violations.is_empty() {
@@ -419,7 +419,7 @@ pub(in super::super) async fn prefetch_recovery_files(
 /// Move the item to `attempt + 1` on the team's current revision and return
 /// the successor Item Task. Every refusal happens before anything is written
 /// or inside the caller's transaction, so a refused Migration leaves nothing.
-pub(crate) async fn migrate_item(
+pub(in super::super) async fn migrate_item(
 	access: &mut Access,
 	f: &Federation,
 	conductor: &Run,
