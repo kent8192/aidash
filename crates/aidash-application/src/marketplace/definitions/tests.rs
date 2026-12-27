@@ -1014,16 +1014,16 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	// bytes/digest and adapts only the receiving projection.
 	let publisher = "aidash://publisher";
 	let mut frozen_cross = pre_0138_revision_entry.clone();
-	frozen_cross.config["bindings"] = json!([{
-		"kind": "tool",
-		"target": {"registry_deployment": publisher, "id": "aidash.capability_unload", "version": "1.0.0"},
-		"narrow": {}
-	}]);
+	frozen_cross.config["bindings"] = json!([
+		{"kind":"tool","target":{"registry_deployment":publisher,"id":"aidash.capability_unload","version":"1.0.0"},"narrow":{}},
+		{"kind":"tool","target":{"registry_deployment":publisher,"id":"aidash.capability_describe","version":"1.0.0"},"narrow":{}},
+		{"kind":"tool","target":{"registry_deployment":publisher,"id":"aidash.capability_load","version":"1.0.0"},"narrow":{}}
+	]);
 	let manifest_source = serde_json::to_string(&Package {
 		entity: frozen_cross,
 		author: "fixture".into(),
 		permissions: vec![],
-		dependencies: vec![],
+		dependencies: vec![r("model")],
 		secrets: vec![],
 	})
 	.unwrap();
@@ -1109,13 +1109,87 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		resolved_entry.config["exposure"],
 		json!({"version": "deferred@1"})
 	);
-	assert!(
-		resolved_entry.config["bindings"]
-			.as_array()
-			.unwrap()
-			.is_empty()
-	);
+	let received = resolved_entry.config["bindings"].as_array().unwrap();
+	assert_eq!(received.len(), 2);
+	for (binding, id) in received
+		.iter()
+		.zip(["aidash.capability_describe", "aidash.capability_load"])
+	{
+		assert_eq!(
+			binding["target"],
+			json!({"registry_deployment":"aidash://receiver","id":id,"version":"1.1.0"})
+		);
+	}
 	assert!(deps.contains(&r("model")));
+	assert_eq!(
+		manifest(&source).unwrap().entity.config["bindings"][1]["target"]["registry_deployment"],
+		publisher
+	);
+	scope.denied = Some("registry.read:aidash.capability_load".into());
+	assert!(matches!(
+		resolve_with(
+			&mut scope,
+			&validation,
+			&source,
+			&json!({}),
+			Resolution::Submitted(&[]),
+			&BTreeMap::new(),
+			"aidash://receiver"
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+	));
+	let mut wrong_origin = source.clone();
+	wrong_origin.repository = "aidash://other".into();
+	scope.denied = None;
+	assert!(matches!(
+		resolve_with(
+			&mut scope,
+			&validation,
+			&wrong_origin,
+			&json!({}),
+			Resolution::Submitted(&[]),
+			&BTreeMap::new(),
+			"aidash://receiver"
+		)
+		.await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
+
+	assert!(
+		validation
+			.validate_in(&manifest(&source).unwrap().entity, false)
+			.is_err()
+	);
+	let redistributed = crate::marketplace::publication::tests::redistribute_frozen_agent(
+		&source,
+		model_entry.clone(),
+		resolved_entry,
+	)
+	.await;
+	let (reinstalled, _, _) = resolve_with(
+		&mut scope,
+		&validation,
+		&redistributed,
+		&json!({}),
+		Resolution::Submitted(&[]),
+		&BTreeMap::new(),
+		"aidash://receiver",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		reinstalled.config["instructions"],
+		"Original frozen instructions"
+	);
+	assert_eq!(
+		reinstalled.config["exposure"],
+		json!({"version":"deferred@1"})
+	);
+	assert_eq!(
+		reinstalled.config["bindings"][0]["target"]["registry_deployment"],
+		"aidash://receiver"
+	);
 
 	// 3. Same-deployment frozen pre-0138 package with explicit 1.0.0 describe/load
 	// pins re-pins them to 1.1.0 against the receiving tenant's seeded built-ins.

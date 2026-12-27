@@ -314,18 +314,19 @@ pub async fn resolve(
 /// migration 0138 without mutating their signed manifest bytes or digest
 /// (ADR 0272). Runs strictly BEFORE `overlay_config` so caller-supplied retired
 /// budget keys are still rejected by strict fresh validation.
-fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) {
+pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) -> Vec<usize> {
+	let mut repinned = Vec::new();
 	if entry.kind != "agent" {
-		return;
+		return repinned;
 	}
 	// Only adapt configs that were valid under the historical pre-0138 schema;
 	// unknown/malformed keys stay untouched so strict validation still rejects them.
 	if aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone()).is_err()
 	{
-		return;
+		return repinned;
 	}
 	let Some(config) = entry.config.as_object_mut() else {
-		return;
+		return repinned;
 	};
 	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
 		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
@@ -336,29 +337,33 @@ fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) {
 	}
 	if let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) {
 		bindings.retain(|binding| {
-			!(binding
-				.pointer("/target/registry_deployment")
-				.and_then(Value::as_str)
-				== Some(repository)
+			!(binding["kind"] == "tool"
+				&& binding
+					.pointer("/target/registry_deployment")
+					.and_then(Value::as_str)
+					== Some(repository)
 				&& binding.pointer("/target/id").and_then(Value::as_str)
 					== Some("aidash.capability_unload")
 				&& binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0"))
 		});
-		for binding in bindings.iter_mut() {
-			if binding
-				.pointer("/target/registry_deployment")
-				.and_then(Value::as_str)
-				== Some(repository)
+		for (index, binding) in bindings.iter_mut().enumerate() {
+			if binding["kind"] == "tool"
+				&& binding
+					.pointer("/target/registry_deployment")
+					.and_then(Value::as_str)
+					== Some(repository)
 				&& matches!(
 					binding.pointer("/target/id").and_then(Value::as_str),
 					Some("aidash.capability_describe" | "aidash.capability_load")
 				) && binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0")
 				&& let Some(target) = binding.get_mut("target").and_then(Value::as_object_mut)
 			{
+				repinned.push(index);
 				target.insert("version".into(), Value::String("1.1.0".into()));
 			}
 		}
 	}
+	repinned
 }
 
 pub(super) async fn resolve_with(
@@ -372,7 +377,7 @@ pub(super) async fn resolve_with(
 ) -> Result<(Entry, Vec<EntityRef>, Vec<DependencyBinding>)> {
 	let package = manifest(source)?;
 	let mut entry = package.entity;
-	adapt_historical_package_entry(&mut entry, &source.repository);
+	let repinned = adapt_historical_package_entry(&mut entry, &source.repository);
 	// Whoever installs picks which of their Tenant Secrets fills each one the
 	// package declares; the installed copy names those (ADR 0051).
 	if config.get("secret").is_some() || config.pointer("/transport/secret").is_some() {
@@ -455,6 +460,13 @@ pub(super) async fn resolve_with(
 			node
 		},
 	)?;
+	// refs checked the publisher on every authored binding. The installer
+	// cannot override bindings. Deployment built-ins have no dependency edge
+	// for rewrite(), so move only the exact retired pins identified above.
+	for index in repinned {
+		entry.config["bindings"][index]["target"]["registry_deployment"] =
+			Value::String(node.into());
+	}
 	// A Playbook seat may recommend its Agent without a version, so it names no
 	// exact reference until the package's own dependency supplies one. The seat
 	// still stands for that dependency.
