@@ -7,6 +7,7 @@ use crate::{
 		services::records,
 	},
 	authorization::access::Access,
+	database::native::Open,
 	federation::Federation,
 	store::Store,
 };
@@ -42,7 +43,7 @@ pub(crate) struct Repository<'a> {
 
 struct Scope<'a> {
 	store: &'a Store,
-	access: Access,
+	access: Open<'a, Access>,
 	node: &'a NodeName,
 }
 
@@ -103,11 +104,11 @@ impl ReceiverRepository for Repository<'_> {
 		&self.description
 	}
 
-	async fn begin(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
+	async fn begin<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		source: &str,
-	) -> Result<Box<dyn ReceiverScope + '_>> {
+	) -> Result<Box<dyn ReceiverScope + 'o>> {
 		let (mut access, _) = crate::database::native::Open::lending(outside, async |outside| {
 			crate::apps::identity::services::remote::delivery_lease(
 				outside,
@@ -122,7 +123,7 @@ impl ReceiverRepository for Repository<'_> {
 		access.set_node(self.node.clone());
 		Ok(Box::new(Scope {
 			store: &self.federation.store,
-			access: access.detach(),
+			access,
 			node: &self.node,
 		}))
 	}

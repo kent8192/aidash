@@ -3890,14 +3890,14 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
         ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
     },
-    "inside the transaction that reads their row (#2015 8f-3)": {
+    "inside the transaction that reads their row (#2267)": {
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
-    "between the writes of one transaction (#2015 8f-3)": {
+    "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
@@ -3914,7 +3914,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
         ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
     },
-    "the untyped reads the entries above go through (#2015 8f-3)": {
+    "the untyped reads the entries above go through (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
     },
@@ -3989,7 +3989,7 @@ TASK_ISOLATION_PREFILTER = re.compile(
     r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
     r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
     # What `TASK_TX_OWNER_RE` matches without one of the words above.
-    r"|unlent|run_atomic|scoped_disposing|Opening|detach"
+    r"|unlent|run_atomic|scoped_disposing|Opening|detach|into_unheld"
     r"|fixture_driver|opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside"
 )
 TASK_MUX_RE = re.compile(
@@ -4097,7 +4097,7 @@ TASK_TX_OWNER_RE = re.compile(
     r"|\.\s*(?:scoped_beside|atomic_beside)\s*\("
     r"|(?<![.\w])(?<!fn\s)(?:opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside)\b"
     # The transaction outlives the loan of the token that opened it.
-    r"|\.\s*detach\s*\(\s*\)|\bOpen\s*::\s*detach\b"
+    r"|\.\s*(?:detach|into_unheld)\s*\(\s*\)|\b(?:Open\s*::\s*detach|Held\s*::\s*into_unheld)\b"
 )
 # A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
 # `Pool` parameter or field.

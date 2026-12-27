@@ -3847,6 +3847,7 @@ class TxOwnerTests(unittest.TestCase):
             "  let _ = pool.open_unlent(&scope, false, site).await;\n"
             "  let _ = Access::open(&Opening::lent(), store, &identity).await;\n"
             "  let _ = access.detach();\n"
+            "  let _ = lease.into_unheld();\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -3860,6 +3861,7 @@ class TxOwnerTests(unittest.TestCase):
         self.assertIn("owners.rs:10: forbidden tx-owner (pool.open_unlent()", joined)
         self.assertIn("owners.rs:11: forbidden tx-owner (Opening::lent()", joined)
         self.assertIn("owners.rs:12: forbidden tx-owner (.detach())", joined)
+        self.assertIn("owners.rs:13: forbidden tx-owner (.into_unheld())", joined)
 
     def test_exceptional_opener_helpers_and_fixture_methods_are_restricted_at_call_sites(self):
         tree = Tree()

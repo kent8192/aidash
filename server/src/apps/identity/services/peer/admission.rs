@@ -196,7 +196,7 @@ pub(crate) async fn worker_lease<'o>(
 			run,
 		)
 		.await
-		.map(|lease| lease.map(|(scope, agent)| (*scope.access, agent)))
+		.map(|lease| lease.map(|(scope, agent)| (*scope.into_unheld().access, agent)))
 		.map_err(crate::Error::from)
 	})
 	.await?;
@@ -214,18 +214,22 @@ pub(crate) async fn worker_lease<'o>(
 	}
 	Ok(Some((access, agent)))
 }
-pub(crate) async fn card_replay_lease(
-	outside: &mut aidash_application::OutsideTx,
+pub(crate) async fn card_replay_lease<'o>(
+	outside: &'o mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &RunMetadata,
-) -> Result<Access> {
-	let scope = app::card_replay_lease(
-		outside,
-		&crate::bootstrap::peer_admission_repository(f),
-		run,
-	)
+) -> Result<Open<'o, Access>> {
+	let mut access = Open::lending(outside, async |outside| {
+		app::card_replay_lease(
+			outside,
+			&crate::bootstrap::peer_admission_repository(f),
+			run,
+		)
+		.await
+		.map(|scope| *scope.into_unheld().access)
+		.map_err(crate::Error::from)
+	})
 	.await?;
-	let mut access = *scope.access;
 	let root = crate::apps::workspaces::repositories::conducted::received_root(&mut access, run.id)
 		.await?
 		.ok_or(crate::Error::ForbiddenBecause(
@@ -253,7 +257,7 @@ pub(crate) async fn leaf_lease<'o>(
 			admission,
 		)
 		.await
-		.map(|(scope, description)| (*scope.access, description))
+		.map(|(scope, description)| (*scope.into_unheld().access, description))
 		.map_err(crate::Error::from)
 	})
 	.await?

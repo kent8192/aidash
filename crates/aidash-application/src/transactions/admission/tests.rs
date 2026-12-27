@@ -172,7 +172,10 @@ impl Drop for Owned {
 }
 #[async_trait]
 impl AdmissionRepository for Adapter {
-	async fn begin(&self, _outside: &mut crate::OutsideTx) -> Result<Box<dyn OwnedAdmissionScope>> {
+	async fn begin<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+	) -> Result<Box<dyn OwnedAdmissionScope + 'o>> {
 		self.event("begin")?;
 		Ok(Box::new(Owned {
 			adapter: self.clone(),

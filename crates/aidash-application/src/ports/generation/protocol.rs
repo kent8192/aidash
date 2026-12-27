@@ -86,27 +86,28 @@ pub trait GenerationProtocolLease: GenerationProtocolReservation {
 }
 
 /// Authenticated bounded RPCs and fresh authority acquisition never invoke providers.
+/// A lease keeps `outside` until it finishes or drops.
 #[async_trait]
 pub trait GenerationProtocolAuthority: Send + Sync {
 	fn node_id(&self) -> &str;
-	async fn leaf(
-		&self,
-		outside: &mut crate::OutsideTx,
+	async fn leaf<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		source: &str,
 		grant: Uuid,
 		admission: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>>;
-	async fn grant(
-		&self,
-		outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>>;
+	async fn grant<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		source: &str,
 		grant: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>>;
-	async fn worker(
-		&self,
-		outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>>;
+	async fn worker<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
 		run: &Run,
-	) -> Result<Option<Box<dyn GenerationProtocolReservation>>>;
+	) -> Result<Option<Box<dyn GenerationProtocolReservation + 'o>>>;
 	/// What this Node's own journal says about `operation`. A lease compares it
 	/// with the authority it holds; see [`OperationEvidence::supports`].
 	async fn operation_evidence(
