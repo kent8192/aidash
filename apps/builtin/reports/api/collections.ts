@@ -9,9 +9,9 @@ import {
 import { type AppApi, inBatches } from "./client.ts";
 import {
   insertRecord,
-  readRecords,
+  readRecordSets,
   textEquals,
-  withHistories,
+  withHistoriesMany,
 } from "./records.ts";
 
 export interface CollectionStatus {
@@ -67,38 +67,43 @@ export async function readCollections(
       };
     }),
   );
-  await Promise.all(
-    statuses.map(async (status) => {
-      if (!status.id) return;
-      const markers = await withHistories(
-        client,
-        status.node,
-        status.id,
-        await readRecords(
-          client,
-          status.node,
-          status.id,
-          textEquals("recordKind", MARKER_RECORD_KIND),
-        ),
-      );
-      const own = markers
-        .filter(
-          (marker) =>
-            marker.data.collectionId === status.id &&
-            marker.data.collectionKind === status.kind &&
-            fieldAuthors(marker.versions, [
-              "recordKind",
-              "collectionKind",
-              "collectionId",
-            ]).every((author) => author.viaReports),
-        )
-        .sort((a, b) => a.id.localeCompare(b.id))[0];
-      if (own) {
-        status.state = "managed";
-        status.marker = { id: own.id, version: own.version };
-      }
-    }),
+  const existing = statuses.filter(
+    (status): status is CollectionStatus & { id: string } => status.id !== null,
   );
+  const rawMarkers = await readRecordSets(
+    client,
+    existing.map((status) => ({
+      node: status.node,
+      collectionId: status.id,
+      filter: textEquals("recordKind", MARKER_RECORD_KIND),
+    })),
+  );
+  const markerSets = await withHistoriesMany(
+    client,
+    existing.map((status, i) => ({
+      node: status.node,
+      collectionId: status.id,
+      records: rawMarkers[i],
+    })),
+  );
+  existing.forEach((status, i) => {
+    const own = markerSets[i]
+      .filter(
+        (marker) =>
+          marker.data.collectionId === status.id &&
+          marker.data.collectionKind === status.kind &&
+          fieldAuthors(marker.versions, [
+            "recordKind",
+            "collectionKind",
+            "collectionId",
+          ]).every((author) => author.viaReports),
+      )
+      .sort((a, b) => a.id.localeCompare(b.id))[0];
+    if (own) {
+      status.state = "managed";
+      status.marker = { id: own.id, version: own.version };
+    }
+  });
   return statuses;
 }
 

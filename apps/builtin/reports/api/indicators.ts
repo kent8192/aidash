@@ -23,8 +23,9 @@ import {
   isDeleted,
   joinHistories,
   type RawRecord,
-  readRecords,
-  withHistories,
+  type RecordQuery,
+  readRecordSets,
+  withHistoriesMany,
 } from "./records.ts";
 
 interface IndicatorRecords {
@@ -73,44 +74,117 @@ export async function readIndicatorRecords(
     });
   }
 
+  type ManagedKind = "kgi" | "kpi" | "certification" | "measurement";
+  const targets: Array<{
+    node: string;
+    kind: ManagedKind;
+    collectionId: string;
+    query: RecordQuery;
+  }> = [];
+  for (const node of scope.viewer.readableNodes) {
+    for (const kind of [
+      "kgi",
+      "kpi",
+      "certification",
+      "measurement",
+    ] as const) {
+      const collection = managedCollection(collections, node, kind);
+      if (!collection) continue;
+      targets.push({
+        node,
+        kind,
+        collectionId: collection.id,
+        query: {
+          node,
+          collectionId: collection.id,
+          includeDeleted: kind === "measurement" && previous !== null,
+        },
+      });
+    }
+  }
+  const rawSets = await readRecordSets(
+    client,
+    targets.map((target) => target.query),
+  );
+  const nonMeasurementTargets = targets
+    .map((target, index) => ({ target, raw: rawSets[index] }))
+    .filter(({ target }) => target.kind !== "measurement");
+  const hydratedSets = await withHistoriesMany(
+    client,
+    nonMeasurementTargets.map(({ target, raw }) => ({
+      node: target.node,
+      collectionId: target.collectionId,
+      records: raw,
+    })),
+  );
+  const byNode = new Map<
+    string,
+    {
+      kgis: RecordEntry<KgiData>[];
+      kpis: RecordEntry<KpiData>[];
+      certifications: RecordEntry<CertificationData>[];
+      measurement?: { collectionId: string; raw: RawRecord[] };
+    }
+  >();
+  const bucketFor = (node: string) => {
+    let bucket = byNode.get(node);
+    if (!bucket) {
+      bucket = { kgis: [], kpis: [], certifications: [] };
+      byNode.set(node, bucket);
+    }
+    return bucket;
+  };
+  nonMeasurementTargets.forEach(({ target }, i) => {
+    const bucket = bucketFor(target.node);
+    if (target.kind === "kgi") {
+      bucket.kgis = valid(
+        "kgi",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<KgiData>[];
+    } else if (target.kind === "kpi") {
+      bucket.kpis = valid(
+        "kpi",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<KpiData>[];
+    } else if (target.kind === "certification") {
+      bucket.certifications = valid(
+        "certification",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<CertificationData>[];
+    }
+  });
+  targets.forEach((target, i) => {
+    if (target.kind === "measurement") {
+      bucketFor(target.node).measurement = {
+        collectionId: target.collectionId,
+        raw: rawSets[i],
+      };
+    }
+  });
+
   await Promise.all(
     scope.viewer.readableNodes.map(async (node) => {
-      async function load<T>(
-        kind: "kgi" | "kpi" | "certification",
-      ): Promise<RecordEntry<T>[]> {
-        const collection = managedCollection(collections, node, kind);
-        if (!collection) return [];
-        const records = await withHistories(
-          client,
-          node,
-          collection.id,
-          await readRecords(client, node, collection.id),
-        );
-        return valid(kind, node, records) as unknown as RecordEntry<T>[];
-      }
-      const measured = managedCollection(collections, node, "measurement");
-      const [kgis, kpis, certifications, rawMeasurements] = await Promise.all([
-        load<KgiData>("kgi"),
-        load<KpiData>("kpi"),
-        load<CertificationData>("certification"),
-        measured
-          ? readRecords(client, node, measured.id, null, previous !== null)
-          : [],
-      ]);
-      result.kgis.push(...kgis);
-      result.kpis.push(...kpis);
-      result.certifications.push(...certifications);
-      if (!measured) return;
+      const bucket = byNode.get(node);
+      if (!bucket) return;
+      result.kgis.push(...bucket.kgis);
+      result.kpis.push(...bucket.kpis);
+      result.certifications.push(...bucket.certifications);
+      if (!bucket.measurement) return;
 
       const indicators = [
-        ...kgis.map((k) => finalKgi(k, scope.viewer.defaultNode, peopleById)),
-        ...kpis,
+        ...bucket.kgis.map((k) =>
+          finalKgi(k, scope.viewer.defaultNode, peopleById),
+        ),
+        ...bucket.kpis,
       ];
       const { usable, gone } = await readMeasurements(
         client,
         node,
-        measured.id,
-        rawMeasurements.filter(({ data }) => !neverMeasured(data)),
+        bucket.measurement.collectionId,
+        bucket.measurement.raw.filter(({ data }) => !neverMeasured(data)),
         (records) => valid("measurement", node, records),
         indicators,
         scope,

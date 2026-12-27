@@ -1526,12 +1526,13 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	d.close().await;
 }
 
-const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
+pub(super) const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
 
 /// Expose the real Runner protocol to the operation worker. Only the
 /// sandbox's health and command result are supplied by the test.
 #[rstest::fixture]
-fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
+pub(super) fn duty_runner()
+-> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	async move {
 		let runner = MockServiceWorker::new();
@@ -1547,9 +1548,9 @@ fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServi
 	.shared()
 }
 
-const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
+pub(super) const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
 
-async fn run_with_shell_profile() {
+pub(super) async fn run_with_shell_profile() {
 	// Registry seeding reads the process environment. Use a child process
 	// instead of changing it while other integration tests are running.
 	let directory = tempfile::tempdir().unwrap();

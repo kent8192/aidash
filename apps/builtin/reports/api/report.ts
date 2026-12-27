@@ -37,12 +37,10 @@ import {
   CONTEXT_QUERY,
   type RawBudget,
   type RawContext,
-  type RawDecision,
   type RawDuty,
-  type RawRun,
   type RawTask,
-  readKind,
   readPeople,
+  readReportKinds,
 } from "./kinds.ts";
 import { readRecords, textEquals, withHistories } from "./records.ts";
 
@@ -234,31 +232,28 @@ export async function loadReport(
     ),
   );
 
-  const [decisions, tasks, duties, budgets, runs, records] = await Promise.all([
-    readKind<RawDecision>(client, "decisions"),
-    readKind<RawTask>(client, "tasks"),
-    readKind<RawDuty>(client, "duties"),
-    readKind<RawBudget>(client, "spend"),
-    readKind<RawRun>(client, "runs", {
-      or: [
-        {
-          condition: {
-            field: "endedAt",
-            value_type: "datetime",
-            op: "gte",
-            value: runsSince.toISOString(),
+  const [{ decisions, tasks, duties, spend: budgets, runs }, records] =
+    await Promise.all([
+      readReportKinds(client, {
+        or: [
+          {
+            condition: {
+              field: "endedAt",
+              value_type: "datetime",
+              op: "gte",
+              value: runsSince.toISOString(),
+            },
           },
-        },
-        { condition: { field: "endedAt", op: "isnull" } },
-      ],
-    }),
-    readIndicatorRecords(client, collections, {
-      now,
-      previous,
-      viewer,
-      people,
-    }),
-  ]);
+          { condition: { field: "endedAt", op: "isnull" } },
+        ],
+      }),
+      readIndicatorRecords(client, collections, {
+        now,
+        previous,
+        viewer,
+        people,
+      }),
+    ]);
 
   const rawTasks = new Map(tasks.map((t) => [t.id, t]));
   const taskItems = tasks

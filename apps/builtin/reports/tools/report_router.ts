@@ -4442,9 +4442,61 @@ const KIND_FIELDS = {
     "id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits spentNanocredits standing",
 } as const;
 
+type AidashKind = keyof typeof KIND_FIELDS;
+
+const REPORT_KINDS_QUERY = `query Reports_kinds($limit: Int, $runsFilter: JSON) {
+  decisions(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.decisions} } total }
+  tasks(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.tasks} } total }
+  duties(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.duties} } total }
+  spend(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.spend} } total }
+  runs(limit: $limit, offset: 0, filter: $runsFilter, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.runs} } total }
+}`;
+
+function completePage<T extends { id: string }>(page: Page<T>): T[] | null {
+  if (page.items.length < page.total) return null;
+  const unique = new Map(page.items.map((item) => [item.id, item]));
+  return unique.size === page.total ? [...unique.values()] : null;
+}
+
+/** Reads every Aidash kind a Report needs in one query, paging any longer one. */
+export async function readReportKinds(
+  client: AppApi,
+  runsFilter: Record<string, unknown>,
+): Promise<{
+  decisions: RawDecision[];
+  tasks: RawTask[];
+  duties: RawDuty[];
+  spend: RawBudget[];
+  runs: RawRun[];
+}> {
+  const first = await client.graphql<{
+    decisions: Page<RawDecision>;
+    tasks: Page<RawTask>;
+    duties: Page<RawDuty>;
+    spend: Page<RawBudget>;
+    runs: Page<RawRun>;
+  }>(REPORT_KINDS_QUERY, { limit: PAGE_SIZE, runsFilter });
+  const finish = <T extends { id: string }>(
+    kind: AidashKind,
+    page: Page<T>,
+    filter: Record<string, unknown> | null = null,
+  ): Promise<T[]> => {
+    const done = completePage(page);
+    return done ? Promise.resolve(done) : readKind<T>(client, kind, filter);
+  };
+  const [decisions, tasks, duties, spend, runs] = await Promise.all([
+    finish("decisions", first.decisions),
+    finish("tasks", first.tasks),
+    finish("duties", first.duties),
+    finish("spend", first.spend),
+    finish("runs", first.runs, runsFilter),
+  ]);
+  return { decisions, tasks, duties, spend, runs };
+}
+
 export function readKind<T extends { id: string }>(
   client: AppApi,
-  kind: keyof typeof KIND_FIELDS,
+  kind: AidashKind,
   filter: Record<string, unknown> | null = null,
 ): Promise<T[]> {
   const query = `query Reports_${kind}($limit: Int, $offset: Int, $filter: JSON) {
@@ -4696,6 +4748,10 @@ interface RecordRef {
   id: string;
 }
 
+function historyKey(ref: RecordRef): string {
+  return `${ref.node}\0${ref.collectionId}\0${ref.id}`;
+}
+
 /** The kept history of each Record, newest first, in bounded requests. */
 async function readHistories(
   client: AppApi,
@@ -4728,13 +4784,14 @@ async function readHistories(
     const next: typeof open = [];
     pages.forEach((page, i) => {
       const { ref, offset } = open[i];
-      const rows = histories.get(ref.id) ?? [];
+      const key = historyKey(ref);
+      const rows = histories.get(key) ?? [];
       // A write between two pages shifts them by one; keep each version once.
       const known = new Set(rows.map((row) => row.version));
       rows.push(
         ...page.filter((row) => !known.has(row.version)).map(toVersionRow),
       );
-      histories.set(ref.id, rows);
+      histories.set(key, rows);
       if (page.length === VERSION_PAGE) {
         next.push({ ref, offset: offset + VERSION_PAGE });
       }
@@ -4751,6 +4808,19 @@ export interface RawRecord {
   createdAt: string;
   updatedAt: string;
   deletedAt: string | null;
+}
+
+export interface RecordQuery {
+  node: string;
+  collectionId: string;
+  filter?: Record<string, unknown> | null;
+  includeDeleted?: boolean;
+}
+
+export interface RecordBatch {
+  node: string;
+  collectionId: string;
+  records: readonly RawRecord[];
 }
 
 export function readRecords(
@@ -4787,6 +4857,99 @@ export function readRecords(
   );
 }
 
+/** Reads the first page of many Collections in batches, paging any longer one. */
+export async function readRecordSets(
+  client: AppApi,
+  queries: readonly RecordQuery[],
+): Promise<RawRecord[][]> {
+  if (queries.length === 0) return [];
+  const firstPages = await inBatches<
+    RecordQuery,
+    { records: RawRecord[]; total: number }
+  >(client, "Reports_records", queries, (i) => ({
+    args: `records(node: $node${i}, collectionId: $collection${i}, filter: $filter${i}, includeDeleted: $deleted${i}, limit: ${PAGE_SIZE}, offset: 0)`,
+    body: "records { id version data createdAt updatedAt deletedAt } total",
+    types: {
+      node: "String!",
+      collection: "ID",
+      filter: "JSON",
+      deleted: "Boolean!",
+    },
+    variables: (query) => ({
+      node: query.node,
+      collection: query.collectionId,
+      filter: query.filter ?? null,
+      deleted: query.includeDeleted ?? false,
+    }),
+  }));
+  return Promise.all(
+    firstPages.map((page, i) => {
+      if (page.records.length >= page.total) {
+        const unique = new Map(
+          page.records.map((record) => [record.id, record]),
+        );
+        if (unique.size === page.total)
+          return Promise.resolve([...unique.values()]);
+      }
+      const query = queries[i];
+      return readRecords(
+        client,
+        query.node,
+        query.collectionId,
+        query.filter ?? null,
+        query.includeDeleted ?? false,
+      );
+    }),
+  );
+}
+
+/**
+ * Joins Records with their histories across many Collections in one batched
+ * read. Data and writers both come from the history's newest version, which may
+ * be newer than the Record that was read: whether a Record is deleted now is
+ * what `isDeleted` says of the result. A Record whose newest version is missing
+ * is dropped.
+ */
+export async function joinHistoriesMany(
+  client: AppApi,
+  batches: readonly RecordBatch[],
+): Promise<RecordEntry<Record<string, unknown>>[][]> {
+  const refs = batches.flatMap((batch) =>
+    batch.records.map((record) => ({
+      node: batch.node,
+      collectionId: batch.collectionId,
+      id: record.id,
+    })),
+  );
+  if (refs.length === 0) return batches.map(() => []);
+  const histories = await readHistories(client, refs);
+  return batches.map((batch) =>
+    batch.records.flatMap((record) => {
+      const versions =
+        histories.get(
+          historyKey({
+            node: batch.node,
+            collectionId: batch.collectionId,
+            id: record.id,
+          }),
+        ) ?? [];
+      const [latest] = versions;
+      if (!latest || latest.version < record.version) return [];
+      return [
+        {
+          id: record.id,
+          node: batch.node,
+          version: latest.version,
+          data: latest.data,
+          createdAt: record.createdAt,
+          updatedAt: latest.changedAt || record.updatedAt,
+          versions,
+        },
+      ];
+    }),
+  );
+}
+
 /**
  * Joins Records with their histories. Data and writers both come from the
  * history's newest version, which may be newer than the Record that was read:
@@ -4799,30 +4962,23 @@ export async function joinHistories(
   collectionId: string,
   records: readonly RawRecord[],
 ): Promise<RecordEntry<Record<string, unknown>>[]> {
-  const histories = await readHistories(
-    client,
-    records.map((record) => ({ node, collectionId, id: record.id })),
-  );
-  return records.flatMap((record) => {
-    const versions = histories.get(record.id) ?? [];
-    const [latest] = versions;
-    if (!latest || latest.version < record.version) return [];
-    return [
-      {
-        id: record.id,
-        node,
-        version: latest.version,
-        data: latest.data,
-        createdAt: record.createdAt,
-        updatedAt: latest.changedAt || record.updatedAt,
-        versions,
-      },
-    ];
-  });
+  return (
+    await joinHistoriesMany(client, [{ node, collectionId, records }])
+  )[0];
 }
 
 export function isDeleted(entry: RecordEntry<unknown>): boolean {
   return entry.versions[0]?.changeKind === "deleted";
+}
+
+/** {@link joinHistoriesMany} for the Records that are not deleted. */
+export async function withHistoriesMany(
+  client: AppApi,
+  batches: readonly RecordBatch[],
+): Promise<RecordEntry<Record<string, unknown>>[][]> {
+  return (await joinHistoriesMany(client, batches)).map((entries) =>
+    entries.filter((entry) => !isDeleted(entry)),
+  );
 }
 
 /** {@link joinHistories} for the Records that are not deleted. */
@@ -4945,38 +5101,43 @@ export async function readCollections(
       };
     }),
   );
-  await Promise.all(
-    statuses.map(async (status) => {
-      if (!status.id) return;
-      const markers = await withHistories(
-        client,
-        status.node,
-        status.id,
-        await readRecords(
-          client,
-          status.node,
-          status.id,
-          textEquals("recordKind", MARKER_RECORD_KIND),
-        ),
-      );
-      const own = markers
-        .filter(
-          (marker) =>
-            marker.data.collectionId === status.id &&
-            marker.data.collectionKind === status.kind &&
-            fieldAuthors(marker.versions, [
-              "recordKind",
-              "collectionKind",
-              "collectionId",
-            ]).every((author) => author.viaReports),
-        )
-        .sort((a, b) => a.id.localeCompare(b.id))[0];
-      if (own) {
-        status.state = "managed";
-        status.marker = { id: own.id, version: own.version };
-      }
-    }),
+  const existing = statuses.filter(
+    (status): status is CollectionStatus & { id: string } => status.id !== null,
   );
+  const rawMarkers = await readRecordSets(
+    client,
+    existing.map((status) => ({
+      node: status.node,
+      collectionId: status.id,
+      filter: textEquals("recordKind", MARKER_RECORD_KIND),
+    })),
+  );
+  const markerSets = await withHistoriesMany(
+    client,
+    existing.map((status, i) => ({
+      node: status.node,
+      collectionId: status.id,
+      records: rawMarkers[i],
+    })),
+  );
+  existing.forEach((status, i) => {
+    const own = markerSets[i]
+      .filter(
+        (marker) =>
+          marker.data.collectionId === status.id &&
+          marker.data.collectionKind === status.kind &&
+          fieldAuthors(marker.versions, [
+            "recordKind",
+            "collectionKind",
+            "collectionId",
+          ]).every((author) => author.viaReports),
+      )
+      .sort((a, b) => a.id.localeCompare(b.id))[0];
+    if (own) {
+      status.state = "managed";
+      status.marker = { id: own.id, version: own.version };
+    }
+  });
   return statuses;
 }
 
@@ -5088,44 +5249,117 @@ export async function readIndicatorRecords(
     });
   }
 
+  type ManagedKind = "kgi" | "kpi" | "certification" | "measurement";
+  const targets: Array<{
+    node: string;
+    kind: ManagedKind;
+    collectionId: string;
+    query: RecordQuery;
+  }> = [];
+  for (const node of scope.viewer.readableNodes) {
+    for (const kind of [
+      "kgi",
+      "kpi",
+      "certification",
+      "measurement",
+    ] as const) {
+      const collection = managedCollection(collections, node, kind);
+      if (!collection) continue;
+      targets.push({
+        node,
+        kind,
+        collectionId: collection.id,
+        query: {
+          node,
+          collectionId: collection.id,
+          includeDeleted: kind === "measurement" && previous !== null,
+        },
+      });
+    }
+  }
+  const rawSets = await readRecordSets(
+    client,
+    targets.map((target) => target.query),
+  );
+  const nonMeasurementTargets = targets
+    .map((target, index) => ({ target, raw: rawSets[index] }))
+    .filter(({ target }) => target.kind !== "measurement");
+  const hydratedSets = await withHistoriesMany(
+    client,
+    nonMeasurementTargets.map(({ target, raw }) => ({
+      node: target.node,
+      collectionId: target.collectionId,
+      records: raw,
+    })),
+  );
+  const byNode = new Map<
+    string,
+    {
+      kgis: RecordEntry<KgiData>[];
+      kpis: RecordEntry<KpiData>[];
+      certifications: RecordEntry<CertificationData>[];
+      measurement?: { collectionId: string; raw: RawRecord[] };
+    }
+  >();
+  const bucketFor = (node: string) => {
+    let bucket = byNode.get(node);
+    if (!bucket) {
+      bucket = { kgis: [], kpis: [], certifications: [] };
+      byNode.set(node, bucket);
+    }
+    return bucket;
+  };
+  nonMeasurementTargets.forEach(({ target }, i) => {
+    const bucket = bucketFor(target.node);
+    if (target.kind === "kgi") {
+      bucket.kgis = valid(
+        "kgi",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<KgiData>[];
+    } else if (target.kind === "kpi") {
+      bucket.kpis = valid(
+        "kpi",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<KpiData>[];
+    } else if (target.kind === "certification") {
+      bucket.certifications = valid(
+        "certification",
+        target.node,
+        hydratedSets[i],
+      ) as unknown as RecordEntry<CertificationData>[];
+    }
+  });
+  targets.forEach((target, i) => {
+    if (target.kind === "measurement") {
+      bucketFor(target.node).measurement = {
+        collectionId: target.collectionId,
+        raw: rawSets[i],
+      };
+    }
+  });
+
   await Promise.all(
     scope.viewer.readableNodes.map(async (node) => {
-      async function load<T>(
-        kind: "kgi" | "kpi" | "certification",
-      ): Promise<RecordEntry<T>[]> {
-        const collection = managedCollection(collections, node, kind);
-        if (!collection) return [];
-        const records = await withHistories(
-          client,
-          node,
-          collection.id,
-          await readRecords(client, node, collection.id),
-        );
-        return valid(kind, node, records) as unknown as RecordEntry<T>[];
-      }
-      const measured = managedCollection(collections, node, "measurement");
-      const [kgis, kpis, certifications, rawMeasurements] = await Promise.all([
-        load<KgiData>("kgi"),
-        load<KpiData>("kpi"),
-        load<CertificationData>("certification"),
-        measured
-          ? readRecords(client, node, measured.id, null, previous !== null)
-          : [],
-      ]);
-      result.kgis.push(...kgis);
-      result.kpis.push(...kpis);
-      result.certifications.push(...certifications);
-      if (!measured) return;
+      const bucket = byNode.get(node);
+      if (!bucket) return;
+      result.kgis.push(...bucket.kgis);
+      result.kpis.push(...bucket.kpis);
+      result.certifications.push(...bucket.certifications);
+      if (!bucket.measurement) return;
 
       const indicators = [
-        ...kgis.map((k) => finalKgi(k, scope.viewer.defaultNode, peopleById)),
-        ...kpis,
+        ...bucket.kgis.map((k) =>
+          finalKgi(k, scope.viewer.defaultNode, peopleById),
+        ),
+        ...bucket.kpis,
       ];
       const { usable, gone } = await readMeasurements(
         client,
         node,
-        measured.id,
-        rawMeasurements.filter(({ data }) => !neverMeasured(data)),
+        bucket.measurement.collectionId,
+        bucket.measurement.raw.filter(({ data }) => !neverMeasured(data)),
         (records) => valid("measurement", node, records),
         indicators,
         scope,
@@ -5533,31 +5767,28 @@ export async function loadReport(
     ),
   );
 
-  const [decisions, tasks, duties, budgets, runs, records] = await Promise.all([
-    readKind<RawDecision>(client, "decisions"),
-    readKind<RawTask>(client, "tasks"),
-    readKind<RawDuty>(client, "duties"),
-    readKind<RawBudget>(client, "spend"),
-    readKind<RawRun>(client, "runs", {
-      or: [
-        {
-          condition: {
-            field: "endedAt",
-            value_type: "datetime",
-            op: "gte",
-            value: runsSince.toISOString(),
+  const [{ decisions, tasks, duties, spend: budgets, runs }, records] =
+    await Promise.all([
+      readReportKinds(client, {
+        or: [
+          {
+            condition: {
+              field: "endedAt",
+              value_type: "datetime",
+              op: "gte",
+              value: runsSince.toISOString(),
+            },
           },
-        },
-        { condition: { field: "endedAt", op: "isnull" } },
-      ],
-    }),
-    readIndicatorRecords(client, collections, {
-      now,
-      previous,
-      viewer,
-      people,
-    }),
-  ]);
+          { condition: { field: "endedAt", op: "isnull" } },
+        ],
+      }),
+      readIndicatorRecords(client, collections, {
+        now,
+        previous,
+        viewer,
+        people,
+      }),
+    ]);
 
   const rawTasks = new Map(tasks.map((t) => [t.id, t]));
   const taskItems = tasks

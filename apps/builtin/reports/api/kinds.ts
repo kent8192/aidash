@@ -25,9 +25,61 @@ const KIND_FIELDS = {
     "id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits spentNanocredits standing",
 } as const;
 
+type AidashKind = keyof typeof KIND_FIELDS;
+
+const REPORT_KINDS_QUERY = `query Reports_kinds($limit: Int, $runsFilter: JSON) {
+  decisions(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.decisions} } total }
+  tasks(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.tasks} } total }
+  duties(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.duties} } total }
+  spend(limit: $limit, offset: 0, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.spend} } total }
+  runs(limit: $limit, offset: 0, filter: $runsFilter, sort: ${SORT_BY_ID}) { items { ${KIND_FIELDS.runs} } total }
+}`;
+
+function completePage<T extends { id: string }>(page: Page<T>): T[] | null {
+  if (page.items.length < page.total) return null;
+  const unique = new Map(page.items.map((item) => [item.id, item]));
+  return unique.size === page.total ? [...unique.values()] : null;
+}
+
+/** Reads every Aidash kind a Report needs in one query, paging any longer one. */
+export async function readReportKinds(
+  client: AppApi,
+  runsFilter: Record<string, unknown>,
+): Promise<{
+  decisions: RawDecision[];
+  tasks: RawTask[];
+  duties: RawDuty[];
+  spend: RawBudget[];
+  runs: RawRun[];
+}> {
+  const first = await client.graphql<{
+    decisions: Page<RawDecision>;
+    tasks: Page<RawTask>;
+    duties: Page<RawDuty>;
+    spend: Page<RawBudget>;
+    runs: Page<RawRun>;
+  }>(REPORT_KINDS_QUERY, { limit: PAGE_SIZE, runsFilter });
+  const finish = <T extends { id: string }>(
+    kind: AidashKind,
+    page: Page<T>,
+    filter: Record<string, unknown> | null = null,
+  ): Promise<T[]> => {
+    const done = completePage(page);
+    return done ? Promise.resolve(done) : readKind<T>(client, kind, filter);
+  };
+  const [decisions, tasks, duties, spend, runs] = await Promise.all([
+    finish("decisions", first.decisions),
+    finish("tasks", first.tasks),
+    finish("duties", first.duties),
+    finish("spend", first.spend),
+    finish("runs", first.runs, runsFilter),
+  ]);
+  return { decisions, tasks, duties, spend, runs };
+}
+
 export function readKind<T extends { id: string }>(
   client: AppApi,
-  kind: keyof typeof KIND_FIELDS,
+  kind: AidashKind,
   filter: Record<string, unknown> | null = null,
 ): Promise<T[]> {
   const query = `query Reports_${kind}($limit: Int, $offset: Int, $filter: JSON) {

@@ -1097,7 +1097,13 @@ pub async fn list_tasks(
 				let settled =
 					settlement::latest_of_tasks_in(&mut **access.tx, &tenant, &completed).await?;
 
-				let scripted = script_tasks(access, &tenant, threads.keys().copied()).await?;
+				let (mut scripted, script_cards) =
+					script_tasks(access, &tenant, threads.keys().copied()).await?;
+				for task in &tasks {
+					if task.parent_id.is_none() && script_cards.contains(&task.thread_id) {
+						scripted.insert(task.id);
+					}
+				}
 
 				let mut items = Vec::new();
 				for task in tasks {
@@ -1194,8 +1200,12 @@ async fn script_tasks(
 	access: &mut Access,
 	tenant: &str,
 	threads: impl Iterator<Item = Uuid>,
-) -> Result<BTreeSet<Uuid>> {
-	let (tasks, calls) = (Alias::new("tasks"), Alias::new("script_tool_invocations"));
+) -> Result<(BTreeSet<Uuid>, BTreeSet<Uuid>)> {
+	let (tasks, calls, thread_rows) = (
+		Alias::new("tasks"),
+		Alias::new("script_tool_invocations"),
+		Alias::new("threads"),
+	);
 	let caller = Expr::col((calls.clone(), Alias::new("caller_kind")));
 	let rows = native::query(
 		&Query::select()
@@ -1203,7 +1213,21 @@ async fn script_tasks(
 				["id", "parent_id", "duty_script"].map(|name| (tasks.clone(), Alias::new(name))),
 			)
 			.column((calls.clone(), Alias::new("caller_kind")))
+			.column((thread_rows.clone(), Alias::new("card_thread_id")))
 			.from(tasks.clone())
+			.join(
+				JoinType::InnerJoin,
+				thread_rows.clone(),
+				Condition::all()
+					.add(
+						Expr::col((thread_rows.clone(), Alias::new("id")))
+							.equals((tasks.clone(), Alias::new("thread_id"))),
+					)
+					.add(
+						Expr::col((thread_rows, Alias::new("tenant")))
+							.equals((tasks.clone(), Alias::new("tenant"))),
+					),
+			)
 			.join(
 				JoinType::LeftJoin,
 				calls.clone(),
@@ -1232,18 +1256,21 @@ async fn script_tasks(
 	.fetch_all(&mut **access.tx)
 	.await?;
 	let mut found = BTreeSet::new();
+	let mut script_cards = BTreeSet::new();
 	for row in rows {
 		found.insert(row.try_get("id")?);
 		let caller: Option<String> = row.try_get("caller_kind")?;
 		let of_duty = row.try_get::<bool>("duty_script")? || caller.as_deref() == Some(DUTY_CALLER);
-		if let Some(root) = row
-			.try_get::<Option<Uuid>>("parent_id")?
-			.filter(|_| of_duty)
-		{
-			found.insert(root);
+		if of_duty {
+			if let Some(root) = row.try_get::<Option<Uuid>>("parent_id")? {
+				found.insert(root);
+			}
+			if let Some(card) = row.try_get::<Option<Uuid>>("card_thread_id")? {
+				script_cards.insert(card);
+			}
 		}
 	}
-	Ok(found)
+	Ok((found, script_cards))
 }
 
 async fn load_run_costs_and_outputs(

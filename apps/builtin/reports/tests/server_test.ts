@@ -415,20 +415,13 @@ Deno.test(
     const value = addMeasurement(api, "eng", kgi, 10, viaReports("bob"));
     const corrected = addMeasurement(api, "eng", kgi, 30, viaReports("bob"));
     let changed = false;
-    api.beforeRequest = (name) => {
+    api.beforeRequest = (name, variables) => {
       // After the Records were read, before their histories are.
-      const read = api.requests.some((r) => r.name === "Reports_records");
-      const last = api.requests[api.requests.length - 1]?.name;
       if (
         !changed &&
-        read &&
-        last === "Reports_records" &&
-        name === "Reports_recordVersions"
+        name === "Reports_recordVersions" &&
+        Object.values(variables).includes(value)
       ) {
-        if (
-          api.requests.filter((r) => r.name === "Reports_records").length < 12
-        )
-          return;
         changed = true;
         api.update(value, { value: 999 }, model("dave"));
         api.update(corrected, { value: 5 }, viaReports("bob"));
@@ -452,6 +445,51 @@ Deno.test(
     const { html } = await visit(api, "bob").get("/view");
     assertIncludes(card(html, "kgi", kgi), "200 <small>tasks</small>");
     assert(api.requests.length < 60, `${api.requests.length} requests`);
+  },
+);
+
+Deno.test(
+  "a Report across many set-up Nodes batches Collection and kind reads",
+  async () => {
+    const api = createFakeTenant();
+    const alice = api.members.find((m) => m.subject === "alice")!;
+    for (let i = 0; i < 8; i += 1) {
+      const node = `node-${i}`;
+      api.nodes.push({ name: node, isDefault: false });
+      alice.nodeRoles[node] = "admin";
+      for (const kind of [
+        "kgi",
+        "kpi",
+        "measurement",
+        "certification",
+        "follow",
+      ]) {
+        const { id } = api.addCollection(
+          node,
+          kind,
+          kind === "measurement" ? 395 : null,
+        );
+        api.insert(
+          node,
+          kind,
+          {
+            recordKind: "aidash.reports.collection",
+            collectionKind: kind,
+            collectionId: id,
+          },
+          viaReports("alice"),
+          { at: "2026-11-01T00:00:00.000Z" },
+        );
+      }
+      addKgi(api, node, { name: `Goal ${i}` });
+    }
+    const { status, html } = await visit(api, "alice").get("/view");
+    assertEquals(status, 200);
+    assertIncludes(html, "Goal 7");
+    assert(
+      api.requests.length <= 20,
+      `expected batched reads across 10 Nodes, got ${api.requests.length} requests`,
+    );
   },
 );
 
