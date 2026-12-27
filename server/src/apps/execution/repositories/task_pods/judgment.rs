@@ -95,11 +95,10 @@ pub(crate) async fn recheck(
 	authorize(access, store, run).await?;
 	let layer = source(&mut **access.tx, run).await?.ok_or_else(denied)?;
 	if !pin.matches(&layer)
-		|| (pin.checkpoint.is_some()
-			&& inherit::choose(access.tx.native_mut(), None, &layer)
-				.await?
-				.map(|c| c.id)
-				!= pin.checkpoint)
+		|| inherit::choose(access.tx.native_mut(), None, &layer)
+			.await?
+			.map(|c| c.id)
+			!= pin.checkpoint
 	{
 		return Err(denied());
 	}

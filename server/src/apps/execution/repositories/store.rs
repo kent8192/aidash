@@ -4316,6 +4316,10 @@ impl Store {
 							.context
 							.goal_judging
 							.clone_from(&run.context.goal_judging);
+						current
+							.context
+							.investigation
+							.clone_from(&run.context.investigation);
 						current.context.final_completion = run.context.final_completion.clone();
 						current.context.final_settlement = None;
 						let changed = {

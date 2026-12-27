@@ -2189,3 +2189,35 @@ async fn goal_judge_investigates_compacted_text_ranges_and_json_in_one_turn() {
 	assert!(verdicts[0].judgment.reason.contains("published file range"));
 	assert!(f.backend.0.published.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_recorded_goal_cannot_settle_on_replaced_conversation_evidence() {
+	let mut f = goal_fixture();
+	f.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(json!({"verdict":"met","reason":"criteria_satisfied"}).to_string());
+	f.backend
+		.0
+		.fail_goal_verdict_write
+		.store(true, Ordering::SeqCst);
+	advance_sources(&mut f).await.unwrap();
+	assert!(matches!(
+		advance_sources(&mut f).await,
+		Err(Error::Unavailable(_))
+	));
+	f.run = last_write(&f).1;
+	assert!(f.run.context.goal_judging.pending.is_some());
+	f.run.context.goal_transcript = Some(Box::new(ModelContext::native_data(
+		&json!({"different":"source"}),
+	)));
+	advance_sources(&mut f).await.unwrap();
+	assert!(matches!(f.run.state, RunState::Thinking(_)));
+	assert!(f.run.context.goal_judging.pending.is_none());
+	assert!(f.run.context.goal_judging.budget.is_none());
+	assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
+	assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	assert!(f.backend.0.published.lock().unwrap().is_empty());
+}

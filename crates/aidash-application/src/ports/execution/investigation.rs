@@ -22,7 +22,7 @@ pub struct Journal {
 	pub through: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
 	pub run: Uuid,

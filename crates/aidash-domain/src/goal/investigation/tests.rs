@@ -167,6 +167,18 @@ fn duplicate_or_invalid_reads_cannot_bridge_a_gap() {
 	let mut wrong = read(6, "界");
 	wrong["file"]["digest"] = json!("changed");
 	reads.record(&call, &wrong);
+	for (k, v) in [
+		("offset", json!("6")),
+		("max_bytes", json!(-1)),
+		("expected_digest", json!(false)),
+	] {
+		let mut invalid = call.clone();
+		invalid.arguments[k] = v;
+		reads.record(&invalid, &read(6, "界"));
+	}
+	let mut invalid = call.clone();
+	invalid.arguments["drive"]["version"] = json!("7");
+	reads.record(&invalid, &read(6, "界"));
 	let ranges = reads.ranges();
 	assert_eq!(ranges.len(), 1);
 	assert_eq!(ranges[0]["retrieved_half_open"], json!([[0, 6], [9, 12]]));

@@ -798,3 +798,77 @@ async fn an_oversized_provider_rejection_fails_once_without_the_private_body(
 	assert!(!error.contains("private-provider-detail"), "{error}");
 	s.cleanup().await;
 }
+
+/// Exercise the HTTP Task entry point, native journal, actual provider adapter
+/// and terminal settlement together. The provider is a local scripted fixture.
+#[rstest::rstest]
+#[tokio::test]
+async fn ordinary_judgment_investigates_the_working_journal_without_publishing_a_tool_turn(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = Arc::new(std::sync::OnceLock::<Uuid>::new());
+	let target = source.clone();
+	fn tools(calls: Value) -> MockResponse {
+		MockResponse::json(
+			json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":calls}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}),
+		)
+	}
+	let scripted = provider(
+		|n| {
+			if n == 0 {
+				tools(
+					json!([{"id":"context","type":"function","function":{"name":"thread_read","arguments":"{}"}}]),
+				)
+			} else {
+				answer("Synthetic handoff.")
+			}
+		},
+		move |n| {
+			if n == 0 {
+				let run = *target.get().unwrap();
+				tools(json!([
+					{"id":"lookup","type":"function","function":{"name":"journal_read","arguments":json!({"run":run,"from":1,"through":1}).to_string()}},
+					{"id":"not-a-tool","type":"function","function":{"name":"drive_publish","arguments":json!({"run":run,"body":"synthetic-private-argument"}).to_string()}}
+				]))
+			} else {
+				verdict("met", "criteria_satisfied 0 synthetic-private-verdict")
+			}
+		},
+	);
+	let s = Scenario::new(fixture, scripted, Some("Review the synthetic handoff.")).await;
+	source.set(s.run().await.id).unwrap();
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Completed);
+	assert_eq!(s.working_calls(), 2);
+	assert_eq!(s.judge_calls(), 2);
+	let state = run.context.investigation.as_ref().unwrap();
+	assert_eq!(state.spent, 2);
+	assert_eq!(state.turn, 1);
+	assert_eq!(state.observations.len(), 2);
+	assert_eq!(state.observations[0].operation, "journal_read");
+	assert_eq!(state.observations[0].source_run, Some(run.id));
+	assert_eq!(state.observations[1].operation, "refused");
+	let inspection = json!(run.context.inspection());
+	assert_eq!(inspection["judgment_run"]["judgment"]["verdict"], "met");
+	assert!(!inspection.to_string().contains("synthetic-private"));
+	let completion = run.context.final_completion.as_ref().unwrap();
+	assert_eq!(completion.verdict.as_ref().unwrap().verdict, Verdict::Met);
+	assert!(!json!(completion).to_string().contains("synthetic-private"));
+	let calls = s.provider.calls_to("/v1/chat/completions").all();
+	let judge = calls
+		.iter()
+		.filter(|c| is_judge(c))
+		.map(|c| c.body_json::<Value>().unwrap())
+		.collect::<Vec<_>>();
+	assert!(judge[0].to_string().contains("Synthetic handoff."));
+	assert!(!judge[0]["tools"].to_string().contains("drive_publish"));
+	assert!(judge[1].to_string().contains("refused"));
+	assert!(!judge[1].to_string().contains("synthetic-private-argument"));
+	assert_eq!(
+		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_domain::TaskStatus::Completed
+	);
+	s.cleanup().await;
+}

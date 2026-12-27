@@ -1057,6 +1057,9 @@ async fn authorize_journal(access: &mut Access, store: &Store, run: &Run) -> Res
 	async fn check(access: &mut Access, run: &Run, operation: &str) -> Result<()> {
 		recheck_conversation(access, run).await?;
 		crate::authorization::execution::invoke_run_tool(access, run, operation).await?;
+		if operation != "journal_read" {
+			crate::authorization::execution::invoke_run_tool(access, run, "journal_read").await?;
+		}
 		let resource = access.resource(
 			"tool",
 			format!("builtin:{operation}"),
@@ -1116,13 +1119,23 @@ pub(crate) async fn recheck_observation(
 	match o.operation.as_str() {
 		"rerun_tests" => super::task_pods::judgment::recheck(access, store, run, &o.result).await,
 		"file_read" => {
-			crate::authorization::execution::invoke_run_tool(access, run, "file_read").await?;
-			crate::authorization::execution::recheck_run_tool(access, store, run, "file_read")
-				.await?;
-			let target = o.target.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::ReadRecheckFailed,
-			))?;
-			verify_judge_target(access, store, run, target).await
+			// The original publication or observed input must still resolve
+			// to this exact entry. Visibility of a different version is insufficient.
+			let denied =
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
+			let file: JudgeFile =
+				serde_json::from_value(o.result["lookup"].clone()).map_err(|_| denied())?;
+			let (id, digest, size) = judge_target(access, store, run, &file)
+				.await?
+				.ok_or_else(denied)?;
+			if Some(id) != o.target
+				|| o.result["version"] != file.version
+				|| o.result["digest"] != digest
+				|| o.result["size"] != size
+			{
+				return Err(denied());
+			}
+			Ok(())
 		}
 		"journal_read" => authorize_journal(access, store, run).await,
 		"refused" => Ok(()),
@@ -1225,7 +1238,7 @@ pub(crate) async fn judge_file(
 	Ok(Some((
 		id,
 		serde_json::json!({
-			"observer":"judge","input":file.node.is_some(),"version":file.version,
+			"observer":"judge","input":file.node.is_some(),"version":file.version,"lookup":file,
 			"digest":digest,"offset":offset,"size":size,"bytes":text.len(),
 			"next_offset":(next<size).then_some(next),"content":text
 		}),

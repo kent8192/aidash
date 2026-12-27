@@ -42,6 +42,14 @@ impl Retrieval {
 		};
 		// Drive text pagination rounds down to the first byte of the
 		// requested scalar. It may exceed max_bytes for that scalar alone.
+		// Invalid supplied fields cannot be treated as omitted defaults.
+		if (a.get("offset").is_some() && a["offset"].as_u64().is_none())
+			|| (a.get("max_bytes").is_some() && a["max_bytes"].as_u64().is_none())
+			|| (drive.get("version").is_some() && drive["version"].as_i64() != Some(version))
+			|| (a.get("expected_digest").is_some() && a["expected_digest"].as_str() != Some(digest))
+		{
+			return;
+		}
 		let requested = a["offset"].as_u64().unwrap_or(0);
 		let limit = a["max_bytes"].as_u64().unwrap_or(65536);
 		let first = text.chars().next().map_or(0, |c| c.len_utf8() as u64);
@@ -61,8 +69,6 @@ impl Retrieval {
 			|| f["added_in_version"]
 				.as_i64()
 				.is_none_or(|v| v <= 0 || v > version)
-			|| drive["version"].as_i64().is_some_and(|v| v != version)
-			|| a["expected_digest"].as_str().is_some_and(|d| d != digest)
 			|| r["bytes"].as_u64() != Some(text.len() as u64)
 			|| (end < size && r["next_offset"].as_u64() != Some(end))
 			|| (end == size && !r["next_offset"].is_null())

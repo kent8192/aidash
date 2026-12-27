@@ -56,6 +56,7 @@ impl Executor<'_> {
 	pub(super) async fn restart_after_goal_edit(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		clear_completion_draft(&mut run.context);
 		run.context.goal_judging = Default::default();
+		run.context.investigation = None;
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		self.environment
@@ -132,6 +133,33 @@ impl Executor<'_> {
 			return self.restart_after_evidence_change(run, token).await;
 		}
 		let investigating = run.context.judgment_policy == Policy::Investigate;
+		// Home uses the portable Goal validity digest. A recovery on this
+		// executor must also prove that the evidence shared with the judge
+		// is still the one that belonged to this working response.
+		let pin = investigating.then(|| {
+			let identity = Uuid::new_v5(&run.id, format!("judgment:{epoch}").as_bytes());
+			let fingerprint = aidash_domain::registry::rules::digest(&json!([
+				key.canonical_digest(),
+				run.task_id,
+				goal,
+				run.context.goal_transcript,
+				run.context.binding_snapshot,
+				run.context.source_deliveries,
+				run.context.accepted_page_images,
+				run.context.execution_summary,
+				run.context.message_inference_coverage
+			]));
+			(identity, fingerprint)
+		});
+		if let Some((identity, fingerprint)) = &pin
+			&& run
+				.context
+				.investigation
+				.as_ref()
+				.is_some_and(|saved| saved.id == *identity && &saved.fingerprint != fingerprint)
+		{
+			return self.restart_after_evidence_change(run, token).await;
+		}
 		let guard = self.environment.authority();
 		let store = self.environment.store();
 		let mut last_error = None;
@@ -178,21 +206,19 @@ impl Executor<'_> {
 			}
 		}
 		if record.is_none() && last_error.is_none() {
-			if investigating {
-				let fingerprint = key.canonical_digest();
-				if run
+			if let Some((identity, fingerprint)) = pin
+				&& run
 					.context
 					.investigation
 					.as_ref()
-					.is_none_or(|s| s.fingerprint != fingerprint)
-				{
-					let settings = self.environment.judgment_settings(run).await?;
-					run.context.investigation = Some(Box::new(Investigation::new(
-						Uuid::new_v5(&run.id, fingerprint.as_bytes()),
-						fingerprint,
-						settings.limits(run.task_id, None),
-					)));
-				}
+					.is_none_or(|s| s.id != identity)
+			{
+				let settings = self.environment.judgment_settings(run).await?;
+				run.context.investigation = Some(Box::new(Investigation::new(
+					identity,
+					fingerprint,
+					settings.limits(run.task_id, None),
+				)));
 			}
 			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
 				if investigating {
@@ -560,6 +586,7 @@ impl Executor<'_> {
 	) -> Result<Option<Option<Judgment>>> {
 		// Keep the correction budget for this Goal. Only the current draft is stale.
 		discard_completion(&mut run.context);
+		run.context.investigation = None;
 		run.context.goal_judging.pending = None;
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
