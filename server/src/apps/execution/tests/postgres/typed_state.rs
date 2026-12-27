@@ -448,7 +448,7 @@ async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
 	#[with(_store_fixture.clone())]
 	_federation: common::RuntimeFuture,
 ) {
-	let (store, url, schema) = _store_fixture.await.parts();
+	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
 	let run = create_alone(&f, &agent, "Question").await;
@@ -484,23 +484,18 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 	#[with(_store_fixture.clone())]
 	_federation: common::RuntimeFuture,
 ) {
-	use aidash_application::{ports::ExecutionRecoveryStore, recovery::Pause};
 	use aidash_domain::run_state::{
 		FailureTarget, RunEvent, RunSlot, StepObservation, TerminalCause, TerminalKind, WaitKind,
 		next,
 	};
-	use aidash_server::apps::execution::repositories::RecoveryRepository;
 
-	let (store, url, schema) = _store_fixture.await.parts();
+	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
 	let run = create_alone(&f, &agent, "Resume delivery").await;
 	let token = Uuid::new_v4();
 	let mut owned = store.lease_run(token, 60).await.unwrap().unwrap();
 	assert_eq!(owned.id, run.id);
-	let recovery = RecoveryRepository {
-		store: store.clone(),
-	};
 	let transition = next(
 		RunSlot::from_run(&owned),
 		RunEvent::Observed(StepObservation::FailureDeliveryEntered {
@@ -514,23 +509,7 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 	)
 	.unwrap();
 	transition.slot.apply_to_run(&mut owned);
-	recovery
-		.save(&owned, token, transition.effects.event_kind)
-		.await
-		.unwrap();
-	let token = Uuid::new_v4();
-	let delivering = store.lease_run(token, 60).await.unwrap().unwrap();
-	assert_eq!(delivering.id, run.id);
-	recovery
-		.pause(
-			&delivering,
-			token,
-			"authority withdrawn",
-			Pause::Authority,
-			None,
-		)
-		.await
-		.unwrap();
+	common::pause_leased_wait(&store, &owned, token).await;
 	let paused = store.run(&ACME, run.id).await.unwrap();
 	assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
 	let resumed = store
@@ -547,8 +526,9 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),
-		delivering.stored_pending().unwrap()
+		owned.stored_pending().unwrap()
 	);
+	assert!(store.lease_run(Uuid::new_v4(), 60).await.unwrap().is_none());
 	cleanup(store, &url, &schema).await;
 }
 

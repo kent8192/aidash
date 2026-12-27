@@ -57,7 +57,7 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 16] = [
+pub(super) const INSTALLED: [&str; 15] = [
 	VERSION,
 	REQUESTS_VERSION,
 	DECISIONS_VERSION,
