@@ -727,6 +727,7 @@ async fn settle_saved_run(
 	let message = home
 		.complete(&run.completion_key(), completion, &abandon)
 		.await?;
+	aidash_harness::agent::restore_final_turn(&mut run)?;
 	let event = if message.failed() {
 		run.state = RunState::Failed(TerminalState {});
 		aidash_domain::run_state::RunEventKind::Failed

@@ -148,6 +148,25 @@ test("two Graph Views wait for Retry-After and recover in place", async ({
         });
         let refusedAt: number | undefined;
         let recovered = false;
+        await view.route("**/api/capabilities/approvals?*", (route) =>
+          route.fulfill({ json: { items: [], next_cursor: null } }),
+        );
+        const refreshed = new Set<string>();
+        view.on("response", (response) => {
+          if (
+            refusedAt === undefined ||
+            !response.ok() ||
+            Date.now() - refusedAt < 2900
+          )
+            return;
+          const { pathname, searchParams } = new URL(response.url());
+          if (pathname === "/api/threads/thread-one") refreshed.add("thread");
+          if (
+            pathname === "/api/capabilities/approvals" &&
+            searchParams.get("state") === "pending"
+          )
+            refreshed.add("approvals");
+        });
         await view.route("**/api/threads/thread-one/topology", (route) => {
           if (refusedAt === undefined) {
             refusedAt = Date.now();
@@ -168,6 +187,9 @@ test("two Graph Views wait for Retry-After and recover in place", async ({
           view.getByRole("list", { name: "Participant lanes" }),
         ).toBeVisible();
         expect(recovered).toBe(true);
+        await expect
+          .poll(() => [...refreshed].sort(), { timeout: 10_000 })
+          .toEqual(["approvals", "thread"]);
       }),
     );
   } finally {

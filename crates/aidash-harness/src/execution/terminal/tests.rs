@@ -14,6 +14,7 @@ struct Scope {
 	grant: bool,
 	cancelled_declaration: bool,
 	denied: bool,
+	recovered: Option<TaskStatus>,
 	input_failed: bool,
 	status: TaskStatus,
 	target: TaskStatus,
@@ -50,6 +51,7 @@ fn scope() -> Scope {
 		grant: false,
 		cancelled_declaration: false,
 		denied: false,
+		recovered: None,
 		input_failed: false,
 		status: TaskStatus::Running,
 		target: TaskStatus::Failed,
@@ -106,6 +108,12 @@ impl FailureScope for Scope {
 		} else {
 			Ok(())
 		}
+	}
+	async fn recover_terminal_transition(&mut self, _: &Error) -> Result<Option<TaskStatus>> {
+		if self.recovered.is_some() {
+			self.calls.push("recover_terminal_transition");
+		}
+		Ok(self.recovered)
 	}
 	async fn deliver_inputs(&mut self) -> Result<()> {
 		self.calls.push("inputs");
@@ -253,6 +261,24 @@ async fn denied_background_delivery_has_no_remote_or_task_effects(mut scope: Sco
 	assert_eq!(scope.calls, ["admit", "pause"]);
 	assert_eq!(scope.paused, Some(unnamed_failure()));
 	assert_eq!(scope.finished, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn denied_delivery_admission_can_reconcile_already_committed_terminal_transition(
+	mut scope: Scope,
+) {
+	scope.denied = true;
+	scope.recovered = Some(TaskStatus::Failed);
+	let result = deliver(&mut scope).await;
+	assert_eq!(result.as_ref().ok().copied(), Some(TaskStatus::Failed));
+	settle(&mut scope, result).await.unwrap();
+	assert_eq!(
+		scope.calls,
+		["admit", "recover_terminal_transition", "finish"]
+	);
+	assert_eq!(scope.paused, None);
+	assert_eq!(scope.finished, Some(TaskStatus::Failed));
 }
 
 #[rstest]

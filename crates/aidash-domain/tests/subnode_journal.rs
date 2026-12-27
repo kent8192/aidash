@@ -676,6 +676,113 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 }
 
 #[test]
+fn forwarding_a_keyed_ask_parks_the_sender_until_new_input() {
+	let cases: Vec<Value> =
+		serde_json::from_str(include_str!("../src/topology/tests/runtime_cases.json")).unwrap();
+	let case = cases
+		.iter()
+		.find(|c| c["name"] == "asked work passes before returning")
+		.unwrap();
+	let (mut s, mut events) = start_team(case["document"].clone(), &["a", "b", "c"]);
+	for route in [
+		Route::HandedOff {
+			text: "check".into(),
+		},
+		Route::Asked {
+			from: "a".into(),
+			to: "b".into(),
+			thread: "link-ab".into(),
+			request_id: Some("req-1".into()),
+			text: "amount?".into(),
+		},
+		Route::Passed {
+			from: "b".into(),
+			text: "check the invoice".into(),
+			choice: None,
+			max_rounds: 1,
+		},
+	] {
+		events.push(accept(&mut s, Change::Routed(route)));
+	}
+	let mut replay = fold(&events).unwrap();
+	assert!(!replay.finished());
+	assert!(!replay.members["a"].returned);
+	assert!(replay.members["b"].returned);
+	assert!(!replay.members["c"].returned);
+	assert_eq!(
+		replay.work.held_requests("c")[0].request_id.as_deref(),
+		Some("req-1")
+	);
+	accept(
+		&mut replay,
+		Change::Woken {
+			participant: "b".into(),
+			pending: None,
+			receives_node_inputs: false,
+		},
+	);
+	assert!(!replay.members["b"].returned);
+
+	// With no further input to b, c answers the original Ask and a settles the team.
+	for (from, request_id) in [("c", Some("req-1".into())), ("a", None)] {
+		events.push(accept(
+			&mut s,
+			Change::Routed(Route::Answered {
+				from: from.into(),
+				request_id,
+				node_task: None,
+				text: "120 yen".into(),
+			}),
+		));
+	}
+	let replay = fold(&events).unwrap();
+	assert!(replay.finished());
+	assert!(replay.members.values().all(|m| m.returned));
+}
+
+#[test]
+fn passing_a_handoff_does_not_release_an_outside_queue_request() {
+	use topology::work_queue::execution::{ItemExecution, ItemPhase, OpenRequest, OpenRequestKind};
+	let (mut state, _) = setup(1);
+	accept(&mut state, dispatch(0));
+	let mut item = ItemExecution::new("0", state.queues["q"].state.items["0"].entries.clone());
+	item.phase = ItemPhase::Running;
+	item.open_requests.push(OpenRequest {
+		request_id: "req-1".into(),
+		asker: "d".into(),
+		asker_task: task(0, 1),
+		target: "a".into(),
+		thread: "a-d".into(),
+		kind: OpenRequestKind::ExternalMember,
+		child_task_id: None,
+		files: None,
+	});
+	state
+		.queues
+		.get_mut("q")
+		.unwrap()
+		.executions
+		.insert("0".into(), item);
+	accept(
+		&mut state,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	);
+	accept(
+		&mut state,
+		Change::Routed(Route::Passed {
+			from: "a".into(),
+			text: "draft".into(),
+			choice: None,
+			max_rounds: 1,
+		}),
+	);
+	assert!(!state.work.unfinished("a"));
+	assert!(!state.members["a"].returned);
+}
+
+#[test]
 fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	let topology = json!({
 		"participants":[
@@ -716,6 +823,7 @@ fn breaking_a_loop_at_an_exit_point_replays_the_return() {
 	events.push(event);
 	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	let replayed = fold(&stored).unwrap();
+	assert!(replayed.members["a"].returned);
 	assert!(replayed.members["b"].returned);
 	assert_eq!(replayed.last_change_at, Some(returned_at));
 	assert!(replayed.finished());

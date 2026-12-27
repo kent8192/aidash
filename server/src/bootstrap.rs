@@ -2378,13 +2378,17 @@ pub(crate) fn run_visibility_scope(
 ) -> crate::apps::identity::repositories::visibility::Reads<'_> {
 	crate::apps::identity::repositories::visibility::Reads {
 		access,
+		pins: Default::default(),
 		tool_thread: None,
 	}
 }
 pub(crate) fn native_run_visibility_scope(
 	access: &mut crate::authorization::access::NativeAccess,
 ) -> crate::apps::identity::repositories::visibility::NativeReads<'_> {
-	crate::apps::identity::repositories::visibility::NativeReads { access }
+	crate::apps::identity::repositories::visibility::NativeReads {
+		access,
+		pins: Default::default(),
+	}
 }
 
 pub(crate) fn native_generation_visibility_scope(
@@ -2756,12 +2760,7 @@ pub(crate) fn remote_command_scope<'a>(
 	runtime: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::remote_commands::Scope<'a> {
-	crate::apps::identity::repositories::remote_commands::Scope {
-		access,
-		runtime,
-		bindings: None,
-		confirmed_input: None,
-	}
+	crate::apps::identity::repositories::remote_commands::Scope::new(runtime, access)
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
