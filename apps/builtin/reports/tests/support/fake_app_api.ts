@@ -152,6 +152,7 @@ export interface FakeCaller {
   subject: string;
   appVersionId?: string;
   scriptToolVersion?: string;
+  dutyId?: string;
   runId?: string;
   /**
    * The Node of the Run a Script tool's token works in: it changes nothing
@@ -1087,7 +1088,8 @@ export class FakeAppApi {
       case "notify": {
         const key = args.idempotencyKey as string | null | undefined;
         this.requireOutput(caller, "bell");
-        const kept = key ? `${caller.subject}\n${key}` : null;
+        const sender = caller.dutyId ? `duty:${caller.dutyId}` : "person";
+        const kept = key ? `${caller.subject}\n${sender}\n${key}` : null;
         const first = kept && this.keyedNotices.get(kept);
         if (first) return { id: first };
         const id = this.id();

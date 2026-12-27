@@ -883,3 +883,76 @@ Deno.test("a Japanese follower's bell is worded in Japanese", async () => {
   await fire(api);
   assertEquals(api.notices[0].title, "My Report: 変化 1 件");
 });
+
+Deno.test(
+  "two Duties sharing one follow are refused, and a replacement Duty does not re-ring a predecessor's pending notice",
+  async () => {
+    const { api, kgi, follow } = await reportDuty();
+    // Second active Duty referencing the same follow must be refused.
+    addDuty(api, "d-report-dup", "default", "bob", {
+      triggers: [
+        {
+          id: "t-done-dup",
+          kind: "duty_completed",
+          topic: null,
+          everySeconds: null,
+        },
+        {
+          id: "t-topic-dup",
+          kind: "topic",
+          topic: `reports.follow.${follow}`,
+          everySeconds: null,
+        },
+      ],
+    });
+    const dupErr = await refusal(fire(api));
+    assertIncludes(dupErr, "exactly one Report Duty");
+
+    // Remove the duplicate so Duty A commits a bell then stops before clearing pending.
+    api.duties = api.duties.filter((d) => d.id !== "d-report-dup");
+    api.callers.get("router-bob")!.dutyId = "d-report";
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    api.beforeRequest = (name) => {
+      // Simulate lost ACK / crash right after notify commits, before pending is cleared.
+      if (name === "Reports_saveState" && api.notices.length === 1) {
+        throw new Error("crashed before clear");
+      }
+    };
+    await refusal(fire(api));
+    assertEquals(api.notices.length, 1);
+
+    // Replace Duty A with Duty B for the same Follow.
+    api.beforeRequest = null;
+    api.duties = api.duties.filter((d) => d.id !== "d-report");
+    addDuty(api, "d-report-b", "default", "bob", {
+      triggers: [
+        {
+          id: "t-done-b",
+          kind: "duty_completed",
+          topic: null,
+          everySeconds: null,
+        },
+        {
+          id: "t-topic-b",
+          kind: "topic",
+          topic: `reports.follow.${follow}`,
+          everySeconds: null,
+        },
+      ],
+    });
+    api.callers.get("router-bob")!.dutyId = "d-report-b";
+
+    // Duty B clears the predecessor's pending key without sending a second bell.
+    assertEquals(await fire(api, { id: "t-done-b", kind: "duty_completed" }), {
+      action: "drop",
+    });
+    assertEquals(api.notices.length, 1);
+
+    // A genuinely new change under Duty B still rings once.
+    addMeasurement(api, "eng", kgi, 7, script("bob"));
+    assertEquals(await fire(api, { id: "t-done-b", kind: "duty_completed" }), {
+      action: "act",
+    });
+    assertEquals(api.notices.length, 2);
+  },
+);

@@ -3924,6 +3924,10 @@ export interface RouterState {
    * even a count is kept: the follower may have lost what it was about.
    */
   pending: string | null;
+  /** The Duty bound to this Follow's Router state and notice keys. */
+  dutyId?: string | null;
+  /** The Duty that saved `pending` and therefore owns its notice identity. */
+  pendingDutyId?: string | null;
 }
 
 const FOLLOW_FIELDS = [
@@ -3955,13 +3959,21 @@ function isBatch(value: unknown): value is RouterState["batch"] {
 function parseRouterState(value: unknown): RouterState | null {
   if (typeof value !== "object" || value === null) return null;
   const state = value as Record<string, unknown>;
-  const { batch = null, lastPaceOn = null, pending = null } = state;
+  const {
+    batch = null,
+    lastPaceOn = null,
+    pending = null,
+    dutyId = null,
+    pendingDutyId = null,
+  } = state;
   if (
     !isTextList(state.seen) ||
     typeof state.comparedAt !== "string" ||
     !isBatch(batch) ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
-    !(pending === null || typeof pending === "string")
+    !(pending === null || typeof pending === "string") ||
+    !(dutyId === null || typeof dutyId === "string") ||
+    !(pendingDutyId === null || typeof pendingDutyId === "string")
   ) {
     return null;
   }
@@ -3971,6 +3983,8 @@ function parseRouterState(value: unknown): RouterState | null {
     batch,
     lastPaceOn,
     pending,
+    ...(dutyId !== null ? { dutyId } : {}),
+    ...(pendingDutyId !== null ? { pendingDutyId } : {}),
   };
 }
 
@@ -5992,6 +6006,7 @@ async function findFollow(
   trigger: RouterInput["trigger"],
 ): Promise<{
   follow: StoredFollow | null;
+  dutyId: string;
   topicTriggerId: string;
   locale: string;
 }> {
@@ -6016,7 +6031,20 @@ async function findFollow(
       `A Report Duty needs exactly one "${FOLLOW_TOPIC_PREFIX}<follow>" topic Trigger.`,
     );
   }
-  const followId = topics[0].topic.slice(FOLLOW_TOPIC_PREFIX.length);
+  const followTopic = topics[0].topic;
+  // Notice idempotency keys on the server are scoped per Duty (`duty:{id}`),
+  // so two Duties of the same person must not share one Follow Record.
+  const sharing = duties.filter(
+    (d) =>
+      d.requester === subject &&
+      d.triggers.some((t) => t.topic === followTopic),
+  );
+  if (sharing.length !== 1) {
+    throw new Error(
+      "A follow must be bound to exactly one Report Duty of its requester.",
+    );
+  }
+  const followId = followTopic.slice(FOLLOW_TOPIC_PREFIX.length);
   const node = settings.nodes.find((n) => n.isDefault)?.name ?? null;
   const collection = managedCollection(
     node ? await readCollections(client, [node]) : [],
@@ -6029,6 +6057,7 @@ async function findFollow(
   const seal = await requireSeal(me.appKey);
   const data = record ? await openFollow(record, subject, seal) : null;
   return {
+    dutyId: duty.id,
     topicTriggerId: topics[0].id,
     locale: settings.viewer.locale || "en",
     follow:
@@ -6144,7 +6173,7 @@ async function routeOnce(
   client: AppApi,
   now: Date,
 ): Promise<RouterAction | null> {
-  const { follow, topicTriggerId, locale } = await findFollow(
+  const { follow, dutyId, topicTriggerId, locale } = await findFollow(
     client,
     input.trigger,
   );
@@ -6167,19 +6196,24 @@ async function routeOnce(
   // An event speaks for its own interval only. Once that was told, a repeat has
   // nothing to do but ring for a notice that failed.
   if (delayed && (!batch || endOf(input.event) !== batch.deliverAt)) {
-    return await retryNotice(client, follow, messages(locale));
+    return await retryNotice(client, follow, dutyId, messages(locale));
   }
   const delivery = delayed || overdue;
   const daily = input.trigger.kind === "watcher";
 
   if (!delivery && !daily && data.batchMinutes !== null) {
-    return await gather(client, follow, data.batchMinutes, now);
+    return await gather(client, follow, dutyId, data.batchMinutes, now);
   }
 
   const loaded = await loadFollowed(client, data, now);
   const m = messages(loaded.viewer.locale);
   const pending = before?.pending ?? null;
-  if (pending) {
+  const pendingDuty = before?.pendingDutyId ?? before?.dutyId ?? null;
+  // A removed predecessor Duty used a different `duty:{id}` notice key on the
+  // server, so re-sending its pending key here could ring a second bell.
+  const foreignPending =
+    pending !== null && pendingDuty !== null && pendingDuty !== dutyId;
+  if (pending && !foreignPending) {
     await ring(client, follow, pending, untold(data.name, m));
   }
   const compared = await compareItems(
@@ -6211,7 +6245,7 @@ async function routeOnce(
   ];
   const nextBatch = delivery ? null : batch;
   const quiet = lines.length === 0;
-  if (quiet && before && !pending && nextBatch === batch) {
+  if (quiet && before && !pending && !foreignPending && nextBatch === batch) {
     return DROP;
   }
 
@@ -6225,15 +6259,19 @@ async function routeOnce(
     batch: nextBatch,
     lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
     pending: quiet ? null : notice,
+    dutyId,
+    pendingDutyId: quiet ? null : dutyId,
   });
   if (!saved) return null;
-  if (quiet) return pending ? ACT : DROP;
+  if (quiet) return pending && !foreignPending ? ACT : DROP;
 
   await ring(client, follow, notice, news(data.name, lines, m));
   // Should this fail, the next firing repeats the notice under its key.
   await saveState(client, follow, {
     ...(data.router as RouterState),
     pending: null,
+    dutyId,
+    pendingDutyId: null,
   });
   return ACT;
 }
@@ -6242,13 +6280,24 @@ async function routeOnce(
 async function retryNotice(
   client: AppApi,
   follow: StoredFollow,
+  dutyId: string,
   m: Messages,
 ): Promise<RouterAction | null> {
   const state = follow.data.router;
   if (!state?.pending) return DROP;
-  await ring(client, follow, state.pending, untold(follow.data.name, m));
-  const saved = await saveState(client, follow, { ...state, pending: null });
-  return saved ? ACT : null;
+  const pendingDuty = state.pendingDutyId ?? state.dutyId ?? null;
+  const foreignPending = pendingDuty !== null && pendingDuty !== dutyId;
+  if (!foreignPending) {
+    await ring(client, follow, state.pending, untold(follow.data.name, m));
+  }
+  const saved = await saveState(client, follow, {
+    ...state,
+    pending: null,
+    dutyId,
+    pendingDutyId: null,
+  });
+  if (!saved) return null;
+  return foreignPending ? DROP : ACT;
 }
 
 /** The end of the interval a Delayed Event was asked for. */
@@ -6268,6 +6317,7 @@ function endOf(event: unknown): unknown {
 async function gather(
   client: AppApi,
   follow: StoredFollow,
+  dutyId: string,
   minutes: number,
   now: Date,
 ): Promise<RouterAction | null> {
@@ -6286,7 +6336,9 @@ async function gather(
         await loadFollowed(client, follow.data, now),
         now,
       ));
-    if (!(await saveState(client, follow, { ...state, batch }))) return null;
+    if (!(await saveState(client, follow, { ...state, batch, dutyId }))) {
+      return null;
+    }
   }
   const key = `reports-batch-${follow.id}-${batch.deliverAt}`;
   await client.graphql(
@@ -6305,6 +6357,7 @@ async function gather(
   await saveState(client, follow, {
     ...(follow.data.router as RouterState),
     batch: { ...batch, asked: true },
+    dutyId,
   });
   return ACT;
 }

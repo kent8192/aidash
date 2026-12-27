@@ -69,6 +69,10 @@ export interface RouterState {
    * even a count is kept: the follower may have lost what it was about.
    */
   pending: string | null;
+  /** The Duty bound to this Follow's Router state and notice keys. */
+  dutyId?: string | null;
+  /** The Duty that saved `pending` and therefore owns its notice identity. */
+  pendingDutyId?: string | null;
 }
 
 const FOLLOW_FIELDS = [
@@ -100,13 +104,21 @@ function isBatch(value: unknown): value is RouterState["batch"] {
 function parseRouterState(value: unknown): RouterState | null {
   if (typeof value !== "object" || value === null) return null;
   const state = value as Record<string, unknown>;
-  const { batch = null, lastPaceOn = null, pending = null } = state;
+  const {
+    batch = null,
+    lastPaceOn = null,
+    pending = null,
+    dutyId = null,
+    pendingDutyId = null,
+  } = state;
   if (
     !isTextList(state.seen) ||
     typeof state.comparedAt !== "string" ||
     !isBatch(batch) ||
     !(lastPaceOn === null || typeof lastPaceOn === "string") ||
-    !(pending === null || typeof pending === "string")
+    !(pending === null || typeof pending === "string") ||
+    !(dutyId === null || typeof dutyId === "string") ||
+    !(pendingDutyId === null || typeof pendingDutyId === "string")
   ) {
     return null;
   }
@@ -116,6 +128,8 @@ function parseRouterState(value: unknown): RouterState | null {
     batch,
     lastPaceOn,
     pending,
+    ...(dutyId !== null ? { dutyId } : {}),
+    ...(pendingDutyId !== null ? { pendingDutyId } : {}),
   };
 }
 
