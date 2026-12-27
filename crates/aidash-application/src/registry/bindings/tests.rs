@@ -9,6 +9,17 @@ mod agent_plugins;
 mod plugin_tools;
 
 const NODE: &str = "aidash://node-a";
+/// Assemble the Run's tools as a worker does, with its task's token.
+async fn resolve_tools(
+	resolver: &execution::PinnedResolver,
+	run: &Run,
+) -> Result<crate::ports::execution::Tools> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| resolver.tools(outside, run).await,
+	))
+	.await
+}
 fn reference(id: &str) -> QualifiedRef {
 	QualifiedRef {
 		registry_deployment: NODE.into(),
@@ -763,7 +774,7 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
@@ -805,7 +816,10 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 		assert!(run.bind(altered.clone()).is_err(), "mutation {mutation}");
 		assert!(run.context.binding_snapshot.is_none());
 		run.context.binding_snapshot = Some(Box::new(altered));
-		assert!(resolver.tools(&run).await.is_err(), "mutation {mutation}");
+		assert!(
+			resolve_tools(&resolver, &run).await.is_err(),
+			"mutation {mutation}"
+		);
 	}
 
 	let mut local = snapshot(&mut Catalog::new(), &agent_config(), false)
@@ -1523,7 +1537,12 @@ impl ProviderSet for Live {
 }
 #[async_trait]
 impl BindingAuthority for Live {
-	async fn check(&self, _: &Run, binding: &ResolvedBinding) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		binding: &ResolvedBinding,
+	) -> Result<()> {
 		if self.disable_lookup.load(Ordering::SeqCst)
 			&& aidash_domain::tool::preinstalled::disabled(
 				&binding.identity.id,
@@ -1625,7 +1644,7 @@ async fn sent_tool_definitions(bindings: [&str; 3]) -> String {
 		authority: live,
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let specifications = tools
 		.values()
 		.map(|tool| tool.specification())
@@ -1660,7 +1679,7 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let mut input = json!({"skill_id":uuid::Uuid::new_v4()});
 	if operation == "skill_read" {
 		input["path"] = json!("SKILL.md");
@@ -1773,7 +1792,7 @@ async fn pinned_workspace_tool_validates_its_declared_arguments(
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let implementations = crate::tools::builtins();
 	crate::tools::validate_arguments(&implementations[operation].schema, &input).unwrap();
 
@@ -1805,7 +1824,7 @@ async fn saved_dispatch_enforces_narrowing_and_rechecks_revocation_and_provider_
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = &tools["workspace_read"];
 	assert_eq!(read.specification().name, "workspace_read");
 	assert_eq!(read.specification().parameters, json!({"type":"object"}));
@@ -1858,7 +1877,7 @@ async fn activation_cannot_add_or_replace_a_binding_graph_after_execution_starts
 		authority: Arc::new(Live::new()),
 		sessions: None,
 	};
-	assert!(resolver.tools(&run).await.is_err());
+	assert!(resolve_tools(&resolver, &run).await.is_err());
 }
 
 #[tokio::test]
@@ -1910,7 +1929,7 @@ async fn another_nodes_valid_snapshot_cannot_be_admitted_or_dispatch_for_the_sam
 		sessions: None,
 	};
 	assert!(matches!(
-		resolver.tools(&run).await,
+		resolve_tools(&resolver, &run).await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
@@ -2297,7 +2316,12 @@ impl ProviderSet for CurrentProviders {
 }
 #[async_trait]
 impl BindingAuthority for CurrentProviders {
-	async fn check(&self, _: &Run, _: &ResolvedBinding) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: &ResolvedBinding,
+	) -> Result<()> {
 		Ok(())
 	}
 }
@@ -2402,7 +2426,7 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 		authority: providers,
 		sessions: None,
 	};
-	let tools = resolver.tools(run).await.unwrap();
+	let tools = resolve_tools(&resolver, run).await.unwrap();
 	let read = &tools["file_read"];
 	let input = json!({"file_id":uuid::Uuid::new_v4()});
 	invoke_tool(read.as_ref(), run, input.clone(), "pinned-read")
@@ -2440,7 +2464,7 @@ async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: 
 		authority: providers,
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = tools["file_read"].specification();
 	let search = tools["file_search"].specification();
 	assert_eq!(read.description.contains("scope = null"), drive);
@@ -2638,7 +2662,7 @@ async fn admitted_bindings_compare_the_home_with_the_full_executing_node(
 		authority: Arc::new(CurrentProviders),
 		sessions: None,
 	};
-	assert_eq!(resolver.tools(&run).await.is_ok(), accepted);
+	assert_eq!(resolve_tools(&resolver, &run).await.is_ok(), accepted);
 }
 
 #[tokio::test]
@@ -3103,7 +3127,7 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = &tools["memory_read"];
 	let input = admit_tool(&**read, &run, json!({"query":"project"}))
 		.await
@@ -3136,7 +3160,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let discover = |tools: &crate::ports::execution::Tools| {
 		let specs = tools
 			.iter()
@@ -3165,7 +3189,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
-	let visible = discover(&resolver.tools(&run).await.unwrap());
+	let visible = discover(&resolve_tools(&resolver, &run).await.unwrap());
 	assert!(visible.iter().any(|cap| cap.alias == "memory_amend"));
 	assert!(!visible.iter().any(|cap| matches!(
 		cap.alias.as_str(),

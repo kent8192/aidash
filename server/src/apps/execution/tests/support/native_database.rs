@@ -237,13 +237,8 @@ impl DatabaseFixture {
 		let url = url.to_string();
 		let pool = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 			loop {
-				if let Ok(pool) = sqlx::postgres::PgPoolOptions::new()
-					.max_connections(12)
-					.acquire_timeout(std::time::Duration::from_secs(1))
-					.connect(&url)
-					.await
-				{
-					break pool;
+				if let Ok(connection) = aidash_server::database::runtime::connect(&url, 12).await {
+					break connection.into_postgres().unwrap();
 				}
 				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 			}

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -2124,6 +2124,58 @@ def _iter_rust_functions(with_strings, without_strings):
         )
 
 
+LEASE_FORK = re.compile(
+    r"(?:\blet\s+(?:mut\s+)?(?P<var>\w+)\s*(?::[^=]+)?=\s*)?"
+    r"\bAccess\s*::\s*under_lease(?:_on|_with)?\s*\("
+)
+LEASE_FORK_CLOSE_METHOD = r"\.\s*(?:finish|commit|rollback|abandon)\s*\("
+LEASE_FORK_END = re.compile(LEASE_FORK_CLOSE_METHOD)
+OUTSIDE_TOKEN_USE = re.compile(r"(?<![.\w])outside\b(?!\s*:)")
+
+
+def _matching_paren(text, open_paren):
+    depth = 0
+    for index in range(open_paren, len(text)):
+        ch = text[index]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(text)
+
+
+def _outside_uses_in_lease_forks(clean):
+    """Offsets where the token is used between a lease fork and its end.
+
+    `Access::under_lease` borrows the lease, not the token, so the compiler
+    does not refuse this. Track the bound fork variable's consuming close call
+    and include its eager arguments until that call returns. A fork moved into
+    another function has no end here and is not judged.
+    """
+    for fork in LEASE_FORK.finditer(clean):
+        depth = 0
+        end = fork.end()
+        while end < len(clean) and depth >= 0:
+            depth += {"{": 1, "}": -1}.get(clean[end], 0)
+            end += 1
+        var = fork.group("var")
+        if var:
+            pattern = re.compile(rf"\b{re.escape(var)}\s*{LEASE_FORK_CLOSE_METHOD}")
+        else:
+            pattern = LEASE_FORK_END
+        closed = pattern.search(clean, fork.end(), end)
+        if closed is None:
+            continue
+        open_paren = clean.find("(", closed.start(), closed.end())
+        close_end = _matching_paren(clean, open_paren) if open_paren != -1 else closed.end()
+        # Rust evaluates closing-call arguments eagerly while the fork is still open.
+        use = OUTSIDE_TOKEN_USE.search(clean, fork.end(), close_end)
+        if use:
+            yield use.start()
+
+
 def check_runner_outside_locks(
     root,
     known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS,
@@ -2140,9 +2192,17 @@ def check_runner_outside_locks(
                 continue
             rel = rel_path.as_posix()
             raw = path.read_text()
-            if not (RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
+            forks = LEASE_FORK.search(raw)
+            if not (forks or RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
                 continue
             with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            if forks:
+                for offset in _outside_uses_in_lease_forks(without_strings):
+                    line = without_strings.count("\n", 0, offset) + 1
+                    errors.append(
+                        f"{rel}:{line}: a fork of the Run's lease is open here; finish it and "
+                        "release the lease before work outside the database (ADR 0224, ADR 0255)"
+                    )
             for item in RUST_STRUCT_FIELDS.finditer(without_strings):
                 fields = item[2] or item[3] or ""
                 if LOCK_PARAM_TYPES.search(fields) and RUNNER_CLIENT_TYPES.search(fields):
@@ -2751,6 +2811,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/runtime.rs", "run_worker_with_settings"): 1,
     ("server/src/apps/execution/views/acp_control.rs", "run_outside"): 1,
     ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/identity/services/execution.rs", "sampling_approval"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "under_tool_lease"): 1,
     ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
     ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
     ("server/src/apps/knowledge/services/service.rs", "search"): 1,
@@ -2791,9 +2853,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/services/metrics.rs", "sample_runner"): 1,
     ("server/src/apps/federation/remote/services/home_files.rs", "deliver"): 1,
     ("server/src/apps/identity/repositories/remote_commands/connections.rs", "execute"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "task_plan_call"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "team_call"): 1,
-    ("server/src/apps/identity/services/execution/testing.rs", "team_stop"): 1,
     ("server/src/apps/registry/services/agent_plugin_import.rs", "list_tools"): 1,
     ("server/src/apps/workspaces/repositories/scratch.rs", "execute_thread_wipe"): 1,
     ("server/src/apps/workspaces/services/scratch.rs", "allocation"): 1,
@@ -3101,7 +3160,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
     ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_generation"): 1,
-    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 2,
     ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_task"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "check"): 1,
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 1,
@@ -3390,13 +3449,11 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
         ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
     },
-    "under the step lease until AuthoritySlot::active is gone (#2015 8f-2)": {
+    "inside the transaction that reads their row (#2015 8f-3)": {
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
-        ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
-        ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
     "between the writes of one transaction (#2015 8f-3)": {
@@ -3416,7 +3473,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
         ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
     },
-    "the untyped reads the entries above go through (#2015 8f-2)": {
+    "the untyped reads the entries above go through (#2015 8f-3)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
     },
@@ -4322,7 +4379,7 @@ def check_no_access_suspend(root):
             for match in ACCESS_SUSPEND_CALL.finditer(without_strings):
                 line = without_strings.count("\n", 0, match.start()) + 1
                 errors.append(
-                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or AuthoritySlot::release (#2015, ADR 0234)"
+                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or ToolBatchLease::release (#2015, ADR 0234)"
                 )
             idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
             if idx != -1 and rel != ACCESS_FILE:
@@ -4376,6 +4433,10 @@ TOKEN_REFUSAL = re.compile(
 STOP_ARGUMENT = re.compile(r"\b\w*(?:stopping|shutdown)\b")
 # These start their loops over themselves.
 RESTARTS = re.compile(r"\b(?:run_loop_under_drain_slot|run_worker)\s*\(")
+ASSERT_CURRENT_TASK = re.compile(r"\.\s*assert_current_task\s*\(")
+FALLIBLE_RETURN = re.compile(r"->\s*[^{;]*\b\w*Result\s*<")
+DRAIN_ERROR_RETURN = re.compile(r"->\s*[^{;]*\bDrainError\b")
+DISPOSED_CHECK = re.compile(r"\b(?:require_disposed|settle)\s*\(")
 
 
 def _service_loop_bodies(body, uses_stop_signal):
@@ -4409,6 +4470,18 @@ def check_service_loops(root):
         for name, start, end in _function_spans(clean):
             header = clean[clean.rfind(f"fn {name}", 0, start) : start]
             body = clean[start:end]
+            if (
+                rel != OUTSIDE_TX_ROOT_DEF
+                and ASSERT_CURRENT_TASK.search(body)
+                and FALLIBLE_RETURN.search(header)
+                and not DRAIN_ERROR_RETURN.search(header)
+                and not DISPOSED_CHECK.search(body)
+            ):
+                line = clean.count("\n", 0, start) + 1
+                errors.append(
+                    f"{rel}:{line}: {name} is fallible and calls assert_current_task without require_disposed, "
+                    "which panics after an unconfirmed disposal (#2015, ADR 0234)"
+                )
             uses_stop_signal = bool(STOP_SIGNAL.search(header))
             if "OutsideTx" not in header or not (uses_stop_signal or "Passes::new" in body):
                 continue
@@ -4624,7 +4697,7 @@ def _function_body_text(root, rel, site):
 LENT_LEASE = re.compile(r"\b(?:lend_lease|LentLease\s*::\s*new)\s*\(")
 LENT_LEASE_FILES = {
     "server/src/database/provider_io.rs",
-    "server/src/apps/identity/services/execution.rs",
+    "server/src/apps/identity/services/execution/lease.rs",
 }
 
 
@@ -5327,6 +5400,7 @@ LOCK_ORDER_ALLOWLIST = {
     # Raw non-Remembering connections (migrations & pre-transaction probes).
     "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
     "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
+    "server/src/database/authority_change.rs sentinel_try_acquire_authority pg_try_advisory_xact_lock_shared": 1,
     "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
     # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
     "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
@@ -5753,6 +5827,97 @@ def check_run_fsm_guards(root):
                 errors.append(
                     f"{rel}:{line}: do not gate on WaitKind::Settle outside Run machine/causes; "
                     "use ExecutionLifecycle / InputAdmission / SchedulingContract / SettlementContract (ADR 0227 §1–2)"
+                )
+    return errors
+
+
+def check_journal_outer_edges(root):
+    """Enforce PR 4 outer-edge invariants (ADR 0227 §6): no ACP string heuristics, no PAUSED-as-terminal, no blanket migration refusal, no Intervention->circuit_breaker coupling."""
+    errors = []
+    wq = root / "server/src/apps/identity/services/execution/conductor/work_queues.rs"
+    if wq.is_file():
+        cleaned = _strip_comments(_without_test_module(wq.read_text()))
+        for token in (
+            "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED",
+            "EXTERNAL_AGENT_SIGN_IN",
+            "EXTERNAL_AGENT_UNKNOWN_DISCONNECT",
+        ):
+            for match in re.finditer(re.escape(token), cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues.rs:{line}: "
+                    f"do not sniff {token} in Completion strings; drive SharedOutageHold from typed "
+                    "WaitingState::ExternalAgentAllowance transitions (ADR 0227 §6)"
+                )
+    expert = root / "server/src/apps/identity/services/execution/conductor/work_queues/expert.rs"
+    if expert.is_file():
+        cleaned = _strip_comments(_without_test_module(expert.read_text()))
+        for match in re.finditer(r"\bfn\s+run_is_terminal\s*\(", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/work_queues/expert.rs:{line}: "
+                "do not use raw-string run_is_terminal; classify seats with six-axis ExecutionLifecycle / "
+                "InputAdmission / ProgressContract (ADR 0227 §2, §6)"
+            )
+    outbox = root / "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs"
+    if outbox.is_file():
+        cleaned = _strip_comments(_without_test_module(outbox.read_text()))
+        for pattern, message in (
+            (
+                r"\brun\.phase\(\)\.is_terminal\(\)|\brun\.control\s*==\s*RunControl::Cancelled|\brun\.state\.failure_delivery\(\)|\binput_ledger::closing\(&run\)",
+                "use six-axis run.input_admission(...) / derive_progress(...) instead of raw phase/control checks (ADR 0227 §2, §6)",
+            ),
+            (
+                r"RunControl::Paused[^;]{0,80}BLOCKER_ENDED",
+                "do not classify PAUSED as BLOCKER_ENDED in outbox.rs (ADR 0227 §6)",
+            ),
+        ):
+            for match in re.finditer(pattern, cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs:{line}: {message}"
+                )
+    migration = root / "server/src/apps/identity/services/execution/conductor/migration.rs"
+    if migration.is_file():
+        cleaned = _strip_comments(_without_test_module(migration.read_text()))
+        # A positive predicate gating the whole handoff on Active excludes
+        # eligible system pauses just like an early rejection of non-Active.
+        for match in re.finditer(
+            r"\bsource\.control\s*(?:!=\s*RunControl::Active\b|"
+            r"==\s*RunControl::Active\s*&&\s*source\.lease_owner\.is_none\(\))",
+            cleaned,
+        ):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"server/src/apps/identity/services/execution/conductor/migration.rs:{line}: "
+                "do not refuse local migration with a blanket Active-only gate; "
+                "use typed derive_handoff_readiness (ADR 0227 §6)"
+            )
+    domain_wq = root / "crates/aidash-domain/src/topology/work_queue.rs"
+    if domain_wq.is_file():
+        cleaned = _strip_comments(_without_test_module(domain_wq.read_text()))
+        for fn_name in ("park_for_intervention", "record_acp_allowance_exhausted"):
+            m = re.search(rf"\bpub\s+fn\s+{fn_name}\s*\(", cleaned)
+            if not m:
+                continue
+            body_start = cleaned.find("{", m.end())
+            if body_start == -1:
+                continue
+            depth, i = 0, body_start
+            while i < len(cleaned):
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            body = cleaned[body_start : i + 1]
+            if "circuit_breaker" in body:
+                line = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"crates/aidash-domain/src/topology/work_queue.rs:{line}: "
+                    f"{fn_name} must not feed into circuit_breaker; use separate InterventionHold (ADR 0227 §6)"
                 )
     return errors
 
@@ -7042,6 +7207,7 @@ CHECKS = {
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "run-fsm-guards": check_run_fsm_guards,
+    "journal-outer-edges": check_journal_outer_edges,
     "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
