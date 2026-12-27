@@ -4812,23 +4812,32 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
+	let attachments = [Uuid::new_v4(), Uuid::new_v4()];
 	let post = crate::store::RemotePost {
 		task: fx.task,
-		attachments: &[],
+		attachments: &attachments,
 	};
-	let (message, inserted) = fx
-		.store
-		.remote_message_in(
-			&mut tx,
-			fx.thread,
-			"peer",
-			"private reply",
-			"peer-reply",
-			post,
-		)
-		.await
-		.unwrap();
+	let (result, statements) = recorded(fx.store.remote_message_in(
+		&mut tx,
+		fx.thread,
+		"peer",
+		"private reply",
+		"peer-reply",
+		post,
+	))
+	.await;
+	let (message, inserted) = result.unwrap();
 	assert!(inserted);
+	// The live Thread lock is still required. Neither the Message nor its
+	// attachments should make another trip to read the Thread's Tenant.
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|sql| sql.contains("threads") && !sql.contains("INSERT"))
+			.count(),
+		1,
+		"{statements:#?}"
+	);
 	run_inputs::admit(
 		&mut *tx,
 		fx.run,
@@ -4842,6 +4851,12 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 		recipients_of(&fx, "message", message.id).await,
 		vec![origin]
 	);
+	for attachment in attachments {
+		assert_eq!(
+			recipients_of(&fx, "attachment", attachment).await,
+			vec![origin]
+		);
+	}
 }
 
 /// The Task `task` was created by the Run `source`.

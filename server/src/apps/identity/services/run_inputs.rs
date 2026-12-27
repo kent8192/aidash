@@ -434,16 +434,17 @@ pub(crate) async fn publish(
 	publish_in_tenant(tx, &tenant, thread, publication, true, &[]).await
 }
 
+/// Publish a newly inserted Message or one of its remote attachments.
 /// A system message combining several Runs is no individual Run's own output.
 /// Every recipient must walk all contributors, including on later admission.
-pub(crate) async fn publish_message(
+pub(crate) async fn publish_message_input(
 	tx: &mut dyn TransactionExecutor,
-	thread: Uuid,
+	message_thread: &crate::apps::workspaces::models::MessageThread,
 	publication: &Publication,
 	relays: &[Uuid],
 ) -> Result<Vec<InputEdge>> {
-	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
-	publish_in_tenant(tx, &tenant, thread, publication, true, relays).await
+	let (tenant, thread) = message_thread.owner();
+	publish_in_tenant(tx, tenant, thread, publication, true, relays).await
 }
 
 /// A peer Task and Thread live at Home. Only the admitted Run and its Tenant
