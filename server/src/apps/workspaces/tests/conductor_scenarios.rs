@@ -7115,8 +7115,17 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			tokio::time::Instant::now() < deadline,
 			"the stopped worker's Pod never stopped: {state:?}"
 		);
-		// The operations worker stops the Pod independently. Advancing the
-		// Conductor here would consume its restart script before the follow-up.
+		// The worker must settle cancellation before operations can stop the
+		// Pod. Further ticks can consume the restart script before the follow-up.
+		if !store
+			.run(&TEST_FIXTURE, old_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.is_terminal()
+		{
+			tick(&worker).await;
+		}
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
 	scenario
