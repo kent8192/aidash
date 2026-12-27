@@ -685,6 +685,7 @@ async fn respond(
 							if let Err(refusal) = admit(slots, connection, &host) {
 								return refused(refusal);
 							}
+							let _lease = app::keep_pod_in_use(authority.clone(), &target);
 							app::app_http(&client, &target, (&address, &viewer_token), request)
 								.await
 						}

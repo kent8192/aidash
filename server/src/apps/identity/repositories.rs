@@ -242,3 +242,25 @@ pub mod oauth_connections;
 
 pub(crate) mod embedding_settings;
 pub mod site_signins;
+
+async fn run_scoped<T: Send + 'static>(
+	pool: &Pool,
+	scope: TenancyScope,
+	work: impl for<'t> FnOnce(
+		&'t mut crate::database::native::Transaction,
+	) -> BoxFuture<'t, crate::Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let pool = pool.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
+				.await
+		})
+	})
+	.await
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
+}

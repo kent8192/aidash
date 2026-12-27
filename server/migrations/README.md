@@ -1,5 +1,74 @@
 # Aidash native migration history
 
+For #1856 and #2137 (ADR 0268), `registry/0145_deferred_exposure` follows
+`registry/0144_model_family`. It removes retired Skill defaults from saved
+definitions, requests and drafts, and wraps PostgreSQL validators to require
+deferred exposure and an instructional bootstrap. Rolling back restores
+validation only.
+
+For ADR 0270, `registry/0144_model_family` (after `registry/0143_script_tools_state`)
+extends the `registry_model_config` key allowlist with `model_family` and adds
+the `registry_model_family` CHECK constraint allowing optional lowercase family
+identifiers on `openai_compatible` Keyless models. It is database-only raw SQL
+because Reinhardt migrations cannot edit catalog-derived JSONB CHECK
+constraints. Reversal refuses while any Definition carries `model_family`, drops
+`registry_model_family`, and removes `model_family` from `registry_model_config`.
+For mixed-version rollout/rollback compatibility of `tenants.goal_judge_model`,
+empty policies store `NULL`, single-model non-strict policies keep the legacy
+`EntityRef` JSON object, and the extended `{models, require_distinct_judge_family}`
+object is written only for multi-model or `require_distinct_judge_family = true`
+policies. Do not roll back to pre-ADR-0270 readers while any Tenant row holds
+that extended object. `AdoptedVerdictRef.same_family_judge` omits `false` on the
+wire so ordinary verdicts remain compatible with strict `deny_unknown_fields`
+readers; mixed-version Homes must retain `same_family_judge: true` before
+enabling fallback judgment on remote Workers.
+
+For ADR 0267, `registry/0139_prompt_cache_ttl` (after
+`registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
+to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
+stored Agent definitions. Replacing the PostgreSQL validation function requires
+SQL DDL because Reinhardt has no typed operation for PL/pgSQL function bodies.
+Reversal restores the prior validator and fails while any stored Agent
+definition still declares `prompt_cache_ttl`.
+
+For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
+`registry/0137_retire_memory_providers_and_normalization`) strips the retired
+`metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
+Agent definitions in `registry`, `registry_requests`, `agent_drafts`,
+`generation_policies`, `generation_policy_history`, and `generation_requests`,
+removes any bindings to `aidash.capability_unload`, re-pins explicit `1.0.0`
+exposure tool bindings to `1.1.0` in mutable future-registration inputs
+(`agent_drafts`, `generation_policies`, `generation_policy_history`, and
+`generation_requests`), clears stale `binding_normalization` metadata on
+rewritten rows or rows whose saved normalization still pins retired
+`aidash.capability_unload`, and wraps `aidash_agent_bindings_is_valid` to reject
+those retired exposure budget keys.
+For rewritten native Agents, the nullable `registry.pre_0138_metadata` column
+retains the original definition under the same Tenant scope. Marketplace
+resolution requires both the frozen digest of that definition and the exact
+migration result in the live catalog. Rollback holds the Registry write lock
+and refuses to overwrite a definition changed since migration. It restores
+unchanged native definitions before dropping the column and rewrite functions. Installed Agents already have immutable revisions.
+It intentionally leaves `aidash_descriptor_is_valid` permissive for existing
+historical `aidash.capability_unload@1.0.0` tool rows so Cell moves, shared
+refreshes, and backup restores copy them without CHECK violations, while API
+registration and Run execution refuse `capability_unload`. It uses raw SQL
+because PostgreSQL validation function bodies and ordinality-preserving JSONB
+array rewrites have no typed Reinhardt operations. Deploy upgraded binaries
+across all workers before admitting new post-0138 `deferred@1` Runs (pre-0138
+binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
+`BindingSnapshot::validate()`). Reversal is an offline/quiesced operation: stop
+all writers and admissions before reversing, and never restart pre-0138 binaries
+during post-0138 writes, because table scans alone do not fence concurrent
+admissions. Reversal guards against any post-0138 `deferred@1` Agent
+normalizations or `1.1.0` exposure pins (omitting `aidash.capability_unload`)
+in `public.registry`, `public.registry_requests`, `public.agent_drafts`,
+`public.generation_requests`, `public.generation_policies`, and
+`public.generation_policy_history`, as well as post-0138 `deferred@1` Runs in
+`public.task_executions` (or pre-0150 `public.runs`), with SQLSTATE `55000`,
+and restores the previous Agent validator cleanly before any post-0138
+admissions exist.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight
@@ -1822,6 +1891,16 @@ Reversal deletes the cleared rows before it drops the column, because the older
 schema reads every row as a cap in force. That step is raw SQL: the table forces
 row security, and Reinhardt has no typed operation that opens Deployment Scope.
 
+`workspaces/0157_task_updated_at` (after `workspaces/0156_queue_limit_tombstones`)
+records when each Task last changed for the App API (ADR 0248). A PostgreSQL
+trigger sets `tasks.updated_at` to the creation time on insert and stamps later
+changes, including reopens without a Task event. Existing rows stay null until
+their next change. For these Tasks the App API uses the last recorded Task
+event, falling back to creation when no change can be dated. This preserves
+closed Threads and avoids treating the upgrade as a change to every Task.
+Reversal removes the trigger, its function and the column, losing timestamps
+that were only recorded on the row.
+
 `identity/0200_time_zones` (after `identity/0191_identity_restorations`, #1867)
 adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA
 zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled.
@@ -1844,6 +1923,57 @@ and the `cell_notice_tenant_settings` trigger so changes to the five replicated
 `tenants` setting columns advance `cell_home_revisions` for replica refresh
 (ADR 0198). Reversing it drops those triggers and functions.
 
-`registry/0137_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0138_script_tools`, `registry/0139_script_tools_rls`, and `registry/0140_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0139_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0335_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0156_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0157_duty_script_tools_state` records those columns in the ORM state. `workspaces/0158_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0158_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
+`registry/0140_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0141_script_tools`, `registry/0142_script_tools_rls`, and `registry/0143_script_tools_state` add Script tool dependency, test receipt, invocation, and Agent call tables with Row-Level Security policies (`sql/{forward,backward}/0142_script_tools_rls.sql`), and record which Script command an egress credential belongs to. `execution/0340_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0158_duty_script_tools` lets a Duty, a saved script version and a script run name an exact Script tool version instead of code, and `workspaces/0159_duty_script_tools_state` records those columns in the ORM state. `workspaces/0160_record_write_digest` adds `app_request_keys` with its Row-Level Security policy (`sql/{forward,backward}/0160_app_request_keys_rls.sql`), which keeps the digest of every keyed request, so that a repeat is known after retention pruned what the request wrote. Roll back only after no Duty, version or run names a Script tool: the older columns require code.
 
-`registry/0141_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0141_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0142_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `execution/0336_app_previews` and `execution/0337_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0159_tenant_apps`, `workspaces/0160_tenant_apps_row_level_security`, and `workspaces/0161_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0160_tenant_apps_row_level_security.sql`). `workspaces/0162_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0162_app_trials.sql`, because they stay outside the model state. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.
+`identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
+reconcile logical state with the registered models (#1922, #2262). Decision
+counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
+`execution/0336_cancelled_failure_delivery_backoff` (after
+`execution/0335_journal_maintenance`, #2268) updates
+`public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`
+wait with a recorded `last_delivery_error` classifies as `timed` at its
+`wake_at` deadline (agreeing with `derive_scheduling`, `wake_schedule`,
+`activation::due_read_only`, and `claim_failure_delivery`) while an initial
+cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
+cancelled Runs stay `immediate`, and malformed cancelled rows classify as
+`repair`. It backfills existing rows under Deployment Scope and reverses by
+restoring the `0331` function body and recomputing affected rows.
+
+`execution/0337_pod_heartbeats` (after `execution/0336_cancelled_failure_delivery_backoff`, #1920)
+adds `execution_pod_heartbeats` with its forced row-level policy, physical-only
+`execution_task_pods_heartbeat_key` FK target, and incarnation trigger so pure
+heartbeat renewals stay outside held slot locks. Reversal folds timestamps back
+into the current generation under Deployment Scope before dropping the physical
+FK, unique key, and table.
+
+`identity/0204_relay_runs` (after `identity/0203_decision_counts_state`, #2205)
+records the contributing Runs of combined system notices on their publication.
+Existing rows retain their single producer. Upgrade all readers before enabling
+new writers. Reversing the migration drops this lineage.
+
+`execution/0338_staging_claims` (after `execution/0337_pod_heartbeats`, #1939)
+adds `execution_staging_claims` with a tenant-scoped Space foreign key and
+forced row-level security so short, renewable claims serialize Space Base blob
+transfers across replicas. Reversal drops the claims while the Runner retains
+its resumable uploads.
+
+`execution/0339_pinned_definition_locks` (after `execution/0338_staging_claims`
+and `registry/0125_playbook_definition_lock`, #2298) adds a tenant-scoped
+gateway function to lock and return exact Registry pins in key order. The
+existing single-definition function remains available. Reversal drops only
+the batch function.
+
+`workspaces/0161_completion_review_overrides` (after
+`workspaces/0160_record_write_digest`) adds nullable Completion Review
+overrides to Threads and Duties. Existing records inherit the Scratch Space
+default. Reversing it drops both overrides.
+
+`execution/0341_fold_verification_and_completion_reviews` (after
+`execution/0340_script_tool_model_calls` and `workspaces/0161_completion_review_overrides`)
+stores verification attempts per Fold target and decisions per Card (ADR 0271).
+PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
+for one verification per target and one open review per Thread. Reversal drops
+both tables and their history. Drain pending verifications and reviews first.
+
+`registry/0146_app_kind_and_tools` admits the `app` Registry kind and App Configurator tools (`app_find`, `app_request`, `app_place`, `app_scaffold`, `app_validate`, `app_register`, #1658), and the `data_flows` of a Script tool (#1657 d7), using PostgreSQL validation SQL (`sql/{forward,backward}/0146_app_kind_and_tools.sql`) because validator function bodies have no typed Reinhardt operation. `registry/0147_app_kind_state` records the matching `registry_kind_model_enum_check` model enum state (`app`). `registry/0148_script_tool_flows`, `registry/0149_script_tool_flows_rls`, and `registry/0150_script_tool_flows_state` add `script_tool_flows` with its partial unique index and Row-Level Security policy (`sql/{forward,backward}/0149_script_tool_flows_rls.sql`). `execution/0342_app_previews` and `execution/0343_app_previews_state` add `placement_id` on `core_previews` for per-Placement app origins. `workspaces/0162_tenant_apps`, `workspaces/0163_tenant_apps_row_level_security`, and `workspaces/0164_tenant_apps_state` add `app_serving_versions`, `app_placements`, `app_placement_changes`, `app_pins`, and `app_recent_opens` with Row-Level Security policies (`sql/{forward,backward}/0163_tenant_apps_row_level_security.sql`). `workspaces/0165_app_trials` adds `app_trials`, one person's read-only trial of an app version that is not in service; its tenant foreign key, its key on person and version, and its Row-Level Security policy are in `sql/{forward,backward}/0165_app_trials.sql`, because they stay outside the model state. `workspaces/0166_duty_app_placement` adds nullable `app_placement_id` on `duties`. `marketplace/0014_app_packages` adds `marketplace_app_packages`, the files of published app versions by `marketplace_versions` key, so browsing the Marketplace does not read them; it is Deployment-wide like `marketplace_versions` and outside the model state.

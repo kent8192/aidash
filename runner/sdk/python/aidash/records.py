@@ -134,6 +134,23 @@ query AggregateRecords(
 }
 """
 
+_WRITE_ONLY_RECORD_FIELDS = """
+id
+collectionId
+version
+"""
+
+def _write_selection(write_only: bool) -> str:
+    if write_only:
+        return f"record {{ {_WRITE_ONLY_RECORD_FIELDS} }}\n    version"
+    return f"record {{ {_RECORD_FIELDS} }}\n    version\n    changedFields"
+
+
+def _batch_selection(write_only: bool) -> str:
+    fields = _WRITE_ONLY_RECORD_FIELDS if write_only else _RECORD_FIELDS
+    return f"changeKind\n    record {{ {fields} }}"
+
+
 _MUTATION_INSERT_RECORD = f"""
 mutation InsertRecord(
   $node: String!,
@@ -377,10 +394,32 @@ def insert(
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
     idempotency_key: str | None = None,
+    write_only: bool = False,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Insert a new Record via GraphQL `insertRecord`."""
     c = client or get_client()
+    query = _MUTATION_INSERT_RECORD if not write_only else f"""
+mutation InsertRecord(
+  $node: String!,
+  $collectionId: ID,
+  $collectionName: String,
+  $data: JSON!,
+  $evidence: JSON,
+  $idempotencyKey: String
+) {{
+  insertRecord(
+    node: $node,
+    collectionId: $collectionId,
+    collectionName: $collectionName,
+    data: $data,
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
+  ) {{
+    {_write_selection(True)}
+  }}
+}}
+"""
     variables: dict[str, Any] = {
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
@@ -388,7 +427,7 @@ def insert(
         "evidence": evidence,
         "idempotencyKey": idempotency_key,
     }
-    return c.graphql(_MUTATION_INSERT_RECORD, variables)["insertRecord"]
+    return c.graphql(query, variables)["insertRecord"]
 
 
 def update(
@@ -401,10 +440,36 @@ def update(
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
     idempotency_key: str | None = None,
+    write_only: bool = False,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Update a Record with RFC 7396 Merge Patch via GraphQL `updateRecord`."""
     c = client or get_client()
+    query = _MUTATION_UPDATE_RECORD if not write_only else f"""
+mutation UpdateRecord(
+  $node: String!,
+  $collectionId: ID,
+  $collectionName: String,
+  $id: ID!,
+  $expectedVersion: Int!,
+  $patch: JSON!,
+  $evidence: JSON,
+  $idempotencyKey: String
+) {{
+  updateRecord(
+    node: $node,
+    collectionId: $collectionId,
+    collectionName: $collectionName,
+    id: $id,
+    expectedVersion: $expectedVersion,
+    patch: $patch,
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
+  ) {{
+    {_write_selection(True)}
+  }}
+}}
+"""
     variables: dict[str, Any] = {
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
@@ -414,7 +479,7 @@ def update(
         "evidence": evidence,
         "idempotencyKey": idempotency_key,
     }
-    return c.graphql(_MUTATION_UPDATE_RECORD, variables)["updateRecord"]
+    return c.graphql(query, variables)["updateRecord"]
 
 
 def delete(
@@ -426,10 +491,34 @@ def delete(
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
     idempotency_key: str | None = None,
+    write_only: bool = False,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Soft-delete a Record via GraphQL `deleteRecord`."""
     c = client or get_client()
+    query = _MUTATION_DELETE_RECORD if not write_only else f"""
+mutation DeleteRecord(
+  $node: String!,
+  $collectionId: ID,
+  $collectionName: String,
+  $id: ID!,
+  $expectedVersion: Int!,
+  $evidence: JSON,
+  $idempotencyKey: String
+) {{
+  deleteRecord(
+    node: $node,
+    collectionId: $collectionId,
+    collectionName: $collectionName,
+    id: $id,
+    expectedVersion: $expectedVersion,
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
+  ) {{
+    {_write_selection(True)}
+  }}
+}}
+"""
     variables: dict[str, Any] = {
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
@@ -438,7 +527,7 @@ def delete(
         "evidence": evidence,
         "idempotencyKey": idempotency_key,
     }
-    return c.graphql(_MUTATION_DELETE_RECORD, variables)["deleteRecord"]
+    return c.graphql(query, variables)["deleteRecord"]
 
 
 def restore(
@@ -449,10 +538,32 @@ def restore(
     collection_id: str | None = None,
     evidence: list[dict[str, Any]] | None = None,
     idempotency_key: str | None = None,
+    write_only: bool = False,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Restore a soft-deleted Record via GraphQL `restoreRecord`."""
     c = client or get_client()
+    query = _MUTATION_RESTORE_RECORD if not write_only else f"""
+mutation RestoreRecord(
+  $node: String!,
+  $collectionId: ID,
+  $collectionName: String,
+  $id: ID!,
+  $evidence: JSON,
+  $idempotencyKey: String
+) {{
+  restoreRecord(
+    node: $node,
+    collectionId: $collectionId,
+    collectionName: $collectionName,
+    id: $id,
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
+  ) {{
+    {_write_selection(True)}
+  }}
+}}
+"""
     variables: dict[str, Any] = {
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
@@ -460,7 +571,7 @@ def restore(
         "evidence": evidence,
         "idempotencyKey": idempotency_key,
     }
-    return c.graphql(_MUTATION_RESTORE_RECORD, variables)["restoreRecord"]
+    return c.graphql(query, variables)["restoreRecord"]
 
 
 def batch(
@@ -470,14 +581,34 @@ def batch(
     node: str | None = None,
     collection_id: str | None = None,
     idempotency_key: str | None = None,
+    write_only: bool = False,
     client: AppClient | None = None,
 ) -> list[dict[str, Any]]:
     """Execute atomic batch Record writes via GraphQL `batchWriteRecords`."""
     c = client or get_client()
+    query = _MUTATION_BATCH_WRITE_RECORDS if not write_only else f"""
+mutation BatchWriteRecords(
+  $node: String!,
+  $collectionId: ID,
+  $collectionName: String,
+  $operations: JSON!,
+  $idempotencyKey: String
+) {{
+  batchWriteRecords(
+    node: $node,
+    collectionId: $collectionId,
+    collectionName: $collectionName,
+    operations: $operations,
+    idempotencyKey: $idempotencyKey
+  ) {{
+    {_batch_selection(True)}
+  }}
+}}
+"""
     variables: dict[str, Any] = {
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
         "operations": list(operations),
         "idempotencyKey": idempotency_key,
     }
-    return c.graphql(_MUTATION_BATCH_WRITE_RECORDS, variables)["batchWriteRecords"]
+    return c.graphql(query, variables)["batchWriteRecords"]

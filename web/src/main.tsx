@@ -633,7 +633,12 @@ function Dashboard({
     [everything, current, olderHumans],
   );
   // Capability approvals are addressed to tenant subjects, never to Deployment Administrators.
-  const inbox = useApprovalInbox(connected && subjectTenant !== null);
+  const inbox = {
+    ...useApprovalInbox(connected && subjectTenant !== null),
+    threadByRun: new Map(
+      everything?.runs.map((run) => [run.id, run.thread_id] as const),
+    ),
+  };
   // A person's first visit records the browser's zone (#1867).
   useCaptureTimeZone(subjectTenant);
   // Stopped Schedules and the Tasks Schedules started, for the bell (#557).
@@ -654,7 +659,7 @@ function Dashboard({
       : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
-    enabled: connected && !nodes.pending,
+    enabled: connected && !administratorContext && !nodes.pending,
     refetchInterval: 10000,
   });
   const go = (
@@ -995,7 +1000,10 @@ function Dashboard({
     setError("");
     setSelection(value);
   };
-  const submit = async (request: () => Promise<unknown>): Promise<boolean> => {
+  const submit: import("./forms").Submit = async (
+    request,
+    onSuccess = "close",
+  ) => {
     if (busyRef.current) return false;
     busyRef.current = true;
     setBusy(true);
@@ -1054,12 +1062,12 @@ function Dashboard({
         const id = (result as { id?: string })?.id;
         if (id) go("collaboration", { channel: id });
       } else {
-        // The request has succeeded, so the dialog closes now and the
+        // The request has succeeded, so the
         // dashboard refreshes behind it. A full refresh can take seconds,
         // longest right after an answer resumes a Run.
         void client.invalidateQueries();
       }
-      setSelection(null);
+      if (onSuccess === "close") setSelection(null);
       return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -1328,6 +1336,41 @@ function Dashboard({
     if (item) open({ kind: "human", request: item.request, node: item.node });
     if (task) open({ kind: "taskDetail", task });
   };
+  useEffect(() => {
+    if (
+      administratorContext ||
+      route.section !== "collaboration" ||
+      route.integration === "files" ||
+      !route.focus ||
+      !data
+    ) {
+      return;
+    }
+    const targetRun =
+      everything?.runs.find((entry) => entry.id === route.focus) ??
+      data.runs.find((entry) => entry.id === route.focus);
+    if (!targetRun) return;
+    const ownerThread = everything?.threads.find(
+      (entry) => entry.id === targetRun.thread_id,
+    );
+    const runNode =
+      nodes.nodes.find((entry) => entry.name === ownerThread?.node)?.address ??
+      data.node.id;
+    if (ownerThread?.node && ownerThread.node !== remembered.selected?.name) {
+      nodes.select(ownerThread.node);
+    }
+    go("collaboration", { channel: targetRun.thread_id, focus: "" });
+    open({ kind: "run", run: targetRun, node: runNode });
+  }, [
+    administratorContext,
+    route.section,
+    route.integration,
+    route.focus,
+    data,
+    everything,
+    nodes,
+    remembered.selected?.name,
+  ]);
   return (
     <DisplayProvider data={data} nodes={nodes}>
       <NotificationProvider
@@ -1769,6 +1812,7 @@ function Dashboard({
             nodeId={current?.address ?? ""}
             deploymentAdministrator={deploymentAdministrator}
             thread={currentChannel || undefined}
+            focus={route.focus || undefined}
             close={() => go("collaboration", { focus: "" })}
           />
         )}

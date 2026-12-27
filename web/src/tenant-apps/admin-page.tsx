@@ -251,7 +251,7 @@ export function TenantAppsAdminPage({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".tar,.tar.gz,.tgz,.zip"
+                accept=".json,application/json"
                 aria-label={copy.installFromFile}
                 tabIndex={-1}
                 className="sr-only"

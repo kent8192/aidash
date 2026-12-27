@@ -14,6 +14,7 @@ use super::super::{
 	},
 	services::secret_authority::Authority,
 };
+use super::run_scoped;
 use aidash_application::{
 	Error, Result,
 	oauth_connections::{ClaimOutcome, DynamicClient, Owner, RefreshClaim, Repository},
@@ -44,6 +45,7 @@ const CLAIM_DISCONNECTING: &str = "disconnecting";
 
 /// Service subjects, remote Runs and calls without a durable Run grant have no person owner.
 pub async fn owner_of_run(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 ) -> Result<Option<Owner>> {
@@ -52,13 +54,13 @@ pub async fn owner_of_run(
 	}
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
 	let grants = super::execution::Grants { store };
-	let Some(grant) = grants.grant(run.id).await? else {
+	let Some(grant) = grants.grant(outside, run.id).await? else {
 		return Ok(None);
 	};
 	let snapshot = crate::apps::identity::services::core::Authorization {
 		pool: store.pool.clone(),
 	}
-	.snapshot(&grant.tenant)
+	.snapshot(outside, &grant.tenant)
 	.await?;
 	if !super::approval_preferences::is_person(&snapshot.bundle, &grant.root_subject) {
 		return Ok(None);
@@ -129,27 +131,6 @@ async fn lock_registrations(
 ) -> Result<()> {
 	let key = serde_json::json!([tenant, issuer, redirect_uri]).to_string();
 	lock(tx, key, Ordered::Registrations).await
-}
-async fn run_scoped<T: Send + 'static>(
-	pool: &crate::database::native::Pool,
-	scope: TenancyScope,
-	work: impl for<'t> FnOnce(
-		&'t mut crate::database::native::Transaction,
-	) -> futures_util::future::BoxFuture<'t, crate::Result<T>>
-	+ Send
-	+ 'static,
-) -> Result<T> {
-	let pool = pool.clone();
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
 }
 async fn list_in(
 	tx: &mut dyn TransactionExecutor,
@@ -1275,9 +1256,13 @@ fn dynamic(r: OAuthDynamicClient) -> DynamicClient {
 	}
 }
 impl OAuthAuthorization {
-	pub(crate) async fn reserve(&self, pool: &crate::database::native::Pool) -> crate::Result<()> {
+	pub(crate) async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+	) -> crate::Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			lock(tx, "pending".into(), Ordered::PendingAuthorizations)
 				.await
 				.map_err(crate::Error::from)?;
@@ -1309,12 +1294,13 @@ impl OAuthAuthorization {
 		.await
 	}
 	pub(crate) async fn consume(
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		state_hash: String,
 	) -> crate::Result<Self> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		let (row, now) = pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
 					tx,
 					crate::database::lock_order::LockResource::OauthAuthorizations,

@@ -123,6 +123,7 @@ pub(crate) struct Pod {
 /// have the Execution Pod tools, and whose provider is the fake's script.
 #[rstest::fixture]
 fn pod(
+	#[default(false)] restrict_tools: bool,
 	fake_runner: Arc<FakeRunner>,
 	#[from(runner_endpoint)]
 	#[with(fake_runner.clone())]
@@ -158,7 +159,7 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &tenant, "research", "1.0.0").await).await.unwrap();
 		entry.version = "1.1.0".into();
 		entry.binding_normalization = None;
 		entry.config["remove_default"] = json!([]);
@@ -176,7 +177,20 @@ fn pod(
 		let approvals: Vec<Value> = offered
 			.iter()
 			.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
-			.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
+			.map(|entry| {
+				let mut approval = json!({
+					"entry":{"id":entry.id,"version":entry.version},
+					"enabled":true,"expected_revision":0,"scope":"node"
+				});
+				if restrict_tools && entry.kind == "tool" {
+					let address = aidash_domain::nodes::NodeAddress::derived(
+						f.config.deployment.as_str(), "acme",
+					);
+					let subject = aidash_domain::qualified_agent(&address, "research", "1.1.0");
+					approval["restriction"] = json!({"subjects":[subject],"groups":[]});
+				}
+				approval
+			})
 			.collect();
 		let (status, approved) = request(
 			&app,
@@ -277,7 +291,12 @@ impl Pod {
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		self.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0)
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.remove(0)
 	}
 
 	async fn post(&self, path: &str, body: Value) -> (u16, Value) {
@@ -363,7 +382,11 @@ impl Pod {
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		loop {
 			let worked = harness.worker_once().await.unwrap();
-			let current = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				self.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if current.phase().is_terminal() {
 				return current;
 			}

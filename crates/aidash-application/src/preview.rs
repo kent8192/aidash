@@ -166,6 +166,8 @@ pub struct AppProxyTarget {
 	pub preview_id: Uuid,
 	pub placement_id: Uuid,
 	pub app_version_id: Uuid,
+	pub app_id: String,
+	pub version: String,
 	pub tenant: String,
 	pub session: Uuid,
 	pub frame_ancestor: String,
@@ -274,6 +276,10 @@ pub trait Authority: Send + Sync {
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		))
 	}
+	/// Renews the activity annotation of a ready App Pod while a long-running
+	/// request (such as `runAgent`) is in flight so capacity eviction does not
+	/// terminate it (#1658).
+	async fn app_touch(&self, _tenant: &str, _app_id: &str, _version: &str) {}
 	/// The changes to forward on an authorized event stream, from now on.
 	async fn app_changes(
 		&self,

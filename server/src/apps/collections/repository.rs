@@ -5,6 +5,7 @@
 //! `collection_unique_values`, appends immutable provenance versions, enforces
 //! `retained_bytes` quota, and enqueues pointer-only `data_change` Duty events
 //! in the writer's transaction.
+use super::framework;
 use super::models::{
 	CollectionRow, CollectionRuleRow, RecordRow, RecordVersionRow, UniqueValueRow,
 };
@@ -34,10 +35,6 @@ use uuid::Uuid;
 mod keyed;
 pub(crate) mod request_keys;
 pub use keyed::{KeyedOperation, WriteKey};
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 fn is_unique_violation(error: &Error) -> Option<String> {
 	let Error::Framework(fw) = error else {
@@ -323,29 +320,7 @@ pub struct WriteOutcome<T> {
 }
 
 /// Single operation inside an atomic [`batch_write`].
-#[derive(Debug, Clone)]
-pub enum BatchOp {
-	Insert {
-		id: Option<Uuid>,
-		data: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Update {
-		id: Uuid,
-		expected_version: i64,
-		patch: Value,
-		evidence: Vec<EvidenceRef>,
-	},
-	Delete {
-		id: Uuid,
-		expected_version: i64,
-		evidence: Vec<EvidenceRef>,
-	},
-	Restore {
-		id: Uuid,
-		evidence: Vec<EvidenceRef>,
-	},
-}
+pub use aidash_application::collections::RecordWriteOp as BatchOp;
 
 /// Outcome of one operation inside [`batch_write`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,7 +972,7 @@ pub(crate) async fn set_rule(
 		let mut seen = BTreeMap::<String, Vec<Uuid>>::new();
 		for record in live_records {
 			if let Some(val) = extract_path(&record.data.0, field_path)
-				&& let Some(norm) = normalize_unique_key(val)
+				&& let Some(norm) = checked_unique_key(tenant, node, val)?
 			{
 				seen.entry(norm).or_default().push(record.id);
 			}
@@ -1186,7 +1161,7 @@ pub(crate) async fn list_rule_violations(
 				}
 				CollectionRuleKind::Unique => {
 					if let Some(val) = extract_path(&record.data.0, &rule.field_path)
-						&& let Some(norm) = normalize_unique_key(val)
+						&& let Some(norm) = checked_unique_key(tenant, node, val)?
 					{
 						unique_seen
 							.entry(rule.id)
@@ -1410,6 +1385,26 @@ async fn clear_unique_values(
 	Ok(())
 }
 
+// Leave room for the two UUIDs, tuple metadata and alignment in the
+// composite B-tree entry. All three text columns share the byte budget.
+fn checked_unique_key(
+	tenant: &str,
+	node: &str,
+	value: &Value,
+) -> CollectionsResult<Option<String>> {
+	const MAX_KEY_TEXT_BYTES: usize = 2500;
+	let key = normalize_unique_key(value);
+	if key
+		.as_ref()
+		.is_some_and(|text| tenant.len() + node.len() + text.len() > MAX_KEY_TEXT_BYTES)
+	{
+		return Err(CollectionsError::invalid(format!(
+			"normalized unique value, tenant and node exceed {MAX_KEY_TEXT_BYTES} bytes"
+		)));
+	}
+	Ok(key)
+}
+
 async fn insert_unique_values(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1426,7 +1421,7 @@ async fn insert_unique_values(
 		let Some(val) = extract_path(data, &rule.field_path) else {
 			continue;
 		};
-		let Some(norm) = normalize_unique_key(val) else {
+		let Some(norm) = checked_unique_key(tenant, node, val)? else {
 			continue;
 		};
 		let uv = UniqueValueRow::build()
@@ -2533,4 +2528,20 @@ pub(crate) async fn aggregate_records(
 	)
 	.await
 	.map_err(CollectionsError::from)
+}
+
+#[cfg(test)]
+mod unique_key_size_tests {
+	use super::*;
+
+	#[test]
+	fn unique_index_counts_encoded_bytes_and_scope() {
+		let value = json!("界".repeat(831) + "a");
+		assert!(checked_unique_key("a", "b", &value).is_ok());
+		assert!(checked_unique_key("aa", "bb", &value).is_err());
+		assert!(matches!(
+			checked_unique_key("a", "b", &Value::Null),
+			Ok(None)
+		));
+	}
 }

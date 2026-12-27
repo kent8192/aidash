@@ -36,31 +36,11 @@ pub(super) fn decision_id(input: &Evaluation<'_>, state: &str, window: usize, ro
 /// at commit, so evidence can never describe other inputs under it. Each
 /// Decider Route and each outage retry is a decision of its own, so a retry
 /// never meets the uncertain attempts of the one before it (ADR 0066).
-pub fn decision_identity(
-	boundary: &Boundary,
-	decider: &DeciderPin,
-	binding_restrictions: &Restrictions,
-	state: &str,
-	sources: &[SourcePin],
-	window: usize,
-	route: u32,
-) -> Uuid {
-	aidash_domain::decision::charged_decision_identity(
-		boundary,
-		decider,
-		binding_restrictions,
-		state,
-		sources,
-		window,
-		route,
-	)
-}
+pub use aidash_domain::decision::charged_decision_identity as decision_identity;
 
 /// The stable identity of one Decision Attempt of a decision. A journal
 /// recomputes it before charging, so an attempt is never charged under another key.
-pub fn attempt_identity(decision: Uuid, request_digest: &str, questions: &[String]) -> Uuid {
-	aidash_domain::decision::charged_attempt_identity(decision, request_digest, questions)
-}
+pub use aidash_domain::decision::charged_attempt_identity as attempt_identity;
 
 pub(super) fn record(
 	input: &Evaluation<'_>,

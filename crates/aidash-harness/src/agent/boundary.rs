@@ -109,7 +109,18 @@ impl Outcome {
 				return Ok(envelope);
 			}
 			Self::Refused(result) => result.clone(),
-			Self::Receipt(receipt) => tool.agent_result(receipt.clone(), replay_safe),
+			Self::Receipt(receipt) => {
+				let mut receipt = receipt.clone();
+				// Both page fitting and recording use this envelope. An older
+				// Home can still send guidance for a different set of tools.
+				if receipt.get("view").is_some()
+					&& builtin_operation(run, tool) == Some(BuiltinTool::ThreadObserve)
+				{
+					let reader = means(run, tools, BuiltinTool::ThreadRead);
+					context::observation::guide_reader(&mut receipt, reader.as_ref());
+				}
+				tool.agent_result(receipt, replay_safe)
+			}
 		};
 		let result = if after_dispatch {
 			result.after_earlier_attempt()
@@ -120,7 +131,9 @@ impl Outcome {
 		let unoffered = result
 			.explanation()
 			.filter(|error| error.available().is_empty());
-		let mut ways = unoffered.map_or_else(Vec::new, |error| faults::ways(error.code()).to_vec());
+		let mut ways = unoffered.map_or_else(Vec::new, |error| {
+			faults::ways(error.code(), builtin_operation(run, tool)).to_vec()
+		});
 		// The Agent looks an uncertain call up with its reading tool before a person is
 		// asked (ADR 0258).
 		if unoffered.is_some()
@@ -310,12 +323,17 @@ fn observe_in(
 	observed
 }
 
+fn builtin_operation(run: &Run, tool: &dyn ExecutionTool) -> Option<BuiltinTool> {
+	named_operation(run, &tool.contract().identity)
+		.map(aidash_domain::tool::thread_tools::current)
+		.and_then(BuiltinTool::parse)
+}
+
 /// The Run's tool for the host operation `operation`, if it has one. A Binding may give it any
 /// alias, so it is offered by the name the model knows.
 pub(super) fn means(run: &Run, tools: &Tools, operation: BuiltinTool) -> Option<Means> {
 	let name = tools.iter().find_map(|(name, tool)| {
-		let contract = tool.contract();
-		(named_operation(run, &contract.identity) == Some(operation.name())).then_some(name)
+		(builtin_operation(run, tool.as_ref()) == Some(operation)).then_some(name)
 	})?;
 	Means::bound(name, tools)
 }

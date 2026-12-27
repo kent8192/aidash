@@ -5,7 +5,7 @@
 //! file is checked before its first match is given. What a page learned of a
 //! large file is remembered by its content, so later pages neither check it
 //! again nor read it from its start.
-use super::{Result, StoredFile, StoredTree, component_order, refused, transport, under};
+use super::{Result, StoredFile, StoredTree, component_order, refused, transport};
 use crate::{
 	capabilities::pod::patterns,
 	ports::{
@@ -199,20 +199,17 @@ impl StoredTree {
 			truncated: false,
 			progressed: false,
 		};
-		let mut entries: Vec<_> = self.files.iter().collect();
+		let mut entries = self.entries(request.path.as_deref().unwrap_or("."), false)?;
 		entries.sort_by(|(a, _), (b, _)| component_order(a, b));
 		let mut next = None;
 		for (path, file) in entries {
 			let after = request.after.as_ref();
 			if after.is_some_and(|after| component_order(path, &after.path).is_lt())
-				|| request
-					.path
-					.as_deref()
-					.is_some_and(|root| !under(path, root))
 				|| glob.as_ref().is_some_and(|glob| !glob.is_match(path))
 			{
 				continue;
 			}
+			let file = file.as_ref().ok_or_else(super::unavailable_metadata)?;
 			let skip = after
 				.filter(|after| after.path == *path)
 				.map_or(0, |after| after.line);

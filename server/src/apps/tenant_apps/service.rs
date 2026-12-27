@@ -1157,7 +1157,7 @@ pub async fn set_app_always_on(
 	app_id: &str,
 	always_on: bool,
 ) -> TenantAppsResult<ServingVersionDto> {
-	scoped(outside, f, identity, async |access| {
+	let (dto, running_target) = scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
 		let now = Utc::now();
 		require_tenant_admin(access).await?;
@@ -1195,17 +1195,37 @@ pub async fn set_app_always_on(
 		};
 		repository::upsert_serving_version(&mut **access.tx, &next).await?;
 		let version = next.version.unwrap_or_default();
-		Ok(ServingVersionDto {
-			app_id: app_id.to_owned(),
-			pod_status: pod_runtime::status(&tenant, app_id, &version).to_owned(),
-			version,
-			selected_by: next.selected_by,
-			selected_at: next.selected_at,
-			previous_version: next.previous_version,
-			always_on: next.always_on,
-		})
+		let pod_status = pod_runtime::status(&tenant, app_id, &version).to_owned();
+		let running_target = (pod_status == "running").then(|| (tenant.clone(), version.clone()));
+		Ok((
+			ServingVersionDto {
+				app_id: app_id.to_owned(),
+				pod_status,
+				version,
+				selected_by: next.selected_by,
+				selected_at: next.selected_at,
+				previous_version: next.previous_version,
+				always_on: next.always_on,
+			},
+			running_target,
+		))
 	})
-	.await
+	.await?;
+	if let Some((tenant, version)) = running_target
+		&& let Ok(Some((package, current_always_on))) =
+			pod_runtime::load(outside, &f.store, &tenant, app_id, &version).await
+		&& let Err(error) =
+			pod_runtime::ensure(outside, &f.store, &package, current_always_on).await
+	{
+		tracing::warn!(
+			app = app_id,
+			version,
+			always_on,
+			%error,
+			"failed to propagate always_on priority to running app pod"
+		);
+	}
+	Ok(dto)
 }
 
 /// Checks that the person may import `manifest`, that its version is not here
@@ -1653,6 +1673,12 @@ pub async fn create_placement(
 		require_manage_placement(access, input.scope, node.as_ref()).await?;
 		let envelope =
 			resolve_app_envelope(access.tx.native_mut(), &tenant, builtins, &input.app_id).await?;
+		if input.scope == PlacementScopeKind::Tenant && input.app_id == "aidash.collection-view" {
+			return Err(TenantAppsError::invalid(
+				"UNSUPPORTED_SCOPE",
+				"Collection View requires a node placement",
+			));
+		}
 		if envelope.withdrawn {
 			return Err(TenantAppsError::withdrawn(format!(
 				"app '{}' has been withdrawn",

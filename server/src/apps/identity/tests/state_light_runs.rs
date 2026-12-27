@@ -104,7 +104,12 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, root) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, root).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, root).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let claim = async |title: &str| {
 		let (status, task) = common::post(
 			&app,
@@ -206,6 +211,11 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 			assert_eq!(body["items"][0]["id"], json!(reader));
 		} else {
 			assert_eq!(body["run"]["id"], json!(reader));
+			let journal_reads = sql
+				.iter()
+				.filter(|statement| statement.contains("run_context_journals"))
+				.count();
+			assert_eq!(journal_reads, 1, "detail should read the journal row once");
 		}
 		assert!(!sql.is_empty());
 		sql.len()

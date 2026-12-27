@@ -26,15 +26,29 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 	fn resource(&self, trigger: Uuid) -> String;
 	async fn add_version(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		secret: &secrecy::SecretString,
 	) -> Result<String>;
-	async fn disable(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn disable(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()>;
 	/// Destroys one version for good, whose publication was refused.
-	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()>;
+	async fn destroy(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+		version: &str,
+	) -> Result<()>;
 	async fn retire_older(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		version: &str,
@@ -48,7 +62,12 @@ pub trait ManagedWebhookSecrets: Send + Sync {
 		body: &[u8],
 		signature: Option<&str>,
 	) -> Result<bool>;
-	async fn delete(&self, tenant: &str, trigger: Uuid) -> Result<()>;
+	async fn delete(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		trigger: Uuid,
+	) -> Result<()>;
 }
 
 /// Which Duties a list shows.
@@ -107,9 +126,9 @@ pub trait DutyScope: Send {
 	/// The Tenant's Duties. The adapter serializes registrations of one
 	/// Tenant so two cannot pass a Tier cap together.
 	async fn count(&mut self) -> Result<i64>;
-	/// Opens the Duty's own Thread in the Node and Scratch Space of
-	/// `from`, created by the Requester, with the Duty's title and its
-	/// mission as the first message (#1008, ADR 0140).
+	/// Opens the registration Thread in the default Scratch Space of the
+	/// Node hosting `from`. The Requester's first message contains the
+	/// Duty's title and mission.
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
 	/// Opens it in `node`, for a Duty registered from no Thread, when the
 	/// Requester may start a Thread there.

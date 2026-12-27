@@ -287,17 +287,24 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 	);
 	tx.commit().await.unwrap();
 
-	let worker_run = scenario
-		.runtime
-		.store
-		.run(&scope, worker_run_id)
-		.await
-		.unwrap();
+	let worker_run = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &scope, worker_run_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let authorization = aidash_server::authorization::Authorization {
 		pool: scenario.runtime.store.pool.clone(),
 	};
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
-		authorization.authenticate(&scenario.token).await.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			authorization.authenticate(outside, &scenario.token).await
+		})
+		.await
+		.unwrap()
 	else {
 		panic!("requester token authenticates a subject")
 	};
@@ -1182,6 +1189,8 @@ async fn a_feeder_submits_the_files_in_its_own_layer(
 /// #1414: the hand-off reaches the adapter once, and its answer reaches the
 /// Conductor without a model call for the seat.
 #[rstest::rstest]
+#[case::ordinary(false)]
+#[case::hidden_child(true)]
 #[tokio::test]
 async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	acp_host: Arc<Mutex<AcpHost>>,
@@ -1196,6 +1205,7 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	#[from(common::native_application)]
 	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
 	fixture: common::ApplicationFixture,
+	#[case] hidden_child: bool,
 ) {
 	acp_host
 		.lock()
@@ -1227,6 +1237,108 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	install_router(&scenario, Arc::new(Mutex::new(plan)));
 
 	let operations = Operations::start(&scenario.runtime);
+	if hidden_child {
+		let seat = || async {
+			scenario
+				.runtime
+				.store
+				.runs(&TEST_FIXTURE)
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|run| run.agent_id == "claude-ext")
+		};
+		drive_until(&scenario, &acp_host, "the seat was admitted", || async {
+			seat().await.is_some()
+		})
+		.await;
+		let admitted = seat().await.unwrap();
+		let (status, child) = common::post(
+			&scenario.app, &scenario.token,
+			&format!("/api/threads/{}/tasks", admitted.thread_id),
+			json!({"parent_id":admitted.task_id,"title":"Private ACP review","description":"Review separately"}),
+		).await;
+		assert_eq!(status, 200, "{child}");
+		let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
+		drive_until(
+			&scenario,
+			&acp_host,
+			"the seat awaits resolution without ending",
+			|| async {
+				let current = seat().await.unwrap();
+				assert!(!current.phase().is_terminal(), "{:?}", current.causes);
+				matches!(&current.state, aidash_domain::RunState::Waiting(wait)
+				if matches!(wait.as_ref(), aidash_domain::WaitingState::Human {answer_by: None,resume:aidash_domain::run_state::ResumeState::ToolCall(_), ..}))
+			},
+		)
+		.await;
+		let current = seat().await.unwrap();
+		let aidash_domain::RunState::Waiting(wait) = &current.state else {
+			panic!("expected a human wait");
+		};
+		let request_id = wait.request_id().expect("human request");
+		assert_eq!(
+			scenario
+				.runtime
+				.store
+				.task(&TEST_FIXTURE, child_id)
+				.await
+				.unwrap()
+				.status,
+			aidash_domain::TaskStatus::Open
+		);
+		assert!(
+			!scenario
+				.runtime
+				.store
+				.task(&TEST_FIXTURE, admitted.task_id)
+				.await
+				.unwrap()
+				.status
+				.is_terminal()
+		);
+		let messages = scenario
+			.runtime
+			.store
+			.snapshot(&TEST_FIXTURE, admitted.thread_id)
+			.await
+			.unwrap()
+			.messages;
+		assert!(messages.iter().all(|message| {
+			message
+				.completion
+				.as_ref()
+				.is_none_or(|completion| completion.task_id != admitted.task_id)
+		}));
+		let (status, result) = common::post(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/tasks/{child_id}/abandon"),
+			json!({"revision":child["revision"],"reason":"Reviewed separately"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{result}");
+		answer(
+			&scenario,
+			request_id,
+			json!({"answer":"Continue with the existing ACP result"}),
+		)
+		.await;
+		drive_until(
+			&scenario,
+			&acp_host,
+			"the original seat completed after intervention",
+			|| async {
+				let current = seat().await.unwrap();
+				if current.phase().is_terminal() {
+					assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
+					return true;
+				}
+				false
+			},
+		)
+		.await;
+	}
 	drive_until(
 		&scenario,
 		&acp_host,
@@ -1258,7 +1370,11 @@ async fn expect_seat_without_a_snapshot(s: &Scenario, seat: &Run) {
 	const CEILING: usize = 16_384;
 	assert!(seat.context.is_external_agent_seat());
 	assert!(seat.context.binding_snapshot.is_none());
-	assert_eq!(s.runtime.run_message_limit(seat).await.unwrap(), CEILING);
+	let limit = aidash_server::database::test_root(async |outside| {
+		s.runtime.run_message_limit(outside, seat).await
+	})
+	.await;
+	assert_eq!(limit.unwrap(), CEILING);
 	assert_eq!(
 		message_limit_in_transaction(&s.runtime, seat)
 			.await
@@ -1273,7 +1389,18 @@ async fn expect_seat_without_a_snapshot(s: &Scenario, seat: &Run) {
 	// The limit counts bytes: this has fewer characters than the ceiling.
 	let too_long = format!("{}ab", "あ".repeat(CEILING / 3));
 	assert_eq!(too_long.len(), CEILING + 1);
-	let before = s.runtime.store.run_inputs(&TEST_FIXTURE, seat.id).await;
+	let inputs = async || {
+		aidash_server::database::test_root(async |outside| {
+			s.runtime
+				.store
+				.run_inputs(outside, &TEST_FIXTURE, seat.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.len()
+	};
+	let before = inputs().await;
 	let (status, refused) = common::post(
 		&s.app,
 		&s.token,
@@ -1282,8 +1409,7 @@ async fn expect_seat_without_a_snapshot(s: &Scenario, seat: &Run) {
 	)
 	.await;
 	assert_eq!(status, 400, "{refused}");
-	let after = s.runtime.store.run_inputs(&TEST_FIXTURE, seat.id).await;
-	assert_eq!(after.unwrap().len(), before.unwrap().len());
+	assert_eq!(inputs().await, before);
 }
 
 /// How a person ends a standalone seat that still holds the hand-off.
@@ -1373,12 +1499,15 @@ async fn a_person_ends_a_seat_that_holds_team_work(
 	.await
 	.unwrap();
 	let run = || async {
-		scenario
-			.runtime
-			.store
-			.run(&TEST_FIXTURE, seat)
-			.await
-			.unwrap()
+		aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, seat)
+				.await
+		})
+		.await
+		.unwrap()
 	};
 	expect_seat_without_a_snapshot(&scenario, &run().await).await;
 
@@ -1617,15 +1746,15 @@ async fn another_run(s: &Scenario) -> Uuid {
 	.await;
 	assert_eq!(status, 200, "{opened}");
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	s.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id == thread)
-		.unwrap()
-		.id
+	aidash_server::database::test_root(async |outside| {
+		s.runtime.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread)
+	.unwrap()
+	.id
 }
 
 async fn sweep(s: &Scenario, after: Span) {
@@ -1844,28 +1973,34 @@ async fn a_key_saved_around_the_wait_releases_it(
 
 	let pool = s.runtime.store.control_pool.clone();
 	let store = Arc::new(
-		PostgresStore::new(pool.clone(), "33".repeat(32).into(), vec![])
-			.await
-			.unwrap(),
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(outside, pool.clone(), "33".repeat(32).into(), vec![]).await
+		})
+		.await
+		.unwrap(),
 	);
-	Service {
-		repository: Arc::new(NativeRepository { pool }),
-		store: store.clone(),
-		reader: Some(store),
-		calls: None,
-		fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
-		max_per_tenant: 64,
-	}
-	.put(
-		"acme",
-		aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
-		Put {
-			expected_revision: 0,
-			value: Some("external-agent-account-canary".into()),
-			hosts: Some(vec!["api.anthropic.com".into()]),
-		},
-		"alice",
-	)
+	aidash_server::database::test_root(async |outside| {
+		Service {
+			repository: Arc::new(NativeRepository { pool }),
+			store: store.clone(),
+			reader: Some(store),
+			calls: None,
+			fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
+			max_per_tenant: 64,
+		}
+		.put(
+			outside,
+			"acme",
+			aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
+			Put {
+				expected_revision: 0,
+				value: Some("external-agent-account-canary".into()),
+				hosts: Some(vec!["api.anthropic.com".into()]),
+			},
+			"alice",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 

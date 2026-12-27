@@ -488,11 +488,13 @@ impl<'a> Reports<'a> {
 			.unwrap();
 		let deadline = tokio::time::Instant::now() + FIRING;
 		// A pass the database did not answer in time leaves the Watcher due.
-		while pass(&self.c.f, Utc::now())
-			.await
-			.unwrap()
-			.watchers_started
-			.is_empty()
+		while aidash_server::database::test_root(async |outside| {
+			pass(outside, &self.c.f, Utc::now()).await
+		})
+		.await
+		.unwrap()
+		.watchers_started
+		.is_empty()
 		{
 			assert!(
 				tokio::time::Instant::now() < deadline,
@@ -501,7 +503,12 @@ impl<'a> Reports<'a> {
 		}
 		loop {
 			self.harness.worker_once().await.unwrap();
-			let settled = pass(&self.c.f, Utc::now()).await.unwrap().scripts_settled;
+			let settled = aidash_server::database::test_root(async |outside| {
+				pass(outside, &self.c.f, Utc::now()).await
+			})
+			.await
+			.unwrap()
+			.scripts_settled;
 			let open: i64 = sqlx::query_scalar(
 				"SELECT (SELECT count(*) FROM duty_script_runs WHERE settled_at IS NULL) + (SELECT count(*) FROM duty_events WHERE outcome IN ('pending', 'routing'))",
 			)
@@ -642,11 +649,13 @@ async fn thread_in(c: &CoreFixture, node: &str) -> Uuid {
 async fn finish_tasks(c: &CoreFixture, thread: Uuid, count: usize) {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(TENANT).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new(TENANT).unwrap();
-	let agent =
+	let agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let store = &c.f.store;
 	let owner = "worker";
 	for number in 0..count {
@@ -663,10 +672,13 @@ async fn finish_tasks(c: &CoreFixture, thread: Uuid, count: usize) {
 			.create_task(&scope, thread, &new, "alice", None)
 			.await
 			.unwrap();
-		let task = store
-			.claim(&scope, task.id, task.revision, owner, &agent)
-			.await
-			.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			store
+				.claim(outside, &scope, task.id, task.revision, owner, &agent)
+				.await
+		})
+		.await
+		.unwrap();
 		store
 			.transition(&scope, task.id, task.revision, owner, TaskStatus::Running)
 			.await

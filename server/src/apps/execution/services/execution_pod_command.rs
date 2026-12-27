@@ -75,16 +75,11 @@ impl CapabilityCommand for Command {
 				"the command connection is not PostgreSQL".into(),
 			))?;
 			let store = Store::from_pool(pool, config.deployment.clone()).await?;
-			let result = run(
-				&store,
-				&config.scratch_policy,
-				space,
-				*args
-					.get_one::<Uuid>("task")
-					.ok_or(Error::Invalid("the task argument is required".into()))?,
-				args.get_one::<u64>("layer-bytes").copied(),
-			)
-			.await;
+			let task = *args
+				.get_one::<Uuid>("task")
+				.ok_or(Error::Invalid("the task argument is required".into()))?;
+			let bytes = args.get_one::<u64>("layer-bytes").copied();
+			let result = run(&store, &config.scratch_policy, space, task, bytes).await;
 			store.pool.close().await;
 			store.control_pool.close().await;
 			store.restoration_pool.close().await;
@@ -125,21 +120,21 @@ async fn try_place(
 	task: Uuid,
 	bytes: Option<u64>,
 ) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
-	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
-	let scope = TenancyScope::tenant(&tenant)?;
-	let space = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			store
+	let (tenant, scope, space) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let tenant = scratch::tenant_by_id(outside, &store.pool, id).await?;
+			let scope = TenancyScope::tenant(&tenant)?;
+			let space = store
 				.pool
 				.scoped_with(outside, &scope, async |tx| {
 					scratch::read(&mut **tx, &tenant, id)
 						.await?
 						.ok_or_else(|| Error::NotFound("Scratch Space".into()))
 				})
-				.await
-		},
-	))
-	.await?;
+				.await?;
+			Ok::<_, Error>((tenant, scope, space))
+		}))
+		.await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	// Recheck current state and Tenant/Node deletion using the gateway's authority.
 	authority
@@ -212,11 +207,11 @@ async fn try_place(
 					let mut settings = settings.clone();
 					let mut tx = store
 						.control_pool
-						.begin(&TenancyScope::tenant(&tenant)?)
+						.begin_with(outside, &TenancyScope::tenant(&tenant)?)
 						.await?;
 					let effective =
 						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-							&mut *tx,
+							&mut **tx,
 							&tenant,
 							&policy.task_pods,
 						)
@@ -265,7 +260,8 @@ async fn try_place(
 					}
 				}
 				.await;
-				if let ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+				if let ControlFlow::Break(outcome) = attempts.settle(outside, store, attempt).await
+				{
 					break outcome?;
 				}
 			};

@@ -322,6 +322,7 @@ impl Cloud {
 			provider_route: None,
 
 			reasoning_passback: None,
+			model_family: None,
 		}
 	}
 	fn request() -> aidash_domain::provider::ModelRequest {
@@ -336,6 +337,7 @@ impl Cloud {
 			content_parts: vec![],
 			cache_scope: None,
 			cache_breakpoints: false,
+			cache_ttl: None,
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
@@ -350,6 +352,7 @@ impl Cloud {
 			operations: vec![operation],
 			max_output_tokens: Some(10),
 			cache_breakpoints: false,
+			extended_cache_ttl: false,
 			call: None,
 			hosts: vec![],
 		});

@@ -9,6 +9,17 @@ mod agent_plugins;
 mod plugin_tools;
 
 const NODE: &str = "aidash://node-a";
+/// Assemble the Run's tools as a worker does, with its task's token.
+async fn resolve_tools(
+	resolver: &execution::PinnedResolver,
+	run: &Run,
+) -> Result<crate::ports::execution::Tools> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| resolver.tools(outside, run).await,
+	))
+	.await
+}
 fn reference(id: &str) -> QualifiedRef {
 	QualifiedRef {
 		registry_deployment: NODE.into(),
@@ -60,7 +71,8 @@ impl Catalog {
 					| "workspace_observe"
 					| "workspace_message"
 					| "subnode_task"
-					| "skill_read" | "agent_discover"
+					| "skill_asset_read"
+					| "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
 				result.insert(entry(
@@ -263,7 +275,7 @@ async fn configurator_tool_specs_explain_scratch_paths() {
 	}
 }
 fn agent_config() -> AgentBindings {
-	serde_json::from_value(json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test"}))
+	serde_json::from_value(json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test","exposure":{"version":"deferred@1"}}))
 		.unwrap()
 }
 fn agent_entry(config: &AgentBindings) -> Entry {
@@ -376,7 +388,7 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
-				| "aidash.skill_read"
+				| "aidash.skill_asset_read"
 				| "aidash.agent_discover"
 				| "aidash.workspace_wait"
 		) {
@@ -494,7 +506,10 @@ async fn defaults_are_exact_and_a_saved_snapshot_is_immutable() {
 	assert_eq!(serde_json::to_value(&saved).unwrap(), encoded);
 	assert_eq!(
 		saved.bindings.len(),
-		REQUIRED_TOOLS.len() + DEFAULT_TOOLS.len() + 2
+		REQUIRED_TOOLS.len()
+			+ DEFAULT_TOOLS.len()
+			+ aidash_domain::registry::bindings::EXPOSURE_TOOLS.len()
+			+ 2
 	);
 	// Model and thread source dependencies remain pinned; the built-in
 	// memory's RRF and UTF-8 algorithms are internal implementation details.
@@ -668,10 +683,7 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.collect()
 	};
 	let entries = crate::test_support::builtin_entries(node);
-	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
-	))
-	.unwrap();
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred).unwrap();
 	let mut default_agent = agent("agent");
 	default_agent.config["exposure"] = deferred.clone();
 	let saved = resolve(node, &default_agent, false, entries.clone());
@@ -766,7 +778,7 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
@@ -808,7 +820,10 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 		assert!(run.bind(altered.clone()).is_err(), "mutation {mutation}");
 		assert!(run.context.binding_snapshot.is_none());
 		run.context.binding_snapshot = Some(Box::new(altered));
-		assert!(resolver.tools(&run).await.is_err(), "mutation {mutation}");
+		assert!(
+			resolve_tools(&resolver, &run).await.is_err(),
+			"mutation {mutation}"
+		);
 	}
 
 	let mut local = snapshot(&mut Catalog::new(), &agent_config(), false)
@@ -1104,60 +1119,18 @@ async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
 		members: vec![],
 		exposure: None,
 	});
-	config.instructions.clear();
 	for remote in [false, true] {
 		let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
-		for operation in SKILL_TOOLS {
+		for operation in [SKILL_ASSET_READ] {
 			assert_eq!(
 				sources.operation(operation).unwrap().origin,
 				BindingOrigin::SkillSupport,
 			);
 		}
 	}
-	config.remove_default.push("skill_load".into());
+	config.remove_default.push(SKILL_ASSET_READ.into());
 	for remote in [false, true] {
 		assert!(snapshot(&mut catalog, &config, remote).await.is_err());
-	}
-}
-
-#[tokio::test]
-async fn a_bundle_published_with_the_digest_skill_loader_resolves_to_the_loader_by_skill_id() {
-	let mut catalog = Catalog::new();
-	let mut loader = entry(
-		"aidash.skill_load",
-		"tool",
-		serde_json::to_value(core_descriptor(NODE, "skill_load").unwrap()).unwrap(),
-	);
-	loader.version = "1.0.0".into();
-	catalog.insert(loader);
-	let mut published = QualifiedRef::builtin(NODE, "skill_load");
-	published.version = "1.0.0".into();
-	let bundle = catalog.bundle("skills", vec![published]);
-	let mut config = agent_config();
-	config.remove_default.push("skill_load".into());
-	config.bindings.push(Binding {
-		kind: BindingKind::Bundle,
-		target: bundle,
-		alias: None,
-		narrow: Narrowing::default(),
-		members: vec![],
-		exposure: None,
-	});
-	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
-	saved.validate().unwrap();
-	let bound = |operation: &str| {
-		saved
-			.bindings
-			.iter()
-			.find(|binding| binding.alias.as_deref() == Some(operation))
-			.map(|binding| binding.identity.clone())
-	};
-	for operation in ["skill_list", "skill_load"] {
-		assert_eq!(
-			bound(operation),
-			Some(QualifiedRef::builtin(NODE, operation)),
-			"{operation}"
-		);
 	}
 }
 
@@ -1173,10 +1146,9 @@ async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
 		json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
 	));
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
+	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
-	config.instructions.clear();
 	config.bindings.push(Binding {
 		kind: BindingKind::Source,
 		target: reference("skills-root"),
@@ -1221,105 +1193,13 @@ async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
 	assert!(snapshot(&mut catalog, &config, remote).await.is_err());
 }
 
-/// Binds builtin `operation` explicitly under `admitted`, where it resolves,
-/// then returns the error that `rejected` raises at `boundary`.
-async fn policy_rejection(
-	operation: &str,
-	admitted: Option<aidash_domain::exposure::ExposurePolicy>,
-	rejected: Option<aidash_domain::exposure::ExposurePolicy>,
-	boundary: &str,
-) -> String {
-	let mut catalog = Catalog::new();
-	let target = QualifiedRef::builtin(NODE, operation);
-	let mut config = agent_config();
-	config.exposure = admitted;
-	config.bindings.push(Binding::tool(target.clone()));
-	let bound = snapshot(&mut catalog, &config, false).await.unwrap();
-	bound.validate().unwrap();
-	config.exposure = rejected;
-	let result = if boundary == "admission" {
-		snapshot(&mut catalog, &config, false)
-			.await
-			.map(|_| ())
-			.map_err(|error| error.to_string())
-	} else {
-		// A restored closure rejects it even when its normalization,
-		// definitions and digests are internally consistent.
-		let mut without = config.clone();
-		without.bindings.retain(|binding| binding.target != target);
-		let mut saved = snapshot(&mut catalog, &without, false).await.unwrap();
-		saved.validate().unwrap();
-		let root = saved
-			.definitions
-			.iter_mut()
-			.find(|definition| definition.identity == saved.agent)
-			.unwrap();
-		root.definition.config = serde_json::to_value(&config).unwrap();
-		root.definition.normalize_agent(NODE).unwrap();
-		root.digest = aidash_domain::registry::rules::digest(
-			&serde_json::to_value(&root.definition).unwrap(),
-		);
-		let (binding, definition) = (
-			bound.bindings.iter().find(|b| b.identity == target),
-			bound.definitions.iter().find(|d| d.identity == target),
-		);
-		let mut binding = binding.unwrap().clone();
-		binding.origin = BindingOrigin::Explicit;
-		saved.bindings.push(binding);
-		saved.definitions.push(definition.unwrap().clone());
-		saved.validate().map_err(|error| error.to_string())
-	};
-	result.expect_err("a builtin that cannot work under the policy is rejected")
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn deferred_agents_reject_explicit_legacy_skill_readers_at_admission_and_recovery(
-	#[values("skill_list", "skill_load", "skill_read")] operation: &str,
-	#[values("admission", "recovery")] boundary: &str,
-) {
-	// Arrange / Act: a legacy Agent may bind the reader explicitly.
-	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred(Default::default());
-	let error = policy_rejection(operation, None, Some(deferred), boundary).await;
-	// Assert
-	assert!(
-		error.contains(&format!("{operation} cannot be bound under deferred@1")),
-		"{boundary}: {error}"
-	);
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn agents_without_deferred_exposure_reject_deferred_only_builtins(
-	#[values(
-		"capability_search",
-		"capability_describe",
-		"capability_load",
-		"capability_unload",
-		"skill_asset_read"
-	)]
-	operation: &str,
-	#[values("admission", "recovery")] boundary: &str,
-) {
-	// Arrange / Act: a deferred Agent binds the builtin.
-	let deferred = aidash_domain::exposure::ExposurePolicy::Deferred(Default::default());
-	let error = policy_rejection(operation, Some(deferred), None, boundary).await;
-	// Assert
-	assert!(
-		error.contains(&format!(
-			"{operation} requires the deferred@1 Exposure policy"
-		)),
-		"{boundary}: {error}"
-	);
-}
-
 #[rstest::rstest]
 #[case::roots("skill_roots")]
 #[case::attachments("skill_attachments")]
 #[tokio::test]
 async fn skill_sources_require_canonical_support_aliases_at_admission_and_recovery(
 	#[case] adapter: &str,
-	#[values("skill_list", "skill_load", "skill_read")] operation: &str,
+	#[values("skill_asset_read")] operation: &str,
 	#[values("admission", "recovery")] boundary: &str,
 ) {
 	let mut catalog = Catalog::new();
@@ -1339,7 +1219,6 @@ async fn skill_sources_require_canonical_support_aliases_at_admission_and_recove
 		json!({"schema_version":1,"source":source}),
 	));
 	let mut config = agent_config();
-	config.instructions.clear();
 	config.bindings.push(Binding {
 		kind: BindingKind::Source,
 		target: reference("skills-source"),
@@ -1430,8 +1309,8 @@ async fn explicit_member_exposure_overrides_an_eager_bundle_member() {
 	let share = catalog.core("file_share");
 	let bundle = catalog.bundle("editing", vec![patch.clone(), share.clone()]);
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
+	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
 	config.bindings.push(Binding {
 		kind: BindingKind::Bundle,
@@ -1531,7 +1410,12 @@ impl ProviderSet for Live {
 }
 #[async_trait]
 impl BindingAuthority for Live {
-	async fn check(&self, _: &Run, binding: &ResolvedBinding) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		binding: &ResolvedBinding,
+	) -> Result<()> {
 		if self.disable_lookup.load(Ordering::SeqCst)
 			&& aidash_domain::tool::preinstalled::disabled(
 				&binding.identity.id,
@@ -1633,7 +1517,7 @@ async fn sent_tool_definitions(bindings: [&str; 3]) -> String {
 		authority: live,
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let specifications = tools
 		.values()
 		.map(|tool| tool.specification())
@@ -1647,60 +1531,6 @@ async fn tool_definitions_are_byte_identical_for_any_binding_order() {
 	let declared = sent_tool_definitions(["workspace_read", "file_read", "deliverable_note"]).await;
 	let reversed = sent_tool_definitions(["deliverable_note", "file_read", "workspace_read"]).await;
 	assert_eq!(declared, reversed);
-}
-
-#[rstest::rstest]
-#[case::load("skill_load", "expected_digest")]
-#[case::read("skill_read", "digest")]
-#[tokio::test]
-async fn pinned_skill_digest_refusal_precedes_dispatch(
-	#[case] operation: &str,
-	#[case] field: &str,
-) {
-	let mut config = agent_config();
-	config
-		.bindings
-		.push(Binding::tool(QualifiedRef::builtin(NODE, operation)));
-	let run = bound_run(&config).await;
-	let live = Arc::new(Live::new());
-	let resolver = execution::PinnedResolver {
-		providers: live.clone(),
-		authority: live.clone(),
-		sessions: None,
-	};
-	let tools = resolver.tools(&run).await.unwrap();
-	let mut input = json!({"skill_id":uuid::Uuid::new_v4()});
-	if operation == "skill_read" {
-		input["path"] = json!("SKILL.md");
-	}
-	for malformed in [
-		"sha256:1234??".to_owned(),
-		"a".repeat(64),
-		format!("sha256:{}", "A".repeat(64)),
-		format!("sha256:{}?", "a".repeat(63)),
-	] {
-		input[field] = json!(malformed);
-		let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "bad").await;
-		// The typed refusal carries none of the malformed text.
-		assert!(
-			matches!(result, Err(Error::ToolRefused(ref refusal)) if matches!(
-				**refusal,
-				aidash_domain::tool::ReceiptRefusal::Knowledge(
-					aidash_domain::tool::knowledge_refusal::KnowledgeRefusal::SkillDigestInvalid
-				)
-			)),
-			"{result:?}"
-		);
-	}
-	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
-	input[field] = json!(aidash_domain::registry::rules::digest(
-		&json!({"skill": "PDF"})
-	));
-	let answer = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "corrected")
-		.await
-		.unwrap();
-	assert_eq!(answer, input);
-	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
 }
 
 async fn admit_tool(tool: &dyn ExecutionTool, run: &Run, input: Value) -> Result<Value> {
@@ -1781,7 +1611,7 @@ async fn pinned_workspace_tool_validates_its_declared_arguments(
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let implementations = crate::tools::builtins();
 	crate::tools::validate_arguments(&implementations[operation].schema, &input).unwrap();
 
@@ -1813,7 +1643,7 @@ async fn saved_dispatch_enforces_narrowing_and_rechecks_revocation_and_provider_
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = &tools["workspace_read"];
 	assert_eq!(read.specification().name, "workspace_read");
 	assert_eq!(read.specification().parameters, json!({"type":"object"}));
@@ -1866,7 +1696,7 @@ async fn activation_cannot_add_or_replace_a_binding_graph_after_execution_starts
 		authority: Arc::new(Live::new()),
 		sessions: None,
 	};
-	assert!(resolver.tools(&run).await.is_err());
+	assert!(resolve_tools(&resolver, &run).await.is_err());
 }
 
 #[tokio::test]
@@ -1918,7 +1748,7 @@ async fn another_nodes_valid_snapshot_cannot_be_admitted_or_dispatch_for_the_sam
 		sessions: None,
 	};
 	assert!(matches!(
-		resolver.tools(&run).await,
+		resolve_tools(&resolver, &run).await,
 		Err(Error::Conflict(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
@@ -2072,7 +1902,7 @@ async fn bundle_selection_rejects_same_id_on_different_nodes_or_versions() {
 }
 
 #[tokio::test]
-async fn remote_registry_skill_reader_does_not_require_a_native_working_area() {
+async fn remote_registry_skill_asset_reader_does_not_require_a_native_working_area() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
 	catalog.insert(entry(
@@ -2089,7 +1919,7 @@ async fn remote_registry_skill_reader_does_not_require_a_native_working_area() {
 		exposure: None,
 	});
 	let admitted = snapshot(&mut catalog, &config, true).await.unwrap();
-	assert!(admitted.operation("skill_read").is_ok());
+	assert!(admitted.operation("skill_asset_read").is_ok());
 	let settings = aidash_domain::registry::AgentConfig::from_snapshot(&admitted).unwrap();
 	assert!(settings.thread_context);
 	// File tools are candidates for a remote Run now; the receiver gives it a
@@ -2305,7 +2135,12 @@ impl ProviderSet for CurrentProviders {
 }
 #[async_trait]
 impl BindingAuthority for CurrentProviders {
-	async fn check(&self, _: &Run, _: &ResolvedBinding) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: &ResolvedBinding,
+	) -> Result<()> {
 		Ok(())
 	}
 }
@@ -2410,7 +2245,7 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 		authority: providers,
 		sessions: None,
 	};
-	let tools = resolver.tools(run).await.unwrap();
+	let tools = resolve_tools(&resolver, run).await.unwrap();
 	let read = &tools["file_read"];
 	let input = json!({"file_id":uuid::Uuid::new_v4()});
 	invoke_tool(read.as_ref(), run, input.clone(), "pinned-read")
@@ -2448,7 +2283,7 @@ async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: 
 		authority: providers,
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = tools["file_read"].specification();
 	let search = tools["file_search"].specification();
 	assert_eq!(read.description.contains("scope = null"), drive);
@@ -2646,7 +2481,7 @@ async fn admitted_bindings_compare_the_home_with_the_full_executing_node(
 		authority: Arc::new(CurrentProviders),
 		sessions: None,
 	};
-	assert_eq!(resolver.tools(&run).await.is_ok(), accepted);
+	assert_eq!(resolve_tools(&resolver, &run).await.is_ok(), accepted);
 }
 
 #[tokio::test]
@@ -3099,8 +2934,8 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 #[tokio::test]
 async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	let mut config = agent_config();
-	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
-		Default::default(),
+	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
+		aidash_domain::exposure::ExposurePolicy::Deferred,
 	));
 	let mut catalog = Catalog::new();
 	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
@@ -3113,7 +2948,7 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let read = &tools["memory_read"];
 	let input = admit_tool(&**read, &run, json!({"query":"project"}))
 		.await
@@ -3130,7 +2965,9 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_dispatching() {
 	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
 	let mut config = agent_config();
-	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
+		ExposurePolicy::Deferred,
+	));
 	let mut catalog = Catalog::new();
 	let mut aliased = Binding::tool(catalog.core("memory_read"));
 	aliased.alias = Some("notes_read".into());
@@ -3146,7 +2983,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		authority: live.clone(),
 		sessions: None,
 	};
-	let tools = resolver.tools(&run).await.unwrap();
+	let tools = resolve_tools(&resolver, &run).await.unwrap();
 	let discover = |tools: &crate::ports::execution::Tools| {
 		let specs = tools
 			.iter()
@@ -3175,7 +3012,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
-	let visible = discover(&resolver.tools(&run).await.unwrap());
+	let visible = discover(&resolve_tools(&resolver, &run).await.unwrap());
 	assert!(visible.iter().any(|cap| cap.alias == "memory_amend"));
 	assert!(!visible.iter().any(|cap| matches!(
 		cap.alias.as_str(),

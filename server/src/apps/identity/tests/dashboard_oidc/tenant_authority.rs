@@ -1,6 +1,7 @@
 //! A Tenant decides its own policy, Subject Credentials and Peer Mappings
 //! through its members' Mappings, without a Deployment Administrator (#363).
 use super::*;
+use aidash_server::database::test_root;
 
 /// A Tenant created by alice, who administers it, with bob as a member.
 struct Team {
@@ -1990,11 +1991,17 @@ async fn execution_settings_set_the_lease_recovery_limit(
 		)
 		.await;
 	assert_eq!(status, 409, "{stale}");
-	t.d.federation
-		.registry
-		.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		t.d.federation
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, read) =
 		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
 			.await;
@@ -2054,11 +2061,17 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 				saved["disabled_preinstalled_tools"],
 				json!(["aidash.memory_lookup"])
 			);
-			t.d.federation
-				.registry
-				.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
-				.await
-				.unwrap();
+			aidash_server::database::test_root(async |outside| {
+				t.d.federation
+					.registry
+					.seed(
+						outside,
+						&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap(),
+					)
+					.await
+			})
+			.await
+			.unwrap();
 		}
 		for (path, expected) in [
 			(list, lookup_status),
@@ -2501,7 +2514,10 @@ async fn configurator_context(
 		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
-	let run = f.store.run(&scope, id).await.unwrap();
+	let run =
+		aidash_server::database::test_root(async |outside| f.store.run(outside, &scope, id).await)
+			.await
+			.unwrap();
 	ToolContext {
 		home: Home::new(f.clone(), run.clone()),
 		store: f.store.clone(),
@@ -2557,7 +2573,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -2591,7 +2609,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
 				let mut decided = None;
 				loop {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| f.store.run(outside, &TEST_FIXTURE, run).await).await.unwrap();
 					if (name == "goal_propose" && current.recovery.team_wait)
 						|| current.context.events().any(|event| {
 							matches!(event, ContextEvent::Tool { call, .. } if call.name == name)
@@ -2628,7 +2646,11 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			match finished {
 				Ok(run) => run,
 				Err(_) => {
-					let current = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+					let current = aidash_server::database::test_root(async |outside| {
+						f.store.run(outside, &TEST_FIXTURE, run).await
+					})
+					.await
+					.unwrap();
 					let last = current
 						.context
 						.events()
@@ -2650,14 +2672,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		}
 	};
 	let root: Uuid = serde_json::from_value(thread["task"]["id"].clone()).unwrap();
-	let conductor = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == root)
-		.expect("the Configure Tenant route admits a Conductor");
+	let conductor = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == root)
+	.expect("the Configure Tenant route admits a Conductor");
 	let member = advance_call(conductor.id, "goal_propose")
 		.await
 		.recovery
@@ -2665,14 +2687,14 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.first()
 		.copied()
 		.expect("the Conductor hands the Goal to the Configurator");
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.task_id == member)
-		.expect("the handed-off Configurator Run");
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == member)
+	.expect("the handed-off Configurator Run");
 	assert_eq!(run.agent_id, ID);
 	let (status, review) = t
 		.alice(
@@ -2731,13 +2753,12 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.collect();
 	// The member already holds its team notice as an input; the batch includes
 	// it, or the harness would judge the batch stale and infer again (#1384).
-	let notice = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(0, |input| input.seq);
+	let notice =
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.last()
+			.map_or(0, |input| input.seq);
 	let pending = common::tool_pending(
 		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
 	);
@@ -3640,9 +3661,12 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 }
 
 #[rstest::rstest]
+#[case::default_members(false)]
+#[case::no_groups(true)]
 #[tokio::test]
 async fn configurator_approval_covers_agent_and_tool(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] empty_groups: bool,
 ) {
 	let t = Team::new(runtime).await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
@@ -3671,7 +3695,10 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	}
-	let input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	let mut input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	if empty_groups {
+		input["root_groups"] = json!([]);
+	}
 	let member = configurator_context(&t, &t.bob, &t.bob_context).await;
 	let refused =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -3734,6 +3761,31 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	assert_eq!(repeat["approved"]["bindings"], json!([]));
+	assert_eq!(repeat["ready"], true, "{repeat}");
+	for result in [&approved, &repeat] {
+		if empty_groups {
+			let notice = result["root_group_notice"].as_str().unwrap();
+			assert!(notice.contains("no groups"), "{notice}");
+			assert!(notice.contains("existing"), "{notice}");
+		} else {
+			assert!(result.get("root_group_notice").is_none(), "{result}");
+		}
+	}
+
+	let (status, policy) = t.alice("GET", "", Value::Null).await;
+	assert_eq!(status, 200, "{policy}");
+	let address =
+		t.d.federation
+			.config
+			.deployment
+			.node(aidash_domain::nodes::NodeName::parse(&t.node).unwrap());
+	let subject = aidash_domain::qualified_agent(&address, "review-agent", "1.0.0");
+	let expected = if empty_groups {
+		json!([])
+	} else {
+		json!(["members"])
+	};
+	assert_eq!(policy["bundle"]["subjects"][&subject]["groups"], expected);
 	t.finish().await;
 }
 
@@ -3834,7 +3886,9 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});
-	f.registry.register(&tenant, entry.clone()).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
+		.await
+		.unwrap();
 	let (status, approval) = t
 		.alice(
 			"POST",
@@ -3882,7 +3936,9 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	let context = t.d.context(&t.bob, other).await;
 	let node = t.d.nodes_of(&t.bob, &context, other).await[0]["name"].clone();
 	let other_tenant = aidash_domain::tenancy::TenantName::new(other).unwrap();
-	f.registry.register(&other_tenant, entry).await.unwrap();
+	test_root(async |outside| f.registry.register(outside, &other_tenant, entry).await)
+		.await
+		.unwrap();
 	let (status, approval) =
 		t.d.as_person(
 			&t.bob,
@@ -3912,17 +3968,14 @@ async fn tenant_configurator_thread_pins_role_prompt_when_enabled(
 	// which pins the conducted requester. The Configurator's own Run is created
 	// on handoff and pins `Position::TenantConfigurator`; `role_prompts` covers
 	// that position directly.
-	let run =
-		t.d.federation
-			.store
-			.runs(&scope)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| {
-				run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID
-			})
-			.expect("configurator conductor run");
+	let run = aidash_server::database::test_root(async |outside| {
+		t.d.federation.store.runs(outside, &scope).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.thread_id == thread_id && run.agent_id == aidash_domain::tool::conductor::ID)
+	.expect("configurator conductor run");
 	assert_eq!(
 		run.context.role_prompt,
 		Some(Pinned::new(
@@ -3966,7 +4019,11 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 
 	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
 	let worker_url = common::with_login(&t.d.url, "aidash_worker");
-	let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+	let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	assert_eq!(
 		sqlx::query_scalar::<_, String>("SELECT current_user::text")
 			.fetch_one(&worker_pool)
@@ -4024,6 +4081,16 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 	let overview = invoke("tenant_overview", json!({}), "overview-initial")
 		.await
 		.unwrap();
+	let help = overview["configurator"]["agent_groups"].as_str().unwrap();
+	for term in [
+		"root_groups",
+		"catalog_approve",
+		"members",
+		"assignable",
+		"no groups",
+	] {
+		assert!(help.contains(term), "Missing {term} in {help}");
+	}
 	for section in [
 		"nodes",
 		"members",
@@ -4238,7 +4305,11 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 
 	let build_worker = async |base_url: &str, base_f: &Federation| {
 		let worker_url = common::with_login(base_url, "aidash_worker");
-		let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+		let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 		assert_eq!(
 			sqlx::query_scalar::<_, String>("SELECT current_user::text")
 				.fetch_one(&worker_pool)

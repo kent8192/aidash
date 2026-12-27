@@ -88,12 +88,15 @@ async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_wo
 		"The Thread has ended and the draft could not be written."
 	);
 	assert_eq!(snapshot().await, before);
-	let after = scenario
-		.runtime
-		.store
-		.run(&TEST_FIXTURE, ended.id)
-		.await
-		.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.run(outside, &TEST_FIXTURE, ended.id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(after.phase(), RunPhase::Completed);
 }
 
@@ -138,11 +141,11 @@ async fn request(scenario: &Scenario, name: &str) -> (u16, Value) {
 }
 
 async fn run_tool(scenario: &Scenario, texts: Value) -> Value {
-	scenario
-		.responses
-		.lock()
-		.unwrap()
-		.push_back(call("playbook_draft", texts));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call("capability_load", json!({"alias": "playbook_draft"})));
+		responses.push_back(call("playbook_draft", texts));
+	}
 	let run = scenario
 		.advance_until(|run| root_tool_result(run, "playbook_draft").is_some())
 		.await;
@@ -180,12 +183,15 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
 	assert_eq!(result["version"], "1.0.0");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let entry = scenario
-		.runtime
-		.registry
-		.get(&tenant, id, "1.0.0")
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.registry
+			.get(outside, &tenant, id, "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(entry.name["en"], "First draft name");
 	assert_eq!(entry.kind, "playbook");
 	let tasks = entry.config["tasks"].as_array().unwrap();
@@ -353,11 +359,11 @@ async fn a_name_copied_after_admission_releases_the_draft_for_a_corrected_save(
 	assert!(result.get("id").is_none());
 	let (status, pending) = request(&scenario, "General report review").await;
 	assert_eq!(status, 202, "{pending}");
-	scenario
-		.responses
-		.lock()
-		.unwrap()
-		.push_back(call("playbook_draft", draft_text("Check a report.")));
+	{
+		let mut responses = scenario.responses.lock().unwrap();
+		responses.push_back(call("capability_load", json!({"alias": "playbook_draft"})));
+		responses.push_back(call("playbook_draft", draft_text("Check a report.")));
+	}
 	let run = scenario
 		.advance_until(|run| {
 			root_tool_result(run, "playbook_draft").is_some_and(|out| out["id"].is_string())

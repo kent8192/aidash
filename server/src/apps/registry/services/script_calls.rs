@@ -599,6 +599,7 @@ pub(crate) async fn visible_invocations(
 /// Waits until a call has ended, or `limit` has passed, and returns it as it is
 /// then. No transaction is open while it waits.
 pub(crate) async fn wait(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
@@ -610,7 +611,7 @@ pub(crate) async fn wait(
 		let record = f
 			.store
 			.pool
-			.scoped(&scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				script_tools::get_invocation(&mut **tx, tenant, id).await
 			})
 			.await?

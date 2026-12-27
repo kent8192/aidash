@@ -85,7 +85,8 @@
     const request = event.detail;
     // A form shows no Records, and a refresh would clear what is typed in it.
     if (
-      request.triggeringEvent?.type.startsWith("sse:") &&
+      (request.triggeringEvent?.type.startsWith("sse:") ||
+        request.triggeringEvent?.type.startsWith("aidash:")) &&
       document.querySelector('[data-view="form"]')
     ) {
       event.preventDefault();

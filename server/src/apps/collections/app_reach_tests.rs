@@ -437,11 +437,15 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 
 	// Requests the boundary let in while A was approved, which have not read or
 	// written yet when the approval of A goes.
-	let admitted = reach::current_scope(
-		&env.federation.store,
-		&alice.identity,
-		claims(&everywhere, "alice").into_scope(),
-	)
+	let admitted = crate::database::provider_io::test_root(async |outside| {
+		reach::current_scope(
+			outside,
+			&env.federation.store,
+			&alice.identity,
+			claims(&everywhere, "alice").into_scope(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(admitted.require_node(&NodeName::parse(&a).unwrap()).is_ok());
@@ -612,19 +616,35 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	assert_eq!(settings, view["settings"]);
 	// Taking the Placement away waits for a request it already let through.
 	let scope = claims(&shown, "carol").into_scope();
-	let admitted = reach::current_scope(&env.federation.store, &carol.identity, scope)
-		.await
-		.unwrap();
-	let working = service::open_app_access(&env.federation.store, &carol.identity, &admitted)
-		.await
-		.unwrap();
+	let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+	let holder_store = env.federation.store.clone();
+	let holder_id = carol.identity.clone();
+	let holder = tokio::spawn(async move {
+		crate::database::provider_io::test_root(async |outside| {
+			let admitted = reach::current_scope(outside, &holder_store, &holder_id, scope)
+				.await
+				.unwrap();
+			let working = crate::database::native::Open::with(outside, async |opening| {
+				service::open_app_access(&opening, &holder_store, &holder_id, &admitted).await
+			})
+			.await
+			.unwrap();
+			let _ = ready_tx.send(());
+			let _ = release_rx.await;
+			working.finish(Ok(())).await.unwrap();
+		})
+		.await;
+	});
+	ready_rx.await.unwrap();
 	let path = format!("/api/app-placements/{id}");
 	let removal = call(&env, &alice, Method::DELETE, &path, Value::Null);
 	let mut removal = std::pin::pin!(removal);
 	tokio::time::timeout(Duration::from_secs(1), &mut removal)
 		.await
 		.expect_err("the Placement went while a request was using it");
-	working.finish(Ok(())).await.unwrap();
+	let _ = release_tx.send(());
+	holder.await.unwrap();
 	let (status, body) = removal.await;
 	assert!((200..300).contains(&status), "{status} {body}");
 	records(&env, &shown, "carol", &b).await.unwrap_err();

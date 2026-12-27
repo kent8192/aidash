@@ -9,6 +9,7 @@ use crate::apps::execution::{
 	test_database::{DatabaseFuture, database},
 };
 use crate::apps::tenant_apps::events_sse::Position;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::preview::{AppEventStream, AppNotice};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::AidashDataKind;

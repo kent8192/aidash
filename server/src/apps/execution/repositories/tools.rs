@@ -17,36 +17,55 @@ mod configurator;
 pub mod script;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 impl Operations {
+	/// The person at the root of the Run's chain.
+	async fn owner(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<aidash_application::plan_connections::Owner>> {
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				crate::apps::identity::repositories::oauth_connections::owner_of_run(
+					outside, &ctx.store, &ctx.run,
+				)
+				.await
+			})
+		})
+		.await?
+		.map_err(Into::into)
+	}
+	/// Run work of a tool [beside the step](super::agent::beside_step), which can
+	/// hold its authority lease while the tool runs. A tool that gives the lease
+	/// up itself works on the step's token instead.
+	async fn beside<T: Send + 'static>(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		work: impl for<'a> FnOnce(
+			crate::tool::ToolContext,
+			&'a mut aidash_application::OutsideTx,
+		) -> futures_util::future::BoxFuture<'a, T>
+		+ Send
+		+ 'static,
+	) -> Result<T> {
+		let ctx = self.0.clone();
+		super::agent::output_beside_step(move |outside| work(ctx, outside)).await
+	}
 	/// Run `work`, which begins transactions of its own, without the step's lease.
 	async fn without_lease<T, E: From<crate::Error>>(
 		&self,
-		work: futures_util::future::BoxFuture<'_, std::result::Result<T, E>>,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl AsyncFnOnce(&mut aidash_application::OutsideTx) -> std::result::Result<T, E>,
 	) -> std::result::Result<T, E> {
 		match self.0.home.tool_authority() {
-			Some(authority) => {
-				authority
-					.with_lease_released(&self.0.store, &self.0.run, work)
-					.await
-			}
-			None => work.await,
+			Some(authority) => authority.outside_transaction(outside, work).await?,
+			None => work(outside).await,
 		}
 	}
 }
-/// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
-/// keeps its reason, which the receipt says.
-pub(crate) fn kept_step_error(error: crate::Error) -> aidash_application::Error {
+/// Only a conflict is an input refusal here. The harness needs the typed authority reason
+/// and distinguishes missing resources from invalid input (ADR 0258).
+pub(crate) fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::ForbiddenBecause(reason) => {
-			aidash_application::Error::ForbiddenBecause(reason)
-		}
-		other => operation_error(other),
-	}
-}
-fn operation_error(error: crate::Error) -> aidash_application::Error {
-	match error {
-		crate::Error::NotFound(_)
-		| crate::Error::Conflict(_)
-		| crate::Error::ForbiddenBecause(_) => aidash_application::Error::Invalid(error.to_string()),
+		crate::Error::Conflict(_) => aidash_application::Error::Invalid(error.to_string()),
 		other => other.into(),
 	}
 }
@@ -132,71 +151,84 @@ impl ToolOperations for Operations {
 		range: Option<(u64, u64)>,
 		key: &str,
 	) -> Result<Value> {
-		self.without_lease(Box::pin(super::journal_query::execute(
-			&self.0.store,
-			outside,
-			&self.0.run,
-			&self.0.scope,
-			code,
-			target_run,
-			range,
-			key,
-		)))
+		self.without_lease(outside, async |outside| {
+			super::journal_query::execute(
+				&self.0.store,
+				outside,
+				&self.0.run,
+				&self.0.scope,
+				code,
+				target_run,
+				range,
+				key,
+			)
+			.await
+		})
 		.await
 	}
 	async fn journal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		target_run: Option<Uuid>,
 		range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
-		use aidash_application::ports::journal_export::JournalSource;
-		self.0
-			.store
-			.export(
-				&self.0.scope,
-				self.0.run.id,
-				target_run.unwrap_or(self.0.run.id),
-				range,
-			)
-			.await
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				use aidash_application::ports::journal_export::JournalSource;
+				let run = ctx.run.id;
+				ctx.store
+					.export(outside, &ctx.scope, run, target_run.unwrap_or(run), range)
+					.await
+			})
+		})
+		.await?
 	}
 	async fn subnode_command(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		command: &aidash_application::subnodes::Command,
 	) -> Result<Value> {
 		self.0
 			.home
-			.subnode_command(key, command)
+			.subnode_command(outside, key, command)
 			.await
 			.map_err(Into::into)
 	}
 	async fn subnode_create(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
 		self.0
 			.home
-			.subnode_create(key, input)
+			.subnode_create(outside, key, input)
 			.await
 			.map_err(Into::into)
 	}
 	async fn connection_call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		if self.0.home.local() {
 			return Ok(None);
 		}
+		let call = serde_json::to_value(call)?;
 		let value: Value = self
-			.0
-			.home
-			.command(
-				aidash_domain::identity::commands::connections::CALL,
-				serde_json::to_value(call)?,
-			)
-			.await?;
+			.beside(outside, move |ctx, outside| {
+				Box::pin(async move {
+					ctx.home
+						.command(
+							outside,
+							aidash_domain::identity::commands::connections::CALL,
+							call,
+						)
+						.await
+				})
+			})
+			.await??;
 		aidash_application::tools::connection_outcome(value, false)
 	}
 	fn allows_anonymous_preinstalled_calls(&self) -> bool {
@@ -208,14 +240,15 @@ impl ToolOperations for Operations {
 		outside: &mut aidash_application::OutsideTx,
 		trigger: Uuid,
 	) -> Result<Value> {
-		self.without_lease(Box::pin(
+		self.without_lease(outside, async |outside| {
 			crate::apps::workspaces::services::duty_events::book(
 				outside,
 				&self.0.store,
 				&self.0.run,
 				trigger,
-			),
-		))
+			)
+			.await
+		})
 		.await
 		.map_err(Into::into)
 	}
@@ -229,13 +262,15 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		use crate::apps::workspaces::services::{duties, duty_events};
 		let (f, run) = (&self.0.home.federation, &self.0.run);
-		self.without_lease(match operation {
-			// An event leaves for another Node's Duty (#1013); it needs the
-			// Federation transport, not a Duty of this Node.
-			"duty_notify" => Box::pin(duty_events::notify(outside, f, run, input)),
-			"event_emit" => Box::pin(duty_events::emit(outside, f, run, key, input)),
-			"event_cancel" => Box::pin(duty_events::cancel(outside, f, run, input)),
-			_ => Box::pin(duties::agent_tool(outside, f, run, key, operation, input)),
+		self.without_lease(outside, async |outside| {
+			match operation {
+				// An event leaves for another Node's Duty (#1013); it needs the
+				// Federation transport, not a Duty of this Node.
+				"duty_notify" => duty_events::notify(outside, f, run, input).await,
+				"event_emit" => duty_events::emit(outside, f, run, key, input).await,
+				"event_cancel" => duty_events::cancel(outside, f, run, input).await,
+				_ => duties::agent_tool(outside, f, run, key, operation, input).await,
+			}
 		})
 		.await
 		.map_err(Into::into)
@@ -252,17 +287,29 @@ impl ToolOperations for Operations {
 		if !home.local() {
 			match op {
 				"queue_delivery_read" => {
-					return home
-						.forward_queue_delivery_read(serde_json::from_value(
-							input["delivery_ref"].clone(),
-						)?)
-						.await
+					let delivery = serde_json::from_value(input["delivery_ref"].clone())?;
+					return self
+						.beside(outside, move |ctx, outside| {
+							Box::pin(async move {
+								ctx.home
+									.forward_queue_delivery_read(outside, delivery)
+									.await
+							})
+						})
+						.await?
 						.map_err(operation_error);
 				}
 				"queue_delivery_decide" => {
-					return home
-						.forward_queue_delivery_decide(key, &input)
-						.await
+					let key = key.to_owned();
+					return self
+						.beside(outside, move |ctx, outside| {
+							Box::pin(async move {
+								ctx.home
+									.forward_queue_delivery_decide(outside, &key, &input)
+									.await
+							})
+						})
+						.await?
 						.map_err(operation_error);
 				}
 				_ => {}
@@ -278,23 +325,41 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn conducted(&self, op: &str, input: Value, key: &str) -> Result<CallRecord> {
+	async fn conducted(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<CallRecord> {
 		let home = &self.0.home;
 		let Some(authority) = home.authority.as_ref().or(home.receiver.as_ref()) else {
 			return Ok(CallRecord::Unknown);
 		};
 		authority
-			.call_record(&self.0.run, op, &input, key)
+			.call_record(outside, &self.0.run, op, &input, key)
 			.await
 			.map_err(operation_error)
 	}
-	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
+	async fn configure(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
 			.await
 			.map_err(operation_error)
 	}
-	async fn node(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+	async fn node(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		crate::apps::identity::services::nodes::agent_tool(
+			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,
@@ -304,15 +369,28 @@ impl ToolOperations for Operations {
 		.await
 		.map_err(operation_error)
 	}
-	async fn collection(&self, key: &str, name: &str, input: Value) -> Result<Value> {
-		crate::apps::collections::tools::execute(
-			&self.0.home.federation,
-			&self.0.run,
-			key,
-			name,
-			input,
-		)
-		.await
+	async fn collection(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		name: &str,
+		input: Value,
+	) -> Result<Value> {
+		let (key, name) = (key.to_owned(), name.to_owned());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				crate::apps::collections::tools::execute(
+					outside,
+					&ctx.home.federation,
+					&ctx.run,
+					&key,
+					&name,
+					input,
+				)
+				.await
+			})
+		})
+		.await?
 	}
 	async fn script_tool(
 		&self,
@@ -366,28 +444,23 @@ impl ToolOperations for Operations {
 		}
 	}
 
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, outside: &mut aidash_application::OutsideTx) -> Result<bool> {
 		// A Run executing for another Home has no authority here to look the chain root up;
 		// the Home holds it and refuses a root that is not a person (ADR 0139).
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			return Ok(true);
 		}
-		Ok(
-			crate::apps::identity::repositories::oauth_connections::owner_of_run(
-				&self.0.store,
-				&self.0.run,
-			)
-			.await?
-			.is_some(),
-		)
+		Ok(self.owner(outside).await?.is_some())
 	}
 	async fn connection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		resource: &str,
 		call: aidash_application::tenant_secrets::SecretCall,
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		super::mcp_connections::connection(
+			outside,
 			&self.0.store,
 			&self.0.run,
 			&self.0.scope,
@@ -430,21 +503,39 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		input: &Search,
 		target: Option<&aidash_domain::nodes::NodeAddress>,
 	) -> Result<Value> {
 		// A model chooses an Agent by its card; the whole definition stays with people.
-		Ok(json!(self.0.home.discover_cards_on(input, target).await?))
+		let (input, target) = (input.clone(), target.cloned());
+		let cards = self
+			.beside(outside, move |ctx, outside| {
+				Box::pin(async move {
+					ctx.home
+						.discover_cards_on(outside, &input, target.as_ref())
+						.await
+				})
+			})
+			.await??;
+		Ok(json!(cards))
 	}
-	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
-		self.0
-			.home
-			.create_task(key, input)
-			.await
-			.map_err(Into::into)
+	async fn create_task(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		input: &NewTask,
+	) -> Result<Task> {
+		let (key, input) = (key.to_owned(), input.clone());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move { ctx.home.create_task(outside, &key, &input).await })
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn assign(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		policy: &str,
 		reason: &str,
@@ -459,24 +550,40 @@ impl ToolOperations for Operations {
 					"a Run executing for another Home cannot draft a generated agent".into(),
 				));
 			}
+			let (policy, reason) = (policy.to_owned(), reason.to_owned());
 			return self
-				.0
-				.home
-				.forward_assign(id, policy, reason)
-				.await
+				.beside(outside, move |ctx, outside| {
+					Box::pin(
+						async move { ctx.home.forward_assign(outside, id, &policy, &reason).await },
+					)
+				})
+				.await?
 				.map_err(Into::into);
 		}
-		Ok(json!(self.0.home.assign(id, policy, reason, draft).await?))
+		Ok(json!(
+			self.0
+				.home
+				.assign(outside, id, policy, reason, draft)
+				.await?
+		))
 	}
-	async fn set_child_goal(&self, key: &str, task: Uuid, goal: &str) -> Result<()> {
-		self.0
-			.home
-			.set_child_goal(key, task, goal)
-			.await
-			.map_err(Into::into)
+	async fn set_child_goal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		task: Uuid,
+		goal: &str,
+	) -> Result<()> {
+		let (key, goal) = (key.to_owned(), goal.to_owned());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move { ctx.home.set_child_goal(outside, &key, task, &goal).await })
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn authorize_delegation(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		call: &aidash_domain::provider::ToolCall,
 		contract: &aidash_domain::tool::ToolContract,
 	) -> Result<()> {
@@ -486,23 +593,39 @@ impl ToolOperations for Operations {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?
-			.authorize_delegation(&self.0.run, call, contract)
+			.authorize_delegation(outside, &self.0.run, call, contract)
 			.await
 	}
 	async fn delegate_with_key(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
 		selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value> {
-		Ok(json!(
-			self.0
-				.home
-				.delegate_selected(key, id, node, agent, selection)
-				.await?
-		))
+		if self.0.home.local() {
+			// A local delegation gives the step's lease up itself.
+			return Ok(json!(
+				self.0
+					.home
+					.delegate_selected(outside, key, id, node, agent, selection)
+					.await?
+			));
+		}
+		let (key, node) = (key.to_owned(), node.to_owned());
+		let (agent, selection) = (agent.clone(), selection.cloned());
+		let delegated = self
+			.beside(outside, move |ctx, outside| {
+				Box::pin(async move {
+					ctx.home
+						.delegate_selected(outside, &key, id, &node, &agent, selection.as_ref())
+						.await
+				})
+			})
+			.await??;
+		Ok(json!(delegated))
 	}
 	async fn deliverable_note(
 		&self,
@@ -511,21 +634,43 @@ impl ToolOperations for Operations {
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let (store, run) = (&self.0.store, &self.0.run);
-		if self.0.home.tool_authority().is_none() {
-			let scope = self.0.home.tenancy().await?;
+		if !self.0.home.local() {
+			let receiver = self.0.home.receiver.as_ref().ok_or(
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				),
+			)?;
+			return receiver
+				.note_receiver_version(outside, store, run, key, input)
+				.await
+				.map_err(Into::into);
+		}
+		if self.0.home.authority.is_none() {
+			let scope = self.0.home.tenancy(outside).await?;
 			return store
 				.record_outside_version(outside, &scope, run, key, input)
 				.await
 				.map_err(Into::into);
 		}
-		self.without_lease(Box::pin(
-			crate::authorization::execution::note_outside_version(outside, store, run, key, input),
-		))
+		self.without_lease(outside, async |outside| {
+			crate::authorization::execution::note_outside_version(outside, store, run, key, input)
+				.await
+		})
 		.await
 		.map_err(Into::into)
 	}
-	async fn message(&self, key: &str, content: &str) -> Result<()> {
-		self.0.home.message(key, content).await.map_err(Into::into)
+	async fn message(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		content: &str,
+	) -> Result<()> {
+		let (key, content) = (key.to_owned(), content.to_owned());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move { ctx.home.message(outside, &key, &content).await })
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn message_with_files(
 		&self,
@@ -536,7 +681,7 @@ impl ToolOperations for Operations {
 		descriptions: &std::collections::BTreeMap<String, String>,
 	) -> Result<Option<u64>> {
 		if files.is_empty() {
-			return self.message(key, content).await.map(|()| None);
+			return self.message(outside, key, content).await.map(|()| None);
 		}
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The Home takes the bytes as Thread Attachments of the message it posts for the
@@ -586,7 +731,12 @@ impl ToolOperations for Operations {
 			.map(|()| None)
 			.map_err(operation_error)
 	}
-	async fn attachment(&self, id: &str, model_input: bool) -> Result<Value> {
+	async fn attachment(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: &str,
+		model_input: bool,
+	) -> Result<Value> {
 		use aidash_application::execution::media::{describes_instead, thread_attachment_wav};
 		let model = if model_input {
 			let model = run_model(&self.0.run)?;
@@ -600,9 +750,19 @@ impl ToolOperations for Operations {
 		} else {
 			None
 		};
-		let record = self.0.home.read_tool_record("attachment", id).await?;
-		let metadata = record["attachment"].clone();
+		let attachment = id.to_owned();
+		let (record, delivered) = self
+			.beside(outside, move |ctx, outside| {
+				Box::pin(async move { ctx.home.read_tool_attachment(outside, &attachment).await })
+			})
+			.await??;
+		let mut metadata = record["attachment"].clone();
 		if !model_input {
+			// A confirmed Task result can refer to the original message,
+			// which carries no recipient-specific file notice (ADR 0191).
+			if delivered {
+				metadata["sha256"] = record["sha256"].clone();
+			}
 			return Ok(json!({"status":"completed", "metadata":metadata}));
 		}
 		let media_type =
@@ -624,7 +784,14 @@ impl ToolOperations for Operations {
 					.ok_or(aidash_application::Error::Internal(
 						"the attachment record has no message id".into(),
 					))?;
-			let message = self.0.home.read_record("message", message_id).await?;
+			let message_id = message_id.to_owned();
+			let message = self
+				.beside(outside, move |ctx, outside| {
+					Box::pin(
+						async move { ctx.home.read_record(outside, "message", &message_id).await },
+					)
+				})
+				.await??;
 			let message_text: String = message["content"]
 				.as_str()
 				.unwrap_or_default()
@@ -662,30 +829,38 @@ impl ToolOperations for Operations {
 		authority
 			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
-			.map_err(|error| match error {
-				crate::Error::ForbiddenBecause(_) => error.into(),
-				other => operation_error(other),
-			})
+			.map_err(operation_error)
 	}
-	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
-		self.0
-			.home
-			.observation(offset, limit)
-			.await
-			.map_err(Into::into)
+	async fn observation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		offset: usize,
+		limit: usize,
+	) -> Result<Value> {
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move { ctx.home.observation(outside, offset, limit).await })
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn read_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		kind: &str,
 		id: &str,
 		offset: usize,
 		maximum: usize,
 	) -> Result<Value> {
-		self.0
-			.home
-			.read_record_chunk(kind, id, offset, maximum)
-			.await
-			.map_err(Into::into)
+		let (kind, id) = (kind.to_owned(), id.to_owned());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				ctx.home
+					.read_record_chunk(outside, &kind, &id, offset, maximum)
+					.await
+			})
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn thread_search(
 		&self,
@@ -694,37 +869,40 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		let ctx = &self.0;
 		let local;
-		let (authority, run) =
-			if ctx.run.is_local(ctx.store.deployment.as_str()) {
-				(
-					ctx.home.authority.as_ref().ok_or(
-						aidash_application::Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::LocalRunOnly,
-						),
-					)?,
-					&ctx.run,
-				)
-			} else if ctx.run.agent_id == aidash_domain::tool::conductor::ID {
-				let authority = ctx.home.receiver.as_ref().ok_or(
-					aidash_application::Error::ForbiddenBecause(
+		let (authority, run) = if ctx.run.is_local(ctx.store.deployment.as_str()) {
+			(
+				ctx.home
+					.authority
+					.as_ref()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					))?,
+				&ctx.run,
+			)
+		} else if ctx.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority =
+				ctx.home
+					.receiver
+					.as_ref()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
 						aidash_domain::ForbiddenReason::NotGranted,
-					),
-				)?;
-				let root = authority.receiving_card(ctx.run.id).await?;
-				local = {
-					let mut copy = ctx.run.clone();
-					copy.task_id = root.id;
-					copy.thread_id = root.thread_id;
-					copy
-				};
-				(authority, &local)
-			} else {
-				return ctx
-					.home
-					.forward_thread_search(input)
-					.await
-					.map_err(Into::into);
+					))?;
+			let root = authority.receiving_card(outside, ctx.run.id).await?;
+			local = {
+				let mut copy = ctx.run.clone();
+				copy.task_id = root.id;
+				copy.thread_id = root.thread_id;
+				copy
 			};
+			(authority, &local)
+		} else {
+			return self
+				.beside(outside, move |ctx, outside| {
+					Box::pin(async move { ctx.home.forward_thread_search(outside, input).await })
+				})
+				.await?
+				.map_err(Into::into);
+		};
 		authority
 			.thread_search(outside, &ctx.store, run, input)
 			.await
@@ -733,6 +911,7 @@ impl ToolOperations for Operations {
 
 	async fn read_subnode_record_chunk(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 		kind: &str,
 		id: &str,
@@ -741,58 +920,71 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.0
 			.home
-			.read_subnode_record_chunk(thread, kind, id, offset, maximum)
+			.read_subnode_record_chunk(outside, thread, kind, id, offset, maximum)
 			.await
 			.map_err(Into::into)
 	}
 	async fn memory_amend(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		let ctx = &self.0;
-		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return ctx
-				.home
-				.forward_memory_amend(key, edit)
-				.await
-				.map_err(operation_error);
-		}
-		ctx.home
-			.authority
-			.as_ref()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::LocalRunOnly,
-			))?
-			.memory_amend(&ctx.store, &ctx.run, edit)
-			.await
-			.map_err(operation_error)
+		let (key, edit) = (key.to_owned(), edit.clone());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+					return ctx
+						.home
+						.forward_memory_amend(outside, &key, &edit)
+						.await
+						.map_err(operation_error);
+				}
+				ctx.home
+					.authority
+					.as_ref()
+					.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::LocalRunOnly,
+					))?
+					.memory_amend(outside, &ctx.store, &ctx.run, &edit)
+					.await
+					.map_err(operation_error)
+			})
+		})
+		.await?
 	}
 	async fn memory_lookup(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: aidash_domain::memory::lookup::Lookup,
 		ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
 		use aidash_domain::memory::lookup::Lookup;
-		let ctx = &self.0;
-		if !ctx.home.local() {
-			let (op, input) = match request {
-				Lookup::List(p) => ("memory_list", json!(p)),
-				Lookup::Grep(p) => ("memory_grep", json!(p)),
-				Lookup::Read(p) => ("memory_read", json!(p)),
-			};
-			return ctx
-				.home
-				.command(op, json!({"run_id":ctx.run.id,"input":input}))
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move {
+				if !ctx.home.local() {
+					let (op, input) = match request {
+						Lookup::List(p) => ("memory_list", json!(p)),
+						Lookup::Grep(p) => ("memory_grep", json!(p)),
+						Lookup::Read(p) => ("memory_read", json!(p)),
+					};
+					return ctx
+						.home
+						.command(outside, op, json!({"run_id":ctx.run.id,"input":input}))
+						.await;
+				}
+				crate::apps::knowledge::services::memory_lookup::local(
+					outside, &ctx.store, &ctx.run, request, ere,
+				)
 				.await
-				.map_err(Into::into);
-		}
-		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
-			.await
-			.map_err(Into::into)
+			})
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn ask_participant(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		participant: &str,
 		kind: &str,
 		prompt: &str,
@@ -805,6 +997,7 @@ impl ToolOperations for Operations {
 				aidash_domain::ForbiddenReason::LocalRunOnly,
 			))?
 			.ask_participant(
+				outside,
 				&home.federation,
 				&self.0.run,
 				participant,
@@ -815,35 +1008,53 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(operation_error)
 	}
-	async fn ask_lost_call(&self, call: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn ask_lost_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		call: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		let home = &self.0.home;
 		home.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::CapabilityUnapproved,
 			))?
-			.ask_lost_call(&home.federation, &self.0.run, call, prompt, key)
+			.ask_lost_call(outside, &home.federation, &self.0.run, call, prompt, key)
 			.await
 			.map_err(operation_error)
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+	async fn human_request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person
 		// under the `connection_request` tool, not under `human_request`.
 		if kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
 			&& !self.0.run.is_local(self.0.store.deployment.as_str())
 		{
+			let (prompt, key) = (prompt.to_owned(), key.to_owned());
 			return self
-				.0
-				.home
-				.forward_connection_request(prompt, key)
-				.await
+				.beside(outside, move |ctx, outside| {
+					Box::pin(async move {
+						ctx.home
+							.forward_connection_request(outside, &prompt, &key)
+							.await
+					})
+				})
+				.await?
 				.map_err(Into::into);
 		}
-		self.0
-			.home
-			.human_request(kind, prompt, key)
-			.await
-			.map_err(Into::into)
+		let (kind, prompt, key) = (kind.to_owned(), prompt.to_owned(), key.to_owned());
+		self.beside(outside, move |ctx, outside| {
+			Box::pin(async move { ctx.home.human_request(outside, &kind, &prompt, &key).await })
+		})
+		.await?
+		.map_err(Into::into)
 	}
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		super::bindings::Providers {
@@ -855,6 +1066,7 @@ impl ToolOperations for Operations {
 	}
 	async fn filter_exposure_specifications(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		specs: &mut BTreeMap<String, ToolSpec>,
 	) -> Result<()> {
 		let authority =
@@ -865,57 +1077,96 @@ impl ToolOperations for Operations {
 					aidash_domain::ForbiddenReason::NotGranted,
 				))?;
 		authority
-			.filter_exposure_specifications(&self.0.run, specs)
+			.filter_exposure_specifications(outside, &self.0.run, specs)
 			.await
 			.map_err(Into::into)
 	}
-	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
+	async fn intrinsic_subnode_specifications(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<BTreeMap<String, ToolSpec>> {
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
 			home: self.0.home.clone(),
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
-		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
-			return Ok(specifications);
-		}
-		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
-		let handed =
-			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
-				.await?;
-		if handed.is_some()
-			|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
-		{
-			for name in aidash_application::registry::system::journal_tools(
-				self.0.store.capabilities.0.runner.is_some(),
-			) {
-				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
-				specifications.insert(
-					(*name).to_owned(),
-					providers.intrinsic_tool(name, note)?.specification(),
-				);
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
+			let handed = self
+				.beside(outside, move |ctx, outside| {
+					Box::pin(async move {
+						super::context_journal::handed_to_run(
+							outside, &ctx.store, &ctx.scope, &ctx.run,
+						)
+						.await
+					})
+				})
+				.await??;
+			if handed.is_some()
+				|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
+			{
+				for name in aidash_application::registry::system::journal_tools(
+					self.0.store.capabilities.0.runner.is_some(),
+				) {
+					let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+					specifications.insert(
+						(*name).to_owned(),
+						providers.intrinsic_tool(name, note)?.specification(),
+					);
+				}
+			}
+			if let Some(authority) = &self.0.home.authority
+				&& let Some(coordination) =
+					authority.subnode_coordination(outside, &self.0.run).await?
+			{
+				for name in &coordination.tools {
+					specifications.insert(
+						(*name).to_owned(),
+						providers
+							.coordination_tool(&self.0.run, name, coordination.tool_shape)?
+							.specification(),
+					);
+				}
 			}
 		}
-		let Some(authority) = &self.0.home.authority else {
-			return Ok(specifications);
-		};
-		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
-			return Ok(specifications);
-		};
-		for name in &coordination {
+		// Remote delivery tools apply to every eligible receiving Run, including
+		// remote Conductors, matching live dispatch injection in `agent.rs` (ADR 0272).
+		for name in providers
+			.remote_delivery_tools(outside, &self.0.run)
+			.await?
+		{
+			if self
+				.0
+				.run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.is_some_and(|snapshot| {
+					snapshot.bindings.iter().any(|binding| {
+						binding.excluded_reason.is_none() && binding.alias.as_deref() == Some(*name)
+					})
+				}) {
+				return Err(aidash_application::Error::Conflict(format!(
+					"Delivery tool alias is already bound: {name}"
+				)));
+			}
 			specifications.insert(
 				(*name).to_owned(),
 				providers
-					.coordination_tool(&self.0.run, name)?
+					.coordination_tool(&self.0.run, name, None)?
 					.specification(),
 			);
 		}
 		Ok(specifications)
 	}
-	async fn direct_skills(&self) -> Result<Vec<DirectSkill>> {
+	async fn direct_skills(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<DirectSkill>> {
 		match self.0.home.tool_authority() {
 			Some(authority) => authority
-				.direct_skills(&self.0.store, &self.0.run)
+				.direct_skills(outside, &self.0.store, &self.0.run)
 				.await
 				.map_err(Into::into),
 			None => Ok(vec![]),
@@ -923,6 +1174,7 @@ impl ToolOperations for Operations {
 	}
 	async fn direct_skill_file(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		skill_id: Uuid,
 		digest: &str,
 		path: &str,
@@ -931,7 +1183,7 @@ impl ToolOperations for Operations {
 			.home
 			.tool_authority()
 			.ok_or_else(|| aidash_application::Error::NotFound("skill unavailable".into()))?
-			.direct_skill_file(&self.0.store, &self.0.run, skill_id, digest, path)
+			.direct_skill_file(outside, &self.0.store, &self.0.run, skill_id, digest, path)
 			.await
 			.map_err(Into::into)
 	}
@@ -942,12 +1194,14 @@ impl ToolOperations for Operations {
 	}
 	async fn tenant_secret(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		call: aidash_application::tenant_secrets::SecretCall,
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		self.tenant_secret_for(
+			outside,
 			name,
 			endpoint,
 			aidash_domain::tool::SecretOwner::Any,
@@ -958,6 +1212,7 @@ impl ToolOperations for Operations {
 	}
 	async fn tenant_secret_for(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -965,6 +1220,7 @@ impl ToolOperations for Operations {
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
 		let secret = run_secret(
+			outside,
 			&self.0.store,
 			&self.0.run,
 			&self.0.scope,
@@ -988,6 +1244,7 @@ impl ToolOperations for Operations {
 	}
 	async fn preinstalled_secret(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -1002,11 +1259,7 @@ impl ToolOperations for Operations {
 		let Some(service) = &self.0.store.tenant_secrets else {
 			return Ok(None);
 		};
-		let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
-			&self.0.store,
-			&self.0.run,
-		)
-		.await?;
+		let person = self.owner(outside).await?;
 		if person
 			.as_ref()
 			.is_some_and(|person| person.tenant != tenant.as_str())
@@ -1043,6 +1296,7 @@ impl ToolOperations for Operations {
 /// over the shared Tenant Secret, and `SecretOwner::Personal` refuses the shared one. Registry tools
 /// and the remote servers of Agent Plugins resolve through this one path.
 pub(crate) async fn run_secret(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &aidash_domain::Run,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -1065,7 +1319,8 @@ pub(crate) async fn run_secret(
 		return Err(unavailable());
 	};
 	let person =
-		crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run).await?;
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
+			.await?;
 	if person
 		.as_ref()
 		.is_some_and(|person| person.tenant != tenant.as_str())
@@ -1084,4 +1339,85 @@ pub(crate) async fn run_secret(
 			call,
 		)
 		.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::operation_error;
+	use aidash_application::{Error, tools::after_kept_step};
+	use aidash_domain::{ForbiddenReason, agent_result::PART_COMMITTED, coordination::Refusal};
+	use reinhardt::StatusCode;
+
+	fn assert_http_refusal(error: Error, status: StatusCode, message: &str) {
+		let response = crate::Error::from(error).http_response();
+		assert_eq!(response.status, status);
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body, serde_json::json!({"error": message}));
+	}
+
+	#[rstest::rstest]
+	fn a_native_conflict_is_still_an_input_refusal() {
+		let conflict = crate::Error::Conflict("stale revision".into());
+		let message = conflict.to_string();
+		let error = operation_error(conflict);
+
+		assert!(matches!(&error, Error::Invalid(words) if words == &message));
+		assert_http_refusal(error, StatusCode::BAD_REQUEST, &message);
+	}
+
+	#[rstest::rstest]
+	fn a_native_denial_keeps_its_reason_for_the_receipt_but_not_the_http_body() {
+		use aidash_domain::agent_result::Explain;
+		let reason = ForbiddenReason::PolicyDenied;
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = denied();
+
+		assert!(matches!(
+			error,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+		));
+		assert_http_refusal(error, StatusCode::FORBIDDEN, "forbidden");
+
+		let receipt = after_kept_step(Err(denied()), |words| Refusal::FollowUpRefused { words })
+			.expect("the earlier step was committed");
+
+		assert_eq!(receipt[PART_COMMITTED], true);
+		assert!(
+			receipt
+				.to_string()
+				.contains(reason.explain().message().as_str())
+		);
+	}
+
+	#[rstest::rstest]
+	#[case(ForbiddenReason::NotVisible)]
+	#[case(ForbiddenReason::WrongScope)]
+	#[case(ForbiddenReason::ThreadVisibilityDenied)]
+	fn a_kept_step_reports_hidden_and_missing_follow_ups_identically(
+		#[case] reason: ForbiddenReason,
+	) {
+		let absent = || operation_error(crate::Error::NotFound("missing resource".into()));
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = absent();
+		assert!(matches!(error, Error::NotFound(_)));
+		assert_http_refusal(error, StatusCode::NOT_FOUND, "missing resource");
+		assert_http_refusal(denied(), StatusCode::FORBIDDEN, "forbidden");
+
+		// The agent receipt conceals the distinction even though HTTP keeps it.
+		let receipt = |error| {
+			after_kept_step(Err(error), |words| Refusal::FollowUpRefused { words })
+				.expect("the earlier step was committed")
+		};
+
+		let hidden = receipt(denied());
+		let missing = receipt(absent());
+
+		assert_eq!(hidden[PART_COMMITTED], true);
+		assert_eq!(hidden, missing);
+		assert!(
+			hidden
+				.to_string()
+				.contains(aidash_domain::forbidden::not_found().message().as_str())
+		);
+	}
 }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct DutyView {
 	pub id: Uuid,
-	/// The Duty's own Thread, where its Tasks belong (#1008).
+	/// The registration Thread for access and history. Each invocation opens a separate Card.
 	pub thread_id: Uuid,
 	/// Its own Thread was deleted: its Requester's next edit or resume opens
 	/// a new one, without the old Thread's memory (#991, ADR 0145).
@@ -58,6 +58,10 @@ pub(crate) struct DutyView {
 	/// The named Scratch Space its Tasks work in; None for the Node's default
 	/// space (#1274).
 	pub scratch_space_id: Option<Uuid>,
+	/// Optional override for Completion Review on Cards started by this Duty
+	/// (ADR 0271). None inherits the Scratch Space setting.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 	/// When the Watcher runs next.
 	pub watcher_next_at: Option<DateTime<Utc>>,
 	/// `active`, `paused` or `stopped`.
@@ -124,6 +128,7 @@ impl DutyView {
 			watcher_tool: definition.watcher_tool,
 			allowed_script_tools: definition.allowed_script_tools,
 			scratch_space_id: definition.scratch_space_id,
+			completion_review: definition.completion_review,
 			watcher_next_at: duty.watcher_next_at,
 			status,
 			halt: duty.halt,
@@ -272,7 +277,9 @@ pub(crate) struct SuccessorInput {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct RunNowView {
+	/// The Root Task started by this request.
 	pub task_id: Uuid,
+	/// The new Card's Thread. The Duty retains its registration Thread.
 	pub thread_id: Uuid,
 }
 

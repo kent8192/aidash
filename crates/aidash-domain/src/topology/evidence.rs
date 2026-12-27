@@ -129,6 +129,15 @@ enum DedupKey<'a> {
 }
 
 impl EvidenceRequirement {
+	/// Seats whose evidence needs a delivered page image rather than extracted text.
+	pub fn page_image_readers(&self) -> &[String] {
+		match self {
+			Self::PageImage { participant, .. } => std::slice::from_ref(participant),
+			Self::IndependentReading { participants, .. } => participants,
+			_ => &[],
+		}
+	}
+
 	fn dedup_key(&self) -> DedupKey<'_> {
 		match self {
 			Self::File { path, participant } => DedupKey::File(path, participant.as_deref()),

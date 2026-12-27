@@ -1,4 +1,5 @@
 //! Native journal statements retain row locks, database clock, conditional dispatch and attempt fences.
+pub(crate) use crate::database::leased_settlement::retry_settlement as run_settlement;
 use crate::database::leased_settlement::{
 	self, CommitOutcome, SettlementDeadline, SettlementError, SettlementPolicy,
 };
@@ -8,18 +9,6 @@ pub(crate) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_PO
 /// How long a search keeps saving a receipt whose embedding is already paid. It
 /// is short because the search still holds the grant that authorizes the answer.
 const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
-
-pub(crate) async fn run_settlement<T, Attempt, Fut>(
-	stage: &'static str,
-	policy: SettlementPolicy,
-	attempt: Attempt,
-) -> std::result::Result<T, SettlementError>
-where
-	Attempt: FnMut(SettlementDeadline) -> Fut,
-	Fut: std::future::Future<Output = NativeResult<T>>,
-{
-	leased_settlement::retry_settlement(stage, policy, attempt).await
-}
 
 use aidash_application::{
 	OutsideTx, Result,
@@ -140,19 +129,14 @@ impl Repository<'_> {
 		self
 	}
 }
-pub(crate) enum Transaction<'a> {
-	Borrowed(&'a mut crate::database::native::Transaction),
-}
 pub(crate) struct Scope<'a> {
 	pub(crate) store: &'a Store,
-	pub(crate) transaction: Transaction<'a>,
+	pub(crate) transaction: &'a mut crate::database::native::Transaction,
 	pub(crate) deadline: Option<SettlementDeadline>,
 }
 impl Scope<'_> {
 	fn connection(&mut self) -> &mut crate::database::native::Transaction {
-		match &mut self.transaction {
-			Transaction::Borrowed(tx) => tx,
-		}
+		self.transaction
 	}
 }
 #[async_trait]
@@ -183,7 +167,7 @@ impl JournalRepository for Repository<'_> {
 					Box::pin(async move {
 						let mut scope = Scope {
 							store,
-							transaction: Transaction::Borrowed(tx),
+							transaction: tx,
 							deadline: Some(deadline),
 						};
 						work(&mut scope, PhantomData)
@@ -208,11 +192,9 @@ impl JournalRepository for Repository<'_> {
 				})
 		})
 	}
-	async fn bound(&self, id: Uuid) -> Result<State> {
-		let result: NativeResult<Record> = run_settlement(
-			"remote_journal_bound",
-			SETTLE_POLICY,
-			|deadline| async move {
+	async fn bound(&self, outside: &mut aidash_application::OutsideTx, id: Uuid) -> Result<State> {
+		let result: NativeResult<Record> =
+			leased_settlement::settle!("remote_journal_bound", SETTLE_POLICY, |deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_bound"));
 				}
@@ -225,23 +207,26 @@ impl JournalRepository for Repository<'_> {
 					)
 					.to_owned()))
 				.bind(id)
-				.fetch_optional(store.pool.in_scope(&self.scope))
+				.fetch_optional(store.pool.in_scope_with(outside, &self.scope))
 				.await?
 				.ok_or(NativeError::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
 				))?;
 				Ok(record)
-			},
-		)
-		.await
-		.map_err(SettlementError::into_error);
+			},)
+			.map_err(SettlementError::into_error);
 		result.map(Into::into).map_err(Into::into)
 	}
-	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
-		let result: NativeResult<()> = run_settlement(
+	async fn expire_cached(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		fence: i64,
+	) -> Result<()> {
+		let result: NativeResult<()> = leased_settlement::settle!(
 			"remote_journal_expire_cached",
 			SETTLE_POLICY,
-			|deadline| async move {
+			|deadline| async {
 				if deadline.remaining_lock_timeout().is_none() {
 					return Err(NativeError::SweepBusy("remote_journal_expire_cached"));
 				}
@@ -262,13 +247,12 @@ impl JournalRepository for Repository<'_> {
 							))
 							.to_string(PostgresQueryBuilder),
 					)
-					.execute(store.pool.in_scope(&self.scope))
+					.execute(store.pool.in_scope_with(outside, &self.scope))
 					.await?
 				};
 				Ok(())
 			},
 		)
-		.await
 		.map_err(SettlementError::into_error);
 		result.map_err(Into::into)
 	}
@@ -932,13 +916,10 @@ impl JournalScope for Scope<'_> {
 		result.map_err(Into::into)
 	}
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
-		let store = self.store;
-		match &mut self.transaction {
-			Transaction::Borrowed(tx) => store.event(tx, Some(thread), kind, data).await,
-		}
-		.map(|_| ())
-		.map_err(Into::into)
+		self.store
+			.event(self.transaction, Some(thread), kind, data)
+			.await
+			.map(|_| ())
+			.map_err(Into::into)
 	}
 }
-#[cfg(test)]
-mod tests;

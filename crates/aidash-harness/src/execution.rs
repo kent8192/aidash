@@ -226,7 +226,7 @@ pub async fn advance_admitted(
 ) -> Result<()> {
 	// Every line logged during the step names the Run and its Tenant, so an
 	// administrator can name both in a Safety Stop (ADR 0101).
-	let tenant = scope.tenant().await.unwrap_or_default();
+	let tenant = scope.tenant(outside).await.unwrap_or_default();
 	let (run_id, task_id, phase, step) = {
 		let metadata = scope.metadata();
 		(
@@ -301,25 +301,43 @@ async fn advance_step(
 	// for the database, so the worker keeps its Run and records the failure itself
 	// instead of leaving it for a Lease Recovery (#786). The step has finished its
 	// authority, so no lock of its own holds this renewal up.
-	let lease_lost = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
+	let fence_conflict = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
+	let observed_sqlstate = result
+		.as_ref()
+		.err()
+		.and_then(|error| leases.database_sqlstate(error));
+	let sqlstate = observed_sqlstate.as_deref().unwrap_or("unavailable");
 	let placement = result.as_ref().err().and_then(Error::placement_contention);
-	if placement.is_none()
-		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
-		&& !renew(leases.as_ref(), run, token, seconds).await?
+	let lease_renewal = if placement.is_none()
+		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || fence_conflict)
 	{
-		timings::outcome("lease_lost");
-		tracing::info!(run_id = %run, "worker step failed after another worker took its Run");
-		return Ok(());
-	}
+		if renew(leases.as_ref(), run, token, seconds).await? {
+			"renewed"
+		} else {
+			timings::outcome("lease_lost");
+			tracing::info!(
+				run_id = %run,
+				fence_conflict,
+				lease_renewal = "refused",
+				lease_lost = true,
+				lease_loss_reason = "unknown",
+				sqlstate,
+				"worker step failed and lease renewal was refused"
+			);
+			return Ok(());
+		}
+	} else {
+		"not_attempted"
+	};
 	// A commit during the step has already failed it with Stale, or is reported
 	// here: either way the step's own result says what happened, and its
 	// recovery below must run from the fresh epoch (ADR 0153).
-	match scope.resume_visibility().await {
+	match scope.resume_visibility(outside).await {
 		Ok(()) | Err(Error::VisibilityChanged) => {}
 		Err(error) => return Err(error),
 	}
 	if let Some(busy) = placement {
-		scope.defer_placement(token, busy.space).await?;
+		scope.defer_placement(outside, token, busy.space).await?;
 		timings::outcome("placement_wait");
 		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
 		return Ok(());
@@ -329,23 +347,27 @@ async fn advance_step(
 		timings::outcome("recovery");
 		let metadata = scope.metadata();
 		// A Run that keeps failing the same way logs it once, then a count (#1428).
-		let subject = format!("{} {}", metadata.id, error.repeat_key());
+		let subject = format!(
+			"{} {} {fence_conflict} {sqlstate}",
+			metadata.id,
+			error.repeat_key()
+		);
 		match STEP_FAILURES
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.failed("worker_step", &subject, std::time::Instant::now())
 		{
 			Report::First => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), error = ?error, "worker step requires recovery")
 			}
 			Report::Summary { repeats, since } => {
-				tracing::warn!(run = %metadata.id, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
+				tracing::warn!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, phase = metadata.phase().as_str(), repeats, seconds = since.as_secs(), %error, "worker step still requires recovery")
 			}
 			Report::Quiet => {
-				tracing::debug!(run = %metadata.id, %error, "worker step requires recovery")
+				tracing::debug!(run = %metadata.id, fence_conflict, lease_renewal, lease_lost = false, sqlstate, %error, "worker step requires recovery")
 			}
 		}
-		let failure = if lease_lost {
+		let failure = if fence_conflict {
 			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
 			StepFailure {
@@ -353,8 +375,14 @@ async fn advance_step(
 				failure: scope.classify_failure(error),
 			}
 		};
-		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
-			.await?
+		if crate::recovery::recover(
+			outside,
+			scope.recovery_store(),
+			token,
+			failure,
+			chrono::Utc::now(),
+		)
+		.await?
 		{
 			metrics::counter!("aidash_worker_retries_total").increment(1);
 		}
@@ -369,10 +397,10 @@ pub async fn failure_once(
 	seconds: i32,
 ) -> Result<bool> {
 	let token = Uuid::new_v4();
-	let Some(mut scope) = repository.claim_failure(token, seconds).await? else {
+	let Some(mut scope) = repository.claim_failure(outside, token, seconds).await? else {
 		return Ok(false);
 	};
-	if terminal::finish_cancelled(scope.as_mut()).await? {
+	if terminal::finish_cancelled(outside, scope.as_mut()).await? {
 		return Ok(true);
 	}
 	let metadata = scope.metadata();
@@ -386,10 +414,10 @@ pub async fn failure_once(
 			outside,
 			admitted,
 			task_scope,
-			move |_child| {
+			move |child| {
 				Box::pin(async move {
 					scope.rebind_visibility();
-					let result = terminal::deliver(scope.as_mut()).await;
+					let result = terminal::deliver(child, scope.as_mut()).await;
 					Ok((scope, result))
 				})
 			},
@@ -418,7 +446,7 @@ async fn terminal_once(
 	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
-	terminal::pending(repository).await
+	terminal::pending(outside, repository).await
 }
 
 pub async fn deliver_terminal_until(
@@ -453,20 +481,6 @@ pub async fn deliver_terminal_until(
 }
 
 const TERMINAL_IDLE: Duration = Duration::from_millis(250);
-
-/// A failed committed-state observation never cancels an inference request.
-pub async fn wait_for_cancellation(leases: &dyn WorkerLeases, run: Uuid) -> Result<()> {
-	loop {
-		match worker::cancellation_requested(leases, run).await {
-			Ok(true) => return Ok(()),
-			Ok(false) => {}
-			Err(error) => {
-				tracing::warn!(run_id = %run, %error, "inference cancellation poll failed; retrying")
-			}
-		}
-		tokio::time::sleep(Duration::from_millis(250)).await;
-	}
-}
 
 /// Own all background tasks and the worker slot under distinct surviving
 /// `DrainSupervisor` slots while physical database cleanup drains on shutdown.

@@ -95,41 +95,40 @@ pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
 	Ok(State::read(layer)?.notice)
 }
 
-pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Result<Option<String>> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
+pub(crate) async fn write_hold(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: Uuid,
+) -> Result<Option<String>> {
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	let Some(layer) = layer else {
-		tx.commit().await?;
 		return Ok(None);
 	};
 	if !layer.storage_held {
-		tx.commit().await?;
 		return Ok(None);
 	}
 	let state = State::read(&layer)?;
 	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
 	// holding would also block the placement of the replacement that can
 	// measure and release the hold. The new Pod's readings set it again.
-	let leased = !TaskPod::objects()
+	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
-		.filter(TaskPod::field_lease_expires_at().gt(Some(Utc::now())))
 		.limit(1)
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
-		.map_err(DbError::from)?
-		.is_empty();
-	tx.commit().await?;
+		.map_err(DbError::from)?;
+	heartbeat::overlay(&mut *tx, &mut pods, &mut []).await?;
+	let leased = pods
+		.iter()
+		.any(|p| p.lease_expires_at.is_some_and(|end| end > Utc::now()));
 	Ok(leased.then(|| {
 		state
 			.notice
@@ -145,6 +144,10 @@ pub(crate) async fn pin_existing(
 	policy: &PodCapacityPolicy,
 ) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| heartbeat::seed(&mut **tx).await)
+		.await?;
 	let mut ceilings = std::collections::HashMap::new();
 	loop {
 		// One transaction per batch: a second read of the table would ask again

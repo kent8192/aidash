@@ -25,8 +25,8 @@
     <script src="/_aidash/bridge.js" defer></script>
     <script src="/board.js" defer></script>
   </head>
-  <!-- Collection View declares records:read/records:write (not aidash:*), so it subscribes to data_change. -->
-  <body hx-ext="sse" sse-connect="/_aidash/events">
+  <!-- Collection View declares records:read/records:write (not aidash:*), so it subscribes to data_change via /_aidash/bridge.js. -->
+  <body>
     <div class="cv-frame">
       <p data-aidash-notice class="cv-notice"></p>
       <main
@@ -34,7 +34,7 @@
         class="cv-main"
         data-offset="0"
         hx-get="/view"
-        hx-trigger="load, sse:data_change, cv-refresh from:body"
+        hx-trigger="load, aidash:data_change from:body, cv-refresh from:body"
         hx-swap="innerHTML"
         aria-live="polite"
       >

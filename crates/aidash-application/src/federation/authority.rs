@@ -168,7 +168,7 @@ impl Client {
 			}
 		})?;
 		let status = reply.status;
-		let value = classify_request(path, reply)
+		let value = classify_request(path, body, reply)
 			.map_err(|error| {
 				if home && matches!(status, 502..=504) && error.is_flattened() {
 					home_unreachable(node)
@@ -192,7 +192,18 @@ impl Client {
 		})
 	}
 }
-fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
+fn classify_request(path: &str, request: &Value, reply: Reply) -> Result<Vec<u8>> {
+	// Only an explicit refusal of this completion lets the worker move on
+	// from the settlement it froze before sending the command.
+	if reply.status == 409
+		&& path == "/scoped/execution/commands"
+		&& request["operation"] == "run_message_complete"
+		&& let Ok(body) = &reply.body
+		&& let Ok(envelope) = serde_json::from_slice::<Value>(body)
+		&& envelope["code"] == "unresolved_children"
+	{
+		return Err(Error::UnresolvedChildren);
+	}
 	if reply.status == 400
 		&& path == "/scoped/execution/commands"
 		&& let Ok(body) = &reply.body
@@ -212,16 +223,22 @@ fn classify_request(path: &str, reply: Reply) -> Result<Vec<u8>> {
 	}
 	if reply.status == 409
 		&& path.starts_with("/scoped/execution/")
-		&& reply
+		&& let Some(envelope) = reply
 			.body
 			.as_ref()
 			.ok()
 			.and_then(|body| serde_json::from_slice::<Value>(body).ok())
-			.is_some_and(|envelope| envelope["code"] == "projection_retired")
 	{
-		return Err(Error::ProjectionRetired(
-			"the receiver's execution pin has been retired".into(),
-		));
+		if envelope["code"] == "projection_retired" {
+			return Err(Error::ProjectionRetired(
+				"the receiver's execution pin has been retired".into(),
+			));
+		}
+		if envelope["code"] == "exposure_retired" {
+			return Err(Error::ExposureRetired(
+				"the receiver's exposure policy has been retired".into(),
+			));
+		}
 	}
 	if path == "/scoped/execution/inspect" && (400..500).contains(&reply.status) {
 		use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};

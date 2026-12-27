@@ -8,7 +8,7 @@ import {
   parseSubmission,
 } from "../domain/submission.ts";
 import { AppApiError } from "../lib/app_api.ts";
-import { htmlResponse, htmxResponse } from "../lib/htmx.ts";
+import { htmxResponse } from "../lib/htmx.ts";
 import type { Router } from "../lib/router.ts";
 import { renderBoardView } from "../views/board.ts";
 import { renderAlertBanner } from "../views/components.ts";
@@ -34,7 +34,10 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
       "",
       "success",
     );
-    return htmlResponse(await renderActiveView(ctx, placement, 0, banner));
+    return htmxResponse(await renderActiveView(ctx, placement, 0, banner), {
+      retarget: "#app-content",
+      reswap: "innerHTML",
+    });
   });
 
   router.post("/records/:id", async (ctx) => {
@@ -112,6 +115,9 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
       placement,
       pageOffset(url),
     );
-    return htmlResponse(renderBoardView(placement, page));
+    return htmxResponse(renderBoardView(placement, page), {
+      retarget: "#app-content",
+      reswap: "innerHTML",
+    });
   });
 }

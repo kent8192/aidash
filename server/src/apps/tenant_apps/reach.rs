@@ -348,7 +348,7 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 	let id = held.placement_id().ok_or(REFUSED)?;
 	let tenant = access.identity.tenant.clone();
 	let viewer = Viewer::of(access).await?;
-	let placed = repository::get_placement(&mut **access.tx, &tenant, id).await?;
+	let placed = repository::get_placement_shared(&mut **access.tx, &tenant, id).await?;
 	let (placement, approvals) = match placed {
 		Some(placement) => {
 			if placement.spec.app_id != app.id || !viewer.admitted_by(&placement, None) {
@@ -383,6 +383,7 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 /// gateway allowed when it minted it; the approvals may have been withdrawn or
 /// narrowed since.
 pub(crate) async fn current_scope(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	identity: &SubjectIdentity,
 	mut scope: AppCallerScope,
@@ -391,14 +392,20 @@ pub(crate) async fn current_scope(
 		AppCallerKind::ViewerToken => {}
 		// No token carries these, so a withdrawal counts from the next request on.
 		AppCallerKind::ScriptRun => {
-			let mut access = begin_app_access(store, identity).await?;
+			let mut access = crate::database::native::Open::with(outside, async |opening| {
+				begin_app_access(&opening, store, identity).await
+			})
+			.await?;
 			let flows = data_flows::of_caller(&mut access, &scope).await;
 			scope.data_flows = access.finish(flows).await?;
 			return Ok(scope);
 		}
 		AppCallerKind::BrowserSession | AppCallerKind::InlineScript => return Ok(scope),
 	}
-	let mut access = begin_app_access(store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		begin_app_access(&opening, store, identity).await
+	})
+	.await?;
 	let nodes = nodes_now(&mut access, &scope).await;
 	if let Some(nodes) = access.finish(nodes).await? {
 		scope.placement = scope.placement.map(|held| limited(held, &nodes));
@@ -418,7 +425,8 @@ pub(crate) async fn within_placement(
 	let Some(id) = duties::placement_of(&mut **access.tx, &tenant, duty).await? else {
 		return Ok(flows);
 	};
-	let Some(placed) = repository::get_placement(&mut **access.tx, &tenant, id).await? else {
+	let Some(placed) = repository::get_placement_shared(&mut **access.tx, &tenant, id).await?
+	else {
 		return Ok(Vec::new());
 	};
 	let mut viewer = Viewer::of(access).await?;
@@ -449,6 +457,15 @@ pub(crate) async fn within_placement(
 /// Refuses work under a scope that [`current_scope`] narrowed, when the app has
 /// lost one of its Nodes since. The caller asks again and gets what is left.
 pub(crate) async fn confirm(access: &mut Access, scope: &AppCallerScope) -> Result<()> {
+	if scope.caller_kind == AppCallerKind::ScriptRun {
+		if !scope.data_flows.is_empty() {
+			let current = data_flows::of_caller(access, scope).await?;
+			if !scope.data_flows.iter().all(|flow| current.contains(flow)) {
+				return Err(REFUSED);
+			}
+		}
+		return Ok(());
+	}
 	let Some(now) = nodes_now(access, scope).await? else {
 		return Ok(());
 	};

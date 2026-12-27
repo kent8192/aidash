@@ -11,6 +11,7 @@ use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::registry::repositories::data_flows as approvals;
 use crate::apps::registry::repositories::script_tools::{NewInvocation, start_invocation};
 use crate::authorization::Authorization;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::flows::{FlowSource, FlowTarget};
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims};
@@ -571,8 +572,14 @@ async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
 		unapproved["errors"][0]["extensions"]["code"],
 		"UNPROCESSABLE"
 	);
-	// Nothing was read, so the tool may still note in its Node that it failed.
-	assert_eq!(script.outputs().await, ALL);
+	// Nothing was read, so the tool may note in its Node that it failed, but
+	// must not publish a measurement without a complete population read.
+	assert_eq!(
+		script.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
 
 	world.approve(&world.c, "collection:measurement").await;
 	let whole = world.start().await;

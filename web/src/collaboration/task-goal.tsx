@@ -42,12 +42,14 @@ export function TaskGoal({
       !["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"].includes(task.status));
   const goal = detail ? detail.goal : task.goal;
   const change = (next: string | null) =>
-    submit(() =>
-      taskGoalChange(task.id, {
-        goal: next,
-        expected_revision: task.revision,
-        resume,
-      }),
+    submit(
+      () =>
+        taskGoalChange(task.id, {
+          goal: next,
+          expected_revision: task.revision,
+          resume,
+        }),
+      "keepOpen",
     ).then((saved) => {
       if (saved) {
         setDraft(null);
@@ -103,11 +105,13 @@ export function TaskGoal({
                   call={call}
                   editable={editable}
                   acknowledge={(note) =>
-                    submit(() =>
-                      taskCallAcknowledge(task.id, call.invocation_id, {
-                        settlement_id: stopped.settlement_id,
-                        note,
-                      }),
+                    submit(
+                      () =>
+                        taskCallAcknowledge(task.id, call.invocation_id, {
+                          settlement_id: stopped.settlement_id,
+                          note,
+                        }),
+                      "keepOpen",
                     ).then((saved) => {
                       if (saved) void history.refetch();
                     })

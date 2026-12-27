@@ -66,12 +66,13 @@ pub(crate) async fn of_caller(
 /// [`open_app_access`] for a request that writes `to`. `None` is an output that
 /// no approval can name, which stays free of data from outside the Run's Node.
 pub(crate) async fn open_app_output(
+	opening: &crate::database::native::Opening,
 	store: &Store,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	to: Option<FlowDestination>,
 ) -> Result<Access> {
-	let mut access = open_app_access(store, identity, scope).await?;
+	let mut access = open_app_access(opening, store, identity, scope).await?;
 	match require_output(&mut access, scope, to).await {
 		Ok(()) => Ok(access),
 		Err(error) => access.finish(Err(error)).await,
@@ -95,16 +96,14 @@ pub(crate) async fn require_output(
 		return Ok(flows::require_own_node(own, &seen.reads)?);
 	};
 	let approved = of_caller(access, scope).await?;
-	let crossed = flows::require_own_node(own, &seen.reads).is_err();
-	let coverage =
-		if seen.whole || (crossed && approved.iter().any(|flow| flow.needs_everything(&to))) {
-			Coverage::Complete {
-				read: COMPLETE_READ,
-				population: super::aidash_data::local_nodes(access).await?,
-			}
-		} else {
-			Coverage::Visible
-		};
+	let coverage = if seen.whole || approved.iter().any(|flow| flow.needs_everything(&to)) {
+		Coverage::Complete {
+			read: COMPLETE_READ,
+			population: super::aidash_data::local_nodes(access).await?,
+		}
+	} else {
+		Coverage::Visible
+	};
 	let permit = flows::permit(own, &seen.reads, to, &coverage, &approved)?;
 	if !permit.crosses_nodes() && !seen.whole {
 		return Ok(());
@@ -192,7 +191,7 @@ fn collect(own: &NodeName, rows: Vec<(Option<NodeName>, String, AppSource)>) -> 
 				pages.1.insert((from, to));
 			}
 			// Each item of a page is recorded beside it.
-			AppSource::Thread(_) => {}
+			AppSource::Thread(_) | AppSource::Task { .. } => {}
 			_ => reading.partial = true,
 		}
 	}

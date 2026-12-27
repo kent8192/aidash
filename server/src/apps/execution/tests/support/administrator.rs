@@ -54,9 +54,12 @@ pub async fn issued_administrator(
 	.execute(db)
 	.await
 	.unwrap();
-	aidash_server::apps::identity::services::deployment_administrator_token::issue(
-		pool, identity, 3600,
-	)
+	aidash_server::database::test_root(async |outside| {
+		aidash_server::apps::identity::services::deployment_administrator_token::issue(
+			outside, pool, identity, 3600,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 }

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 /// Whether an existing External Identity may be mapped now depends on the
 /// Deployment's sign-in policy, which `pool` carries.
 pub(crate) async fn load(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	tenants: &BTreeMap<String, String>,
 	people: &[Person],
@@ -23,6 +24,7 @@ pub(crate) async fn load(
 			Error::Invalid(format!("people names unknown tenant key {}", person.tenant))
 		})?;
 		DemoReservation::provide(
+			outside,
 			pool,
 			policy.as_ref(),
 			tenant,

@@ -35,7 +35,9 @@ fn agent(settings: PluginSettings, deferred: bool) -> AgentBindings {
 	agent.agent_plugins = vec![plugin()];
 	agent.agent_plugin_settings = settings;
 	if deferred {
-		agent.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		agent.exposure = Some(crate::exposure::ExposurePin::Active(
+			ExposurePolicy::Deferred,
+		));
 	}
 	agent
 }
@@ -154,7 +156,7 @@ fn an_empty_allowlist_offers_nothing_and_is_accepted() {
 		},
 	);
 
-	assert!(accepted(settings, false));
+	assert!(accepted(settings, true));
 }
 
 #[test]
@@ -164,17 +166,17 @@ fn a_plugin_that_is_not_attached_is_refused() {
 		BTreeMap::from([(server_name(REMOTE), ServerSettings::default())]),
 	)]);
 
-	assert!(!accepted(settings, false));
+	assert!(!accepted(settings, true));
 }
 
 #[test]
 fn a_server_the_plugin_does_not_have_is_refused() {
-	assert!(!accepted(on("missing", ServerSettings::default()), false));
+	assert!(!accepted(on("missing", ServerSettings::default()), true));
 }
 
 #[test]
 fn a_server_the_plugin_skipped_is_refused() {
-	assert!(!accepted(on("legacy", ServerSettings::default()), false));
+	assert!(!accepted(on("legacy", ServerSettings::default()), true));
 }
 
 #[rstest]
@@ -189,7 +191,7 @@ fn only_a_remote_server_declares_read_only_tools(#[case] server: &str, #[case] o
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 }
 
 #[test]
@@ -202,7 +204,7 @@ fn a_stdio_server_may_still_narrow_its_tools() {
 		},
 	);
 
-	assert!(accepted(settings, false));
+	assert!(accepted(settings, true));
 }
 
 #[test]
@@ -218,7 +220,7 @@ fn a_tool_is_declared_read_only_once() {
 		},
 	);
 
-	assert!(!accepted(settings, false));
+	assert!(!accepted(settings, true));
 }
 
 #[rstest]
@@ -238,7 +240,7 @@ fn a_schema_digest_is_sha256_in_lowercase_hex(#[case] schema_digest: String, #[c
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 }
 
 #[test]
@@ -252,7 +254,7 @@ fn a_server_allows_a_large_allowlist() {
 		},
 	);
 
-	assert!(accepted(settings, false));
+	assert!(accepted(settings, true));
 }
 
 #[test]
@@ -269,7 +271,7 @@ fn a_server_allows_many_read_only_declarations() {
 		},
 	);
 
-	assert!(accepted(settings, false));
+	assert!(accepted(settings, true));
 }
 
 #[rstest]
@@ -300,8 +302,8 @@ fn tool_names_are_one_to_128_characters_without_control_characters(
 		},
 	);
 
-	assert_eq!(accepted(in_allowlist, false), ok);
-	assert_eq!(accepted(in_declarations, false), ok);
+	assert_eq!(accepted(in_allowlist, true), ok);
+	assert_eq!(accepted(in_declarations, true), ok);
 }
 
 #[rstest]
@@ -372,7 +374,7 @@ fn a_form_chooses_raw_anywhere_and_bearer_only_in_authorization(
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 	assert_eq!(chosen.bearer(), bearer);
 }
 
@@ -409,7 +411,7 @@ fn only_a_remote_server_authenticates_with_a_secret(#[case] server: &str, #[case
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 }
 
 #[rstest]
@@ -426,7 +428,7 @@ fn a_secret_name_follows_the_tenant_secret_rule(#[case] name: String, #[case] ok
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 }
 
 #[rstest]
@@ -452,7 +454,7 @@ fn a_secret_header_is_refused_when_either_rule_refuses_it(#[case] header: &str, 
 		},
 	);
 
-	assert_eq!(accepted(settings, false), ok);
+	assert_eq!(accepted(settings, true), ok);
 }
 
 #[test]

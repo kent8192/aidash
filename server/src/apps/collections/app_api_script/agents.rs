@@ -262,6 +262,7 @@ async fn thread_of(
 }
 
 async fn dispatch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -272,12 +273,20 @@ async fn dispatch(
 		if input.agent.is_some() || input.policy_id.is_some() {
 			return Err(Error::Invalid(ONE_TARGET.into()));
 		}
-		input.agent = Some(agent_of_place(&f.store, identity, scope, &place).await?);
+		input.agent = Some(agent_of_place(outside, &f.store, identity, scope, &place).await?);
 	}
 	let input = &input;
 	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
 		let declared = require_declared(scope, asked);
-		audited(f, identity, scope, ("agent", &input.node), declared).await?;
+		audited(
+			outside,
+			f,
+			identity,
+			scope,
+			("agent", &input.node),
+			declared,
+		)
+		.await?;
 	}
 	let target = target(scope, input)?;
 	let node = node_of(scope, &input.node)?;
@@ -289,7 +298,10 @@ async fn dispatch(
 		jsonschema::validator_for(schema)
 			.map_err(|error| Error::Invalid(format!("invalid output_schema: {error}")))?;
 	}
-	let mut access = open_app_access(&f.store, identity, scope).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity, scope).await
+	})
+	.await?;
 	let call = create(
 		f,
 		&mut access,
@@ -446,6 +458,7 @@ async fn create(
 /// Resolves `startAgent`: returns at once. The answer arrives as the event
 /// `agent.completed` under `event_key`.
 pub async fn start_agent(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -454,7 +467,7 @@ pub async fn start_agent(
 	let event_key = normalize_event_key(input.event_key.as_deref())?.ok_or_else(|| {
 		Error::Invalid("startAgent requires a non-empty event_key for agent.completed".into())
 	})?;
-	let call = dispatch(f, identity, scope, input, Some(event_key)).await?;
+	let call = dispatch(outside, f, identity, scope, input, Some(event_key)).await?;
 	Ok(ScriptAgentResultObject {
 		task_id: call.task_id.into(),
 		run_id: call.run_id.map(Into::into),
@@ -470,6 +483,7 @@ pub async fn start_agent(
 /// Resolves `runAgent`: waits for the Agent's answer. The Agent stops when the
 /// wait ends without one.
 pub async fn run_agent(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
@@ -483,20 +497,24 @@ pub async fn run_agent(
 	}
 	crate::http::waiting::admit(&identity.tenant)?;
 	let deadline = tokio::time::Instant::now() + timeout;
-	let call = dispatch(f, identity, scope, input, None).await?;
+	let call = dispatch(outside, f, identity, scope, input, None).await?;
 	loop {
-		match progress(f, &call).await? {
-			Progress::Answered => return answered(f, identity, scope, &call).await,
-			Progress::Ended(reason) => {
+		match progress(outside, f, &call).await {
+			Ok(Progress::Answered) => return answered(outside, f, identity, scope, &call).await,
+			Ok(Progress::Ended(reason)) => {
 				return Err(Error::Unprocessable(format!(
 					"the Agent's Task {} {reason}",
 					call.task_id
 				)));
 			}
-			Progress::Working => {}
+			Ok(Progress::Working) => {}
+			Err(error) => {
+				let _ = stop(outside, f, &call).await;
+				return Err(error);
+			}
 		}
 		if tokio::time::Instant::now() >= deadline {
-			stop(f, &call).await?;
+			stop(outside, f, &call).await?;
 			return Err(Error::Unavailable(format!(
 				"the Agent did not answer within {} s and was stopped (Task {})",
 				timeout.as_secs(),
@@ -522,10 +540,14 @@ fn generation_ended(status: &str) -> bool {
 	)
 }
 
-async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
+async fn progress(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	call: &AgentCall,
+) -> Result<Progress> {
 	f.store
 		.pool
-		.scoped(&TenancyScope::tenant(&call.tenant)?, async |tx| {
+		.scoped_with(outside, &TenancyScope::tenant(&call.tenant)?, async |tx| {
 			let task = TaskRecord::objects()
 				.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))
 				.filter(TaskRecord::field_id().eq(call.task_id))
@@ -592,12 +614,16 @@ async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
 
 /// The accepted answer, read with the caller's rights as they are now.
 async fn answered(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	call: &AgentCall,
 ) -> Result<ScriptAgentResultObject> {
-	let mut access = open_app_access(&f.store, identity, scope).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity, scope).await
+	})
+	.await?;
 	let result = async {
 		let task = TaskRecord::objects()
 			.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))
@@ -659,14 +685,18 @@ async fn answered(
 }
 
 /// Stops an Agent nobody waits for any more.
-async fn stop(f: &Federation, call: &AgentCall) -> Result<()> {
+async fn stop(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	call: &AgentCall,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(&call.tenant)?;
 	let mut attempt = 0;
 	loop {
 		let stopped = f
 			.store
 			.pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				stop_tasks(&mut *tx, &call.tenant, vec![call.task_id]).await
 			})
 			.await;

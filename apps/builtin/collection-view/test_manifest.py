@@ -168,8 +168,8 @@ class CollectionViewManifestTest(unittest.TestCase):
         self.assertIn('src="/_aidash/bridge.js"', html)
         self.assertIn('href="/styles.css"', html)
         self.assertIn('hx-ext="sse"', html)
-        self.assertIn('sse-connect="/_aidash/events"', html)
-        self.assertIn('hx-trigger="load, sse:data_change', html)
+        self.assertIn('/_aidash/bridge.js', html)
+        self.assertIn('hx-trigger="load, aidash:data_change from:body', html)
 
         field_path_pattern = self.schema["$defs"]["fieldPath"]["pattern"]
         self.assertNotIn(r"\u00", field_path_pattern)

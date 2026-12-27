@@ -230,6 +230,7 @@ impl DecisionProvider for RouteDecisionProvider {
 			operations: vec![Operation::Decision],
 			max_output_tokens: None,
 			cache_breakpoints: false,
+			extended_cache_ttl: false,
 			call: Some(attempt),
 			hosts: route.hosts.clone(),
 		});

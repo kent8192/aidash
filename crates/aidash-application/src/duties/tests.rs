@@ -262,6 +262,7 @@ impl DutyScope for Fake {
 fn definition() -> Definition {
 	Definition {
 		scratch_space_id: None,
+		completion_review: None,
 		playbook: None,
 		task_model: None,
 		title: "Weekly dependency check".into(),

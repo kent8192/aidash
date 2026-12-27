@@ -76,23 +76,40 @@ impl GenerationRequests {
 			));
 		}
 		if let Some(selection) = &input.task_model {
-			// The person may delegate this Task, so they may also pick the model
-			// of a Task that has none; a Task's existing model stays.
-			Access::scoped(outside, &f.store, &identity, async |access| {
-				let task =
-					crate::apps::workspaces::models::Task::read_many_in(&mut **access.tx, &[id])
-						.await?
-						.pop()
-						.ok_or_else(|| Error::NotFound("task".into()))?;
+			use aidash_application::generation::assignment;
+			use aidash_application::ports::generation::assignment::GenerationAssignmentScope;
+
+			assignment::validate_reason(&input.reason)?;
+			let assigned = Access::scoped(outside, &f.store, &identity, async |access| {
+				// Acquire the admission locks in assignment order. The selection
+				// and reservation must commit together, including on policy refusal.
+				let mut task = crate::bootstrap::generation_assignment_scope(&f, access)
+					.task(id)
+					.await?;
 				let resource = access.task_resource(&task).await?;
 				access.require(&resource, "task.delegate").await?;
-				if task.task_model.is_none() {
-					crate::authorization::execution::set_task_model(access, id, Some(selection))
-						.await?;
+				if task.task_model.is_none() && task.status == aidash_domain::TaskStatus::Open {
+					crate::authorization::execution::select_generation_model(
+						access, &task, selection,
+					)
+					.await?;
+					task.task_model = Some(selection.clone());
 				}
-				Ok(())
+				assignment::assign_locked(
+					&mut crate::bootstrap::generation_assignment_scope(&f, access),
+					task,
+					&input.policy_id,
+					&input.reason,
+					&crate::bootstrap::registry_validation_for(&f.store),
+					None,
+					None,
+				)
+				.await
+				.map_err(Error::from)
 			})
 			.await?;
+			f.notify.notify_waiters();
+			return Ok(assigned);
 		}
 		crate::apps::execution::generation::assign(
 			outside,

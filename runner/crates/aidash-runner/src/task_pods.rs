@@ -24,7 +24,7 @@ use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
 pub(crate) use bound::{Bound, Gate};
 pub(crate) use live::{Placed, Volume};
-pub(crate) use observations::ObservationState;
+pub(crate) use observations::{ObservationState, unschedulable};
 pub(crate) use reservation::{memory_bytes, reservation};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -49,6 +49,12 @@ fn stale() -> Failure {
 		Code::StaleGeneration,
 		"Task placement or lease is stale",
 	)
+}
+fn stale_placement(p: &V, reason: &'static str) -> Failure {
+	tracing::warn!(%reason, pod_id = %p["pod_id"].as_str().unwrap_or_default(),
+		pod_generation = %p["pod_generation"], task_generation = %p["task_generation"],
+		"stale_generation refused");
+	stale()
 }
 fn id(v: &V) -> Reply<&str> {
 	let s = v.as_str().ok_or_else(bad)?;
@@ -131,17 +137,17 @@ fn validate(p: &V, task: &str) -> Reply<()> {
 	Ok(())
 }
 /// A lease the server granted for this call: at most 30 seconds ahead.
-fn granted(expires: u64) -> Reply<()> {
+fn granted(p: &V, expires: u64) -> Reply<()> {
 	let t = now();
 	if expires <= t || expires > t + 31 {
-		return Err(stale());
+		return Err(stale_placement(p, "invalid_lease"));
 	}
 	Ok(())
 }
 /// Refuse a request whose lease ended while it waited for a lock.
-fn still_granted(expires: i64) -> Reply<()> {
+fn still_granted(p: &V, expires: i64) -> Reply<()> {
 	if expires.unsigned_abs() <= now() {
-		return Err(stale());
+		return Err(stale_placement(p, "lease_expired_while_waiting"));
 	}
 	Ok(())
 }
@@ -149,7 +155,10 @@ fn still_granted(expires: i64) -> Reply<()> {
 fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 	let p = serde_json::to_value(&request.placement).map_err(|_| bad())?;
 	validate(&p, &task.to_string())?;
-	granted(u64::try_from(request.lease_expires_at).map_err(|_| bad())?)?;
+	granted(
+		&p,
+		u64::try_from(request.lease_expires_at).map_err(|_| bad())?,
+	)?;
 	Ok(p)
 }
 /// Let `fenced-exec` start operations in this generation until `expires`.
@@ -216,7 +225,7 @@ impl Controller {
 			.is_some_and(|claim| live::label(&claim.metadata, live::SPACE) != Some(&space))
 			|| self.newer_journal(&placement)?
 		{
-			return Err(stale());
+			return Err(stale_placement(&placement, "warm_placement_replaced"));
 		}
 		let warm = pods
 			.iter()
@@ -246,7 +255,7 @@ impl Controller {
 		}
 		let (current, older): (Vec<V>, Vec<V>) = warm.into_iter().partition(|p| name(p) == own);
 		if current.is_empty() && self.stop_recorded(&placement)? {
-			return Err(stale());
+			return Err(stale_placement(&placement, "warm_generation_stopped"));
 		}
 		for p in older {
 			let request = json!({"placement":p});
@@ -291,7 +300,11 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?
 		{
-			let uid = claim.metadata.uid.ok_or_else(unavailable)?;
+			let uid = claim
+				.metadata
+				.uid
+				.filter(|uid| !uid.is_empty())
+				.ok_or_else(unavailable)?;
 			self.kube
 				.delete_claim(claim_name, &uid)
 				.await
@@ -341,37 +354,10 @@ impl Controller {
 		let Ok(found) = serde_json::from_slice::<V>(&result.stdout.data) else {
 			return;
 		};
-		let mut paths = vec![];
-		for section in ["root", "threads", "duties"] {
-			let Some(list) = found[section].as_array() else {
-				return;
-			};
-			if section == "threads" && kind == "duties" {
-				continue;
-			}
-			for entry in list.iter().take(4096) {
-				let Some(n) = entry[0].as_str() else { return };
-				if matches!(
-					n,
-					"node_modules"
-						| "target" | ".venv"
-						| "__pycache__" | "dist"
-						| "build" | ".cache"
-				) || section == "root"
-					&& matches!(n, "threads" | "duties" | "shared" | ".aidash")
-					|| section == kind && n == own
-				{
-					continue;
-				}
-				let prefix = if section == "root" {
-					String::new()
-				} else {
-					format!("{section}/")
-				};
-				let suffix = if entry[1] == true { "/" } else { "" };
-				paths.push(format!("/work/{prefix}{n}{suffix}"));
-			}
-		}
+		let Some(mut paths) = outside_fold_paths(&found, kind, own, r["duty_thread_id"].as_str())
+		else {
+			return;
+		};
 		if paths.is_empty() {
 			return;
 		}
@@ -406,5 +392,63 @@ impl Controller {
 		}
 		let _ = store(&file, &V::Array(warned));
 		r["stdout"] = STANDARD.encode(stdout).into();
+	}
+}
+
+fn outside_fold_paths(
+	found: &V,
+	kind: &str,
+	own: &str,
+	duty_thread: Option<&str>,
+) -> Option<Vec<String>> {
+	let mut paths = vec![];
+	for section in ["root", "threads", "duties"] {
+		let list = found[section].as_array()?;
+		if section == "threads" && kind == "duties" && duty_thread.is_none() {
+			continue;
+		}
+		for entry in list.iter().take(4096) {
+			let n = entry[0].as_str()?;
+			if matches!(
+				n,
+				"node_modules" | "target" | ".venv" | "__pycache__" | "dist" | "build" | ".cache"
+			) || section == "root" && matches!(n, "threads" | "duties" | "shared" | ".aidash")
+				|| section == kind && n == own
+				|| kind == "duties" && section == "threads" && duty_thread == Some(n)
+			{
+				continue;
+			}
+			let prefix = if section == "root" {
+				String::new()
+			} else {
+				format!("{section}/")
+			};
+			let suffix = if entry[1] == true { "/" } else { "" };
+			paths.push(format!("/work/{prefix}{n}{suffix}"));
+		}
+	}
+	Some(paths)
+}
+
+#[cfg(test)]
+mod fold_tests {
+	use super::*;
+
+	#[test]
+	fn a_duty_warns_only_for_another_threads_directory() {
+		let found = json!({
+			"root": [["shared", true]],
+			"duties": [["daily", true]],
+			"threads": [["own", true], ["other", true]]
+		});
+		assert_eq!(
+			outside_fold_paths(&found, "duties", "daily", Some("own")).unwrap(),
+			["/work/threads/other/"]
+		);
+		assert!(
+			outside_fold_paths(&found, "duties", "daily", None)
+				.unwrap()
+				.is_empty()
+		);
 	}
 }

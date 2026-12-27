@@ -93,11 +93,6 @@ export function timeTriggerOf(template: DutyTemplate): Trigger | null {
   return null;
 }
 
-/** The triggers the installing person creates on the Duty themselves. */
-export function toCreate(template: DutyTemplate): ExpectedTrigger[] {
-  return template.triggers.filter((trigger) => slotOf(trigger) !== "time");
-}
-
 /** The Agents the person may staff a Duty with: the readable ones, narrowed
  *  to those approved on the Node when the approvals could be read. */
 export function agentChoices(

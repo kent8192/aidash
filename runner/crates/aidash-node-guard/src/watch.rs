@@ -89,7 +89,8 @@ pub fn handoff(path: &Path, b: &mut V) -> Result<()> {
 		.retain(|k, _| {
 			matches!(
 				k.as_str(),
-				"container_id"
+				"action"
+					| "container_id"
 					| "pod_uid" | "area_id"
 					| "epoch" | "image"
 					| "terminated" | "native_cleanup_root"

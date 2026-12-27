@@ -87,6 +87,19 @@ deletedBy
 purgeAfter
 `;
 
+const WRITE_ONLY_RECORD_FIELDS = `
+id
+collectionId
+version
+`;
+
+function recordWriteSelection(writeOnly?: boolean): string {
+  if (writeOnly) {
+    return `record { ${WRITE_ONLY_RECORD_FIELDS} }\n          version`;
+  }
+  return `record { ${RECORD_FIELDS} }\n          version\n          changedFields`;
+}
+
 const DEFAULT_TASKS_SELECTION =
   "items { id threadId node threadTitle cardNumber parentId title status kanbanColumn assignedAgent createdBy startedByDuty runsScript goalJudgment completedAt deadline createdAt updatedAt } total limit offset";
 const DEFAULT_RUNS_SELECTION =
@@ -418,9 +431,7 @@ export const records = {
           evidence: $evidence,
           idempotencyKey: $idempotencyKey
         ) {
-          record { ${RECORD_FIELDS} }
-          version
-          changedFields
+          ${recordWriteSelection(options.writeOnly)}
         }
       }`,
       {
@@ -463,9 +474,7 @@ export const records = {
           evidence: $evidence,
           idempotencyKey: $idempotencyKey
         ) {
-          record { ${RECORD_FIELDS} }
-          version
-          changedFields
+          ${recordWriteSelection(options.writeOnly)}
         }
       }`,
       {
@@ -507,9 +516,7 @@ export const records = {
           evidence: $evidence,
           idempotencyKey: $idempotencyKey
         ) {
-          record { ${RECORD_FIELDS} }
-          version
-          changedFields
+          ${recordWriteSelection(options.writeOnly)}
         }
       }`,
       {
@@ -547,9 +554,7 @@ export const records = {
           evidence: $evidence,
           idempotencyKey: $idempotencyKey
         ) {
-          record { ${RECORD_FIELDS} }
-          version
-          changedFields
+          ${recordWriteSelection(options.writeOnly)}
         }
       }`,
       {
@@ -585,7 +590,7 @@ export const records = {
           idempotencyKey: $idempotencyKey
         ) {
           changeKind
-          record { ${RECORD_FIELDS} }
+          record { ${options.writeOnly ? WRITE_ONLY_RECORD_FIELDS : RECORD_FIELDS} }
         }
       }`,
       {
@@ -861,7 +866,7 @@ export const tools = {
       `mutation CallScriptTool(
         $node: String!,
         $toolRef: String!,
-        $input: JSON!,
+        $input: JSON,
         $idempotencyKey: String
       ) {
         callScriptTool(

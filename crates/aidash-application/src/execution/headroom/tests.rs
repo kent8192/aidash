@@ -34,7 +34,6 @@ struct Scope {
 	knowledge: bool,
 	private_sources: usize,
 	document_error: bool,
-	pinned: usize,
 	deferred: bool,
 	standing: aidash_domain::standing_instructions::StandingInstructions,
 }
@@ -47,7 +46,6 @@ fn scope() -> Scope {
 		knowledge: true,
 		private_sources: 1,
 		document_error: false,
-		pinned: usize::MAX,
 		deferred: false,
 		standing: Default::default(),
 	}
@@ -103,11 +101,9 @@ impl PromptSources for Scope {
 		self.trace.lock().unwrap().push("snapshot".into());
 		let node = "aidash://local";
 		let mut root = crate::test_support::agent("agent");
+		root.config["exposure"] = json!({"version":"deferred@1"});
 		if !self.skills {
-			root.config["remove_default"] = json!(["skill_list", "skill_load", "skill_read"]);
-		}
-		if self.deferred {
-			root.config["exposure"] = json!({"version":"deferred@1"});
+			root.config["remove_default"] = json!(["skill_asset_read"]);
 		}
 		let mut extras = vec![];
 		if self.knowledge {
@@ -152,22 +148,18 @@ impl PromptSources for Scope {
 		self.trace.lock().unwrap().push("contracts".into());
 		DefinitionValidation::new(Arc::new(Contracts))
 	}
-	async fn pinned_headroom(&self, _: Uuid) -> Result<usize> {
-		self.trace.lock().unwrap().push("pinned".into());
-		Ok(self.pinned)
-	}
 }
 
 #[rstest]
 #[tokio::test]
-async fn pinned_context_saturates_after_current_definition_and_knowledge_reads(
+async fn deferred_budgets_reserve_headroom_after_definition_and_knowledge_reads(
 	scope: Scope,
 	run: RunMetadata,
 ) {
-	assert_eq!(request(&scope, &run).await.unwrap(), 0);
+	assert!(request(&scope, &run).await.unwrap() > 0);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
-		["snapshot", "documents", "contracts", "pinned"]
+		["snapshot", "documents", "contracts"]
 	);
 }
 
