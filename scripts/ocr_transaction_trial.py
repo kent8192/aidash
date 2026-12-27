@@ -11,7 +11,8 @@ Supply the following arrays, with times relative to the same UTC origin.
 * completions: seconds, page, item, task from committed successful settlements
   joined to the original page request and the final completed projection. Include
   the Journal receipt (Subnode and sequence) to distinguish repeated reads of
-  one settlement from two committed settlements for the same Task.
+  one settlement from two committed settlements for the same Task. Older
+  exports without receipts report the ratio but cannot certify a pass.
 * usage: seconds (attempt start), outcome, input_tokens and cache_read_tokens.
 * database: pg_stat_database counters at hours 0, 1, 2, 3. Include hour,
   database, postmaster_start, stats_reset, blks_hit, blks_read and deadlocks.
@@ -148,6 +149,7 @@ def summarize(trial):
     completed = [0, 0, 0]
     pages, items, tasks = {}, {}, {}
     receipts = {}
+    missing_receipts = set()
     for row in sorted(trial["completions"], key=lambda value: value["seconds"]):
         hour = window(row)
         if hour is None:
@@ -161,15 +163,23 @@ def summarize(trial):
         ):
             raise ValueError("a completed item needs a valid source page and Task")
         receipt = row.get("receipt")
-        if receipt is not None:
+        if receipt is None:
+            missing_receipts.add(page)
+        else:
             if not isinstance(receipt, str) or not receipt.strip():
                 raise ValueError("expected a Journal receipt identifier")
             owner = receipts.setdefault(receipt, (page, item, task))
             if owner != (page, item, task):
                 failures.append(f"receipt reused across completions for page {page}")
                 continue
-        if pages.get(page) == (item, task, receipt):
-            continue  # A repeated extraction of the same receipt.
+        if page in pages:
+            previous_item, previous_task, previous_receipt = pages[page]
+            if (item, task) == (previous_item, previous_task) and (
+                receipt is None or previous_receipt in (None, receipt)
+            ):
+                # Keep any known identity across mixed legacy and current reads.
+                pages[page] = (item, task, receipt or previous_receipt)
+                continue
         if page in requested and requested[page] != item:
             failures.append(f"wrong Item completed page {page}")
             continue
@@ -179,6 +189,8 @@ def summarize(trial):
         pages[page] = (item, task, receipt)
         items[item] = tasks[task] = page
         completed[hour] += 1
+    if missing_receipts:
+        holds.append(f"missing Journal receipts for {len(missing_receipts)} pages")
     if trial["exhausted"] or len(pages) == trial["page_count"]:
         holds.append("workload exhausted")
     if not completed[0]:

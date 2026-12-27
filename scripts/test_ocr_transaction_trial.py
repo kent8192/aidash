@@ -27,6 +27,7 @@ def fixture():
                 page=i + 1,
                 item=f"p{i + 1}",
                 task=f"t{i}",
+                receipt=f"team:{i + 1}",
             )
             for i in range(17)
         ],
@@ -40,7 +41,7 @@ class OcrTrial(unittest.TestCase):
         trial = fixture()
         trial["completions"][:0] = [
             dict(trial["completions"][0], seconds=2 * HOUR + 20),
-            dict(seconds=HOUR, page=100, item="p100", task="t100"),
+            dict(seconds=HOUR, page=100, item="p100", task="t100", receipt="team:100"),
             dict(seconds=END, page=101, item="p101", task="t101"),
         ]
         report = summarize(trial)
@@ -94,7 +95,6 @@ class OcrTrial(unittest.TestCase):
     def test_settlement_identity_distinguishes_a_reread_from_a_second_commit(self):
         trial = fixture()
         first = trial["completions"][0]
-        first["receipt"] = "team:17"
         trial["completions"].append(dict(first, seconds=2 * HOUR))
         report = summarize(trial)
         self.assertEqual(report["status"], "pass")
@@ -103,7 +103,28 @@ class OcrTrial(unittest.TestCase):
         trial["completions"][-1]["receipt"] = "team:19"
         self.assertEqual(summarize(trial)["status"], "fail")
         trial["completions"].pop()
-        trial["completions"][1]["receipt"] = "team:17"
+        trial["completions"][1]["receipt"] = first["receipt"]
+        self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_unverified_settlements_preserve_the_ratio_without_certifying_it(self):
+        for missing in (1, 17):
+            with self.subTest(missing=missing):
+                trial = fixture()
+                for row in trial["completions"][:missing]:
+                    del row["receipt"]
+                trial["completions"].append(dict(trial["completions"][0]))
+                report = summarize(trial)
+                self.assertEqual(report["hour3_over_hour1"], 0.7)
+                self.assertEqual(report["status"], "inconclusive")
+                trial["violations"].append("double publication")
+                self.assertEqual(summarize(trial)["status"], "fail")
+
+    def test_a_legacy_read_cannot_hide_or_invent_a_second_receipt(self):
+        trial = fixture()
+        first = trial["completions"][0]
+        trial["completions"].append(dict(first, seconds=HOUR, receipt=None))
+        self.assertEqual(summarize(trial)["status"], "inconclusive")
+        trial["completions"].append(dict(first, seconds=2 * HOUR, receipt="team:99"))
         self.assertEqual(summarize(trial)["status"], "fail")
 
     def test_a_correctness_violation_always_fails_even_if_never_completed(self):
