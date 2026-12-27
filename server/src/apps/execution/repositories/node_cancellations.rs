@@ -692,7 +692,7 @@ async fn settle_saved_run(
 			target,
 		};
 		if f.store
-			.finish_cancelled_declaration(scope, &delivery, token)
+			.finish_cancelled_declaration(f, scope, &delivery, token)
 			.await?
 		{
 			return Ok(true);

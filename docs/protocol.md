@@ -579,6 +579,16 @@ of the settlement it saved before the first send as `key`. The home answers a
 repeated `key` with its first result, although `revision` and `through_seq` may
 have changed since. Legacy key-based terminal requests remain supported.
 
+A receiver stop can come from local Node deletion. Before closing an unsent
+`could_not` declaration as cancelled, the receiver asks the Home for
+`run_message_cancelled_attempt` with the original `attempt_id`. This read-only
+command returns a boolean. The Home confirms only a committed cancellation
+without a Completion for the authenticated Node pair, Tenant, revoked grant,
+admission, Task and attempt. The receiver rechecks the attempt under its Run
+lock. A negative answer, a lost reply or an older Home leaves the existing
+failure delivery and retry path in charge. Frozen requests retain their
+original disposition and key.
+
 The fence migration backfills well-formed peer-prefixed corrections for active
 home tasks without requiring a local run row. Scoped admission fetches home
 history after authorization preflight, then imports it before allocating the

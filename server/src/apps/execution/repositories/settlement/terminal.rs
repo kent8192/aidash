@@ -1172,6 +1172,11 @@ impl RunEnd {
 		self.phase
 	}
 
+	pub(crate) fn can_reconcile_cancellation(&self, attempt: Uuid) -> bool {
+		self.attempt.id().is_some_and(|id| id.as_uuid() == attempt)
+			&& self.has_unsettled_declaration()
+	}
+
 	/// Check under the Run lock. Freezing a request updates its Context
 	/// without changing the revision the delivery worker claimed.
 	pub(crate) fn has_unsettled_declaration(&self) -> bool {

@@ -737,7 +737,7 @@ impl FailureScope for Failure {
 	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
 		self.federation
 			.store
-			.finish_cancelled_declaration(&claimed(), &self.record, self.token)
+			.finish_cancelled_declaration(&self.federation, &claimed(), &self.record, self.token)
 			.await
 			.map_err(Into::into)
 	}

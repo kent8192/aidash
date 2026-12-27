@@ -7871,6 +7871,22 @@ async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completi
 		p.admission,
 		declared.context.completion_attempt,
 	);
+	for (admission, id, confirmed) in [
+		(p.admission, attempt.as_uuid(), true),
+		(p.admission, Uuid::new_v4(), false),
+		(Uuid::new_v4(), attempt.as_uuid(), false),
+	] {
+		let (status, body) = command_refusals::command_as(
+			&p,
+			p.grant,
+			admission,
+			"run_message_cancelled_attempt",
+			json!({"attempt_id": id}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body, json!(confirmed));
+	}
 	for node in [&p.a, &p.b] {
 		// orm-query-exception: count all attempts in the same snapshot as the disposition.
 		let settlement: (Uuid, Uuid, String, Option<Uuid>, i64) = sqlx::query_as(
@@ -12080,11 +12096,13 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 /// The real final-completion owner survives deletion, while a cached Home cannot
 /// use restoration to admit a different effect.
 #[rstest::rstest]
-#[case::saved_finalization(false)]
-#[case::saved_failure(true)]
+#[case::saved_finalization(false, false)]
+#[case::saved_failure(true, false)]
+#[case::receiver_only_deletion_after_could_not(true, true)]
 #[tokio::test]
 async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	#[case] saved_failure: bool,
+	#[case] declared: bool,
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let mut p = scoped_pair;
@@ -12112,7 +12130,18 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	let task = home.task().await.unwrap();
 	let artifact =
 		aidash_domain::deliverable::Completion::new(task.id, &run.completion_key(), text, None);
-	run.context.final_completion = Some(Box::new(artifact.clone()));
+	if declared {
+		run.context.task_outcome = Some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: Some("The instrument is offline".into()),
+		});
+		run.causes.end(
+			aidash_domain::run_state::TerminalCause::declared(run.context.task_outcome.as_ref())
+				.unwrap(),
+		);
+	} else {
+		run.context.final_completion = Some(Box::new(artifact.clone()));
+	}
 	if saved_failure {
 		run.state = aidash_domain::RunState::Waiting(Box::new(
 			aidash_domain::WaitingState::FailureDelivery {
@@ -12295,6 +12324,24 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.as_str(),
 		if saved_failure { "FAILED" } else { "COMPLETED" }
 	);
+	if declared {
+		let attempt =
+			aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+		for store in [&p.a.store, &p.b.store] {
+			let disposition: String = sqlx::query_scalar(
+				&Query::select()
+					.column(Alias::new("disposition_kind"))
+					.from(Alias::new("execution_task_settlements"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("attempt_id").eq(Expr::value(attempt.as_uuid())))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+			assert_eq!(disposition, "failed");
+		}
+	}
 	// Cancel reports an already terminal semantic outcome without rewriting it.
 	let (status, terminal) = common::peer_request(
 		&p.ba,

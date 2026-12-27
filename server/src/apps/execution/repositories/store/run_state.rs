@@ -72,7 +72,7 @@ pub(crate) struct FailureDelivery {
 
 enum FailureResolution {
 	Delivered(Result<TaskStatus>),
-	CancelledDeclaration,
+	CancelledDeclaration(Uuid),
 }
 
 /// Cancelled Runs can settle even when no worker covers their requirements.
@@ -330,10 +330,11 @@ row)
 		Ok(())
 	}
 
-	/// Home cancelled the receiver before the declaration was sent. A failure
-	/// cannot be delivered under that admission. Keep its reason on the Run.
+	/// Local Node deletion also stops the receiver. Only a committed Home
+	/// cancellation for this exact attempt can replace failure delivery.
 	pub(crate) async fn finish_cancelled_declaration(
 		&self,
+		federation: &crate::federation::Federation,
 		scope: &TenancyScope,
 		delivery: &FailureDelivery,
 		worker: Uuid,
@@ -351,11 +352,31 @@ row)
 		{
 			return Ok(false);
 		}
+		let saved = self.run(scope, run.id).await?;
+		if saved.context.final_completion.is_some() || saved.context.final_settlement.is_some() {
+			return Ok(false);
+		}
+		let attempt =
+			aidash_domain::settlement::AttemptId::for_run(run.id, saved.context.completion_attempt)
+				.as_uuid();
+		let home = crate::federation::Home::for_delivery(federation.clone(), run.clone());
+		// A negative reply, an older Home or an unavailable peer leaves the
+		// existing delivery owner responsible for sending or persisting a retry.
+		if !matches!(
+			home.command::<bool>(
+				"run_message_cancelled_attempt",
+				json!({"attempt_id":attempt})
+			)
+			.await,
+			Ok(true)
+		) {
+			return Ok(false);
+		}
 		self.resolve_failure_delivery(
 			scope,
 			delivery,
 			worker,
-			FailureResolution::CancelledDeclaration,
+			FailureResolution::CancelledDeclaration(attempt),
 		)
 		.await
 	}
@@ -368,9 +389,11 @@ row)
 		resolution: FailureResolution,
 	) -> Result<bool> {
 		use aidash_domain::run_state::{CurrentWait, TransientError, WaitKind};
-		let (result, require_unsettled) = match resolution {
-			FailureResolution::Delivered(result) => (result, false),
-			FailureResolution::CancelledDeclaration => (Ok(TaskStatus::Cancelled), true),
+		let (result, confirmed_attempt) = match resolution {
+			FailureResolution::Delivered(result) => (result, None),
+			FailureResolution::CancelledDeclaration(attempt) => {
+				(Ok(TaskStatus::Cancelled), Some(attempt))
+			}
 		};
 		let (state, error, kind, causes) = match result {
 			Ok(status) => {
@@ -443,7 +466,9 @@ row)
 						let end = if state.phase().is_terminal() {
 							let end =
 								terminal_port::run_end_in(tx.as_mut(), m.id, state.phase()).await?;
-							if require_unsettled && !end.has_unsettled_declaration() {
+							if let Some(attempt) = confirmed_attempt
+								&& !end.can_reconcile_cancellation(attempt)
+							{
 								return Ok(None);
 							}
 							Some(end)
