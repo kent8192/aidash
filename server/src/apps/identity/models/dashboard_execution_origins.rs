@@ -109,10 +109,47 @@ impl DashboardExecutionOrigin {
 			.to_owned()
 	}
 
+	// A normal boundary can resume unfinished work for the acting subject.
+	// Filter before materializing either the saved or the legacy bindings.
+	fn unfinished(tenant: &str) -> reinhardt::query::SelectStatement {
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.to_owned()
+	}
+
+	pub(crate) async fn candidate_ids(
+		db: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subject: &str,
+	) -> Result<Vec<Uuid>> {
+		// orm-query-exception: Supply the actor mapping IDs as an IN subquery of the unfinished origin query.
+		let mappings = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_mappings"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("subject").eq(Expr::value(subject)))
+			.to_owned();
+		let query = Query::select()
+			.column(Alias::new("run_id"))
+			.from(Alias::new("dashboard_execution_origins"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("mapping_id").in_subquery(mappings))
+			.and_where(Expr::col("run_id").in_subquery(Self::unfinished(tenant)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query_scalar(&query)
+			.scalar_all(db)
+			.await
+	}
+
 	/// Read only real legacy grants. Do not probe missing epochs for unrelated identities.
 	pub(crate) async fn legacy_bindings(
 		db: &mut dyn TransactionExecutor,
 		tenant: &str,
+		subject: &str,
 		run: Option<Uuid>,
 	) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
 		let mut query = Self::legacy_runs();
@@ -123,6 +160,16 @@ impl DashboardExecutionOrigin {
 		if let Some(run) = run {
 			query
 				.and_where(Expr::col((Alias::new("e"), Alias::new("run_id"))).eq(Expr::value(run)));
+		} else {
+			query
+				.and_where(
+					Expr::col((Alias::new("e"), Alias::new("root_subject")))
+						.eq(Expr::value(subject)),
+				)
+				.and_where(
+					Expr::col((Alias::new("e"), Alias::new("run_id")))
+						.in_subquery(Self::unfinished(tenant)),
+				);
 		}
 		crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
 			.columns(&["run_id", "id", "identity_id"])

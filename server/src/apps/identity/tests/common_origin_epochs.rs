@@ -223,7 +223,8 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	};
 	let pool = pool.with_dashboard_policy(Some(policy.clone()));
 	let check = async || -> Result<()> {
-		let checks = crate::authorization::identity::OriginChecks::prepare(&pool, &scope).await?;
+		let checks =
+			crate::authorization::identity::OriginChecks::prepare(&pool, &scope, "alice").await?;
 		let mut tx = pool.begin(&scope).await?;
 		tx.origins = checks;
 		let checked = DashboardExecutionOrigin::require_current(&mut tx, run).await;
@@ -231,9 +232,10 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		checked
 	};
 	check().await.unwrap();
-	let stale_checks = crate::authorization::identity::OriginChecks::prepare(&pool, &scope)
-		.await
-		.unwrap();
+	let stale_checks =
+		crate::authorization::identity::OriginChecks::prepare(&pool, &scope, "alice")
+			.await
+			.unwrap();
 	// Admission can persist exactly the checked source and mapping revision.
 	let admitted = stale_checks.as_deref().unwrap();
 	assert_eq!(
@@ -481,6 +483,25 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			.unwrap();
 	}
 	tx.commit().await.unwrap();
+	use crate::authorization::identity::OriginChecks;
+	let own = OriginChecks::prepare(&pool, &scope, "alice")
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(own.has_origin(run) && own.has_origin(outage));
+	assert!(!own.has_origin(terminal) && !own.has_origin(cancelled));
+	let unrelated = OriginChecks::prepare(&pool, &scope, "unrelated")
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(!unrelated.has_origin(run));
+	assert!(!unrelated.was_mapped(credential));
+	let resumed = OriginChecks::for_worker(&pool, &scope, "alice", outage)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(resumed.has_origin(outage));
+	assert!(!resumed.has_origin(run));
 	database
 		.fixture(async |tx| {
 			DashboardIdentity::objects()

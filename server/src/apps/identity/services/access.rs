@@ -1359,7 +1359,8 @@ impl Access {
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		identity.check_binding_read_only(&store.pool).await?;
 		let scope = identity.tenancy()?;
-		let checks = super::identity::OriginChecks::prepare(&store.pool, &scope).await?;
+		let checks =
+			super::identity::OriginChecks::prepare(&store.pool, &scope, &identity.subject).await?;
 		let mut tx = store.pool.begin(&scope).await?;
 		tx.origins = checks;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
@@ -1485,7 +1486,8 @@ impl Access {
 			subject: subject.into(),
 		};
 		let scope = identity.tenancy()?;
-		let checks = super::identity::OriginChecks::prepare(&store.pool, &scope).await?;
+		let checks =
+			super::identity::OriginChecks::prepare(&store.pool, &scope, &identity.subject).await?;
 		let mut tx = store.pool.begin(&scope).await?;
 		tx.origins = checks;
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
@@ -1520,7 +1522,7 @@ impl Access {
 			let checks = match proof {
 				Proof::Now { .. } => {
 					identity.check_binding(pool).await?;
-					super::identity::OriginChecks::prepare(pool, &scope).await?
+					super::identity::OriginChecks::prepare(pool, &scope, &identity.subject).await?
 				}
 				Proof::AtRefresh(run) => {
 					identity.check_binding_read_only(pool).await?;

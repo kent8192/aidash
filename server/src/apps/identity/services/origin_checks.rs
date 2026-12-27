@@ -5,6 +5,9 @@ use crate::{Error, Result, database::native::Pool};
 use aidash_application::{OutsideTx, ports::accounts::Authority, tenancy::TenancyScope};
 use aidash_domain::{ForbiddenReason, accounts::DurableOrigin};
 use reinhardt::db::orm::Model;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
@@ -72,25 +75,62 @@ impl OriginChecks {
 		subject: &str,
 		run: Uuid,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, true, Some((subject, run))).await
+		Self::load(pool, scope, Some(subject), Some(run)).await
 	}
 
-	pub(crate) async fn prepare(pool: &Pool, scope: &TenancyScope) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, true, None).await
+	pub(crate) async fn prepare(
+		pool: &Pool,
+		scope: &TenancyScope,
+		subject: &str,
+	) -> Result<Option<Arc<Self>>> {
+		Self::load(pool, scope, Some(subject), None).await
 	}
 
 	pub(crate) async fn credentials(
 		pool: &Pool,
 		scope: &TenancyScope,
 	) -> Result<Option<Arc<Self>>> {
-		Self::load(pool, scope, false, None).await
+		Self::load(pool, scope, None, None).await
+	}
+
+	pub(crate) async fn candidate_subjects(
+		db: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+		subject: &str,
+	) -> Result<Vec<String>> {
+		// Producer::lend can enter a different subject while walking
+		// dependencies, including on a reopened worker. Restrict
+		// candidates to grants the reader could actually borrow.
+		// orm-query-exception: Select bound grant IDs as an IN subquery of the live producer query.
+		let bindings = Query::select()
+			.column(Alias::new("grant_id"))
+			.from(Alias::new("authorization_remote_execution"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_owned();
+		let query = Query::select()
+			.distinct()
+			.column(Alias::new("root_subject"))
+			.from(Alias::new("authorization_remote_grants"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("id").in_subquery(bindings))
+			.and_where(
+				crate::apps::identity::repositories::remote_grants::live_condition(
+					"authorization_remote_grants",
+				),
+			)
+			.to_string(PostgresQueryBuilder);
+		let mut subjects = crate::database::native::query_scalar::<String>(&query)
+			.scalar_all(db)
+			.await?;
+		subjects.push(subject.to_owned());
+		Ok(subjects)
 	}
 
 	async fn load(
 		pool: &Pool,
 		scope: &TenancyScope,
-		runs: bool,
-		worker: Option<(&str, Uuid)>,
+		subject: Option<&str>,
+		worker: Option<Uuid>,
 	) -> Result<Option<Arc<Self>>> {
 		let Some(authority) = pool.dashboard_policy().and_then(|p| p.authority) else {
 			return Ok(None);
@@ -107,8 +147,9 @@ impl OriginChecks {
 				let mut mappings = DashboardMapping::objects()
 					.filter(DashboardMapping::field_tenant().eq(tenant))
 					.filter(DashboardMapping::field_enabled().eq(true));
-				if let Some((subject, _)) = worker {
-					mappings = mappings.filter(DashboardMapping::field_subject().eq(subject));
+				if let Some(subject) = subject {
+					let subjects = Self::candidate_subjects(db, tenant, subject).await?;
+					mappings = mappings.filter(DashboardMapping::field_subject().is_in(subjects));
 				}
 				for row in mappings.all_with_db(db).await? {
 					checks.mappings.insert(
@@ -116,18 +157,25 @@ impl OriginChecks {
 						(row.identity_id(), row.credential_id(), row.revision),
 					);
 				}
-				if runs {
+				if let Some(subject) = subject {
 					for (run, mapping, source) in
-						DashboardExecutionOrigin::legacy_bindings(db, tenant, worker.map(|w| w.1))
+						DashboardExecutionOrigin::legacy_bindings(db, tenant, subject, worker)
 							.await?
 					{
 						checks.legacy.insert(run, (mapping, source));
 					}
-					let mut origins = DashboardExecutionOrigin::objects()
-						.filter(DashboardExecutionOrigin::field_tenant().eq(tenant));
-					if let Some((_, run)) = worker {
-						origins = origins.filter(DashboardExecutionOrigin::field_run_id().eq(run));
+					let ids = match worker {
+						Some(run) => vec![run],
+						None => {
+							DashboardExecutionOrigin::candidate_ids(db, tenant, subject).await?
+						}
+					};
+					if ids.is_empty() {
+						return Ok(checks);
 					}
+					let origins = DashboardExecutionOrigin::objects()
+						.filter(DashboardExecutionOrigin::field_run_id().is_in(ids))
+						.filter(DashboardExecutionOrigin::field_tenant().eq(tenant));
 					for row in origins.all_with_db(db).await? {
 						if let Ok(bound) = row.bound() {
 							checks
@@ -142,6 +190,7 @@ impl OriginChecks {
 		if checks.mappings.is_empty() && checks.saved.is_empty() && checks.legacy.is_empty() {
 			return Ok(Some(Arc::new(checks)));
 		}
+		let runs = subject.is_some();
 		let within_t = worker.is_some();
 		crate::database::provider_io::require_no_transaction("credential preflight");
 		crate::database::provider_io::try_isolated_root(move |outside| {
