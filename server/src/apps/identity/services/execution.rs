@@ -315,6 +315,7 @@ pub async fn note_outside_version(
 		Box::pin(async move {
 			invoke_run_tool(access, run, "deliverable_note").await?;
 			crate::apps::execution::repositories::deliverables::record(
+				store,
 				&mut **access.tx,
 				run,
 				key,
