@@ -2,6 +2,8 @@
 use super::DatabaseFixture;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::registry::EntityRef;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	apps::{execution::serializers::cache_salt::CacheSaltSettings, identity::models::Tenant},
 	registry::{Entry, Registry},
@@ -36,6 +38,13 @@ pub(crate) fn agent(id: &str) -> Entry {
 fn entry(kind: &str, id: &str, config: serde_json::Value) -> Entry {
 	serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id,"ja":id},"description":{"en":"fixture"},
 		"capabilities":[],"languages":["en","ja"],"config":config})).unwrap()
+}
+
+pub(crate) async fn register(registry: &Registry, entry: Entry) {
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	test_root(async |outside| registry.register(outside, &tenant, entry).await)
+		.await
+		.unwrap();
 }
 
 pub(crate) async fn setup_endpoint(
@@ -86,11 +95,19 @@ pub(crate) async fn setup_endpoint(
 		.unwrap();
 	tenant_roots::default_node_in(store.pool.fixture_driver(), "acme").await;
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
-	registry
-		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
+	aidash_server::database::test_root(async |outside| {
+		registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
 		.await
 		.unwrap();
-	registry.seed_system().await.unwrap();
 	// Leave room for the recall envelope and the default tools.
 	for definition in [
 		entry(
@@ -105,13 +122,7 @@ pub(crate) async fn setup_endpoint(
 		),
 		agent("a"),
 	] {
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				definition,
-			)
-			.await
-			.unwrap();
+		register(&registry, definition).await;
 	}
 	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
@@ -139,9 +150,10 @@ pub(crate) async fn setup_endpoint(
 		)
 		.await
 		.unwrap();
+	let administrator = administrator(&store).await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&store,
-		&administrator(&store).await,
+		&administrator,
 		thread.id,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
@@ -155,7 +167,6 @@ pub(crate) async fn setup_endpoint(
 	).await)).await.unwrap();
 	(store, registry, thread.id)
 }
-
 /// The Tenant Subject that carries the fixture's memory work. A Deployment
 /// Administrator holds no Tenant content authority (#484), so tests act as the
 /// Tenant's own Subject, "alice", whom the fixture policy defines and allows.
@@ -189,9 +200,16 @@ pub(crate) async fn administrator(store: &Store) -> aidash_server::authorization
 		))
 		.await;
 	}
-	let issued = authorization
-		.issue_credential("acme", "alice", 3600, "fixture")
-		.await
-		.unwrap();
-	authorization.authenticate(&issued.token).await.unwrap()
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "alice", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap()
 }

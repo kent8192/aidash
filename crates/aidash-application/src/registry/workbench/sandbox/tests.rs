@@ -173,7 +173,7 @@ impl SandboxRepository for Repository {
 			result
 		})
 	}
-	async fn purge(&self) -> Result<u64> {
+	async fn purge(&self, _outside: &mut crate::OutsideTx) -> Result<u64> {
 		self.state.lock().unwrap().calls.push("purge");
 		Ok(3)
 	}

@@ -1,5 +1,6 @@
 //! A purge deletes stored bytes with no transaction open (ADR 0220, 0234).
 use super::{TenantDeletion, capability_objects, claim};
+use crate::database::test_root;
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	database::provider_io,
@@ -255,7 +256,10 @@ async fn purging(database: DatabaseFixture, failures: usize) -> Fixture {
 	.execute(&pool)
 	.await
 	.unwrap();
-	let deletion = claim(&store).await.unwrap().remove(0);
+	let deletion = crate::database::test_root(async |outside| claim(outside, &store).await)
+		.await
+		.unwrap()
+		.remove(0);
 	Fixture {
 		_database: database,
 		_storage: storage,
@@ -284,11 +288,15 @@ async fn stored_bytes_are_deleted_without_a_transaction_and_again_after_a_failur
 	let f = purging(database.await, 1).await;
 
 	// The rows go first, so the failed attempt leaves bytes nothing names.
-	capability_objects(&f.store, &f.deletion).await.unwrap_err();
+	test_root(async |outside| capability_objects(outside, &f.store, &f.deletion).await)
+		.await
+		.unwrap_err();
 	assert_eq!(f.stored().await, 2);
 
 	// The step runs again and leaves nothing stored.
-	capability_objects(&f.store, &f.deletion).await.unwrap();
+	test_root(async |outside| capability_objects(outside, &f.store, &f.deletion).await)
+		.await
+		.unwrap();
 	assert_eq!(f.stored().await, 0);
 }
 
@@ -305,7 +313,9 @@ async fn a_purge_that_lost_its_tenant_deletes_no_bytes(#[future] database: Datab
 	.await
 	.unwrap();
 
-	capability_objects(&f.store, &f.deletion).await.unwrap_err();
+	test_root(async |outside| capability_objects(outside, &f.store, &f.deletion).await)
+		.await
+		.unwrap_err();
 
 	assert_eq!(f.stored().await, 2);
 }

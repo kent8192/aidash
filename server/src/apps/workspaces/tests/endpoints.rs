@@ -55,7 +55,8 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 	let members = format!("{path}/members");
 	let selection = json!({
 		"title":"Shared research thread","request":"Use the shared Scratch Space",
-		"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":id
+		"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":id,
+		"completion_review":false
 	});
 
 	let mut used_by = None;
@@ -105,6 +106,8 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 		);
 		if expected_status == 200 {
 			assert_eq!(&created["scratch_space_id"], id);
+			assert_eq!(created["completion_review"], false);
+			assert_eq!(created["revision"], 0);
 			used_by = created["id"].as_str().map(str::to_owned);
 			let listed = assert_json(owner.get(&format!("{path}/threads")).await.unwrap(), 200);
 			assert_eq!(listed["node_default"], false);
@@ -142,6 +145,9 @@ async fn scratch_membership_controls_discovery_and_thread_selection(
 	);
 	let mut settings = current["settings"].clone();
 	settings["capacity_bytes"] = json!(1_048_576);
+	settings["completion_review"] = json!(true);
+	settings["fold_verification"] =
+		json!({"integration_criteria":"Every subtotal matches its rows."});
 	let update = json!({"revision":current["revision"],"settings":settings});
 	assert_json(
 		owner.put(&settings_path, &update, "json").await.unwrap(),
@@ -200,7 +206,11 @@ async fn thread_round_trip_and_revision_conflict_preserve_saved_state(
 	let scratch: Uuid = serde_json::from_value(created["scratch_space_id"].clone()).unwrap();
 	// Act
 	let updated = member
-		.patch(&path, &json!({"revision":0,"title":"Step"}), "json")
+		.patch(
+			&path,
+			&json!({"revision":0,"title":"Step","completion_review":true}),
+			"json",
+		)
 		.await
 		.unwrap();
 	let stale = member
@@ -222,6 +232,29 @@ async fn thread_round_trip_and_revision_conflict_preserve_saved_state(
 	assert_eq!(saved.scratch_space_id, scratch);
 	assert_eq!(saved.revision, 1);
 	assert_eq!(saved.title, "Step");
+	assert_eq!(saved.completion_review, Some(true));
+	assert_eq!(snapshot["thread"]["completion_review"], true);
+	let renamed = assert_json(
+		member
+			.patch(&path, &json!({"revision":1,"title":"Next"}), "json")
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(renamed["completion_review"], true);
+	let inherited = assert_json(
+		member
+			.patch(
+				&path,
+				&json!({"revision":2,"title":"Next","completion_review":null}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert!(inherited["completion_review"].is_null());
+	assert_eq!(inherited["revision"], 3);
 }
 
 #[rstest]

@@ -4,6 +4,7 @@ use aidash_runner_protocol::{
 	BrowserCallRequest, BrowserStartRequest, CommandRequest, FileManifestRequest, FilePatchRequest,
 	FileReadRequest, FileSearchRequest, FileWriteRequest, LogRequest, McpCallRequest,
 	McpStartRequest, PreviewStartRequest, PythonStartRequest,
+	script::{ScriptRun, ScriptStop},
 	task::{
 		BackgroundEndedRequest, BrowserRequest, ChangeRequest, ClearThread, OperationRequest,
 		RefuseCommand, RunRequest, SpaceRequest, StopRun, ViewerHeartbeat,
@@ -24,15 +25,15 @@ pub(crate) enum Gate {
 
 /// The Scratch Space a request names, if it names one.
 pub(crate) trait Named {
-	fn space(&self) -> Option<&str> {
+	fn space(&self) -> Option<String> {
 		None
 	}
 }
 macro_rules! named {
 	($($request:ty),+) => {
 		$(impl Named for $request {
-			fn space(&self) -> Option<&str> {
-				Some(&self.scratch_space_id)
+			fn space(&self) -> Option<String> {
+				Some(self.scratch_space_id.to_string())
 			}
 		})+
 	};
@@ -52,6 +53,8 @@ named!(
 	PythonStartRequest,
 	RefuseCommand,
 	RunRequest,
+	ScriptRun,
+	ScriptStop,
 	SpaceRequest,
 	StopRun,
 	ViewerHeartbeat
@@ -62,8 +65,8 @@ impl Named for LogRequest {}
 impl Named for McpCallRequest {}
 impl Named for OperationRequest {}
 impl Named for ClearThread {
-	fn space(&self) -> Option<&str> {
-		Some(&self.settings.scratch_space_id)
+	fn space(&self) -> Option<String> {
+		Some(self.settings.scratch_space_id.to_string())
 	}
 }
 

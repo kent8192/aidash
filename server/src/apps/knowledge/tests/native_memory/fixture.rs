@@ -2,13 +2,14 @@
 use crate::apps::execution::test_database::DatabaseFixture;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{memory::Bank, registry::EntityRef};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{registry::Registry, store::Store};
 use serde_json::json;
 use uuid::Uuid;
 
 #[path = "shared.rs"]
 mod shared;
-pub(super) use shared::{administrator, agent, reference, setup_endpoint};
+pub(super) use shared::{administrator, agent, reference, register, setup_endpoint};
 
 pub(super) async fn setup(database: &DatabaseFixture) -> (Store, Registry, Uuid) {
 	setup_endpoint(

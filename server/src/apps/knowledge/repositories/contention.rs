@@ -61,8 +61,7 @@ pub(super) async fn waiter(store: &Store, holder: i32) -> i32 {
 	.expect("no PostgreSQL waiter on the held row")
 }
 
-/// The shared fixture's Agent "a" has legacy exposure. A participant that
-/// supplies Remote Grant memory needs the current Internal Preinstalled tools.
+/// Compare a restricted lookup binding with the unrestricted Home Agent.
 async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 	let (store, registry, thread) =
 		fixture::setup_endpoint(database, "http://127.0.0.1:9/v1", "alice").await;
@@ -75,20 +74,9 @@ async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 		"target":aidash_domain::registry::bindings::QualifiedRef::builtin(store.deployment.as_str(), "memory_read"),
 		"narrow":{"scope":{"scope":["node"]}}
 	}]);
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			restricted,
-		)
-		.await
-		.unwrap();
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	for definition in [restricted, agent] {
+		fixture::register(&registry, definition).await;
+	}
 	(store, thread)
 }
 

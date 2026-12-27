@@ -760,6 +760,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        # It signs App API tokens as the server does, and gets no other key of that Secret.
+        self.assertIn({'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': self.base['existingSecret'], 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}},
+            gateway['template']['spec']['containers'][0]['env'])
+        self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
         hpa = select(objects, 'HorizontalPodAutoscaler', '-egress')['spec']
@@ -950,6 +955,17 @@ class ChartsTest(unittest.TestCase):
             service = select(objects, 'Service', '-backend')['spec']
             self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
             self.assertIn(8444, [p['port'] for p in service['ports']])
+            # Script tools reach the App API through the gateway (#1657).
+            self.assertEqual(env['AIDASH_APP_API_URL']['value'],
+                             env['AIDASH_SECRET_ATTACHER_HOST']['value'].join(('http://', ':8080/')))
+            self.assertIn(8080, [p['port'] for p in service['ports']])
+        guarded = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres},
+                                           backendIngress={'podSelectors': [{'aidash.run/edge': 'env'}]}))
+        gateway = select(guarded, 'Deployment', '-egress')['spec']['selector']['matchLabels']
+        gateway = {key: value for key, value in gateway.items() if key != 'aidash.run/egress-ip-group'}
+        admitted = select(guarded, 'NetworkPolicy', '-backend')['spec']['ingress'][0]
+        self.assertIn({'podSelector': {'matchLabels': gateway}}, admitted['from'])
+        self.assertEqual(admitted['ports'], [{'protocol': 'TCP', 'port': 8080}])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
                   'audience': 'pr-1-tsec', 'kid': 'server-key-1'}

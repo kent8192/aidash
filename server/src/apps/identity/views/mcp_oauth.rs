@@ -68,7 +68,12 @@ pub async fn consent_page(
 	request: Request,
 	Query(input): Query<ConsentQuery>,
 ) -> ViewResult<Response> {
-	crate::http::response(mcp_oauth::consent_page(&service.runtime, request.headers, input).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::response(
+			mcp_oauth::consent_page(outside, &service.runtime, request.headers, input).await,
+		)
+	}))
+	.await
 }
 
 #[post("/oauth/consent", name = "mcp-consent", auth = "public")]
@@ -126,7 +131,11 @@ pub async fn revoke(
 /// `/mcp` until the MCP entrance lands (#1208): it challenges clients without
 /// a valid MCP token, naming where to sign in, and tells signed-in clients
 /// that the entrance is not available yet.
-async fn entrance(service: &DashboardSessions, request: &Request) -> ViewResult<Response> {
+async fn entrance(
+	outside: &mut aidash_application::OutsideTx,
+	service: &DashboardSessions,
+	request: &Request,
+) -> ViewResult<Response> {
 	let f = &service.runtime;
 	let Some(config) = f.config.dashboard_session() else {
 		return crate::http::response(Err(crate::Error::NotFound(
@@ -138,7 +147,7 @@ async fn entrance(service: &DashboardSessions, request: &Request) -> ViewResult<
 		mcp_oauth::resource_metadata(config.public_origin)
 	);
 	let signed_in = match mcp_oauth::access_token(&request.headers) {
-		Some(token) => mcp_oauth::session_record(f, token).await.is_ok(),
+		Some(token) => mcp_oauth::session_record(outside, f, token).await.is_ok(),
 		None => false,
 	};
 	if !signed_in {
@@ -162,7 +171,10 @@ pub async fn entrance_post(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	entrance(&service, &request).await
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		entrance(outside, &service, &request).await
+	}))
+	.await
 }
 
 #[get("/mcp", name = "mcp-entrance-stream", auth = "public")]
@@ -170,7 +182,10 @@ pub async fn entrance_get(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	entrance(&service, &request).await
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		entrance(outside, &service, &request).await
+	}))
+	.await
 }
 
 #[get("/api/mcp-clients", name = "mcp-clients-list", auth = "public")]
@@ -178,8 +193,13 @@ pub async fn list_clients(
 	#[inject] service: Depends<DashboardSessions>,
 	request: Request,
 ) -> ViewResult<Response> {
-	crate::http::json(mcp_oauth::list_clients(&service.runtime, &request.headers).await)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::json(
+			mcp_oauth::list_clients(outside, &service.runtime, &request.headers).await,
+		)
 		.map(|response| response.with_header("Cache-Control", "no-store"))
+	}))
+	.await
 }
 
 #[delete("/api/mcp-clients/{id}", name = "mcp-clients-revoke", auth = "public")]
@@ -188,9 +208,12 @@ pub async fn revoke_client(
 	request: Request,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::status(
-		mcp_oauth::revoke_client(&service.runtime, &request.headers, id)
-			.await
-			.map(|()| StatusCode::NO_CONTENT),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::http::status(
+			mcp_oauth::revoke_client(outside, &service.runtime, &request.headers, id)
+				.await
+				.map(|()| StatusCode::NO_CONTENT),
+		)
+	}))
+	.await
 }

@@ -352,6 +352,7 @@ pub(super) async fn hold(
 	let policy = aidash_domain::topology::journal::AdmissionPolicy {
 		conductor_requests: f.store.conductor_requests_enabled(),
 		image_hold_recovery: true,
+		journal_outer_edges: f.store.journal_outer_edges_enabled(),
 	};
 	let reason = message(name);
 	if !fence.pause_runs.is_empty() {
@@ -422,6 +423,7 @@ pub(super) async fn hold(
 				item: item.into(),
 				task,
 				held: true,
+				cause: None,
 			},
 			format!("image-capability-hold:{task}"),
 			policy,

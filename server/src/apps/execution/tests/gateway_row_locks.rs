@@ -2,6 +2,7 @@
 use super::{
 	MigrationFixture, deployment_command, fresh_database, moved_channel, postgres, settings,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use futures_util::FutureExt as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -428,7 +429,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	);
 	let provider = reinhardt::test::fixtures::server::test_server_guard(
 		reinhardt::ServerRouter::new()
-			.handler_arc("/", Arc::clone(&stub))
+			.handler_arc("/", stub.clone())
 			.handler_arc("/{*rest}", stub),
 	)
 	.await;
@@ -843,7 +844,11 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 						)
 					})
 					.unwrap();
-			let current = server_f.store.run(&acme_scope, cfg_run.id).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				server_f.store.run(outside, &acme_scope, cfg_run.id).await
+			})
+			.await
+			.unwrap();
 			assert_ne!(
 				current.phase(),
 				aidash_domain::RunPhase::Failed,
@@ -906,12 +911,15 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		refused(&egress, "deployment", &placement, "42501").await;
 		// Run the real worker startup projection on both role histories.
 		// SELECT * would fail before the activation consumer starts.
-		aidash_server::registry::Registry::new(
-			own_worker.clone(),
-			&aidash_domain::nodes::DeploymentId::parse("aidash://worker-test").unwrap(),
-		)
-		.unwrap()
-		.seed_system()
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::registry::Registry::new(
+				own_worker.clone(),
+				&aidash_domain::nodes::DeploymentId::parse("aidash://worker-test").unwrap(),
+			)
+			.unwrap()
+			.seed_system(outside)
+			.await
+		})
 		.await
 		.unwrap();
 		// Check the migrated schema, including columns missing from the ORM.

@@ -104,9 +104,13 @@ pub(crate) struct TenantActions {
 
 impl TenantActions {
 	/// Persist a removed GCIP Binding before opening the protected transaction.
-	pub(crate) async fn check_binding(&self, pool: &Pool) -> crate::Result<()> {
+	pub(crate) async fn check_binding(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+	) -> crate::Result<()> {
 		if let Actor::Subject(identity) = &self.actor {
-			identity.check_binding(pool).await?;
+			identity.check_binding(outside, pool).await?;
 		}
 		Ok(())
 	}

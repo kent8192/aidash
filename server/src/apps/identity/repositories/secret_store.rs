@@ -1,6 +1,6 @@
 //! Community Secret Store: independent short transactions and pinned AEAD
 //! reads (ADR 0170, ADR 0234). Every operation opens and closes its own
-//! database transaction via `Pool::scoped` / `Pool::scoped_with` so no
+//! database transaction via `Pool::scoped_with` so no
 //! transaction ever spans an OIDC or provider HTTP call.
 mod crypto;
 use super::super::models::secret_store::{RegisteredKey, Resource, Version};
@@ -24,13 +24,14 @@ use reinhardt::query::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct PostgresStore {
 	pool: crate::database::native::Pool,
 	current: String,
-	keys: BTreeMap<String, Key>,
+	keys: Arc<BTreeMap<String, Key>>,
 }
 pub(crate) struct RecoveryInventory {
 	pub versions: Vec<(String, i64)>,
@@ -68,7 +69,7 @@ fn recovery() -> TenancyScope {
 
 async fn run_scoped<T, E: Send>(
 	pool: &crate::database::native::Pool,
-	outside: Option<&mut OutsideTx>,
+	outside: &mut OutsideTx,
 	scope: &TenancyScope,
 	on_db_error: fn(crate::Error) -> E,
 	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> std::result::Result<T, E>,
@@ -79,22 +80,12 @@ async fn run_scoped<T, E: Send>(
 		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
 		crate::Error::Internal("the scoped work was rolled back".into())
 	};
-	let result = match outside {
-		Some(outside) => {
-			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
-				Ok(value) => Ok(value),
-				Err(error) => Err(roll_back(error)),
-			})
-			.await
-		}
-		None => {
-			pool.scoped(scope, async |tx| match work(tx).await {
-				Ok(value) => Ok(value),
-				Err(error) => Err(roll_back(error)),
-			})
-			.await
-		}
-	};
+	let result = pool
+		.scoped_with(outside, scope, async |tx| match work(tx).await {
+			Ok(value) => Ok(value),
+			Err(error) => Err(roll_back(error)),
+		})
+		.await;
 	match result {
 		Ok(value) => Ok(value),
 		Err(error) => {
@@ -177,12 +168,13 @@ fn webhook_resource(trigger: Uuid) -> String {
 }
 
 impl PostgresStore {
-	async fn scoped<T>(
+	async fn scoped_with<T>(
 		&self,
+		outside: &mut OutsideTx,
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 	) -> Result<T> {
-		run_scoped(&self.pool, None, scope, native_db_error, work).await
+		run_scoped(&self.pool, outside, scope, native_db_error, work).await
 	}
 
 	/// Replace one trigger's secret on the transaction holding the trigger.
@@ -213,6 +205,7 @@ impl PostgresStore {
 
 	pub(crate) async fn verify_webhook(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		trigger: Uuid,
 		body: &[u8],
@@ -220,7 +213,12 @@ impl PostgresStore {
 	) -> Result<bool> {
 		let resource = webhook_resource(trigger);
 		match self
-			.read_pinned(None, tenant, &resource, &format!("{resource}/versions/1"))
+			.read_pinned(
+				outside,
+				tenant,
+				&resource,
+				&format!("{resource}/versions/1"),
+			)
 			.await
 		{
 			Ok(secret) => Ok(aidash_capability::webhook::signature_valid(
@@ -239,7 +237,7 @@ impl PostgresStore {
 	/// Registers one empty resource of any namespace for `tenant`.
 	async fn create_resource(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: String,
 	) -> Result<()> {
@@ -417,12 +415,13 @@ impl PostgresStore {
 		Ok(format!("{resource}/versions/{n}"))
 	}
 	pub async fn new(
+		outside: &mut aidash_application::OutsideTx,
 		pool: crate::database::native::Pool,
 		current: SecretString,
 		retired: Vec<SecretString>,
 	) -> Result<Self> {
 		let store = Self::from_keys(pool, current, retired)?;
-		store.verify_registry().await?;
+		store.verify_registry(outside).await?;
 		Ok(store)
 	}
 	fn from_keys(
@@ -440,11 +439,12 @@ impl PostgresStore {
 		Ok(Self {
 			pool,
 			current,
-			keys,
+			keys: Arc::new(keys),
 		})
 	}
 	/// Offline recovery checks known keys without registering a replacement key.
 	pub(crate) async fn for_recovery(
+		outside: &mut aidash_application::OutsideTx,
 		pool: crate::database::native::Pool,
 		current: SecretString,
 		retired: Vec<SecretString>,
@@ -452,7 +452,7 @@ impl PostgresStore {
 		let store = Self::from_keys(pool, current, retired)?;
 		// The key registry is Deployment-wide.
 		store
-			.scoped(&TenancyScope::NoTenant, async |tx| {
+			.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 				let registered = RegisteredKey::objects()
 					.all()
 					.all_with_executor(tx.as_mut())
@@ -472,8 +472,11 @@ impl PostgresStore {
 		}
 		Ok(())
 	}
-	pub(crate) async fn recovery_inventory(&self) -> Result<RecoveryInventory> {
-		self.scoped(&recovery(), async |tx| {
+	pub(crate) async fn recovery_inventory(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<RecoveryInventory> {
+		self.scoped_with(outside, &recovery(), async |tx| {
 			// Recovery inspects references only, never encrypted version payloads.
 			let (sql, values) = Query::select()
 				.columns(["resource", "version", "key_id"].map(Alias::new))
@@ -514,8 +517,12 @@ impl PostgresStore {
 		})
 		.await
 	}
-	pub(crate) async fn remove_unavailable(&self, inventory: &RecoveryInventory) -> Result<()> {
-		self.scoped(&recovery(), async |tx| {
+	pub(crate) async fn remove_unavailable(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		inventory: &RecoveryInventory,
+	) -> Result<()> {
+		self.scoped_with(outside, &recovery(), async |tx| {
 			let mut versions = inventory.versions.clone();
 			versions.sort();
 			versions.dedup();
@@ -555,8 +562,8 @@ impl PostgresStore {
 		})
 		.await
 	}
-	async fn verify_registry(&self) -> Result<()> {
-		self.scoped(&TenancyScope::NoTenant, async |tx| {
+	async fn verify_registry(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+		self.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 			// Serialize the empty-registry decision as well as concurrent first boot/rotation.
 			lock(
 				tx.as_mut(),
@@ -622,7 +629,8 @@ impl PostgresStore {
 		// Count unavailable key identifiers without loading every encrypted payload.
 		// Versions belong to Tenants, so the count reads in a Deployment Scope.
 		let unavailable = self
-			.scoped(
+			.scoped_with(
+				outside,
 				&TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile),
 				async |tx| {
 					let (sql, values) = Query::select()
@@ -660,7 +668,7 @@ impl PostgresStore {
 	}
 	async fn read_pinned(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		version: &str,
@@ -711,7 +719,7 @@ impl PostgresStore {
 
 	async fn add_version_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		key_material: &SecretString,
@@ -727,7 +735,7 @@ impl PostgresStore {
 
 	async fn versions_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<Vec<String>> {
@@ -750,7 +758,7 @@ impl PostgresStore {
 
 	async fn destroy_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		version: &str,
 	) -> Result<()> {
@@ -764,7 +772,7 @@ impl PostgresStore {
 
 	async fn delete_scoped(
 		&self,
-		outside: Option<&mut OutsideTx>,
+		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		only_empty: bool,
@@ -808,21 +816,33 @@ fn map_read_failure(failure: ReadFailure) -> Error {
 }
 #[async_trait]
 impl KeyMaterialReader for PostgresStore {
-	async fn read(&self, tenant: &str, resource: &str, version: &str) -> Result<SecretString> {
-		self.read_pinned(None, tenant, resource, version)
-			.await
-			.map_err(map_read_failure)
-	}
-	async fn read_with(
+	async fn read(
 		&self,
 		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		version: &str,
 	) -> Result<SecretString> {
-		self.read_pinned(Some(outside), tenant, resource, version)
+		self.read_pinned(outside, tenant, resource, version)
 			.await
 			.map_err(map_read_failure)
+	}
+	async fn read_isolated(
+		&self,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		let store = self.clone();
+		let (tenant, resource, version) =
+			(tenant.to_owned(), resource.to_owned(), version.to_owned());
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { store.read(outside, &tenant, &resource, &version).await })
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 }
 #[async_trait]
@@ -833,32 +853,39 @@ impl Store for PostgresStore {
 	fn resource(&self, id: Uuid) -> String {
 		format!("aidash-store/provider-credentials/{id}")
 	}
-	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(None, tenant, self.resource(id)).await
-	}
-	async fn create_connection(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(None, tenant, self.connection_resource(id))
-			.await
-	}
-	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(None, tenant, self.plan_resource(id))
-			.await
-	}
-	async fn create_plan_with(
+	async fn create(
 		&self,
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		id: Uuid,
 	) -> Result<()> {
-		self.create_resource(Some(outside), tenant, self.plan_resource(id))
+		self.create_resource(outside, tenant, self.resource(id))
 			.await
 	}
-	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> Result<()> {
+	async fn create_connection(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.create_resource(outside, tenant, self.connection_resource(id))
+			.await
+	}
+	async fn create_plan(&self, outside: &mut OutsideTx, tenant: &str, id: Uuid) -> Result<()> {
+		self.create_resource(outside, tenant, self.plan_resource(id))
+			.await
+	}
+	async fn create_oauth_client(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
 		// A replacement or interrupted write reuses the resource and its
 		// version counter. Other namespaces keep their existing create rules.
 		let resource = self.oauth_client_resource(id);
 		resource_id(&resource)?;
-		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+		self.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			let row = Self::ensure_resource(tx.as_mut(), tenant, &resource).await?;
 			if row.retired_at.is_some() {
 				return Err(retired());
@@ -867,47 +894,50 @@ impl Store for PostgresStore {
 		})
 		.await
 	}
-	async fn create_secret(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(None, tenant, self.secret_resource(id))
+	async fn create_secret(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.create_resource(outside, tenant, self.secret_resource(id))
 			.await
 	}
-	async fn create_site_signin(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(None, tenant, self.site_signin_resource(id))
+	async fn create_site_signin(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.create_resource(outside, tenant, self.site_signin_resource(id))
 			.await
 	}
 	async fn add_version(
-		&self,
-		tenant: &str,
-		resource: &str,
-		key_material: &SecretString,
-	) -> Result<String> {
-		self.add_version_scoped(None, tenant, resource, key_material)
-			.await
-	}
-	async fn add_version_with(
 		&self,
 		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 		key_material: &SecretString,
 	) -> Result<String> {
-		self.add_version_scoped(Some(outside), tenant, resource, key_material)
+		self.add_version_scoped(outside, tenant, resource, key_material)
 			.await
 	}
-	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
-		self.versions_scoped(None, tenant, resource).await
-	}
-	async fn versions_with(
+	async fn versions(
 		&self,
 		outside: &mut OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<Vec<String>> {
-		self.versions_scoped(Some(outside), tenant, resource).await
+		self.versions_scoped(outside, tenant, resource).await
 	}
-	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
+	async fn disable(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
 		let (resource, n) = version_id(version)?;
-		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+		self.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
 			if let Some(mut row) =
 				crate::database::lock_order::queries::query_optional_model::<Version>(
 					tx.as_mut(),
@@ -939,31 +969,19 @@ impl Store for PostgresStore {
 		})
 		.await
 	}
-	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
-		self.destroy_scoped(None, tenant, version).await
+	async fn destroy(&self, outside: &mut OutsideTx, tenant: &str, version: &str) -> Result<()> {
+		self.destroy_scoped(outside, tenant, version).await
 	}
-	async fn destroy_with(
+	async fn delete(&self, outside: &mut OutsideTx, tenant: &str, resource: &str) -> Result<()> {
+		self.delete_scoped(outside, tenant, resource, false).await
+	}
+	async fn delete_emptied(
 		&self,
-		outside: &mut OutsideTx,
-		tenant: &str,
-		version: &str,
-	) -> Result<()> {
-		self.destroy_scoped(Some(outside), tenant, version).await
-	}
-	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
-		self.delete_scoped(None, tenant, resource, false).await
-	}
-	async fn delete_with(
-		&self,
-		outside: &mut OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		resource: &str,
 	) -> Result<()> {
-		self.delete_scoped(Some(outside), tenant, resource, false)
-			.await
-	}
-	async fn delete_emptied(&self, tenant: &str, resource: &str) -> Result<()> {
-		self.delete_scoped(None, tenant, resource, true).await
+		self.delete_scoped(outside, tenant, resource, true).await
 	}
 }
 

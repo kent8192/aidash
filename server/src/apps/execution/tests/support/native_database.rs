@@ -1,3 +1,4 @@
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 // Some isolated test binaries use just this fixture and others use both.
 #[allow(clippy::duplicate_mod)]
@@ -235,10 +236,9 @@ pub fn database(postgres_container: PostgresFuture, temp_dir: TempDir) -> Databa
 				.await
 				.expect("migrations are idempotent");
 		assert!(repeated.applied.is_empty());
-		let connection =
-			BackendConnection::connect_postgres_with_pool_size(&logins.server_url, Some(12))
-				.await
-				.expect("connect Reinhardt to the isolated test database as the server");
+		let connection = aidash_server::database::runtime::connect(&logins.server_url, 12)
+			.await
+			.expect("connect Reinhardt to the isolated test database as the server");
 		// The lease is the fixture's own handle for seeding and inspecting rows of
 		// every Tenant, so its sessions hold the test-fixture Deployment Scope.
 		// The connection stays strict: server code under test opens its own scopes.

@@ -150,7 +150,7 @@ mod tests {
 	#[rstest]
 	#[case::invalid("memory_amend", Error::Invalid("bad path".into()), "rejected", "invalid_input")]
 	#[case::conflict("memory_amend", Error::Conflict("stale".into()), "rejected", "conflict")]
-	#[case::absent("skill_load", Error::NotFound("row".into()), "rejected", "not_found")]
+	#[case::absent("capability_load", Error::NotFound("row".into()), "rejected", "not_found")]
 	#[case::expired("journal_read", Error::JournalExpired, "rejected", "journal_expired")]
 	#[case::busy(
 		"journal_query",
@@ -213,7 +213,7 @@ mod tests {
 	) {
 		let value = json!({"status":"blocked","error":{"code":blocked,"message":"words"}});
 
-		let result = envelope(settle("skill_load", Ok(value)));
+		let result = envelope(settle("capability_load", Ok(value)));
 
 		assert_eq!(result["status"], "rejected", "{result}");
 		assert_eq!(result["error"]["code"], code, "{result}");

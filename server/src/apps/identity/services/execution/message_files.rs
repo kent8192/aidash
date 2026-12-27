@@ -68,6 +68,7 @@ pub(super) trait SendPhases: Send {
 	/// Phase 3, in a second short transaction.
 	async fn complete(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: &Self::Admitted,
 		staged: Vec<Self::Staged>,
 	) -> Result<()>;
@@ -86,7 +87,7 @@ pub(super) async fn three_phases<P: SendPhases>(
 		staged.push(phases.stage(outside, &admitted, index).await?);
 	}
 	// Completion takes the staged files. A refusal releases what it did not attach.
-	phases.complete(&admitted, staged).await
+	phases.complete(outside, &admitted, staged).await
 }
 
 /// A local `thread_message` with files.
@@ -186,8 +187,7 @@ impl SendPhases for Local<'_> {
 		let prepared = loop {
 			let placed = rounds.take();
 			let attempt = async {
-				let outer = worker.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let mut access = worker.under_lease(outside).await?;
 				let prepare: Result<Option<(String, _)>> = async {
 					this.writable(&mut access).await?;
 					// Older successful posts predate the receipt. The invocation
@@ -220,21 +220,10 @@ impl SendPhases for Local<'_> {
 		let Some((tenant, pod)) = prepared? else {
 			return Ok(None);
 		};
-		let paths = this.paths;
-		// The Runner is called with the lease given up (ADR 0224).
-		let files = worker
-			.with_lease_released(
-				this.store,
-				this.run,
-				Box::pin(async {
-					aidash_application::capabilities::files::snapshot_message_files(
-						outside, pod, paths,
-					)
-					.await
-					.map_err(Error::from)
-				}),
-			)
-			.await?;
+		let files = aidash_application::capabilities::files::snapshot_message_files(
+			outside, pod, this.paths,
+		)
+		.await?;
 		// An Agent describes every image it posts, so people and Agents
 		// that cannot see it can still find and understand it (#622
 		// decision 7).
@@ -256,8 +245,7 @@ impl SendPhases for Local<'_> {
 		this.store
 			.capabilities
 			.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
-		let outer = worker.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let mut access = worker.under_lease(outside).await?;
 		let fits = async {
 			if this
 				.store
@@ -287,54 +275,52 @@ impl SendPhases for Local<'_> {
 		admitted: &Admitted,
 		index: usize,
 	) -> Result<StagedFile> {
-		let store = self.store;
-		self.worker
-			.with_lease_released(
-				self.store,
-				self.run,
-				Box::pin(StagedFile::stream(
-					outside,
-					store,
-					&admitted.tenant,
-					&admitted.files,
-					index,
-				)),
-			)
-			.await
+		StagedFile::stream(
+			outside,
+			self.store,
+			&admitted.tenant,
+			&admitted.files,
+			index,
+		)
+		.await
 	}
 
-	async fn complete(&mut self, admitted: &Admitted, staged: Vec<StagedFile>) -> Result<()> {
-		let digests = admitted
-			.files
-			.files
-			.iter()
-			.zip(&staged)
-			.map(|((file, _), staged)| (file.path.as_str(), staged.object.digest()))
-			.collect();
-		let (store, run) = (self.store, self.run);
+	async fn complete(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Admitted,
+		staged: Vec<StagedFile>,
+	) -> Result<()> {
 		// Admit again on the Run as it is now, not as it was when the files
-		// began to move. The Space Base's manifest is read from storage, so the
-		// lease is still given up (ADR 0224).
-		let unchanged = self
-			.worker
-			.with_lease_released(
-				self.store,
-				self.run,
-				Box::pin(async {
-					let current = store
-						.run(&TenancyScope::tenant(&admitted.tenant)?, run.id)
-						.await?;
-					if current.metadata().phase.is_terminal()
-						|| current.control != aidash_domain::RunControl::Active
-					{
-						return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
-					}
-					task_pods::unchanged(store, &admitted.tenant, run.task_id, digests).await
-				}),
+		// began to move.
+		let current = self
+			.store
+			.run(
+				outside,
+				&TenancyScope::tenant(&admitted.tenant)?,
+				self.run.id,
 			)
 			.await?;
-		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		if current.metadata().phase.is_terminal()
+			|| current.control != aidash_domain::RunControl::Active
+		{
+			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		}
+		let unchanged = task_pods::unchanged(
+			outside,
+			self.store,
+			&admitted.tenant,
+			self.run.task_id,
+			admitted
+				.files
+				.files
+				.iter()
+				.zip(&staged)
+				.map(|((file, _), staged)| (file.path.as_str(), staged.object.digest()))
+				.collect(),
+		)
+		.await?;
+		let mut access = self.worker.under_lease(outside).await?;
 		let checked: Result<bool> = async {
 			self.writable(&mut access).await?;
 			self.posted(&mut access).await
@@ -346,7 +332,7 @@ impl SendPhases for Local<'_> {
 			Ok(false) => {}
 			Err(error) => return access.finish(Err(error)).await,
 		}
-		let mut lease = crate::collaboration::access::Lease::from_access(access);
+		let mut lease = crate::collaboration::access::Lease::from_borrowed(&mut access);
 		let result: Result<()> = async {
 			let mut ids = Vec::with_capacity(staged.len());
 			for (index, ((file, _), staged)) in admitted.files.files.iter().zip(staged).enumerate()
@@ -414,7 +400,7 @@ impl SendPhases for Local<'_> {
 			Ok(())
 		}
 		.await;
-		lease.finish(result).await
+		access.finish(result).await
 	}
 }
 

@@ -111,12 +111,14 @@ pub trait TaskPodDirectory: Send + Sync {
 	/// Return the deadline and the claim UID observed for this Layer at that check.
 	async fn lease(
 		&self,
+		outside: &mut crate::OutsideTx,
 		placement: &TaskPlacement,
 		cleanup: bool,
 	) -> Result<(i64, Option<String>)>;
 
 	async fn placements(
 		&self,
+		outside: &mut crate::OutsideTx,
 		space: Option<uuid::Uuid>,
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
@@ -155,6 +157,7 @@ pub enum PodStart {
 pub trait SpaceBaseRepository: Send + Sync {
 	async fn publish(
 		&self,
+		outside: &mut crate::OutsideTx,
 		tenant: &str,
 		space: uuid::Uuid,
 		expected: Option<Digest>,

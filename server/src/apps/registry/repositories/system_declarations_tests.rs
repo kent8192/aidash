@@ -2,6 +2,8 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::authorization::{Authorization, catalog, identity::Actor};
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::egress_tests::statements::recorded;
 use crate::store::Store;
 use aidash_domain::registry::EntityRef;
@@ -62,7 +64,9 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 		id: built.id.clone(),
 		version: built.version.clone(),
 	};
-	registry.seed_system().await.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(stored(&store, &tenant, &reference).await, built);
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -81,11 +85,18 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 	))
 	.await
 	.unwrap();
-	let issued = authorization
-		.issue_credential("acme", "reader", 3600, "fixture")
-		.await
-		.unwrap();
-	let Actor::Subject(reader) = authorization.authenticate(&issued.token).await.unwrap() else {
+	let issued = test_root(async |outside| {
+		authorization
+			.issue_credential(outside, "acme", "reader", 3600, "fixture")
+			.await
+	})
+	.await
+	.unwrap();
+	let Actor::Subject(reader) = crate::database::test_root(async |outside| {
+		authorization.authenticate(outside, &issued.token).await
+	})
+	.await
+	.unwrap() else {
 		panic!("expected a Tenant subject");
 	};
 	let mut stale = built.clone();
@@ -130,7 +141,9 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 	assert_eq!(listed, [single]);
 	assert_eq!(stored(&store, &tenant, &reference).await, stale);
 
-	registry.seed_system().await.unwrap();
+	test_root(async |outside| registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	assert_eq!(stored(&store, &tenant, &reference).await, built);
 
 	// A registration in another Tenant cannot make this build's entry visible.

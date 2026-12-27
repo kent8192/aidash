@@ -443,17 +443,6 @@ fn read_argument(
 		.transpose()
 }
 
-pub fn skill_read_range(call: &aidash_domain::provider::ToolCall) -> Result<ThreadReadRange> {
-	let offset = read_argument(call, "Skill read", "offset")?.unwrap_or(0);
-	let requested = read_argument(call, "Skill read", "max_chars")?.unwrap_or(8000);
-	if requested > 16_000 {
-		return Err(Error::Invalid(
-			"Skill read max_chars must not exceed 16000".into(),
-		));
-	}
-	Ok(ThreadReadRange { offset, requested })
-}
-
 pub fn journal_read_range(call: &aidash_domain::provider::ToolCall) -> Result<ThreadReadRange> {
 	let offset = read_argument(call, "Journal read", "offset")?.unwrap_or(0);
 	let requested = read_argument(call, "Journal read", "max_chars")?.unwrap_or(4000);
@@ -500,7 +489,7 @@ pub fn skill_asset_result(output: &Value, chars: usize) -> Value {
 	result
 }
 
-pub fn skill_read_result(output: &Value, chars: usize) -> Value {
+pub fn journal_read_result(output: &Value, chars: usize) -> Value {
 	let mut result = output.clone();
 	let original = output["text"].as_str().unwrap_or_default();
 	let text: String = original.chars().take(chars).collect();
@@ -514,7 +503,7 @@ pub fn skill_read_result(output: &Value, chars: usize) -> Value {
 	if end == 0 && !original.is_empty() {
 		result["deferred"] = json!(true);
 		result["message"] = json!(
-			"No request budget remains for this Skill file. Continue on a later turn; do not repeat this read now."
+			"No request budget remains for this Journal read. Continue on a later turn; do not repeat this read now."
 		);
 	}
 	result
@@ -532,13 +521,6 @@ pub fn deferred_thread_read(call: &aidash_domain::provider::ToolCall) -> Box<Def
 			"Retry this {} after reducing the retained context; its result envelope did not fit.",
 			call.name
 		),
-		call: call.clone(),
-	})
-}
-
-pub fn deferred_skill_read(call: &aidash_domain::provider::ToolCall) -> Box<DeferredRead> {
-	Box::new(DeferredRead {
-		message: "Retry this skill_read after reducing the retained context; its result envelope did not fit.".into(),
 		call: call.clone(),
 	})
 }
@@ -586,7 +568,6 @@ pub fn tool_result_plan(
 ) -> Result<(ThreadReadRange, Option<Value>)> {
 	let range = match fitting {
 		ResultFitting::ThreadRecord => thread_read_range(call)?,
-		ResultFitting::SkillText => skill_read_range(call)?,
 		ResultFitting::JournalText => journal_read_range(call)?,
 		ResultFitting::SkillAsset => skill_asset_range(call)?,
 		// A description is recorded whole, so it has no range to narrow.
@@ -616,8 +597,7 @@ pub fn result_plan(pending: &ToolCallState, fitting: ResultFitting) -> &Option<R
 	match fitting {
 		ResultFitting::ThreadRecord => &pending.thread_read_plan,
 		// Skill and capability reads share one prepared slot; a plan matches only its call.
-		ResultFitting::SkillText
-		| ResultFitting::JournalText
+		ResultFitting::JournalText
 		| ResultFitting::JournalSearch
 		| ResultFitting::SkillAsset
 		| ResultFitting::CapabilityDescription
@@ -631,8 +611,7 @@ pub fn result_plan_mut(
 ) -> &mut Option<ReadPlan> {
 	match fitting {
 		ResultFitting::ThreadRecord => &mut pending.thread_read_plan,
-		ResultFitting::SkillText
-		| ResultFitting::JournalText
+		ResultFitting::JournalText
 		| ResultFitting::JournalSearch
 		| ResultFitting::SkillAsset
 		| ResultFitting::CapabilityDescription
@@ -655,10 +634,6 @@ pub fn defer_result(
 		ResultFitting::ThreadRecord => {
 			state.deferred_thread_read = Some(deferred_thread_read(call));
 			RunEventKind::ReadDeferred
-		}
-		ResultFitting::SkillText => {
-			state.deferred_skill_read = Some(deferred_skill_read(call));
-			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::JournalText | ResultFitting::JournalSearch => {
 			state.deferred_skill_read = Some(Box::new(DeferredRead {

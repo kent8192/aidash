@@ -380,7 +380,8 @@ spec:
     - { name: attachment, port: 8444, targetPort: 8444 }
 {{- with .Values.backendIngress.podSelectors }}
 ---
-# Only the listed same-namespace Pods (and this release's frontend) reach the API.
+# Only the listed same-namespace Pods (and this release's frontend and Egress gateway)
+# reach the API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -398,6 +399,9 @@ spec:
         {{- end }}
         {{- if $.Values.frontend.enabled }}
         - podSelector: { matchLabels: { app.kubernetes.io/instance: {{ $.Release.Name | quote }}, app.kubernetes.io/component: frontend } }
+        {{- end }}
+        {{- if $.Values.execution.egress.enabled }}
+        - podSelector: { matchLabels: {{ include "aidash.egressSelector" $ }} }
         {{- end }}
       ports: [{ protocol: TCP, port: 8080 }]
 {{- end }}
