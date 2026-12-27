@@ -27,11 +27,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::management::areas,
 	)?;
-	contracts.response::<_, crate::apps::execution::capabilities::serializers::contracts::Area>(
+	contracts.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Area>(
 		document,
 		views::management::area_for_run,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::management::area_for_run, &["Uuid"])?;
 	contracts
@@ -177,11 +175,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::management::skill_read,
 	)?;
 	contracts.path(document, views::management::skill_read, &["Uuid"])?;
-	contracts.response::<_, crate::apps::execution::capabilities::serializers::contracts::Area>(
+	contracts.json_ok::<_, crate::apps::execution::capabilities::serializers::contracts::Area>(
 		document,
 		views::management::thread_run,
-		200,
-		"application/json",
 	)?;
 	contracts.request::<_, crate::apps::execution::capabilities::serializers::contracts::Enqueue>(
 		document,
@@ -300,11 +296,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			views::management::python_cancel,
 		)?;
 	contracts.path(document, views::management::python_cancel, &["Uuid"])?;
-	contracts.response::<_, crate::apps::execution::capabilities::serializers::references::Added>(
+	contracts.json_ok::<_, crate::apps::execution::capabilities::serializers::references::Added>(
 		document,
 		views::management::reference_create,
-		200,
-		"application/json",
 	)?;
 	contracts
 		.request::<_, crate::apps::execution::capabilities::serializers::references::FromUpload>(
@@ -380,18 +374,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		document,
 		views::previews::remote_ticket,
 	)?;
-	contracts.response::<_, aidash_domain::federation::preview::Ticket>(
+	contracts.json_ok::<_, aidash_domain::federation::preview::Ticket>(
 		document,
 		views::previews::remote_ticket,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::previews::remote_inspect, &["Uuid"])?;
-	contracts.response::<_, aidash_domain::federation::preview::Inspection>(
+	contracts.json_ok::<_, aidash_domain::federation::preview::Inspection>(
 		document,
 		views::previews::remote_inspect,
-		200,
-		"application/json",
 	)?;
 	contracts.path(document, views::live_previews::live_preview, &["Uuid"])?;
 	contracts
@@ -425,46 +415,20 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		use crate::apps::execution::capabilities::serializers::capacity::{
 			CapacityLimitsInput, CapacityLimitsList, CapacityLimitsRemoved, CapacityLimitsRow,
 		};
-		contracts.response::<_, Vec<super::capacity::AllocationHealth>>(
+		contracts.json_ok::<_, Vec<super::capacity::AllocationHealth>>(
 			document,
 			views::capacity::allocations,
-			200,
-			"application/json",
 		)?;
-		contracts.response::<_, Vec<super::capacity::OutageRow>>(
-			document,
-			views::capacity::outages,
-			200,
-			"application/json",
-		)?;
-		contracts.response::<_, CapacityLimitsList>(
-			document,
-			views::capacity::list,
-			200,
-			"application/json",
-		)?;
+		contracts
+			.json_ok::<_, Vec<super::capacity::OutageRow>>(document, views::capacity::outages)?;
+		contracts.json_ok::<_, CapacityLimitsList>(document, views::capacity::list)?;
 		contracts.request::<_, CapacityLimitsInput>(document, views::capacity::set_deployment)?;
-		contracts.response::<_, CapacityLimitsRow>(
-			document,
-			views::capacity::set_deployment,
-			200,
-			"application/json",
-		)?;
+		contracts.json_ok::<_, CapacityLimitsRow>(document, views::capacity::set_deployment)?;
 		contracts.request::<_, CapacityLimitsInput>(document, views::capacity::set_tenant)?;
 		contracts.path(document, views::capacity::set_tenant, &["String"])?;
-		contracts.response::<_, CapacityLimitsRow>(
-			document,
-			views::capacity::set_tenant,
-			200,
-			"application/json",
-		)?;
+		contracts.json_ok::<_, CapacityLimitsRow>(document, views::capacity::set_tenant)?;
 		contracts.path(document, views::capacity::remove_tenant, &["String"])?;
-		contracts.response::<_, CapacityLimitsRemoved>(
-			document,
-			views::capacity::remove_tenant,
-			200,
-			"application/json",
-		)?;
+		contracts.json_ok::<_, CapacityLimitsRemoved>(document, views::capacity::remove_tenant)?;
 	}
 	contracts.path(document, views::live_previews::handover_ticket, &["Uuid"])?;
 	contracts

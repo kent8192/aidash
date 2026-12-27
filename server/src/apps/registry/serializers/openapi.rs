@@ -20,39 +20,26 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.named::<aidash_domain::registry::Localized>(document, "BTreeMap")?;
 	// Entry.config is extensible JSON; expose its model definition contract.
 	contracts.named::<aidash_domain::model::ModelConfig>(document, "ModelConfig")?;
-	contracts.response::<_, Vec<RegistryContractsEntry>>(
-		document,
-		views::management::registry_list,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, Vec<RegistryContractsEntry>>(document, views::management::registry_list)?;
 	contracts.query::<_, Search>(document, views::management::registry_list)?;
-	contracts.response::<_, crate::apps::registry::serializers::contracts::RegistryVersions>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::contracts::RegistryVersions>(
 		document,
 		views::management::registry_versions,
-		200,
-		"application/json",
 	)?;
 	contracts.query::<_, crate::apps::registry::serializers::contracts::VersionPage>(
 		document,
 		views::management::registry_versions,
 	)?;
-	contracts.response::<_, RegistryContractsEntry>(
-		document,
-		views::management::registry_get,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, RegistryContractsEntry>(document, views::management::registry_get)?;
 	contracts.path(
 		document,
 		views::management::registry_get,
 		&["String", "String"],
 	)?;
-	contracts.response::<_, Vec<ReferenceRevocationHint>>(
+	contracts.json_ok::<_, Vec<ReferenceRevocationHint>>(
 		document,
 		views::management::source_revocations,
-		200,
-		"application/json",
 	)?;
 	contracts.path(
 		document,
@@ -61,109 +48,64 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts
 		.query::<_, ReferenceRevocationsQuery>(document, views::management::source_revocations)?;
-	contracts.response::<_, Vec<Fact>>(
-		document,
-		views::management::secret_readiness,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, Vec<Fact>>(document, views::management::secret_readiness)?;
 	contracts.path(
 		document,
 		views::management::secret_readiness,
 		&["String", "String"],
 	)?;
-	contracts.response::<_, RegistryCreateResult>(
-		document,
-		views::management::registry_create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, RegistryCreateResult>(document, views::management::registry_create)?;
 	contracts.request::<_, RegistryContractsEntry>(document, views::management::registry_create)?;
 	contracts.idempotency(document, views::management::registry_create)?;
 	contracts.request::<_, super::contracts::PlaybookFile>(
 		document,
 		views::management::import_playbook,
 	)?;
-	contracts.response::<_, RegistryCreateResult>(
-		document,
-		views::management::import_playbook,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, RegistryCreateResult>(document, views::management::import_playbook)?;
 	contracts.response::<_, super::contracts::PlaybookRefusal>(
 		document,
 		views::management::import_playbook,
 		400,
 		"application/json",
 	)?;
-	contracts.response::<_, McpToolHint>(
-		document,
-		views::management::mcp_tool_hint,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, McpToolHint>(document, views::management::mcp_tool_hint)?;
 	contracts.request::<_, McpToolHintRequest>(document, views::management::mcp_tool_hint)?;
-	contracts.response::<_, ImportResult>(
-		document,
-		views::management::skill_import,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, ImportResult>(document, views::management::skill_import)?;
 	contracts.request::<_, ImportRequest>(document, views::management::skill_import)?;
-	contracts.response::<_, AgentPluginImportResult>(
-		document,
-		views::management::agent_plugin_import,
-		200,
-		"application/json",
-	)?;
+	contracts
+		.json_ok::<_, AgentPluginImportResult>(document, views::management::agent_plugin_import)?;
 	contracts
 		.request::<_, PluginImportRequest>(document, views::management::agent_plugin_import)?;
-	contracts.response::<_, AttachListing>(
-		document,
-		views::management::agent_plugin_tools,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, AttachListing>(document, views::management::agent_plugin_tools)?;
 	contracts.request::<_, PluginToolsRequest>(document, views::management::agent_plugin_tools)?;
-	contracts.response::<_, RegistryCreateResult>(
-		document,
-		views::personal_agents::create,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, RegistryCreateResult>(document, views::personal_agents::create)?;
 	contracts.request::<_, PersonalAgent>(document, views::personal_agents::create)?;
 	contracts.path(
 		document,
 		views::personal_agents::documents,
 		&["String", "String"],
 	)?;
-	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
 		document,
 		views::personal_agents::documents,
-		200,
-		"application/json",
 	)?;
 	contracts.path(
 		document,
 		views::personal_agents::cancel_document,
 		&["String", "String", "usize"],
 	)?;
-	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
 		document,
 		views::personal_agents::cancel_document,
-		200,
-		"application/json",
 	)?;
 	contracts.path(
 		document,
 		views::personal_agents::retry_document,
 		&["String", "String", "usize"],
 	)?;
-	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+	contracts.json_ok::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
 		document,
 		views::personal_agents::retry_document,
-		200,
-		"application/json",
 	)?;
 	Ok(())
 }
