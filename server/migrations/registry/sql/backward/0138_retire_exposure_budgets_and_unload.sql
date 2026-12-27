@@ -213,4 +213,8 @@ BEGIN
  IF restored = original THEN RAISE EXCEPTION 'Agent contract backup header missing'; END IF;
  EXECUTE restored;
  DROP FUNCTION public.aidash_agent_before_exposure_retire_0138(jsonb);
+ -- Restore the original native definitions after restoring their validator,
+ -- before the typed AddColumn is reversed. A later upgrade retains the same digests.
+ UPDATE public.registry SET metadata = pre_0138_metadata
+ WHERE pre_0138_metadata IS NOT NULL;
 END $$;

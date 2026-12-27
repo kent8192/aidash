@@ -168,6 +168,25 @@ pub(crate) fn matches_retained_entry(retained: &Entry, current: &Entry) -> bool 
 			&& aidash_domain::registry::bindings::is_migrated_0138_agent(current, retained))
 }
 
+/// Check a frozen dependency only after resolving its live catalog authority.
+/// A native Agent has no Marketplace revision to supply the original content.
+pub(super) async fn matches_dependency_content(
+	scope: &mut dyn DefinitionScope,
+	local: &Entry,
+	digest: &str,
+) -> Result<bool> {
+	if content(local) == digest {
+		return Ok(true);
+	}
+	if local.kind != "agent" || local.installation.is_some() {
+		return Ok(false);
+	}
+	Ok(scope
+		.native_before_0138(&reference(local))
+		.await?
+		.is_some_and(|saved| matches_retained_entry(&saved, local) && content(&saved) == digest))
+}
+
 pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Entry> {
 	let entry = scope.raw(r).await?;
 	if let Some(projection) = &entry.installation {
@@ -531,20 +550,16 @@ pub(super) async fn resolve_with(
 		if local.kind != dep.kind {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
-		if let Some(source_package) = &dep.package {
-			if let Some(p) = &local.installation {
-				if scope
-					.revision(&p.installation, p.revision)
-					.await?
-					.source
-					.key != *source_package
-				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-				}
-			} else if content(&local) != dep.digest {
+		if let (Some(source_package), Some(p)) = (&dep.package, &local.installation) {
+			if scope
+				.revision(&p.installation, p.revision)
+				.await?
+				.source
+				.key != *source_package
+			{
 				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}
-		} else if content(&local) != dep.digest {
+		} else if !matches_dependency_content(scope, &local, &dep.digest).await? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		bindings.push(DependencyBinding {

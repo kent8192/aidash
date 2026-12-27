@@ -8751,16 +8751,23 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
 		.await
 		.unwrap();
-	let reg_row: Value =
-		sqlx::query_scalar("SELECT metadata FROM public.registry WHERE id = 'legacy-agent'")
-			.fetch_one(&mut *tx)
-			.await
-			.unwrap();
-	let mkt_row: Value =
-		sqlx::query_scalar("SELECT metadata FROM public.registry WHERE id = 'mkt-agent'")
-			.fetch_one(&mut *tx)
-			.await
-			.unwrap();
+	let (reg_row, retained): (Value, Value) = sqlx::query_as(
+		"SELECT metadata, pre_0138_metadata FROM public.registry WHERE id = 'legacy-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(retained, legacy_agent("legacy-agent"));
+	let (mkt_row, projected): (Value, Option<Value>) = sqlx::query_as(
+		"SELECT metadata, pre_0138_metadata FROM public.registry WHERE id = 'mkt-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert!(
+		projected.is_none(),
+		"installed revisions already preserve this content"
+	);
 	let req_row: Value = sqlx::query_scalar(
 		"SELECT request FROM public.registry_requests WHERE entity_id = 'req-agent'",
 	)
@@ -9378,6 +9385,17 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		.apply_migrations(std::slice::from_ref(&migration))
 		.await
 		.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let reapplied: Value = sqlx::query_scalar(
+		"SELECT pre_0138_metadata FROM public.registry WHERE id = 'legacy-agent'",
+	)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(reapplied, retained);
+	tx.commit().await.unwrap();
 	assert!(!contract_accepts(&pool, "aidash_agent_bindings_is_valid", vec![budget_agent]).await);
 }
 

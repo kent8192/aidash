@@ -61,7 +61,12 @@ END $$;
 
 -- An Agent installed from the Marketplace is rewritten like any other.
 ALTER TABLE public.registry DISABLE TRIGGER marketplace_registry_fence;
-UPDATE public.registry SET metadata = pg_temp.aidash_retire_exposure_budgets_0138(metadata, false)
+-- The signed dependency only carries a digest. Keep its exact original
+-- definition on the same tenant-scoped row. Installed copies already have
+-- their immutable Marketplace revision.
+UPDATE public.registry SET
+ pre_0138_metadata = CASE WHEN metadata->>'installation' IS NULL THEN metadata END,
+ metadata = pg_temp.aidash_retire_exposure_budgets_0138(metadata, false)
 WHERE kind = 'agent' AND jsonb_typeof(metadata->'config') = 'object'
  AND metadata IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(metadata, false);
 ALTER TABLE public.registry ENABLE TRIGGER marketplace_registry_fence;

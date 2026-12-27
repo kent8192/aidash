@@ -27,6 +27,7 @@ fn agent(id: &str) -> Entry {
 #[derive(Default)]
 struct Fixture {
 	entries: BTreeMap<String, Entry>,
+	pre_0138: Option<Entry>,
 	calls: Vec<String>,
 	denied: Option<String>,
 	revision: Option<Revision>,
@@ -52,6 +53,10 @@ impl DefinitionScope for Fixture {
 			.get(&reference.id)
 			.cloned()
 			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	}
+	async fn native_before_0138(&mut self, reference: &EntityRef) -> Result<Option<Entry>> {
+		self.record(format!("pre0138:{}", reference.id))?;
+		Ok(self.pre_0138.clone())
 	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>> {
 		self.record(format!("installation:{id}"))?;
@@ -1280,4 +1285,58 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	.await
 	.unwrap_err();
 	assert!(matches!(err, Error::Invalid(_)), "{err}");
+}
+
+#[rstest]
+#[case::no_publication(None)]
+#[case::published_native(Some("agent-package".into()))]
+#[tokio::test]
+async fn native_agent_frozen_dependency_requires_the_exact_migration_and_digest(
+	#[case] publication: Option<String>,
+) {
+	let original = entry(
+		"local-agent",
+		"agent",
+		json!({
+			"model": r("model"), "instructions":"Assist.", "bindings":[],
+			"exposure":{"version":"deferred@1","schema_bytes":45454}
+		}),
+	);
+	let mut source = package(entry(
+		"bundle",
+		"bundle",
+		json!({
+			"members":[{"registry_deployment":"aidash://publisher","id":"local-agent","version":"1.0.0"}]
+		}),
+	));
+	source.dependencies.push(Dependency {
+		reference: reference(&original),
+		kind: "agent".into(),
+		digest: content(&original),
+		package: publication,
+	});
+	let mut scope = graph();
+	scope.pre_0138 = Some(original.clone());
+	let mut migrated = original;
+	migrated.config["exposure"] = json!({"version":"deferred@1"});
+	scope.entries.insert(migrated.id.clone(), migrated.clone());
+	let (_, dependencies, _) = install(&mut scope, &source, json!({})).await.unwrap();
+	assert!(dependencies.contains(&reference(&migrated)));
+
+	scope.entries.get_mut("local-agent").unwrap().config["instructions"] = json!("Different");
+	assert!(matches!(
+		install(&mut scope, &source, json!({})).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+	scope.entries.insert(migrated.id.clone(), migrated);
+	scope.pre_0138.as_mut().unwrap().config["exposure"]["schema_bytes"] = json!(12345);
+	assert!(matches!(
+		install(&mut scope, &source, json!({})).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
+	scope.pre_0138 = None;
+	assert!(matches!(
+		install(&mut scope, &source, json!({})).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
 }

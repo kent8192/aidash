@@ -8,7 +8,12 @@ use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
 	Migration::new("0138_retire_exposure_budgets_and_unload", "registry")
 		.add_dependency("registry", "0137_retire_memory_providers_and_normalization")
-		.database_only(true)
+		.add_operation(Operation::AddColumn {
+			table: "registry".into(),
+			column: ColumnDefinition::new("pre_0138_metadata", FieldType::Jsonb)
+				.with_not_null(false),
+			mysql_options: None,
+		})
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0138_retire_exposure_budgets_and_unload.sql").into(),
