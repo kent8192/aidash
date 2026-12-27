@@ -1377,8 +1377,8 @@ _Avoid_: priority, override order, trust order
 The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
-**Goal judge** (ADRs 0161 and 0211):
-The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+**Goal judge** (ADRs 0161, 0211 and 0273):
+An independent Agent that assesses whether a Goal is met, not yet met or impossible once Aidash's required checks pass. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review.
 _Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
@@ -1504,6 +1504,14 @@ _Avoid_: Breaker Hold, revoked queue, cancelled queue
 **Participant Task** (ADR 0209):
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
+
+**Judgment Run** (ADR 0273):
+The Goal judge's independent investigation of one Goal. It can verify the submitted work and report defects, but cannot repair or publish the work or require judgment of its own.
+_Avoid_: correction Run, Participant Run
+
+**Shared Conversation Context** (ADR 0273):
+The parts of the working Agent's latest compacted conversation, or those of an item's final submitters, that the Goal judge may use to assess the Goal. Each shared record requires current access for both the judge and the Agent under review.
+_Avoid_: shared permissions, agent clone
 
 **Item Evidence** (ADR 0211):
 The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
