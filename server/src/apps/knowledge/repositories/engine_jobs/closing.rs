@@ -790,15 +790,15 @@ async fn prepare(
 	.await
 }
 
-/// Exercise the scheduling settlement through the binding lookup. An unbound
-/// Run needs no enrollment and exits before the Duty is consulted. Return
-/// whether the shared deadline was active when preparation returned.
+/// Exercise the unbound Run path through transaction disposal under one clock.
+/// Return whether the short deadline had started before disposal.
 #[cfg(test)]
-pub(crate) async fn prepare_unbound_run(
+pub(crate) async fn settle_unbound_run(
 	store: &Store,
-	access: &mut crate::authorization::access::Access,
+	mut access: crate::authorization::access::Access,
 	id: Uuid,
 	node: &aidash_domain::nodes::NodeName,
+	expire_before_commit: bool,
 ) -> (Result<()>, bool) {
 	let clock =
 		leased_settlement::SettlingPrepared::new("engine_job_closing_schedule", SETTLE_POLICY)
@@ -808,7 +808,7 @@ pub(crate) async fn prepare_unbound_run(
 		.cover(async {
 			let result = prepare(
 				store,
-				&mut Lease::Inherited(access),
+				&mut Lease::Inherited(&mut access),
 				id,
 				node,
 				DutyPin {
@@ -819,8 +819,26 @@ pub(crate) async fn prepare_unbound_run(
 				&clock,
 			)
 			.await;
-			started = leased_settlement::active().is_some();
-			result
+			let deadline = leased_settlement::active();
+			started = deadline.is_some();
+			if expire_before_commit {
+				use reinhardt::db::orm::Model;
+				assert!(result.is_ok(), "preparation failed: {result:?}");
+				let mut lease = Lease::Inherited(&mut access);
+				let journal = RunContextJournal::objects()
+					.filter(RunContextJournal::field_run_id().eq(id))
+					.all_with_executor(lease.tx().as_mut())
+					.await
+					.unwrap()
+					.pop()
+					.unwrap();
+				assert_eq!(journal.extraction_outcome, "not_applicable");
+				// Hold the staged write until this attempt's actual deadline.
+				let deadline = deadline.expect("the write must start the clock");
+				tokio::time::sleep_until(deadline.deadline()).await;
+				assert!(deadline.is_expired());
+			}
+			access.finish(result).await
 		})
 		.await;
 	(result, started)

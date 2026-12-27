@@ -478,13 +478,11 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 	use crate::apps::knowledge::repositories::engine_jobs::closing;
 	let fx = fixture(database.await, 0).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let prepare = async || {
+	let settle = async |expire_before_commit: bool| {
 		let mut access = fx.access().await;
 		access.worker();
 		access.use_node(node.clone()).await.unwrap();
-		let (result, started) =
-			closing::prepare_unbound_run(&fx.store, &mut access, fx.run, &node).await;
-		(access.finish(result).await, started)
+		closing::settle_unbound_run(&fx.store, access, fx.run, &node, expire_before_commit).await
 	};
 	let journal = async || {
 		sqlx::query_as::<_, (String, String, bool)>(
@@ -501,7 +499,7 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 	let expected = |outcome: &str| ("Closed".to_owned(), outcome.to_owned(), false);
 	assert_eq!(journal().await, expected("pending"));
 	fx.set_policy(1, Some(("reader", "message.read"))).await;
-	let (refused, started) = prepare().await;
+	let (refused, started) = settle(false).await;
 	assert!(
 		matches!(
 			refused,
@@ -528,7 +526,7 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 	)
 	.await
 	.unwrap();
-	let (contended, started) = tokio::time::timeout(Duration::from_secs(5), prepare())
+	let (contended, started) = tokio::time::timeout(Duration::from_secs(5), settle(false))
 		.await
 		.expect("a busy Journal must not hold the worker");
 	held.rollback().await.unwrap();
@@ -543,11 +541,19 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 	);
 	assert_eq!(journal().await, expected("pending"));
 
-	let (released, started) = prepare().await;
+	// The guarded update succeeded in the transaction, but its clock ran
+	// out before commit. A fresh reader must still see a retryable Journal.
+	let (expired, started) = settle(true).await;
+	assert!(started);
+	let error = expired.unwrap_err();
+	assert!(error.is_transient_database(), "{error}");
+	assert_eq!(journal().await, expected("pending"));
+
+	let (released, started) = settle(false).await;
 	released.unwrap();
 	assert!(started, "a successful write must be inside the deadline");
 	assert_eq!(journal().await, expected("not_applicable"));
-	prepare().await.0.unwrap();
+	settle(false).await.0.unwrap();
 	assert_eq!(journal().await, expected("not_applicable"));
 	// A stale scheduling attempt cannot erase Phase 1 progress.
 	for outcome in ["partial", "complete"] {
@@ -557,7 +563,7 @@ async fn closing_extraction_releases_only_an_ineligible_pending_journal(
 			.execute(fx.driver())
 			.await
 			.unwrap();
-		prepare().await.0.unwrap();
+		settle(false).await.0.unwrap();
 		assert_eq!(journal().await, expected(outcome));
 	}
 }
@@ -577,14 +583,11 @@ async fn closing_extraction_statement_count_is_independent_of_registry_pins(
 		let mut access = fx.access().await;
 		access.worker();
 		access.use_node(node.clone()).await.unwrap();
-		let ((result, _started), statements) = recorded(closing::prepare_unbound_run(
-			&fx.store,
-			&mut access,
-			fx.run,
-			&node,
+		let ((result, _started), statements) = recorded(closing::settle_unbound_run(
+			&fx.store, access, fx.run, &node, false,
 		))
 		.await;
-		access.finish(result).await.map(|_| statements)
+		result.map(|_| statements)
 	};
 	let add = async |first: i32, last: i32| {
 		for n in first..=last {
