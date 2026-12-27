@@ -72,6 +72,9 @@ async fn lookup_enabled(
 	let disabled =
 		execution_settings::disabled_preinstalled_tools(&mut **lease.tx(), tenant).await?;
 	let candidates = config.definition().participant_lookups(&agent, &disabled);
+	if candidates.is_empty() {
+		return Ok(false);
+	}
 	for target in candidates {
 		// Internal tools are exempt from Catalog Approval. The current subject's
 		// Registry restrictions and policy still apply to their exact revisions.
@@ -83,18 +86,22 @@ async fn lookup_enabled(
 			None => system_definition(&mut **lease.tx(), deployment, &reference).await,
 		};
 		let entry = match installed {
-			Err(Error::NotFound(_)) => continue,
+			Err(Error::NotFound(_)) => return Ok(false),
 			result => result?,
 		};
 		let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
-		if descriptor.preinstalled() == Some(Preinstalled::Internal(MemoryGroup::Lookup))
-			&& descriptor.transport.is_none()
-			&& crate::tool::builtins().contains_key(&descriptor.operation)
+		if descriptor.preinstalled() != Some(Preinstalled::Internal(MemoryGroup::Lookup))
+			|| descriptor.registry_deployment != deployment
+			|| QualifiedRef::builtin(deployment, &descriptor.operation) != target
+			|| !descriptor.narrow.scope.is_empty()
+			|| !descriptor.narrow.limits.is_empty()
+			|| descriptor.transport.is_some()
+			|| !crate::tool::builtins().contains_key(&descriptor.operation)
 		{
-			return Ok(true);
+			return Ok(false);
 		}
 	}
-	Ok(false)
+	Ok(true)
 }
 
 pub(crate) async fn bind(

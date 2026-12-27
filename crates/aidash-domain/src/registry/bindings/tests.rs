@@ -997,8 +997,9 @@ fn home_participant_lookup_follows_the_current_internal_memory_bindings() {
 	let node = "aidash://node-a";
 	let id = QualifiedRef::builtin(node, "agent");
 	let mut config = agent();
+	config.exposure = None;
 	assert!(config.participant_lookups(&id, &[]).is_empty());
-	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	config.exposure = Some(serde_json::from_value(json!({"version":"deferred@1"})).unwrap());
 	let tools: Vec<_> = MEMORY_LOOKUP
 		.iter()
 		.map(|operation| QualifiedRef::builtin(node, operation))
@@ -1015,6 +1016,15 @@ fn home_participant_lookup_follows_the_current_internal_memory_bindings() {
 		..id.clone()
 	};
 	assert!(config.participant_lookups(&conductor, &[]).is_empty());
+	// A single narrowed read alongside the default list and grep cannot
+	// authorize a bank mapping that also permits Personal reads.
+	let mut restricted = config.clone();
+	let mut read = Binding::tool(QualifiedRef::builtin(node, "memory_read"));
+	read.narrow
+		.scope
+		.insert("scope".into(), ["node".into()].into());
+	restricted.bindings.push(read);
+	assert!(restricted.participant_lookups(&id, &[]).is_empty());
 	for target in &tools {
 		let mut binding = Binding::tool(target.clone());
 		binding.alias = Some(format!("lookup_{}", config.bindings.len()));

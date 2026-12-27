@@ -296,6 +296,17 @@ impl AgentBindings {
 	/// saved normalization, just like release Skills. The Conductor removed the
 	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
 	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
+		self.internal_memory_targets(agent)
+			.into_iter()
+			.filter(|target| !self.bindings.iter().any(|item| &item.target == target))
+			.map(|target| NormalizedBinding {
+				binding: Binding::tool(target),
+				origin: BindingOrigin::Default,
+			})
+			.collect()
+	}
+
+	fn internal_memory_targets(&self, agent: &QualifiedRef) -> Vec<QualifiedRef> {
 		use crate::tool::preinstalled::MemoryGroup;
 		if !self.exposure_policy().is_deferred() {
 			return vec![];
@@ -303,50 +314,38 @@ impl AgentBindings {
 		MemoryGroup::ALL
 			.into_iter()
 			.flat_map(MemoryGroup::operations)
-			.filter_map(|operation| {
-				let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
-				(!self.excludes_memory_tool(agent, &target.id)
-					&& !self.bindings.iter().any(|item| item.target == target))
-				.then(|| NormalizedBinding {
-					binding: Binding::tool(target),
-					origin: BindingOrigin::Default,
-				})
-			})
+			.map(|operation| QualifiedRef::builtin(&agent.registry_deployment, operation))
+			.filter(|target| !self.excludes_memory_tool(agent, &target.id))
 			.collect()
 	}
 
-	/// Candidate lookups for a Home participant, before checking installation.
-	/// A participant mapping includes the Personal bank and the shared bank.
-	/// It cannot carry a Tool's argument restrictions or the Conductor's
-	/// shared-only access. An alias does not change the operation or its switch.
+	/// A Home mapping covers all Lookup operations on both banks. It cannot
+	/// carry per-operation restrictions or the Conductor's shared-only access.
 	pub fn participant_lookups(
 		&self,
 		agent: &QualifiedRef,
 		disabled: &[String],
 	) -> Vec<QualifiedRef> {
 		use crate::tool::{conductor, preinstalled::MEMORY_LOOKUP};
-		if agent.id == conductor::ID
-			|| !self.exposure_policy().is_deferred()
-			|| self.memory_lookup_disabled(disabled)
-		{
+		if agent.id == conductor::ID || self.memory_lookup_disabled(disabled) {
 			return vec![];
 		}
-		let defaults = self.internal_memory_defaults(agent);
-		defaults
-			.iter()
-			.map(|item| &item.binding)
-			.chain(&self.bindings)
-			.filter(|binding| {
-				binding.kind == BindingKind::Tool
-					&& binding.narrow.scope.is_empty()
-					&& binding.narrow.limits.is_empty()
-					&& MEMORY_LOOKUP.iter().any(|operation| {
-						binding.target
-							== QualifiedRef::builtin(&agent.registry_deployment, operation)
-					})
-			})
-			.map(|binding| binding.target.clone())
-			.collect()
+		let targets = self.internal_memory_targets(agent);
+		let mut lookups = Vec::new();
+		for operation in MEMORY_LOOKUP {
+			let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
+			if !targets.contains(&target)
+				|| self.bindings.iter().any(|binding| {
+					binding.target == target
+						&& (binding.kind != BindingKind::Tool
+							|| !binding.narrow.scope.is_empty()
+							|| !binding.narrow.limits.is_empty())
+				}) {
+				return vec![];
+			}
+			lookups.push(target);
+		}
+		lookups
 	}
 
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill

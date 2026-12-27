@@ -78,6 +78,20 @@ async fn lookup_home(database: &DatabaseFixture) -> (Store, Uuid) {
 		json!({"model": fixture::reference("m"), "instructions": "Use current evidence"}),
 	);
 	agent.config["exposure"] = json!({"version": "deferred@1"});
+	let mut restricted = agent.clone();
+	restricted.id = "node-only-reader".into();
+	restricted.config["bindings"] = json!([{
+		"kind":"tool",
+		"target":aidash_domain::registry::bindings::QualifiedRef::builtin(store.deployment.as_str(), "memory_read"),
+		"narrow":{"scope":{"scope":["node"]}}
+	}]);
+	registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			restricted,
+		)
+		.await
+		.unwrap();
 	registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -126,6 +140,10 @@ async fn home_memory_binding_requires_installed_lookup_and_rechecks_the_tenant_s
 		.await
 	};
 	assert!(matches!(bind("a").await, Err(Error::Conflict(_))));
+	assert!(matches!(
+		bind("node-only-reader").await,
+		Err(Error::Conflict(_))
+	));
 	let binding = bind("researcher").await.unwrap();
 	assert_eq!(binding.participant.agent, fixture::reference("researcher"));
 	assert_eq!(binding.participant.provider, fixture::builtin_memory());
