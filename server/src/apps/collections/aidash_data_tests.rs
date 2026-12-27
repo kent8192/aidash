@@ -243,6 +243,112 @@ async fn seed_drive_file(
 	(actual_drive_id, version_id, entry_id)
 }
 
+// Two Root Tasks may have the same created_at (e.g. imported history).
+// The board breaks this tie by descending UUID. The App API must attach
+// the column to that exact Root, without changing its normal Task ordering.
+#[rstest]
+#[tokio::test]
+async fn tasks_kanban_column_belongs_to_the_boards_exact_root(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, full_policy(tenant, &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, earlier) = env.seed_run(tenant, &node, &alice).await;
+
+	// Match the first Root's timestamp exactly and choose a strictly larger UUID.
+	let latest = Uuid::max();
+	assert!(latest > earlier.task_id);
+	use crate::database::lock_order::{LockKey, LockResource, execute_fresh_row};
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use reinhardt::query::{Alias, Expr};
+	let store = &env.federation.store;
+	let first = store.task(&TEST_FIXTURE, earlier.task_id).await.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let inserted = execute_fresh_row(
+		tx.as_mut(),
+		LockResource::Tasks,
+		LockKey::Uuid(latest),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(latest),
+					Expr::value(tenant),
+					Expr::value(thread),
+					Expr::value("Tied latest Root"),
+					Expr::value(first.description.clone()),
+					Expr::value("OPEN"),
+					Expr::value(first.revision),
+					Expr::value(alice.identity.subject.as_str()),
+					Expr::value(first.created_at),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(inserted, 1);
+	tx.commit().await.unwrap();
+
+	// Verify the actual board classifier and its current Root, not a copied
+	// CardState implementation.
+	let mut access =
+		crate::authorization::access::Access::begin(&env.federation.store, &alice.identity)
+			.await
+			.unwrap();
+	let board_root =
+		crate::apps::workspaces::repositories::conducted::latest_root(&mut access, thread)
+			.await
+			.unwrap()
+			.unwrap();
+	assert_eq!(board_root.id, latest);
+	let columns = crate::apps::workspaces::repositories::kanban::card_columns(
+		&mut access,
+		NodeName::parse(&node).unwrap(),
+	)
+	.await;
+	let columns = access.finish(columns).await.unwrap();
+	assert_eq!(
+		columns[&thread],
+		aidash_domain::threads::kanban::Column::Doing
+	);
+
+	let answer = env
+		.graphql(
+			&alice,
+			"query($node: String!) { tasks(node: $node) { total items { id threadId kanbanColumn } } }",
+			json!({"node":node}),
+		)
+		.await;
+	assert!(answer["errors"].is_null(), "{answer}");
+	assert_eq!(answer["data"]["tasks"]["total"], 2);
+	let items = answer["data"]["tasks"]["items"].as_array().unwrap();
+	let column = |id: Uuid| {
+		let task = items.iter().find(|item| item["id"] == json!(id)).unwrap();
+		assert_eq!(task["threadId"], json!(thread));
+		task["kanbanColumn"].clone()
+	};
+	assert_eq!(column(latest), "doing", "{answer}");
+	assert!(column(earlier.task_id).is_null(), "{answer}");
+}
+
 #[rstest]
 #[tokio::test]
 async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(

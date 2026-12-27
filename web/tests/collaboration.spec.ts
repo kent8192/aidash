@@ -78,10 +78,14 @@ test("the requester can resume an impossible Goal from the Task detail", async (
     .getByRole("textbox", { name: "Goal", exact: true })
     .fill(rewrittenGoal);
   await page.getByRole("button", { name: "Save and resume" }).click();
-  await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
-  expect(saved).toEqual([
-    { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
-  ]);
+  await expect
+    .poll(() => saved)
+    .toEqual([
+      { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+    ]);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(rewrittenGoal, { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -4070,6 +4074,61 @@ test("failed task can be abandoned even when older runs exist", async ({
     .getByRole("button")
     .filter({ hasText: task.title })
     .click();
+  await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
+});
+
+test("open task details omit the cursor on the first execution page", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const data = fixture();
+  const task = { ...data.tasks[0], status: "OPEN", owner: null };
+  await page.route("**/api/state**", (route) =>
+    route.fulfill({
+      json: {
+        ...data,
+        tasks: [task],
+        runs: [],
+        access: { kind: "subject", tenant: "acme", subject: "alice" },
+        next_cursors: { ...data.next_cursors, runs: null },
+      },
+    }),
+  );
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: {
+        thread: data.threads[0],
+        tasks: [task],
+        events: [],
+        messages: [],
+      },
+    }),
+  );
+  const cursors: (string | null)[] = [];
+  await page.route(`**/api/tasks/${task.id}/executions**`, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    cursors.push(params.get("cursor"));
+    return params.has("cursor")
+      ? route.fulfill({ status: 400, json: { error: "invalid cursor" } })
+      : route.fulfill({
+          json: { items: [], next_cursor: null, unconfirmed: [] },
+        });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("tab", { name: "Tasks and results", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: task.title })
+    .click();
+  await expect.poll(() => cursors.length).toBe(1);
+  expect(cursors).toEqual([null]);
   await expect(page.getByRole("button", { name: /abandon/i })).toBeVisible();
 });
 

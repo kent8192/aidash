@@ -94,6 +94,7 @@ fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 #[case::sources(RunEventKind::SourcesObserved)]
 #[case::degraded(RunEventKind::SemanticDegraded)]
 #[case::skill_rendering(RunEventKind::SkillRenderingPinned)]
+#[case::goal(RunEventKind::GoalCheckpoint)]
 #[case::mcp(RunEventKind::McpCheckpoint)]
 #[case::memory_recall(RunEventKind::MemoryRecallPinned)]
 #[case::summary_revoked(RunEventKind::ContextSummaryRevoked)]

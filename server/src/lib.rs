@@ -49,6 +49,10 @@ pub mod cache;
 
 pub mod database;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use apps::identity::services::remote::execution::commands::onward_model_regression;
+
 #[cfg(test)]
 #[path = "apps/execution/repositories/egress/tests.rs"]
 mod egress_tests;

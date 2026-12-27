@@ -106,8 +106,8 @@ pub struct Cluster {
 	admitted_guards: Arc<Mutex<HashMap<String, Value>>>,
 	/// What the helper returns for `aidash-pod-helper foldscope`.
 	pub foldscope: Arc<Mutex<Option<Value>>>,
-	/// Operations whose `result` completes with exit code 0 instead of `stopped` (143).
-	pub completed_ok_for: Arc<Mutex<HashSet<String>>>,
+	/// Exit codes for completed operations instead of the default `stopped` (143).
+	completed_exit_codes: Arc<Mutex<HashMap<String, i32>>>,
 	/// Override the helper manifest returned by `aidash-pod-helper manifest`.
 	pub helper_manifest: Arc<Mutex<Option<Value>>>,
 	/// Fail `aidash-pod-helper manifest` as a transient RPC outage.
@@ -249,6 +249,13 @@ impl Cluster {
 	}
 	pub fn evict(&self, name: &str) {
 		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	pub fn complete(&self, operation: &str, code: i32) {
+		self.completed_exit_codes
+			.lock()
+			.unwrap()
+			.insert(operation.to_owned(), code);
+		self.finish(operation);
 	}
 	/// The process of an operation ended, and nobody has asked for it yet.
 	pub fn finish(&self, operation: &str) {
@@ -989,8 +996,8 @@ impl KubeTransport for Cluster {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
 				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"","stderr":"","exit_code":0,"truncated":false,"left_running":format!("{id}.left")})
-				} else if self.completed_ok_for.lock().unwrap().contains(id) {
-					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"b2sK","stderr":"","exit_code":0,"truncated":false})
+				} else if let Some(code) = self.completed_exit_codes.lock().unwrap().get(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"b2sK","stderr":"","exit_code":code,"truncated":false})
 				} else {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false})
 				};

@@ -157,6 +157,15 @@ impl RunnerTransport for RunnerHttp {
 			.raw_request(outside, method, path, body, trace.as_ref())
 			.await?;
 		if status.is_success() {
+			// "absent" is a local observation derived only from a typed refusal
+			// (ADR 0237). A successful Document reply cannot prove loss.
+			if value["status"] == "absent" && path.starts_with("/v2/document-jobs") {
+				return Err(Error::upstream(
+					Service::Runner,
+					"call Runner",
+					"Document reply claims absence without operation_not_found",
+				));
+			}
 			return Ok(value);
 		}
 		let refused = refusal(path, status.as_u16(), &value, trace);
