@@ -18,10 +18,21 @@ use axum::{
 	routing::{get, post},
 };
 use serde::Serialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+	collections::HashMap,
+	sync::Arc,
+	time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
+fn now() -> f64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs_f64()
+}
 
 #[derive(Serialize)]
 pub struct Handshake {

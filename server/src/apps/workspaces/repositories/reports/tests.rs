@@ -986,6 +986,25 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 		.unwrap();
 }
 
+/// App tasks need the same column as the board, without loading display fields.
+async fn task_columns(env: &FixtureEnv, viewer: &SubjectIdentity) -> BTreeMap<Uuid, BoardColumn> {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	let (columns, sql) =
+		statements::recorded(kanban::card_columns(&mut access, env.node.clone())).await;
+	let columns = access.finish(columns).await.unwrap();
+	assert!(!sql.is_empty(), "the recorder must observe the read");
+	for query in sql {
+		assert!(
+			!query.contains("workspace_deliverable_lineage_events")
+				&& !query.contains("execution_task_capacity_waits")
+				&& !query.contains("task.abandoned"),
+			"unexpected Card detail read: {query}"
+		);
+	}
+	columns
+}
+
 #[rstest]
 #[tokio::test]
 async fn kanban_column_precedence_matches_report_snapshot(#[future] database: DatabaseFixture) {
@@ -994,7 +1013,7 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	let mut tx = env.begin().await;
 
 	// 1. Planning: conducted, open, no team
-	let (_planning, _planning_run) = env.seed_conducted_card(&mut tx, "Planning").await;
+	let (planning, _) = env.seed_conducted_card(&mut tx, "Planning").await;
 
 	// 2. YourTurn beats Stuck: failed root whose Run asks a question
 	let (your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
@@ -1020,7 +1039,7 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	set_task_status(&mut tx, doing_run.task_id, TaskStatus::Running).await;
 
 	// 4. Stuck: conducted, paused root run
-	let (_stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
+	let (stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
 	update_run_state(&mut tx, stuck_run.id, RunControl::Paused, false).await;
 
 	// 5. Ended beats YourTurn and Stuck: closed thread
@@ -1041,6 +1060,16 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	.unwrap();
 	tx.commit().await.unwrap();
 
+	assert_eq!(
+		task_columns(&env, &env.alice).await,
+		BTreeMap::from([
+			(planning, BoardColumn::Planning),
+			(your_turn, BoardColumn::YourTurn),
+			(doing, BoardColumn::Doing),
+			(stuck, BoardColumn::Stuck),
+			(ended, BoardColumn::Ended),
+		])
+	);
 	let report = report_matching_board(&env, &env.alice).await;
 	assert_eq!(report.kanban_columns.planning, 1);
 	assert_eq!(report.kanban_columns.your_turn, 1);
@@ -1287,6 +1316,10 @@ async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database
 	env.hide_from(1, "bob", "thread", queue.team).await;
 	let hidden = card_as(&env, &env.bob, queue.card).await;
 	assert_ne!(hidden.column, BoardColumn::YourTurn);
+	assert_eq!(
+		task_columns(&env, &env.bob).await[&queue.card],
+		hidden.column
+	);
 	assert_eq!(hidden.open_questions, 0);
 	assert_eq!(hidden.your_turn_reason, None);
 	assert!(
@@ -2215,5 +2248,8 @@ async fn old_cards_are_dated_in_one_statement(#[future] database: DatabaseFixtur
 			.filter(|sql| sql.contains("task.abandoned"))
 			.count();
 		assert_eq!(dating, 1, "{old} old Cards");
+		let columns = task_columns(&env, &env.alice).await;
+		assert_eq!(columns.len() as u64, old);
+		assert!(columns.values().all(|column| *column == BoardColumn::Ended));
 	}
 }

@@ -114,6 +114,7 @@ pub enum CompletionReviewStatus {
 	ChangesRequested,
 	Conflict,
 	VerificationFailed,
+	Retired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -212,8 +213,10 @@ pub struct PendingCompletionReview {
 	pub created_at: DateTime<Utc>,
 }
 
-/// Normalize a model reference or provider slug into its provider/model family.
-pub fn model_family(model_id: &str) -> String {
+/// Normalize a model reference or provider slug into its known canonical
+/// provider family. Unrecognized aliases return `None` so unproven separation
+/// is never reported as host-verified.
+pub fn model_family(model_id: &str) -> Option<String> {
 	let base = model_id
 		.trim()
 		.split('@')
@@ -221,34 +224,67 @@ pub fn model_family(model_id: &str) -> String {
 		.unwrap_or_default()
 		.to_ascii_lowercase();
 	if base.is_empty() {
-		return String::new();
+		return None;
 	}
-	if let Some((provider, _)) = base.split_once('/') {
-		return provider.to_owned();
+	let (prefix, name) = match base.split_once('/') {
+		Some((provider, rest)) => (Some(provider), rest),
+		None => (None, base.as_str()),
+	};
+	if let Some(provider) = prefix {
+		let canonical = match provider {
+			"anthropic" | "claude" => "anthropic",
+			"openai" => "openai",
+			"google" | "gemini" => "google",
+			"deepseek" => "deepseek",
+			"meta" | "llama" => "meta",
+			"mistral" | "mistralai" => "mistral",
+			"cohere" => "cohere",
+			"xai" | "x-ai" => "xai",
+			"qwen" | "alibaba" => "qwen",
+			_ => return None,
+		};
+		return Some(canonical.to_owned());
 	}
-	if base.starts_with("claude") {
-		return "anthropic".to_owned();
+	if name.starts_with("claude") {
+		return Some("anthropic".to_owned());
 	}
-	if base.starts_with("gpt-")
-		|| base.starts_with("o1")
-		|| base.starts_with("o3")
-		|| base.starts_with("o4")
+	if name.starts_with("gpt-")
+		|| name.starts_with("o1")
+		|| name.starts_with("o3")
+		|| name.starts_with("o4")
 	{
-		return "openai".to_owned();
+		return Some("openai".to_owned());
 	}
-	if base.starts_with("gemini") {
-		return "google".to_owned();
+	if name.starts_with("gemini") {
+		return Some("google".to_owned());
 	}
-	if base.starts_with("deepseek") {
-		return "deepseek".to_owned();
+	if name.starts_with("deepseek") {
+		return Some("deepseek".to_owned());
 	}
-	base
+	if name.starts_with("llama") {
+		return Some("meta".to_owned());
+	}
+	if name.starts_with("mistral") || name.starts_with("mixtral") {
+		return Some("mistral".to_owned());
+	}
+	if name.starts_with("command-") {
+		return Some("cohere".to_owned());
+	}
+	if name.starts_with("grok") {
+		return Some("xai".to_owned());
+	}
+	if name.starts_with("qwen") {
+		return Some("qwen".to_owned());
+	}
+	None
 }
 
-pub fn distinct_judge_family(worker_model: &str, judge_model: &str) -> bool {
-	let worker = model_family(worker_model);
-	let judge = model_family(judge_model);
-	!worker.is_empty() && !judge.is_empty() && worker != judge
+/// Compare canonical provider families. Returns `None` if either model has an
+/// unknown family rather than reporting an unproven alias pair as distinct.
+pub fn distinct_judge_family(worker_model: &str, judge_model: &str) -> Option<bool> {
+	let worker = model_family(worker_model)?;
+	let judge = model_family(judge_model)?;
+	Some(worker != judge)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -512,19 +548,30 @@ mod tests {
 
 	#[test]
 	fn distinct_judge_family_compares_provider_and_prefix_families() {
-		assert!(distinct_judge_family(
-			"anthropic/claude-sonnet-4",
-			"openai/gpt-5"
-		));
-		assert!(!distinct_judge_family(
-			"anthropic/claude-sonnet-4",
-			"claude-opus@1.0.0"
-		));
-		assert!(!distinct_judge_family(
-			"google/gemini-2.5-pro",
-			"gemini-2.5-flash"
-		));
-		assert!(distinct_judge_family("gpt-5@1.0.0", "gemini-2.5-pro@1.0.0"));
-		assert!(!distinct_judge_family("", "openai/gpt-5"));
+		assert_eq!(
+			distinct_judge_family("anthropic/claude-sonnet-4", "openai/gpt-5"),
+			Some(true)
+		);
+		assert_eq!(
+			distinct_judge_family("anthropic/claude-sonnet-4", "claude-opus@1.0.0"),
+			Some(false)
+		);
+		assert_eq!(
+			distinct_judge_family("google/gemini-2.5-pro", "gemini-2.5-flash"),
+			Some(false)
+		);
+		assert_eq!(
+			distinct_judge_family("gpt-5@1.0.0", "gemini-2.5-pro@1.0.0"),
+			Some(true)
+		);
+		assert_eq!(distinct_judge_family("", "openai/gpt-5"), None);
+		assert_eq!(
+			distinct_judge_family("internal-worker", "internal-reviewer"),
+			None
+		);
+		assert_eq!(
+			distinct_judge_family("custom/worker", "custom/reviewer"),
+			None
+		);
 	}
 }

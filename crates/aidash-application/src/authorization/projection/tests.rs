@@ -394,7 +394,7 @@ async fn latest_visible_events_continue_only_when_older_candidates_exist(
 #[tokio::test]
 async fn latest_messages_cross_hidden_full_pages_and_keep_oldest_first_output(mut scope: Scope) {
 	scope.messages = (0..350).map(|id| message(id, id >= 150)).collect();
-	let result = latest_visible_messages(&mut scope, Uuid::from_u128(1))
+	let (result, _) = latest_visible_messages_counted(&mut scope, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -414,12 +414,10 @@ async fn hidden_message_rows_are_scanned_until_repository_exhaustion(
 	#[case] count: usize,
 ) {
 	scope.messages = (0..count).map(|id| message(id, false)).collect();
-	assert!(
-		latest_visible_messages(&mut scope, Uuid::from_u128(1))
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	let (messages, _) = latest_visible_messages_counted(&mut scope, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	assert!(messages.is_empty());
 	assert_eq!(
 		scope.message_offsets,
 		(0..=count / 100)

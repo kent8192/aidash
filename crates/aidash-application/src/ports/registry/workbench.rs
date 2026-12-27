@@ -1,5 +1,6 @@
 //! Draft authority ports borrow the caller's transaction and current credential.
 use super::{DefinitionLookup, DefinitionWriter};
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
@@ -7,7 +8,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait DraftAuthority: DefinitionLookup {
@@ -106,24 +106,17 @@ pub async fn with_draft<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("draft scope slot", "draft scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("draft scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("draft scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("draft scope lost its value".into()))
+	result.take()
 }
 
 pub async fn with_publication<'o, T: Send + 'static>(
@@ -134,25 +127,18 @@ pub async fn with_publication<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("publication scope slot", "publication scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_publication_scope(
 			outside,
 			preview,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("publication scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("publication scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("publication scope lost its value".into()))
+	result.take()
 }
 
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord};

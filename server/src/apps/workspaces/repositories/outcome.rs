@@ -401,6 +401,25 @@ async fn verification(
 			_ => None,
 		};
 	}
+	// Never expose raw command stdout/stderr or unverified diagnostic text in
+	// Card/DecisionQueue projections without independent source authorization.
+	let safe_detail = match record.failure_kind.as_deref() {
+		Some("semantic_command") => Some(match record.command_exit_code {
+			Some(code) => format!("Verification command exited with code {code}"),
+			None => "Verification command failed".into(),
+		}),
+		Some("semantic_judge") => Some(match record.integration_verdict.as_deref() {
+			Some(verdict) => format!("Integration judge returned {verdict}"),
+			None => "Integration judge did not pass".into(),
+		}),
+		Some("merge_conflict") => Some("Parent merge conflict detected".into()),
+		Some("unknown_dispatch") => {
+			Some("Verification outcome is awaiting reconciliation".into())
+		}
+		Some("infrastructure") => Some("Verification infrastructure unavailable".into()),
+		_ => (record.detail.is_some() && record.status != "passed")
+			.then(|| "Verification failed".into()),
+	};
 	summary.fold_verification = Some(CardFoldVerificationSummary {
 		status: record.status,
 		attempt_count: record.attempt_count,
@@ -409,7 +428,7 @@ async fn verification(
 			.integration_verdict
 			.map(|v| serde_json::from_value(Value::String(v)))
 			.transpose()?,
-		detail: record.detail,
+		detail: safe_detail,
 	});
 	Ok(())
 }
@@ -445,34 +464,55 @@ async fn goal(
 	{
 		return Ok(());
 	}
-	// Prefer the provider references actually billed for this judgment. A
-	// Task Model override may be absent or use a local Registry alias.
+	// Prefer the provider references actually billed for this exact judgment.
+	// Never let an unrelated auxiliary call mask the adopted verdict's model,
+	// and never treat unrecognized model aliases as distinct families.
 	let mut worker = root.task_model.as_ref().map(|m| m.model.id.clone());
-	let mut judge = record.model.as_ref().map(|m| m.id.clone());
-	// orm-query-exception: DISTINCT ON picks one latest call per purpose.
-	let usage = native::query(
+	let expected_judge = record.model.as_ref().map(|m| m.id.clone());
+	let mut judge = expected_judge.clone();
+	// orm-query-exception: LIMIT 1 picks the latest main call before judgment.
+	let main_usage = native::query(
 		&Query::select()
-			.distinct_on([Alias::new("purpose")])
-			.columns(["purpose", "upstream_model", "model_id"])
+			.columns(["upstream_model", "model_id"])
 			.from("inference_usage")
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("purpose").is_in(["main", "auxiliary"]))
+			.and_where(Expr::col("purpose").eq("main"))
 			.and_where(Expr::col("created_at").lte(Expr::value(record.judged_at)))
-			.order_by("purpose", Order::Asc)
 			.order_by("created_at", Order::Desc)
+			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut **access.tx)
+	.fetch_optional(&mut **access.tx)
 	.await?;
-	for row in usage {
+	if let Some(row) = main_usage {
 		let model = row.try_get::<String>("model_id")?;
-		let actual = row
-			.try_get::<Option<String>>("upstream_model")?
-			.unwrap_or_else(|| model.clone());
-		if row.try_get::<String>("purpose")? == "main" {
-			worker = Some(actual);
-		} else if judge.as_ref() == Some(&model) {
-			judge = Some(actual);
+		worker = Some(
+			row.try_get::<Option<String>>("upstream_model")?
+				.unwrap_or(model),
+		);
+	}
+	if let Some(expected_model) = &expected_judge {
+		// orm-query-exception: match the adopted verdict model to avoid unrelated auxiliaries.
+		let judge_usage = native::query(
+			&Query::select()
+				.columns(["upstream_model", "model_id"])
+				.from("inference_usage")
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("purpose").eq("auxiliary"))
+				.and_where(Expr::col("model_id").eq(Expr::value(expected_model.clone())))
+				.and_where(Expr::col("created_at").lte(Expr::value(record.judged_at)))
+				.order_by("created_at", Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		if let Some(row) = judge_usage {
+			let model = row.try_get::<String>("model_id")?;
+			judge = Some(
+				row.try_get::<Option<String>>("upstream_model")?
+					.unwrap_or(model),
+			);
 		}
 	}
 	summary.goal_verdict = Some(CardGoalVerdict {
@@ -480,7 +520,7 @@ async fn goal(
 		distinct_judge_family: worker
 			.as_deref()
 			.zip(judge.as_deref())
-			.map(|(a, b)| distinct_judge_family(a, b)),
+			.and_then(|(a, b)| distinct_judge_family(a, b)),
 		judge_model: judge,
 	});
 	summary.goal_reason = Some(record.judgment.reason.clone());
@@ -562,8 +602,108 @@ async fn spend(
 			)
 		});
 	if let Some(definition) = applicable {
-		summary.flow_spend_nanocredits =
-			topology::cost_at(access, runs.keys().copied().collect(), None).await?;
+		// Only aggregate spend for runs inside the selected Budget scope, and
+		// redact the aggregate if the viewer lacks Budget-read authority for
+		// any covered descendant charge.
+		let mut covered_runs = Vec::new();
+		let mut incomplete = false;
+		let mut node_allowed = BTreeMap::<String, bool>::new();
+		let mut node_budgets = BTreeMap::<String, bool>::new();
+		for &run_id in runs.keys() {
+			let Some(run_charge) = budgets::charge_of(&mut **access.tx, run_id).await? else {
+				continue;
+			};
+			let in_scope = match &definition.scope {
+				Scope::Tenant => run_charge.tenant == charge.tenant,
+				Scope::Node { node } => {
+					if run_charge.node == *node {
+						true
+					} else {
+						budgets::ancestors(
+							&mut **access.tx,
+							&run_charge.tenant,
+							Lineage::Node,
+							&run_charge.node,
+						)
+						.await?
+						.iter()
+						.any(|ancestor| ancestor == node)
+					}
+				}
+				Scope::Duty { duty_id } => {
+					if run_charge.duty.to_string() == duty_id.to_string() {
+						true
+					} else if run_charge.duty.is_nil() {
+						false
+					} else {
+						budgets::ancestors(
+							&mut **access.tx,
+							&run_charge.tenant,
+							Lineage::Duty,
+							&run_charge.duty.to_string(),
+						)
+						.await?
+						.iter()
+						.any(|ancestor| ancestor == &duty_id.to_string())
+					}
+				}
+				Scope::Person { subject } => run_charge.root_subject == *subject,
+			};
+			if !in_scope {
+				continue;
+			}
+			let can_read_node = match node_allowed.get(&run_charge.node) {
+				Some(&allowed) => allowed,
+				None => {
+					let allowed = if nodes.contains(&run_charge.node) {
+						true
+					} else {
+						let name = NodeName::parse(&run_charge.node)?;
+						match access.node_resource(&name).await {
+							Ok(resource) => {
+								access
+									.decide_hint(
+										&resource,
+										aidash_domain::identity::tenant_administration::NODE_READ,
+									)
+									.await?
+							}
+							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => false,
+							Err(error) => return Err(error),
+						}
+					};
+					node_allowed.insert(run_charge.node.clone(), allowed);
+					allowed
+				}
+			};
+			let has_budget_read = if !can_read_node {
+				false
+			} else {
+				match node_budgets.get(&run_charge.node) {
+					Some(&allowed) => allowed,
+					None => {
+						let single = BTreeSet::from([run_charge.node.clone()]);
+						let allowed = !crate::apps::collections::aidash_data::permitted_budgets(
+							access, &single, false,
+						)
+						.await?
+						.is_empty();
+						node_budgets.insert(run_charge.node.clone(), allowed);
+						allowed
+					}
+				}
+			};
+			if !has_budget_read {
+				incomplete = true;
+				break;
+			}
+			covered_runs.push(run_id);
+		}
+		summary.flow_spend_nanocredits = if incomplete || covered_runs.is_empty() {
+			None
+		} else {
+			topology::cost_at(access, covered_runs, None).await?
+		};
 		summary.budget_limit_nanocredits = definition
 			.hard_limit_nanocredits
 			.or(definition.soft_limit_nanocredits);

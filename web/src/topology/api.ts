@@ -6,7 +6,9 @@ import {
   threadPlaybookDraft,
 } from "../generated/aidash";
 import type {
+  InterventionSummary,
   RegistryCreateResult,
+  Task,
   RequestSaveTopology,
   TaskModel,
 } from "../generated/models";
@@ -190,6 +192,12 @@ export type TaskPlanSnapshot = {
           | "finished"
           | "failed";
         stop_reason?: string;
+        execution_reason?: string;
+        members?: (Pick<Task, "status" | "outcome" | "outcome_reason"> & {
+          task_id: string;
+          agent: string;
+          intervention?: InterventionSummary;
+        })[];
         retired?: string;
       }
     >;

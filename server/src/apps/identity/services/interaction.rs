@@ -298,7 +298,11 @@ pub(crate) async fn conducted(
 				.await?;
 			}
 		}
-		super::execution::set_task_model(access, task.id, Some(&selection)).await?;
+		let explicit =
+			aidash_application::ports::authorization::commands::effects::TaskModelSelection::Explicit(
+				selection,
+			);
+		super::execution::set_task_model(access, task.id, Some(&explicit)).await?;
 		let agent = aidash_domain::registry::EntityRef {
 			id: conductor::ID.into(),
 			version: conductor::VERSION.into(),

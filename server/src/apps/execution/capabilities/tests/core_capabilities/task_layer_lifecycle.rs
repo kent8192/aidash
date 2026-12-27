@@ -146,6 +146,12 @@ fn cluster_pvc_by_name(
 }
 
 async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
+	find_layer(pool, task_id)
+		.await
+		.expect("expected a Task Layer")
+}
+
+async fn find_layer(pool: &Pool, task_id: Uuid) -> Option<LayerRow> {
 	let (id, state, outcome, has_volume, claim_uid): (
 		Uuid,
 		String,
@@ -160,15 +166,40 @@ async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["id", "state", "outcome", "has_volume", "claim_uid"])
-	.fetch_one(pool.in_scope(&TEST_FIXTURE))
+	.fetch_optional(pool.in_scope(&TEST_FIXTURE))
 	.await
-	.expect("query execution_task_layers");
-	LayerRow {
+	.expect("query execution_task_layers")?;
+	Some(LayerRow {
 		id,
 		state,
 		outcome,
 		has_volume,
 		claim_uid,
+	})
+}
+
+pub(super) async fn verify_no_layer(c: &CoreFixture, task_id: Uuid) {
+	let layer = find_layer(&c.f.store.pool, task_id).await;
+	assert!(layer.is_none(), "CSI refusal created a Layer: {layer:?}");
+}
+
+pub(super) async fn verify_stowed(c: &CoreFixture, task_id: Uuid) {
+	let cluster = load_cluster_profile();
+	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
+	loop {
+		let layer = fetch_layer(&c.f.store.pool, task_id).await;
+		if layer.state == "stowed"
+			&& !layer.has_volume
+			&& layer.claim_uid.is_none()
+			&& cluster_layer_pvcs(&cluster.runner, layer.id).is_empty()
+		{
+			return;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Pending volume never returned its reservation: {layer:?}"
+		);
+		tokio::time::sleep(POLL_INTERVAL).await;
 	}
 }
 
@@ -333,6 +364,11 @@ async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8>
 	);
 
 	bytes
+}
+
+pub(super) async fn verify_volume_release(c: &CoreFixture, task_id: Uuid) {
+	let cluster = load_cluster_profile();
+	verify_released_layer_and_read_blob(c, &cluster.runner, task_id).await;
 }
 
 async fn verify_released_layer_and_read_blob(

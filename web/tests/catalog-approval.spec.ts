@@ -1053,12 +1053,9 @@ test("the Review shows the whole closure and approves local items and activation
     review: () => current,
     answer: ({ path }) => {
       if (path === "/api/authorization/acme/catalog/review") {
+        const approved = { status: "approved", approved: true, widen: false };
         current = reviewBody(
-          current.items.map((item) =>
-            "installation" in item && item.installation
-              ? { ...item, status: "approved", approved: true, widen: false }
-              : { ...item, status: "approved", approved: true, widen: false },
-          ),
+          current.items.map((item) => ({ ...item, ...approved })),
           { ready: true, hidden: 2 },
         );
         return { json: { bindings: [], installations: [] } };

@@ -31,21 +31,11 @@ impl Operations {
 		}
 	}
 }
-/// [`operation_error`] for an error that follows a kept part of the call: an authority refusal
-/// keeps its reason, which the receipt says.
-pub(crate) fn kept_step_error(error: crate::Error) -> aidash_application::Error {
+/// Only a conflict is an input refusal here. The harness needs the typed authority reason
+/// and distinguishes missing resources from invalid input (ADR 0258).
+pub(crate) fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::ForbiddenBecause(reason) => {
-			aidash_application::Error::ForbiddenBecause(reason)
-		}
-		other => operation_error(other),
-	}
-}
-fn operation_error(error: crate::Error) -> aidash_application::Error {
-	match error {
-		crate::Error::NotFound(_)
-		| crate::Error::Conflict(_)
-		| crate::Error::ForbiddenBecause(_) => aidash_application::Error::Invalid(error.to_string()),
+		crate::Error::Conflict(_) => aidash_application::Error::Invalid(error.to_string()),
 		other => other.into(),
 	}
 }
@@ -459,7 +449,18 @@ impl ToolOperations for Operations {
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let (store, run) = (&self.0.store, &self.0.run);
-		if self.0.home.tool_authority().is_none() {
+		if !self.0.home.local() {
+			let receiver = self.0.home.receiver.as_ref().ok_or(
+				aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				),
+			)?;
+			return receiver
+				.note_receiver_version(store, run, key, input)
+				.await
+				.map_err(Into::into);
+		}
+		if self.0.home.authority.is_none() {
 			let scope = self.0.home.tenancy().await?;
 			return store
 				.record_outside_version(outside, &scope, run, key, input)
@@ -548,9 +549,14 @@ impl ToolOperations for Operations {
 		} else {
 			None
 		};
-		let record = self.0.home.read_tool_record("attachment", id).await?;
-		let metadata = record["attachment"].clone();
+		let (record, delivered) = self.0.home.read_tool_attachment(id).await?;
+		let mut metadata = record["attachment"].clone();
 		if !model_input {
+			// A confirmed Task result can refer to the original message,
+			// which carries no recipient-specific file notice (ADR 0191).
+			if delivered {
+				metadata["sha256"] = record["sha256"].clone();
+			}
 			return Ok(json!({"status":"completed", "metadata":metadata}));
 		}
 		let media_type =
@@ -610,10 +616,7 @@ impl ToolOperations for Operations {
 		authority
 			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
-			.map_err(|error| match error {
-				crate::Error::ForbiddenBecause(_) => error.into(),
-				other => operation_error(other),
-			})
+			.map_err(operation_error)
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		self.0
@@ -824,37 +827,59 @@ impl ToolOperations for Operations {
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
-		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
-			return Ok(specifications);
-		}
-		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
-		let handed =
-			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
-				.await?;
-		if handed.is_some()
-			|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
-		{
-			for name in aidash_application::registry::system::journal_tools(
-				self.0.store.capabilities.0.runner.is_some(),
-			) {
-				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
-				specifications.insert(
-					(*name).to_owned(),
-					providers.intrinsic_tool(name, note)?.specification(),
-				);
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
+			let handed =
+				super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
+					.await?;
+			if handed.is_some()
+				|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
+			{
+				for name in aidash_application::registry::system::journal_tools(
+					self.0.store.capabilities.0.runner.is_some(),
+				) {
+					let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+					specifications.insert(
+						(*name).to_owned(),
+						providers.intrinsic_tool(name, note)?.specification(),
+					);
+				}
+			}
+			if let Some(authority) = &self.0.home.authority
+				&& let Some(coordination) = authority.subnode_coordination(&self.0.run).await?
+			{
+				for name in &coordination.tools {
+					specifications.insert(
+						(*name).to_owned(),
+						providers
+							.coordination_tool(&self.0.run, name, coordination.tool_shape)?
+							.specification(),
+					);
+				}
 			}
 		}
-		let Some(authority) = &self.0.home.authority else {
-			return Ok(specifications);
-		};
-		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
-			return Ok(specifications);
-		};
-		for name in &coordination {
+		// Remote delivery tools apply to every eligible receiving Run, including
+		// remote Conductors, matching live dispatch injection in `agent.rs` (ADR 0272).
+		for name in providers.remote_delivery_tools(&self.0.run).await? {
+			if self
+				.0
+				.run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.is_some_and(|snapshot| {
+					snapshot.bindings.iter().any(|binding| {
+						binding.excluded_reason.is_none() && binding.alias.as_deref() == Some(*name)
+					})
+				}) {
+				return Err(aidash_application::Error::Conflict(format!(
+					"Delivery tool alias is already bound: {name}"
+				)));
+			}
 			specifications.insert(
 				(*name).to_owned(),
 				providers
-					.coordination_tool(&self.0.run, name)?
+					.coordination_tool(&self.0.run, name, None)?
 					.specification(),
 			);
 		}
@@ -1032,4 +1057,85 @@ pub(crate) async fn run_secret(
 			call,
 		)
 		.await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::operation_error;
+	use aidash_application::{Error, tools::after_kept_step};
+	use aidash_domain::{ForbiddenReason, agent_result::PART_COMMITTED, coordination::Refusal};
+	use reinhardt::StatusCode;
+
+	fn assert_http_refusal(error: Error, status: StatusCode, message: &str) {
+		let response = crate::Error::from(error).http_response();
+		assert_eq!(response.status, status);
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body, serde_json::json!({"error": message}));
+	}
+
+	#[rstest::rstest]
+	fn a_native_conflict_is_still_an_input_refusal() {
+		let conflict = crate::Error::Conflict("stale revision".into());
+		let message = conflict.to_string();
+		let error = operation_error(conflict);
+
+		assert!(matches!(&error, Error::Invalid(words) if words == &message));
+		assert_http_refusal(error, StatusCode::BAD_REQUEST, &message);
+	}
+
+	#[rstest::rstest]
+	fn a_native_denial_keeps_its_reason_for_the_receipt_but_not_the_http_body() {
+		use aidash_domain::agent_result::Explain;
+		let reason = ForbiddenReason::PolicyDenied;
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = denied();
+
+		assert!(matches!(
+			error,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
+		));
+		assert_http_refusal(error, StatusCode::FORBIDDEN, "forbidden");
+
+		let receipt = after_kept_step(Err(denied()), |words| Refusal::FollowUpRefused { words })
+			.expect("the earlier step was committed");
+
+		assert_eq!(receipt[PART_COMMITTED], true);
+		assert!(
+			receipt
+				.to_string()
+				.contains(reason.explain().message().as_str())
+		);
+	}
+
+	#[rstest::rstest]
+	#[case(ForbiddenReason::NotVisible)]
+	#[case(ForbiddenReason::WrongScope)]
+	#[case(ForbiddenReason::ThreadVisibilityDenied)]
+	fn a_kept_step_reports_hidden_and_missing_follow_ups_identically(
+		#[case] reason: ForbiddenReason,
+	) {
+		let absent = || operation_error(crate::Error::NotFound("missing resource".into()));
+		let denied = || operation_error(crate::Error::ForbiddenBecause(reason));
+		let error = absent();
+		assert!(matches!(error, Error::NotFound(_)));
+		assert_http_refusal(error, StatusCode::NOT_FOUND, "missing resource");
+		assert_http_refusal(denied(), StatusCode::FORBIDDEN, "forbidden");
+
+		// The agent receipt conceals the distinction even though HTTP keeps it.
+		let receipt = |error| {
+			after_kept_step(Err(error), |words| Refusal::FollowUpRefused { words })
+				.expect("the earlier step was committed")
+		};
+
+		let hidden = receipt(denied());
+		let missing = receipt(absent());
+
+		assert_eq!(hidden[PART_COMMITTED], true);
+		assert_eq!(hidden, missing);
+		assert!(
+			hidden
+				.to_string()
+				.contains(aidash_domain::forbidden::not_found().message().as_str())
+		);
+	}
 }

@@ -44,6 +44,54 @@ const card = (
   closed_at: null,
 });
 
+test("an idle board moves a Card and updates its Duty stack together", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  await page.clock.install();
+  const empty = { cards: [], next_cursor: null };
+  let waiting = false;
+  let reads = 0;
+  await page.route("**/api/nodes/default-node/kanban", (route) => {
+    reads++;
+    const report = {
+      ...card(20, "Daily report", waiting ? "your_turn" : "doing"),
+      open_questions: 0,
+      open_approvals: waiting ? 1 : 0,
+      interventions: [],
+    };
+    const current = { cards: [report], next_cursor: null };
+    return route.fulfill({
+      json: {
+        duty_stacks: { "daily-report": [report] },
+        planning: empty,
+        your_turn: waiting ? current : empty,
+        doing: waiting ? empty : current,
+        stuck: empty,
+        ended: empty,
+      },
+    });
+  });
+
+  await page.goto("/kanban");
+  const doing = page.getByRole("region", { name: "Doing" });
+  const turn = page.getByRole("region", { name: "Your turn" });
+  const stack = page.locator("details").filter({ hasText: "daily-report" });
+  await stack.getByText(/daily-report \(1\)/).click();
+  await expect(stack).toContainText("Doing");
+  await expect(doing).toContainText("Daily report");
+  await expect(doing).toContainText("Open approvals · 0");
+  expect(reads).toBe(1);
+
+  waiting = true;
+  await page.clock.fastForward(5000);
+  await expect(turn).toContainText("Daily report");
+  await expect(turn).toContainText("Open approvals · 1");
+  await expect(doing).not.toContainText("Daily report");
+  await expect(stack).toContainText("Your turn");
+  expect(reads).toBe(2);
+});
+
 test("five named columns show Card facts and page independently", async ({
   page,
 }) => {

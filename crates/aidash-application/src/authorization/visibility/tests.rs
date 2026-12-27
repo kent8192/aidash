@@ -1,4 +1,5 @@
 use super::*;
+use crate::authorization::visibility::fixtures::generation;
 use crate::{Error, ports::authorization::visibility::*};
 use aidash_domain::{Conversation, HumanRequest, Task, TaskStatus, policy::Resource};
 use async_trait::async_trait;
@@ -706,36 +707,6 @@ async fn event_read_failures_preserve_their_error_and_stop_following_lookups(
 	.unwrap_err();
 	assert!(matches!(error,Error::Port(ref error) if error.to_string()=="event adapter fault"));
 	assert_eq!(scope.calls.last(), Some(&boundary));
-}
-
-fn generation(id: u128) -> aidash_domain::generation::requests::Request {
-	let timestamp = chrono::DateTime::<chrono::Utc>::from_timestamp(1000, 0).unwrap();
-	aidash_domain::generation::requests::Request {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
-		id: Uuid::from_u128(id),
-		tenant: "tenant".into(),
-		policy_id: "policy".into(),
-		policy_revision: 7,
-		task_id: Uuid::from_u128(2),
-		home_node: String::new(),
-		foreign_intent: None,
-		prepared: true,
-		grant_id: None,
-		admission_id: None,
-		thread_id: Uuid::from_u128(3),
-		credential_id: Uuid::from_u128(4),
-		root_subject: "alice".into(),
-		subject_chain: vec!["alice".into()],
-		agent_id: "agent".into(),
-		agent_version: "1.0.0".into(),
-		definition: json!({}),
-		status: "ACTIVE".into(),
-		reason: "work".into(),
-		depth: 1,
-		quota_released: false,
-		expires_at: timestamp,
-		created_at: timestamp,
-	}
 }
 
 fn run_update() -> Event {

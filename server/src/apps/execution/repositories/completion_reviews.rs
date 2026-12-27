@@ -78,6 +78,15 @@ pub(crate) async fn open(
 	{
 		return Ok(existing.id);
 	}
+	// Retire any obsolete open review on this Thread from a prior cancelled
+	// or restarted attempt so the partial unique index allows the new review.
+	retire_open_for_thread(
+		tx.as_mut(),
+		thread.id,
+		&key,
+		"Superseded by a newer completion attempt",
+	)
+	.await?;
 	let id = Uuid::new_v4();
 	let now = Utc::now();
 	let held = crate::apps::drives::jobs::review::proposal_ids(tx.as_mut(), tenant, run.id).await?;
@@ -276,5 +285,94 @@ pub(crate) async fn repark(
 		.save_with_executor(tx.as_mut(), &review)
 		.await
 		.map_err(FrameworkError::from)?;
+	Ok(())
+}
+
+/// Retire open Completion Reviews belonging to a cancelled or restarted Run
+/// so a continued Card can open a fresh review for its next attempt.
+pub(crate) async fn retire_for_run(
+	tx: &mut dyn TransactionExecutor,
+	run_id: Uuid,
+	reason: &str,
+) -> Result<()> {
+	let now = Utc::now();
+	for mut row in Review::objects()
+		.filter(Review::field_run_id().eq(run_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+	{
+		if matches!(
+			row.status.as_str(),
+			"pending" | "approved" | "conflict" | "verification_failed"
+		) {
+			row.status = "retired".into();
+			row.detail = Some(reason.to_owned());
+			row.updated_at = now;
+			Review::objects()
+				.save_with_executor(tx, &row)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+	}
+	Ok(())
+}
+
+/// Retire obsolete open reviews on a Task (for example after a Goal edit).
+pub(crate) async fn retire_for_task(
+	tx: &mut dyn TransactionExecutor,
+	task_id: Uuid,
+	reason: &str,
+) -> Result<()> {
+	let now = Utc::now();
+	for mut row in Review::objects()
+		.filter(Review::field_root_task_id().eq(task_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+	{
+		if matches!(
+			row.status.as_str(),
+			"pending" | "approved" | "conflict" | "verification_failed"
+		) {
+			row.status = "retired".into();
+			row.detail = Some(reason.to_owned());
+			row.updated_at = now;
+			Review::objects()
+				.save_with_executor(tx, &row)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+	}
+	Ok(())
+}
+
+async fn retire_open_for_thread(
+	tx: &mut dyn TransactionExecutor,
+	thread_id: Uuid,
+	except_key: &str,
+	reason: &str,
+) -> Result<()> {
+	let now = Utc::now();
+	for mut row in Review::objects()
+		.filter(Review::field_thread_id().eq(thread_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+	{
+		if row.completion_key != except_key
+			&& matches!(
+				row.status.as_str(),
+				"pending" | "conflict" | "verification_failed"
+			) {
+			row.status = "retired".into();
+			row.detail = Some(reason.to_owned());
+			row.updated_at = now;
+			Review::objects()
+				.save_with_executor(tx, &row)
+				.await
+				.map_err(FrameworkError::from)?;
+		}
+	}
 	Ok(())
 }

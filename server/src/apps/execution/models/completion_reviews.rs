@@ -36,8 +36,18 @@ pub struct FoldVerificationRecord {
 	pub candidate_digest: Option<String>,
 	#[field(null = true)]
 	pub command_passed: Option<bool>,
+	#[field(null = true)]
+	pub command_exit_code: Option<i32>,
 	#[field(null = true, field_type = "text")]
 	pub integration_verdict: Option<String>,
+	#[field(null = true, field_type = "text")]
+	pub failure_kind: Option<String>,
+	#[field(null = true)]
+	pub judge_attempt_id: Option<Uuid>,
+	#[field(null = true, field_type = "text")]
+	pub judge_request_digest: Option<String>,
+	#[field(null = true, field_type = "text")]
+	pub judge_replay_key: Option<String>,
 	#[field(null = true, field_type = "text")]
 	pub detail: Option<String>,
 	#[field]

@@ -171,7 +171,34 @@ impl Executor<'_> {
 				run.context.final_completion = None;
 				return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 			}
-			Err(error) => return Err(error),
+			Err(error) => {
+				if matches!(
+					&error,
+					Error::Conflict(detail)
+						if detail == "Completion requires a current terminal Goal verdict"
+				) || matches!(
+					&error,
+					Error::Domain(aidash_domain::Error::Conflict(detail))
+						if detail == "Completion requires a current terminal Goal verdict"
+				) {
+					// A Goal edit occurred while Completion Review was pending;
+					// invalidate the obsolete completion and re-enter Goal evaluation
+					// under a fresh completion attempt.
+					run.context.completion_attempt = run
+						.context
+						.completion_attempt
+						.checked_add(1)
+						.ok_or_else(|| {
+							Error::Conflict("Completion attempt limit reached".into())
+						})?;
+					run.context.final_completion = None;
+					run.context.final_settlement = None;
+					run.context.task_outcome = None;
+					run.context.goal_transcript = None;
+					return self.restart_after_goal_edit(run, token).await;
+				}
+				return Err(error);
+			}
 		};
 		let event = if message.failed() {
 			run.state = RunState::Failed(TerminalState {});

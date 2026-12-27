@@ -868,7 +868,7 @@ async fn a_stop_during_the_last_look_names_its_reason() {
 
 #[tokio::test]
 async fn admission_uses_the_verified_guest_budget_and_bounds_the_fork_probe() {
-	for limit in [320_u64, 4096, 4903] {
+	for limit in [149_u64, 320, 4096, 4903] {
 		let rig = Rig::new().await;
 		*rig.cluster.guest_limit.lock().unwrap() = Some(limit);
 		rig.running().await;
@@ -894,4 +894,37 @@ async fn admission_uses_the_verified_guest_budget_and_bounds_the_fork_probe() {
 		*rig.cluster.sampled_threads.lock().unwrap() = Some((60, 64));
 		accepted(&rig.server, &submit).await;
 	}
+}
+
+#[tokio::test]
+async fn a_lost_fork_probe_reply_requires_fresh_evidence_before_admission() {
+	let rig = Rig::new().await;
+	*rig.cluster.guest_limit.lock().unwrap() = Some(2440);
+	rig.cluster.lose_fork_reply.store(true, Ordering::SeqCst);
+	let mut ensure = request("pod_ensure");
+	let mut command = request("command_submit");
+	ensure["body"]["memory_bytes"] = json!(1 << 30);
+	for call in [&mut ensure, &mut command] {
+		call["body"]["placement"]["capacity"]["memory_bytes"] = json!(1 << 30);
+	}
+	assert_eq!(send(&rig.server, &ensure).await.0, 503);
+	assert_eq!(probes(&rig.cluster), 2);
+	assert!(
+		rig.cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|call| call["action"] == "v2_limits" && call["memory_bytes"] == (1_u64 << 30))
+	);
+	refused(&rig.server, &command, "admission_unverified").await;
+
+	let receipt = accepted(&rig.server, &ensure).await;
+	assert_eq!(probes(&rig.cluster), 5);
+	let state = space_record(rig.root.path(), receipt["pod"].as_str().unwrap());
+	assert_eq!(
+		state["guard"]["user_evidence"]["process_limit"],
+		json!([2440, 2440])
+	);
+	accepted(&rig.server, &command).await;
 }

@@ -570,7 +570,7 @@ async fn fold_check_stages_the_union_and_acknowledges_even_a_failed_check() {
 		))
 		.await
 		.unwrap();
-		assert_eq!(result.as_deref(), expected);
+		assert_eq!(result.as_ref().map(|f| f.diagnostic.as_str()), expected);
 		assert_eq!(
 			runner.staged.lock().unwrap().as_slice(),
 			b"\"cmp a b\"\n[\"a\",2]\n1\n[\"b\",1]\n2"

@@ -5,9 +5,9 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0339_fold_verification_and_completion_reviews", "execution")
-		.add_dependency("execution", "0338_staging_claims")
-		.add_dependency("workspaces", "0157_completion_review_overrides")
+	Migration::new("0340_fold_verification_and_completion_reviews", "execution")
+		.add_dependency("execution", "0339_pinned_definition_locks")
+		.add_dependency("workspaces", "0158_completion_review_overrides")
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
 			name: "execution_fold_verifications".into(),
@@ -29,7 +29,12 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("target_version_id", FieldType::Uuid).with_not_null(false),
 				ColumnDefinition::new("candidate_digest", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("command_passed", FieldType::Boolean).with_not_null(false),
+				ColumnDefinition::new("command_exit_code", FieldType::Integer).with_not_null(false),
 				ColumnDefinition::new("integration_verdict", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("failure_kind", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("judge_attempt_id", FieldType::Uuid).with_not_null(false),
+				ColumnDefinition::new("judge_request_digest", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("judge_replay_key", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("detail", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz).with_not_null(true),
@@ -72,10 +77,10 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0339_fold_verification_and_completion_reviews.sql")
+			sql: include_str!("sql/forward/0340_fold_verification_and_completion_reviews.sql")
 				.into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0339_fold_verification_and_completion_reviews.sql")
+				include_str!("sql/backward/0340_fold_verification_and_completion_reviews.sql")
 					.into(),
 			),
 		})

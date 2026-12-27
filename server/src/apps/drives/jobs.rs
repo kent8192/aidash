@@ -783,91 +783,6 @@ pub(crate) async fn archive_exchange(
 	.await
 }
 
-pub(crate) async fn require_exchange_archives(
-	tx: &mut dyn TransactionExecutor,
-	root: Uuid,
-) -> Result<()> {
-	use reinhardt::query::{JoinType, PostgresQueryBuilder, QueryStatementBuilder as _};
-	let query = Query::select()
-		.columns(["id", "state", "run_id", "plan"].map(Alias::new))
-		.from(Alias::new("drive_jobs"))
-		.and_where(Expr::cust("plan -> 'exchange' ->> 'root'").eq(Expr::value(root.to_string())))
-		.to_string(PostgresQueryBuilder);
-	for job in crate::database::native::query(&query)
-		.fetch_all(&mut *tx)
-		.await?
-	{
-		let id: Uuid = job.try_get("id")?;
-		let state: String = job.try_get("state")?;
-		let sender: Uuid = job.try_get("run_id")?;
-		let plan: Plan = serde_json::from_value(job.try_get("plan")?)?;
-		for change in &plan.changes {
-			let Change::Put { digest, size, .. } = change else {
-				return Err(Error::Conflict("Unexpected archived file change.".into()));
-			};
-			// A later authorized publication by the original publisher can
-			// replace an unavailable destination while proving the exact bytes.
-			let present = crate::database::native::query(
-				&Query::select()
-					.column((Alias::new("drive_entries"), Alias::new("id")))
-					.from(Alias::new("drive_entries"))
-					.join(
-						JoinType::InnerJoin,
-						Alias::new("drive_versions"),
-						drive_version_join(),
-					)
-					.and_where(
-						Expr::col((Alias::new("drive_versions"), Alias::new("run_id")))
-							.eq(Expr::value(sender)),
-					)
-					.and_where(
-						Expr::col((Alias::new("drive_entries"), Alias::new("digest")))
-							.eq(Expr::value(digest)),
-					)
-					.and_where(
-						Expr::col((Alias::new("drive_entries"), Alias::new("size")))
-							.eq(Expr::value(*size)),
-					)
-					.and_where(
-						Expr::col((
-							Alias::new("drive_entries"),
-							Alias::new("removed_in_version"),
-						))
-						.is_null(),
-					)
-					.limit(1)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut *tx)
-			.await?;
-			if present.is_none() {
-				return Err(super::tools::raise(DriveRefusal::ExchangeNotArchived {
-					job: id,
-					detail: format!(
-						"No retained copy of {}; the job state is {state}.",
-						change.path(),
-					),
-				}));
-			}
-		}
-	}
-	Ok(())
-}
-
-fn drive_version_join() -> SimpleExpr {
-	Expr::col((Alias::new("drive_versions"), Alias::new("drive_id")))
-		.eq(Expr::col((
-			Alias::new("drive_entries"),
-			Alias::new("drive_id"),
-		)))
-		.and(
-			Expr::col((Alias::new("drive_versions"), Alias::new("version"))).eq(Expr::col((
-				Alias::new("drive_entries"),
-				Alias::new("added_in_version"),
-			))),
-		)
-}
-
 async fn report_exchange_issue(
 	deployment: &str,
 	tx: &mut dyn TransactionExecutor,
@@ -1054,6 +969,9 @@ pub(super) async fn status(access: &mut Access, run: &Run, id: Uuid) -> Result<V
 }
 
 async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
+	use super::models::DriveJobBlobsRow;
+	use reinhardt::db::orm::Model;
+
 	if job.state == review::HELD {
 		return Ok(review::receipt(job));
 	}
@@ -1068,10 +986,12 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 		}
 		return Ok(value);
 	}
-	let query = db::select("drive_job_blobs", &job.tenant)
-		.and_where(db::col("job_id").eq(Expr::value(job.id)))
-		.to_owned();
-	let complete = db::rows::<Value>(access.tx.as_mut(), &query).await?.len();
+	let complete = DriveJobBlobsRow::objects()
+		.filter(DriveJobBlobsRow::field_tenant().eq(&job.tenant))
+		.filter(DriveJobBlobsRow::field_job_id().eq(job.id))
+		.count_with_executor(access.tx.as_mut())
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
 	let total = job
 		.plan
 		.files
@@ -1846,7 +1766,7 @@ pub(crate) async fn publication_attempts(
 		.from(Alias::new("drive_jobs"))
 		.and_where(db::col("tenant").eq(tenant))
 		.and_where(db::col("task_id").eq(Expr::value(task_id)))
-		.and_where(db::col("state").is_in(["failed", "finished"]))
+		.and_where(db::col("state").is_in(["failed", "finished", review::HELD]))
 		.order_by(Alias::new("created_at"), Order::Desc);
 	db::rows::<Attempt>(tx, &query)
 		.await?
@@ -1864,6 +1784,7 @@ pub(crate) async fn publication_attempts(
 				at,
 				failure: match result["status"].as_str() {
 					Some("published") => None,
+					_ if attempt.state == review::HELD => None,
 					Some("conflict") => Some(PublishFailure {
 						code: "conflict".into(),
 						message: format!("Drive base version conflicts at {}", result["paths"])

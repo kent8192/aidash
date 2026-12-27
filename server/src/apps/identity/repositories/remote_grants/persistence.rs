@@ -401,16 +401,21 @@ impl GrantScope for Scope {
 		Ok(row.into())
 	}
 	async fn locked_task(&mut self, id: Uuid, exclusive: bool) -> Result<Task> {
-		crate::database::lock_order::queries::query_one_record(
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		// Authorizing a Task produced by another grant can already have locked
+		// that producer's execution binding and disclosed entries (ADR 0256).
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late(&mut self.access.tx, LockResource::Tasks, &keys);
+		lock_order::queries::query_one_record(
 			&mut **self.access.tx,
-			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			LockResource::Tasks,
+			keys,
 			if exclusive {
-				crate::database::lock_order::LockMode::Update
+				LockMode::Update
 			} else {
-				crate::database::lock_order::LockMode::Share
+				LockMode::Share
 			},
-			None,
+			behavior,
 			Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new("tasks"))
@@ -431,12 +436,11 @@ impl GrantScope for Scope {
 		let result: NativeResult<u64> = async {
 			let identity = self.access.identity.clone();
 			let access = &mut *self.access;
-			crate::authorization::execution::set_task_model(
-				access,
-				task.id,
-				input.task_model.as_ref(),
-			)
-			.await?;
+			let selection = input.task_model.clone().map(
+				aidash_application::ports::authorization::commands::effects::TaskModelSelection::Explicit,
+			);
+			crate::authorization::execution::set_task_model(access, task.id, selection.as_ref())
+				.await?;
 			let inserted = {
 				let query_bind_1 = input.id;
 				let query_bind_2 = task.id;
@@ -637,9 +641,6 @@ impl GrantRepository for Repository {
 		crate::apps::federation::remote::services::wire::Wire::of(&self.runtime)
 			.check(route, input, remaining)
 			.await
-	}
-	fn source_node_id(&self) -> &str {
-		self.runtime.config.deployment.as_str()
 	}
 	fn source_identity(&self) -> Option<ExecutionPrincipal> {
 		HomeRepository::identity(self)

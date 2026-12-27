@@ -3,8 +3,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0157_completion_review_overrides", "workspaces")
-		.add_dependency("workspaces", "0156_queue_limit_tombstones")
+	Migration::new("0158_completion_review_overrides", "workspaces")
+		.add_dependency("workspaces", "0157_task_updated_at")
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
 			table: "threads".into(),

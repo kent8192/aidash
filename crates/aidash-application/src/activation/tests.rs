@@ -2080,10 +2080,13 @@ impl DiscoveryScope for PagedDiscovery {
 }
 
 #[rstest]
+#[case::new_round(false)]
+#[case::rewound(true)]
 #[tokio::test]
 async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 	repository: Repository,
 	now: DateTime<Utc>,
+	#[case] rewound: bool,
 ) {
 	let future_run = |id: u128, mins: i64| {
 		let mut r = raw(now);
@@ -2108,7 +2111,7 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None, None)
+	let batch = discover(&mut scope, repository.node_id(), None, rewound.then_some(now))
 		.await
 		.unwrap();
 	assert!(batch.candidates.is_empty());
@@ -2532,6 +2535,29 @@ async fn a_resumed_scan_passes_over_runs_that_changed_in_its_round(repository: R
 		[older.metadata.id, busy.metadata.id, busy_too.metadata.id]
 	);
 	assert_eq!(batch.round, batch.now);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rewound_scan_offers_new_runs_as_soon_as_other_slots_drain_the_round(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Another slot took the remaining candidate. Only a new arrival is left.
+	let arriving = raw(now);
+	let mut scope = PagedDiscovery {
+		pages: vec![vec![arriving.clone()], vec![arriving.clone()]],
+		calls: 0,
+		earliest: None,
+	};
+	let round = now - chrono::Duration::seconds(1);
+	let batch = discover(&mut scope, repository.node_id(), None, Some(round))
+		.await
+		.unwrap();
+	assert_eq!(scope.calls, 2);
+	assert_eq!(batch.round, now);
+	assert_eq!(batch.candidates.len(), 1);
+	assert_eq!(batch.candidates[0].id, arriving.metadata.id);
 }
 
 #[rstest]

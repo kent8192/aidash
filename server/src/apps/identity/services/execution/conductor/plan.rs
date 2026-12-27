@@ -1564,7 +1564,6 @@ async fn project_with_status(
 	))
 }
 
-#[allow(dead_code)]
 async fn visible_cards(
 	access: &mut Access,
 	thread: Uuid,
@@ -2253,7 +2252,7 @@ pub(super) async fn confirm_exit(
 	// Reprove approvals for the Conductor. The Participant's admission set
 	// cannot be reused under the Conductor's subject chain.
 	let inherited = std::mem::replace(&mut scope.inherited_lease, false);
-	let catalog = crate::authorization::catalog::list_in(&mut scope, &Default::default()).await;
+	let catalog = crate::authorization::catalog::pin_for_delegation(&mut scope).await;
 	scope.inherited_lease = inherited;
 	catalog?;
 	let mut output = commit_playbook_tasks(&mut scope, f, &conductor, "confirm-exit").await?;
@@ -2815,10 +2814,7 @@ async fn apply_next_group(
 		.await?
 		{
 			return Err(Error::ToolRefused(
-				PlanRefusal::OpenConductorRequests {
-					words: format!("{} {open}", denial.message()),
-				}
-				.refused(),
+				PlanRefusal::wait_denied(&denial, &open).refused(),
 			));
 		}
 		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {

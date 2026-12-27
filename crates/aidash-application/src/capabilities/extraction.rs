@@ -855,6 +855,15 @@ impl OriginalSource for Bytes<'_> {
 /// lines and exactly size raw bytes. No shell quoting or archive links.
 pub struct FoldBundle(Vec<u8>);
 
+/// Structured failure reported by a Fold Verification command. Callers must
+/// keep `diagnostic` behind source authorization; only `exit_code` is safe for
+/// general Card summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldVerifyFailure {
+	pub exit_code: i32,
+	pub diagnostic: String,
+}
+
 impl FoldBundle {
 	pub fn new(command: &str) -> Result<Self> {
 		let mut bytes = serde_json::to_vec(command)?;
@@ -875,7 +884,7 @@ impl FoldBundle {
 		outside: &mut crate::OutsideTx,
 		shot: &OneShot<'_>,
 		seconds: u64,
-	) -> Result<Option<String>> {
+	) -> Result<Option<FoldVerifyFailure>> {
 		use sha2::Digest as _;
 		#[derive(serde::Deserialize)]
 		struct Report {
@@ -912,12 +921,13 @@ impl FoldBundle {
 		}
 		let report = rules::summary::<Report>(&observed)
 			.ok_or_else(|| Error::Invalid("Unreadable Fold Verification result".into()))?;
-		Ok((report.exit_code != 0).then(|| {
-			format!(
+		Ok((report.exit_code != 0).then(|| FoldVerifyFailure {
+			exit_code: report.exit_code,
+			diagnostic: format!(
 				"Fold Verification exited with {}. Diagnostic output (untrusted): {}",
 				report.exit_code,
 				report.output.replace('\0', "�")
-			)
+			),
 		}))
 	}
 }

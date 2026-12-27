@@ -25,6 +25,7 @@ fn claims() -> Claims {
 		output_limit: None,
 		max_output_tokens: Some(100),
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	}
 }
@@ -466,6 +467,35 @@ async fn observation_discovery_token_cannot_authorize_a_decision() {
 		keys.verify(token.expose_secret(), "worker", "environment", 100)
 			.is_err()
 	);
+}
+
+#[tokio::test]
+async fn extended_cache_ttl_requires_breakpoints_and_is_omitted_when_false() {
+	let signer = InMemorySigner::new("kms/versions/1".into(), [7; 32]);
+	let mut keys = PublicKeys::default();
+	keys.insert(signer.kid().into(), signer.public_key());
+
+	let base = claims();
+	let encoded = serde_json::to_value(&base).unwrap();
+	assert!(encoded.get("extended_cache_ttl").is_none());
+
+	let mut without_breakpoints = claims();
+	without_breakpoints.extended_cache_ttl = true;
+	let invalid_token = mint(&without_breakpoints, &signer).await.unwrap();
+	assert_eq!(
+		keys.verify(invalid_token.expose_secret(), "worker", "environment", 100)
+			.unwrap_err(),
+		Failure::ClaimViolation
+	);
+
+	let mut valid = claims();
+	valid.cache_breakpoints = true;
+	valid.extended_cache_ttl = true;
+	let valid_token = mint(&valid, &signer).await.unwrap();
+	let verified = keys
+		.verify(valid_token.expose_secret(), "worker", "environment", 100)
+		.unwrap();
+	assert!(verified.extended_cache_ttl);
 }
 
 #[tokio::test]

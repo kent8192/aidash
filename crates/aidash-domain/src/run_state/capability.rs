@@ -66,6 +66,8 @@ pub enum PersistedCapability {
 	/// A Run waits for Completion Review or carries feedback from a
 	/// completed review or failed verification (ADR 0271).
 	CompletionReviewWait,
+	/// Reconcile a billed main attempt before another dispatch.
+	MainInference,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -87,6 +89,7 @@ impl PersistedCapability {
 		Self::ProfileHoldWait,
 		Self::PublicSkillRendering,
 		Self::CompletionReviewWait,
+		Self::MainInference,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -113,6 +116,7 @@ impl PersistedCapability {
 			Self::ProfileHoldWait => "profile_hold_wait",
 			Self::PublicSkillRendering => "public_skill_rendering",
 			Self::CompletionReviewWait => "completion_review_wait",
+			Self::MainInference => "main_inference",
 		}
 	}
 }
@@ -203,6 +207,11 @@ impl RecoveryState {
 			.chain(
 				self.completion_feedback
 					.then_some(PersistedCapability::CompletionReviewWait),
+			)
+			.chain(
+				self.main_inference
+					.is_some()
+					.then_some(PersistedCapability::MainInference),
 			)
 			.chain(
 				self.public_skill_rendering

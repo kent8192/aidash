@@ -15,13 +15,19 @@ ALTER TABLE public.execution_fold_verifications
     ADD CONSTRAINT execution_fold_verifications_target_kind_check
         CHECK (target_kind IN ('space_base', 'task_layer')),
     ADD CONSTRAINT execution_fold_verifications_status_check
-        CHECK (status IN ('verifying', 'passed', 'reconcile', 'escalated')),
+        CHECK (status IN ('verifying', 'passed', 'reconcile', 'escalated', 'held_unknown')),
+    ADD CONSTRAINT execution_fold_verifications_failure_kind_check
+        CHECK (failure_kind IS NULL OR failure_kind IN ('semantic_command', 'semantic_judge', 'merge_conflict', 'infrastructure', 'unknown_dispatch')),
     ADD CONSTRAINT execution_fold_verifications_attempt_check
         CHECK (attempt_count >= 1);
 
 CREATE UNIQUE INDEX execution_fold_verifications_serial_uidx
     ON public.execution_fold_verifications (tenant, target_kind, target_id)
-    WHERE status = 'verifying';
+    WHERE status IN ('verifying', 'held_unknown');
+
+CREATE UNIQUE INDEX execution_fold_verifications_replay_uidx
+    ON public.execution_fold_verifications (tenant, judge_replay_key)
+    WHERE judge_replay_key IS NOT NULL;
 
 CREATE INDEX execution_fold_verifications_task_idx
     ON public.execution_fold_verifications (tenant, task_id, updated_at DESC);
@@ -47,7 +53,7 @@ ALTER TABLE public.execution_completion_reviews
     ADD CONSTRAINT execution_completion_reviews_run_fkey FOREIGN KEY (tenant, run_id)
         REFERENCES public.task_executions (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,
     ADD CONSTRAINT execution_completion_reviews_status_check
-        CHECK (status IN ('pending', 'approved', 'changes_requested', 'conflict', 'verification_failed')),
+        CHECK (status IN ('pending', 'approved', 'changes_requested', 'conflict', 'verification_failed', 'retired')),
     ADD CONSTRAINT execution_completion_reviews_snapshot_object
         CHECK (outcome_snapshot IS NULL OR jsonb_typeof(outcome_snapshot) = 'object');
 

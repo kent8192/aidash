@@ -759,7 +759,7 @@ fn resume_clears_egress_stop_even_without_other_recovery() {
 	let original = raw.pending.clone();
 	raw.pending["recovery"]["egress_budget_paused"] = true.into();
 	assert!(raw.decode().unwrap().recovery.egress_budget_paused);
-	assert_eq!(raw.resumed_pending().unwrap(), Some(original));
+	assert_eq!(raw.resumed_pending(None).unwrap(), Some(original));
 }
 
 #[test]

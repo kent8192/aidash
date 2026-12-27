@@ -38,6 +38,11 @@ pub(crate) async fn decision(
 				.detail
 				.ok_or_else(|| Error::Internal("missing reviewer feedback".into()))?,
 		},
+		"retired" => Decision::ChangesRequested {
+			feedback: row
+				.detail
+				.unwrap_or_else(|| "Completion Review was superseded; re-evaluate before completing.".into()),
+		},
 		_ => Decision::Pending,
 	})
 }
@@ -328,33 +333,64 @@ impl Prepared {
 }
 
 // The partial unique index fences different workers and different Nodes.
-// A dead worker's reservation outlives the bounded verification call.
+// Never erase an expired verifying row that may have dispatched a paid Judge;
+// hold it as `held_unknown` so unknown dispatch never triggers a second charge.
 async fn reserve(
 	tx: &mut Transaction,
 	run: &Run,
 	prepared: &Prepared,
 	digest: &str,
-) -> Result<Attempt> {
+) -> Result<(Attempt, String)> {
 	let now = Utc::now();
 	let space = prepared.base.scratch_space_id;
 	let (kind, target) = prepared
 		.parent_task
 		.as_ref()
 		.map_or(("space_base", space), |t| ("task_layer", t.id));
-	let active = Attempt::objects()
+	let replay_key = sha(format!(
+		"{}:{kind}:{target}:{}:{}:{}:{digest}",
+		prepared.base.tenant,
+		run.task_id,
+		run.id,
+		run.completion_key()
+	)
+	.as_bytes())
+	.to_string();
+	let existing_target = Attempt::objects()
 		.filter(Attempt::field_target_id().eq(target))
-		.filter(Attempt::field_status().eq("verifying".to_owned()))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	for row in active {
-		if row.updated_at + chrono::Duration::minutes(16) > now {
-			return Err(Error::TransactionPending);
+	for mut row in existing_target {
+		if row.status == "held_unknown" {
+			return Err(Error::Conflict(
+				"Fold Verification paid Judge outcome is unknown; awaiting reconciliation".into(),
+			));
 		}
-		Attempt::objects()
-			.delete_with_executor(&mut **tx, row.id)
-			.await
-			.map_err(DbError::from)?;
+		if row.status == "verifying" {
+			if row.updated_at + chrono::Duration::minutes(16) > now {
+				return Err(Error::TransactionPending);
+			}
+			if row.judge_attempt_id.is_some() {
+				row.status = "held_unknown".into();
+				row.failure_kind = Some("unknown_dispatch".into());
+				row.detail =
+					Some("Fold Verification judge outcome unknown; awaiting reconciliation".into());
+				row.updated_at = now;
+				Attempt::objects()
+					.save_with_executor(&mut **tx, &row)
+					.await
+					.map_err(DbError::from)?;
+				return Err(Error::Conflict(
+					"Fold Verification paid Judge outcome is unknown; awaiting reconciliation"
+						.into(),
+				));
+			}
+			Attempt::objects()
+				.delete_with_executor(&mut **tx, row.id)
+				.await
+				.map_err(DbError::from)?;
+		}
 	}
 	let previous = Attempt::objects()
 		.filter(Attempt::field_task_id().eq(run.task_id))
@@ -379,7 +415,12 @@ async fn reserve(
 		target_version_id: Some(prepared.base.id),
 		candidate_digest: Some(digest.into()),
 		command_passed: None,
+		command_exit_code: None,
 		integration_verdict: None,
+		failure_kind: None,
+		judge_attempt_id: None,
+		judge_request_digest: None,
+		judge_replay_key: None,
 		detail: None,
 		created_at: now,
 		updated_at: now,
@@ -388,7 +429,7 @@ async fn reserve(
 		.insert_with_executor(&mut **tx, &row)
 		.await
 		.map_err(DbError::from)?;
-	Ok(row)
+	Ok((row, replay_key))
 }
 
 fn failed(attempt: i32, detail: String) -> Outcome {
@@ -439,9 +480,33 @@ impl Gate<'_> {
 		{
 			return Ok(Outcome::Proceed);
 		}
+		let replayed_pass = if conflict.is_none() {
+			store
+				.control_pool
+				.scoped_with(outside, &self.scope, async |tx| {
+					Ok(Attempt::objects()
+						.filter(Attempt::field_run_id().eq(Some(self.run.id)))
+						.filter(Attempt::field_completion_key().eq(self.run.completion_key()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(DbError::from)?
+						.into_iter()
+						.any(|a| {
+							a.status == "passed"
+								&& a.candidate_digest.as_deref() == Some(digest.as_str())
+						}))
+				})
+				.await?
+		} else {
+			false
+		};
 		let mut failure = conflict.clone();
+		let mut public_summary = conflict
+			.as_ref()
+			.map(|_| "Parent merge conflict detected".to_owned());
+		let mut failure_kind = conflict.as_ref().map(|_| "merge_conflict");
 		let mut attempt = None;
-		if self.policy.is_some() || failure.is_some() {
+		if !replayed_pass && (self.policy.is_some() || failure.is_some()) {
 			attempt = Some(
 				store
 					.control_pool
@@ -453,7 +518,11 @@ impl Gate<'_> {
 					.await?,
 			);
 		}
-		if let Some(policy) = self.policy.as_ref().filter(|_| failure.is_none()) {
+		if let (Some(policy), Some((row, replay_key))) = (
+			self.policy.as_ref().filter(|_| failure.is_none() && !replayed_pass),
+			attempt.as_mut(),
+		) {
+			let verification_id = row.id;
 			let result = outside
 				.deadline(std::time::Duration::from_secs(900))
 				.run(Box::pin(verification::verify(
@@ -464,20 +533,127 @@ impl Gate<'_> {
 					policy,
 					&target,
 					&union,
+					verification_id,
+					replay_key,
 				)))
 				.await;
-			failure = match result {
-				Ok(Ok((detail, command, verdict))) => {
-					if let Some(row) = attempt.as_mut() {
-						row.command_passed = command;
-						row.integration_verdict =
-							serde_json::to_value(verdict)?.as_str().map(str::to_owned);
-					}
-					detail
+			match result {
+				Ok(Ok(verification::VerifyOutcome::Passed {
+					command_passed,
+					verdict,
+				})) => {
+					row.command_passed = command_passed;
+					row.integration_verdict =
+						serde_json::to_value(verdict)?.as_str().map(str::to_owned);
 				}
-				Ok(Err(error)) => Some(format!("Fold Verification unavailable: {error}")),
-				Err(_) => Some("Fold Verification timed out".into()),
-			};
+				Ok(Ok(verification::VerifyOutcome::SemanticFailure {
+					failure_kind: kind,
+					command_passed,
+					command_exit_code,
+					verdict,
+					detail,
+					public_summary: summary,
+				})) => {
+					row.command_passed = command_passed;
+					row.command_exit_code = command_exit_code;
+					row.integration_verdict =
+						serde_json::to_value(verdict)?.as_str().map(str::to_owned);
+					failure_kind = Some(kind);
+					failure = Some(detail);
+					public_summary = Some(summary);
+				}
+				// Infrastructure, budget, and authority failures are NEVER semantic
+				// failures and must not consume a correction Stint. Hold any row that
+				// durably reserved a paid Judge attempt; release only undispatched rows.
+				Ok(Err(error)) => {
+					let hold = store
+						.control_pool
+						.scoped_with(outside, &self.scope, async |tx| {
+							let mut locked =
+								Locked::borrow(tx, tenant, self.thread.scratch_space_id).await?;
+							let db = locked.tx();
+							if let Some(mut saved) = Attempt::objects()
+								.filter(Attempt::field_id().eq(verification_id))
+								.all_with_executor(&mut **db)
+								.await
+								.map_err(DbError::from)?
+								.pop()
+							{
+								if saved.judge_attempt_id.is_some() {
+									saved.status = "held_unknown".into();
+									saved.failure_kind = Some("unknown_dispatch".into());
+									saved.detail = Some(
+										"Fold Verification judge outcome unknown; awaiting reconciliation"
+											.into(),
+									);
+									saved.updated_at = Utc::now();
+									Attempt::objects()
+										.save_with_executor(&mut **db, &saved)
+										.await
+										.map_err(DbError::from)?;
+									return Ok(true);
+								}
+								Attempt::objects()
+									.delete_with_executor(&mut **db, saved.id)
+									.await
+									.map_err(DbError::from)?;
+							}
+							Ok(false)
+						})
+						.await?;
+					if hold {
+						return Err(Error::Conflict(
+							"Fold Verification paid Judge outcome is unknown; awaiting reconciliation"
+								.into(),
+						));
+					}
+					return Err(error);
+				}
+				Err(_) => {
+					let hold = store
+						.control_pool
+						.scoped_with(outside, &self.scope, async |tx| {
+							let mut locked =
+								Locked::borrow(tx, tenant, self.thread.scratch_space_id).await?;
+							let db = locked.tx();
+							if let Some(mut saved) = Attempt::objects()
+								.filter(Attempt::field_id().eq(verification_id))
+								.all_with_executor(&mut **db)
+								.await
+								.map_err(DbError::from)?
+								.pop()
+							{
+								if saved.judge_attempt_id.is_some() {
+									saved.status = "held_unknown".into();
+									saved.failure_kind = Some("unknown_dispatch".into());
+									saved.detail = Some(
+										"Fold Verification judge timed out; awaiting reconciliation"
+											.into(),
+									);
+									saved.updated_at = Utc::now();
+									Attempt::objects()
+										.save_with_executor(&mut **db, &saved)
+										.await
+										.map_err(DbError::from)?;
+									return Ok(true);
+								}
+								Attempt::objects()
+									.delete_with_executor(&mut **db, saved.id)
+									.await
+									.map_err(DbError::from)?;
+							}
+							Ok(false)
+						})
+						.await?;
+					if hold {
+						return Err(Error::Conflict(
+							"Fold Verification paid Judge timed out; awaiting reconciliation"
+								.into(),
+						));
+					}
+					return Err(Error::TransactionPending);
+				}
+			}
 		}
 		// Rebase only the child's immutable lower. The physical upper,
 		// uninstalled patch, retained files and child results are untouched.
@@ -485,7 +661,7 @@ impl Gate<'_> {
 		let retry_lower = if candidate.parent_task.is_some()
 			&& candidate.folded.is_some()
 			&& failure.is_some()
-			&& attempt.as_ref().is_some_and(|row| row.attempt_count < 3)
+			&& attempt.as_ref().is_some_and(|(row, _)| row.attempt_count < 3)
 		{
 			let version = draft.version(target)?;
 			let stage = draft
@@ -535,7 +711,7 @@ impl Gate<'_> {
 						.map_err(DbError::from)?;
 				}
 
-				if let Some(mut row) = attempt {
+				if let Some((mut row, _)) = attempt {
 					count = row.attempt_count;
 					row.updated_at = Utc::now();
 					row.status = match &failure {
@@ -544,6 +720,7 @@ impl Gate<'_> {
 						Some(_) => "escalated",
 					}
 					.into();
+					row.failure_kind = failure_kind.map(str::to_owned);
 					row.detail = failure.clone();
 					Attempt::objects()
 						.save_with_executor(&mut **db, &row)
@@ -552,7 +729,8 @@ impl Gate<'_> {
 				}
 				let outcome = match (&self.approved, failure) {
 					(Some(review), Some(detail)) => {
-						reviews::repark(db, review.id, conflict.is_some(), &detail).await?;
+						let safe_detail = public_summary.as_deref().unwrap_or(&detail);
+						reviews::repark(db, review.id, conflict.is_some(), safe_detail).await?;
 						Outcome::CompletionReview {
 							review_id: review.id,
 						}
@@ -593,6 +771,9 @@ pub(crate) async fn prepare(
 	run: &Run,
 	completion: &Completion,
 ) -> Result<(Outcome, Option<Prepared>)> {
+	// Remote Runs cannot read the Home's Completion Review policy or human
+	// decisions; Home enforces the gate authoritatively in
+	// `identity/repositories/remote_commands/effects.rs` (`Effect::Complete`).
 	if !home.local()
 		|| completion.failed()
 		|| completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot)
@@ -613,16 +794,21 @@ pub(crate) async fn prepare(
 				policy.0 = crate::apps::drives::jobs::review::has_held(tx.as_mut(), tenant, run.id)
 					.await?;
 			}
-			let approved = existing(tx, run).await?;
+			let approved = existing(tx, run).await?.filter(|r| r.status != "retired");
 			let prior = if policy.0 || policy.1.is_some() {
-				Attempt::objects()
+				let rows = Attempt::objects()
 					.filter(Attempt::field_run_id().eq(Some(run.id)))
 					.filter(Attempt::field_completion_key().eq(run.completion_key()))
 					.all_with_executor(&mut **tx)
 					.await
-					.map_err(DbError::from)?
-					.into_iter()
-					.find(|a| matches!(a.status.as_str(), "reconcile" | "escalated"))
+					.map_err(DbError::from)?;
+				rows.iter()
+					.find(|a| a.status == "held_unknown")
+					.cloned()
+					.or_else(|| {
+						rows.into_iter()
+							.find(|a| matches!(a.status.as_str(), "reconcile" | "escalated"))
+					})
 			} else {
 				None
 			};
@@ -640,6 +826,11 @@ pub(crate) async fn prepare(
 	if approved.is_none()
 		&& let Some(row) = prior
 	{
+		if row.status == "held_unknown" {
+			return Err(Error::Conflict(
+				"Fold Verification paid Judge outcome is unknown; awaiting reconciliation".into(),
+			));
+		}
 		return Ok((
 			failed(row.attempt_count, row.detail.unwrap_or_default()),
 			None,

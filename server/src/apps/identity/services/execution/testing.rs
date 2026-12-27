@@ -222,6 +222,30 @@ pub async fn delegate_external(
 	.await
 }
 
+impl super::Step {
+	/// Run the worker copy and pause between its transaction and the
+	/// attempt to restore the original step lease.
+	pub async fn drive_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+		input: serde_json::Value,
+		before_restore: impl std::future::Future<Output = ()> + Send,
+	) -> Result<serde_json::Value> {
+		self.0
+			.authority()
+			.drive_tool_before_restore(
+				outside,
+				store,
+				&self.0.run,
+				("drive_copy", "test-copy"),
+				input,
+				before_restore,
+			)
+			.await
+	}
+}
+
 impl super::StepAuthority {
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.

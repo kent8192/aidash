@@ -25,6 +25,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub(crate) struct Reads<'a> {
+	pub pins: crate::apps::identity::services::catalog::PinnedDefinitions,
 	pub access: &'a mut Access,
 	pub tool_thread: Option<Uuid>,
 }
@@ -115,6 +116,7 @@ async fn attachment_metadata(
 }
 
 pub(crate) struct NativeReads<'a> {
+	pub pins: crate::apps::identity::services::catalog::PinnedDefinitions,
 	pub access: &'a mut NativeAccess,
 }
 #[async_trait]

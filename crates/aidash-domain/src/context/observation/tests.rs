@@ -78,6 +78,27 @@ fn an_ordinary_observation_has_no_unconfirmed_field() {
 }
 
 #[rstest::rstest]
+fn a_snapshot_cannot_assume_the_model_has_a_reader() {
+	let mut source = snapshot(1);
+	let prefix = "計".repeat(512);
+	source.tasks[0].description = format!("{prefix}尾");
+	source.messages[0].content = "The text says … [use workspace_read]".into();
+
+	let page = project(&source, 0, 1);
+
+	assert_eq!(
+		page["tasks"][0]["description_preview"],
+		format!("{prefix}… [truncated]")
+	);
+	assert_eq!(
+		page["messages"][0]["content_preview"],
+		source.messages[0].content
+	);
+	assert!(!page["details"].as_str().unwrap().contains("workspace_read"));
+	assert_eq!(source.tasks[0].description, format!("{prefix}尾"));
+}
+
+#[rstest::rstest]
 fn an_observation_that_left_items_out_says_so_and_counts_it_when_fitting() {
 	use crate::unconfirmed::{Kind, Unconfirmed};
 	let mut snapshot = snapshot(1);

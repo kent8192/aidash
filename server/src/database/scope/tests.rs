@@ -32,10 +32,10 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
 #[test]
 fn fold_and_review_migrations_preserve_tenant_scope() {
 	let forward = include_str!(
-		"../../../migrations/execution/sql/forward/0339_fold_verification_and_completion_reviews.sql"
+		"../../../migrations/execution/sql/forward/0340_fold_verification_and_completion_reviews.sql"
 	);
 	let backward = include_str!(
-		"../../../migrations/execution/sql/backward/0339_fold_verification_and_completion_reviews.sql"
+		"../../../migrations/execution/sql/backward/0340_fold_verification_and_completion_reviews.sql"
 	);
 	for table in [
 		"execution_fold_verifications",
@@ -180,6 +180,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0130_collection_tools.sql",
 			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/backward/0134_request_reply.sql",
+			"migrations/registry/sql/backward/0139_prompt_cache_ttl.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
@@ -191,6 +192,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/forward/0106_reply_room_model_config.sql",
 			"migrations/registry/sql/forward/0119_playbooks.sql",
 			"migrations/registry/sql/forward/0132_accepted_inputs_query_policy.sql",
+			"migrations/registry/sql/forward/0138_retire_exposure_budgets_and_unload.sql",
 			"migrations/workspaces/sql/backward/0033_duty_halts.sql",
 			"migrations/workspaces/sql/backward/0049_workspace_goal.sql",
 			"migrations/workspaces/sql/backward/0067_task_duty_start.sql",
