@@ -143,7 +143,6 @@ mod exposure {
 	use crate::ports::capabilities::files::{Action, FileScopePort, Limits as FileLimits};
 	use aidash_domain::ForbiddenReason;
 	use aidash_domain::{
-		RunControl, RunPhase,
 		capabilities::records::Record,
 		policy::Resource,
 		registry::{EntityRef, Entry, bindings::BindingSnapshot},
@@ -593,24 +592,15 @@ mod exposure {
 
 	fn run() -> RunMetadata {
 		RunMetadata {
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
 			thread_id: Uuid::new_v4(),
 			home_node: NODE.into(),
 			agent_id: "agent".into(),
 			agent_version: "1.0.0".into(),
-			phase: RunPhase::Ready,
-			control: RunControl::Active,
-			step: 0,
 			revision: 0,
-			observed_input_seq: 0,
 			ledger_worker_ready: true,
-			control_revision: 0,
-			control_source: Default::default(),
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: chrono::Utc::now(),
+			..crate::test_support::ready_run_metadata(chrono::Utc::now())
 		}
 	}
 

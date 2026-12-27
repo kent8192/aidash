@@ -183,21 +183,10 @@ impl TransactionAuthorityScope for Scope {
 		Ok(Task {
 			id,
 			thread_id: self.run.thread_id,
-			title: String::new(),
-			description: String::new(),
 			status: aidash_domain::TaskStatus::Claimed,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
 			owner: Some("agent".into()),
-			created_by: "root".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 0,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task("root".into(), chrono::Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {

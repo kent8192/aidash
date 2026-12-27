@@ -77,6 +77,10 @@ struct Scope {
 	delegate_node: Option<String>,
 }
 impl Scope {
+	async fn assign_work(&mut self, validation: &DefinitionValidation) -> Result<Assignment> {
+		assign_in(self, Uuid::from_u128(2), "policy", "work", validation).await
+	}
+
 	fn new() -> Self {
 		let now = DateTime::<Utc>::from_timestamp(1000, 0).unwrap();
 		Self {
@@ -85,19 +89,8 @@ impl Scope {
 				thread_id: Uuid::from_u128(3),
 				title: "Task".into(),
 				description: "Do work".into(),
-				status: TaskStatus::Open,
-				goal: None,
-				outcome: None,
-				outcome_reason: None,
-				requirements: json!({}),
-				owner: None,
-				created_by: "alice".into(),
-				dependencies: vec![],
-				parent_id: None,
-				task_model: None,
-				started_by_duty: None,
 				revision: 0,
-				created_at: now,
+				..crate::test_support::open_task("alice".into(), now)
 			},
 			policy: Policy {
 				tenant: "tenant".into(),
@@ -600,14 +593,7 @@ async fn task_origin_rejects_wrong_creator_or_unproven_chain(
 	if narrowed {
 		scope.chain.push("ancestor".into());
 	}
-	let result = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await;
+	let result = scope.assign_work(&validation).await;
 	if wrong_creator || narrowed {
 		assert!(matches!(
 			result,
@@ -624,17 +610,7 @@ async fn inherited_worker_origin_preserves_the_narrowed_chain(validation: Defini
 	let mut scope = Scope::new();
 	scope.task_origin = Some(vec!["alice".into(), "ancestor".into()]);
 	scope.task.created_by = "ancestor".into();
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 	assert_eq!(job.subject_chain, ["alice", "ancestor"]);
 	assert_eq!(scope.context["team"], "research");
 }
@@ -733,14 +709,7 @@ async fn exact_generation_retry_checks_current_visibility_without_spending_quota
 	let mut scope = Scope::new();
 	scope.existing = Some(test_support::request(1));
 	scope.visible = visible;
-	let result = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await;
+	let result = scope.assign_work(&validation).await;
 	if visible {
 		assert_eq!(generated(result.unwrap()).id, Uuid::from_u128(1));
 	} else {
@@ -770,14 +739,7 @@ async fn assigned_task_requires_the_exact_chain_and_live_agent_authorization(
 		chain[0] = "bob".into();
 	}
 	scope.run = Some(("ordinary".into(), "1.0.0".into(), chain.clone()));
-	let result = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await;
+	let result = scope.assign_work(&validation).await;
 	if exact {
 		let Assignment::Existing { .. } = result.unwrap() else {
 			panic!("existing")
@@ -803,15 +765,7 @@ async fn ordinary_agent_reuse_skips_generated_disabled_and_wrong_kind_candidates
 	scope.ordinary("disabled", false, SubjectKind::Agent);
 	scope.ordinary("service", true, SubjectKind::Service);
 	scope.ordinary("ordinary", true, SubjectKind::Agent);
-	let Assignment::Existing { delegation } = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await
-	.unwrap() else {
+	let Assignment::Existing { delegation } = scope.assign_work(&validation).await.unwrap() else {
 		panic!("existing")
 	};
 	assert_eq!(delegation.agent_id, "ordinary");
@@ -837,15 +791,7 @@ async fn a_generated_agent_is_reused_only_in_its_root_persons_chains(
 	}
 	scope.ordinary("ordinary", true, SubjectKind::Agent);
 	// Act
-	let Assignment::Existing { delegation } = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await
-	.unwrap() else {
+	let Assignment::Existing { delegation } = scope.assign_work(&validation).await.unwrap() else {
 		panic!("existing")
 	};
 	// Assert: no new generation request is made either way.
@@ -869,14 +815,7 @@ async fn an_agent_retired_during_the_assignment_is_a_conflict(validation: Defini
 	scope.reusable.insert("generated".into());
 	scope.retired_meanwhile = true;
 	// Act
-	let result = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await;
+	let result = scope.assign_work(&validation).await;
 	// Assert
 	assert!(matches!(result, Err(Error::Conflict(_))));
 }
@@ -897,15 +836,7 @@ async fn a_generated_agent_is_never_handed_a_task_by_its_own_chain(
 		qualified_agent(&node(), "generated", "1.0.0"),
 	]);
 	// Act
-	let Assignment::Existing { delegation } = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await
-	.unwrap() else {
+	let Assignment::Existing { delegation } = scope.assign_work(&validation).await.unwrap() else {
 		panic!("existing")
 	};
 	// Assert: the next matching agent takes the Task instead.
@@ -927,17 +858,7 @@ async fn narrowed_candidate_denial_restores_the_chain_and_continues_generation(
 	scope.state.lock().unwrap().denied.insert(format!(
 		"decide:{action}:alice+aidash://local/brave-otter-k3m9q2xa/agents/ordinary@1.0.0"
 	));
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 	assert_eq!(job.subject_chain, ["alice"]);
 	assert_eq!(scope.chain, ["alice"]);
 	assert!(!scope.calls().iter().any(|c| c == "delegate"));
@@ -1156,17 +1077,7 @@ async fn approval_free_policy_is_queued_and_generated_tag_is_not_duplicated(
 	let mut scope = Scope::new();
 	scope.policy.spec.approval_required = false;
 	scope.policy.spec.template.tags.push("generated".into());
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 	assert_eq!(job.status, "QUEUED");
 	assert_eq!(job.definition["tags"], json!(["generated"]));
 }
@@ -1269,17 +1180,7 @@ async fn a_rule_or_mode_never_approves_a_generated_definition(
 	empowered(&mut scope);
 	advising(&mut scope, mode, rules);
 
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 
 	assert_eq!(job.status, "PENDING_APPROVAL");
 	assert_eq!(scope.state.lock().unwrap().reasons, ["work".to_owned()]);
@@ -1303,17 +1204,7 @@ async fn an_allow_rule_beyond_the_ceiling_leaves_the_request_pending(
 		vec![policy_rule(RuleEffect::Allow)],
 	);
 
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 
 	assert_eq!(job.status, "PENDING_APPROVAL");
 }
@@ -1330,14 +1221,7 @@ async fn a_deny_rule_or_dont_ask_refuses_the_request_without_reserving_anything(
 	empowered(&mut scope);
 	advising(&mut scope, mode, rules);
 
-	let result = assign_in(
-		&mut scope,
-		Uuid::from_u128(2),
-		"policy",
-		"work",
-		&validation,
-	)
-	.await;
+	let result = scope.assign_work(&validation).await;
 
 	assert!(matches!(
 		result,
@@ -1354,17 +1238,7 @@ async fn auto_leaves_a_generation_request_to_a_person_as_it_has_no_step_to_judge
 	empowered(&mut scope);
 	advising(&mut scope, ApprovalMode::Auto, vec![]);
 
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 
 	assert_eq!(job.status, "PENDING_APPROVAL");
 }
@@ -1376,17 +1250,7 @@ async fn a_request_without_a_person_of_the_tenant_is_never_covered(
 	let mut scope = Scope::new();
 	empowered(&mut scope);
 
-	let job = generated(
-		assign_in(
-			&mut scope,
-			Uuid::from_u128(2),
-			"policy",
-			"work",
-			&validation,
-		)
-		.await
-		.unwrap(),
-	);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
 
 	assert_eq!(job.status, "PENDING_APPROVAL");
 }

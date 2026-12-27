@@ -1,5 +1,5 @@
 use super::*;
-use aidash_domain::{RunControl, RunMetadata, RunPhase, SnapshotPage, run_input::RunInput};
+use aidash_domain::{RunMetadata, RunPhase, SnapshotPage, run_input::RunInput};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -27,7 +27,6 @@ struct Scope {
 fn scope() -> Scope {
 	Scope {
 		run: RunMetadata {
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
 			thread_id: Uuid::new_v4(),
@@ -35,16 +34,9 @@ fn scope() -> Scope {
 			agent_id: "agent".into(),
 			agent_version: "1".into(),
 			phase: RunPhase::Thinking,
-			control: RunControl::Active,
-			step: 0,
 			revision: 1,
-			observed_input_seq: 0,
 			ledger_worker_ready: true,
-			control_revision: 0,
-			control_source: Default::default(),
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: chrono::Utc::now(),
+			..crate::test_support::ready_run_metadata(chrono::Utc::now())
 		},
 		trace: Mutex::new(vec![]),
 		inputs: Mutex::new(vec![]),

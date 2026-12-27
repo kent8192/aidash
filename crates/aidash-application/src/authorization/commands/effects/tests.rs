@@ -34,21 +34,10 @@ fn scope() -> Scope {
 		task: Task {
 			id: Uuid::from_u128(2),
 			thread_id: Uuid::from_u128(3),
-			title: String::new(),
-			description: String::new(),
 			status: TaskStatus::Claimed,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
 			owner: Some(aidash_domain::agent_subject("aidash://peer", "agent", "1")),
-			created_by: "root".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 8,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task("root".into(), chrono::Utc::now())
 		},
 		additional: HashMap::new(),
 		previous: None,
@@ -979,21 +968,9 @@ impl HandOnScope for HandingScope {
 		Ok(Task {
 			id,
 			thread_id: Uuid::from_u128(3),
-			title: String::new(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: self.chain[1].clone(),
-			dependencies: vec![],
 			parent_id: Some(Uuid::from_u128(2)),
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task(self.chain[1].clone(), chrono::Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {

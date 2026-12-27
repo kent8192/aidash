@@ -4,7 +4,7 @@ use crate::{
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	Task, TaskStatus,
+	Task,
 	generation::{
 		intent::{Intent, guards::Authority},
 		policy::Policy,
@@ -62,19 +62,8 @@ fn repository() -> Repository {
 		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: "Work".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "root".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: now,
+		..crate::test_support::open_task("root".into(), now)
 	};
 	let intent = Intent {
 		id: Uuid::from_u128(4),

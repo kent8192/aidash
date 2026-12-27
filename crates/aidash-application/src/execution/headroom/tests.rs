@@ -4,7 +4,7 @@ use crate::{
 	ports::{Credentials, registry::CoreToolCatalog},
 	registry::DefinitionValidation,
 };
-use aidash_domain::{RunControl, RunPhase, registry::Entry};
+use aidash_domain::{RunPhase, registry::Entry};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use std::{
@@ -55,7 +55,6 @@ fn scope() -> Scope {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		thread_id: Uuid::new_v4(),
@@ -63,16 +62,9 @@ fn run() -> RunMetadata {
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
 		phase: RunPhase::Thinking,
-		control: RunControl::Active,
-		step: 0,
 		revision: 1,
-		observed_input_seq: 0,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
+		..crate::test_support::ready_run_metadata(chrono::Utc::now())
 	}
 }
 #[async_trait]
