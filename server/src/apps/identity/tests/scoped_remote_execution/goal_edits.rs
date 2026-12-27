@@ -184,3 +184,82 @@ async fn only_a_live_execution_pins_the_current_goal(
 	assert!(changed["goal"].is_null());
 	p.close().await;
 }
+
+/// Exercise the signed command route. A legacy parent only checks the 400 and
+/// delegation_refusal fields, never the new Home's precise diagnostic code.
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_parent_recognizes_a_pinned_child_goal_as_a_definite_refusal(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use aidash_domain::coordination::task::TaskRefusal;
+	use aidash_domain::federation::execution::{ReceiverRefusal, Refusal, RemoteDelegationRefusal};
+
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let child = home
+		.create_task(
+			"legacy-child",
+			&NewTask {
+				task_model: None,
+				title: "Delegated report".into(),
+				description: "Check the report".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let grant = Uuid::new_v4();
+	let grants = format!("/api/tasks/{}/remote-grants", child.id);
+	let (status, prepared) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&grants,
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},
+            "ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, started) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("{grants}/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let before = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let parent = p.run().await;
+	let (status, body) = command_refusals::command(
+		&p,
+		"child_goal",
+		json!({"key":"edit-active-child","child":child.id,"goal":"Replace the report"}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	let raw = &body["delegation_refusal"];
+	assert_eq!(
+		raw,
+		&json!({"kind":"target_refused","reason":{"receiver_refused":{"code":"unclassified"}}})
+	);
+	let legacy: RemoteDelegationRefusal = serde_json::from_value(raw.clone()).unwrap();
+	assert_eq!(
+		legacy.into_task_refusal(),
+		TaskRefusal::TargetRefused(Refusal::ReceiverRefused(ReceiverRefusal::Unclassified))
+	);
+	assert_eq!(body["tool_refusal"], true);
+	assert_eq!(body["code"], "remote_goal_pinned");
+	let after = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	assert_eq!(after.goal, before.goal);
+	assert_eq!(after.revision, before.revision);
+	let unchanged = p.run().await;
+	assert_eq!(unchanged.control, parent.control);
+	assert_eq!(unchanged.phase(), parent.phase());
+	p.close().await;
+}
