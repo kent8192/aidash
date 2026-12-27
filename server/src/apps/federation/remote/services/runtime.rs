@@ -1913,6 +1913,12 @@ impl Home {
 			} else {
 				RunPhase::Completed
 			};
+			// Only the worker's frozen replay may lack a live receiver step.
+			if self.run.agent_id == aidash_domain::tool::conductor::ID && self.receiver.is_none() {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
+			}
 			let frozen = self.freeze(phase, Some(completion)).await?;
 			self.send_frozen_complete(key, completion, abandon, &frozen)
 				.await
@@ -1937,20 +1943,16 @@ impl Home {
 		frozen.attach(&mut data)?;
 		let deliver = self.command("run_message_complete", data);
 		if receiving {
-			self.receiver
-				.as_ref()
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?
-				.complete_receiving_card(
-					&self.federation,
-					&self.run,
-					key,
-					completion,
-					abandon,
-					deliver,
-				)
-				.await
+			crate::authorization::execution::WorkerAuthority::complete_receiving_card(
+				self.receiver.as_ref(),
+				&self.federation,
+				&self.run,
+				key,
+				completion,
+				abandon,
+				deliver,
+			)
+			.await
 		} else {
 			deliver.await
 		}

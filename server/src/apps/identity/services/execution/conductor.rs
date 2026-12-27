@@ -1019,7 +1019,7 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
-		&self,
+		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
@@ -1028,7 +1028,16 @@ impl WorkerAuthority {
 		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
 		+ Send,
 	) -> Result<aidash_domain::deliverable::Completion> {
-		let mut slot = self.access.write().await;
+		// A recovery slot is local to this delivery. Never return an expired
+		// grant's authority to a step or refresh it through Home describe.
+		let replay;
+		let mut slot = if let Some(step) = step {
+			step.access.write().await
+		} else {
+			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
+			replay = tokio::sync::RwLock::new(AuthoritySlot::active(access));
+			replay.write().await
+		};
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
 			let access = slot.active_mut()?;
@@ -1061,6 +1070,12 @@ impl WorkerAuthority {
 			if result.as_ref().is_err_and(batch::conflicted) {
 				if let Some(old) = slot.take().await {
 					old.rollback_attempt().await?;
+				}
+				if step.is_none() {
+					slot.install(
+						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+					);
+					return result.map(|_| ());
 				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
@@ -1095,6 +1110,9 @@ impl WorkerAuthority {
 			}),
 			Err(error) => staged.finish(Err(error)).await,
 		};
+		if step.is_none() {
+			return result;
+		}
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?

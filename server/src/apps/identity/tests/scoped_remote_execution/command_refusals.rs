@@ -173,6 +173,25 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 	);
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
+	let events = aidash_application::ports::execution::ExecutionStore::context_journal(
+		&p.b.store.for_run(TEST_FIXTURE),
+		run.id,
+		1,
+		run.context.journal.head,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		events
+			.iter()
+			.filter(|entry| matches!(
+				&entry.event, aidash_domain::context::ContextEvent::Assistant { text, calls, .. }
+					if text == "Scoped remote result" && calls.is_empty()
+			))
+			.count(),
+		1,
+		"the receiver must retain exactly one final Assistant event"
+	);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(task.status.as_str(), "COMPLETED");
 	let snapshot =

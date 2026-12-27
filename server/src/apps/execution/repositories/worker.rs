@@ -534,17 +534,15 @@ impl WorkerStep for Step {
 		let Some(frozen) = frozen else {
 			return Ok(false);
 		};
-		let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
-			Vec::new()
-		} else {
-			tool.abandoning.iter().map(|task| task.id).collect()
-		};
+		// Conductor abandonments belong to the receiving Card, never the Home.
+		let abandon: Vec<_> = tool.abandoning.iter().map(|task| task.id).collect();
 		let home = Home::new(self.federation.clone(), self.run.clone());
 		match home
 			.send_frozen_complete(&self.run.completion_key(), &completion, &abandon, &frozen)
 			.await
 		{
 			Ok(message) => {
+				aidash_harness::agent::restore_final_turn(&mut self.run)?;
 				let impossible = message.failed();
 				self.run.context.final_completion = Some(Box::new(message));
 				self.run.context.final_settlement = Some(Box::new(frozen));
