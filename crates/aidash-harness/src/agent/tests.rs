@@ -352,6 +352,27 @@ struct State {
 	goal_outside_versions: Mutex<VecDeque<Vec<aidash_domain::deliverable::OutsideVersion>>>,
 }
 impl Backend {
+	fn record_human_request(&self, run: &Run, kind: &str, prompt: &str, key: &str) -> HumanRequest {
+		self.record("home.human_request");
+		if self.0.human_key.lock().unwrap().as_deref() == Some(key) {
+			return self.0.human.lock().unwrap().clone().expect("Home request");
+		}
+		let request = HumanRequest {
+			id: Uuid::new_v4(),
+			thread_id: run.thread_id,
+			run_id: run.id,
+			kind: kind.into(),
+			prompt: prompt.into(),
+			response: None,
+			created_at: run.updated_at,
+			answered_by: None,
+			answer_by: None,
+		};
+		*self.0.human.lock().unwrap() = Some(request.clone());
+		*self.0.human_key.lock().unwrap() = Some(key.into());
+		request
+	}
+
 	fn record(&self, name: &'static str) {
 		self.0.calls.lock().unwrap().push(name);
 	}
@@ -633,14 +654,12 @@ impl ExecutionStore for Backend {
 		let request = if let Some(prompt) = prompt {
 			let epoch = run.state.tool()?.response_epoch;
 			Some(
-				ExecutionHome::human_request(
-					self,
+				self.record_human_request(
 					&run,
 					"INFORMATION_REQUEST",
 					prompt,
 					&format!("{}:{epoch}:goal", run.id),
 				)
-				.await?
 				.id,
 			)
 		} else {
@@ -1185,24 +1204,7 @@ impl ExecutionHome for Backend {
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		self.record("home.human_request");
-		if self.0.human_key.lock().unwrap().as_deref() == Some(key) {
-			return Ok(self.0.human.lock().unwrap().clone().expect("Home request"));
-		}
-		let request = HumanRequest {
-			id: Uuid::new_v4(),
-			thread_id: run.thread_id,
-			run_id: run.id,
-			kind: kind.into(),
-			prompt: prompt.into(),
-			response: None,
-			created_at: run.updated_at,
-			answered_by: None,
-			answer_by: None,
-		};
-		*self.0.human.lock().unwrap() = Some(request.clone());
-		*self.0.human_key.lock().unwrap() = Some(key.into());
-		Ok(request)
+		Ok(self.record_human_request(run, kind, prompt, key))
 	}
 	async fn human_request_by_id(
 		&self,
@@ -1818,15 +1820,17 @@ impl ExecutionAuthority for Backend {
 impl ExecutionEnvironment for Backend {
 	async fn submit_external_agent_seat_job(
 		&self,
-		_: &mut aidash_application::OutsideTx,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		request: ExternalAgentSeatJobRequest,
 	) -> Result<ExternalAgentSeatJobStatus> {
 		self.0.seat_jobs.lock().unwrap().push(request);
-		self.poll_external_agent_seat_job(run, Uuid::new_v4()).await
+		self.poll_external_agent_seat_job(outside, run, Uuid::new_v4())
+			.await
 	}
 	async fn poll_external_agent_seat_job(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		run: &Run,
 		operation_id: Uuid,
 	) -> Result<ExternalAgentSeatJobStatus> {
@@ -2245,6 +2249,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn goal_judge_config(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 	) -> Result<aidash_application::ports::execution::TenantGoalJudgeConfig> {
 		Ok(self.0.goal_judge_config.lock().unwrap().clone())
@@ -6411,7 +6416,11 @@ async fn observation_hints_name_only_the_runs_reader(
 	}
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
-	let tools = fixture.backend.tools(&fixture.run).await.unwrap();
+	let tools = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture.backend.tools(outside, &fixture.run).await
+	})
+	.await
+	.unwrap();
 	let result = boundary::Outcome::Receipt(page)
 		.envelope(
 			&Observer,
