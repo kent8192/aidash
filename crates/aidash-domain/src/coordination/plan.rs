@@ -1,6 +1,7 @@
 //! Why a Task Plan or Playbook tool refused a call before it took effect.
 use super::Refusal;
 use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
+use crate::conductor_wait::ConductorWaitDenial;
 use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,10 @@ pub enum PlanRefusal {
 	EndedWithoutObservation { words: String },
 	NothingToWaitOn,
 	OpenConductorRequests { words: String },
+	WaitCycle { words: String },
+	WaitMissingJoinBranch { words: String },
+	WaitMissingProgressOwner { words: String },
+	WaitNoProgress { words: String },
 	StoredChangeDiffers { proposal: Uuid },
 	OwnTeamRunning,
 	NotEligibleForMigration { words: String },
@@ -133,6 +138,30 @@ impl Explain for PlanRefusal {
 				MaySucceed,
 				words,
 			),
+			Self::WaitCycle { words } => quoting(
+				agent_code!("plan_wait_cycle"),
+				statement!("Waiting would close a cycle in the team's dependencies."),
+				MaySucceed,
+				words,
+			),
+			Self::WaitMissingJoinBranch { words } => quoting(
+				agent_code!("plan_wait_missing_join_branch"),
+				statement!("A mandatory Join branch has no independent progress owner."),
+				MaySucceed,
+				words,
+			),
+			Self::WaitMissingProgressOwner { words } => quoting(
+				agent_code!("plan_wait_missing_progress_owner"),
+				statement!("An awaited dependency has no independent progress owner."),
+				MaySucceed,
+				words,
+			),
+			Self::WaitNoProgress { words } => quoting(
+				agent_code!("plan_wait_no_progress"),
+				statement!("Nothing awaited makes progress on its own."),
+				MaySucceed,
+				words,
+			),
 			Self::StoredChangeDiffers { proposal } => plain(
 				agent_code!("plan_change_differs_from_proposal"),
 				statement!(
@@ -189,6 +218,26 @@ impl Explain for PlanRefusal {
 }
 
 impl PlanRefusal {
+	/// A pure wait commits nothing. Keep the open-request code when a decision
+	/// is owed, then prefer specific blockers over the absence of any progress.
+	/// The quote preserves every finding from the same snapshot (ADR 0240 §6).
+	pub fn wait_denied(denial: &ConductorWaitDenial, open: &serde_json::Value) -> Self {
+		let words = denial.message();
+		if !denial.open_requests().is_empty() {
+			Self::OpenConductorRequests {
+				words: format!("{words} {open}"),
+			}
+		} else if denial.cycle().is_some() {
+			Self::WaitCycle { words }
+		} else if !denial.missing_join_branches().is_empty() {
+			Self::WaitMissingJoinBranch { words }
+		} else if !denial.missing_progress().is_empty() {
+			Self::WaitMissingProgressOwner { words }
+		} else {
+			Self::WaitNoProgress { words }
+		}
+	}
+
 	pub fn refused(self) -> Box<ReceiptRefusal> {
 		Refusal::Plan(self).refused()
 	}
@@ -274,6 +323,26 @@ mod tests {
 		PlanRefusal::OpenConductorRequests { words: "w".into() },
 		"plan_open_conductor_requests",
 		"Open Conductor Requests block this call; they are quoted here."
+	)]
+	#[case::wait_cycle(
+		PlanRefusal::WaitCycle { words: "w".into() },
+		"plan_wait_cycle",
+		"Waiting would close a cycle in the team's dependencies."
+	)]
+	#[case::wait_missing_join_branch(
+		PlanRefusal::WaitMissingJoinBranch { words: "w".into() },
+		"plan_wait_missing_join_branch",
+		"A mandatory Join branch has no independent progress owner."
+	)]
+	#[case::wait_missing_progress_owner(
+		PlanRefusal::WaitMissingProgressOwner { words: "w".into() },
+		"plan_wait_missing_progress_owner",
+		"An awaited dependency has no independent progress owner."
+	)]
+	#[case::wait_no_progress(
+		PlanRefusal::WaitNoProgress { words: "w".into() },
+		"plan_wait_no_progress",
+		"Nothing awaited makes progress on its own."
 	)]
 	#[case::stored_change_differs(
 		PlanRefusal::StoredChangeDiffers { proposal: Uuid::nil() },

@@ -61,6 +61,60 @@ impl Definition {
 		)?)
 	}
 
+	/// Lock the exact local pins in the same order as individual gateway
+	/// locks. Tenant sessions always use the gateway, including preview.
+	pub(crate) async fn pinned_in(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		keys: std::collections::BTreeSet<(String, String)>,
+	) -> Result<std::collections::BTreeMap<(String, String), Value>> {
+		use crate::database::lock_order::{self, GatewayLock};
+		use reinhardt::query::{Condition, Order};
+
+		if keys.is_empty() {
+			return Ok(Default::default());
+		}
+		let mut direct = Query::select();
+		if crate::database::gateway_locks::deployment(tx) {
+			let mut pairs = Condition::any();
+			for (id, version) in &keys {
+				pairs = pairs.add(
+					Condition::all()
+						.add(Expr::col("id").eq(Expr::value(id.as_str())))
+						.add(Expr::col("version").eq(Expr::value(version.as_str()))),
+				);
+			}
+			// orm-query-exception: projection with an ordered share lock on exact pairs.
+			direct
+				.columns(["id", "version", "metadata"].map(Alias::new))
+				.from(Alias::new(Definition::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(
+					Expr::col("kind").is_in(
+						aidash_domain::registry::rules::REGISTRY_KINDS
+							.iter()
+							.copied(),
+					),
+				)
+				.cond_where(pairs)
+				.order_by_expr(
+					Expr::cust(r#"(id || '@' || version) COLLATE "C""#),
+					Order::Asc,
+				);
+		}
+		let rows =
+			lock_order::gateway_rows(tx, direct, GatewayLock::Definitions(keys).late(), None)
+				.await?;
+		let mut found = std::collections::BTreeMap::new();
+		for row in rows {
+			found.insert(
+				(row.try_get("id")?, row.try_get("version")?),
+				row.try_get("metadata")?,
+			);
+		}
+		Ok(found)
+	}
+
 	/// Reads a stored definition without taking a `Registry` lock so callers
 	/// can discover a full binding closure and lock its keys in ascending order.
 	pub(crate) async fn read_in_unlocked(

@@ -18,6 +18,16 @@ fn raw() -> RawRun {
     })).unwrap()
 }
 #[rstest]
+fn queue_hold_fenced_run_refuses_ordinary_resume(mut raw: RawRun) {
+	raw.pending["recovery"]["queue_hold_fenced"] = json!(true);
+	let err = raw.resumed_pending().unwrap_err();
+	assert!(
+		matches!(err, crate::Error::Conflict(_)),
+		"expected Conflict for queue_hold_fenced resume, got {err:?}"
+	);
+}
+
+#[rstest]
 fn manual_semantic_retry_clears_only_its_reason_and_schedule_and_preserves_the_continuation(
 	raw: RawRun,
 ) {

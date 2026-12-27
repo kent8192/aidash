@@ -734,7 +734,10 @@ pub async fn delegate_with_model(
 			let current = access.task_read(task).await?;
 			let home = access.thread_node(current.thread_id).await?;
 			if target.as_ref().is_none_or(|target| target.node == home) {
-				set_task_model(access, task, selection).await?;
+				let selection = selection.cloned().map(
+					aidash_application::ports::authorization::commands::effects::TaskModelSelection::Explicit,
+				);
+				set_task_model(access, task, selection.as_ref()).await?;
 				delegate_in(f, access, task, agent).await.map(Some)
 			} else {
 				Ok(None)
@@ -755,26 +758,52 @@ pub async fn delegate_with_model(
 pub(crate) async fn set_task_model(
 	access: &mut Access,
 	task: Uuid,
-	selection: Option<&aidash_domain::TaskModel>,
+	selection: Option<
+		&aidash_application::ports::authorization::commands::effects::TaskModelSelection,
+	>,
 ) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{Alias, Expr, ExprTrait as _};
-	if let Some(selection) = selection {
-		let value = serde_json::to_value(selection)?;
-		crate::database::lock_order::execute_update_for_mode(
-			&mut **access.tx,
-			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::Uuid(task)],
-			crate::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value_expr(Alias::new("task_model"), Expr::value(value))
-					.and_where(Expr::col("id").eq(Expr::value(task)))
-					.and_where(Expr::col("status").eq(Expr::value("OPEN")));
-			},
+	let Some(selection) = selection else {
+		return Ok(());
+	};
+	let keys = vec![LockKey::Uuid(task)];
+	// A scoped delegate establishes the parent's execution binding before
+	// it can authorize the child. Take that late row NOWAIT before the
+	// model write, propagating contention to the command owner (ADR 0256).
+	let locked = if lock_order::late(&mut access.tx, LockResource::Tasks, &keys).is_some() {
+		Some(
+			crate::apps::workspaces::repositories::goals::locked_task(&mut **access.tx, task)
+				.await?,
 		)
-		.await?;
+	} else {
+		None
+	};
+	if selection.is_inherited()
+		&& locked
+			.as_ref()
+			.is_some_and(|current| current.task_model.is_some())
+	{
+		return Ok(());
 	}
+	let value = serde_json::to_value(selection.model())?;
+	lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		LockResource::Tasks,
+		keys,
+		LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("task_model"), Expr::value(value))
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.and_where(Expr::col("status").eq(Expr::value("OPEN")));
+			if selection.is_inherited() {
+				update.and_where(Expr::col("task_model").is_null());
+			}
+		},
+	)
+	.await?;
 	Ok(())
 }
 
@@ -4821,7 +4850,7 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		// Read potential references under the outer lease before opening the mutation transaction.
-		catalog::list_in(lease, &Search::default()).await?;
+		catalog::pin_for_delegation(lease).await?;
 		let mut access = Access::under_lease(lease).await?;
 		let target = lease.delegation_task_read(task, &run.metadata()).await?;
 		if target.thread_id == run.thread_id && target.task_model.is_none() {
@@ -4830,7 +4859,10 @@ impl WorkerAuthority {
 				.binding_snapshot
 				.as_deref()
 				.map(|s| s.inherited_model())
-				.transpose()?;
+				.transpose()?
+				.map(
+					aidash_application::ports::authorization::commands::effects::TaskModelSelection::Inherited,
+				);
 			set_task_model(&mut access, task, model.as_ref()).await?;
 		}
 		let result = aidash_application::authorization::worker_tasks::assign(
@@ -5583,18 +5615,22 @@ impl WorkerAuthority {
 		if record.thread_id != run.thread_id {
 			return Err(not_visible());
 		}
-		let inherited = if selection.is_none() && record.task_model.is_none() {
+		let model_selection = if let Some(explicit) = selection {
+			Some(
+				aidash_application::ports::authorization::commands::effects::TaskModelSelection::Explicit(
+					explicit.clone(),
+				),
+			)
+		} else {
 			run.context
 				.binding_snapshot
 				.as_deref()
 				.map(|s| s.inherited_model())
 				.transpose()?
-		} else {
-			None
+				.map(
+					aidash_application::ports::authorization::commands::effects::TaskModelSelection::Inherited,
+				)
 		};
-		let selection = selection
-			.or(record.task_model.as_ref())
-			.or(inherited.as_ref());
 		if !aidash_domain::nodes::names_home(node, &run.home_node) {
 			let identity = slot.identity().clone();
 			slot.release().await?;
@@ -5604,13 +5640,13 @@ impl WorkerAuthority {
 				worker: Some(run.metadata()),
 				chain: None,
 			};
-			let result = aidash_application::authorization::home::delegate_with_model(
+			let result = aidash_application::authorization::home::delegate_with_selection(
 				&repository,
 				task,
 				node,
 				agent,
 				true,
-				selection,
+				model_selection.as_ref(),
 			)
 			.await
 			.map_err(Into::into);
@@ -5627,15 +5663,19 @@ impl WorkerAuthority {
 		// Admission below still checks the complete subject chain including the child.
 		let entry = catalog::entry(lease, agent, "agent.execute").await?;
 		crate::marketplace::check_pinned(lease, &entry).await?;
+		let preview = model_selection
+			.as_ref()
+			.map(|selected| selected.resolve(record.task_model.as_ref()))
+			.or(record.task_model.as_ref());
 		crate::apps::registry::repositories::bindings::authorized_child(
-			selection,
+			preview,
 			lease,
 			&entry,
 			f.store.provider_credentials.is_some(),
 		)
 		.await?;
 		let mut access = Access::under_lease(lease).await?;
-		set_task_model(&mut access, task, selection).await?;
+		set_task_model(&mut access, task, model_selection.as_ref()).await?;
 		let result = aidash_application::authorization::worker_tasks::delegate(
 			&mut crate::bootstrap::worker_task_scope(f, &mut access),
 			&run.metadata(),

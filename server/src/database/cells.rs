@@ -502,6 +502,7 @@ impl Cells {
 		Ok(())
 	}
 
+	#[cfg(test)]
 	pub(crate) async fn work(
 		&self,
 		directory: &Pool,
