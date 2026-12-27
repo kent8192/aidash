@@ -869,11 +869,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn a_provider_call_outside_any_transaction_passes() {
-		require_no_transaction("test provider call");
-	}
-
-	#[tokio::test]
 	#[should_panic(expected = "open database transaction")]
 	async fn a_provider_call_inside_a_transaction_panics() {
 		let _held = Held::enter();
@@ -898,6 +893,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_dropped_transaction_no_longer_counts() {
+		require_no_transaction("test provider call");
 		let held = Held::enter();
 		assert_eq!(open(), 1);
 		drop(held);
