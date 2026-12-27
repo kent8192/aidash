@@ -358,6 +358,8 @@ resources! {
 	AdvisoryMemoryIndex = 2917 => "@memory_index hash([tenant,scope,\"\"],1976)",
 	MemoryDocuments = 2918 => "memory_documents",
 	MemoryAmendments = 2919 => "memory_amendments",
+	// Promotion can already hold the documents read by its originating Run.
+	AdvisoryMemoryPromotion = 2920 => "@memory_promotion hash(memory-promotion:{source},0)",
 	MemoryRevocationFences = 2921 => "memory_revocation_fences",
 	MemoryDistilledCandidates = 2922 => "memory_distilled_candidates",
 	MemoryDistilledCandidateSources = 2923 => "memory_distilled_candidate_sources",

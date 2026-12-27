@@ -9,6 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Explain the existing approval rules (ADR 0062) in the Configurator's
+/// runtime output, without changing immutable Registry definitions.
+pub(super) const AGENT_GROUPS: &str = "For a new Agent, omit root_groups in catalog_review_approve or groups in catalog_approve to use members when assignable. Otherwise the default is no groups. An explicit [] selects no groups. Reviewing an existing Agent does not change its groups.";
+
 #[derive(Deserialize)]
 pub(super) struct Input {
 	node: NodeName,
@@ -122,8 +126,19 @@ impl Api<'_> {
 				)
 			})
 			.collect();
-		Ok(
-			json!({"approved":approved,"blocked":blocked,"hidden":review.hidden,"ready":review.ready && blocked.is_empty()}),
-		)
+		let mut result = json!({"approved":approved,"blocked":blocked,"hidden":review.hidden,"ready":review.ready && blocked.is_empty()});
+		// A successful review may be a no-op. Describe the selection, never
+		// infer actual membership or Run authority from the dependency check.
+		if input.root_groups.as_ref().is_some_and(BTreeSet::is_empty)
+			&& review
+				.items
+				.iter()
+				.any(|item| item.reference == review.root && item.kind == "agent")
+		{
+			result["root_group_notice"] = json!(
+				"An empty root_groups selects no groups for a new Agent. Reviewing an existing Agent leaves its groups unchanged. The ready flag covers Catalog dependencies only. Check that the Agent can read its assigned inputs."
+			);
+		}
+		Ok(result)
 	}
 }

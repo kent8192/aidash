@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
 	BoundedWaitSeconds, TeamWaitCause, ToolContinuation,
+	agent_result::{AgentStatus, Quote, QuoteAuthor, SameCall},
 	conductor_request::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
 		JournalLink, LedgerCommand, OpenRequest, RecipientSeat, Reply, RequestOrigin,
 	},
+	coordination::plan::PlanRefusal,
 	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
@@ -148,6 +150,34 @@ const ABANDONING: [AbandoningWait; 3] = [
 	AbandoningWait::TeamWait,
 	AbandoningWait::HandoffWait,
 ];
+
+fn assert_wait_refusal_without_requests(denial: &ConductorWaitDenial, code: &str) {
+	assert!(denial.open_requests().is_empty());
+	let refusal = PlanRefusal::wait_denied(denial, &serde_json::json!([])).refused();
+	let result = refusal.nothing_ran();
+	assert_eq!(result.status(), AgentStatus::Rejected);
+	let reason = result.explanation().unwrap();
+	assert_eq!(reason.code().as_str(), code);
+	assert_eq!(reason.may_have_run(), Some(false));
+	assert_eq!(reason.same_call(), SameCall::MaySucceed);
+	assert_eq!(
+		reason.quotes(),
+		[Quote::new(QuoteAuthor::Node, denial.message())]
+	);
+}
+
+#[test]
+fn a_wait_cycle_without_an_open_request_names_the_cycle() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	let writer = seat(FIRST, "writer");
+	graph.add_downstream_wait(writer.clone(), WaitNode::Conductor, "result");
+	let denial = CardWaitSnapshot::new(&ledger, graph)
+		.evaluate(abandon(AbandoningWait::TeamWait, &[writer]))
+		.unwrap_err();
+	assert!(denial.cycle().is_some());
+	assert_wait_refusal_without_requests(&denial, "plan_wait_cycle");
+}
 
 #[test]
 fn the_conductor_never_sleeps_on_its_own_pending_decision() {
@@ -333,6 +363,7 @@ fn a_dispatch_seat_denies_and_a_runnable_seat_permits() {
 	assert_eq!(denial.missing_progress()[0].gap, ProgressGap::ConductorOnly);
 	assert!(denial.awaits_nothing());
 	assert!(denial.message().contains("only the Conductor can move it"));
+	assert_wait_refusal_without_requests(&denial, "plan_wait_missing_progress_owner");
 
 	graph.register_node(seat(FIRST, "b"), ProgressOwner::Runnable);
 	let snapshot = CardWaitSnapshot::new(&ledger, graph);
@@ -611,6 +642,7 @@ fn a_mandatory_join_without_a_branch_denies_completion_and_waits() {
 		.unwrap_err();
 	assert!(denial.missing_progress().is_empty() && !denial.awaits_nothing());
 	assert_eq!(denial.missing_join_branches().len(), 1);
+	assert_wait_refusal_without_requests(&denial, "plan_wait_missing_join_branch");
 
 	graph.register_node(seat(SECOND, "right"), ProgressOwner::Missing);
 	let denial = CardWaitSnapshot::new(&ledger, graph.clone())
@@ -656,6 +688,7 @@ fn awaiting_nothing_is_woken_only_by_the_ceiling() {
 		assert!(denial.awaits_nothing(), "{awaits:?}");
 		assert!(denial.missing_progress().is_empty(), "{awaits:?}");
 		assert!(denial.message().contains("wait ceiling"));
+		assert_wait_refusal_without_requests(&denial, "plan_wait_no_progress");
 	}
 	// Completion waits on nothing by definition.
 	assert!(snapshot.evaluate(ConductorWaitIntent::Complete).is_ok());
@@ -792,6 +825,12 @@ fn a_denial_reports_every_finding_at_once() {
 	] {
 		assert!(message.contains(part), "{part}: {message}");
 	}
+	let requests = serde_json::json!([{"request_id":id("q"),"text":"Which totals?"}]);
+	let refusal = PlanRefusal::wait_denied(&denial, &requests).refused();
+	let result = refusal.nothing_ran();
+	let reason = result.explanation().unwrap();
+	assert_eq!(reason.code().as_str(), "plan_open_conductor_requests");
+	assert_eq!(reason.quotes()[0].text(), format!("{message} {requests}"));
 }
 
 #[test]
