@@ -220,6 +220,17 @@ pub(crate) async fn mapped_access(
 	Ok(access)
 }
 
+// Access can reject the local credential before the mapping callback runs.
+// The peer has already authenticated. Preserve unrelated server errors intact.
+fn mapped_authority_error(error: crate::Error) -> crate::Error {
+	match error {
+		crate::Error::Unauthorized | crate::Error::CredentialUnauthorized(_) => {
+			mappings::authority_error(error.into()).into()
+		}
+		other => other,
+	}
+}
+
 /// The authority that `subject` of `source` is mapped to at the receiving Node
 /// `receiver`, for a request whose subject comes from a description the source
 /// signed rather than from the token.
@@ -328,6 +339,7 @@ pub(crate) async fn with_mapped_access<'o, T: Send + 'o>(
 		},
 	)
 	.await
+	.map_err(mapped_authority_error)
 }
 
 /// Non-boxed counterpart of [`with_mapped_access`] for callers whose closure
@@ -439,6 +451,7 @@ pub(crate) async fn with_mapped_access_scoped<T>(
 		},
 	)
 	.await
+	.map_err(mapped_authority_error)
 }
 
 pub(crate) async fn with_access<'o, T: Send + 'o>(
@@ -563,6 +576,7 @@ pub(crate) async fn with_access_under_lease<T>(
 				},
 			)
 			.await
+			.map_err(mapped_authority_error)
 		}
 		aidash_application::federation::inbound::Acting::Node => Err(
 			crate::Error::ForbiddenBecause(aidash_domain::forbidden::ForbiddenReason::PolicyDenied),
@@ -941,6 +955,7 @@ pub(crate) async fn with_access_mode<'o, T: Send + 'o>(
 				},
 			)
 			.await
+			.map_err(mapped_authority_error)
 		}
 		aidash_application::federation::inbound::Acting::Node => Err(
 			crate::Error::ForbiddenBecause(aidash_domain::forbidden::ForbiddenReason::PolicyDenied),
@@ -1327,6 +1342,24 @@ pub(crate) async fn tools_discover_for(
 #[cfg(test)]
 mod authority_tests {
 	use super::*;
+
+	#[test]
+	fn a_rejected_local_credential_does_not_challenge_the_peer() {
+		use crate::{Error, error::CredentialReason};
+		for error in [
+			Error::Unauthorized,
+			Error::CredentialUnauthorized(CredentialReason::Revoked),
+			Error::CredentialUnauthorized(CredentialReason::Expired),
+		] {
+			assert!(matches!(
+				mapped_authority_error(error),
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+			));
+		}
+		assert!(
+			matches!(mapped_authority_error(Error::Conflict("changed".into())), Error::Conflict(message) if message == "changed")
+		);
+	}
 
 	#[test]
 	fn a_peers_404_reads_as_forbidden_and_nothing_else_changes() {
