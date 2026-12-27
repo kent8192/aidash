@@ -715,10 +715,14 @@ impl MediaOpener for StoreMediaOpener {
 			}
 			MediaSource::TranscodedAudio { selection, .. }
 			| MediaSource::RemoteAttachment { selection } => {
-				if let Some(home) = &self.home {
-					let metadata = match home
-						.read_record("attachment", &selection.attachment_id.to_string())
-						.await
+				if let Some(home) = self.home.clone() {
+					let attachment = selection.attachment_id.to_string();
+					let metadata = match on_own_root(move |outside| {
+						Box::pin(async move {
+							home.read_record(outside, "attachment", &attachment).await
+						})
+					})
+					.await
 					{
 						Ok(metadata) => metadata,
 						Err(error)

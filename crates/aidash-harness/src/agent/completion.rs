@@ -26,22 +26,24 @@ use aidash_domain::{
 /// Failure reports and held work do not dispatch a judge. Older Homes
 /// can still accept these reports without advertising a Goal revision.
 pub(super) async fn completion_target(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	judge: bool,
 ) -> Result<(aidash_domain::Task, Option<GoalRevision>)> {
 	if !judge {
-		return Ok((home.task().await?, None));
+		return Ok((home.task(outside).await?, None));
 	}
-	let (task, revision) = home.task_for_judgment().await?;
+	let (task, revision) = home.task_for_judgment(outside).await?;
 	Ok((task, Some(revision)))
 }
 
 async fn goal_changed(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	goal: &str,
 	revision: GoalRevision,
 ) -> Result<bool> {
-	let (task, current) = home.task_for_judgment().await?;
+	let (task, current) = home.task_for_judgment(outside).await?;
 	Ok(task.goal.as_deref() != Some(goal) || current != revision)
 }
 
@@ -279,16 +281,16 @@ impl Executor<'_> {
 				));
 			}
 		}
-		if goal_changed(home, &goal, revision).await? {
+		if goal_changed(outside, home, &goal, revision).await? {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
 		let mut candidate;
 		let prompt = if let Some(record) = record {
-			let record = match home.record_goal_verdict(&record, revision).await {
+			let record = match home.record_goal_verdict(outside, &record, revision).await {
 				Ok(record) => record,
 				Err(Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_)))
-					if goal_changed(home, &goal, revision).await? =>
+					if goal_changed(outside, home, &goal, revision).await? =>
 				{
 					return self
 						.restart_after_goal_edit(run, token)
@@ -427,7 +429,9 @@ impl Executor<'_> {
 		if prompt.is_some()
 			&& let Some(guard) = guard
 		{
-			guard.action("human.request", "run", run.id).await?;
+			guard
+				.action(outside, "human.request", "run", run.id)
+				.await?;
 		}
 		if home.local() {
 			match store

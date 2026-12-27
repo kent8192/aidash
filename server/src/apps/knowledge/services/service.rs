@@ -289,6 +289,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhases
 		let thread = self.thread;
 		let saved = self.saved;
 		Box::pin(async move {
+			outside.require_disposed("NativeRetrievalPhases::with_phase")?;
 			outside.assert_current_task("NativeRetrievalPhases::with_phase");
 			saved
 				.scoped_boxed(outside, store, thread, move |lease, within| {

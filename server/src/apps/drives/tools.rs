@@ -121,7 +121,7 @@ pub struct Status {
 /// A worker's admission runs under the step lease. The byte transfer must
 /// end that lease too, not only the transaction opened for admission.
 pub(crate) enum CopyAuthority<'a> {
-	Worker(&'a mut crate::apps::identity::services::execution::AuthoritySlot),
+	Worker(&'a mut crate::apps::identity::services::execution::ToolBatchLease),
 	Standalone(Box<Access>),
 }
 
@@ -138,7 +138,7 @@ pub(crate) async fn copy(
 	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
 ) -> Result<Value> {
 	let (access, owner) = match authority {
-		CopyAuthority::Worker(slot) => (Access::under_lease(slot.active_ref()?).await?, Some(slot)),
+		CopyAuthority::Worker(slot) => (Access::under_lease(slot.access()?).await?, Some(slot)),
 		CopyAuthority::Standalone(access) => (*access, None),
 	};
 	let input = match serde_json::from_value(input) {

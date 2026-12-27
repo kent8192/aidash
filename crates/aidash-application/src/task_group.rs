@@ -46,7 +46,9 @@ pub use drain::{
 	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
 	current_drain_supervisor, has_disposal_hold,
 };
-pub use lease::{LeaseEnding, LeaseUse, LentLease, SharedLease, current_shared_lease};
+pub use lease::{
+	LeaseEnding, LeaseUse, LentLease, SharedLease, TransactionOwner, current_shared_lease,
+};
 pub use restriction::{restricted, restriction};
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
