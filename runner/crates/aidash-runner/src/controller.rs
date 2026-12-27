@@ -225,13 +225,7 @@ impl Controller {
 		})
 	}
 	pub(crate) fn admitted(&self) -> bool {
-		self.is_leader_active()
-			&& self
-				.verified
-				.lock()
-				.ok()
-				.and_then(|v| *v)
-				== Some(true)
+		self.is_leader_active() && self.verified.lock().ok().and_then(|v| *v) == Some(true)
 	}
 
 	fn is_verified_set(&self) -> bool {

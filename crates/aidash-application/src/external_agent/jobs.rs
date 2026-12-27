@@ -1504,7 +1504,9 @@ pub(crate) async fn reconcile(
 			})
 			.await?;
 			if observation.state.settled() {
-				let _ = repository.direct_control_finish(outside, snapshot, id).await;
+				let _ = repository
+					.direct_control_finish(outside, snapshot, id)
+					.await;
 			}
 			Ok(())
 		}

@@ -451,7 +451,15 @@ async fn release_acp_job_refs(
 	job_id: Uuid,
 ) -> Result<()> {
 	let manifest_owner = format!("{profile_scope}:{job_id}");
-	release_acp_blob_refs(outside, store, tenant, "acp_manifest", &manifest_owner, None).await?;
+	release_acp_blob_refs(
+		outside,
+		store,
+		tenant,
+		"acp_manifest",
+		&manifest_owner,
+		None,
+	)
+	.await?;
 	let scope = TenancyScope::tenant(tenant)?;
 	let job_prefix = format!("{job_id}/%");
 	store
@@ -698,7 +706,14 @@ pub(crate) async fn finish_job(
 		})
 		.await?;
 	drop_local(job_id);
-	release_acp_job_refs(outside, store, &profile.tenant, &profile.scope_key(), job_id).await?;
+	release_acp_job_refs(
+		outside,
+		store,
+		&profile.tenant,
+		&profile.scope_key(),
+		job_id,
+	)
+	.await?;
 	Ok(())
 }
 
