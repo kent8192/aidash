@@ -792,7 +792,7 @@ pub struct ContextRetryIntervention {
 pub struct RecoveryState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[schemars(skip)]
-	pub failure_delivery_budget: Option<host_retry::Budget>,
+	pub failure_delivery_budget: Option<Box<host_retry::Budget>>,
 	/// The main attempt and input watermark durably admitted before provider I/O.
 	/// The response save consumes this marker together with acceptance.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

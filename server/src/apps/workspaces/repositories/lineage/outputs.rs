@@ -391,10 +391,65 @@ pub(crate) async fn record_item_result_in(
 	append_events_in(tx, tenant, root, events).await
 }
 
+/// Deterministic DeliverableId for the combined result of a Work Queue Item Task.
+pub(crate) fn item_result_id(item: Uuid) -> DeliverableId {
+	DeliverableId::of_output(AttemptId::for_queue_item(item), ITEM_RESULT)
+}
+
+/// Collect any independent Deliverables produced by a Delivery Follow-up Task
+/// (`task` / `run_id`), link each to `original` via an immutable `CorrectiveLink`
+/// (ADR 0253 & ADR 0274), and return their `DeliverableId`s without modifying the
+/// original `DeliverableId` or `Task Settlement`.
+pub(crate) async fn record_follow_up_additions_in(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	task: &Task,
+	run_id: Uuid,
+	original: DeliverableId,
+	defect_reason: &str,
+) -> Result<BTreeSet<DeliverableId>> {
+	let Some(root) = owning_root_task_id_of_thread_in(&mut **tx, tenant, task.thread_id).await?
+	else {
+		return Ok(BTreeSet::new());
+	};
+	let graph = load_graph_in(&mut **tx, tenant, root).await?;
+	let task_attempt = AttemptId::for_task(task.id, 0);
+	let run_attempt = AttemptId::for_run(run_id, 0);
+	let mut additions: BTreeSet<DeliverableId> = graph
+		.produced()
+		.values()
+		.filter(|p| {
+			let attempt = p.producer_attempt();
+			(attempt == task_attempt || attempt == run_attempt) && p.id() != original
+		})
+		.map(ProducedDeliverable::id)
+		.collect();
+	for id in handed_over_in(&mut **tx, &graph, task.id).await? {
+		if id != original {
+			additions.insert(id);
+		}
+	}
+	if additions.is_empty() || !graph.produced().contains_key(&original) {
+		return Ok(additions);
+	}
+	let defect = super::format_reason_or_default(defect_reason, "Delivery follow-up amendment");
+	for &amendment in &additions {
+		if graph.produced().contains_key(&amendment) {
+			let link = aidash_domain::settlement::CorrectiveLink {
+				original,
+				amendment,
+				defect: defect.clone(),
+			};
+			super::record_corrective_link_in(&mut **tx, tenant, root, &link).await?;
+		}
+	}
+	Ok(additions)
+}
+
 /// The result recorded for the Item Task `item`, with the files it was made from.
 /// `None` for an item that settled before results were recorded.
 pub(crate) fn item_result(graph: &LineageGraph, item: Uuid) -> Option<ItemResult> {
-	let id = DeliverableId::of_output(AttemptId::for_queue_item(item), ITEM_RESULT);
+	let id = item_result_id(item);
 	let digest = graph.produced().get(&id)?.digest()?.clone();
 	Some(ItemResult {
 		deliverable: id,

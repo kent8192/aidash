@@ -339,8 +339,6 @@ pub struct ItemExecution {
 	pub predecessor: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub acceptance_wait: Option<AcceptanceWait>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
 	/// References are scoped to this execution, including when a notice batches results.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub deliveries: BTreeMap<Uuid, super::delivery::Delivery>,
@@ -618,7 +616,6 @@ impl ItemExecution {
 			evidence_gates_retired: false,
 			predecessor: None,
 			acceptance_wait: None,
-			judgment_hold_cause: None,
 			held_image_reader: None,
 			preserved_readers: Default::default(),
 			deliveries: BTreeMap::new(),

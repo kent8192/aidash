@@ -1109,7 +1109,6 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 		})),
 	);
 	let hold = |held| Change::JudgmentHold {
-		cause: None,
 		queue: "q".into(),
 		item: "0".into(),
 		task: task(0, 1),
@@ -1243,7 +1242,6 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1414,7 +1412,6 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1515,7 +1512,6 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -1656,7 +1652,6 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1778,7 +1773,6 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1972,7 +1966,6 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 	// Phase-1 writer must also refuse `JudgmentHold(true)` for a `page_image_mismatch` item.
 	let hold_change = Change::JudgmentHold {
-		cause: None,
 		queue: "q".into(),
 		item: "0".into(),
 		task: task(0, 1),
@@ -2102,7 +2095,6 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	let (_, _, r2) = send(
 		&mut rolled_back,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2234,7 +2226,6 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -2330,7 +2321,6 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2480,7 +2470,6 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -2572,7 +2561,6 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2636,7 +2624,6 @@ fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
 	events.push(accept(
 		&mut state,
 		Change::JudgmentHold {
-			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),

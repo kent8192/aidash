@@ -22,6 +22,8 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/follow_up.rs"]
+pub(crate) mod follow_up;
 #[path = "work_queues/image_recovery.rs"]
 pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
@@ -1690,7 +1692,7 @@ async fn image_items_gap(
 	queue: &aidash_domain::topology::LoadBalancing,
 	specs: &[QueueItemSpec],
 ) -> Result<Option<String>> {
-	if specs.is_empty() {
+	if specs.is_empty() || state.state.evidence_cutover.is_some() {
 		return Ok(None);
 	}
 	let readers: BTreeSet<_> = queue
@@ -1819,15 +1821,54 @@ pub(crate) async fn enqueue(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
+	if state.state.evidence_cutover.is_none() {
+		let subnode = state
+			.stream
+			.as_ref()
+			.map(|s| s.subnode)
+			.unwrap_or(card_thread_id);
+		state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				JournalChange::EvidenceGatesRetired,
+				format!("evidence-gates-retired:{subnode}"),
+			)
+			.await?;
+		let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+		for name in names {
+			sync_queue(state, &name)?;
+		}
+	}
+	let predecessors: BTreeMap<String, String> = input
+		.get("predecessors")
+		.and_then(Value::as_object)
+		.map(|obj| {
+			obj.iter()
+				.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+				.collect()
+		})
+		.unwrap_or_default();
+	let change = if !predecessors.is_empty() {
+		JournalChange::Reenqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+			predecessors,
+		}
+	} else {
+		JournalChange::Enqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+		}
+	};
 	let (event, _) = state
 		.append(
 			&mut **access.tx,
-			JournalChange::Enqueued {
-				queue: queue_name.into(),
-				waiter: Some(caller.into()),
-				wave,
-				items: specs.clone(),
-			},
+			change,
 			format!("{key}:enqueue"),
 			Some(run.task_id),
 			Utc::now(),
@@ -2338,9 +2379,15 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing
-			.effective_evidence(spec)
-			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
+		// ADR 0274 / ADR 0260: post-cutover dispatches never enforce retired
+		// evidence_requirements or enter new Independent Reading isolation.
+		let evidence_requirements = if state.state.evidence_cutover.is_some() {
+			Vec::new()
+		} else {
+			balancing.effective_evidence(spec).map_err(|words| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused())
+			})?
+		};
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
@@ -2675,6 +2722,8 @@ async fn deliver_pending_item_work_inner(
 			.is_some_and(|row| row.status == QueueItemStatus::Running)
 		&& let Some(exec) = rt.executions.get(item_id)
 		&& exec.phase == ItemPhase::Running
+		&& !exec.evidence_gates_retired
+		&& state.state.evidence_cutover.is_none()
 		&& let Some(pin) = exec.pinned()
 	{
 		let readers: BTreeSet<_> = pin
@@ -2943,15 +2992,17 @@ async fn deliver_pending_item_work_inner(
 		// topology was applied. Never silently switch to its model. Skip the
 		// gate only if this seat already satisfied every required page image.
 		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
-		let authorized =
-			readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
-		if readings::has_unsatisfied_image_evidence_for(
-			exec_ro,
-			exec_ro.evidence_requirements(),
-			&authorized,
-			&recipient,
-		) {
-			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+		if state.state.evidence_cutover.is_none() && !exec_ro.evidence_gates_retired {
+			let authorized =
+				readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
+			if readings::has_unsatisfied_image_evidence_for(
+				exec_ro,
+				exec_ro.evidence_requirements(),
+				&authorized,
+				&recipient,
+			) {
+				require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+			}
 		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
@@ -7759,6 +7810,10 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	if follow_up::on_task_settled(store, tx, &mut state, root_thread_id, task, completion).await? {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let participant_loc = participant_location(&state.runtime, task.id);
 	let item_loc = if participant_loc.is_none() {
 		item_task_location(&state.runtime, task.id)
@@ -8918,7 +8973,8 @@ async fn settle_in_tx_inner(
 		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
 		})?;
-		let pinned_doc = queue_rt.executions[&item_id]
+		let exec_snapshot = queue_rt.executions[&item_id].clone();
+		let pinned_doc = exec_snapshot
 			.pinned_document()
 			.unwrap_or(&state.document)
 			.clone();
@@ -8957,7 +9013,7 @@ async fn settle_in_tx_inner(
 				} else {
 					prog.initial_work = None;
 					push_progress_event(prog, "complete", None, None, None, None, None, None);
-					deliveries::label(prog);
+					deliveries::label(&exec_snapshot, prog);
 					(
 						prog.pending_cross_queue.take(),
 						std::mem::take(&mut prog.held_outside),
@@ -9864,6 +9920,14 @@ async fn subnode_pass_once(
 				park_blocked_deliveries(&f.store, &mut **access.tx, &mut state).await?;
 				let outbox_changed =
 					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
+				let follow_up_changed = follow_up::reconcile(
+					access,
+					f,
+					root_thread_id,
+					&mut state,
+					evaluate_at.unwrap_or_else(Utc::now),
+				)
+				.await?;
 				if let Some(now) = evaluate_at {
 					deliveries::recheck(access, f, &mut retire, &mut state).await?;
 					let tenant = access.identity.tenant.clone();
@@ -9890,7 +9954,7 @@ async fn subnode_pass_once(
 						}
 					}
 				}
-				if outbox_changed || !state.runtime.queues.is_empty() {
+				if outbox_changed || follow_up_changed || !state.runtime.queues.is_empty() {
 					expert::recheck(access, f, &mut state, root_thread_id).await?;
 					// The final RunEnded or delivery can arrive after the last Fold.
 					// Reuse the same notice key on restart and after a late acknowledgement.
@@ -11299,9 +11363,16 @@ mod tests {
 	}
 
 	fn judgment(verdict: Verdict, reason: &str) -> Judgment {
+		let (unmet_criterion, correction) = if verdict == Verdict::NotYet {
+			(Some("Criterion unmet".into()), Some(reason.into()))
+		} else {
+			(None, None)
+		};
 		Judgment {
 			verdict,
 			reason: reason.into(),
+			unmet_criterion,
+			correction,
 		}
 	}
 

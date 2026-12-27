@@ -809,7 +809,17 @@ impl Saved {
 			.runtime
 			.queues
 			.values()
-			.map(work_queues::WorkQueueRuntime::summary)
+			.map(|queue| {
+				let mut summary = queue.summary();
+				summary.evidence_gates_retired = self.state.evidence_cutover.is_some();
+				for entry in &mut summary.items {
+					entry.follow_ups = self
+						.state
+						.follow_ups
+						.item_summaries(&summary.queue, &entry.item_id);
+				}
+				summary
+			})
 			.collect();
 		crate::apps::workspaces::repositories::topology_history::record_queues(tx, card, summaries)
 			.await

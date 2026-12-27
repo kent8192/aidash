@@ -25,8 +25,10 @@ import { TopologyGraph } from "./graph";
 import { migrationVisualLinks, resolveSelectedPiece } from "./migration";
 import { MigrationHistorySection, MigrationModeBadge } from "./migration-panel";
 import {
+  countFollowUps,
   countJudgmentHolds,
   deliveryCountLabels,
+  formatFollowUpState,
   formatWaveLabel,
   itemJoinParticipants,
   itemJudgmentState,
@@ -116,6 +118,7 @@ function WorkQueueBadge({
     summarizeDeliveries(summary?.items),
     t,
   );
+  const followUpCount = countFollowUps(summary?.items);
   const judgmentHoldCount = summary ? countJudgmentHolds(summary.items) : 0;
   const profileHolds = summary?.profile_holds ?? [];
   const hasSignInHold =
@@ -184,6 +187,14 @@ function WorkQueueBadge({
           {deliveryLabels.map((label) => (
             <span key={label}>· {label}</span>
           ))}
+          {followUpCount > 0 && (
+            <span>
+              · {t("wqFollowUps")} {followUpCount}
+            </span>
+          )}
+          {summary.evidence_gates_retired && (
+            <span>· {t("wqEvidenceGatesRetired")}</span>
+          )}
           {summary.capacity_waiting && <span>· {t("wqCapacityWaiting")}</span>}
           {judgmentHoldCount > 0 && (
             <span>
@@ -207,9 +218,11 @@ function WorkQueueBadge({
 function WorkQueueItemDetails({
   item,
   topologyRevision,
+  evidenceGatesRetired,
 }: {
   item: ManifestEntry;
   topologyRevision?: number;
+  evidenceGatesRetired?: boolean;
 }) {
   const { t } = useI18n();
   const participantMap = new Map(
@@ -304,10 +317,12 @@ function WorkQueueItemDetails({
                 <span className="font-mono text-muted-foreground">
                   {t("wqDeliveryVersion")} {delivery.version}
                 </span>
-                <span className="rounded border px-1 text-muted-foreground">
-                  {t("wqEvidence")}:{" "}
-                  {translateItemLabel(t, "wqEvidence_", delivery.evidence)}
-                </span>
+                {!evidenceGatesRetired && (
+                  <span className="rounded border px-1 text-muted-foreground">
+                    {t("wqEvidence")}:{" "}
+                    {translateItemLabel(t, "wqEvidence_", delivery.evidence)}
+                  </span>
+                )}
                 {delivery.reason?.trim() && (
                   <span className="text-muted-foreground">
                     · {t("wqDeliveryReason")}:{" "}
@@ -318,6 +333,44 @@ function WorkQueueItemDetails({
                     )}
                   </span>
                 )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {item.follow_ups && item.follow_ups.length > 0 && (
+        <div className="space-y-1">
+          <p className="font-medium">{t("wqItemFollowUps")}</p>
+          <ul
+            aria-label={`${t("wqItemFollowUps")} · ${item.item_id}`}
+            className="space-y-1"
+          >
+            {item.follow_ups.map((followUp) => (
+              <li
+                key={followUp.request_id}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span className="font-mono text-muted-foreground">
+                  {followUp.request_id}
+                </span>
+                <span>
+                  {followUp.requester} → {followUp.producer}
+                </span>
+                <span className="rounded border px-1">
+                  {formatFollowUpState(followUp.state, t)}
+                </span>
+                <span className="font-mono text-muted-foreground">
+                  {t("wqFollowUpOriginal")}: {followUp.original_deliverable}
+                </span>
+                {followUp.additions && followUp.additions.length > 0 && (
+                  <span className="font-mono text-primary">
+                    · {t("wqFollowUpAdditions")}:{" "}
+                    {followUp.additions.join(", ")}
+                  </span>
+                )}
+                <span className="text-muted-foreground">
+                  · {t("wqFollowUpDeadline")}: {followUp.deadline}
+                </span>
               </li>
             ))}
           </ul>
@@ -691,6 +744,11 @@ export function TopologyPicture({
           {queueSummary && queueDeliveryLabels.length > 0 && (
             <p className="text-xs">{queueDeliveryLabels.join(" · ")}</p>
           )}
+          {queueSummary?.evidence_gates_retired && (
+            <p className="text-xs text-muted-foreground">
+              {t("wqEvidenceGatesRetired")}
+            </p>
+          )}
           {queueSummary?.capacity_waiting && (
             <p className="text-xs text-destructive" role="status">
               {t("wqCapacityWaiting")}
@@ -883,10 +941,18 @@ export function TopologyPicture({
                         {itemDeliveryLabels.join(" · ")}
                       </p>
                     )}
+                    {item.follow_ups && item.follow_ups.length > 0 && (
+                      <p className="text-muted-foreground">
+                        {t("wqFollowUps")}: {item.follow_ups.length}
+                      </p>
+                    )}
                     {expandedItem && expandedItem.item_id === item.item_id && (
                       <WorkQueueItemDetails
                         item={expandedItem}
                         topologyRevision={topologyRevision}
+                        evidenceGatesRetired={
+                          queueSummary?.evidence_gates_retired
+                        }
                       />
                     )}
                   </li>

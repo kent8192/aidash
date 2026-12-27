@@ -1551,11 +1551,14 @@ fn apply_finish_failure_delivery(
 			else {
 				return Err(Error::Conflict("expected FailureDelivery wait".into()));
 			};
-			let budget = slot.recovery.failure_delivery_budget.as_mut();
-			let deadline = budget.as_ref().map(|b| b.deadline);
+			let deadline = slot
+				.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.map(|b| b.deadline);
 			let (message, transient, blocked) = match failure {
 				DeliveryFailure::Transient(error) => {
-					let exhausted = match budget {
+					let exhausted = match slot.recovery.failure_delivery_budget.as_mut() {
 						Some(b) => {
 							if b.stopped || now >= b.deadline || b.attempts >= b.ceiling {
 								b.stopped = true;
@@ -1577,11 +1580,13 @@ fn apply_finish_failure_delivery(
 						&serde_json::json!(target),
 						"refused",
 					);
-					let expired = budget
+					let expired = slot
+						.recovery
+						.failure_delivery_budget
 						.as_ref()
 						.is_some_and(|b| b.stopped || now >= b.deadline);
 					let blocked = count >= 3 || expired;
-					if blocked && let Some(b) = budget {
+					if blocked && let Some(b) = slot.recovery.failure_delivery_budget.as_mut() {
 						b.stopped = true;
 					}
 					(error, None, blocked)

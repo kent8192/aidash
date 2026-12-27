@@ -206,7 +206,7 @@ pub(super) async fn hold_one(
 	f: &Federation,
 	state: &mut Saved,
 ) -> Result<Option<(String, String)>> {
-	if !f.store.image_hold_recovery_enabled() {
+	if !f.store.image_hold_recovery_enabled() || state.state.evidence_cutover.is_some() {
 		return Ok(None);
 	}
 	for (queue, rt) in &state.runtime.queues {
@@ -254,6 +254,9 @@ pub(super) async fn hold_one(
 					.current_attempt(queue, item)
 					.is_none_or(|record| record.judge_dispatch_state.is_some())
 			{
+				continue;
+			}
+			if state.state.evidence_cutover.is_some() || exec.evidence_gates_retired {
 				continue;
 			}
 			let Some(pin) = exec.pinned() else { continue };

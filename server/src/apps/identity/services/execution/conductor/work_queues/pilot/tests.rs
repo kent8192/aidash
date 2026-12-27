@@ -406,7 +406,22 @@ impl PilotCard {
 				&item(n),
 				|| super::super::ItemExecution::new(item(n), BTreeSet::from(["worker".into()])),
 				|progress| {
-					let mut delivery = Delivery::new("collector".into(), None);
+					let deliverable_id = ids.first().copied().unwrap_or_else(DeliverableId::new);
+					let mut delivery = Delivery::new(
+						"collector".into(),
+						None,
+						aidash_domain::topology::work_queue::delivery::DeliveryProducer {
+							participant: "worker".into(),
+							task_id: worked,
+							run_id: Uuid::new_v4(),
+							attempt_id: AttemptId::for_queue_item(worked),
+							agent_binding: aidash_domain::registry::EntityRef::parse_short(
+								"worker@1.0.0",
+							)
+							.unwrap(),
+							deliverable_id,
+						},
+					);
 					delivery.destination = Destination::Member {
 						task: self.collector_task,
 						message: Uuid::new_v4(),
@@ -1312,7 +1327,7 @@ fn a_busy_space_ends_the_proof_and_starts_the_deadline(#[from(database)] databas
 		assert!(matches!(
 			card.step(Utc::now(), &reader).await,
 			PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::PublicationInProgress,
 				deadline_at: Some(_),
 				intervention: None,
 			}
@@ -1353,7 +1368,7 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 		assert!(matches!(
 			card.step(Utc::now(), &reader).await,
 			PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::ConsumerAbsent,
 				..
 			}
 		));
@@ -1398,10 +1413,10 @@ fn changes_during_every_read_keep_the_first_deadline(
 		reader.busy.store(during == During::Busy, Ordering::SeqCst);
 		let may_read = during != During::AccessLost;
 		reader.may_read.store(may_read, Ordering::SeqCst);
-		let expected = if may_read {
-			UnverifiableReason::PublicationPending
-		} else {
-			UnverifiableReason::PermissionPending
+		let expected = match during {
+			During::Moves => UnverifiableReason::DestinationChanged,
+			During::Busy => UnverifiableReason::PublicationInProgress,
+			During::AccessLost => UnverifiableReason::PermissionPending,
 		};
 		let start = Utc::now();
 		let mut deadlines = BTreeSet::new();

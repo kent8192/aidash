@@ -2076,9 +2076,9 @@ pub(super) async fn deliver_queue_notice(
 		if let Some(held) = part.messages.iter().find_map(NoticeText::exchange)
 			&& delivered.insert((held.exchange, part.request.clone()))
 		{
-			let who = recipient.as_deref().ok_or_else(|| {
-				Error::Internal("a held team exchange has no recipient".into())
-			})?;
+			let who = recipient
+				.as_deref()
+				.ok_or_else(|| Error::Internal("a held team exchange has no recipient".into()))?;
 			let member = state
 				.runtime
 				.members
@@ -2482,9 +2482,7 @@ async fn publish_notice(
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
 		crate::apps::workspaces::models::ChannelAttachment::copy_message(
-			&mut *tx,
-			original,
-			&message,
+			&mut *tx, original, &message,
 		)
 		.await?;
 	}
@@ -3687,6 +3685,15 @@ async fn participate_inner(
 	}
 	if op == "queue_wave_read" {
 		return work_queues::deliveries::wave(access, &state, run, Some(&who), &input).await;
+	}
+	if op == "queue_delivery_ask" {
+		// Delivery Follow-ups always check live authority first and deduplicate
+		// through the Card Writer ledger (ADR 0274).
+		let result =
+			work_queues::follow_up::ask(access, f, &mut state, run, root, &who, &input, key)
+				.await?;
+		persist(access, root, &mut state).await?;
+		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
 		work_queues::deliveries::authorize(&state, run, &who, &input)?;

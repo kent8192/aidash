@@ -5,14 +5,11 @@ use super::{
 };
 use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
-	goal::{Judgment, Verdict},
-	registry::rules::digest,
-	settlement::Sha256Digest,
-	topology::EvidenceRequirement as Requirement,
-};
-use aidash_domain::{
 	media::{MediaSourceRef, PageImageSelection},
 	topology::{EvidenceSource, HandoffOperation},
+};
+use aidash_domain::{
+	registry::rules::digest, settlement::Sha256Digest, topology::EvidenceRequirement as Requirement,
 };
 use serde_json::Value;
 
@@ -191,7 +188,6 @@ pub(super) struct Snapshot {
 	pub data: Value,
 	pub history: Value,
 	pub fingerprint: String,
-	pub failures: Vec<(Option<String>, String)>,
 }
 
 impl Snapshot {
@@ -202,26 +198,9 @@ impl Snapshot {
 			self.history.to_string().as_bytes(),
 		])
 	}
-	pub fn refusal(&self) -> Option<Judgment> {
-		(!self.failures.is_empty()).then(|| Judgment {
-			verdict: Verdict::NotYet,
-			reason: self
-				.failures
-				.iter()
-				.map(|(_, gap)| gap.as_str())
-				.collect::<Vec<_>>()
-				.join(" ")
-				.chars()
-				.take(aidash_domain::goal::MAX_REASON_CHARACTERS)
-				.collect(),
-		})
-	}
 
 	pub fn targets(&self, exec: &ItemExecution) -> BTreeSet<String> {
-		self.failures
-			.iter()
-			.filter_map(|(id, _)| id.as_ref().or(exec.last_exit_participant.as_ref()).cloned())
-			.collect()
+		exec.last_exit_participant.iter().cloned().collect()
 	}
 }
 
@@ -501,30 +480,44 @@ pub(super) async fn assemble(
 	let mut order = Vec::new();
 	let mut sources = Vec::new();
 	let mut images = Vec::new();
+	let mut omitted_optional = 0usize;
 	for (name, p) in &exec.participants {
-		let source = p.source().ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		))?;
-		let task = goals::task(&mut **access.tx, source.task, false).await?;
+		let Some(source) = p.source() else {
+			omitted_optional += 1;
+			continue;
+		};
+		let task = match goals::task(&mut **access.tx, source.task, false).await {
+			Ok(task) => task,
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				omitted_optional += 1;
+				continue;
+			}
+			Err(err) => return Err(err),
+		};
 		if task.parent_id != Some(c.item_task_id)
 			|| name != &p.name
 			|| (exec.participant_outputs.contains_key(name)
 				&& exec.output_sources.get(name) != Some(&source))
 		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
+			omitted_optional += 1;
+			continue;
 		}
-		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
+		let run = match RunInput::read_run(&mut **access.tx, source.run).await {
+			Ok(run) => run,
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				omitted_optional += 1;
+				continue;
+			}
+			Err(err) => return Err(err),
+		};
 		if run.task_id != source.task
 			|| run.id != source.run
 			|| !run.is_local(f.store.deployment.as_str())
 			|| !access.run_visible(run.metadata()).await?
 			|| storage::run_revoked(&mut **access.tx, &access.identity.tenant, run.id).await?
 		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::ReadRecheckFailed,
-			));
+			omitted_optional += 1;
+			continue;
 		}
 		let commands: Vec<_> = exec
 			.evidence_requirements()
@@ -543,7 +536,17 @@ pub(super) async fn assemble(
 			})
 			.collect();
 		let (mut record, positions) =
-			goal_evidence::item_record(&f.store, scope, access, &run, &commands).await?;
+			match goal_evidence::item_record(&f.store, scope, access, &run, &commands).await {
+				Ok(found) => found,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+					omitted_optional += 1;
+					(
+						aidash_domain::goal::evidence::Evidence::default(),
+						vec![None; commands.len()],
+					)
+				}
+				Err(err) => return Err(err),
+			};
 		match storage::check_run_diff(f, access, &run, files).await? {
 			storage::DiffCheck::Found(diff) => {
 				record.changed_paths = diff.paths;
@@ -552,9 +555,7 @@ pub(super) async fn assemble(
 			}
 			storage::DiffCheck::Empty => {}
 			storage::DiffCheck::Unavailable => {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ReadRecheckFailed,
-				));
+				omitted_optional += 1;
 			}
 			storage::DiffCheck::Stale => {
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
@@ -563,7 +564,11 @@ pub(super) async fn assemble(
 		sources.push(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);
-		accepted_images(access, name, &run, &mut images).await?;
+		if let Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) =
+			accepted_images(access, name, &run, &mut images).await
+		{
+			omitted_optional += 1;
+		}
 		records.push((name.clone(), record));
 		order.push(positions);
 		runs.insert(name.clone(), run);
@@ -800,18 +805,30 @@ pub(super) async fn assemble(
 		{
 			continue;
 		}
-		let task = goals::task(&mut **access.tx, reply.task, false).await?;
+		let task = match goals::task(&mut **access.tx, reply.task, false).await {
+			Ok(task) => task,
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				omitted_optional += 1;
+				continue;
+			}
+			Err(err) => return Err(err),
+		};
 		if !access.task_visible(&task).await? {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::ReadRecheckFailed,
-			));
+			omitted_optional += 1;
+			continue;
 		}
 		if let Some(source) = reply.run {
-			let run = RunInput::read_run(&mut **access.tx, source).await?;
+			let run = match RunInput::read_run(&mut **access.tx, source).await {
+				Ok(run) => run,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+					omitted_optional += 1;
+					continue;
+				}
+				Err(err) => return Err(err),
+			};
 			if run.task_id != reply.task || !access.run_visible(run.metadata()).await? {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ReadRecheckFailed,
-				));
+				omitted_optional += 1;
+				continue;
 			}
 		}
 		replies.push(
@@ -819,13 +836,12 @@ pub(super) async fn assemble(
 		);
 	}
 	let mut packet = packet::assemble(&records, exec.evidence_requirements(), &order)?;
+	packet.omitted += omitted_optional;
 	if packet.ambiguous {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		));
+		packet.omitted += 1;
 	}
-	// Preserve the existing queues' ability to prove a read-back without asking
-	// the model to infer a file requirement or shell command from written prose.
+	// Preserve the existing queues' ability to surface advisory read-back observations
+	// without mechanically vetoing work (ADR 0274).
 	let mut read_backs = Vec::new();
 	let (paths, remaining) = read_back_paths(&runs, &c.output_dir);
 	for (name, path) in paths {
@@ -843,113 +859,38 @@ pub(super) async fn assemble(
 		}
 	}
 	packet.omitted += remaining;
+	// Surface authorized legacy first readings as advisory observations only (ADR 0274).
 	let mut drafts = Vec::new();
-	for requirement in exec.evidence_requirements() {
-		let (observation, who, gap) = match requirement {
-			Requirement::Command { .. } => continue,
-			Requirement::File { path, participant }
-			| Requirement::ReadBack { path, participant } => {
-				let read = matches!(requirement, Requirement::ReadBack { .. });
-				let absolute = absolute_path(c, path);
-				let record = submitted_file(
-					f,
-					access,
-					&runs,
-					&absolute,
-					participant.as_deref(),
-					read,
-					files,
-				)
-				.await?;
-				(
-					record,
-					participant.clone(),
-					if read {
-						format!("Save and read back the complete current version of {path}.")
-					} else {
-						format!("Save the required file {path}.")
-					},
-				)
-			}
-			Requirement::Handoff {
-				from,
-				to,
-				operation,
-			} => (
-				handoff(exec, from, to, operation),
-				Some(from.clone()),
-				format!("Complete the required {operation:?} from {from} to {to}."),
-			),
-			Requirement::PageImage {
-				source,
-				page,
-				participant,
-			} => {
-				let source = resolve(source, *page, &images)?;
-				let image = images.iter().rev().find(|i| {
-					i.participant == *participant && i.source == source && i.page == *page
-				});
-				(
-					image.map(|i| json!(i)),
-					Some(participant.clone()),
-					format!("Read {source} page {page} as an image."),
-				)
-			}
-			Requirement::IndependentReading {
-				source,
-				page,
-				participants,
-			} => {
-				let source = resolve(source, *page, &images)?;
-				let mut original = None;
-				let mut ids = BTreeSet::new();
-				for id in participants {
-					let reading = exec
-						.readings
-						.iter()
-						.find(|r| {
-							r.participant == *id
-								&& r.image.origin.source_ref() == source
-								&& r.image.page == *page && exec.reading_source(id, &r.origin)
-						})
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
-						))?;
-					let run = runs
-						.get(id)
-						.filter(|run| run.id == reading.origin.run)
-						.or_else(|| previous.get(&reading.origin.run))
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
-						))?;
-					if !ids.insert(run.id)
-						|| !run.context.accepted_page_images.contains(&reading.image)
-						|| original.is_some_and(|other| !same_page(other, &reading.image))
-					{
-						return Err(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						));
-					}
-					original = Some(&reading.image);
-					drafts.push(
-						json!({"participant":id,"source":source,"page":page,"text":reading.text,"run_id":reading.origin.run,"task_id":reading.origin.task}),
-					);
-				}
-				(
-					original.map(
-						|image| json!({"image_digest":image.page_image,"source_digest":image.source_digest}),
-					),
-					None,
-					"Independent readings are missing.".to_owned(),
-				)
-			}
-		};
-		packet.checks.push(
-			json!({"requirement":requirement,"satisfied":observation.is_some(),"observation":observation}),
-		);
-		if observation.is_none() {
-			packet.failures.push((who, gap));
+	for reading in &exec.readings {
+		if !exec.reading_source(&reading.participant, &reading.origin) {
+			continue;
 		}
+		let Some(run) = runs
+			.get(&reading.participant)
+			.filter(|run| run.id == reading.origin.run)
+			.or_else(|| previous.get(&reading.origin.run))
+		else {
+			packet.omitted += 1;
+			continue;
+		};
+		if !run.context.accepted_page_images.contains(&reading.image) {
+			packet.omitted += 1;
+			continue;
+		}
+		if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = reading.image.origin
+			&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+		{
+			packet.omitted += 1;
+			continue;
+		}
+		drafts.push(json!({
+			"participant": reading.participant,
+			"source": reading.image.origin.source_ref(),
+			"page": reading.image.page,
+			"text": reading.text,
+			"run_id": reading.origin.run,
+			"task_id": reading.origin.task,
+		}));
 	}
 	let metadata = json!({"item_task_id":c.item_task_id,"revision":exec.pinned().map(|pin| pin.revision),"round":c.judge_round,"generation":exec.judge_generation,
         "attempt":c.attempt,"superseded_requests":exec.correction_links,"sources":sources,"checks":packet.checks,"omitted":packet.omitted,"page_images":images,"verified_read_backs":read_backs});
@@ -970,18 +911,12 @@ pub(super) async fn assemble(
 		let revision = goals::detail(&mut **access.tx, &task).await?.revision();
 		data["goal_scope"] = super::item_goal_scope(queue, spec, goal, revision)?;
 	}
-	let fingerprint = digest(&json!([
-		by_content(&data),
-		packet.digest,
-		exec.evidence_requirements(),
-		packet.failures
-	]));
+	let fingerprint = digest(&json!([by_content(&data), packet.digest]));
 	let history = json!({"metadata":metadata,"fingerprint":fingerprint});
 	Ok(Snapshot {
 		data,
 		history,
 		fingerprint,
-		failures: packet.failures,
 	})
 }
 
@@ -1085,7 +1020,7 @@ mod tests {
 		let err = bind_assignments(&reader, &assignments, &images).unwrap_err();
 		assert!(matches!(
 			super::super::unavailable(err),
-			Ok(super::super::Decision::Hold(_))
+			Ok(super::super::Decision::Verdict(j)) if j.verdict == aidash_domain::goal::Verdict::ObservationGap
 		));
 		assert_eq!(
 			resolve(&EvidenceSource::Bound(images[0].source.clone()), 1, &images).unwrap(),

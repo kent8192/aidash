@@ -6,8 +6,8 @@ use aidash_domain::registry::{
 pub use aidash_domain::tool::conductor::{
 	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
 	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, MODULAR_GUIDE_VERSION,
-	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION,
-	SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION, SETTLEMENT_VERSION,
+	THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -57,7 +57,7 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 17] = [
+pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
 	MODULAR_GUIDE_VERSION,
 	REQUESTS_VERSION,
@@ -443,15 +443,13 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		}
 		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_some() {
-			binding["exposure"] = json!(
-				if matches!(version, VERSION | MODULAR_GUIDE_VERSION)
-					&& DEFERRED_TOOLS.contains(&name)
-				{
-					"deferred"
-				} else {
-					"eager"
-				}
-			);
+			binding["exposure"] = json!(if matches!(version, VERSION | MODULAR_GUIDE_VERSION)
+				&& DEFERRED_TOOLS.contains(&name)
+			{
+				"deferred"
+			} else {
+				"eager"
+			});
 		}
 		bindings.push(binding);
 	}

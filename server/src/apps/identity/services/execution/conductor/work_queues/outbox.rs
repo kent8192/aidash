@@ -434,7 +434,7 @@ fn verify_item_against_ledger(
 			continue;
 		}
 		all_verified = false;
-		deliveries.push(Delivery::new(
+		deliveries.push(Delivery::legacy(
 			recipient.clone(),
 			deliveries::legacy_requests(exec, &recipient),
 		));
@@ -2044,7 +2044,7 @@ fn missing_deliveries(
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
 		let id = Uuid::new_v4();
-		let mut delivery = Delivery::new(
+		let mut delivery = Delivery::legacy(
 			recipient.to_owned(),
 			deliveries::legacy_requests(exec, recipient),
 		);
@@ -2953,7 +2953,7 @@ mod tests {
 			messages: vec![NoticeText::agent("delivery_ref: test\ndone")],
 			pieces: Vec::new(),
 		});
-		let mut delivery = Delivery::new(recipient.to_owned(), None);
+		let mut delivery = Delivery::legacy(recipient.to_owned(), None);
 		delivery.waiting_for_evidence = true;
 		exec.deliveries.insert(Uuid::new_v4(), delivery);
 		exec
@@ -3113,7 +3113,7 @@ mod tests {
 		assert_eq!(entry.deliveries, Vec::<DeliveryView>::new());
 
 		let received = Uuid::new_v4();
-		let mut prior = Delivery::new("other_seat".into(), None);
+		let mut prior = Delivery::legacy("other_seat".into(), None);
 		prior.destination = Destination::Member {
 			task: Uuid::new_v4(),
 			message: Uuid::new_v4(),
@@ -3556,7 +3556,7 @@ mod tests {
 		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.push_event("complete", None, None, None, None, None, None);
 		exec.deliveries
-			.insert(delivery_id, Delivery::new(recipient.into(), None));
+			.insert(delivery_id, Delivery::legacy(recipient.into(), None));
 		q_rt.executions.insert(item_id.into(), exec);
 		delivery_id
 	}
@@ -3712,7 +3712,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let results = |[one, two]: [Uuid; 2]| {
@@ -3880,7 +3880,7 @@ mod tests {
 			.update_progress("p1", |prog| {
 				for id in later {
 					prog.deliveries
-						.insert(id, Delivery::new("collector".into(), None));
+						.insert(id, Delivery::legacy("collector".into(), None));
 				}
 			})
 			.unwrap();
@@ -3943,7 +3943,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let held = staged(
@@ -4615,7 +4615,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 				prog.files.insert("collector".into(), vec![exchange]);
 			})
 			.unwrap();

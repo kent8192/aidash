@@ -11,6 +11,7 @@ use crate::{
 	},
 };
 use chrono::{DateTime, Duration, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -88,7 +89,7 @@ pub struct Reply {
 	pub additions: BTreeSet<DeliverableId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Closure {
 	Cancelled,
@@ -140,6 +141,32 @@ pub enum Decision {
 	Record(Event),
 	/// The recorded operation result, with no new wake or notification.
 	Replay(Result<String, CallRefusal>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpState {
+	Admitted,
+	Running,
+	Completed,
+	Delivered,
+	Observed,
+	Closed(Closure),
+}
+
+/// Content-free Graph View and Replay summary for one Delivery Follow-up.
+/// Keeps question and clarification text private to authorized participants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowUpSummary {
+	pub request_id: String,
+	pub delivery_ref: Uuid,
+	pub requester: String,
+	pub producer: String,
+	pub original_deliverable: DeliverableId,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub additions: Vec<DeliverableId>,
+	pub state: FollowUpState,
+	pub deadline: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,6 +244,117 @@ impl Ledger {
 
 	pub fn request(&self, id: &str) -> Option<&Request> {
 		self.requests.get(id).map(|e| &e.request)
+	}
+
+	pub fn get(&self, id: &str) -> Option<&Request> {
+		self.request(id)
+	}
+
+	pub fn open_requests(&self) -> impl Iterator<Item = &Request> {
+		self.requests
+			.values()
+			.filter(|e| e.open())
+			.map(|e| &e.request)
+	}
+
+	pub fn has_open_for_item(&self, queue: &str, item: &str) -> bool {
+		self.requests
+			.values()
+			.any(|e| e.open() && e.request.queue == queue && e.request.item == item)
+	}
+
+	pub fn is_follow_up_task(&self, task_id: Uuid) -> bool {
+		self.requests.values().any(|e| e.request.task_id == task_id)
+	}
+
+	pub fn find_by_task(&self, task_id: Uuid) -> Option<&Request> {
+		self.requests
+			.values()
+			.find(|e| e.request.task_id == task_id)
+			.map(|e| &e.request)
+	}
+
+	pub fn find_by_run(&self, run_id: Uuid) -> Option<&Request> {
+		self.requests
+			.values()
+			.find(|e| e.run == Some(run_id))
+			.map(|e| &e.request)
+	}
+
+	pub fn has_live_for_delivery(&self, delivery_ref: Uuid, now: DateTime<Utc>) -> bool {
+		self.requests.values().any(|e| {
+			e.request.question.delivery_ref == delivery_ref && e.open() && now < e.request.deadline
+		})
+	}
+
+	pub fn is_budget_exhausted(&self, attempt_id: AttemptId, now: DateTime<Utc>) -> bool {
+		let mut lineage = self
+			.requests
+			.values()
+			.filter(|e| e.request.producer.attempt_id == attempt_id);
+		let Some(first) = lineage.next() else {
+			return false;
+		};
+		now >= first.request.deadline || lineage.count() + 1 >= ROUNDS
+	}
+
+	pub fn pending_deliveries(
+		&self,
+		now: DateTime<Utc>,
+	) -> impl Iterator<Item = (&Request, &Reply)> {
+		self.requests.values().filter_map(move |e| {
+			if e.open() && !e.delivered && now < e.request.deadline {
+				e.reply.as_ref().map(|reply| (&e.request, reply))
+			} else {
+				None
+			}
+		})
+	}
+
+	pub fn pending_observations(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Request> {
+		self.requests.values().filter_map(move |e| {
+			if e.open() && e.delivered && !e.observed && now < e.request.deadline {
+				Some(&e.request)
+			} else {
+				None
+			}
+		})
+	}
+
+	pub fn item_summaries(&self, queue: &str, item: &str) -> Vec<FollowUpSummary> {
+		self.requests
+			.values()
+			.filter(|e| e.request.queue == queue && e.request.item == item)
+			.map(|e| {
+				let state = if let Some(reason) = e.closed {
+					FollowUpState::Closed(reason)
+				} else if e.observed {
+					FollowUpState::Observed
+				} else if e.delivered {
+					FollowUpState::Delivered
+				} else if e.reply.is_some() {
+					FollowUpState::Completed
+				} else if e.run.is_some() {
+					FollowUpState::Running
+				} else {
+					FollowUpState::Admitted
+				};
+				FollowUpSummary {
+					request_id: e.request.request_id.clone(),
+					delivery_ref: e.request.question.delivery_ref,
+					requester: e.request.question.origin.participant.clone(),
+					producer: e.request.producer.participant.clone(),
+					original_deliverable: e.request.producer.deliverable_id,
+					additions: e
+						.reply
+						.as_ref()
+						.map(|r| r.additions.iter().copied().collect())
+						.unwrap_or_default(),
+					state,
+					deadline: e.request.deadline,
+				}
+			})
+			.collect()
 	}
 
 	pub fn decide(&self, question: Question, live: Admission<'_>, now: DateTime<Utc>) -> Decision {

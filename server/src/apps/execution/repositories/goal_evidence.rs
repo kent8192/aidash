@@ -13,8 +13,8 @@ use aidash_domain::{
 	deliverable::OutsideVersion,
 	drive::Authority as DriveAuthority,
 	goal::evidence::{
-		self, Attachment, AttachmentDigest, CommandResult, Evidence, PublishAttempt,
-		PublishFailure, PublishedFile, VerifiedPublicationDigest,
+		self, Attachment, AttachmentDigest, ByteRange, CommandResult, DriveTextCoverage, Evidence,
+		PublishAttempt, PublishFailure, PublishedFile, VerifiedPublicationDigest,
 	},
 	identity::tenant_administration::{NODE_ADMINISTER, NODE_USE},
 	nodes::NodeName,
@@ -88,8 +88,15 @@ pub(super) async fn collect_without_attachments(
 	evidence.outside_versions = store.outside_versions(outside, scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
+	let tenant = scope.tenant_name().map(|t| t.as_str().to_owned());
 	let mut access = required_access_for_run(outside, store, &run.metadata(), false).await?;
 	let result = async {
+		if run.is_local(store.deployment.as_str())
+			&& let Some(tenant) = tenant.as_deref()
+		{
+			evidence.drive_text_coverage =
+				collect_run_drive_text_coverage(&mut access, tenant, run).await?;
+		}
 		if !named.is_empty() {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {
@@ -180,6 +187,8 @@ pub(crate) async fn item_record(
 			collect_run_published_files(access, tenant.as_str(), run).await?;
 		evidence.files = files;
 		evidence.verified_publications = verified_publications;
+		evidence.drive_text_coverage =
+			collect_run_drive_text_coverage(access, tenant.as_str(), run).await?;
 	}
 	evidence
 		.publishes
@@ -448,6 +457,102 @@ async fn collect_run_published_files(
 		});
 	}
 	Ok((files, publications))
+}
+
+async fn collect_run_drive_text_coverage(
+	access: &mut Access,
+	tenant: &str,
+	run: &Run,
+) -> Result<Vec<DriveTextCoverage>> {
+	let Some(reads) = run.context.drive_text_reads.as_deref() else {
+		return Ok(Vec::new());
+	};
+	if reads.is_empty() {
+		return Ok(Vec::new());
+	}
+	let drr = Alias::new("drive_run_reads");
+	let entries = Alias::new("drive_entries");
+	let drives = Alias::new("drives");
+	let mut query = Query::select();
+	query
+		.column((entries.clone(), Alias::new("id")))
+		.column((drives.clone(), Alias::new("node")))
+		.columns(
+			["path", "digest", "size", "added_in_version"]
+				.map(|name| (entries.clone(), Alias::new(name))),
+		)
+		.from(drr.clone())
+		.inner_join(
+			entries.clone(),
+			Condition::all()
+				.add(
+					Expr::col((drr.clone(), Alias::new("tenant")))
+						.equals((entries.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((drr.clone(), Alias::new("entry_id")))
+						.equals((entries.clone(), Alias::new("id"))),
+				),
+		)
+		.inner_join(
+			drives.clone(),
+			Condition::all()
+				.add(
+					Expr::col((entries.clone(), Alias::new("tenant")))
+						.equals((drives.clone(), Alias::new("tenant"))),
+				)
+				.add(
+					Expr::col((entries.clone(), Alias::new("drive_id")))
+						.equals((drives.clone(), Alias::new("id"))),
+				),
+		)
+		.and_where(Expr::col((drr.clone(), Alias::new("tenant"))).eq(tenant))
+		.and_where(Expr::col((drr, Alias::new("run_id"))).eq(Expr::value(run.id)))
+		.order_by((drives, Alias::new("node")), Order::Asc)
+		.order_by((entries.clone(), Alias::new("path")), Order::Asc)
+		.order_by((entries, Alias::new("added_in_version")), Order::Desc);
+	let rows = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut grouped: BTreeMap<(String, String, i64, u64), Vec<ByteRange>> = BTreeMap::new();
+	for row in rows {
+		let entry_id: Uuid = row.try_get("id")?;
+		let node: String = row.try_get("node")?;
+		let path: String = row.try_get("path")?;
+		let digest: String = row.try_get("digest")?;
+		let size: i64 = row.try_get("size")?;
+		let version: i64 = row.try_get("added_in_version")?;
+		let Ok(bytes) = u64::try_from(size) else {
+			continue;
+		};
+		let matching: Vec<ByteRange> = reads
+			.iter()
+			.filter(|r| {
+				r.path.trim_matches('/') == path.trim_matches('/')
+					&& r.version == version
+					&& r.digest == digest
+					&& r.bytes == bytes
+			})
+			.flat_map(|r| r.ranges.iter().copied())
+			.collect();
+		if matching.is_empty() {
+			continue;
+		}
+		if !drives::repository::source_visible(access, entry_id).await? {
+			continue;
+		}
+		grouped
+			.entry((node, path, version, bytes))
+			.or_default()
+			.extend(matching);
+	}
+	let mut coverage = Vec::with_capacity(grouped.len());
+	for ((node, path, version, bytes), ranges) in grouped {
+		if let Some(item) = DriveTextCoverage::from_reads(node, path, version, bytes, ranges) {
+			coverage.push(item);
+		}
+	}
+	Ok(coverage)
 }
 
 async fn collect_run_outside_versions(

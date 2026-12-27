@@ -1677,6 +1677,31 @@ impl Store {
 			.await
 	}
 
+	/// Create a fresh Task using a caller-assigned deterministic UUID (for example,
+	/// a Delivery Follow-up Task admitted by the Card Writer under ADR 0274).
+	pub(crate) async fn create_task_with_id_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+		task_id: Uuid,
+	) -> Result<Task> {
+		if aidash_domain::deliverable::Correction::from_requirements(&input.requirements)?.is_some()
+			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_some()
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		}
+		self.insert_task_in(tx, thread, input, creator, key, None, Some(task_id))
+			.await
+	}
+
 	pub(crate) async fn create_task_with_duty_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1696,7 +1721,7 @@ impl Store {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
-		self.insert_task_in(tx, thread, input, creator, key, duty)
+		self.insert_task_in(tx, thread, input, creator, key, duty, None)
 			.await
 	}
 
@@ -1709,10 +1734,11 @@ impl Store {
 		creator: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
-		self.insert_task_in(tx, thread, input, creator, key, None)
+		self.insert_task_in(tx, thread, input, creator, key, None, None)
 			.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn insert_task_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1721,6 +1747,7 @@ impl Store {
 		creator: &str,
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
+		fixed_id: Option<Uuid>,
 	) -> Result<Task> {
 		nonempty(&input.title, "task title")?;
 		nonempty(&input.description, "task description")?;
@@ -1844,7 +1871,7 @@ impl Store {
 			(None, None) => None,
 		};
 		let task: Option<Task> = {
-			let query_bind_1 = Uuid::new_v4();
+			let query_bind_1 = fixed_id.unwrap_or_else(Uuid::new_v4);
 			let query_bind_2 = thread;
 			let query_bind_3 = &input.title;
 			let query_bind_4 = &input.description;

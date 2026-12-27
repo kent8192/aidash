@@ -811,6 +811,8 @@ pub struct QueueEvent {
 pub struct ManifestEntry {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub deliveries: Vec<delivery::DeliveryView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub follow_ups: Vec<follow_up::FollowUpSummary>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wave_name: Option<String>,
 	#[serde(default)]
@@ -889,6 +891,9 @@ pub struct WorkQueueSummary {
 	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub profile_holds: Vec<ProfileHoldRecord>,
+	/// True once mandatory evidence gates were retired for this Card (ADR 0274).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub evidence_gates_retired: bool,
 	pub items: Vec<ManifestEntry>,
 }
 
@@ -2393,6 +2398,7 @@ impl WorkQueueState {
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
 			profile_holds: self.profile_holds.clone(),
+			evidence_gates_retired: false,
 			items,
 		}
 	}
@@ -2420,6 +2426,7 @@ impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
 			deliveries: Vec::new(),
+			follow_ups: Vec::new(),
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
 			wait_reason: if self.judgment_hold && !self.status.is_terminal() {

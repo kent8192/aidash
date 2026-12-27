@@ -139,6 +139,7 @@ pub(super) async fn verify(
 	} else {
 		let label = match judgment.verdict {
 			Verdict::NotYet => "not_yet",
+			Verdict::ObservationGap => "observation_gap",
 			Verdict::Impossible => "impossible",
 			Verdict::Met => "met",
 		};

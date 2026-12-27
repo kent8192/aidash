@@ -175,10 +175,10 @@ impl Delivery {
 		}
 	}
 
-	pub(in crate::topology) fn legacy(
-		recipient: String,
-		requests: Option<BTreeSet<String>>,
-	) -> Self {
+	/// Historical or legacy fallback delivery whose exact delivering Exit Agent
+	/// identity was not recorded at creation time. Newly labeled deliveries
+	/// must pass an immutable [`DeliveryProducer`] via [`Self::new`].
+	pub fn legacy(recipient: String, requests: Option<BTreeSet<String>>) -> Self {
 		Self {
 			producer: None,
 			recipient,

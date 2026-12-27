@@ -2068,3 +2068,89 @@ async fn changing_evidence_during_a_paid_call_discards_the_correction() {
 		1
 	);
 }
+
+#[test]
+fn drive_text_read_chunks_coalesce_without_storing_source_bytes() {
+	use aidash_domain::{
+		context::Context, goal::evidence::ByteRange, provider::ToolCall, tool::builtin_contract,
+	};
+
+	let mut context = Context::default();
+	let contract = builtin_contract("file_read").unwrap();
+	for (offset, chunk_len) in [(0_u64, 250_000_usize), (250_000, 302_864)] {
+		let call = ToolCall {
+			id: format!("call-{offset}"),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "default", "path": "docs/spec.txt"},
+				"offset": offset,
+				"max_bytes": chunk_len
+			}),
+		};
+		let result = json!({
+			"file": {
+				"path": "docs/spec.txt",
+				"digest": "a".repeat(64),
+				"size": 552_864,
+				"media_type": "text/plain",
+				"added_in_version": 4
+			},
+			"content": "x".repeat(chunk_len),
+			"encoding": "utf8",
+			"offset": offset,
+			"next_offset": if offset == 0 { json!(250_000) } else { serde_json::Value::Null }
+		});
+		super::super::completion::record_completion_tool(&mut context, &contract, &call, &result);
+	}
+
+	let reads = context
+		.drive_text_reads
+		.as_deref()
+		.expect("drive_text_reads recorded");
+	assert_eq!(reads.len(), 1);
+	assert_eq!(reads[0].path, "docs/spec.txt");
+	assert_eq!(reads[0].version, 4);
+	assert_eq!(reads[0].bytes, 552_864);
+	assert_eq!(
+		reads[0].ranges,
+		vec![ByteRange {
+			start: 0,
+			end: 552_864
+		}]
+	);
+	let serialized = serde_json::to_string(&reads[0]).unwrap();
+	assert!(
+		!serialized.contains("xxxx"),
+		"must never store source bytes"
+	);
+}
+
+#[tokio::test]
+async fn observation_gap_stops_for_decision_without_loop_or_synthetic_met() {
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().push_back(
+		r#"{"verdict":"observation_gap","reason":"External read records unavailable to judge"}"#
+			.into(),
+	);
+
+	// Turn 1: Thinking -> ToolCall (working model answers).
+	advance_sources(&mut fixture).await.unwrap();
+	// Turn 2: ToolCall -> Goal judge returns observation_gap -> stops immediately for
+	// human decision without advancing not_yet budget or fabricating Met.
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(matches!(
+		&fixture.run.state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. })
+	));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	let budget = fixture
+		.run
+		.context
+		.goal_judging
+		.budget
+		.as_deref()
+		.expect("budget initialized");
+	assert_eq!(budget.total(), 0);
+	assert_eq!(budget.stalled(), 0);
+}

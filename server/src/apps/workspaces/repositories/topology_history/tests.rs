@@ -299,6 +299,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -322,6 +323,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					reason: None,
 				}],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -339,6 +341,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				revision: Some(1),
 				participants: vec![],
 				deliveries: vec![],
+				follow_ups: vec![],
 				history: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p2".into(),
@@ -406,6 +409,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -449,6 +453,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					},
 				],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -466,6 +471,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				revision: Some(2),
 				participants: vec![],
 				deliveries: vec![],
+				follow_ups: vec![],
 				history: vec![],
 				topology: Some(topo_v2.clone()),
 				item_id: "p2".into(),
@@ -788,6 +794,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			generation: 1,
 		}),
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: None,
 			attempts: 2,
@@ -795,6 +802,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			revision: Some(1),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![],
 			topology: None,
 			item_id: "p1".into(),
@@ -1068,6 +1076,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 1".into()),
 			attempts: 1,
@@ -1075,6 +1084,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			revision: Some(1),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![],
 			topology: Some(topo_v1.clone()),
 			item_id: "p1".into(),
@@ -1136,6 +1146,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 2".into()),
 			attempts: 0,
@@ -1143,6 +1154,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			revision: Some(2),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "enqueue".into(),
@@ -1453,6 +1465,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -1496,6 +1509,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					},
 				],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: None,
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -1530,6 +1544,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					reason: Some("SECRET_PARTIAL_FAIL".into()),
 				}],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: None,
 				item_id: "p_partial".into(),
 				wave: "wave-1".into(),
@@ -2126,6 +2141,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Pages".into()),
 			attempts: 1,
@@ -2146,6 +2162,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 				},
 			],
 			deliveries: vec![d_trans.clone(), d_col_undecided.clone()],
+			follow_ups: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "deliver".into(),

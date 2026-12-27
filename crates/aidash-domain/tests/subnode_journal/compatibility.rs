@@ -1527,6 +1527,7 @@ fn correction_count_survives_capacity_return_migration_and_predecessor_reenqueue
 	let active = AdmissionPolicy {
 		conductor_requests: true,
 		image_hold_recovery: true,
+		..AdmissionPolicy::default()
 	};
 	let Decision::Accepted {
 		state: migrated,

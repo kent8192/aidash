@@ -389,13 +389,11 @@ pub enum Change {
 	},
 	/// Park or resume this exact Item Task without ending the wave or charging a retry.
 	JudgmentHold {
-		/// Legacy holds and releases have no cause. New holds name the safety condition.
-		#[serde(default, skip_serializing_if = "Option::is_none")]
-		cause: Option<crate::goal::machine::HoldCause>,
 		queue: String,
 		item: String,
 		task: Uuid,
 		held: bool,
+		/// Legacy holds and releases have no cause. New holds name the safety condition.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		cause: Option<crate::goal::machine::HoldCause>,
 	},
@@ -1295,6 +1293,7 @@ pub struct Command {
 	pub change: Change,
 }
 
+#[derive(Debug)]
 pub enum Decision {
 	Accepted {
 		state: Box<State>,

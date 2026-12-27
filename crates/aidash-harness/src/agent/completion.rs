@@ -991,6 +991,30 @@ pub(super) fn record_completion_tool(
 			failure: Some(failure),
 		});
 	}
+	if operation == Some("file_read")
+		&& output.get("encoding").and_then(Value::as_str) == Some("utf8")
+		&& let Some(drive_node) = call
+			.arguments
+			.get("drive")
+			.and_then(|d| d.get("node"))
+			.and_then(Value::as_str)
+		&& let Some(file_obj) = output.get("file")
+		&& let Ok(file) = serde_json::from_value::<aidash_domain::drive::File>(file_obj.clone())
+		&& let Ok(bytes) = u64::try_from(file.size)
+		&& let Some(start) = output.get("offset").and_then(Value::as_u64)
+		&& let Some(content) = output.get("content").and_then(Value::as_str)
+	{
+		let end = start.saturating_add(content.len() as u64).min(bytes);
+		context.record_drive_text_read(
+			drive_node.to_owned(),
+			file.path,
+			file.added_in_version,
+			file.digest,
+			bytes,
+			start,
+			end,
+		);
+	}
 }
 
 #[cfg(test)]

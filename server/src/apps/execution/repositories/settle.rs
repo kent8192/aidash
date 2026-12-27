@@ -1275,14 +1275,14 @@ async fn judge_failed_in(
 				.and_where(Expr::col("delivery").eq(Expr::value(delivery)))
 				.and_where(Expr::col("applied_at").is_null())
 				.and_where(Expr::col("failed_at").is_null());
-			if !transient {
-				update.value_expr(
-					Alias::new("failed_at"),
-					Expr::cust(format!(
-						"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
-					)),
-				);
-			}
+			let condition = if transient {
+				"CASE WHEN attempts + 1 >= 20 OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END".to_owned()
+			} else {
+				format!(
+					"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END"
+				)
+			};
+			update.value_expr(Alias::new("failed_at"), Expr::cust(condition));
 		},
 	)
 	.await?;
@@ -1480,14 +1480,14 @@ async fn effect_failed_in(
 				.and_where(Expr::col("id").eq(Expr::value(effect_id)))
 				.and_where(Expr::col("card_id").eq(Expr::value(card)))
 				.and_where(Expr::col("failed_at").is_null());
-			if !transient {
-				update.value_expr(
-					Alias::new("failed_at"),
-					Expr::cust(format!(
-						"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
-					)),
-				);
-			}
+			let condition = if transient {
+				"CASE WHEN attempts + 1 >= 20 OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END".to_owned()
+			} else {
+				format!(
+					"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END"
+				)
+			};
+			update.value_expr(Alias::new("failed_at"), Expr::cust(condition));
 		},
 	)
 	.await?;

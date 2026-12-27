@@ -888,7 +888,7 @@ async fn retry_failure_delivery(
 	let attempt =
 		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
 	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
-		aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now)
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
 	});
 	let transition = machine::next(
 		RunSlot::from_run(run),
@@ -911,7 +911,7 @@ async fn enter_failure_delivery(
 	let attempt =
 		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
 	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
-		aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now)
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
 	});
 	// A could_not the Agent declared before this failure stays the cause, even
 	// if the save that would have recorded it is what failed.

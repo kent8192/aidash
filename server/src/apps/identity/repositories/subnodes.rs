@@ -1199,6 +1199,41 @@ impl Management<'_> {
 			Some(parent_item_task),
 			predecessor_layer_task,
 			None,
+			None,
+		)
+		.await
+	}
+
+	/// Create and delegate a fresh short-lived Task for a Delivery Follow-up (ADR 0274).
+	/// Runs under the exact pinned Exit Agent binding with no Goal Judge, no parent
+	/// Work Queue Item Task, and its own fresh Task Layer.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_follow_up(
+		&mut self,
+		subnode: &Subnode,
+		agent: &EntityRef,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		task_model: Option<aidash_domain::TaskModel>,
+		task_id: Uuid,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			agent,
+			run,
+			key,
+			title,
+			request,
+			None,
+			task_model,
+			None,
+			None,
+			None,
+			None,
+			None,
+			Some(task_id),
 		)
 		.await
 	}
@@ -1230,6 +1265,7 @@ impl Management<'_> {
 			Some(parent_item_task),
 			predecessor_layer_task,
 			Some(seat),
+			None,
 		)
 		.await
 	}
@@ -1259,6 +1295,7 @@ impl Management<'_> {
 			None,
 			None,
 			Some(seat),
+			None,
 		)
 		.await
 	}
@@ -1290,6 +1327,7 @@ impl Management<'_> {
 			None,
 			None,
 			None,
+			None,
 		)
 		.await
 	}
@@ -1310,6 +1348,7 @@ impl Management<'_> {
 		work_queue_item_task_id: Option<Uuid>,
 		predecessor_layer_task: Option<Uuid>,
 		external_seat: Option<&aidash_domain::external_agent::ExternalAgentSnapshot>,
+		fixed_task_id: Option<Uuid>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -1365,17 +1404,30 @@ impl Management<'_> {
 		let creator = self.access.subjects.last().cloned().ok_or_else(|| {
 			aidash_application::Error::Internal("an access has no acting subject".into())
 		})?;
-		let task = self
-			.federation
-			.store
-			.create_task_in(
-				&mut self.access.tx,
-				subnode.thread_id,
-				&input,
-				&creator,
-				Some(key),
-			)
-			.await?;
+		let task = if let Some(fixed_id) = fixed_task_id {
+			self.federation
+				.store
+				.create_task_with_id_in(
+					&mut self.access.tx,
+					subnode.thread_id,
+					&input,
+					&creator,
+					Some(key),
+					fixed_id,
+				)
+				.await?
+		} else {
+			self.federation
+				.store
+				.create_task_in(
+					&mut self.access.tx,
+					subnode.thread_id,
+					&input,
+					&creator,
+					Some(key),
+				)
+				.await?
+		};
 		if run.agent_id == aidash_domain::tool::conductor::ID {
 			crate::authorization::execution::conductor::require_handoff_reads_for(
 				self.access,

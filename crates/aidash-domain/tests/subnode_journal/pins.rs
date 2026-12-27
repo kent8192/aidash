@@ -151,7 +151,6 @@ fn an_attempt_keeps_its_revision_until_a_fresh_item_task_starts() {
 		events.push(accept(
 			&mut state,
 			Change::JudgmentHold {
-				cause: None,
 				queue: "q".into(),
 				item: "0".into(),
 				task: task(0, 1),
@@ -307,7 +306,6 @@ impl Model for PinModel {
 			),
 			Act::Readmit(k) => readmit(row(k).attempts, row(k).child_task_id.unwrap()),
 			Act::Hold(k, held) => Change::JudgmentHold {
-				cause: None,
 				queue: "q".into(),
 				item: k.to_string(),
 				task: row(k).child_task_id.unwrap(),
