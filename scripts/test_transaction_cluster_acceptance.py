@@ -123,6 +123,44 @@ class TransactionPartitionTests(unittest.TestCase):
 
 
 class MemoryNodeContractTests(unittest.TestCase):
+    def test_remote_recovery_requires_one_home_result_for_the_exact_task(self):
+        message = {"id": "result", "completion": {"task_id": "child"},
+                   "content": "Remote result: ochre falcon from the approved Home receipt."}
+        sibling = {**message, "id": "sibling", "completion": {"task_id": "other"}}
+
+        def snapshot(status, *messages):
+            return 200, {"tasks": [{"id": "child", "status": status}],
+                         "messages": [sibling, *messages]}
+
+        def recover(*reads):
+            driver = object.__new__(RemoteMemory)
+            driver.evidence = {"cases": []}
+            driver.thread = Mock(return_value=({"id": "home", "task": {"id": "child"}}, []))
+            driver.activate = Mock(return_value=("grant", "run"))
+            driver.expect_receipt = driver.provider = driver.scale = driver.kill = Mock()
+            driver.snapshot = Mock(return_value={})
+            driver.captured = Mock(side_effect=[[], [{}], [{"body": {}}], [{}], [{}, {}], [{"body": {}}]])
+            receipt = {"sources": ["shared", "scoped"]}
+            driver.db = Mock(side_effect=lambda node, key, task, run:
+                             [{"id": run, "phase": "COMPLETED", "control": "ACTIVE"}] if key == "runs" else [{"receipt": receipt}])
+            driver.user = Mock(side_effect=reads)
+            driver.until = lambda predicate, label, **kw: self.assertTrue(predicate() or predicate(), label)
+            with patch("remote_memory_cluster_acceptance.native_context", return_value=(None, receipt)):
+                driver.ordinary()
+            return driver
+
+        complete = snapshot("COMPLETED", message)
+        for invalid in (snapshot("RUNNING", message), snapshot("COMPLETED"),
+                        snapshot("COMPLETED", {**message, "content": "unrelated"}),
+                        snapshot("COMPLETED", message, {**message, "id": "duplicate"})):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                recover(invalid, invalid)
+        with self.assertRaises(AssertionError):
+            recover(complete, snapshot("COMPLETED", {**message, "id": "replacement"}))
+        driver = recover(snapshot("RUNNING"), complete, complete)
+        self.assertEqual(driver.user.call_args_list, [call(0, "/api/threads/home")] * 3)
+        self.assertEqual(driver.evidence["cases"][0]["home_completion"], message)
+
     def test_memory_setup_reports_plain_text_contract_failures(self):
         fixture = object.__new__(RemoteMemory)
         fixture.tokens = ["alice"]

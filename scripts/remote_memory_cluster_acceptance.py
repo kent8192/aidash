@@ -282,14 +282,41 @@ class RemoteMemory(Cluster):
         assert replay["run_id"] == replay["admission_id"] == activated["run_id"] == activated["admission_id"]
         return grant, activated["run_id"]
 
-    def finish(self, task, run):
+    def finish(self, thread, task, run):
         def complete():
             rows = self.db(1, "runs", task, run)
             assert len(rows) == 1 and rows[0]["id"] == run, rows
             assert rows[0]["control"] != "PAUSED" and rows[0]["phase"] != "FAILED", rows
             return rows[0]["phase"] == "COMPLETED"
         self.until(complete, "same remote Run completed", timeout=180)
+
+        def home_result():
+            snapshot = self.ok(self.user(0, f"/api/threads/{thread}"))
+            tasks = [item for item in snapshot["tasks"] if item["id"] == task]
+            assert len(tasks) == 1, tasks
+            messages = [message for message in snapshot["messages"]
+                        if (message.get("completion") or {}).get("task_id") == task]
+            assert len(messages) <= 1, messages
+            if tasks[0]["status"] != "COMPLETED" or not messages:
+                return None
+            message = messages[0]
+            assert message["content"] == "Remote result: ochre falcon from the approved Home receipt.", message
+            assert message["id"], message
+            return message
+
+        # Keep the worker up until the Home has published the result. The
+        # same Completion Message must remain visible once delivery quiesces.
+        delivered = None
+
+        def published():
+            nonlocal delivered
+            delivered = home_result()
+            return delivered is not None
+
+        self.until(published, "one Home completion for the recovered Task")
         self.scale(1, "worker", 0)
+        assert home_result() == delivered, "Home completion changed after worker shutdown"
+        return delivered
 
     def snapshot(self, task, run):
         return {str(node): {key: self.db(node, key, task, run) for key in ("runs", "requests", "origins", "operations", "attempts", "receipts", "usage", "dispatches", "budgets")} for node in range(2)}
@@ -314,7 +341,7 @@ class RemoteMemory(Cluster):
         record["killed"] = self.kill(1, "worker")
         self.provider({"hold_inference": False})
         self.scale(1, "worker", 1)
-        self.finish(task, run)
+        record["home_completion"] = self.finish(opened["id"], task, run)
         assert len(self.captured("embedding")) == embeddings + 1, "durable receipt replay must avoid another embedding"
         assert len(self.captured("inference", task)) == 2, self.captured("inference", task)
         assert self.db(1, "receipts", task, run) == receipt
@@ -436,7 +463,7 @@ class RemoteMemory(Cluster):
         assert len(self.captured("embedding", embedding_input=embedding_input)) == baseline + 2, "no same-attempt embedding resend"
         record["recovered_before_inference_response"] = recovered
         self.provider({"hold_inference": False})
-        self.finish(task, run)
+        record["home_completion"] = self.finish(opened["id"], task, run)
         final = self.snapshot(task, run)
         for node in ("0", "1"):
             usage = final[node]["usage"]
