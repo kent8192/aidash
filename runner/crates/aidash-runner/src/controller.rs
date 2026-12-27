@@ -518,8 +518,7 @@ impl Controller {
 						}
 					};
 					let monitor_loop = async {
-						let mut interval =
-							tokio::time::interval(std::time::Duration::from_secs(5));
+						let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
 						interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 						loop {
 							interval.tick().await;
