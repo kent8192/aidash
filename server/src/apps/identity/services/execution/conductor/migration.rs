@@ -10,7 +10,7 @@ use crate::apps::{
 use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
-	topology::migration::{Mode, Plan, Record},
+	topology::migration::{Mode, PieceRef, Plan, Record},
 };
 use std::collections::BTreeSet;
 
@@ -263,18 +263,43 @@ impl Handoff {
 	}
 }
 
-pub(super) async fn prepare(
+struct ValidatedMigration {
+	plan: Plan,
+	reorganization: String,
+	sources: Vec<PieceRef>,
+	holders: BTreeSet<String>,
+}
+
+fn holder_idle(source: &Run) -> bool {
+	source.control == RunControl::Active
+		&& source.lease_owner.is_none()
+		&& (matches!(
+			&source.state,
+			RunState::Waiting(w)
+				if matches!(
+					**w,
+					WaitingState::TaskWait { .. }
+						| WaitingState::Human { .. }
+						| WaitingState::Timer { .. }
+				)
+		) || matches!(source.state, RunState::Completed(_) | RunState::Failed(_)))
+}
+
+/// Shared read-only migration plan parsing, approval, resolution, and
+/// evidence-reuse validation used by both [`preflight_replacement`] and
+/// [`prepare`].
+async fn validate_plan(
 	access: &mut Access,
 	run: &Run,
-	saved: &mut Saved,
+	saved: &Saved,
 	doc: &Topology,
 	input: &Value,
 	key: &str,
-) -> Result<Handoff> {
+) -> Result<Option<ValidatedMigration>> {
 	let explicit = parse(input)?;
 	let changed = serde_json::to_value(doc)? != serde_json::to_value(&saved.document)?;
 	if !changed && explicit.is_none() && input["from"] != "fresh" {
-		return Ok(Handoff::default());
+		return Ok(None);
 	}
 	let mode = topology_requests::migration_mode(access, run.thread_id).await?;
 	topology_requests::require_proposed_mappings(access, &run.metadata(), input).await?;
@@ -325,8 +350,84 @@ pub(super) async fn prepare(
 		));
 	}
 	let sources = plan.selected(&pieces);
-	let mut runs = BTreeMap::new();
 	let holders: BTreeSet<String> = sources.iter().map(|p| p.holder.clone()).collect();
+	Ok(Some(ValidatedMigration {
+		plan,
+		reorganization,
+		sources,
+		holders,
+	}))
+}
+
+/// Read-only preflight matching `teams::conduct`'s `migration::prepare` +
+/// `runtime.work.check_replacement(doc)` ordering: resolves and validates any
+/// explicit migration plan, checks holder readiness read-only, projects
+/// `Work::migrate` onto a cloned `Work`, and checks `check_replacement` on the
+/// projected `Work` without writing or locking rows.
+pub(super) async fn preflight_replacement(
+	access: &mut Access,
+	run: &Run,
+	saved: &Saved,
+	doc: &Topology,
+	input: &Value,
+	key: &str,
+) -> Result<()> {
+	let mut projected = saved.runtime.work.clone();
+	if let Some(validated) = validate_plan(access, run, saved, doc, input, key).await? {
+		for holder in &validated.holders {
+			let member = saved.runtime.members.get(holder).ok_or_else(|| {
+				Error::ToolRefused(
+					MigrationRefusal::NoLocalHolder {
+						words: holder.clone(),
+					}
+					.refused(),
+				)
+			})?;
+			let id = member.run.ok_or_else(|| {
+				Error::ToolRefused(
+					MigrationRefusal::HolderNotStarted {
+						words: holder.clone(),
+					}
+					.refused(),
+				)
+			})?;
+			let source = RunInput::read_run(&mut **access.tx, id).await?;
+			if !holder_idle(&source) {
+				return Err(Error::ToolRefused(
+					MigrationRefusal::HolderBusy {
+						words: holder.clone(),
+					}
+					.refused(),
+				));
+			}
+		}
+		projected.migrate(doc, &validated.plan).map_err(|words| {
+			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
+		})?;
+	}
+	projected
+		.check_replacement(doc)
+		.map_err(|reason| Error::Conflict(reason.into()))
+}
+
+pub(super) async fn prepare(
+	access: &mut Access,
+	run: &Run,
+	saved: &mut Saved,
+	doc: &Topology,
+	input: &Value,
+	key: &str,
+) -> Result<Handoff> {
+	let Some(ValidatedMigration {
+		plan,
+		reorganization,
+		sources,
+		holders,
+	}) = validate_plan(access, run, saved, doc, input, key).await?
+	else {
+		return Ok(Handoff::default());
+	};
+	let mut runs = BTreeMap::new();
 	for holder in holders {
 		let member = saved.runtime.members.get(&holder).ok_or_else(|| {
 			Error::ToolRefused(
@@ -349,11 +450,7 @@ pub(super) async fn prepare(
 		let source = RunInput::late_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
-		if source.control != RunControl::Active
-			|| source.lease_owner.is_some()
-			|| !matches!(&source.state,RunState::Waiting(w) if matches!(**w,WaitingState::TaskWait{..}|WaitingState::Human{..}|WaitingState::Timer{..}))
-				&& !matches!(source.state, RunState::Completed(_) | RunState::Failed(_))
-		{
+		if !holder_idle(&source) {
 			return Err(Error::ToolRefused(
 				MigrationRefusal::HolderBusy {
 					words: holder.clone(),

@@ -10,7 +10,6 @@ use axum::{
 };
 use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use tokio::io::AsyncReadExt as _;
 
 #[derive(Default)]
 struct Blob {
@@ -497,13 +496,18 @@ async fn a_460_restarts_that_blob_from_zero() {
 async fn no_accepted_bytes_for_the_stall_window_reports_stalled_and_forgets_the_job() {
 	let rig = rig().await;
 	rig.runner.failing.store(true, Ordering::SeqCst);
+	// A stalled job may leave its claim to expire rather than release it.
+	// Keep the claim window shorter than the fresh job's no-progress budget.
+	rig.leases.2.lock().unwrap().ttl = Duration::from_millis(300);
 	let staging = Staging::new(StagingConfig {
-		stall_after: Duration::from_millis(150),
+		request_timeout: Duration::from_millis(100),
+		stall_after: Duration::from_millis(800),
 		..fast()
 	});
 	assert_eq!(until_settled(&staging, &rig).await, Status::Stalled);
 	assert_eq!(staging.running_jobs(), 0);
-	// A resubmitted command starts a fresh job, which succeeds once the Runner recovers.
+	assert!(rig.runner.blobs.lock().unwrap().is_empty());
+	// A resubmitted command starts a fresh job, which succeeds after the old claim expires.
 	rig.runner.failing.store(false, Ordering::SeqCst);
 	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
 }
@@ -847,22 +851,51 @@ async fn slow_source_preparation_past_claim_ttl_completes_without_discarding_seg
 	let file_digest = digest_of(&rig.files[0]);
 	let delayed = Arc::new(DelayedBlobStore::new(
 		rig.target.blobs.clone(),
-		Duration::from_millis(140),
+		Duration::from_millis(800),
 		None,
 	));
 	rig.target.blobs = delayed.clone();
-	// Claim expires at 90 ms while a single source open takes 140 ms (still under 1500 ms stall).
-	rig.leases.2.lock().unwrap().ttl = Duration::from_millis(90);
+	let events = Arc::new(Mutex::new(Vec::new()));
+	*rig.runner.events.lock().unwrap() = Some(events.clone());
+	{
+		let mut cfg = rig.leases.2.lock().unwrap();
+		// Open still outlives the claim; leave room for real loopback HTTP requests.
+		cfg.ttl = Duration::from_millis(600);
+		cfg.events = Some(events.clone());
+	}
 	let staging = Staging::new(StagingConfig {
-		request_timeout: Duration::from_millis(30),
-		stall_after: Duration::from_millis(1500),
+		request_timeout: Duration::from_millis(300),
+		stall_after: Duration::from_secs(4),
 		..fast()
 	});
-	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
+	assert_eq!(
+		until_settled(&staging, &rig).await,
+		Status::Complete,
+		"claim events: {:?}",
+		events.lock().unwrap()
+	);
+	// Prove actual expiry and reacquisition rather than merely allowing slower I/O.
+	let log = events.lock().unwrap();
+	for digest in [&manifest_digest, &file_digest] {
+		assert!(log.contains(&format!("renew:{digest}:none")), "{log:?}");
+		let take = format!("take:{digest}");
+		assert!(log.iter().filter(|e| *e == &take).count() >= 2, "{log:?}");
+	}
+	drop(log);
 	// Manifest is opened once for `read_manifest` discovery and once for staging transfer;
 	// the file blob is opened once for staging transfer (neither is reopened after claim expiry).
-	assert_eq!(delayed.opens(&manifest_digest), 2);
-	assert_eq!(delayed.opens(&file_digest), 1);
+	assert_eq!(
+		delayed.opens(&manifest_digest),
+		2,
+		"{:?}",
+		events.lock().unwrap()
+	);
+	assert_eq!(
+		delayed.opens(&file_digest),
+		1,
+		"{:?}",
+		events.lock().unwrap()
+	);
 	let blobs = rig.runner.blobs.lock().unwrap();
 	let staged_manifest = &blobs[&manifest_digest];
 	assert_eq!(staged_manifest.length, Some(rig.versions[0].size));
@@ -895,33 +928,33 @@ async fn reacquisition_head_consuming_lease_requires_post_head_renew_before_patc
 	);
 	let events = Arc::new(Mutex::new(Vec::new()));
 	*rig.runner.events.lock().unwrap() = Some(events.clone());
-	// Initial upload HEAD (0 ms), send_blob HEAD (0 ms), reacquisition HEAD (290 ms).
+	// Initial upload HEAD (0 ms), send_blob HEAD (0 ms), reacquisition HEAD (200 ms).
 	rig.runner.head_delays.lock().unwrap().insert(
 		file_digest.clone(),
 		std::collections::VecDeque::from([
 			Duration::ZERO,
 			Duration::ZERO,
-			Duration::from_millis(290),
+			Duration::from_millis(200),
 		]),
 	);
 	rig.target.blobs = Arc::new(DelayedBlobStore::new(
 		rig.target.blobs.clone(),
-		Duration::from_millis(110),
+		Duration::from_millis(250),
 		Some(file_digest.clone()),
 	));
 	{
 		let mut cfg = rig.leases.2.lock().unwrap();
-		// First Take (70 ms) expires during the 110 ms open; reacquisition Take returns 350 ms,
-		// leaving ~60 ms (< 320 ms min_patch_lease) after the 290 ms HEAD.
+		// First Take (100 ms) expires during the 250 ms open; reacquisition Take returns 450 ms,
+		// leaving ~250 ms (< 420 ms min_patch_lease) after the 200 ms HEAD.
 		cfg.take_ttls = std::collections::VecDeque::from([
-			Duration::from_millis(70),
-			Duration::from_millis(350),
+			Duration::from_millis(100),
+			Duration::from_millis(450),
 		]);
 		cfg.ttl = Duration::from_millis(600);
 		cfg.events = Some(events.clone());
 	}
 	let staging = Staging::new(StagingConfig {
-		request_timeout: Duration::from_millis(300),
+		request_timeout: Duration::from_millis(400),
 		claim_safety_margin: Duration::from_millis(20),
 		stall_after: Duration::from_secs(3),
 		..fast()
@@ -956,7 +989,7 @@ async fn reacquisition_head_consuming_lease_requires_post_head_renew_before_patc
 		.enumerate()
 		.skip(head_idx + 1)
 		.find_map(|(idx, entry)| (entry == &renew_ok_event).then_some(idx))
-		.expect("post-HEAD Renew must succeed before PATCH");
+		.unwrap_or_else(|| panic!("post-HEAD Renew must succeed before PATCH: {log:?}"));
 	let patch_idx = tail
 		.iter()
 		.position(|entry| entry == &patch_start_event)

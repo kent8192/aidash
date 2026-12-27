@@ -304,6 +304,14 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	// Admitted Runs pin the 1.0.0 description in the Binding digest.
 	if binding.identity.id == "aidash.task_outcome" && binding.identity.version == "1.0.0" {
 		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
+	} else if operation == "queue_enqueue"
+		&& binding.identity.id == "aidash.queue_enqueue"
+		&& matches!(binding.identity.version.as_str(), "1.1.0" | "1.2.0")
+		&& binding.definition.config["operation"] == operation
+		&& inner.parameters["properties"]["final"].is_object()
+	{
+		// Earlier declarations without final cannot offer the handoff choice.
+		inner.description = crate::tools::QUEUE_ENQUEUE_DESCRIPTION.into();
 	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}

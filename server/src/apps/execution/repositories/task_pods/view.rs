@@ -457,7 +457,7 @@ impl Read {
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		let files = sized(&mut *tx, tenant, &files).await?;
+		let files = sized(&mut *tx, tenant, files).await?;
 		tx.commit().await?;
 		let context = stored(store, tenant, self.space, files).await?;
 		Ok(Drawn {
@@ -714,31 +714,28 @@ async fn unfolded(
 	Ok(listed)
 }
 
-/// The stored files of `files`, sized from the blob catalogue. A file whose
-/// blob is gone is left out.
+/// Preserve the manifest even if the catalogue cannot size every file.
+/// Only a query that needs one of those files should fail.
 async fn sized(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	files: &BTreeMap<String, Digest>,
-) -> Result<BTreeMap<String, StoredFile>> {
-	let keys: Vec<String> = files
+	files: fold::Files,
+) -> Result<BTreeMap<String, Option<StoredFile>>> {
+	let keys: Vec<_> = files
 		.values()
 		.map(ToString::to_string)
-		.collect::<std::collections::BTreeSet<String>>()
+		.collect::<BTreeSet<_>>()
 		.into_iter()
 		.collect();
 	let sizes = blob_sizes(tx, tenant, &keys).await?;
 	Ok(files
-		.iter()
-		.filter_map(|(path, digest)| {
-			let size = *sizes.get(&digest.to_string())?;
-			Some((
-				path.clone(),
-				StoredFile {
-					digest: *digest,
-					size: size as u64,
-				},
-			))
+		.into_iter()
+		.map(|(path, digest)| {
+			let file = sizes
+				.get(&digest.to_string())
+				.and_then(|&size| u64::try_from(size).ok())
+				.map(|size| StoredFile { digest, size });
+			(path, file)
 		})
 		.collect())
 }
@@ -1179,11 +1176,11 @@ async fn stored(
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
-	files: BTreeMap<String, StoredFile>,
+	files: BTreeMap<String, Option<StoredFile>>,
 ) -> Result<PodContext> {
 	let blobs = store.capabilities.blob_store().await?;
 	Ok(PodContext {
-		runtime: Arc::new(StoredTree::new(blobs, tenant, files)),
+		runtime: Arc::new(StoredTree::from_catalogue(blobs, tenant, files)),
 		admission: None,
 		settings: ExecutionPodSettings {
 			fallback_images: Vec::new(),
@@ -1203,3 +1200,6 @@ async fn stored(
 		browser_credential: String::new(),
 	})
 }
+
+#[cfg(test)]
+mod tests;

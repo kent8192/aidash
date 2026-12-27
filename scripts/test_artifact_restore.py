@@ -1,4 +1,4 @@
-"""Regression tests for scripts/restore-server-release.sh and restore-rust-partition.sh (ADR 0264)."""
+"""Verify the release, Rust partition and disposable PostgreSQL artifact contracts."""
 
 import hashlib
 import os
@@ -261,7 +261,7 @@ else:
             self.assertNotEqual(p_sym.returncode, 0)
 
     def test_fallback_rebuild_verifies_git_head_and_refuses_mismatched_checkout(self):
-        for attempt in ("1", "2"):
+        for attempt, event in (("1", "pull_request"), ("2", "push")):
             with self.subTest(attempt=attempt), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 repo_dir = tmp_path / "repo"
@@ -274,10 +274,10 @@ else:
                 (target_dir / "release").mkdir(parents=True)
                 cargo = fake_bin / "cargo"
                 cargo.write_text(f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
-Path("{cargo_log}").write_text("invoked\\n")
 if sys.argv[1] == "build":
+    Path("{cargo_log}").write_text(os.environ.get("CARGO_PROFILE_RELEASE_LTO", "default"))
     (Path("{target_dir}/release/aidash")).write_text("#!/bin/sh\\necho rebuilt-aidash\\n")
     (Path("{target_dir}/release/manage")).write_text("#!/bin/sh\\necho rebuilt-manage\\n")
 elif sys.argv[1] == "metadata":
@@ -293,7 +293,10 @@ else:
                     "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
                     "GITHUB_ACTIONS": "false",
                     "GITHUB_RUN_ATTEMPT": attempt,
+                    "GITHUB_EVENT_NAME": event,
                 }
+
+                env.pop("CARGO_PROFILE_RELEASE_LTO", None)
 
                 # Checkout is at sha_2, requesting sha_1 -> must refuse before running cargo!
                 wrong_head = subprocess.run(
@@ -316,7 +319,7 @@ else:
                     text=True,
                 )
                 self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-                self.assertTrue(cargo_log.exists())
+                self.assertEqual(cargo_log.read_text(), "false" if event == "pull_request" else "default")
                 self.assertEqual((artifact / "BUILD_SHA").read_text().strip(), sha_2)
                 self.assertTrue(os.access(artifact / "aidash", os.X_OK))
                 self.assertTrue(os.access(artifact / "manage", os.X_OK))
@@ -328,6 +331,61 @@ else:
                     text=True,
                 )
                 self.assertEqual(reverify.returncode, 0, reverify.stderr)
+
+
+class TestPostgresArtifact(unittest.TestCase):
+    def test_only_absence_allows_a_local_build_at_the_matching_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "image"
+            log = root / "commands"
+            docker = root / "docker"
+            docker.write_text("""#!/bin/sh
+echo "$1 $2" >> "$COMMAND_LOG"
+case "$1 $2" in
+  "build --target"|"image inspect") exit 0 ;;
+  "image save") printf 'fixture layer' ;;
+  "image load") test "$(gzip -dc "$4")" = 'fixture layer' ;;
+  *) exit 2 ;;
+esac
+""")
+            docker.chmod(0o755)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            env = {**os.environ, "GITHUB_SHA": head, "COMMAND_LOG": str(log),
+                   "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            env.pop("AIDASH_TEST_POSTGRES_ARCHIVE", None)
+            script = ROOT / "scripts/build-test-postgres.sh"
+            subprocess.run([script, "--export", archive], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target", "image save"])
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(archive)
+            layer = archive / "image.tar.gz"
+            original = layer.read_bytes()
+            log.unlink()
+
+            def reject():
+                proc = subprocess.run([script], env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertFalse(log.exists(), "invalid transfers must never reach Docker")
+
+            layer.write_bytes(original[:-1])
+            reject()
+            layer.unlink()
+            reject()
+            layer.write_bytes(original)
+            (archive / "BUILD_SHA").write_text(SHA_B)
+            reject()
+            (archive / "BUILD_SHA").write_text(head)
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["image load", "image inspect"])
+            self.assertFalse(layer.exists())
+            log.unlink()
+
+            env["AIDASH_TEST_POSTGRES_ARCHIVE"] = str(root / "expired")
+            env["GITHUB_SHA"] = SHA_B
+            reject()
+            env["GITHUB_SHA"] = head
+            subprocess.run([script], env=env, check=True)
+            self.assertEqual(log.read_text().splitlines(), ["build --target"])
 
 
 class RestoreRustPartitionTests(unittest.TestCase):
