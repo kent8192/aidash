@@ -1,5 +1,43 @@
 # Aidash native migration history
 
+For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
+`registry/0137_retire_memory_providers_and_normalization`) strips the retired
+`metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
+Agent definitions in `registry`, `registry_requests`, `agent_drafts`,
+`generation_policies`, `generation_policy_history`, and `generation_requests`,
+removes any bindings to `aidash.capability_unload`, re-pins explicit `1.0.0`
+exposure tool bindings to `1.1.0` in mutable future-registration inputs
+(`agent_drafts`, `generation_policies`, `generation_policy_history`, and
+`generation_requests`), clears stale `binding_normalization` metadata on
+rewritten rows or rows whose saved normalization still pins retired
+`aidash.capability_unload`, and wraps `aidash_agent_bindings_is_valid` to reject
+those retired exposure budget keys.
+For rewritten native Agents, the nullable `registry.pre_0138_metadata` column
+retains the original definition under the same Tenant scope. Marketplace
+resolution requires both the frozen digest of that definition and the exact
+migration result in the live catalog. Rollback holds the Registry write lock
+and refuses to overwrite a definition changed since migration. It restores
+unchanged native definitions before dropping the column and rewrite functions. Installed Agents already have immutable revisions.
+It intentionally leaves `aidash_descriptor_is_valid` permissive for existing
+historical `aidash.capability_unload@1.0.0` tool rows so Cell moves, shared
+refreshes, and backup restores copy them without CHECK violations, while API
+registration and Run execution refuse `capability_unload`. It uses raw SQL
+because PostgreSQL validation function bodies and ordinality-preserving JSONB
+array rewrites have no typed Reinhardt operations. Deploy upgraded binaries
+across all workers before admitting new post-0138 `deferred@1` Runs (pre-0138
+binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
+`BindingSnapshot::validate()`). Reversal is an offline/quiesced operation: stop
+all writers and admissions before reversing, and never restart pre-0138 binaries
+during post-0138 writes, because table scans alone do not fence concurrent
+admissions. Reversal guards against any post-0138 `deferred@1` Agent
+normalizations or `1.1.0` exposure pins (omitting `aidash.capability_unload`)
+in `public.registry`, `public.registry_requests`, `public.agent_drafts`,
+`public.generation_requests`, `public.generation_policies`, and
+`public.generation_policy_history`, as well as post-0138 `deferred@1` Runs in
+`public.task_executions` (or pre-0150 `public.runs`), with SQLSTATE `55000`,
+and restores the previous Agent validator cleanly before any post-0138
+admissions exist.
+
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight
