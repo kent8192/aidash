@@ -68,15 +68,21 @@ pub(super) fn is_work_return(run: &Run, tool: &dyn ExecutionTool) -> bool {
 	identify_tool(run, &tool.contract()) == Some(IsolatedTool::WorkReturn)
 }
 
+/// Narrow `tool`'s specification to what the model is offered while
+/// `independent_pages` is non-empty, or `None` when `tool` is not offered.
+pub(super) fn offered_specification(run: &Run, tool: &dyn ExecutionTool) -> Option<ToolSpec> {
+	let pages = &run.context.independent_pages;
+	match identify_tool(run, &tool.contract())? {
+		IsolatedTool::FileRead => Some(narrow_file_read_spec(tool.specification(), pages)),
+		IsolatedTool::WorkReturn => Some(narrow_work_return_spec(tool.specification(), pages)),
+	}
+}
+
 /// Filter and narrow tool specifications offered to the model while `independent_pages` is non-empty.
 pub(super) fn offered_specifications(run: &Run, tools: &Tools) -> Vec<ToolSpec> {
-	let pages = &run.context.independent_pages;
 	tools
 		.values()
-		.filter_map(|tool| match identify_tool(run, &tool.contract())? {
-			IsolatedTool::FileRead => Some(narrow_file_read_spec(tool.specification(), pages)),
-			IsolatedTool::WorkReturn => Some(narrow_work_return_spec(tool.specification(), pages)),
-		})
+		.filter_map(|tool| offered_specification(run, tool.as_ref()))
 		.collect()
 }
 
@@ -143,6 +149,7 @@ fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(MediaSourceRef, u32)]) 
 				}),
 			);
 		}
+		params.remove("not");
 		params.insert("required".into(), json!(["content", "independent_reading"]));
 		params
 			.entry("additionalProperties")
@@ -1765,5 +1772,62 @@ mod tests {
 		);
 		assert_eq!(requests[1].instructions, requests[2].instructions);
 		assert_eq!(requests[1].tools, requests[2].tools);
+	}
+
+	#[test]
+	fn validate_call_arguments_accepts_independent_reading_when_work_return_is_narrowed() {
+		// Production `ProviderTool::specification()` narrows `work_return` via
+		// `narrow_team_specification`, stripping `independent_reading` while keeping
+		// `additionalProperties: false`. During isolated independent reading,
+		// `validate_call_arguments` must validate against the offered isolated spec
+		// so valid independent-reading commits pass while normal turns still reject them.
+		let narrowed_spec = aidash_application::tools::narrow_team_specification(
+			aidash_application::tools::builtins()["work_return"].specification(),
+			Some(aidash_domain::topology::team::TeamToolShape::default()),
+		);
+		assert!(
+			narrowed_spec.parameters["properties"]
+				.get("independent_reading")
+				.is_none()
+		);
+		let narrowed_work_return = ScriptedTool::builtin("work_return", narrowed_spec.parameters);
+		let call = ToolCall {
+			id: "call-ir-1".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 2 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 2
+				}
+			}),
+		};
+
+		let isolated = isolated_run(RunState::Thinking(ThinkingState::default()));
+		assert!(isolated.context.is_independent_reading());
+		validate_call_arguments(&isolated, &call, narrowed_work_return.as_ref())
+			.expect("isolated independent reading call must match offered isolated spec");
+
+		// A page outside the assigned independent_pages is still rejected by the offered schema.
+		let wrong_page = ToolCall {
+			id: "call-ir-2".into(),
+			name: "work_return".into(),
+			arguments: json!({
+				"content": "Page 99 independent reading.",
+				"independent_reading": {
+					"source": {"kind": "drive", "node": "able-oak-abcd1234", "path": "docs/scan.pdf"},
+					"page": 99
+				}
+			}),
+		};
+		assert!(
+			validate_call_arguments(&isolated, &wrong_page, narrowed_work_return.as_ref()).is_err()
+		);
+
+		// Outside isolated independent reading, the narrowed spec still rejects `independent_reading`.
+		let mut normal = isolated;
+		normal.context.independent_pages.clear();
+		assert!(!normal.context.is_independent_reading());
+		assert!(validate_call_arguments(&normal, &call, narrowed_work_return.as_ref()).is_err());
 	}
 }

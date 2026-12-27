@@ -30,8 +30,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 fn model_definition(description: &Description) -> Result<&Definition> {
-	let agent: aidash_domain::registry::AgentConfig =
-		serde_json::from_value(description.inspection.agent.config.clone())?;
+	let agent = aidash_domain::registry::AgentConfig::from_stored(
+		description.inspection.agent.config.clone(),
+	)?;
 	let model = agent
 		.model
 		.as_ref()

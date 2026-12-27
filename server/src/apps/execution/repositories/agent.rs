@@ -1922,7 +1922,8 @@ impl ExecutionEnvironment for Environment<'_> {
 			.iter()
 			.find(|d| d.identity == snapshot.agent)
 		{
-			let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+			let config: AgentBindings =
+				AgentBindings::from_stored(agent.definition.config.clone())?;
 			if config.excludes_document_lookup(&snapshot.agent) {
 				return Ok(None);
 			}
@@ -2972,7 +2973,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(&mut tools)
 			.await?
 		{
-			for name in &coordination {
+			for name in &coordination.tools {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {
@@ -3003,7 +3004,10 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 						)));
 					}
 				}
-				tools.insert((*name).to_owned(), providers.coordination_tool(run, name)?);
+				tools.insert(
+					(*name).to_owned(),
+					providers.coordination_tool(run, name, coordination.tool_shape)?,
+				);
 			}
 		}
 		if run.agent_id == aidash_domain::tool::conductor::ID {
@@ -3021,29 +3025,16 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 		}
 		// A Node executor acts as a recipient only for results in its own
 		// authenticated admission. The Home checks the Task and route on use.
-		if !run.is_local(self.federation.store.deployment.as_str()) {
-			use aidash_application::ports::authorization::peer::PeerAdmissionRecords;
-			if let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-				.record(run.id)
-				.await?
-			{
-				let desc: aidash_domain::federation::execution::Description =
-					serde_json::from_value(record.description.clone())?;
-				if record.matches_run(&run.metadata(), &desc)
-					&& desc
-						.node_handoff
-						.is_some_and(|route| !route.delivery_refs.is_empty())
-				{
-					for name in ["queue_delivery_read", "queue_delivery_decide"] {
-						if tools.contains_key(name) {
-							return Err(aidash_application::Error::Conflict(format!(
-								"Delivery tool alias is already bound: {name}"
-							)));
-						}
-						tools.insert(name.to_owned(), providers.coordination_tool(run, name)?);
-					}
-				}
+		for name in providers.remote_delivery_tools(run).await? {
+			if tools.contains_key(*name) {
+				return Err(aidash_application::Error::Conflict(format!(
+					"Delivery tool alias is already bound: {name}"
+				)));
 			}
+			tools.insert(
+				(*name).to_owned(),
+				providers.coordination_tool(run, name, None)?,
+			);
 		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority

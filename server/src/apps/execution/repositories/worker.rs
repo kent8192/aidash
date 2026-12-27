@@ -714,6 +714,13 @@ impl FailureScope for Failure {
 		.await?
 		.is_some())
 	}
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+		self.federation
+			.store
+			.finish_cancelled_declaration(&self.federation, &claimed(), &self.record, self.token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn admit(&mut self) -> Result<()> {
 		self.guard = Some(DeliveryGuard::begin(&self.federation, &self.record.metadata).await?);
 		Ok(())

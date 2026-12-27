@@ -1466,6 +1466,9 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	async fn remote_grant(&mut self) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+		panic!("an active Run is not a cancelled declaration")
+	}
 	async fn admit(&mut self) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())

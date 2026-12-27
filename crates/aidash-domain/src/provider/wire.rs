@@ -1545,29 +1545,34 @@ mod tests {
 	}
 
 	/// An Exposure Entry becomes an `additional_tools` item, which carries no
-	/// marker; its notices can, and otherwise the text before it does.
+	/// marker; its Skill body text can, and otherwise the text before it does.
 	#[rstest::rstest]
-	#[case::notices(true)]
+	#[case::skills(true)]
 	#[case::tools_only(false)]
-	fn an_exposure_entry_never_drops_the_responses_breakpoint(#[case] notices: bool) {
+	fn an_exposure_entry_never_drops_the_responses_breakpoint(#[case] skills: bool) {
 		let mut request = tool_steps(1);
 		request.in_history_exposure = true;
 		let entry = crate::exposure::ExposureEntry {
 			generation: 0,
 			tools: request.tools.clone(),
-			skills: vec![],
-			withdrawn: if notices { vec!["old".into()] } else { vec![] },
-			available_again: vec![],
+			skills: if skills {
+				vec![crate::exposure::EntrySkill {
+					alias: "guide".into(),
+					text: "Skill guide body.".into(),
+				}]
+			} else {
+				vec![]
+			},
 		};
 		let ModelContext::Native(native) = &mut request.context else {
 			unreachable!()
 		};
 		native.history.push(NativeMessage::Exposure { entry });
 		let sent = openrouter_body(&request, false);
-		// instructions, head tools, task, call, result, added tools, [notices], volatile
+		// instructions, head tools, task, call, result, added tools, [skills], volatile
 		assert_eq!(
 			marked_items(&sent),
-			(vec![0, if notices { 6 } else { 4 }], 2)
+			(vec![0, if skills { 6 } else { 4 }], 2)
 		);
 		let accounted = responses::encoded_openrouter_input_body(&request).unwrap();
 		assert_eq!(

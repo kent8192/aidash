@@ -11,6 +11,11 @@ use uuid::Uuid;
 pub trait DefinitionScope: Send {
 	fn tenant(&self) -> &str;
 	async fn raw(&mut self, reference: &EntityRef) -> Result<Entry>;
+	/// Original native Registry definition saved by migration 0138. A scope
+	/// without retained history can only accept an exact current digest.
+	async fn native_before_0138(&mut self, _reference: &EntityRef) -> Result<Option<Entry>> {
+		Ok(None)
+	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>>;
 	async fn revision(&mut self, id: &str, revision: i64) -> Result<Revision>;
 	async fn require_installation_read(

@@ -1623,9 +1623,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		"target":{"registry_deployment":f.config.deployment,"id":"author-guide","version":"1.0.0"},
 		"narrow":{}
 	}]);
-	author.config["exposure"] = json!({
-		"version":"deferred@1","metadata_bytes":12288,"schema_bytes":12288,"skill_bytes":12288
-	});
+	author.config["exposure"] = json!({"version":"deferred@1"});
 	let skill = |id: &str, name: &str| {
 		json!({
 			"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},
@@ -2256,7 +2254,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	)
 	.await;
 	assert_eq!(status, 200, "{accepted}");
-	if with_input || host_return {
+	// Reading and deciding a delivery call back into the Home as the mapped subject.
+	if with_input || host_return || via_queue {
 		let credentials = common::issued_credential(&a.store, "acme", "alice").await;
 		let (status, mapping) = common::set_peer_mapping(
 			&a,
@@ -2366,7 +2365,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 	};
 	let child = received.task_id;
-	if via_queue {
+	let via_queue_delivery = if via_queue {
 		let source_task = a.store.task(&TEST_FIXTURE, child).await.unwrap();
 		assert!(
 			source_task
@@ -2399,7 +2398,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.is_some_and(|wave| !wave.is_empty()),
 			"{queue}"
 		);
-	}
+		Some(delivery)
+	} else {
+		None
+	};
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
 		runs.iter()
@@ -2643,6 +2645,19 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		assert_eq!(replaced["revision"], 3, "{replaced}");
 		return;
 	}
+	if let Some(delivery) = via_queue_delivery {
+		receiver_responses.lock().unwrap().extend([
+			call(
+				"capability_describe",
+				json!({"alias":"queue_delivery_read"}),
+			),
+			call("queue_delivery_read", json!({"delivery_ref":delivery})),
+			call(
+				"queue_delivery_decide",
+				json!({"delivery_ref":delivery,"expected_version":0,"decision":"accept"}),
+			),
+		]);
+	}
 	receiver_responses.lock().unwrap().extend([
 		call("topology_check", json!({"document":doc(&an).to_string()})),
 		call(
@@ -2654,7 +2669,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		federation: b.clone(),
 	};
 	let mut asked = false;
-	for _ in 0..30 {
+	for _ in 0..50 {
 		let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
 		// The run is created waiting for its admission; only a wait after the
 		// receiving Conductor has taken a model step is the question wait.
@@ -2724,6 +2739,63 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.to_string()
 				.contains("task.goal")
 		);
+		let first_tools: std::collections::BTreeMap<&str, &Value> = first["tools"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|tool| {
+				tool["function"]["name"]
+					.as_str()
+					.map(|name| (name, &tool["function"]))
+			})
+			.collect();
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_read"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		assert_eq!(
+			first_tools.contains_key("queue_delivery_decide"),
+			via_queue,
+			"remote Conductor delivery tool exposure parity: {first_tools:?}"
+		);
+		if via_queue {
+			let run_after = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let durable = serde_json::to_value(&run_after.context).unwrap();
+			let history = durable["history"].as_array().unwrap();
+			let receipt_for = |tool_name: &str| {
+				history
+					.iter()
+					.map(|entry| entry.get("event").unwrap_or(entry))
+					.find(|event| event["kind"] == "tool" && event["call"]["name"] == tool_name)
+					.map(|event| common::tool_receipt(&event["result"]))
+					.unwrap_or_else(|| panic!("missing receipt for {tool_name}: {history:?}"))
+			};
+			// The peer executor pins Legacy exposure. Discovery is deferred-only,
+			// so the receiver answers the probe like any missing tool (ADR 0139).
+			assert_eq!(run_after.agent_version, conductor::TOPOLOGY_VERSION);
+			assert!(!first_tools.contains_key("capability_describe"));
+			let described = receipt_for("capability_describe");
+			assert_eq!(described["status"], "rejected", "{described}");
+			assert_eq!(described["error"]["code"], "tool_unavailable");
+			assert_eq!(described["error"]["may_have_run"], false);
+
+			let builtins = aidash_application::tools::builtins();
+			for name in ["queue_delivery_read", "queue_delivery_decide"] {
+				let expected = aidash_application::tools::narrow_team_specification(
+					builtins[name].specification(),
+					None,
+				);
+				assert_eq!(
+					first_tools[name]["parameters"], expected.parameters,
+					"{name}"
+				);
+			}
+			let read = receipt_for("queue_delivery_read");
+			assert!(read.get("error").is_none(), "{read}");
+			let decided = receipt_for("queue_delivery_decide");
+			assert!(decided.get("error").is_none(), "{decided}");
+		}
 	}
 	let inputs = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();
 	let question = inputs

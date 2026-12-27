@@ -77,9 +77,10 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	let draft = &pinned["aidash.playbook_draft@1.0.0"];
 	for (reference, digest) in [
 		// The base introduced written Threads at 0.1.6 before Playbooks.
+		// ADR 0272 retired deferred exposure budget fields from all deferred Conductors.
 		(
 			"aidash.conductor@0.1.6",
-			"a45905bc067bbfe993aed5605903f26dc3158b48c3de4591792015f7f572c4c6",
+			"0d402fa6ebe90904f808cf956c48794a545b8e23db45fd4c245c213cdb85e005",
 		),
 		(
 			"aidash.conducting-guide@0.1.6",
@@ -87,7 +88,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		),
 		(
 			"aidash.conductor@0.1.7",
-			"ae9d40490656e7f7aeed7bb768577b14c600b5808f08354f458ef6d6b63069fe",
+			"718d44b3e8f1c96d0c1c5753c578f889fada454392d6fa7f3bd4538cade94a20",
 		),
 		(
 			"aidash.conducting-guide@0.1.7",
@@ -180,8 +181,9 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 }
 
 /// Tools of the develop seed that the build no longer declares.
-const RETIRED_TOOLS: [&str; 4] = [
+const RETIRED_TOOLS: [&str; 5] = [
 	"aidash.artifact_publish",
+	"aidash.capability_unload",
 	"aidash.memory_mutate",
 	"aidash.memory_recall",
 	"aidash.memory_reflect",
@@ -195,6 +197,7 @@ fn compare_develop_builtin_declarations() {
 		.unwrap()
 		.into_iter()
 		.chain(legacy_workspace_entries(&validation, NODE).unwrap())
+		.chain(legacy_exposure_entries(&validation, NODE).unwrap())
 		.chain(legacy_goal_entries(&validation, NODE).unwrap())
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
@@ -266,6 +269,8 @@ fn compare_develop_builtin_declarations() {
 			"aidash.agent_discover",
 			"aidash.workspace_message",
 			"aidash.attachment_copy",
+			"aidash.capability_describe",
+			"aidash.capability_load",
 			"aidash.task_assign",
 			"aidash.subnode_task"
 		]
@@ -1017,7 +1022,7 @@ async fn the_seeded_conductor_fits_its_eager_schemas_in_a_128k_model() {
 #[tokio::test]
 async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_default() {
 	use crate::registry::bindings::{catalog::LookupCatalog, resolve};
-	use aidash_domain::exposure::{self, DeferredBudgets, ExposureState};
+	use aidash_domain::exposure::{self, ExposureState};
 	use aidash_domain::registry::bindings::QualifiedRef;
 
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -1055,7 +1060,6 @@ async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_defa
 		.unwrap();
 	assert!(!authoring.eager);
 	let loaded = exposure::load(
-		&DeferredBudgets::default(),
 		&catalog,
 		&ExposureState::default(),
 		&authoring.alias,

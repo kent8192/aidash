@@ -47,10 +47,17 @@ pub fn describes_builtin_memory(provider: &crate::semantic::remote::Provider) ->
 
 /// What a Run compares with the digest it pinned. The Node serves the built-in
 /// Memory of the running release under the version earlier releases used, so an
-/// earlier Run compares its own canonical bytes instead (ADR 0202). Any other
-/// saved definition, an altered built-in one included, is held to `current`.
+/// earlier Run compares its own canonical bytes instead (ADR 0202). Likewise,
+/// when migration 0138 strips retired deferred budget keys and
+/// `aidash.capability_unload` from an existing Agent row, active/waiting Runs
+/// pinning the pre-0138 bytes keep matching iff `current` equals the exact
+/// 0138 rewrite of `saved` (ADR 0272). Any other saved definition, an altered
+/// built-in or Agent included, is held to `current`.
 pub fn as_pinned(current: Entry, saved: &Entry) -> Entry {
-	if current != *saved && is_builtin_memory(&current) && is_builtin_memory(saved) {
+	if current != *saved
+		&& ((is_builtin_memory(&current) && is_builtin_memory(saved))
+			|| super::is_migrated_0138_agent(&current, saved))
+	{
 		saved.clone()
 	} else {
 		current
