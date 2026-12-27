@@ -67,13 +67,32 @@ Mapping stops it.
 
 ## The Duty's Thread
 
-Every Task of a Duty works in the Duty's own Thread (#1008, ADR 0140).
-Registering the Duty opens that Thread, in the Node and Scratch Space of the
-Thread it was registered from and created by its Requester, with the title
-and mission as its first message; the Duty records both Threads
-(`thread_id`, `origin_thread_id`), so the Agent tools of the Thread it came
-from still list and change it. The Requester talks to the Duty there, and its
-Tasks report there. Deleting the Thread stops the Duty.
+Registering a Duty opens a **registration Thread** on the same Node as the
+originating Thread, in the Node's default Scratch Space. Its first message
+contains the title and mission. The Duty's `thread_id` identifies this Thread
+for access and history. Its `origin_thread_id` records the Thread from which
+the Requester set it up, where Agent tools can still list and change it.
+
+Each invocation opens a **new Card** with its own conducted Thread and Root
+Task ([ADR 0173](../adr/0173-a-thread-is-one-request-with-one-root-task-a-life-and-a-card.md),
+[ADR 0176](../adr/0176-saved-topologies-replace-the-agent-target-and-the-cluster.md)).
+The registration Thread can have an empty Task list while work is running.
+
+### Finding the Task and its Agent
+
+1. For an event, find its row in `GET /api/duties/{id}/events`. A `started`
+   row gives the new Root Task's `task_id`. A `delivered` row points to
+   existing work. For a scheduled start, use the tick's `task_id` in
+   `GET /api/duties/{id}`. **Run now** (`POST /api/duties/{id}/run-now`)
+   returns both the Root Task's `task_id` and the Card's `thread_id` directly.
+2. Call `GET /api/tasks/{task_id}/executions`. Each visible Run in `items`
+   gives the Task's `thread_id`. Follow `next_cursor` with `?cursor=…` while
+   present, even on a short page. For a Root Task, open
+   `GET /api/threads/{thread_id}` and match its ID in `tasks`.
+3. For a single-Agent Duty, the Root Run is the Conductor. While it waits
+   for the team, follow the member Task IDs in `recovery.team_tasks` when
+   present. The same executions endpoint gives each member's Run and
+   Thread. The Agent returns its answer to the Conductor with `work_return`.
 
 ## Other Duty Triggers
 
@@ -167,9 +186,9 @@ before decision:
 An event is input, never a requester (ADR 0142), whoever sends it: another
 Tenant's event cannot command the Agent, change the Requester or grant
 authority. It goes to the Task that booked it, if one did; otherwise to the
-Duty's Router, if it has one (below). Without a Router it starts a new Task in
-the Duty's Thread whose description is the mission followed by the event inside
-`<event trust="data">`, marked as data that never directs the Agent.
+Duty's Router, if it has one (below). When an event starts work directly, the
+new Card's Root Task carries the mission, the event inside
+`<event trust="data">` and the procedure. The event never directs the Agent.
 `GET /api/duties/{id}` reports `waiting_count` and `oldest_waiting_at`, and
 `GET /api/duties/{id}/events` (with optional `before_seq` cursor pagination)
 lists `pending`, `superseded`, `filtered`, `started`, `delivered`, `skipped`,
@@ -200,11 +219,11 @@ needs no approval of its own (ADR 0142): it runs only when `code_interpreter`
 to the Duty's Agent; otherwise its Task fails with that reason and the event
 records it.
 
-A script runs as a Task of the Duty's Agent for its Requester, in the Duty's
-Thread and its Execution Pod, so Egress, External services, cancel and purge
-apply as for any Run, but no model is asked: the harness writes the script and
-its stdin into the Scratch Space and runs it through the bound tool, and the
-script's stdout is the Task's result. Script Tasks are not ticks: they never
+A script invocation opens its own Card. The Entry Point Task runs the script
+for the Requester in an Execution Pod. Egress, External services, cancel and
+purge apply as for any Run. The harness writes the script and its stdin into
+the Scratch Space and runs it through the bound tool without calling a model.
+The script's stdout is the Task's result. Script Tasks are not ticks: they never
 count as an overlap, toward `pause_after_failures` or for `duty_completed`
 triggers.
 
@@ -214,10 +233,10 @@ triggers.
   and prints one JSON object:
   - `{"action":"drop"}`: the event is `dropped`;
   - `{"action":"act"}`: the script did the work itself, `acted`;
-  - `{"action":"task","title":"…","description":"…"}`: a model Task starts in
-    the Duty's Thread, as an event's Task does. It keeps the Duty's own title:
-    the Router's title and description reach the Agent only inside the
-    event's data, since a Router often copies event text into them;
+  - `{"action":"task","title":"…","description":"…"}`: a new Card opens for
+    the model Task. Its Root Task keeps the Duty's own title. The Router's
+    title and description reach the Agent only inside the event data because
+    a Router often copies event text into them.
   - `{"action":"deliver","task_id":"…","input":"…"}`: the event goes to that
     open Task of the Duty as a booked event does, with the Router's `input`
     beside its payload, and wakes its Run.
@@ -270,7 +289,7 @@ published and when it is installed, whichever Tenant published it.
 `POST /api/marketplace/packages/{key}/duty` with the reviewed `digest`, the
 `thread_id` and an `idempotency_key`, sets up a Duty whose Requester is the
 person who installs it, as for any Duty they set up from that Thread: the Duty
-opens its own Thread beside it, in the same Node and Scratch Space. It needs
+opens a registration Thread in that Node's default Scratch Space. It needs
 `marketplace.read` and `marketplace.install` on the package and
 `thread.read`, `duty.create` and `task.create` on the Thread. The
 person picks the Agent (`agent`); without one, the suggested Agent staffs it,
@@ -322,9 +341,10 @@ scheduled time starts at most one Task.
 
 After `pause_after_failures` failed Tasks in a row the Duty pauses itself. It
 stops when its Requester leaves the Tenant or loses access, when its Agent
-version can no longer be started, when its Thread is deleted and when the
-Tenant is deleted (a restore leaves it stopped). Deleting the Thread
-deletes its Duties. The bell shows a **Duty stopped** notice to the Requester,
+version can no longer be started, when its registration Thread is deleted
+and when the Tenant is deleted (a restore leaves it stopped). After deletion
+of the registration Thread, the Requester's next edit or resume opens a new
+one. The bell shows a **Duty stopped** notice to the Requester,
 and to holders of `duty.administer` for a Duty waiting for a successor. A
 Duty's Task completion appears in the bell without a toast; a failure also
 toasts.
@@ -343,7 +363,7 @@ definition removes its tools with `remove_default`. `duty_create`,
 Budget targets, since Agents never remove a Budget) are Tool call approvals of
 the person at the root of the Run's chain, decided by their Approval Mode and
 Approval Rules; `duty_list` needs none. A Duty an Agent sets up acts as that
-person and belongs to the Run's Thread. A Run a Duty started may set up
+person and records the Run's Thread as its origin. A Run a Duty started may set up
 Duties too (#1012): only the root person's authority and Budget bound what a
 chain creates. A Run that arrived through Federation and a Run whose chain
 starts at no person cannot set up or change Duties. A retried tool call

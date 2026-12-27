@@ -933,9 +933,15 @@ impl EgressScopes for CallerTask {
 							posted |= sent
 								.post(&self.store, tx, &record.scope, record.run_id)
 								.await?;
-							posted |= received
-								.post(&self.store, tx, &record.scope, record.run_id)
-								.await?;
+							// If both totals were reported, sent already checked this
+							// Run and scope. A closing connection ignores the stop flag.
+							if sent.cumulative > sent.previous
+								|| received.cumulative > received.previous
+							{
+								posted |= received
+									.post(&self.store, tx, &record.scope, record.run_id)
+									.await?;
+							}
 						}
 
 						let row = ScopeConnection::build()

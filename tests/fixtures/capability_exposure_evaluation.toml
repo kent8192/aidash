@@ -205,6 +205,3 @@ task = "Convert 1250.50 EUR to JPY."
 expected_tool = "currency_convert"
 tools = "all"
 eager = ["currency_convert"]
-
-[cases.deferred]
-schema_bytes = 32768

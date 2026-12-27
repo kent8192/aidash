@@ -118,18 +118,7 @@ async fn run_scoped<T: Send + 'static>(
 	+ Send
 	+ 'static,
 ) -> Result<T> {
-	let pool = pool.clone();
-	let scope = TenancyScope::tenant(tenant)?;
-	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-		Box::pin(async move {
-			pool.scoped_boxed(outside, &scope, move |tx, _within| work(tx))
-				.await
-		})
-	})
-	.await
-	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-	output.apply_refusal_note();
-	output.value.map_err(Into::into)
+	super::run_scoped(pool, TenancyScope::tenant(tenant)?, work).await
 }
 impl NativeRepository {
 	async fn upsert_fenced_with(

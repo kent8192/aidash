@@ -15,7 +15,7 @@ use aidash_domain::provenance::{
 	self, Content, ContentKind, Journal, Policy, Recheck, Step, Verdict,
 };
 use aidash_domain::semantic::Failure;
-use aidash_domain::{HumanRequest, Task, policy::Resource, registry::EntityRef};
+use aidash_domain::{HumanRequest, policy::Resource, registry::EntityRef};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -51,12 +51,6 @@ async fn registry_read_block(
 		}
 	}
 	Ok(None)
-}
-pub async fn registry_reads_visible(
-	scope: &mut dyn ReadProvenanceScope,
-	run: Uuid,
-) -> Result<bool> {
-	Ok(registry_read_block(scope, run).await?.is_none())
 }
 pub async fn run_reads_visible(scope: &mut dyn ReadProvenanceScope, run: Uuid) -> Result<bool> {
 	Ok(run_reads_block(scope, run).await?.is_none())
@@ -350,66 +344,7 @@ where
 		let sources = scope.sources(run).await?;
 		scope.prepare_sources(&sources).await?;
 		let producers_map = load_producers(&sources).await?;
-		let mut reads = Vec::with_capacity(sources.len());
-		for (thread, kind, id) in sources {
-			let Some(content_kind) = ContentKind::parse(&kind) else {
-				return Ok(Journal {
-					run,
-					gates: Policy::Revoked {
-						check: kind,
-						subject: id.to_string(),
-					},
-					reads: Vec::new(),
-					ledger,
-				});
-			};
-			let content = Content::new(content_kind, id);
-			if ledger.outputs.contains(&content) {
-				reads.push(provenance::Read {
-					content,
-					policy: Policy::Allowed,
-					producers: Vec::new(),
-				});
-				continue;
-			}
-			if !ledger.inputs.contains_key(&content) {
-				reads.push(provenance::Read {
-					content,
-					policy: Policy::Allowed,
-					producers: Vec::new(),
-				});
-				break;
-			}
-			let policy = evaluate_read_policy(scope, thread, &kind, id).await?;
-			let revoked = matches!(policy, Policy::Revoked { .. });
-			let mut producers =
-				if !revoked && ledger.inputs.get(&content) == Some(&provenance::Walk::Producer) {
-					producers_map.get(&(kind, id)).cloned().unwrap_or_default()
-				} else {
-					Vec::new()
-				};
-			if !revoked
-				&& content_kind == ContentKind::Run
-				&& ledger.inputs.get(&content) == Some(&provenance::Walk::Producer)
-				&& !producers.contains(&id)
-			{
-				producers.push(id);
-			}
-			reads.push(provenance::Read {
-				content,
-				policy,
-				producers,
-			});
-			if revoked {
-				break;
-			}
-		}
-		Ok(Journal {
-			run,
-			gates,
-			reads,
-			ledger,
-		})
+		assemble_journal(scope, run, gates, ledger, sources, &producers_map).await
 	}
 	.await;
 	scope.leave_run(outer);
@@ -417,6 +352,75 @@ where
 		scope.close_run_reads();
 	}
 	result
+}
+
+/// Classify prepared reads in recorded order. Callers own the scope and its
+/// transaction, including any page-level caches of ledgers and producers.
+pub async fn assemble_journal(
+	scope: &mut dyn ReadProvenanceScope,
+	run: Uuid,
+	gates: Policy,
+	ledger: provenance::Ledger,
+	sources: Vec<RecordedRead>,
+	producers_map: &std::collections::BTreeMap<(String, Uuid), Vec<Uuid>>,
+) -> Result<Journal> {
+	let mut reads = Vec::with_capacity(sources.len());
+	for (thread, kind, id) in sources {
+		let Some(content_kind) = ContentKind::parse(&kind) else {
+			return Ok(Journal {
+				run,
+				gates: Policy::Revoked {
+					check: kind,
+					subject: id.to_string(),
+				},
+				reads: Vec::new(),
+				ledger,
+			});
+		};
+		let content = Content::new(content_kind, id);
+		if ledger.outputs.contains(&content) {
+			reads.push(provenance::Read {
+				content,
+				policy: Policy::Allowed,
+				producers: Vec::new(),
+			});
+			continue;
+		}
+		if !ledger.inputs.contains_key(&content) {
+			reads.push(provenance::Read {
+				content,
+				policy: Policy::Allowed,
+				producers: Vec::new(),
+			});
+			break;
+		}
+		let policy = evaluate_read_policy(scope, thread, &kind, id).await?;
+		let revoked = matches!(policy, Policy::Revoked { .. });
+		let walk_producer =
+			!revoked && ledger.inputs.get(&content) == Some(&provenance::Walk::Producer);
+		let mut producers: Vec<Uuid> = if walk_producer {
+			producers_map.get(&(kind, id)).cloned().unwrap_or_default()
+		} else {
+			Vec::new()
+		};
+		if walk_producer && content_kind == ContentKind::Run && !producers.contains(&id) {
+			producers.push(id);
+		}
+		reads.push(provenance::Read {
+			content,
+			policy,
+			producers,
+		});
+		if revoked {
+			break;
+		}
+	}
+	Ok(Journal {
+		run,
+		gates,
+		reads,
+		ledger,
+	})
 }
 
 /// Classify the same dependency graph for memory execution recovery.
@@ -461,15 +465,6 @@ pub async fn run_reads_invalidity_with_pending(
 		}
 	}
 	Ok(first_invalidated)
-}
-
-/// Check the Task's current policy while deferring local producer journals.
-pub async fn classified_task_visible(
-	scope: &mut dyn ReadProvenanceScope,
-	task: &Task,
-	pending: &mut Vec<Uuid>,
-) -> Result<bool> {
-	task_visible(&mut ClassifiedOutputs { scope, pending }, task).await
 }
 
 /// Resolve a locked semantic output source using the same policies as direct reads,

@@ -23,7 +23,7 @@ use aidash_application::{
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
 use aidash_domain::{
-	Run, RunControl, RunMetadata, Task, TaskStatus,
+	Run, RunMetadata, Task, TaskStatus,
 	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
 };
 use async_trait::async_trait;
@@ -92,11 +92,6 @@ impl WorkerLeases for Leases {
 	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
 		self.store.run_drains.worker_slot_for(slot)
 	}
-	fn worker_drain(
-		&self,
-	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.store.run_drains.worker_slot()
-	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
 		let store = self.store.clone();
 		crate::database::provider_io::try_isolated_task(async move {
@@ -116,21 +111,6 @@ impl WorkerLeases for Leases {
 			error,
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
-	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
-		// A cancellation poll beside the step: it must not swallow the step's
-		// one Stale report (ADR 0153) or count against the step task's open
-		// transactions (ADR 0224, #1967).
-		let store = self.store.clone();
-		crate::database::provider_io::try_isolated_task(async move {
-			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
-				super::super::models::Run::committed_control(tx, run).await
-			}))
-			.await
-			.map_err(Into::into)
-		})
-		.await
-		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
 }
 
@@ -256,6 +236,7 @@ async fn start_stint(
 			)
 			.await?;
 			if let Some(row) = locked {
+				// orm-query-exception: Return the new Stint ID only when ON CONFLICT inserts the row.
 				let insert = Query::insert()
 					.into_table(Alias::new("stints"))
 					.columns(
@@ -284,21 +265,17 @@ async fn start_stint(
 							.to_owned(),
 					)
 					.on_conflict(OnConflict::new().do_nothing().to_owned())
+					.returning_col("id")
 					.to_string(PostgresQueryBuilder);
-				crate::database::native::query(&insert)
-					.execute(&mut *tx)
-					.await?;
+				if let Some(id) = crate::database::native::query_scalar::<Uuid>(&insert)
+					.scalar_optional(&mut *tx)
+					.await?
+				{
+					return Ok(Some(id));
+				}
 			}
-			crate::database::native::query_scalar::<Uuid>(
-				&Query::select()
-					.column("id")
-					.from("stints")
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(Expr::col("ended_at").is_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await
+			// A concurrent opener can win the insert. Read its Stint in a fresh statement.
+			super::operations::pods::open_stint(&mut *tx, run.id).await
 		})
 		.await?;
 	let (Some(opened), Some(tenant), Some(guard)) = (opened, tenant, guard) else {
@@ -577,6 +554,16 @@ impl WorkerStep for Step {
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::Thinking
+			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
+			&& self
+				.federation
+				.store
+				.hold_unaccepted_response(outside, &self.run, token, attempt, included)
+				.await?
+		{
+			return Ok(());
+		}
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()

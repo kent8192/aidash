@@ -365,7 +365,7 @@ async fn finish_task(c: &CoreFixture, task: Uuid) {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
+async fn a_duty_opens_distinct_cards_and_stops_when_its_registration_thread_is_deleted(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	// Arrange: a Duty registered from the fixture's Thread, whose first two
@@ -1155,6 +1155,48 @@ async fn a_signed_webhook_starts_a_duty_task_with_the_event_as_data(
 	let events = events_of(&c, id).await;
 	assert_eq!(events.len(), 2);
 	let task: Uuid = serde_json::from_value(events[1]["task_id"].clone()).unwrap();
+	// Follow the started event through the same public reads as a Duty viewer.
+	let execution = async |task_id: Uuid| {
+		let (status, page) = request(
+			&c.app,
+			&c.token,
+			"GET",
+			&format!("/api/tasks/{task_id}/executions"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		let run = &page["items"][0];
+		assert_eq!(run["task_id"], json!(task_id), "{page}");
+		run.clone()
+	};
+	let root = execution(task).await;
+	let card: Uuid = serde_json::from_value(root["thread_id"].clone()).unwrap();
+	assert_ne!(card, thread);
+	assert_ne!(root["thread_id"], duty["thread_id"]);
+	let (status, snapshot) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/threads/{card}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{snapshot}");
+	assert_eq!(snapshot["conducted"], true, "{snapshot}");
+	assert!(
+		snapshot["tasks"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["id"] == json!(task)),
+		"{snapshot}"
+	);
+	let member = serde_json::from_value(root["recovery"]["team_tasks"][0].clone()).unwrap();
+	let worker = execution(member).await;
+	assert_eq!(worker["agent_id"], "research");
+	assert_ne!(worker["thread_id"], root["thread_id"]);
+	assert_ne!(worker["thread_id"], duty["thread_id"]);
 	let description: String = sqlx::query_scalar("SELECT description FROM tasks WHERE id = $1")
 		.bind(task)
 		.fetch_one(c.f.store.pool.fixture_driver())
@@ -4655,6 +4697,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: true,
 				moderator: true,
 				board: false,
+				asks: true,
 			})
 		))
 	);
@@ -4672,6 +4715,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: false,
 				moderator: false,
 				board: true,
+				asks: true,
 			})
 		))
 	);
@@ -4698,6 +4742,7 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 				exit: true,
 				moderator: false,
 				board: true,
+				asks: true,
 			})
 		))
 	);

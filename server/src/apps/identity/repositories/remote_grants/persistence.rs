@@ -642,9 +642,6 @@ impl GrantRepository for Repository {
 			.check(route, input, remaining)
 			.await
 	}
-	fn source_node_id(&self) -> &str {
-		self.runtime.config.deployment.as_str()
-	}
 	fn source_identity(&self) -> Option<ExecutionPrincipal> {
 		HomeRepository::identity(self)
 	}

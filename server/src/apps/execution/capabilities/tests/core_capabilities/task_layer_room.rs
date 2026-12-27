@@ -137,13 +137,15 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: CapabilityWorker) {
 	let stop = worker.stop.clone();
 	// The Space's own budget holds both Layers; only the cluster cannot.
+	// ADR 0210 makes storage_bytes a ceiling. Disable adaptive starts so
+	// both Tasks request the full allocation even on an expandable class.
 	space_capacity(&c, 80 << 30).await;
 	let admin = common::BrowserMapping::new(&c.f, "acme", "alice").await;
 	let (status, configured) = admin
 		.send(
 			"PUT",
 			"/api/tenants/acme/execution-settings",
-			json!({"expected_revision":0,"lease_recovery_limit":5,"task_pod":{"storage_bytes":LAYER_BYTES}}),
+			json!({"expected_revision":0,"lease_recovery_limit":5,"task_pod":{"storage_bytes":LAYER_BYTES,"adaptive_storage":false}}),
 		)
 		.await;
 	assert_eq!(status, 200, "{configured}");
@@ -157,14 +159,11 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 	// before any volume is requested (#1384 decision 9): the call answers 503
 	// with the reason at once. Without it, the call waits on a Pending volume
 	// and ends with TASK_CAPACITY_EXHAUSTED after the Deployment limit.
-	let (status, submitted) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/shell", second.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf second"}),
-	)
-	.await;
+	let path = format!("/api/executions/{}/shell", second.id);
+	let command =
+		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf second"});
+	let started = tokio::time::Instant::now();
+	let (status, submitted) = request(&c.app, &c.token, "POST", &path, command.clone()).await;
 	let retry_revision = if status == 503 {
 		let reason = submitted["error"]["message"].as_str().unwrap_or_default();
 		eprintln!("capacity refusal (CSIStorageCapacity path): {submitted}");
@@ -177,6 +176,43 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 			reason.contains("The cluster can provision at most"),
 			"CSIStorageCapacity did not decide the refusal: {submitted}"
 		);
+		assert!(
+			reason.contains(&first.task_id.to_string()[..8]) && reason.contains("30.0 GiB"),
+			"{reason}"
+		);
+
+		// A pre-placement refusal has no operation to poll. Retry the same
+		// call until the one-minute Deployment limit, while the holder lives.
+		let mut delay = 1;
+		loop {
+			tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+			let (status, reply) = request(&c.app, &c.token, "POST", &path, command.clone()).await;
+			if status == 503 {
+				assert!(
+					started.elapsed().as_secs() < 60,
+					"wait exceeded one minute: {reply}"
+				);
+				delay = (delay * 2).min(30);
+				assert_eq!(
+					reply["error"]["code"], "TASK_POD_CAPACITY_PENDING",
+					"{reply}"
+				);
+			} else {
+				assert!(
+					started.elapsed().as_secs() >= 60,
+					"wait ended too early: {reply}"
+				);
+				assert_eq!(status, 409, "{reply}");
+				assert_eq!(reply["error"]["code"], "TASK_CAPACITY_EXHAUSTED", "{reply}");
+				assert_eq!(reply["error"]["retryable"], false, "{reply}");
+				eprintln!("capacity wait end after {:?}: {reply}", started.elapsed());
+				break;
+			}
+		}
+
+		// Check the Layer itself. A missing Pod alone cannot prove that
+		// preflight kept the Task from creating a Layer.
+		super::task_layer_lifecycle_tests::verify_no_layer(&c, second.task_id).await;
 		json!(1)
 	} else {
 		assert_eq!(status, 200, "{submitted}");
@@ -213,23 +249,18 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 			exhausted.to_string().contains("TASK_CAPACITY_EXHAUSTED"),
 			"{exhausted}"
 		);
+		// An unschedulable placement drains asynchronously (ADR 0217).
+		super::task_layer_lifecycle_tests::verify_stowed(&c, second.task_id).await;
 		exhausted["revision"].clone()
 	};
-	// No volume was created for a Layer the cluster could not hold.
-	let pending = sqlx::query_scalar::<_, i64>(
-		"SELECT count(*) FROM execution_task_pods WHERE task_id = $1 AND layer_id IS NOT NULL",
-	)
-	.bind(second.task_id)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(pending, 0);
 
 	end_task(&c, &first).await;
 	super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
 	let op = shell(&c, second.id, &retry_revision, "printf second").await;
 	let fitted = operation_until(&c, second.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(fitted["output"], "second");
+	end_task(&c, &second).await;
+	super::task_layer_lifecycle_tests::verify_volume_release(&c, second.task_id).await;
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;

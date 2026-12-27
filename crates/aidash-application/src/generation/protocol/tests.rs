@@ -541,11 +541,6 @@ impl GenerationDispatchSettlement for World {
 }
 
 #[rstest]
-fn exact_inference_provider_pins_and_maximum_allowance_are_enforced(world: World) {
-	let state = world.0.lock().unwrap();
-	exact_provider(&state.description, &state.input.usage).unwrap();
-}
-#[rstest]
 #[case("node")]
 #[case("entry")]
 #[case("definition_digest")]
