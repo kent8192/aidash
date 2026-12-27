@@ -1881,8 +1881,8 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "read-guide".into(),
-			name: "skill_read".into(),
-			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":3,"max_chars":8000}),
+			name: "skill_asset_read".into(),
+			arguments: json!({"alias":aidash_domain::exposure::skill_alias("bundled-skill", &aidash_domain::exposure::CapabilityIdentity::Registry(aidash_domain::registry::bindings::QualifiedRef {registry_deployment:f.config.deployment.to_string(),id:"bundled-skill".into(),version:"1.0.0".into()})),"path":"references/guide.md","offset":3,"max_chars":8000}),
 		}],
 		..Default::default()
 	};
@@ -1933,10 +1933,10 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 			}
 			_ => None,
 		})
-		.expect("skill_read records its Tool result");
+		.expect("skill_asset_read records its Tool result");
 	assert_eq!(result["status"], "done", "{result}");
 	let result = &result["data"];
-	let text = result["text"].as_str().unwrap();
+	let text = result["content"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
 	assert_eq!(text, "界".repeat(text.chars().count()));

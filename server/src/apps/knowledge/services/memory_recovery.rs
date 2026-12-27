@@ -273,6 +273,25 @@ impl reinhardt::commands::CapabilityCommand for Command {
 							);
 						}
 					}
+					Some("backup-all") | Some("prune-remote") => {
+						// Under Object Storage ledgers (ADR 0266), there are no
+						// local-disk banks to archive or prune; verify the
+						// external revocation ledger and report zero banks
+						// (docs/memory-recovery.md).
+						let ledger = object_recovery.load_fresh().await?;
+						println!(
+							"{}",
+							serde_json::json!({
+								"action": action.unwrap_or_default(),
+								"backend": "object_storage",
+								"banks": 0,
+								"epoch": ledger.epoch,
+								"restoring": ledger.restoring,
+								"fenced_units": ledger.units.len(),
+								"protected": true,
+							})
+						);
+					}
 					_ => {
 						return Err(Error::Invalid(
 							"action requires --directory or is superseded by Object Storage conditional writes".into(),

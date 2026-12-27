@@ -281,6 +281,37 @@ impl Controller {
 		{
 			tracing::warn!(%err, path = %path.display(), "failed to remove Runner readiness marker");
 		}
+		self.patch_leader_label(ready);
+	}
+
+	fn patch_leader_label(&self, leader: bool) {
+		let (Some(pod_name), Some(namespace)) = (
+			std::env::var("AIDASH_RUNNER_POD_NAME")
+				.ok()
+				.filter(|v| !v.is_empty()),
+			std::env::var("AIDASH_RUNNER_POD_NAMESPACE")
+				.ok()
+				.filter(|v| !v.is_empty()),
+		) else {
+			return;
+		};
+		let role = if leader { "leader" } else { "standby" };
+		tokio::spawn(async move {
+			let Ok(client) = kube::Client::try_default().await else {
+				return;
+			};
+			let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+				kube::Api::namespaced(client, &namespace);
+			let patch = kube::api::Patch::Merge(serde_json::json!({
+				"metadata": { "labels": { "aidash.run/runner-role": role } }
+			}));
+			if let Err(err) = pods
+				.patch(&pod_name, &kube::api::PatchParams::default(), &patch)
+				.await
+			{
+				tracing::warn!(%err, pod = %pod_name, role, "failed to update Runner leader label");
+			}
+		});
 	}
 
 	pub async fn initialize(&self) -> anyhow::Result<()> {

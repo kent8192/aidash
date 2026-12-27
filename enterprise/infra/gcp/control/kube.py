@@ -599,7 +599,7 @@ def app_values(cluster, identity, output, release, sha, settings):
     if output.get("runner_service_account"):
         runner_annotations["iam.gke.io/gcp-service-account"] = output["runner_service_account"]
     service_account_annotations = {
-        "migration": role(output["server_service_account"])["serviceAccount"]["annotations"],
+        "migration": role(output["migration_service_account"])["serviceAccount"]["annotations"],
         "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
     }
     if output.get("preview_service_account"):
@@ -821,10 +821,12 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     runner_replicas = 2 if identity == PRODUCTION else 1
     cluster.scale(namespace, NATS, nats_replicas)
     cluster.rollout(namespace, NATS)
+    stop_egress(cluster, namespace)
+    # Apply migrations (including execution/0342_runner_journal_schema) before
+    # scaling and waiting on the database-backed Runner deployment.
+    migrate(cluster, identity, sha, demo_people, fork, output=output)
     cluster.scale(namespace, RUNNER, runner_replicas)
     cluster.rollout(namespace, RUNNER)
-    stop_egress(cluster, namespace)
-    migrate(cluster, identity, sha, demo_people, fork, output=output)
     memory_schedules(cluster, identity, False)
 
 

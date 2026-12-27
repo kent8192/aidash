@@ -436,6 +436,9 @@ fn reply_error(command: DbCommand, err: io::Error) {
 	}
 }
 
+// Note: `runner` is an independent Cargo workspace without `reinhardt` (see
+// `runner/Cargo.toml`), so these lease and journal statements use parameterized
+// `tokio_postgres` queries inside explicit `FOR UPDATE` transactions.
 async fn handle_command(
 	client: &Client,
 	config: &PostgresJournalConfig,
@@ -786,7 +789,7 @@ async fn connect_postgres(config: &PostgresJournalConfig) -> anyhow::Result<Clie
 		});
 		return Ok(client);
 	}
-	let tls = build_rustls_connector(&params)?;
+	let tls = build_rustls_connector(sslmode, &params)?;
 	let (client, connection) = pg.connect(tls).await?;
 	tokio::spawn(async move {
 		if let Err(err) = connection.await {
@@ -848,35 +851,106 @@ async fn fetch_gcp_access_token() -> anyhow::Result<String> {
 		.ok_or_else(|| anyhow::anyhow!("GCP metadata token missing access_token"))
 }
 
-fn build_rustls_connector(params: &HashMap<String, String>) -> anyhow::Result<MakeRustlsConnect> {
+fn build_rustls_connector(
+	sslmode: &str,
+	params: &HashMap<String, String>,
+) -> anyhow::Result<MakeRustlsConnect> {
 	let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-	let mut roots = RootCertStore::empty();
-	if let Some(root_cert_path) = params.get("sslrootcert") {
-		let pem = fs::read(root_cert_path)?;
-		for cert in CertificateDer::pem_slice_iter(&pem) {
-			roots.add(cert?)?;
+	let env_root = env::var("AIDASH_DATABASE_SSLROOTCERT")
+		.ok()
+		.filter(|p| !p.trim().is_empty());
+	let root_cert_path = params
+		.get("sslrootcert")
+		.map(String::as_str)
+		.or(env_root.as_deref());
+	let requires_ca = matches!(sslmode, "verify-ca" | "verify-full") || root_cert_path.is_some();
+	let config = if requires_ca {
+		let mut roots = RootCertStore::empty();
+		if let Some(root_cert_path) = root_cert_path {
+			let pem = fs::read(root_cert_path)?;
+			for cert in CertificateDer::pem_slice_iter(&pem) {
+				roots.add(cert?)?;
+			}
+		} else {
+			let native = rustls_native_certs::load_native_certs();
+			for cert in native.certs {
+				let _ = roots.add(cert);
+			}
+		}
+		let builder = ClientConfig::builder_with_provider(provider)
+			.with_safe_default_protocol_versions()?
+			.with_root_certificates(roots);
+		match (params.get("sslcert"), params.get("sslkey")) {
+			(Some(cert_path), Some(key_path)) => {
+				let certs = CertificateDer::pem_slice_iter(&fs::read(cert_path)?)
+					.collect::<Result<Vec<_>, _>>()?;
+				let key = PrivateKeyDer::from_pem_slice(&fs::read(key_path)?)?;
+				builder.with_client_auth_cert(certs, key)?
+			}
+			_ => builder.with_no_client_auth(),
 		}
 	} else {
-		let native = rustls_native_certs::load_native_certs();
-		for cert in native.certs {
-			let _ = roots.add(cert);
-		}
-	}
-	let builder = ClientConfig::builder_with_provider(provider)
-		.with_safe_default_protocol_versions()?
-		.with_root_certificates(roots);
-	let config = match (params.get("sslcert"), params.get("sslkey")) {
-		(Some(cert_path), Some(key_path)) => {
-			let certs = CertificateDer::pem_slice_iter(&fs::read(cert_path)?)
-				.collect::<Result<Vec<_>, _>>()?;
-			let key = PrivateKeyDer::from_pem_slice(&fs::read(key_path)?)?;
-			builder.with_client_auth_cert(certs, key)?
-		}
-		_ => builder.with_no_client_auth(),
+		// Match libpq/sqlx semantics for `sslmode=require` without `sslrootcert`:
+		// require TLS encryption without rejecting instance-specific Cloud SQL CAs
+		// when no CA bundle is mounted. Supply `sslrootcert` or
+		// `AIDASH_DATABASE_SSLROOTCERT` to enforce full CA/hostname verification.
+		let verifier = Arc::new(RequireTlsOnlyVerifier(
+			provider.signature_verification_algorithms,
+		));
+		ClientConfig::builder_with_provider(provider)
+			.with_safe_default_protocol_versions()?
+			.dangerous()
+			.with_custom_certificate_verifier(verifier)
+			.with_no_client_auth()
 	};
 	Ok(MakeRustlsConnect {
 		config: Arc::new(config),
 	})
+}
+
+#[derive(Debug)]
+struct RequireTlsOnlyVerifier(tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl tokio_rustls::rustls::client::danger::ServerCertVerifier for RequireTlsOnlyVerifier {
+	fn verify_server_cert(
+		&self,
+		_end_entity: &CertificateDer<'_>,
+		_intermediates: &[CertificateDer<'_>],
+		_server_name: &ServerName<'_>,
+		_ocsp_response: &[u8],
+		_now: tokio_rustls::rustls::pki_types::UnixTime,
+	) -> Result<tokio_rustls::rustls::client::danger::ServerCertVerified, tokio_rustls::rustls::Error>
+	{
+		Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+	}
+
+	fn verify_tls12_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &tokio_rustls::rustls::DigitallySignedStruct,
+	) -> Result<
+		tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+		tokio_rustls::rustls::Error,
+	> {
+		tokio_rustls::rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
+	}
+
+	fn verify_tls13_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &tokio_rustls::rustls::DigitallySignedStruct,
+	) -> Result<
+		tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+		tokio_rustls::rustls::Error,
+	> {
+		tokio_rustls::rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0)
+	}
+
+	fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+		self.0.supported_schemes()
+	}
 }
 
 #[derive(Clone)]

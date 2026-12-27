@@ -342,8 +342,40 @@ async fn put_raw_blob(
 			Box::pin(std::io::Cursor::new(bytes)),
 		)
 		.await?;
+	// Register the object in `core_blobs` so `reclamation::unreferenced_blobs_query`
+	// can track and garbage-collect abandoned ACP manifests, inputs, outputs, and
+	// superseded profile/session bundles (ADR 0269).
+	let digest_str = digest.to_string();
+	let scope = TenancyScope::tenant(tenant)?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			use reinhardt::query::{
+				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			// orm-query-exception: ON CONFLICT DO NOTHING registers shared content-addressed blobs idempotently across replicas.
+			let sql = Query::insert()
+				.into_table(Alias::new("core_blobs"))
+				.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
+				.values_expr(vec![
+					Expr::value(tenant).into(),
+					Expr::value(digest_str.as_str()).into(),
+					Expr::value(size as i64).into(),
+					Expr::value(StorageGeneration::UNFENCED.get()).into(),
+				])
+				.map_err(Error::Invalid)?
+				.on_conflict(
+					OnConflict::columns([Alias::new("tenant"), Alias::new("digest")])
+						.do_nothing()
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql).execute(&mut **tx).await?;
+			Ok(())
+		})
+		.await?;
 	Ok(StoredBlobEntry {
-		digest: digest.to_string(),
+		digest: digest_str,
 		size,
 	})
 }

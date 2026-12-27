@@ -33,12 +33,12 @@ def configuration(cell, deployment, namespace, directory):
                 f"$JS.ACK.{stream}.{consumer}.>"]
 
     events_access = [event, *create(events, "execution", event), *pull(events, "execution")]
-    publish = [subject, f"{api}.STREAM.INFO.{activation}"]
+    activation_manage = create(activation, "workers-v1", subject) + [f"{api}.STREAM.UPDATE.{activation}"]
+    publish = [subject, f"{api}.STREAM.INFO.{activation}", *activation_manage]
     permissions = {
         "server.workload.aidash.internal": (events_access + publish, [event]),
         f"worker.{cell}.workload.aidash.internal": (events_access + publish + pull(activation, "workers-v1"), []),
-        "migration.workload.aidash.internal": (create(activation, "workers-v1", subject) +
-                                              [f"{api}.STREAM.UPDATE.{activation}"], []),
+        "migration.workload.aidash.internal": (activation_manage, []),
     }
     store_dir = os.environ.get("AIDASH_NATS_STORE_DIR", str(directory / "jetstream"))
     config = {"port": 4222, "http_port": 8222, "jetstream": {"store_dir": store_dir},

@@ -439,6 +439,7 @@ spec:
     metadata:
       labels:
         aidash.run/runner: {{ .Release.Name | quote }}
+        aidash.run/runner-role: standby
         {{- if include "aidash.needsMetadataServer" . }}
         aidash.run/metadata-server: allowed
         {{- end }}
@@ -467,6 +468,7 @@ spec:
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_runner") | nindent 12 }}
             - { name: AIDASH_RUNNER_BLOB_STORAGE, value: {{ $blobStorage | quote }} }
             - { name: AIDASH_RUNNER_POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: AIDASH_RUNNER_POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
             - { name: AIDASH_RUNNER_READY_FILE, value: /tmp/aidash-runner-leader }
             {{- if $e.pods.enabled }}
             - { name: AIDASH_EXECUTION_POD_CONFIG, value: /etc/aidash/execution-pods.json }
@@ -483,7 +485,7 @@ spec:
             periodSeconds: 10
             failureThreshold: 6
           readinessProbe:
-            exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, "8949", --leader-file, /tmp/aidash-runner-leader] }
+            {{- include "aidash.workloadReady" 8949 | nindent 12 }}
             periodSeconds: 5
           volumeMounts:
             {{- include "aidash.materialMounts" $ | nindent 12 }}
@@ -501,8 +503,32 @@ kind: Service
 metadata:
   name: {{ $name }}-runner
 spec:
-  selector: { aidash.run/runner: {{ .Release.Name | quote }} }
+  selector:
+    aidash.run/runner: {{ .Release.Name | quote }}
+    aidash.run/runner-role: leader
   ports: [{ name: http, port: 8949, targetPort: http }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-runner-lease-label
+  namespace: {{ $.Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-runner-lease-label
+  namespace: {{ $.Release.Namespace | quote }}
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-runner-lease-label
 ---
 # The Runner reads its bearer token only after accepting a connection, so
 # unauthenticated peers elsewhere in a shared cluster must not reach it at all:

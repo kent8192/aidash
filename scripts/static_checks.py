@@ -3129,9 +3129,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/capabilities/views/management.rs", "shell_cancel"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "shell_poll"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "skill_import"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_list"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_load"): 1,
-    ("server/src/apps/execution/capabilities/views/management.rs", "skill_read"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "steer"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "thread_delete"): 1,
     ("server/src/apps/execution/capabilities/views/management.rs", "thread_run"): 1,
@@ -6467,9 +6464,6 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
-    (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
-    (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
-    (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
 }
 
 
@@ -6565,7 +6559,7 @@ def check_registry_policies(root):
                 f"differs in {sorted(set(ui) ^ set(rust)) or 'order'}"
             )
         found |= {
-            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
+            (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith("workspace_") or tool in {"skill_list", "skill_load", "skill_read"}
         }
     errors += [
         f"{name}: {finding}; leave the choice to registration (ADR 0249). Rust callers say "

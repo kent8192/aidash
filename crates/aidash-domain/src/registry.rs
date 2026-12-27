@@ -220,8 +220,8 @@ pub struct AgentConfig {
 	pub model: Option<EntityRef>,
 	pub reference_embedding: Option<EntityRef>,
 	pub instructions: String,
-	/// Omitted uses immediate exposure; see [`AgentConfig::exposure_policy`].
-	pub exposure: Option<crate::exposure::ExposurePolicy>,
+	/// As written in the definition; `None` or `"legacy@1"` is retired.
+	pub exposure: Option<crate::exposure::ExposurePin>,
 	/// As written in the definition; `None` renders as Native.
 	pub projection_version: Option<crate::projection::ProjectionPin>,
 	/// As written in the definition; `None` means `structured@4`.
@@ -293,6 +293,24 @@ pub mod skill_import;
 pub mod workbench;
 
 pub mod bindings;
+
+/// Resolve the effective Exposure policy while keeping historical pins readable.
+/// Registration, admission and dispatch reject retired or omitted exposure.
+pub fn execution_exposure(
+	exposure: Option<crate::exposure::ExposurePin>,
+) -> std::result::Result<crate::exposure::ExposurePolicy, String> {
+	use crate::exposure::ExposurePin;
+
+	match exposure {
+		Some(ExposurePin::Active(policy)) => Ok(policy),
+		Some(ExposurePin::Retired(version)) => Err(format!(
+			"Exposure policy {version} has been retired. Use deferred@1."
+		)),
+		None => Err(
+			"Exposure policy legacy@1 (omitted exposure) has been retired. Use deferred@1.".into(),
+		),
+	}
+}
 
 /// Resolve the effective contract while keeping historical pins readable.
 /// Admission and dispatch reject all retired pins.

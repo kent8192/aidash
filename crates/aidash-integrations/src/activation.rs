@@ -135,10 +135,13 @@ impl Broker {
 				.await
 				.map_err(|_| unavailable())?
 		} else {
-			context
-				.get_stream(&stream_name)
-				.await
-				.map_err(|_| unavailable())?
+			match context.get_stream(&stream_name).await {
+				Ok(existing) => existing,
+				Err(_) => context
+					.get_or_create_stream(wanted.clone())
+					.await
+					.map_err(|_| unavailable())?,
+			}
 		};
 		if settings.bootstrap && !unlimited(&stream.cached_info().config) {
 			// Provisioning lifts the limits of a stream created before #1203 in place.

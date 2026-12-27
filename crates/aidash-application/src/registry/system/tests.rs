@@ -181,12 +181,15 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 }
 
 /// Tools of the develop seed that the build no longer declares.
-const RETIRED_TOOLS: [&str; 5] = [
+const RETIRED_TOOLS: [&str; 8] = [
 	"aidash.artifact_publish",
 	"aidash.capability_unload",
 	"aidash.memory_mutate",
 	"aidash.memory_recall",
 	"aidash.memory_reflect",
+	"aidash.skill_list",
+	"aidash.skill_load",
+	"aidash.skill_read",
 ];
 
 #[test]
@@ -202,7 +205,7 @@ fn compare_develop_builtin_declarations() {
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
 		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
-		.chain(legacy_memory_and_skill_entries(&validation, NODE).unwrap())
+		.chain(legacy_exposure_entries(&validation, NODE).unwrap())
 		.chain(legacy_conducted_tool_entries(&validation, NODE).unwrap())
 		.chain(pinned_human_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
@@ -263,14 +266,15 @@ fn compare_develop_builtin_declarations() {
 			"aidash.workspace_observe",
 			"aidash.workspace_search",
 			"aidash.workspace_wait",
-			"aidash.skill_read",
 			"aidash.task_create",
 			"aidash.task_delegate",
 			"aidash.agent_discover",
 			"aidash.workspace_message",
 			"aidash.attachment_copy",
+			"aidash.capability_search",
 			"aidash.capability_describe",
 			"aidash.capability_load",
+			"aidash.skill_asset_read",
 			"aidash.task_assign",
 			"aidash.subnode_task"
 		]
@@ -340,32 +344,24 @@ impl Credentials for Contracts {
 }
 impl CoreToolCatalog for Contracts {
 	fn specifications(&self, _: &CoreCapabilities) -> BTreeMap<String, ToolSpec> {
-		[
-			"skill_list",
-			"skill_load",
-			"skill_read",
-			"file_search",
-			"file_read",
-			"drive_search",
-			"drive_copy",
-		]
-		.into_iter()
-		.chain(
-			packages::SANDBOXED_GROUPS
-				.iter()
-				.flat_map(|(_, operations)| operations.iter().copied()),
-		)
-		.map(|name| {
-			(
-				name.to_owned(),
-				ToolSpec {
-					name: name.into(),
-					description: format!("Native {name}"),
-					parameters: json!({"type":"object"}),
-				},
+		["file_search", "file_read", "drive_search", "drive_copy"]
+			.into_iter()
+			.chain(
+				packages::SANDBOXED_GROUPS
+					.iter()
+					.flat_map(|(_, operations)| operations.iter().copied()),
 			)
-		})
-		.collect()
+			.map(|name| {
+				(
+					name.to_owned(),
+					ToolSpec {
+						name: name.into(),
+						description: format!("Native {name}"),
+						parameters: json!({"type":"object"}),
+					},
+				)
+			})
+			.collect()
 	}
 }
 
@@ -398,7 +394,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			// The Conductor's Breaker Hold resume (#1849).
 			+ 1
 			+ aidash_domain::tool::conductor::DECISION_TOOLS.len()
-			+ 4
+			+ 3
 	);
 	let specifications = validation.node_specifications();
 	for entry in &entries {
@@ -415,7 +411,9 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			assert_eq!(entry.description["en"], specification.description);
 			assert_eq!(entry.schema, specification.parameters);
 		}
-		if EXPOSURE_TOOLS.contains(&operation) || operation == SKILL_ASSET_READ {
+		if EXPOSURE_TOOLS.contains(&operation)
+			|| operation == aidash_domain::registry::bindings::SKILL_ASSET_READ
+		{
 			assert_eq!(
 				entry.description["en"],
 				crate::tools::builtins()[operation].description
@@ -504,8 +502,6 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		conductor::definitions_for_version(NODE, conductor::QUEUE_SIZING_VERSION).unwrap();
 	let intake_conductor =
 		conductor::definitions_for_version(NODE, conductor::INTAKE_VERSION).unwrap();
-	let topology_conductor =
-		conductor::definitions_for_version(NODE, conductor::TOPOLOGY_VERSION).unwrap();
 	let skills = skills::definitions().unwrap();
 	let memory = aidash_domain::registry::bindings::memory_defaults::definitions().unwrap();
 
@@ -534,7 +530,6 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		threads_conductor.as_slice(),
 		sizing_conductor.as_slice(),
 		intake_conductor.as_slice(),
-		topology_conductor.as_slice(),
 		skills.as_slice(),
 	] {
 		assert_eq!(&declared[offset..offset + group.len()], group);
@@ -857,8 +852,11 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 
 #[test]
 fn existing_agent_discovery_defaults_keep_their_published_scope() {
-	let mut agent =
-		crate::test_support::entry("agent", "agent", json!({"instructions":"Research"}));
+	let mut agent = crate::test_support::entry(
+		"agent",
+		"agent",
+		json!({"instructions":"Research","exposure":{"version":"deferred@1"}}),
+	);
 	agent.normalize_agent(NODE).unwrap();
 	let mut stored = agent.binding_normalization.take().unwrap();
 	let discovery = stored
@@ -1081,7 +1079,7 @@ async fn a_deferred_agent_can_load_the_release_authoring_skill_and_remove_a_defa
 		&catalog,
 		&ExposureState::default(),
 		&authoring.alias,
-		&authoring.digest,
+		None,
 		1,
 	)
 	.unwrap();
@@ -2045,7 +2043,7 @@ async fn each_builtin_agent_is_seeded_and_canonical() {
 		}));
 		let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
 		assert!(config.model.is_none(), "{id}");
-		assert!(config.exposure_policy().is_deferred(), "{id}");
+		assert!(config.exposure_policy().is_ok(), "{id}");
 		let mut changed = entry;
 		changed.config["instructions"] = json!("Different instructions");
 		assert!(!is_builtin(&changed), "{id}");

@@ -4,7 +4,8 @@ pub const ID: &str = "aidash.conductor";
 /// stopped worker reads there whether anything was committed (ADR 0258).
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.18";
-/// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271).
+/// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271) and the
+/// modular Conducting guide with deferred rare schemas (ADR 0268).
 pub const REQUESTS_VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.
@@ -181,9 +182,6 @@ pub fn allows(operation: &str) -> bool {
 				| "thread_observe"
 				| "thread_search"
 				| "thread_message"
-				| "skill_list"
-				| "skill_load"
-				| "skill_read"
 				| "file_search"
 				| "file_read"
 				| "drive_search"
@@ -841,7 +839,7 @@ mod tests {
 			// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 			assert_eq!(
 				permits(ID, version, "request_reply"),
-				matches!(version, VERSION | REQUESTS_VERSION),
+				supports_conductor_requests(version),
 				"{version}"
 			);
 			assert_eq!(

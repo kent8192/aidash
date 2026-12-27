@@ -9,11 +9,12 @@ locals {
   database_name = "aidash_${replace(var.environment_id, "-", "_")}"
   // Cloud SQL PostgreSQL IAM service account usernames strip the .gserviceaccount.com suffix.
   cloudsql_role_accounts = {
-    server  = google_service_account.workload["server"].email
-    worker  = google_service_account.workload["worker"].email
-    egress  = google_service_account.egress.email
-    runner  = google_service_account.runner.email
-    preview = google_service_account.preview.email
+    server    = google_service_account.workload["server"].email
+    worker    = google_service_account.workload["worker"].email
+    migration = google_service_account.migration.email
+    egress    = google_service_account.egress.email
+    runner    = google_service_account.runner.email
+    preview   = google_service_account.preview.email
   }
   cloudsql_iam_users = {
     for role, email in local.cloudsql_role_accounts : role => trimsuffix(email, ".gserviceaccount.com")
@@ -124,8 +125,8 @@ output "cloudsql" {
     private_ip      = var.cloudsql.private_ip
     database_name   = google_sql_database.environment[0].name
     iam_users = merge(local.cloudsql_iam_users, {
-      owner          = local.cloudsql_iam_users["server"]
-      memoryRecovery = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["server"])
+      owner          = local.cloudsql_iam_users["migration"]
+      memoryRecovery = try(trimsuffix(google_service_account.memory_jobs["backup"].email, ".gserviceaccount.com"), local.cloudsql_iam_users["migration"])
     })
   } : null
 }

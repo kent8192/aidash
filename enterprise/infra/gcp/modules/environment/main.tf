@@ -99,13 +99,20 @@ output "runtime_secret" { value = google_secret_manager_secret.runtime.secret_id
 output "server_service_account" { value = google_service_account.workload["server"].email }
 output "worker_service_account" { value = google_service_account.workload["worker"].email }
 
-// The migration Job self-issues and uses the server's recovery permissions.
-// The Egress gateway can sign Tenant Secret requests but cannot use the server identity.
+// The migration Job uses a dedicated IAM principal so the server login stays
+// unprivileged and satisfies require_unprivileged() (ADR 0267).
+resource "google_service_account" "migration" {
+  account_id   = "ad${substr(sha256(local.name), 0, 20)}-mig"
+  display_name = "Aidash ${var.environment_id} migration"
+}
 resource "google_service_account_iam_member" "migration_identity" {
-  service_account_id = google_service_account.workload["server"].name
+  service_account_id = google_service_account.migration.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${var.cluster.workload_pool}[${local.namespace}/app-aidash-migration]"
 }
+output "migration_service_account" { value = google_service_account.migration.email }
+
+// The Egress gateway can sign Tenant Secret requests but cannot use the server identity.
 resource "google_service_account" "egress" {
   account_id   = "ad${substr(sha256(local.name), 0, 20)}-egress"
   display_name = "Aidash ${var.environment_id} egress"
