@@ -2249,6 +2249,7 @@ async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
 	run.context.0["task_outcome"] = json!({"outcome":"could_not","reason":"instrument offline"});
 	let w = World::new(database.await, run).await;
 	let phase = aidash_domain::RunPhase::Cancelled;
+	let writer = w.run().await.metadata();
 	let mut tx = w.begin().await;
 	assert!(
 		terminal::run_end_in(tx.as_mut(), w.run, phase)
@@ -2258,7 +2259,7 @@ async fn a_declaration_cannot_be_cancelled_as_unsent_after_freezing(
 	);
 	terminal::freeze_in(
 		tx.as_mut(),
-		w.run,
+		&writer,
 		aidash_domain::RunPhase::Failed,
 		&Ending::default(),
 		version,

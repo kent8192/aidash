@@ -3003,6 +3003,112 @@ async fn an_open_graph_view_request_blocks_a_planless_completion(
 	assert!(s.card().await["topology"].is_null());
 }
 
+/// The writer switch affects only future admissions, even with request_reply
+/// pinned throughout. The first Participant's message cannot settle the second.
+#[rstest::rstest]
+#[tokio::test]
+async fn mixed_topology_requests_only_wake_the_ledger_recipient(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b", "c", "d"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("a", "b"))]));
+	script.brain = Some(holding());
+	for (seat, reason) in [("a", "Review the index."), ("c", "Review the appendix.")] {
+		script.member(seat, [call("topology_request", json!({"reason":reason}))]);
+	}
+	let (s, shared) = open(&fixture, script).await;
+	s.runtime.store.set_conductor_requests(false);
+	drive(&s, "the Conductor reads the legacy notice", || async {
+		requests_mentioning_reason(&s, "Review the index.").await
+	})
+	.await;
+	until_holding(&s).await;
+	let text = conductor_prompts(&shared).join("\n");
+	let legacy = quoted_fields(&text, "topology_requested").unwrap();
+	let message = legacy["message"].as_str().unwrap().parse::<Uuid>().unwrap();
+	assert!(notices(&text).is_empty());
+	assert!(s.requests.lock().unwrap().iter().any(|request| {
+		tool_names(request)
+			.iter()
+			.any(|tool| tool == "request_reply")
+			&& unquoted(&request["messages"].to_string())
+				.contains("Do not use request_reply or resolves")
+	}));
+	assert!(stored(&s).await.is_none());
+
+	s.runtime.store.set_conductor_requests(true);
+	let (authority, root) = authority(&s).await;
+	let next = plan(1, [plan_task("draft", pair("c", "d"))]);
+	authority
+		.task_plan_call(
+			&s.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":next.to_string()}),
+			"append-after-activation",
+		)
+		.await
+		.unwrap();
+	drive(&s, "the fresh request is waiting", || async {
+		member_runs(&s, "c").await.iter().any(parked_on_request)
+	})
+	.await;
+	let history = ledger(&s).await;
+	assert_eq!(history.requests().count(), 1);
+	let fresh = history.open_requests().next().unwrap();
+	let recipient = origin_run(fresh);
+	assert_eq!(recipient, member_runs(&s, "c").await[0].id);
+	let foreign = ConductorRequestId::mint(Uuid::new_v4(), "another-card");
+	for (key, id) in [
+		("legacy-message", message.to_string()),
+		("foreign-request", foreign.to_string()),
+	] {
+		let refused = authority
+			.team_call(
+				&s.runtime,
+				&root,
+				"request_reply",
+				json!({"request_id":id,"message":"No."}),
+				key,
+			)
+			.await
+			.expect_err("only a request on this Card can be answered");
+		assert!(
+			refusal_words(&refused).contains("not on this Card"),
+			"{refused:?}"
+		);
+	}
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":fresh.id().to_string(),"message":"The appendix is final."}),
+			"decline-new",
+		)
+		.await
+		.unwrap();
+	assert!(
+		replies_to(&s, member_runs(&s, "a").await[0].id)
+			.await
+			.is_empty()
+	);
+	let delivered = replies_to(&s, recipient).await;
+	assert_eq!(delivered.len(), 1);
+	assert!(told(
+		&delivered[0],
+		"conductor_declined",
+		fresh.id(),
+		"The appendix is final."
+	));
+	assert!(matches!(
+		entry(&ledger(&s).await, &fresh.id().to_string()).delivery(),
+		Some(DeliveryState::Delivered { run, .. }) if *run == recipient
+	));
+}
+
 /// 21. An item seat under a legacy Conductor keeps the plain Topology Request
 /// it always had. The Conductor reads it as the seat's own text.
 #[rstest::rstest]
@@ -3064,6 +3170,8 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 			.any(
 				|text| text.starts_with("Aidash notice [topology_requested]")
 					&& text.contains(r#""from":"reader""#)
+					&& text.contains("pinned Topology")
+					&& text.contains("Do not use request_reply or resolves")
 			)
 	);
 }
