@@ -61,7 +61,7 @@ pub struct ExecutionAgent {
 	pub conversation_memory: bool,
 	/// Opt-in Context Policy from the immutable Agent version.
 	pub context_policy: Option<aidash_domain::context::policy::ContextPolicy>,
-	/// The Run Tool Parallelism ceiling pinned with the Binding snapshot.
+	/// The server supplies a fixed Run ceiling. Shared Tool Slots also bound each batch.
 	pub tool_parallelism: usize,
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
@@ -69,6 +69,9 @@ pub struct ExecutionAgent {
 	/// As pinned through the Run's Binding snapshot; `None` means enabled
 	/// (ADR 0115).
 	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
+	/// As pinned through the Run's Binding snapshot; `None` means `auto`
+	/// (ADR 0267).
+	pub prompt_cache_ttl: Option<aidash_domain::projection::PromptCacheTtl>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -391,6 +394,19 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
 		Ok(None)
 	}
+	/// Commit a local Goal continuation and any Human Request under the Task
+	/// edit lock and Run lease. Return None without changing either on an edit.
+	async fn save_local_goal_progress(
+		&self,
+		_candidate: &Run,
+		_token: Uuid,
+		_revision: aidash_domain::goal::scope::GoalRevision,
+		_prompt: Option<&str>,
+	) -> Result<Option<Run>> {
+		Err(crate::Error::Internal(
+			"Local Goal progress storage is unavailable".into(),
+		))
+	}
 	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
 	/// Inference Attempt as accepted, in the same transaction. When the
 	/// stale-input check rejects the save, the pending attempt is closed as
@@ -434,6 +450,16 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) -> Result<()>;
+	/// Bind a main attempt to the exact inbox prefix the provider will see.
+	async fn start_main_inference(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		_included_input_seq: i64,
+	) -> Result<()> {
+		self.start_inference(run, token, attempt).await
+	}
 	/// Append one bounded batch of Inference Progress under the lease, allocating
 	/// the Run's next `progress_seq` values in order.
 	async fn append_inference_progress(
@@ -479,6 +505,15 @@ pub trait ExecutionStore: Send + Sync {
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
+		.await
+	}
+	/// Keep the worker lease and adopt the saved revision before continuing judgment.
+	async fn checkpoint_goal(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::GoalCheckpoint,
 		)
 		.await
 	}
@@ -845,6 +880,14 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// Return the Goal text and its edit revision from one Home snapshot.
+	/// Only a Home with immutable Goals can use the default.
+	async fn task_for_judgment(&self) -> Result<(Task, aidash_domain::goal::scope::GoalRevision)> {
+		Ok((
+			self.task().await?,
+			aidash_domain::goal::scope::GoalRevision::INITIAL,
+		))
+	}
 	/// The Conductor's Task Plan with what has settled in it, both from one state
 	/// of the plan and with the authority of its Run. Work it handed out without
 	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
@@ -894,6 +937,7 @@ pub trait ExecutionHome: Send + Sync {
 	async fn record_goal_verdict(
 		&self,
 		verdict: &aidash_domain::goal::VerdictRecord,
+		_revision: aidash_domain::goal::scope::GoalRevision,
 	) -> Result<aidash_domain::goal::VerdictRecord> {
 		Ok(verdict.clone())
 	}
@@ -1066,6 +1110,14 @@ impl<'a> MediaRequest<'a> {
 
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
+	/// Resolve every legacy assignment against authorized evidence of the current
+	/// item. No partial result or guess is safe for an isolated reader.
+	async fn independent_page_origins(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		Ok(None)
+	}
 	fn is_remote(&self) -> bool;
 	/// The step's authority lease, for children that read or write under it
 	/// (ADR 0010). Keep the value while such children start: it is what lets

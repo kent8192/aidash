@@ -122,6 +122,10 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	/// The Home checked the children under the parent lock and refused this
+	/// completion. The Run may only act on children its own reads disclose.
+	#[error("task has unresolved children")]
+	UnresolvedChildren,
 	#[error(
 		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
 	)]
@@ -389,6 +393,7 @@ impl Error {
 	pub fn words(&self) -> String {
 		match self {
 			Self::ToolRefused(refusal) => refusal.words(),
+			Self::NotFound(_) => aidash_domain::forbidden::not_found().message().to_string(),
 			Self::ForbiddenBecause(reason) => aidash_domain::agent_result::Explain::explain(reason)
 				.message()
 				.to_string(),
@@ -424,6 +429,7 @@ impl Error {
 			},
 			Self::InvalidDocument(_)
 			| Self::Conflict(_)
+			| Self::UnresolvedChildren
 			| Self::QueueLimit
 			| Self::TaskPodCapacityPending(_)
 			| Self::Settling
@@ -489,6 +495,7 @@ impl Error {
 			|| matches!(
 				self,
 				Self::Conflict(_)
+					| Self::UnresolvedChildren
 					| Self::Invalid(_)
 					| Self::NotFound(_)
 					| Self::ToolRefused(_)
@@ -592,6 +599,7 @@ impl Error {
 	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
 		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::execution::media::RemoteAttachmentChanged>()
 			|| source.is::<ports::cache::PrefixViolation>())
 	}
 

@@ -18,7 +18,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct DutyView {
 	pub id: Uuid,
-	/// The Duty's own Thread, where its Tasks belong (#1008).
+	/// The registration Thread for access and history. Each invocation opens a separate Card.
 	pub thread_id: Uuid,
 	/// Its own Thread was deleted: its Requester's next edit or resume opens
 	/// a new one, without the old Thread's memory (#991, ADR 0145).
@@ -272,7 +272,9 @@ pub(crate) struct SuccessorInput {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(crate) struct RunNowView {
+	/// The Root Task started by this request.
 	pub task_id: Uuid,
+	/// The new Card's Thread. The Duty retains its registration Thread.
 	pub thread_id: Uuid,
 }
 

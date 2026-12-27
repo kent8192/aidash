@@ -52,7 +52,6 @@ builtin_tools! {
 		CapabilitySearch = "capability_search",
 		CapabilityDescribe = "capability_describe",
 		CapabilityLoad = "capability_load",
-		CapabilityUnload = "capability_unload",
 		TaskWait = "task_wait",
 		TaskOutcome = "task_outcome",
 		TaskCreate = "task_create",
@@ -261,7 +260,6 @@ impl BuiltinTool {
 			| Self::BrowserWaitFor
 			| Self::BrowserTakeScreenshot => ToolEffect::ReadOnly,
 			Self::CapabilityLoad
-			| Self::CapabilityUnload
 			| Self::TaskOutcome
 			| Self::TaskCreate
 			| Self::TaskAssign

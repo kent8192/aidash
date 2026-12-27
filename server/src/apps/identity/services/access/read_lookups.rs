@@ -140,7 +140,7 @@ struct StateRows {
 	/// Each page Run's Run Inputs and outputs, so a walk of the page asks once.
 	ledgers: BTreeMap<Uuid, aidash_domain::provenance::Ledger>,
 	/// Recorded producers of every source a page Run read.
-	publication_producers: BTreeMap<(String, Uuid), Uuid>,
+	publication_producers: BTreeMap<(String, Uuid), Vec<Uuid>>,
 	registry_reads: BTreeMap<Uuid, Vec<StateRegistryRead>>,
 	definitions: Loaded<(String, String), Value>,
 	catalog_restrictions: Option<NodeEntries<Option<Value>>>,
@@ -495,7 +495,8 @@ struct StateRunInput {
 struct StatePublication {
 	resource_kind: String,
 	resource_id: Uuid,
-	producer_run_id: Uuid,
+	producer_run_id: Option<Uuid>,
+	relay_runs: Option<Vec<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -528,6 +529,14 @@ struct StateProducedOutput {
 	resource_id: Uuid,
 	owner: Uuid,
 	remote: bool,
+}
+
+#[derive(Deserialize)]
+struct PublicationRelays {
+	thread_id: Uuid,
+	resource_kind: String,
+	resource_id: Uuid,
+	relay_runs: Vec<Uuid>,
 }
 
 /// Which of `wanted` nobody has asked for yet, marking them as asked.
@@ -766,7 +775,7 @@ impl Access {
 		&mut self,
 		run: Uuid,
 		sources: &[RecordedRead],
-	) -> Option<BTreeMap<(String, Uuid), Uuid>> {
+	) -> Option<BTreeMap<(String, Uuid), Vec<Uuid>>> {
 		let rows = self.current_state_rows()?;
 		rows.ledgers.get(&run)?;
 		Some(
@@ -776,7 +785,7 @@ impl Access {
 					let key = (kind.clone(), *id);
 					rows.publication_producers
 						.get(&key)
-						.map(|producer| (key, *producer))
+						.map(|runs| (key, runs.clone()))
 				})
 				.collect(),
 		)
@@ -813,21 +822,12 @@ impl Access {
 			humans: BTreeMap::new(),
 		});
 	}
-	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
-		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
-			&crate::bootstrap::registry_validation(),
-			&self.node_id,
-		)?
-		.into_iter()
-		.map(|entry| (entry.id, entry.version))
-		.collect();
-		// One preload reads them once, whichever of its loads comes first.
-		if self
-			.current_state_rows()
-			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
-		{
-			return Ok(());
-		}
+	// Separate IN predicates can return extra pairs. Each caller filters by
+	// the exact keys it requested before populating its own cache.
+	async fn load_state_definitions(
+		&mut self,
+		wanted: &BTreeSet<EntryKey>,
+	) -> Result<Vec<StateDefinition>> {
 		let ids: BTreeSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
 		let versions: BTreeSet<_> = wanted.iter().map(|(_, version)| version.as_str()).collect();
 		let query = Query::select()
@@ -845,7 +845,7 @@ impl Access {
 			crate::database::lock_order::LockResource::Registry,
 			&keys,
 		);
-		let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
+		crate::database::lock_order::query_all(
 			self.tx.native_mut(),
 			crate::database::lock_order::LockResource::Registry,
 			keys,
@@ -863,7 +863,25 @@ impl Access {
 			)
 			.map_err(Into::into)
 		})
-		.collect::<Result<Vec<_>>>()?;
+		.collect()
+	}
+
+	pub(crate) async fn prepare_state_builtin_definitions(&mut self) -> Result<()> {
+		let wanted: BTreeSet<_> = aidash_application::registry::system::declarations(
+			&crate::bootstrap::registry_validation(),
+			&self.node_id,
+		)?
+		.into_iter()
+		.map(|entry| (entry.id, entry.version))
+		.collect();
+		// One preload reads them once, whichever of its loads comes first.
+		if self
+			.current_state_rows()
+			.is_some_and(|rows| wanted.is_subset(&rows.definitions.asked))
+		{
+			return Ok(());
+		}
+		let entries = self.load_state_definitions(&wanted).await?;
 		if let Some(rows) = self.read_lookups.state.as_mut() {
 			rows.definitions.asked.extend(wanted.iter().cloned());
 			for entry in entries {
@@ -1065,6 +1083,12 @@ impl Access {
 		}
 		Ok(())
 	}
+	pub(crate) fn exclude_preloaded_definitions(&mut self, keys: &mut BTreeSet<EntryKey>) {
+		if let Some(rows) = self.current_state_rows() {
+			keys.retain(|key| !rows.definitions.asked.contains(key));
+		}
+	}
+
 	pub(crate) fn state_definition(
 		&mut self,
 		reference: &EntityRef,
@@ -1380,7 +1404,6 @@ impl Access {
 				Expr::col((Alias::new("item"), Alias::new("tenant")))
 					.eq(Expr::value(&self.identity.tenant)),
 			)
-			.and_where(Expr::col((Alias::new("item"), Alias::new("producer_run_id"))).is_not_null())
 			.and_where(
 				Expr::col((Alias::new("item"), Alias::new("resource_id"))).in_subquery(
 					Query::select()
@@ -1558,8 +1581,9 @@ impl Access {
 				StateBatchRow::RunInput(row) => run_inputs.push(row),
 				StateBatchRow::OwnOutput(row) => own_outputs.push(row),
 				StateBatchRow::Publication(row) => {
-					publication_producers
-						.insert((row.resource_kind, row.resource_id), row.producer_run_id);
+					let mut runs = row.relay_runs.unwrap_or_default();
+					runs.extend(row.producer_run_id);
+					publication_producers.insert((row.resource_kind, row.resource_id), runs);
 				}
 				StateBatchRow::DriveSource(row) => sources.push(StateSource {
 					run_id: row.run_id,
@@ -1655,45 +1679,7 @@ impl Access {
 			}
 		}
 		if !missing.is_empty() {
-			let ids: BTreeSet<_> = missing.iter().map(|(id, _)| id.as_str()).collect();
-			let versions: BTreeSet<_> = missing
-				.iter()
-				.map(|(_, version)| version.as_str())
-				.collect();
-			let query = Query::select()
-				.columns(["id", "version", "metadata"].map(Alias::new))
-				.from(Alias::new("registry"))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
-				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-				.and_where(Expr::col("version").is_in(versions.into_iter().map(Expr::value)))
-				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.order_by(Alias::new("version"), reinhardt::query::Order::Asc)
-				.to_owned();
-			let keys = vec![crate::database::lock_order::LockKey::All];
-			let behavior = crate::database::lock_order::late(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				&keys,
-			);
-			let entries: Vec<StateDefinition> = crate::database::lock_order::query_all(
-				self.tx.native_mut(),
-				crate::database::lock_order::LockResource::Registry,
-				keys,
-				crate::database::lock_order::LockMode::Share,
-				behavior,
-				query,
-				None,
-				None,
-			)
-			.await?
-			.into_iter()
-			.map(|row| {
-				serde_json::from_value(
-					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-				)
-				.map_err(Into::into)
-			})
-			.collect::<Result<Vec<_>>>()?;
+			let entries = self.load_state_definitions(&missing).await?;
 			for entry in entries {
 				let key = (entry.id, entry.version);
 				if missing.contains(&key) {
@@ -2107,35 +2093,63 @@ impl Access {
 					.or_default()
 					.push(row.owner);
 			}
-			return Ok(());
-		}
-		for (table, owner, into_grants) in [
-			("authorization_run_outputs", "run_id", false),
-			("authorization_remote_outputs", "grant_id", true),
-		] {
-			let (sql, values) = Query::select()
-				.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
-				.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
-				.from(Alias::new(table))
-				.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
-				.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
-				.order_by(Alias::new(owner), Order::Asc)
-				.build(PostgresQueryBuilder);
-			let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
-			for row in rows {
-				let lookups = &mut self.read_lookups;
-				let loaded = if into_grants {
-					&mut lookups.grants
-				} else {
-					&mut lookups.producers
-				};
-				loaded
-					.found
-					.entry((row.thread_id, row.resource_kind, row.resource_id))
-					.or_default()
-					.push(row.owner);
+		} else {
+			for (table, owner, into_grants) in [
+				("authorization_run_outputs", "run_id", false),
+				("authorization_remote_outputs", "grant_id", true),
+			] {
+				let (sql, values) = Query::select()
+					.columns(["thread_id", "resource_kind", "resource_id"].map(Alias::new))
+					.expr_as(Expr::col(Alias::new(owner)), Alias::new("owner"))
+					.from(Alias::new(table))
+					.and_where(
+						Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)),
+					)
+					.and_where(
+						Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)),
+					)
+					.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+					.order_by(Alias::new(owner), Order::Asc)
+					.build(PostgresQueryBuilder);
+				let rows: Vec<ProducedOutput> = self.fetch_rows(&sql, values).await?;
+				for row in rows {
+					let lookups = &mut self.read_lookups;
+					let loaded = if into_grants {
+						&mut lookups.grants
+					} else {
+						&mut lookups.producers
+					};
+					loaded
+						.found
+						.entry((row.thread_id, row.resource_kind, row.resource_id))
+						.or_default()
+						.push(row.owner);
+				}
 			}
+		}
+		// Combined system notices carry contributing Runs in `relay_runs` without
+		// recording false ownership rows in `authorization_run_outputs`.
+		// orm-query-exception: batched relay_runs preload across threads/kinds/ids for visibility.
+		let (sql, values) = Query::select()
+			.columns(["thread_id", "resource_kind", "resource_id", "relay_runs"].map(Alias::new))
+			.from(Alias::new("authorization_publications"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&self.identity.tenant)))
+			.and_where(Expr::col("thread_id").is_in(threads.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_kind").is_in(kinds.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("resource_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("relay_runs").is_not_null())
+			.build(PostgresQueryBuilder);
+		let relays: Vec<PublicationRelays> = self.fetch_rows(&sql, values).await?;
+		for row in relays {
+			let entry = self
+				.read_lookups
+				.producers
+				.found
+				.entry((row.thread_id, row.resource_kind, row.resource_id))
+				.or_default();
+			entry.extend(row.relay_runs);
+			entry.sort_unstable();
+			entry.dedup();
 		}
 		Ok(())
 	}

@@ -127,7 +127,7 @@ async fn record_request_event(
 		.await
 }
 
-async fn request_review_for(
+pub(crate) async fn request_review_for(
 	access: &mut Access,
 	store: &crate::store::Store,
 	deployment: &aidash_domain::nodes::DeploymentId,

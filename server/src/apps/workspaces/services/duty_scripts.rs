@@ -32,9 +32,9 @@ use uuid::Uuid;
 /// Script Tasks settled and Watchers run per pass; the rest wait for the next.
 const BATCH: u64 = 32;
 
-/// Starts a script Task in the Duty's Thread as the lease's person, and
-/// records what it runs. `input` reaches an inline script on stdin and a Script
-/// tool as its input. Returns the Task.
+/// Opens a Card for the script as the lease's person. Records the invocation
+/// against the Entry Point Task and returns that Task's ID. `input` reaches an
+/// inline script on stdin and a Script tool as its input.
 async fn start_script(
 	f: &Federation,
 	lease: &mut Lease<'_>,

@@ -284,6 +284,8 @@ resources! {
 	ScratchSpaceHeartbeats = 2180 => "scratch_space_heartbeats",
 	ExecutionTaskPods = 2190 => "execution_task_pods",
 	ExecutionTaskLayers = 2200 => "execution_task_layers",
+	ExecutionPodHeartbeats = 2203 => "execution_pod_heartbeats",
+	ExecutionStagingClaims = 2204 => "execution_staging_claims",
 	ExecutionTaskLayerSources = 2205 => "execution_task_layer_sources",
 	ExecutionTaskLayerCommands = 2210 => "execution_task_layer_commands",
 	ExecutionLayerCheckpoints = 2220 => "execution_layer_checkpoints",
@@ -377,6 +379,8 @@ resources! {
 	AdvisoryMemoryIndex = 2917 => "@memory_index hash([tenant,scope,\"\"],1976)",
 	MemoryDocuments = 2918 => "memory_documents",
 	MemoryAmendments = 2919 => "memory_amendments",
+	// Promotion can already hold the documents read by its originating Run.
+	AdvisoryMemoryPromotion = 2920 => "@memory_promotion hash(memory-promotion:{source},0)",
 	MemoryRevocationFences = 2921 => "memory_revocation_fences",
 	MemoryDistilledCandidates = 2922 => "memory_distilled_candidates",
 	MemoryDistilledCandidateSources = 2923 => "memory_distilled_candidate_sources",

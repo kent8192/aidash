@@ -5,7 +5,7 @@ use crate::{
 	recovery::ExecutionFailure,
 	task_group::{AdmittedRun, DrainSupervisor},
 };
-use aidash_domain::{RunControl, RunMetadata};
+use aidash_domain::RunMetadata;
 use async_trait::async_trait;
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
@@ -62,8 +62,11 @@ pub trait WorkerLeases: Send + Sync {
 	async fn current_id(&self, token: Uuid) -> Result<Uuid>;
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool>;
 	fn transient(&self, error: &Error) -> bool;
-	/// Read committed control independently of the current authority transaction.
-	async fn control(&self, run: Uuid) -> Result<RunControl>;
+	/// Operator diagnostics only. No inferred code for connection loss or
+	/// a lease fence without an observed database response.
+	fn database_sqlstate(&self, _error: &Error) -> Option<String> {
+		None
+	}
 	/// Atomically admit `(claim_revision, claim_token)` for `run` only when
 	/// `claim_revision` strictly exceeds the last admitted claim for `run`
 	/// (ADR 0234, #1967). Returns `None` for stale entrants without touching
@@ -80,8 +83,6 @@ pub trait WorkerLeases: Send + Sync {
 	/// Surviving cleanup supervisor slot isolated to one activation worker slot
 	/// so aborting or replacing one slot never aborts its siblings.
 	fn worker_slot_drain(&self, slot: usize) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
-	/// Surviving cleanup supervisor slot for worker-level background loops.
-	fn worker_drain(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
 }
 
 #[async_trait]
@@ -106,6 +107,11 @@ pub trait WorkerStep: Send {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
 	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
 	async fn admit(&mut self) -> Result<()>;
+	/// Reconcile an already-frozen remote completion receipt when Home ended the
+	/// grant on the first commit and only the reply was lost.
+	async fn recover_terminal_completion(&mut self, _token: Uuid, _error: &Error) -> Result<bool> {
+		Ok(false)
+	}
 	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;

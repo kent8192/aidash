@@ -9,6 +9,38 @@ use crate::{OutsideTx, Result, authorization::Snapshot, outside_tx::Within};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
+
+/// A repository callback returns only (). Take its typed value after the transaction commits.
+struct ScopeValue<T> {
+	value: Mutex<Option<T>>,
+	poisoned: &'static str,
+	missing: &'static str,
+}
+
+impl<T> ScopeValue<T> {
+	fn new(poisoned: &'static str, missing: &'static str) -> Arc<Self> {
+		Arc::new(Self {
+			value: Mutex::new(None),
+			poisoned,
+			missing,
+		})
+	}
+
+	fn store(&self, result: Result<T>) -> Result<()> {
+		let value = result?;
+		*self.value.lock().expect(self.poisoned) = Some(value);
+		Ok(())
+	}
+
+	fn take(&self) -> Result<T> {
+		self.value
+			.lock()
+			.expect(self.poisoned)
+			.take()
+			.ok_or_else(|| crate::Error::Internal(self.missing.into()))
+	}
+}
 
 /// A transaction keeps policy locks until commit or rollback on drop.
 /// Implementations must use the same transaction for the policy, its history,

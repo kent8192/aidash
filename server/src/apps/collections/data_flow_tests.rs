@@ -571,8 +571,14 @@ async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
 		unapproved["errors"][0]["extensions"]["code"],
 		"UNPROCESSABLE"
 	);
-	// Nothing was read, so the tool may still note in its Node that it failed.
-	assert_eq!(script.outputs().await, ALL);
+	// Nothing was read, so the tool may note in its Node that it failed, but
+	// must not publish a measurement without a complete population read.
+	assert_eq!(
+		script.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
 
 	world.approve(&world.c, "collection:measurement").await;
 	let whole = world.start().await;

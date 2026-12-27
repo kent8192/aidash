@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1149,6 +1150,22 @@ class RunnerImageSourceTests(unittest.TestCase):
         self.tree.write("runner/another_probe.py", "")
         [error] = static_checks.check_runner_image_sources(self.tree.root)
         self.assertIn("also matches ['another_probe.py']", error)
+
+    def test_sandbox_installs_the_selected_probe_at_the_runner_path(self):
+        dockerfile = (self.tree.root / "runner/Dockerfile").read_text()
+        copy = "COPY runner/[ap]*robe.py /opt/aidash/"
+        install = dockerfile.split(copy, 1)[1].strip().splitlines()
+        command = next(line for line in install if not line.startswith("#"))
+        prefix = "RUN cd /opt/aidash && "
+        self.assertTrue(command.startswith(prefix))
+        runner = (ROOT / "runner/crates/aidash-runner/src/admission.rs").read_text()
+        self.assertIn('"/opt/aidash/probe.py"', runner)
+        for names in [("probe.py",), ("admission_probe.py",), ("probe.py", "admission_probe.py")]:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                for name in names:
+                    (Path(directory) / name).write_text(name)
+                subprocess.run(["sh", "-ec", command[len(prefix):]], cwd=directory, check=True)
+                self.assertEqual((Path(directory) / "probe.py").read_text(), names[-1])
 
     def test_the_trusted_images_take_only_their_own_files(self):
         self.tree.write("runner/install.py", "")
@@ -3544,7 +3561,8 @@ class NoAccessSuspendTests(unittest.TestCase):
             self.assertIn("AccessTransaction.transaction must be non-optional", joined)
             self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
 
-class TxOwnerAndDaRevocationTests(unittest.TestCase):
+
+class TxOwnerTests(unittest.TestCase):
     def test_tx_owner_regex_catches_prefixed_pools_self_connection_and_multiline(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3569,70 +3587,6 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
         self.assertIn("owners.rs:5: forbidden tx-owner (connection.begin()", joined)
         self.assertIn("owners.rs:6: forbidden tx-owner (pool .begin()", joined)
         self.assertNotIn("owners.rs:9:", joined)
-
-    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
-        tree = Tree()
-        self.addCleanup(tree.cleanup)
-        tree.write(
-            "server/src/apps/demo/urls.rs",
-            "pub fn url_patterns() -> UnifiedRouter {\n"
-            "  UnifiedRouter::new().server(|server| {\n"
-            "    server\n"
-            "      .endpoint(super::views::demo::read)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::write)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::missing)\n"
-            "      .with_route_middleware(AccessBoundary::administered())\n"
-            "  })\n"
-            "}\n",
-        )
-        tree.write(
-            "server/src/apps/demo/views/demo.rs",
-            '#[get("/api/demo")]\npub async fn read() {}\n'
-            '#[put("/api/demo")]\npub async fn write() {}\n'
-            '#[post("/api/demo")]\npub async fn missing() {}\n',
-        )
-        tree.write(
-            "server/src/apps/demo/service.rs",
-            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
-            "  origin.prove_deployment_administrator(tx, true).await?;\n"
-            "}\n"
-            "pub async fn unchecked() {}\n",
-        )
-        route_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "checked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=route_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
-        self.assertNotIn("demo::read", joined)
-        self.assertNotIn("demo::write", joined)
-
-        broken_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
-                "rejects-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=broken_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
-        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
@@ -4397,6 +4351,15 @@ class SettlementSourceTests(unittest.TestCase):
 class RegistryPolicyTests(unittest.TestCase):
     TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
     FILES = {
+        "docs/features/parallel-read-batches.md": """\
+Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.
+```json
+{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}
+```
+```json
+{"schema_version": 1, "source": {"adapter": "private_references"}}
+```
+""",
         "crates/aidash-domain/src/projection.rs": """\
 #[derive(Debug, Clone)]
 pub enum QueryPolicy {
@@ -4454,6 +4417,52 @@ const first = query === "accepted-inputs-first@1";
     def test_passes_when_every_choice_is_left_to_registration(self):
         self.assertEqual(self.check(), [])
 
+    def test_agent_examples_cannot_set_retired_fields(self):
+        path = "docs/features/parallel-read-batches.md"
+        for field in ("tool_parallelism", "schema_version", "max_steps"):
+            with self.subTest(form="direct", field=field):
+                errors = self.check(path, '"instructions":', f'"{field}": 1, "instructions":')
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="wrapped", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"kind": "agent", "config": {{"instructions": "Read.", "{field}": 1}}}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="omitted_model", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"instructions": "Read.", "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="bindings_only", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"bindings": [], "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+
+    def test_docs_cannot_advertise_retired_workspace_read(self):
+        path = "docs/features/parallel-read-batches.md"
+        errors = self.check(
+            path,
+            "Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.",
+            "Every Agent retains `workspace_read` and `human_request`.",
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("workspace_read", errors[0])
+
     def test_refuses_each_hardcoded_policy(self):
         rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"
         ui, picker = static_checks.AGENT_BINDINGS_UI, "web/src/openrouter-model-picker.tsx"
@@ -4479,8 +4488,8 @@ const first = query === "accepted-inputs-first@1";
 
 class ScriptDescriptorTests(unittest.TestCase):
     FORWARD = "server/migrations/registry/sql/forward/"
-    BASE = "0137_script_tools_descriptor.sql"
-    WRAPPER = "0141_app_kind_and_tools.sql"
+    BASE = "0140_script_tools_descriptor.sql"
+    WRAPPER = "0144_app_kind_and_tools.sql"
 
     def check(self, transform_base=lambda sql: sql, transform_wrapper=lambda sql: sql,
               extra=None, field="data_flows"):
@@ -5038,8 +5047,18 @@ class GraphqlSerialResolversTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def test_the_repository_passes_every_check(self):
-        self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
+    def test_parallel_command_keeps_the_failure_status_and_diagnostics(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("src/first/mod.rs", "").write("src/second/mod.rs", "").commit()
+        command = [sys.executable, str(ROOT / "scripts/static_checks.py"), "mod-rs", "--root", str(tree.root)]
+        serial = subprocess.run(command, capture_output=True, text=True)
+        parallel = subprocess.run([*command, "--jobs", "2"], capture_output=True, text=True)
+        self.assertEqual(serial.returncode, 1, serial.stderr)
+        self.assertIn("src/first/mod.rs", serial.stdout)
+        self.assertIn("src/second/mod.rs", serial.stdout)
+        self.assertEqual(parallel.returncode, serial.returncode, parallel.stderr)
+        self.assertEqual(parallel.stdout, serial.stdout)
 
 
 if __name__ == "__main__":

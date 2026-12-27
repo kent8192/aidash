@@ -1,5 +1,6 @@
 //! Real-tool dispatch holds current session, draft, profile and identity leases through network I/O.
 use super::SandboxScope;
+use crate::ports::ScopeValue;
 use crate::{
 	OutsideTx, Result,
 	outside_tx::Within,
@@ -15,7 +16,6 @@ use aidash_domain::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait RealDispatchScope: SandboxScope {
@@ -61,24 +61,20 @@ pub async fn with_real<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new(
+		"real dispatch scope slot",
+		"real dispatch scope lost its value",
+	);
+	let slot = result.clone();
 	repository
 		.with_real(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("real dispatch scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("real dispatch scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("real dispatch scope lost its value".into()))
+	result.take()
 }
 #[async_trait]
 pub trait PreparedRealRequest: Send {

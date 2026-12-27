@@ -12,6 +12,7 @@ use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
 
 struct State {
+	positions: Mutex<Vec<Option<StreamPosition>>>,
 	run: Mutex<Option<Run>>,
 	recoveries: AtomicUsize,
 	visibility: AtomicUsize,
@@ -29,6 +30,7 @@ struct Repository(Arc<State>);
 fn repository() -> Repository {
 	let now = "2026-10-04T00:00:00Z".parse().unwrap();
 	Repository(Arc::new(State {
+		positions: Mutex::default(),
 		run: Mutex::new(Some(Run {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
@@ -140,9 +142,10 @@ impl ActivationRepository for Repository {
 		&self,
 		_: &mut aidash_application::OutsideTx,
 		_: Uuid,
-		_: Option<StreamPosition>,
+		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
-		Err(unexpected())
+		self.0.positions.lock().unwrap().push(position);
+		Ok(Vec::new())
 	}
 	async fn published(
 		&self,
@@ -397,18 +400,26 @@ fn a_delivery_that_went_through_ends_the_contention() {
 }
 
 #[rstest]
-fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+#[tokio::test]
+async fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
 	let runtime = driver(&repository);
-	let transport =
-		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
-	let first = transport();
-	let replacement = transport();
+	let transport = |first| -> Arc<dyn ActivationTransport> {
+		Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: false,
+		})
+	};
+	let first = transport(true);
+	let replacement = transport(false);
 	runtime.install(first.clone());
 	assert!(runtime.first_failure(&first));
 	assert!(!runtime.first_failure(&first));
 	runtime.install(replacement.clone());
 	assert!(!runtime.first_failure(&first));
 	assert!(!runtime.failed.load(Ordering::Acquire));
+	let current = runtime.broker.borrow().clone().unwrap();
+	assert_eq!(current.status().await.unwrap().position.first_sequence, 1);
 	assert!(runtime.first_failure(&replacement));
 }
 
@@ -498,6 +509,7 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
 	let mut state = State {
+		positions: Mutex::default(),
 		run: Mutex::new(None),
 		recoveries: AtomicUsize::new(0),
 		visibility: AtomicUsize::new(0),
@@ -1364,4 +1376,123 @@ async fn the_time_a_scan_took_is_not_added_to_a_known_deadline() {
 
 	stop.send_replace(true);
 	worker.await.unwrap().unwrap();
+}
+
+struct Rotation {
+	block_replacement: bool,
+	connections: AtomicUsize,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationConnector for Rotation {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		let first = self.connections.fetch_add(1, Ordering::AcqRel) == 0;
+		if !first && self.block_replacement {
+			std::future::pending::<()>().await;
+		}
+		Ok(Arc::new(RotatingTransport {
+			first,
+			read: AtomicBool::new(false),
+			fail_status: self.fail_status,
+		}))
+	}
+}
+
+struct RotatingTransport {
+	first: bool,
+	read: AtomicBool,
+	fail_status: bool,
+}
+
+#[async_trait]
+impl ActivationTransport for RotatingTransport {
+	fn rotation_due(&self) -> bool {
+		self.first && self.read.load(Ordering::Acquire)
+	}
+	fn disconnected(&self) -> bool {
+		false
+	}
+	fn connected(&self) -> bool {
+		true
+	}
+	async fn publish(&self, _: &Envelope, _: i64) -> Result<Publish> {
+		Err(unexpected())
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		self.read.store(true, Ordering::Release);
+		if !self.first && self.fail_status {
+			return Err(activation::unavailable());
+		}
+		Ok(StreamStatus {
+			position: StreamPosition {
+				created: if self.first {
+					"2026-10-04T00:00:00Z"
+				} else {
+					"2026-10-05T00:00:00Z"
+				}
+				.parse()
+				.unwrap(),
+				first_sequence: if self.first { 80 } else { 1 },
+			},
+			messages: 0,
+			bytes: 0,
+			oldest: None,
+			consumer_pending: None,
+		})
+	}
+	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
+		Err(unexpected())
+	}
+}
+
+#[rstest]
+#[case::recreated(false, false, Some(1))]
+#[case::no_position(true, false, None)]
+#[case::stalled_replacement(false, true, None)]
+#[tokio::test(start_paused = true)]
+async fn rotation_refreshes_position_and_never_blocks_shutdown(
+	repository: Repository,
+	#[case] fail_status: bool,
+	#[case] block_replacement: bool,
+	#[case] expected: Option<u64>,
+) {
+	let mut runtime = driver(&repository);
+	let rotation = Arc::new(Rotation {
+		block_replacement,
+		connections: AtomicUsize::new(0),
+		fail_status,
+	});
+	Arc::get_mut(&mut runtime).unwrap().connector = rotation.clone();
+	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
+	let slot = drains.service_slot("activation");
+	let (stop, stopping) = watch::channel(false);
+	let publisher = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap()
+			.unwrap();
+		},
+	));
+	let observe = async {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		stop.send_replace(true);
+	};
+	tokio::time::timeout(Duration::from_secs(2), async {
+		tokio::join!(publisher, observe);
+	})
+	.await
+	.expect("shutdown must cancel a stalled certificate replacement");
+	assert_eq!(rotation.connections.load(Ordering::Acquire), 2);
+	let positions = repository.0.positions.lock().unwrap();
+	assert_eq!(positions[0].map(|p| p.first_sequence), Some(80));
+	if block_replacement {
+		assert_eq!(positions.len(), 1);
+	} else {
+		assert_eq!(positions[1].map(|p| p.first_sequence), expected);
+	}
 }

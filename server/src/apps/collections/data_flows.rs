@@ -95,16 +95,14 @@ pub(crate) async fn require_output(
 		return Ok(flows::require_own_node(own, &seen.reads)?);
 	};
 	let approved = of_caller(access, scope).await?;
-	let crossed = flows::require_own_node(own, &seen.reads).is_err();
-	let coverage =
-		if seen.whole || (crossed && approved.iter().any(|flow| flow.needs_everything(&to))) {
-			Coverage::Complete {
-				read: COMPLETE_READ,
-				population: super::aidash_data::local_nodes(access).await?,
-			}
-		} else {
-			Coverage::Visible
-		};
+	let coverage = if seen.whole || approved.iter().any(|flow| flow.needs_everything(&to)) {
+		Coverage::Complete {
+			read: COMPLETE_READ,
+			population: super::aidash_data::local_nodes(access).await?,
+		}
+	} else {
+		Coverage::Visible
+	};
 	let permit = flows::permit(own, &seen.reads, to, &coverage, &approved)?;
 	if !permit.crosses_nodes() && !seen.whole {
 		return Ok(());
@@ -192,7 +190,7 @@ fn collect(own: &NodeName, rows: Vec<(Option<NodeName>, String, AppSource)>) -> 
 				pages.1.insert((from, to));
 			}
 			// Each item of a page is recorded beside it.
-			AppSource::Thread(_) => {}
+			AppSource::Thread(_) | AppSource::Task { .. } => {}
 			_ => reading.partial = true,
 		}
 	}

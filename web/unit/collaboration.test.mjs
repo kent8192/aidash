@@ -2,56 +2,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   resolveLocation,
-  destination,
   parseQuery,
   stringifyQuery,
   chooseChannel,
   taskProgress,
   senderLabel,
-  primaryDestinations,
   visibleSettingsSections,
 } from "../src/collaboration/model.ts";
 const threads = [
   { id: "one", title: "First" },
   { id: "two", title: "Second" },
 ];
-const data = {
-  nodeId: "aidash://home",
-  threads,
-  tasks: [
-    { id: "t1", thread_id: "one", status: "RUNNING" },
-    { id: "t2", thread_id: "two", status: "COMPLETED" },
-  ],
-  runs: [
-    {
-      id: "r1",
-      thread_id: "one",
-      task_id: "t1",
-      agent_id: "a",
-      agent_version: "1",
-    },
-    {
-      id: "r2",
-      thread_id: "two",
-      task_id: "t2",
-      agent_id: "a",
-      agent_version: "1",
-    },
-  ],
-  registry: [
-    {
-      id: "a",
-      version: "1",
-      kind: "agent",
-      config: {
-        model: { id: "m", version: "1" },
-        tools: [{ id: "tool", version: "1" }],
-      },
-    },
-  ],
-};
-test("default navigation has exactly collaboration and Kanban", () => {
-  assert.deepEqual(primaryDestinations, ["collaboration", "kanban"]);
+const tasks = [
+  { id: "t1", thread_id: "one", status: "RUNNING" },
+  { id: "t2", thread_id: "two", status: "COMPLETED" },
+];
+test("the root route opens collaboration", () => {
   assert.equal(resolveLocation("/").section, "collaboration");
 });
 test("management deep links resolve under settings", () => {
@@ -62,34 +28,34 @@ test("management deep links resolve under settings", () => {
 });
 test("undocumented views open their existing contextual owner", () => {
   const migrations = [
-    ["workingFiles", "collaboration", "files", "node"],
-    ["generation", "creator", "generation", "node"],
-    ["authorization", "trust", "authorization", "node"],
-    ["semantic", "settings", "semantic", "registry"],
-    ["transactions", "collaboration", "progress", "node"],
+    ["workingFiles", "files", "node", "/collaboration?view=files"],
+    ["generation", "generation", "node", "/creator?view=generation"],
+    ["authorization", "authorization", "node", "/trust?view=authorization"],
+    [
+      "semantic",
+      "semantic",
+      "registry",
+      "/settings?view=registry&focus=semantic",
+    ],
+    ["transactions", "progress", "node", "/collaboration?view=progress"],
   ];
-  for (const [view, section, integration, settings] of migrations) {
+  for (const [view, integration, settings, canonical] of migrations) {
+    const [owner, query] = canonical.split("?");
+    const next = resolveLocation(owner, `?${query}&channel=one`);
+    assert.equal(next.legacy, false);
+    assert.equal(next.integration, integration);
+    assert.equal(next.channel, "one");
     for (const path of [
       `/${view}?channel=one`,
       `/settings?view=${view}&channel=one`,
     ]) {
       const [pathname, search] = path.split("?");
       const resolved = resolveLocation(pathname, `?${search}`);
-      assert.equal(resolved.section, section);
+      assert.equal(resolved.section, owner.slice(1));
       assert.equal(resolved.integration, integration);
       assert.equal(resolved.settings, settings);
       assert.equal(resolved.channel, "one");
       assert.equal(resolved.legacy, true);
-      const canonical = destination(section, {
-        channel: "one",
-        settings,
-        integration,
-        focus: integration === "semantic" ? "semantic" : undefined,
-      });
-      const [nextPath, nextSearch] = canonical.split("?");
-      const next = resolveLocation(nextPath, `?${nextSearch}`);
-      assert.equal(next.legacy, false);
-      assert.equal(next.integration, integration);
     }
   }
   assert.deepEqual(visibleSettingsSections, [
@@ -120,19 +86,6 @@ test("legacy conversation and threads routes lead to collaboration", () => {
 });
 test("legacy mesh opens the Kanban", () =>
   assert.equal(resolveLocation("/mesh").section, "kanban"));
-test("URL navigation preserves channel and exact entity identity", () => {
-  const focus = JSON.stringify([
-    "entity",
-    "aidash://home",
-    "agent",
-    "a/a",
-    "1",
-  ]);
-  const url = destination("creator", { channel: "one", focus });
-  const [p, q] = url.split("?");
-  assert.equal(resolveLocation(p, `?${q}`).focus, focus);
-  assert.equal(resolveLocation(p, `?${q}`).channel, "one");
-});
 test("router query round trip keeps JSON shaped agent keys as plain strings", () => {
   const focus = JSON.stringify([
     "entity",
@@ -144,7 +97,9 @@ test("router query round trip keeps JSON shaped agent keys as plain strings", ()
   const search = stringifyQuery({ channel: "one", focus });
   assert.equal(new URLSearchParams(search).get("focus"), focus);
   assert.deepEqual(parseQuery(search), { channel: "one", focus });
-  assert.equal(resolveLocation("/creator", search).focus, focus);
+  const resolved = resolveLocation("/creator", search);
+  assert.equal(resolved.focus, focus);
+  assert.equal(resolved.channel, "one");
 });
 test("unrecognized settings section cannot become an arbitrary route", () =>
   assert.equal(
@@ -156,7 +111,7 @@ test("explicit inaccessible channel does not silently fall back", () =>
 test("empty channel selection can choose first available channel", () =>
   assert.equal(chooseChannel(threads, "")?.id, "one"));
 test("task progress counts work but does not declare goal completion", () =>
-  assert.deepEqual(taskProgress(data.tasks, "one"), {
+  assert.deepEqual(taskProgress(tasks, "one"), {
     total: 1,
     completed: 0,
     active: 1,

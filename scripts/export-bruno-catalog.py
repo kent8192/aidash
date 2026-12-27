@@ -138,6 +138,8 @@ ADDITIONS = {
     ("GET", "/api/registry/{id}/{version}/script/effects"): ("script-tool-effects", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows", "registry/script_tools"),
+    ("PUT", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows-set", "registry/script_tools"),
     ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
     # Upstream memory promotion/grant routes (develop/0.1.0 31a5eace4f) missing catalog annotations.
     ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),

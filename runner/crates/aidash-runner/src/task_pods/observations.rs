@@ -130,7 +130,11 @@ fn end_reason(pod: Option<&Pod>, recorded: Option<&str>) -> &'static str {
 	}
 }
 
-fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
+pub(crate) fn unschedulable(pod: &Pod) -> bool {
+	condition(pod, "PodScheduled", "False", Some("Unschedulable"))
+}
+
+pub(super) fn condition(pod: &Pod, kind: &str, status: &str, reason: Option<&str>) -> bool {
 	pod.status
 		.iter()
 		.flat_map(|s| s.conditions.iter().flatten())
@@ -278,8 +282,7 @@ impl Controller {
 			capacity: if condition(pod, "PodResizePending", "True", Some("Deferred")) {
 				Some("resize_deferred".into())
 			} else {
-				condition(pod, "PodScheduled", "False", Some("Unschedulable"))
-					.then(|| "unschedulable".into())
+				unschedulable(pod).then(|| "unschedulable".into())
 			},
 			base,
 		})

@@ -25,7 +25,11 @@ export function renderAlertBanner(
   `;
 }
 
-export function renderConflictBanner(message: string): SafeHtml {
+export function renderConflictBanner(
+  message: string,
+  reloadUrl = "/view",
+  reloadTarget = "#app-content",
+): SafeHtml {
   return html`
     <div class="cv-alert cv-conflict-banner" role="alert" data-conflict="true">
       <div>
@@ -37,8 +41,8 @@ export function renderConflictBanner(message: string): SafeHtml {
       <button
         type="button"
         class="cv-btn cv-btn-primary cv-btn-sm"
-        hx-get="/view"
-        hx-target="#app-content"
+        hx-get="${reloadUrl}"
+        hx-target="${reloadTarget}"
         hx-swap="innerHTML"
       >
         Refresh

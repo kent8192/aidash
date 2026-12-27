@@ -34,7 +34,10 @@ export function registerActionRoutes(router: Router<AppDeps>): void {
       "",
       "success",
     );
-    return htmlResponse(await renderActiveView(ctx, placement, 0, banner));
+    return htmxResponse(await renderActiveView(ctx, placement, 0, banner), {
+      retarget: "#app-content",
+      reswap: "innerHTML",
+    });
   });
 
   router.post("/records/:id", async (ctx) => {

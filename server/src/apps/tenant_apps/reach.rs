@@ -327,7 +327,7 @@ async fn nodes_now(access: &mut Access, scope: &AppCallerScope) -> Result<Option
 	let id = held.placement_id().ok_or(REFUSED)?;
 	let tenant = access.identity.tenant.clone();
 	let viewer = Viewer::of(access).await?;
-	let placed = repository::get_placement(&mut **access.tx, &tenant, id).await?;
+	let placed = repository::get_placement_shared(&mut **access.tx, &tenant, id).await?;
 	let (placement, approvals) = match placed {
 		Some(placement) => {
 			if placement.spec.app_id != app.id || !viewer.admitted_by(&placement, None) {
@@ -397,7 +397,8 @@ pub(crate) async fn within_placement(
 	let Some(id) = duties::placement_of(&mut **access.tx, &tenant, duty).await? else {
 		return Ok(flows);
 	};
-	let Some(placed) = repository::get_placement(&mut **access.tx, &tenant, id).await? else {
+	let Some(placed) = repository::get_placement_shared(&mut **access.tx, &tenant, id).await?
+	else {
 		return Ok(Vec::new());
 	};
 	let mut viewer = Viewer::of(access).await?;
@@ -428,6 +429,15 @@ pub(crate) async fn within_placement(
 /// Refuses work under a scope that [`current_scope`] narrowed, when the app has
 /// lost one of its Nodes since. The caller asks again and gets what is left.
 pub(crate) async fn confirm(access: &mut Access, scope: &AppCallerScope) -> Result<()> {
+	if scope.caller_kind == AppCallerKind::ScriptRun {
+		if !scope.data_flows.is_empty() {
+			let current = data_flows::of_caller(access, scope).await?;
+			if !scope.data_flows.iter().all(|flow| current.contains(flow)) {
+				return Err(REFUSED);
+			}
+		}
+		return Ok(());
+	}
 	let Some(now) = nodes_now(access, scope).await? else {
 		return Ok(());
 	};

@@ -291,6 +291,10 @@ _Avoid_: lock timeout, transaction pending
 An External Identity mapped to a subject that its Tenant's policy permits to decide Registration Requests addressed to that Tenant, issue its Invitations, create user subjects for approved requests, place user and agent subjects in Assignable Groups, disable that Tenant's Mappings, and read and replace that Tenant's policy. It needs no Tenant Binding, and it remains an ordinary user of the Tenant through the same Mapping. Aidash refuses any change by a Tenant's own members that would leave it without a Tenant Administrator.
 _Avoid_: tenant admin, tenant operator, owner, scoped Deployment Administrator
 
+**Initial Policy**:
+The policy Aidash gives a new Tenant. It includes the Assignable Groups `administrators` and `members` and the policies that grant them access. A whole-policy replacement can remove these entries. The Tenant's current policy determines who can administer it.
+_Avoid_: standard groups, default policy, built-in groups
+
 **Assignable Group**:
 A group that a Tenant's policy marks as one Tenant Administrators may add user and agent subjects to or remove them from without replacing the policy. It is the only authority a Tenant Administrator can confer without permission to replace the policy.
 _Avoid_: admin group, delegable role
@@ -761,7 +765,7 @@ The evidence for one Inference Attempt about which prior input remained stable, 
 _Avoid_: Usage Record, prompt transcript
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads and Unloads preserve it until a rewrite such as a Head Rebase, compaction, redaction, lost source access, rendition change or replacing earlier media with Media Omission.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads preserve it until a rewrite such as a Head Rebase, compaction, redaction, lost source access, rendition change or replacing earlier media with Media Omission.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
@@ -769,11 +773,11 @@ Everything a model request carries before its first conversation item: the Tenan
 _Avoid_: system prompt, preamble
 
 **Exposure Entry**:
-An item appended to a Run's history where a Load or Unload takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools, newly loaded Skill bodies and notices of unavailable or available-again capabilities. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
+An item appended to a Run's history where a Load takes effect, right after the tool outputs of the step that made it. It carries the definitions of newly loaded tools and newly loaded Skill bodies. It stays in the Context Journal; a Head Rebase or compaction drops it from the Context Projection.
 _Avoid_: tool update message, exposure event
 
 **Head Rebase**:
-Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a Load would exceed a budget that counts everything the model still sees. Earlier Exposure Entries leave the Context Projection and the Load then proceeds, at the cost of one cache miss.
+Rewriting a Run's Request Head from its current Exposure set, without summarizing, when a provider-owned tool is loaded, when Mandatory exposure changes across a Topology Migration, or when overflow recovery evicts dynamically loaded capabilities. Earlier Exposure Entries leave the Context Projection, at the cost of one cache miss.
 _Avoid_: re-prime, cache reset
 
 **Cache Scope**:
@@ -883,15 +887,11 @@ The capability definitions and Skill bodies carried by one model request. Only a
 _Avoid_: Active tools, visible tools, tool list
 
 **Load**:
-A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loading never installs a package, widens authority, or changes the Binding snapshot.
-_Avoid_: Activate, enable, install
-
-**Unload**:
-A Run's model removing a loaded capability or Skill body from the Exposure set of its later requests: calls to it are refused before dispatch. Where Exposure Entries carry changes, the definition stays visible until the next Request Head rewrite and frees no budget before then. Mandatory exposure cannot be unloaded.
-_Avoid_: Deactivate, disable, evict
+A Run's model bringing a Discoverable capability into the Exposure set of its later requests. Loaded capabilities stay in the Exposure set across ordinary compaction and leave only if emergency overflow recovery evicts dynamically loaded entries; loading never installs a package, widens authority, or changes the Binding snapshot.
+_Avoid_: Activate, enable, install, unload (retired in ADR 0272)
 
 **Mandatory exposure**:
-The capabilities a deferred Exposure policy always carries: the Required Bindings and the means to find, describe, load and unload capabilities. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.
+The capabilities a deferred Exposure policy always carries: the Required Bindings, the means to find, describe and load capabilities, `Memory Lookup` while Built-in Memory L0 is enabled, and any Subnode coordination, Journal Query or delivery tools the host injects for the Run's execution context. An Agent definition whose Mandatory exposure cannot fit its model is rejected rather than run with less.
 _Avoid_: Core tools, always-on tools, mandatory envelope
 
 **Eager binding**:
@@ -1071,7 +1071,7 @@ A contiguous run of tool calls from one model response, kept in the model's orde
 _Avoid_: Parallel group, wave, fan-out
 
 **Tool Parallelism**:
-The number of one Run's tool calls executing at once. It never exceeds the Run's pinned ceiling or the ceiling of the process executing the Run, and both default to one.
+The number of one Run's tool calls executing at once. Runs share the process's slots for batched calls. `AIDASH_TOOL_PARALLELISM` sets the process ceiling from 1 to 4 and defaults to 1. The server fixes the internal Run ceiling at 64.
 _Avoid_: Concurrency (unqualified), worker slots
 
 **Tool call approval**:
@@ -1409,8 +1409,8 @@ _Avoid_: priority, override order, trust order
 The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
-**Goal judge** (ADRs 0161 and 0211):
-The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
+**Goal judge** (ADRs 0161, 0211 and 0273):
+An independent Agent that assesses whether a Goal is met, not yet met or impossible once Aidash's required checks pass. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review.
 _Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
@@ -1537,6 +1537,18 @@ _Avoid_: Breaker Hold, revoked queue, cancelled queue
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
 
+**Judgment Run** (ADR 0273):
+The Goal judge's independent investigation of one Goal. It can verify the submitted work and report defects, but cannot repair or publish the work or require judgment of its own.
+_Avoid_: correction Run, Participant Run
+
+**Investigation Turn** (ADR 0273):
+One step in a Judgment Run in which the judge seeks evidence or returns a verdict. Retrying the same step keeps its identity. Continuing after a tool result starts a new step.
+_Avoid_: Inference Attempt, correction round
+
+**Shared Conversation Context** (ADR 0273):
+The parts of the working Agent's latest compacted conversation, or those of an item's final submitters, that the Goal judge may use to assess the Goal. Each shared record requires current access for both the judge and the Agent under review.
+_Avoid_: shared permissions, agent clone
+
 **Item Evidence** (ADR 0211):
 The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
 _Avoid_: Decision Evidence, Participant transcript
@@ -1549,8 +1561,8 @@ _Avoid_: Completion Gate, model verdict
 A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
 _Avoid_: Judgment Hold, stale manifest, retry backoff
 
-**Judgment Hold** (ADRs 0211 and 0238):
-A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, or a failure retry ceiling was reached. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+**Judgment Hold** (ADRs 0211, 0238 and 0273):
+A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, a failure retry ceiling was reached, or the judge needs approval for more investigation time or dispatches. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
 _Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
 
 **Independent Reading** (ADR 0211):

@@ -369,6 +369,24 @@ async fn handle_app_request(
 				"version": parsed.version,
 			}));
 		}
+		let current = crate::apps::identity::services::policies::request_review_for(
+			access,
+			&f.store,
+			&f.config.deployment,
+			&node,
+			&EntityRef {
+				id: parsed.app_id.clone(),
+				version: parsed.version.clone(),
+			},
+		)
+		.await?;
+		if current.ready {
+			return Ok(json!({
+				"status": "already_approved",
+				"app_id": parsed.app_id,
+				"version": parsed.version,
+			}));
+		}
 		let request_id = Uuid::now_v7();
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("catalog_approval_requests"))
@@ -400,7 +418,7 @@ async fn handle_app_request(
 					.expr(Expr::value(parsed.version.clone()))
 					.expr(Expr::value(requester))
 					.expr(Expr::value(reason))
-					.expr(Expr::value(stored.manifest_digest))
+					.expr(Expr::value(current.closure_digest))
 					.expr(Expr::value("open"))
 					.expr(Expr::cust("NULL"))
 					.expr(Expr::cust("NULL"))
@@ -410,11 +428,7 @@ async fn handle_app_request(
 					.to_owned(),
 			)
 			.build(PostgresQueryBuilder);
-		access
-			.tx
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
+		access.tx.execute(&sql, convert_values(values)).await?;
 		Ok(json!({
 			"status": "requested",
 			"request_id": request_id,

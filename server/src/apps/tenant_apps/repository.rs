@@ -622,6 +622,31 @@ pub async fn get_placement(
 		.transpose()
 }
 
+pub async fn get_placement_shared(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	placement_id: Uuid,
+) -> Result<Option<StoredPlacement>> {
+	let held = lock_order::late::query_optional(
+		&mut *tx,
+		LockResource::AppPlacements,
+		vec![LockKey::Uuid(placement_id)],
+		LockMode::Share,
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		Query::select()
+			.column("id")
+			.from("app_placements")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(placement_id)))
+			.to_owned(),
+	)
+	.await?;
+	if held.is_none() {
+		return Ok(None);
+	}
+	get_placement(tx, tenant, placement_id).await
+}
+
 pub async fn get_placement_for_update(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

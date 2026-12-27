@@ -162,6 +162,32 @@ fn nothing_pending_finishes() {
 }
 
 #[test]
+fn a_refused_completion_cannot_retry_the_same_abandonment_or_name_an_unseen_child() {
+	let visible = summary(1, false, vec![unassigned(1, true, false)]);
+	let told = BTreeSet::from([id(1)]);
+	assert!(matches!(
+		decide_children(&visible, &told),
+		ChildrenDecision::FinishAbandoning(_)
+	));
+	assert_eq!(
+		after_refusal(&visible, &told),
+		ChildrenDecision::AskAboutUnresolved
+	);
+	assert_eq!(
+		after_refusal(&ChildTaskSummary::default(), &told),
+		ChildrenDecision::AskAboutUnresolved
+	);
+	assert_eq!(
+		after_refusal(&visible, &none()),
+		ChildrenDecision::Tell(visible.unassigned)
+	);
+	assert_eq!(
+		after_refusal(&summary(1, false, vec![]), &told),
+		ChildrenDecision::Wait
+	);
+}
+
+#[test]
 fn a_failed_child_goes_to_a_person_first() {
 	let summary = summary(2, true, vec![unassigned(1, true, false)]);
 	assert_eq!(

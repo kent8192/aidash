@@ -982,6 +982,7 @@ pub async fn notify(
 	input: Value,
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository;
+	use aidash_domain::coordination::call::CallRefusal;
 	let input: aidash_application::duties::tool::Notify =
 		serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
 	if !run.is_local(f.config.deployment.as_str()) {
@@ -1045,6 +1046,13 @@ pub async fn notify(
 		async |_| Ok(()),
 	)
 	.await?;
+	// Federation has no route back to the sending Node. Only this case
+	// follows from the caller's own address, without probing another Node.
+	if target == f.config.deployment.node(run.node.clone()) {
+		return Err(Error::ToolRefused(
+			CallRefusal::DutyNotifySameNode.refused(),
+		));
+	}
 	let sender = aidash_domain::federation::route::Sender {
 		tenant,
 		node: Some(run.node.clone()),

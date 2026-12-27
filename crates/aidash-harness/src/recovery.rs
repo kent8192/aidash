@@ -138,7 +138,15 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
-	if current.control == RunControl::Cancelled {
+	// Cancellation stops new work. A transient publication failure after
+	// the completion fence must retry only that saved delivery.
+	let retry_completion = current.context.final_completion.is_some()
+		&& current.state.tool().is_ok_and(|tool| tool.finalizing)
+		&& matches!(
+			failure,
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::Deferred
+		);
+	if current.control == RunControl::Cancelled && !retry_completion {
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).
@@ -482,31 +490,36 @@ pub async fn recover(
 		store
 			.save(&current, token, transition.effects.event_kind)
 			.await?;
-	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
-		let outage_retries_exhausted = track_outage_exhausted(&mut current, service, now);
-		if attempts <= OUTAGE_RETRIES && !outage_retries_exhausted {
-			apply_and_save(
-				store,
-				&mut current,
-				token,
-				StepObservation::RetryScheduled {
-					retry_kind: RetryKind::Generic,
-					count: attempts,
-					at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
-					waits: 0,
-					wait_kind: WaitKind::Service,
-					detail: failure.message(),
-					transient: Some(TransientError::Service),
-					semantic_reason: None,
-					decider_retry: None,
-					node_retry: None,
-					track_outage_service: None,
-				},
-				now,
-			)
-			.await?;
-			return Ok(true);
+	} else if match &failure {
+		ExecutionFailure::ServiceOutage(service) => {
+			// Keep tracking the outage even after the retry limit.
+			!track_outage_exhausted(&mut current, service, now) && attempts <= OUTAGE_RETRIES
 		}
+		ExecutionFailure::OperatorNeeded(_) => attempts <= OUTAGE_RETRIES,
+		_ => false,
+	} {
+		apply_and_save(
+			store,
+			&mut current,
+			token,
+			StepObservation::RetryScheduled {
+				retry_kind: RetryKind::Generic,
+				count: attempts,
+				at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+				waits: 0,
+				wait_kind: WaitKind::Service,
+				detail: failure.message(),
+				transient: Some(TransientError::Service),
+				semantic_reason: None,
+				decider_retry: None,
+				node_retry: None,
+				track_outage_service: None,
+			},
+			now,
+		)
+		.await?;
+		return Ok(true);
+	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
 		if !wait_outage(
 			store,
 			&mut current,
@@ -540,29 +553,6 @@ pub async fn recover(
 		}
 	} else if let ExecutionFailure::OperatorNeeded(ref refusal) = failure {
 		// Only a person can end this: the bounded retries, then a pause.
-		if attempts <= OUTAGE_RETRIES {
-			apply_and_save(
-				store,
-				&mut current,
-				token,
-				StepObservation::RetryScheduled {
-					retry_kind: RetryKind::Generic,
-					count: attempts,
-					at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
-					waits: 0,
-					wait_kind: WaitKind::Service,
-					detail: failure.message(),
-					transient: Some(TransientError::Service),
-					semantic_reason: None,
-					decider_retry: None,
-					node_retry: None,
-					track_outage_service: None,
-				},
-				now,
-			)
-			.await?;
-			return Ok(true);
-		}
 		store
 			.pause(
 				&current,
@@ -787,6 +777,15 @@ pub async fn recover(
 			now,
 		)
 		.await?;
+		if matches!(failure, ExecutionFailure::DatabaseUnavailable) {
+			tracing::debug!(
+				run = %current.id,
+				waits,
+				retry_count = attempts - 1,
+				retry_at = %(now + delay),
+				"worker database wait saved without spending a retry"
+			);
+		}
 		return Ok(true);
 	} else if current.state.failure_delivery() {
 		retry_failure_delivery(store, &mut current, token, &failure, now).await?;

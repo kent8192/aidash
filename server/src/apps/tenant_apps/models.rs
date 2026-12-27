@@ -1,7 +1,7 @@
 //! Reinhardt ORM models for Tenant Apps persistence (#1658).
 //!
-//! Field definitions match `workspaces/0159_tenant_apps.rs`,
-//! `workspaces/0161_tenant_apps_state.rs` and `workspaces/0162_app_trials.rs`.
+//! Field definitions match `workspaces/0161_tenant_apps.rs`,
+//! `workspaces/0163_tenant_apps_state.rs` and `workspaces/0164_app_trials.rs`.
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;
 use reinhardt::model;

@@ -172,10 +172,55 @@ impl CoreFixture {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 			#[cfg(feature = "capability-runtime-tests")]
 			if let Some(id) = self.runtime_space {
-				use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+				use aidash_application::ports::capabilities::execution_pod::{
+					ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime,
+				};
 				let runner = self.task_pod_runner();
 				aidash_server::database::run_owner(aidash_server::database::run_root(
-					async |outside| runner.delete(outside, &id.to_string()).await,
+					async |outside| {
+						let space = id.to_string();
+						async fn confirm(
+							outside: &mut aidash_application::OutsideTx,
+							call: impl AsyncFn(
+								&mut aidash_application::OutsideTx,
+							) -> Result<(), ExecutionPodError>,
+						) -> Result<(), ExecutionPodError> {
+							for delay in [1, 2, 4, 8, 16] {
+								match call(outside).await {
+									Err(ExecutionPodError::Remote {
+										code: ExecutionPodErrorCode::PurgeUnconfirmed,
+										..
+									}) => {
+										tokio::time::sleep(std::time::Duration::from_secs(delay))
+											.await
+									}
+									result => return result,
+								}
+							}
+							call(outside).await
+						}
+						confirm(outside, async |tx| runner.delete(tx, &space).await).await?;
+						// Pod deletion leaves its Task Layer intact (ADR 0217). Release
+						// each fixture volume before dropping the database that names it.
+						let directory = runner.directory.as_ref().expect("fixture directory");
+						for placement in directory.placements(Some(id), None, None).await? {
+							let (_, claim) = directory.lease(&placement, true).await?;
+							let body =
+								aidash_application::ports::capabilities::runner::layer_release(
+									id,
+									claim.as_deref(),
+									placement.fence.task_generation,
+								);
+							confirm(outside, async |tx| {
+								runner
+									.lifecycle_call(tx, "/v2/layer/release", &body, &placement)
+									.await
+									.map(|_| ())
+							})
+							.await?;
+						}
+						Ok::<(), ExecutionPodError>(())
+					},
 				))
 				.await
 				.unwrap();
@@ -242,6 +287,7 @@ enum FixtureRunner {
 	#[cfg(feature = "capability-runtime-tests")]
 	Profile,
 	Stub(EndpointFuture),
+	Preview,
 }
 
 struct WorkerControl {
@@ -318,6 +364,15 @@ fn core_runtime(
 		f.registry = aidash_server::registry::Registry::new(f.store.pool.clone(), &node)
 			.unwrap()
 			.with_keyless_origins(f.store.keyless.clone());
+		// Register the Agent with preview support before admission. Each
+		// preview scenario supplies its own Runner for the actual start.
+		let runner = match runner {
+			FixtureRunner::Preview => {
+				f.store.preview_domain = Some("localhost".into());
+				FixtureRunner::Stub(async { "http://127.0.0.1:19999".into() }.boxed().shared())
+			}
+			other => other,
+		};
 		let mut profile = match runner {
 			#[cfg(feature = "capability-runtime-tests")]
 			FixtureRunner::Profile => {
@@ -326,7 +381,7 @@ fn core_runtime(
 				f.config.scratch_policy.task_pods.capacity_wait_minutes = Some(1);
 				(*Runtime::from_env().unwrap().0).clone()
 			}
-			FixtureRunner::Disabled | FixtureRunner::Stub(_) => Profile {
+			FixtureRunner::Disabled | FixtureRunner::Stub(_) | FixtureRunner::Preview => Profile {
 				admission: true,
 				outbound_origins: vec!["https://example.com".into()],
 				storage: core_storage.path().to_owned(),

@@ -1,4 +1,5 @@
 //! Coalesced App API read auditing and Run Read dependency recording (#1866 d14, d15).
+use super::framework;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::identity::tenant_administration::NODE_READ;
 use aidash_domain::nodes::NodeName;
@@ -10,10 +11,6 @@ use reinhardt::query::{
 	QueryStatementBuilder,
 };
 use uuid::Uuid;
-
-fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
-	Error::from(error.into())
-}
 
 /// Records an App API read decision.
 ///
@@ -97,6 +94,8 @@ pub(super) enum AppSource {
 	},
 	NodeAdminister,
 	Thread(Uuid),
+	/// A Task returned from a list, rechecked with both thread and task provenance.
+	Task { id: Uuid, thread: Uuid },
 	/// A question or approval a Run waits on, by its own reading rule.
 	HumanRequest(Uuid),
 	Viewer(String),

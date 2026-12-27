@@ -107,9 +107,9 @@ pub trait DutyScope: Send {
 	/// The Tenant's Duties. The adapter serializes registrations of one
 	/// Tenant so two cannot pass a Tier cap together.
 	async fn count(&mut self) -> Result<i64>;
-	/// Opens the Duty's own Thread in the Node and Scratch Space of
-	/// `from`, created by the Requester, with the Duty's title and its
-	/// mission as the first message (#1008, ADR 0140).
+	/// Opens the registration Thread in the default Scratch Space of the
+	/// Node hosting `from`. The Requester's first message contains the
+	/// Duty's title and mission.
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
 	/// Opens it in `node`, for a Duty registered from no Thread, when the
 	/// Requester may start a Thread there.

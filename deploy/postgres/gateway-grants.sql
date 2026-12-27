@@ -86,7 +86,7 @@ BEGIN
     ('aidash_preview', 'SELECT (tenant, node, sequence, created_at)', ARRAY['events']),
     ('aidash_preview', 'SELECT (tenant, revision)', ARRAY['authorization_revisions']),
     ('aidash_preview', 'SELECT (id, tenant, node, name)', ARRAY['collections']),
-    ('aidash_preview', 'SELECT (id, tenant, node, collection_id, record_id, version, change_kind, changed_at)', ARRAY['collection_record_versions']),
+    ('aidash_preview', 'SELECT (id, tenant, node, collection_id, record_id, version, change_kind, changed_at, xmin)', ARRAY['collection_record_versions']),
     ('aidash_preview', 'SELECT (id, tenant, subject, resource, scopes, refresh_expires_at, access_expires_at, state)', ARRAY['oauth_connections']),
     ('aidash_preview', 'SELECT', ARRAY['app_trials']),
     ('aidash_preview', 'SELECT, UPDATE (used_at)', ARRAY['core_preview_tickets']),

@@ -20,7 +20,34 @@ use reinhardt::query::{
 	QueryStatementBuilder, TableRef,
 };
 use serde_json::Value;
-pub(crate) struct NativeCatalog<'a>(pub(crate) &'a mut Access);
+use std::collections::BTreeMap;
+
+pub(crate) struct NativeCatalog<'a>(pub(crate) &'a mut Access, Option<Box<ListRestrictions>>);
+
+/// Only the raw inputs from one listing's FOR SHARE OF c. Missing keys still need
+/// a lookup (notably built-ins), while a present SQL NULL is unrestricted.
+#[derive(Default)]
+struct ListRestrictions {
+	tenant: String,
+	node: String,
+	epoch: u64,
+	rows: BTreeMap<(String, String), Option<Value>>,
+}
+
+impl<'a> NativeCatalog<'a> {
+	pub(crate) fn new(access: &'a mut Access) -> Self {
+		Self(access, None)
+	}
+
+	pub(crate) fn for_list(mut self) -> Self {
+		if !self.0.inherited_lease && !self.0.read_lookups.walking() && !self.0.has_state_preload()
+		{
+			self.1 = Some(Box::default());
+		}
+		self
+	}
+}
+
 fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 	tail == format!("{}@{}", reference.id, reference.version)
 }
@@ -243,7 +270,10 @@ async fn own_document(access: &mut Access, reference: &EntityRef) -> Result<Opti
 	}
 	Ok(document)
 }
-async fn documents(access: &mut Access) -> Result<Vec<Value>> {
+async fn documents(
+	access: &mut Access,
+	mut restrictions: Option<&mut ListRestrictions>,
+) -> Result<Vec<Value>> {
 	let node = access.catalog_node().await?;
 	let mut documents: Vec<Value> = if access.lease_holds_locks() {
 		let query = Query::select()
@@ -302,7 +332,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.scalar_all(&mut **access.tx)
 			.await?
 	} else {
-		let query = Query::select()
+		let mut query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
 			.join(
@@ -353,6 +383,12 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
 			.to_owned();
 
+		if let Some(list) = restrictions.as_deref_mut() {
+			list.tenant.clone_from(&access.identity.tenant);
+			list.node = node.to_string();
+			list.epoch = access.tx.lock_epoch();
+			query.columns(["entry_id", "entry_version", "restriction"].map(|column| ("c", column)));
+		}
 		let keys = vec![LockKey::Text(format!("{}:*", node.as_str()))];
 		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
 		lock_order::query_all(
@@ -367,7 +403,13 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 		)
 		.await?
 		.into_iter()
-		.map(|row| row.try_get("metadata"))
+		.map(|row| {
+			if let Some(list) = restrictions.as_deref_mut() {
+				let key = (row.try_get("entry_id")?, row.try_get("entry_version")?);
+				list.rows.insert(key, row.try_get("restriction")?);
+			}
+			row.try_get("metadata")
+		})
 		.collect::<Result<Vec<Value>>>()?
 	};
 
@@ -451,7 +493,7 @@ async fn system_document(
 	if let Some(stored) = access.state_definition(reference) {
 		stored?;
 	} else {
-		crate::apps::registry::models::transaction_records::definition(
+		crate::apps::registry::models::transaction_records::require_definition(
 			&mut **access.tx,
 			&reference.id,
 			&reference.version,
@@ -473,7 +515,18 @@ impl NativeCatalog<'_> {
 			.0
 			.state_restriction(node.as_str(), reference)
 			.or_else(|| self.0.read_lookups.restriction(node.as_str(), reference))
-		{
+			.or_else(|| {
+				let list = self.1.as_ref()?;
+				if list.tenant != self.0.identity.tenant
+					|| list.node != node.as_str()
+					|| list.epoch != self.0.tx.lock_epoch()
+				{
+					return None;
+				}
+				list.rows
+					.get(&(reference.id.clone(), reference.version.clone()))
+					.cloned()
+			}) {
 			Some(restriction) => restriction,
 			None => {
 				let restriction: Option<Value> = crate::database::native::query_scalar(
@@ -641,7 +694,7 @@ impl CatalogScope for NativeCatalog<'_> {
 			.map_err(Into::into)
 	}
 	async fn documents(&mut self) -> aidash_application::Result<Vec<Value>> {
-		let rows = documents(self.0).await?;
+		let rows = documents(self.0, self.1.as_deref_mut()).await?;
 		self.0.prepare_state_restrictions().await?;
 		self.0.remember_state_documents(&rows).await?;
 		self.0.prepare_state_marketplace(&rows).await?;

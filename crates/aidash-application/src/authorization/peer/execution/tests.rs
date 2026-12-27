@@ -15,6 +15,7 @@ struct Scope {
 	subjects: Vec<String>,
 	context: Value,
 	calls: Vec<(String, Vec<String>)>,
+	queried_refs: Vec<EntityRef>,
 	active: bool,
 	model_kind: String,
 	denied_action: Option<String>,
@@ -32,6 +33,7 @@ impl Scope {
 			subjects: vec!["mapped".into()],
 			context: json!({"source_subject":"human"}),
 			calls: vec![],
+			queried_refs: vec![],
 			active: true,
 			model_kind: "model".into(),
 			denied_action: None,
@@ -134,11 +136,15 @@ impl PeerInspectionScope for Scope {
 	}
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry> {
 		self.call(action);
-		if self.missing_action.as_deref() == Some(action) {
-			return Err(Error::NotFound(format!(
+		self.queried_refs.push(reference.clone());
+		let missing = || {
+			Error::NotFound(format!(
 				"registry entry {}@{} was not found",
 				reference.id, reference.version
-			)));
+			))
+		};
+		if self.missing_action.as_deref() == Some(action) {
+			return Err(missing());
 		}
 		if self.denied_action.as_deref() == Some(action) {
 			if action == "decision.invoke" {
@@ -154,7 +160,7 @@ impl PeerInspectionScope for Scope {
 			.definitions
 			.iter()
 			.find(|d| d.identity.local() == *reference)
-			.expect("admitted fixture definition")
+			.ok_or_else(missing)?
 			.definition
 			.clone();
 		if entry.kind == "model" {
@@ -392,4 +398,83 @@ async fn configurator_is_refused_before_remote_admission_or_catalog_access() {
 		Error::RemoteExecutionRefused(Refusal::InvalidExecutor)
 	));
 	assert!(scope.calls.is_empty());
+}
+
+#[tokio::test]
+async fn inspect_retained_preserves_retired_capability_unload_without_catalog_approval() {
+	let admitted = inspect(&mut Scope::new(), "aidash://home", &input())
+		.await
+		.unwrap();
+	let unload =
+		aidash_domain::registry::bindings::canonical_retired_capability_unload("aidash://receiver");
+	let unload_digest = digest(&json!(unload));
+	let mut pinned = admitted;
+	pinned.binding_snapshot.definitions.push(
+		aidash_domain::registry::bindings::ResolvedDefinition {
+			identity: aidash_domain::registry::bindings::QualifiedRef {
+				registry_deployment: "aidash://receiver".into(),
+				id: unload.id.clone(),
+				version: unload.version.clone(),
+			},
+			digest: unload_digest.clone(),
+			definition: unload.clone(),
+		},
+	);
+	pinned.definitions.push(Definition {
+		entry: EntityRef {
+			id: unload.id.clone(),
+			version: unload.version.clone(),
+		},
+		kind: "tool".into(),
+		digest: unload_digest,
+		metadata: unload.clone(),
+	});
+	// Inspection definitions are ordered by the canonical (id, version) key.
+	pinned
+		.definitions
+		.sort_by(|a, b| (&a.entry.id, &a.entry.version).cmp(&(&b.entry.id, &b.entry.version)));
+
+	// Receiver Scope does NOT seed `aidash.capability_unload` in its catalog,
+	// yet inspect_retained succeeds without querying the catalog for it and
+	// preserves the historical definition entry so federation admission counts
+	// match while Home/foreign_reads skip it.
+	let mut positive_scope = Scope::new();
+	let inspection = inspect_retained(&mut positive_scope, "aidash://home", &input(), &pinned)
+		.await
+		.unwrap();
+	assert_eq!(inspection.definitions, pinned.definitions);
+	assert!(
+		!positive_scope
+			.queried_refs
+			.iter()
+			.any(|r| r.id == "aidash.capability_unload"),
+		"canonical retired capability_unload must not trigger catalog lookup"
+	);
+
+	// Tampered metadata claiming `operation: "capability_unload"` must NOT bypass catalog checks.
+	let mut spoofed = pinned;
+	let spoof = spoofed
+		.binding_snapshot
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity.id == "aidash.capability_unload")
+		.unwrap();
+	spoof
+		.definition
+		.description
+		.insert("en".into(), "Tampered".into());
+	spoof.digest = digest(&json!(spoof.definition));
+	let mut spoofed_scope = Scope::new();
+	assert!(matches!(
+		inspect_retained(&mut spoofed_scope, "aidash://home", &input(), &spoofed).await,
+		Err(Error::RemoteExecutionRefused(Refusal::CatalogApproval))
+	));
+	assert!(
+		spoofed_scope
+			.queried_refs
+			.iter()
+			.any(|r| r.id == "aidash.capability_unload"),
+		"spoofed capability_unload must reach catalog lookup instead of bypassing it: {:?}",
+		spoofed_scope.queried_refs
+	);
 }

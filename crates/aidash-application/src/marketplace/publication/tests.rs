@@ -499,6 +499,66 @@ async fn an_unchanged_replay_is_authorized_and_never_duplicates_the_publication_
 	assert!(scope.calls.iter().any(|c| c == "marketplace.publish"));
 	assert!(scope.calls.iter().any(|c| c == "marketplace.read"));
 }
+/// Carry a verified pre-migration package through the production publication
+/// path in another Tenant, including the live consent check.
+pub(in crate::marketplace) async fn redistribute_frozen_agent(
+	source: &Version,
+	model: Entry,
+	mut copy: Entry,
+) -> Version {
+	let mut scope = Fixture::new();
+	let audience = Audience {
+		revision: 1,
+		tenants: BTreeSet::from(["owner".to_owned()]),
+	};
+	scope.versions.insert(source.key.clone(), source.clone());
+	scope.audiences.insert(source.key.clone(), audience.clone());
+	scope.entries.insert(model.id.clone(), model);
+	copy.id = "installed-agent".into();
+	copy.installation = Some(Projection {
+		installation: "installed".into(),
+		tenant: "owner".into(),
+		revision: 1,
+		contract: 1,
+	});
+	scope.entries.insert(copy.id.clone(), copy.clone());
+	scope.revisions.insert(
+		"installed".into(),
+		Revision {
+			installation: "installed".into(),
+			tenant: "owner".into(),
+			revision: 1,
+			entry: copy.clone(),
+			digest: source.digest.clone(),
+			config: json!({}),
+			dependencies: vec![],
+			bindings: vec![],
+			source: source.clone(),
+		},
+	);
+	let mut input = command();
+	input.source = aidash_domain::marketplace::definitions::reference(&copy);
+	input.author = "fixture".into();
+	let node = &source.repository;
+	assert!(matches!(
+		prepare(&mut scope, &validation(), &input, node).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+	));
+	scope.grants.insert(key(&(&source.key, "owner")), audience);
+	let result = publish(&mut scope, &validation(), &input, node)
+		.await
+		.unwrap();
+	let version = &scope.versions[result["key"].as_str().unwrap()];
+	assert_eq!(version.manifest_source, source.manifest_source);
+	assert_eq!(version.digest, source.digest);
+	assert!(version.lineage.contains(&ConsentEdge {
+		source: source.key.clone(),
+		redistributor: "owner".into(),
+		grant: SourceGrant::Consent
+	}));
+	version.clone()
+}
+
 #[rstest]
 #[tokio::test]
 async fn installed_republication_retains_the_original_graph_instead_of_local_configuration() {

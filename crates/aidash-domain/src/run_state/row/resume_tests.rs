@@ -18,10 +18,70 @@ fn raw() -> RawRun {
     })).unwrap()
 }
 #[rstest]
+fn a_plain_pause_releases_its_wait_without_rewriting_pending(mut raw: RawRun) {
+	raw.pending["recovery"] = json!({"retry":null});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Person, "route unavailable", None);
+	let update = raw.resume_update(None).unwrap();
+	assert!(update.pending.is_none());
+	assert_eq!(update.wait, ResumeWait::Clear);
+
+	raw.metadata.control = RunControl::Active;
+	assert_eq!(raw.resume_update(None).unwrap().wait, ResumeWait::Keep);
+}
+
+#[rstest]
+fn a_recovery_rewrite_preserves_a_live_timer_wait(mut raw: RawRun) {
+	raw.metadata.phase = RunPhase::Waiting;
+	raw.pending["data"] = json!({
+		"reason":"timer","wake_at":"2030-01-01T00:00:00Z","resume":{"phase":"READY","data":{}}
+	});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Service, "waiting for a timer", None);
+	let update = raw.resume_update(None).unwrap();
+	assert_eq!(update.pending.unwrap()["data"], raw.pending["data"]);
+	assert_eq!(update.wait, ResumeWait::Keep);
+}
+
+#[rstest]
+fn a_system_pause_over_a_timer_restores_the_timer_in_the_locked_update(mut raw: RawRun) {
+	raw.metadata.phase = RunPhase::Waiting;
+	raw.metadata.control_source = crate::ControlSource::System;
+	raw.pending["data"] = json!({
+		"reason":"timer","wake_at":"2030-01-01T00:00:00Z","resume":{"phase":"READY","data":{}}
+	});
+	raw.pending["recovery"] = json!({"retry":null});
+	raw.metadata
+		.causes
+		.wait(WaitKind::Person, "authority withdrawn", None);
+	let update = raw.resume_update(None).unwrap();
+	assert!(update.pending.is_none());
+	assert!(matches!(
+		update.wait,
+		ResumeWait::Restore(CurrentWait {
+			kind: WaitKind::Service,
+			..
+		})
+	));
+}
+
+#[rstest]
+fn queue_hold_fenced_run_refuses_ordinary_resume(mut raw: RawRun) {
+	raw.pending["recovery"]["queue_hold_fenced"] = json!(true);
+	let err = raw.resumed_pending(None).unwrap_err();
+	assert!(
+		matches!(err, crate::Error::Conflict(_)),
+		"expected Conflict for queue_hold_fenced resume, got {err:?}"
+	);
+}
+
+#[rstest]
 fn manual_semantic_retry_clears_only_its_reason_and_schedule_and_preserves_the_continuation(
 	raw: RawRun,
 ) {
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["data"], raw.pending["data"]);
 	assert_eq!(result["state_version"], json!(1));
 	assert_eq!(
@@ -43,7 +103,7 @@ fn a_nonpaused_run_keeps_its_existing_semantic_schedule(
 	#[case] control: RunControl,
 ) {
 	raw.metadata.control = control;
-	assert_eq!(raw.resumed_pending().unwrap(), None);
+	assert_eq!(raw.resumed_pending(None).unwrap(), None);
 }
 #[rstest]
 fn a_pause_without_a_semantic_reason_does_not_clear_ordinary_recovery(mut raw: RawRun) {
@@ -51,12 +111,12 @@ fn a_pause_without_a_semantic_reason_does_not_clear_ordinary_recovery(mut raw: R
 		.as_object_mut()
 		.unwrap()
 		.remove("semantic_reason");
-	assert_eq!(raw.resumed_pending().unwrap(), None);
+	assert_eq!(raw.resumed_pending(None).unwrap(), None);
 }
 #[rstest]
 fn each_manual_retry_starts_a_new_decision_cycle(mut raw: RawRun) {
 	raw.pending["recovery"]["decision_cycle"] = json!(4);
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["recovery"]["decision_cycle"], json!(5));
 }
 #[rstest]
@@ -64,7 +124,7 @@ fn manual_context_retry_clears_its_typed_reason_and_schedule(mut raw: RawRun) {
 	let recovery = raw.pending["recovery"].as_object_mut().unwrap();
 	recovery.remove("semantic_reason");
 	recovery.insert("context_reason".into(), json!("output_truncated"));
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["data"], raw.pending["data"]);
 	assert_eq!(
 		result["recovery"],
@@ -106,7 +166,7 @@ fn executable_resumes_reject_corrupt_state_instead_of_inventing_defaults(
 		"context" => raw.context = Value::Null,
 		_ => panic!("unknown field"),
 	}
-	assert!(raw.resumed_pending().is_err());
+	assert!(raw.resumed_pending(None).is_err());
 }
 #[rstest]
 fn a_failure_delivery_can_resume_without_decoding_a_corrupt_diagnostic_context(mut raw: RawRun) {
@@ -114,7 +174,7 @@ fn a_failure_delivery_can_resume_without_decoding_a_corrupt_diagnostic_context(m
 	raw.context = Value::Null;
 	raw.pending["data"] = json!({"reason":"failure_delivery","target":"CANCELLED",
         "wake_at":"2030-01-01T00:00:00Z","last_delivery_error":"peer unavailable"});
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["data"], raw.pending["data"]);
 	assert_eq!(
 		result["recovery"],
@@ -206,7 +266,7 @@ fn resuming_forgets_the_paused_call_and_keeps_declined_calls(mut raw: RawRun) {
 		"declined_calls".into(),
 		json!([{"key":"run:1:1","kind":"catalog_approval"}]),
 	);
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["data"], raw.pending["data"]);
 	assert!(result["recovery"].get("paused_call").is_none());
 	assert_eq!(
@@ -241,21 +301,13 @@ fn resuming_after_a_node_did_not_answer_gives_a_fresh_set_of_retries(mut raw: Ra
 		"retry".into(),
 		json!({"count":5,"at":"2030-01-01T00:00:00Z"}),
 	);
-	let result = raw.resumed_pending().unwrap().unwrap();
+	let result = raw.resumed_pending(None).unwrap().unwrap();
 	assert_eq!(result["data"], raw.pending["data"]);
 	// The count and the schedule go; the decision cycle does not move.
 	assert_eq!(
 		result["recovery"],
 		json!({"retry":null,"lease_recoveries":1})
 	);
-}
-#[rstest]
-fn a_pause_that_asked_no_retry_of_a_node_is_left_alone(mut raw: RawRun) {
-	raw.pending["recovery"]
-		.as_object_mut()
-		.unwrap()
-		.remove("semantic_reason");
-	assert_eq!(raw.resumed_pending().unwrap(), None);
 }
 
 #[rstest]
@@ -265,7 +317,7 @@ fn a_resumed_run_keeps_its_media_eviction_boundary(mut raw: RawRun) {
 	let context: Context = serde_json::from_value(raw.context.clone()).unwrap();
 	assert_eq!(context.media_replay.left_out_through, Some(key));
 	assert_eq!(
-		raw.resumed_pending().unwrap().unwrap()["data"],
+		raw.resumed_pending(None).unwrap().unwrap()["data"],
 		raw.pending["data"]
 	);
 }
@@ -278,17 +330,11 @@ fn recompaction_requires_the_current_default_pause_and_only_extends_it_once(mut 
 		"last_reduction_tokens":127, "needed_tokens":17});
 	raw.pending["recovery"] = json!({"context_reason":"summary_allowance_exhausted",
 		"summary_exhaustion":pause, "summary_retry_through":43, "retry":null});
-	assert!(
-		raw.resumed_pending_with_recompaction(Some(Uuid::new_v4()))
-			.is_err()
-	);
-	let ordinary = raw.resumed_pending().unwrap().unwrap();
+	assert!(raw.resumed_pending(Some(Uuid::new_v4())).is_err());
+	let ordinary = raw.resumed_pending(None).unwrap().unwrap();
 	assert!(ordinary["recovery"]["manual_summary"].is_null());
 	assert!(ordinary["recovery"]["summary_exhaustion"].is_null());
-	let manual = raw
-		.resumed_pending_with_recompaction(Some(id))
-		.unwrap()
-		.unwrap();
+	let manual = raw.resumed_pending(Some(id)).unwrap().unwrap();
 	assert_eq!(manual["recovery"]["manual_summary"], pause);
 	assert_eq!(manual["recovery"]["summary_retry_through"], 43);
 	assert_eq!(manual["data"], raw.pending["data"]);
@@ -307,11 +353,11 @@ fn recompaction_requires_the_current_default_pause_and_only_extends_it_once(mut 
 		.permits(8, grant)
 	);
 	raw.pending["recovery"]["summary_exhaustion"]["scope"] = json!("run");
-	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	assert!(raw.resumed_pending(Some(id)).is_err());
 	raw.pending["recovery"]["summary_exhaustion"] = pause;
 	raw.pending["recovery"]["context_reason"] = json!("summary_unavailable");
-	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	assert!(raw.resumed_pending(Some(id)).is_err());
 	raw.pending = manual;
 	raw.metadata.control = RunControl::Active;
-	assert!(raw.resumed_pending_with_recompaction(Some(id)).is_err());
+	assert!(raw.resumed_pending(Some(id)).is_err());
 }

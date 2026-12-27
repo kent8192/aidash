@@ -357,19 +357,30 @@ fn covers(reads: &[FlowRead], coverage: &Coverage) -> bool {
 }
 
 /// Whether a result says nothing but that the script ended: an empty Watcher
-/// result, or a Router's `act` or `drop`. Only this may leave a Run that read
-/// data from outside its Node, because the result has no approved destination.
-pub fn says_nothing(output: &serde_json::Value) -> bool {
+/// result, or (when `is_router` is true) a Router's `act` or `drop`. Only this
+/// may leave a Run that read data from outside its Node, because the result
+/// has no approved destination.
+pub fn says_nothing_for(output: &serde_json::Value, is_router: bool) -> bool {
 	use serde_json::Value;
 	match output {
 		Value::Null => true,
 		Value::Array(items) => items.is_empty(),
 		Value::Object(fields) => match fields.get("action") {
-			Some(action) => fields.len() == 1 && (action == "act" || action == "drop"),
+			Some(action) if is_router => {
+				fields.len() == 1 && (action == "act" || action == "drop")
+			}
+			Some(_) => false,
 			None => fields.is_empty(),
 		},
 		_ => false,
 	}
+}
+
+/// Whether a result says nothing but that the script ended, including a
+/// Router's `act` or `drop`. Callers that know whether the invocation is a
+/// Router should prefer [`says_nothing_for`].
+pub fn says_nothing(output: &serde_json::Value) -> bool {
+	says_nothing_for(output, true)
 }
 
 /// Refuses an output that no flow can name, such as a log line or the input

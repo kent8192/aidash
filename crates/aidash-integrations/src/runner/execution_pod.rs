@@ -2,7 +2,7 @@ use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
 use aidash_runner_protocol::task::{
-	BackgroundEnded, OperationRequest, Stopped, ThreadWipe, ThreadWipePrecondition,
+	BackgroundEnded, OperationRequest, Released, Stopped, ThreadWipe, ThreadWipePrecondition,
 	ThreadWipeProbe, Usage,
 };
 use async_trait::async_trait;
@@ -82,6 +82,11 @@ fn refusal(
 	}
 }
 
+fn confirmed(path: &str, field: &str, reply: &Value) -> bool {
+	reply[field] == true
+		|| (matches!(path, "/v2/pods/delete" | "/v2/pods/stop") && reply["gone"] == true)
+}
+
 fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 	if replies.len() == 1 {
 		return Ok(replies.pop().unwrap());
@@ -137,7 +142,7 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 	if field == "ended" && replies.is_empty() {
 		return Ok(json!({"ended": false}));
 	}
-	Ok(json!({(field):replies.iter().all(|r|r[field]==true)}))
+	Ok(json!({(field):replies.iter().all(|r| confirmed(path, field, r))}))
 }
 
 /// Streaming archive response holding an exclusive borrow of [`aidash_application::OutsideTx`]
@@ -350,6 +355,11 @@ impl RunnerHttp {
 		}
 		// Ownership comes only from the authoritative directory on this request.
 		fields.remove("confirmed_layer_owner");
+		if matches!(path, "/v2/pods/delete" | "/v2/pods/stop") {
+			fields
+				.entry("pod_generation")
+				.or_insert_with(|| json!(binding.fence.pod_generation));
+		}
 		let deadline_at =
 			if let Some(directory) = &self.directory {
 				let cleanup =
@@ -364,7 +374,23 @@ impl RunnerHttp {
 							| "/v2/layer/prune-chunk"
 							| "/v2/files/usage"
 					);
-				let expires = directory.expires_at(binding, cleanup).await?;
+				let (expires, claim) = directory.lease(binding, cleanup).await?;
+				// Workers hold a placement, which predates the first claim observation.
+				// Only the lifecycle command may authorize creating a new volume.
+				if path == "/v2/pods/ensure" && !fields.contains_key("pod_generation") {
+					let uid = claim.ok_or_else(|| ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+						message: "Waiting for the Task Layer claim identity".into(),
+						call: None,
+					})?;
+					fields.insert("pod_generation".into(), json!(binding.fence.pod_generation));
+					fields.insert(
+						"task_generation".into(),
+						json!(binding.fence.task_generation),
+					);
+					fields.insert("claim_uid".into(), json!(uid));
+					fields.insert("fresh".into(), json!(false));
+				}
 				// An ended handed-over Layer is pruned and its replaced Pods are
 				// searched with the same confirmed owner (#1710).
 				if matches!(
@@ -558,7 +584,7 @@ impl RunnerHttp {
 		field: &str,
 	) -> Result<()> {
 		let value: Value = self.pod_call(outside, path, body).await?;
-		if value.get(field) != Some(&Value::Bool(true)) {
+		if !confirmed(path, field, &value) {
 			return Err(ExecutionPodError::Transport(
 				aidash_application::Error::upstream(
 					Service::Runner,
@@ -1090,35 +1116,6 @@ impl RunnerHttp {
 		.await
 	}
 
-	/// Only the typed refusal confirms absence. A successful prune response is
-	/// insufficient, including from a Runner that does not support this check.
-	pub async fn confirm_missing_layer(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-	) -> Result<bool> {
-		match self
-			.at_placement(
-				outside,
-				"/v2/layer/prune",
-				&json!({"confirm_missing":true}),
-				binding,
-			)
-			.await
-		{
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::LayerGone,
-				..
-			}) => Ok(true),
-			Err(ExecutionPodError::Remote {
-				code:
-					ExecutionPodErrorCode::LayerPresent | ExecutionPodErrorCode::UnconfirmedLayerVolume,
-				..
-			}) => Ok(false),
-			result => result.map(|_| false),
-		}
-	}
-
 	/// A missing volume still needs preservation and a second check.
 	pub async fn prune_layer(
 		&self,
@@ -1175,7 +1172,19 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<Value> {
-		self.at_placement(outside, path, body, binding).await
+		let receipt = self.at_placement(outside, path, body, binding).await?;
+		// The outbox relinquishes ownership of the volume on success.
+		if path == "/v2/layer/release"
+			&& !serde_json::from_value::<Released>(receipt.clone())
+				.is_ok_and(|r| r.gone ^ r.released)
+		{
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+				message: "Runner did not confirm Task Layer release".into(),
+				call: None,
+			});
+		}
+		Ok(receipt)
 	}
 
 	/// `EnsurePod` at the bound placement (#1731): once the Space Base reached
@@ -1260,3 +1269,14 @@ mod timeout_tests {
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+#[test]
+fn cleanup_requires_confirmation_from_every_placement() {
+	let path = "/v2/pods/delete";
+	let gone = json!({"gone":true});
+	for deleted in [false, true] {
+		let replies = vec![gone.clone(), json!({"deleted":deleted})];
+		assert_eq!(aggregate(path, replies).unwrap()["deleted"], deleted);
+	}
+}

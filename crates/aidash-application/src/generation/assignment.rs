@@ -26,6 +26,17 @@ use aidash_domain::{
 use serde_json::json;
 use uuid::Uuid;
 
+/// Validate the request before attempting a model selection or assignment.
+pub fn validate_reason(reason: &str) -> Result<()> {
+	aidash_domain::nonempty(reason, "generation reason")?;
+	if reason.len() > 4096 {
+		return Err(Error::Invalid(
+			"generation reason exceeds 4096 bytes".into(),
+		));
+	}
+	Ok(())
+}
+
 pub async fn assign(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationAssignments,
@@ -183,13 +194,65 @@ pub async fn assign_in_drafted_with_options(
 		draft,
 		script,
 	} = options;
-	aidash_domain::nonempty(reason, "generation reason")?;
-	if reason.len() > 4096 {
-		return Err(Error::Invalid(
-			"generation reason exceeds 4096 bytes".into(),
-		));
-	}
+	validate_reason(reason)?;
 	let task = scope.task(task_id).await?;
+	assign_locked_with_options(
+		scope,
+		task,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			script,
+		},
+	)
+	.await
+}
+
+/// Continue in the same assignment scope after selecting a model under the
+/// Task lock. Do not reacquire the earlier admission locks.
+pub async fn assign_locked(
+	scope: &mut dyn GenerationAssignmentScope,
+	task: Task,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	members: Option<&[EntityRef]>,
+	draft: Option<&aidash_domain::generation::policy::Draft>,
+) -> Result<Assignment> {
+	assign_locked_with_options(
+		scope,
+		task,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			script: None,
+		},
+	)
+	.await
+}
+
+/// [`assign_locked`] with explicit caller options.
+pub async fn assign_locked_with_options(
+	scope: &mut dyn GenerationAssignmentScope,
+	task: Task,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	options: AssignmentOptions<'_>,
+) -> Result<Assignment> {
+	let AssignmentOptions {
+		members,
+		draft,
+		script,
+	} = options;
+	validate_reason(reason)?;
+	let task_id = task.id;
 	let thread = scope.thread(task.thread_id).await?;
 	scope.context(thread.attributes.clone());
 	if !scope.inherit_task_origin(task_id).await?

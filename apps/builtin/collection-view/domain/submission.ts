@@ -164,7 +164,10 @@ export function extractInsertDataFromSubmission(
   if (formFields.length > 0) {
     for (const f of formFields) {
       const raw = form.get(`f:${f.field}`);
-      if (f.value_type === "boolean" || f.input_type === "checkbox") {
+      const isCheckbox =
+        f.input_type === "checkbox" ||
+        (!f.input_type && f.value_type === "boolean");
+      if (isCheckbox) {
         const checked = raw !== null;
         if (f.required && !checked) {
           throw new AppApiError(

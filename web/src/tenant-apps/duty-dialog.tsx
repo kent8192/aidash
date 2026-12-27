@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Hint, Loading } from "../components/patterns";
 import { Button } from "../components/ui/button";
@@ -56,11 +56,21 @@ export function AppDutyDialog({
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const idempotencyKeyRef = useRef<{ digest: string; key: string } | null>(
+    null,
+  );
 
   async function create() {
     const agent = staffing.agent;
     const shown = draft.data;
     if (busy || !shown || !agent || !staffing.ready) return;
+    if (idempotencyKeyRef.current?.digest !== shown.digest) {
+      idempotencyKeyRef.current = {
+        digest: shown.digest,
+        key: crypto.randomUUID(),
+      };
+    }
+    const idempotencyKey = idempotencyKeyRef.current.key;
     setBusy(true);
     setError("");
     try {
@@ -69,6 +79,7 @@ export function AppDutyDialog({
           draft: request,
           digest: shown.digest,
           agent,
+          idempotency_key: idempotencyKey,
           ...fields,
         }),
       );

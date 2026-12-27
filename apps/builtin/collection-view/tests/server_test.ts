@@ -613,8 +613,8 @@ Deno.test("a refresh asks for the page that is shown", async () => {
 
 Deno.test("a live change does not clear a form being filled in", async () => {
   for (const [form, type, stopped] of [
-    [{}, "sse:data_change", true],
-    [null, "sse:data_change", false],
+    [{}, "aidash:data_change", true],
+    [null, "aidash:data_change", false],
     [{}, "click", false],
   ] as const) {
     const { handlers } = await boardHandlers(null, form);
