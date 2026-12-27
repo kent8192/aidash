@@ -87,6 +87,7 @@ struct RunFacts {
 	saved: SavedContext,
 	/// The Run executes here for a Task that lives on another Node.
 	remote_home: bool,
+	receiver_outputs: Option<Vec<aidash_domain::deliverable::OutsideVersion>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -432,6 +433,7 @@ fn facts(row: &native::Row) -> Result<RunFacts> {
 		// As `Run::run_causes`: unreadable causes are no causes.
 		causes: serde_json::from_value(row.try_get("causes")?).ok(),
 		saved: SavedContext::read(&context),
+		receiver_outputs: None,
 		remote_home: !aidash_domain::nodes::is_home(
 			&home,
 			aidash_domain::nodes::deployment_of(&home),
@@ -810,9 +812,14 @@ async fn settle_attempt(
 		None => Vec::new(),
 	};
 	// The executing Node froze what its Run made; the Home has no rows of its own.
-	let produced = match (frozen, attempt.id) {
-		(Some(record), _) => record.produced_deliverables().to_vec(),
-		(None, Some(id)) => {
+	let produced = match (
+		frozen,
+		attempt.id,
+		attempt.facts.receiver_outputs.as_deref(),
+	) {
+		(Some(record), _, _) => record.produced_deliverables().to_vec(),
+		(None, Some(id), Some(versions)) => outputs::receiver_manifest(attempt.task, id, versions)?,
+		(None, Some(id), None) => {
 			if let Some(completion) = attempt.evidence(&ending.evidence, phase).completion {
 				outputs::record_completion_in(
 					&mut *tx,
@@ -839,7 +846,7 @@ async fn settle_attempt(
 			}
 			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id).await?
 		}
-		(None, None) => Vec::new(),
+		(None, None, _) => Vec::new(),
 	};
 	TerminalTransition::from_settlement(SettlementRecord::new(
 		id,
@@ -1118,6 +1125,7 @@ pub(crate) async fn run_end_in(
 					"task_id",
 					"node",
 					"home_node",
+					"outside_versions",
 					"context",
 					"causes",
 				]
@@ -1130,9 +1138,10 @@ pub(crate) async fn run_end_in(
 	)
 	.await?
 	.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
-	let facts = facts(&row)?;
+	let mut facts = facts(&row)?;
 	let tenant: String = row.try_get("tenant")?;
 	let id = AttemptId::for_run(run, facts.saved.completion_attempt);
+	facts.receiver_outputs = super::super::deliverables::receiver_outputs(&row, id)?;
 	let stored = by_attempt_in(tx, &tenant, id).await?;
 	let phase = match &stored {
 		Some(record) => settled_phase(record)?.unwrap_or(phase),
@@ -1244,7 +1253,13 @@ pub(crate) async fn freeze_in(
 	version: SettlementVersion,
 ) -> Result<FrozenSettlement> {
 	let run = writer.id;
-	let end = run_end_in(&mut *tx, run, phase).await?;
+	let mut end = run_end_in(&mut *tx, run, phase).await?;
+	// Only receivers freeze. Never consult a local Task with the same UUID,
+	// even when this attempt has no notes or only legacy unowned notes.
+	end.attempt
+		.facts
+		.receiver_outputs
+		.get_or_insert_with(Vec::new);
 	let earlier = end.attempt.frozen();
 	if let Some(frozen) = earlier
 		&& settled_phase(&frozen.record)? == Some(phase)

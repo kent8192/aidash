@@ -1391,13 +1391,39 @@ pub(crate) async fn hand_over_completion_in(
 		&completion.deliverable.drive_versions,
 	)
 	.await?;
+	// A received manifest carries the producing identity. Its pinned
+	// location travels on the completion. Link only the exact pair.
+	let mut bindings = Vec::new();
+	let task_id = task.id.to_string();
 	for version in &completion.deliverable.outside_versions {
 		let output = Output::outside(version);
-		handed.insert(
-			output
-				.prior_outside(&graph, task.id)
-				.unwrap_or(output.id(attempt)?),
-		);
+		if let Some(prior) = output.prior_outside(&graph, task.id) {
+			handed.insert(prior);
+			continue;
+		}
+		// A failed attempt can have a frozen output but no Completion
+		// carrying its location. Verify the whole original manifest entry
+		// against this version before giving it its first binding.
+		for made in graph.produced().values().filter(|made| {
+			made.kind() == DeliverableKind::OutsideReference
+				&& made.producer_task() == task_id
+				&& graph.bindings_for(made.id()).is_empty()
+		}) {
+			let producer = made.producer_attempt();
+			if &output.produced(producer, task.id)? != made {
+				continue;
+			}
+			let id = made.id();
+			if handed.insert(id)
+				&& let Some(binding) = output.binding(made, producer)
+			{
+				bindings.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+			}
+			break;
+		}
+	}
+	if !bindings.is_empty() {
+		append_events_in(&mut *tx, tenant, root, bindings).await?;
 	}
 	handed.insert(DeliverableId::of_output(attempt, ITEM_RESULT));
 	handed.retain(|id| graph.produced().contains_key(id));
@@ -1461,6 +1487,21 @@ pub(crate) async fn confirm_in(
 	};
 	let event = LineageEvent::new(KIND_CONFIRMED_RESULT, message.id, None, &result)?;
 	append_events_in(tx, tenant, root, vec![event]).await
+}
+
+/// The receiver has no local Task for this Run. Only its durable note
+/// ledger can name the outputs this attempt produced.
+pub(crate) fn receiver_manifest(
+	task: Uuid,
+	attempt: AttemptId,
+	versions: &[OutsideVersion],
+) -> Result<Vec<ProducedDeliverable>> {
+	let mut produced = BTreeMap::new();
+	for version in versions {
+		let output = Output::outside(version).produced(attempt, task)?;
+		produced.insert(output.id(), output);
+	}
+	Ok(produced.into_values().collect())
 }
 
 /// What the settlement of `attempt` lists as its output.

@@ -111,6 +111,11 @@ pub trait WorkerStep: Send {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
 	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
 	async fn admit(&mut self) -> Result<()>;
+	/// Reconcile an already-frozen remote completion receipt when Home ended the
+	/// grant on the first commit and only the reply was lost.
+	async fn recover_terminal_completion(&mut self, _token: Uuid, _error: &Error) -> Result<bool> {
+		Ok(false)
+	}
 	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;

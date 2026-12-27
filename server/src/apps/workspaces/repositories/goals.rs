@@ -42,8 +42,36 @@ pub(crate) struct Detail {
 impl Detail {
 	/// Each edit starts a new revision of the Goal.
 	pub(crate) fn revision(&self) -> GoalRevision {
-		GoalRevision::new(1 + self.edits.len() as u64)
+		revision_after(self.edits.len() as u64)
 	}
+}
+
+fn revision_after(edits: u64) -> GoalRevision {
+	GoalRevision::new(GoalRevision::INITIAL.get() + edits)
+}
+
+/// Read both fields together, without loading the edit and verdict journals
+/// into the worker or holding a Task lock across inference.
+pub(crate) async fn judgment_target(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+) -> Result<(Option<String>, GoalRevision)> {
+	// orm-query-exception: project the JSON array length beside the Goal text.
+	let row = native::query(
+		&Query::select()
+			.column(Alias::new("goal"))
+			.expr_as(
+				Expr::cust("COALESCE(jsonb_array_length(goal_history::jsonb), 0)"),
+				Alias::new("edits"),
+			)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(tx)
+	.await?;
+	let edits: i32 = row.try_get("edits")?;
+	Ok((row.try_get("goal")?, revision_after(edits as u64)))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -190,6 +218,25 @@ pub(crate) async fn record(
 	id: Uuid,
 	verdict: &VerdictRecord,
 ) -> Result<VerdictRecord> {
+	record_in(tx, id, verdict, None).await
+}
+
+/// Standalone workers must name the revision they saw before judging.
+pub(crate) async fn record_at(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	verdict: &VerdictRecord,
+	revision: GoalRevision,
+) -> Result<VerdictRecord> {
+	record_in(tx, id, verdict, Some(revision)).await
+}
+
+async fn record_in(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	verdict: &VerdictRecord,
+	expected: Option<GoalRevision>,
+) -> Result<VerdictRecord> {
 	let task = locked_task(tx, id).await?;
 	if task.goal.as_deref() != Some(&verdict.goal) || task.status != TaskStatus::Running {
 		return Err(Error::Conflict(
@@ -198,6 +245,9 @@ pub(crate) async fn record(
 	}
 	let mut detail = detail(tx, &task).await?;
 	let revision = detail.revision();
+	if expected.is_some_and(|expected| expected != revision) {
+		return Err(Error::Conflict("Goal changed during judgment".into()));
+	}
 	let attempt = attempt_in(&mut *tx, &task, Some(verdict.run_id))
 		.await?
 		.id()

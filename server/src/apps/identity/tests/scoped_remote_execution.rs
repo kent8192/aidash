@@ -15,6 +15,8 @@ mod connections;
 mod goal_edits;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
+#[path = "scoped_remote_execution/outside_versions.rs"]
+mod outside_versions;
 #[path = "scoped_remote_execution/parent_lease.rs"]
 mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]
@@ -341,16 +343,29 @@ impl Pair {
 struct PeerActivity {
 	/// Hold a completed activation response before the Home can record it.
 	activation_reply: std::sync::OnceLock<(Notify, Notify)>,
+	legacy_home: std::sync::OnceLock<()>,
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	/// Starts of byte transfers, excluding authority checks at EOF.
+	attachment_starts: AtomicUsize,
+	deny_attachment_at_open: AtomicBool,
 	spool_probe: std::sync::OnceLock<SpoolProbe>,
-	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	note_probe: std::sync::OnceLock<outside_versions::NoteProbe>,
+	/// Opt in for privacy and replay checks. Never print peer payloads.
 	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
+#[derive(Clone, Copy, Debug)]
+enum SecondPart {
+	Verified,
+	Revoked,
+	Corrupted,
+}
+
 struct SpoolProbe {
+	outcome: SecondPart,
 	directory: std::path::PathBuf,
 	requests: Arc<Mutex<Vec<Value>>>,
 	second_part: std::sync::OnceLock<(u64, usize)>,
@@ -385,10 +400,14 @@ impl PeerActivity {
 	fn new() -> Self {
 		Self {
 			activation_reply: std::sync::OnceLock::new(),
+			legacy_home: std::sync::OnceLock::new(),
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			attachment_starts: AtomicUsize::new(0),
+			deny_attachment_at_open: AtomicBool::new(false),
 			spool_probe: std::sync::OnceLock::new(),
+			note_probe: std::sync::OnceLock::new(),
 			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
@@ -422,16 +441,51 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		let federation = request.uri.path().starts_with("/federation/");
 		if federation {
 			self.0.observe(request.body());
+			if let Some(probe) = self.0.note_probe.get() {
+				probe.before_refresh().await;
+			}
 		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
-			if let Some(probe) = self.0.spool_probe.get() {
-				let input: Value = serde_json::from_slice(request.body()).unwrap();
-				if input["offset"].as_u64() == Some(4 * 1024 * 1024) {
-					let _ = probe.second_part.set((
-						probe.image_bytes_written(),
-						probe.requests.lock().await.len(),
-					));
+			let input: Value = serde_json::from_slice(request.body()).unwrap();
+			if input["offset"].as_u64().unwrap_or_default() == 0 {
+				self.0.attachment_starts.fetch_add(1, Ordering::AcqRel);
+			}
+			// Simulate a Home that withdraws permission after selection and
+			// request planning, just as the receiver asks for the first byte.
+			if self.0.deny_attachment_at_open.load(Ordering::Acquire)
+				&& self.0.attachment_starts.load(Ordering::Acquire) > 0
+			{
+				return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+					.with_json(&json!({"error":"forbidden"}))
+					.unwrap());
+			}
+			if let Some(probe) = self.0.spool_probe.get()
+				&& input["offset"].as_u64() == Some(4 * 1024 * 1024)
+			{
+				let _ = probe.second_part.set((
+					probe.image_bytes_written(),
+					probe.requests.lock().await.len(),
+				));
+				match probe.outcome {
+					SecondPart::Verified => {}
+					SecondPart::Revoked => {
+						self.0
+							.deny_attachment_at_open
+							.store(true, Ordering::Release);
+						return Ok(reinhardt::Response::new(reinhardt::StatusCode::FORBIDDEN)
+							.with_json(&json!({"error":"forbidden"}))
+							.unwrap());
+					}
+					SecondPart::Corrupted => {
+						let reply = next.handle(request).await?;
+						assert!(reply.status.is_success());
+						let mut body: Value = serde_json::from_slice(&reply.body).unwrap();
+						let encoded = body["content_base64"].as_str().unwrap();
+						let replacement = if encoded.starts_with('A') { "B" } else { "A" };
+						body["content_base64"] = json!(format!("{replacement}{}", &encoded[1..]));
+						return Ok(reinhardt::Response::ok().with_json(&body).unwrap());
+					}
 				}
 			}
 		}
@@ -440,12 +494,25 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 			.path()
 			.starts_with("/federation/v0.1/scoped/execution/admissions/")
 			&& request.uri.path().ends_with("/activate");
-		let response = next.handle(request).await;
+		let legacy = self.0.legacy_home.get().is_some()
+			&& request.uri.path().ends_with("/scoped/execution/commands")
+			&& request.json::<Value>().unwrap()["operation"] == "run_message_delivery_capability";
+		let mut response = next.handle(request).await;
 		if activation && let Some((entered, release)) = self.0.activation_reply.get() {
 			entered.notify_one();
 			tokio::time::timeout(std::time::Duration::from_secs(15), release.notified())
 				.await
 				.expect("release the activation response");
+		}
+		// Only downgrade the advertisement after the Home authorizes the request.
+		if legacy
+			&& response
+				.as_ref()
+				.is_ok_and(|reply| reply.status.is_success())
+		{
+			response = Ok(reinhardt::Response::new(http::StatusCode::OK)
+				.with_json(&json!({"protocol":2}))
+				.unwrap());
 		}
 		if federation {
 			if let Ok(reply) = &response {
@@ -991,6 +1058,26 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 			.unwrap(),
 		bytes
 	);
+	// The preflight asks the same signed route for an empty range at EOF.
+	let mut probe = input.clone();
+	probe["offset"] = json!(bytes.len());
+	let (status, eof) = common::peer_request(
+		&p.aa,
+		(&p.b, "acme"),
+		&receiver,
+		"alice",
+		endpoint,
+		probe.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{eof}");
+	assert_eq!(eof["content_base64"], "");
+	assert_eq!(eof.get("next_offset"), Some(&Value::Null));
+	assert_eq!(eof["offset"], json!(bytes.len()));
+	assert_eq!(eof["size_bytes"], json!(bytes.len()));
+	assert_eq!(eof["message_id"], message["message"]["id"]);
+	assert_eq!(eof["sha256"], fetched["sha256"]);
+	assert_eq!(eof["media_type"], "image/png");
 	let third = common::register_source(&p.a, &p.aa, "aidash://attachment-third", "acme").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":receiver.node,"source_node":third.address(),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	let body = input.to_string();
@@ -1036,6 +1123,12 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	)
 	.await;
 	assert!([401, 403].contains(&status));
+	let (status, _) =
+		common::peer_request(&p.aa, (&p.b, "acme"), &receiver, "alice", endpoint, probe).await;
+	assert!(
+		[401, 403].contains(&status),
+		"EOF must require the live mapping"
+	);
 	let mut restored = revoked;
 	restored["enabled"] = json!(true);
 	restored["expected_revision"] = json!(2);
@@ -1066,14 +1159,18 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachmentAccess {
 	Accessible,
+	MappingMissing,
 	MappingRevoked,
+	WithdrawnAtOpen,
 	MessageHidden,
 	DigestChanged,
 }
 
 #[rstest::rstest]
 #[case::accessible(AttachmentAccess::Accessible)]
+#[case::mapping_missing(AttachmentAccess::MappingMissing)]
 #[case::mapping_revoked(AttachmentAccess::MappingRevoked)]
+#[case::withdrawn_at_open(AttachmentAccess::WithdrawnAtOpen)]
 #[case::message_hidden(AttachmentAccess::MessageHidden)]
 #[case::digest_changed(AttachmentAccess::DigestChanged)]
 #[tokio::test]
@@ -1105,10 +1202,23 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	assert_eq!(status, 200, "{attachment}");
 	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
+	// The admission already maps the Home subject on the receiver. Fetching
+	// the attachment needs the reverse mapping on the Home as well.
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
-	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	if access != AttachmentAccess::MappingMissing {
+		assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
+	}
+	p.peers.deny_attachment_at_open.store(
+		access == AttachmentAccess::WithdrawnAtOpen,
+		Ordering::Release,
+	);
 	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
-	let before_change = if access != AttachmentAccess::Accessible {
+	let before_change = if matches!(
+		access,
+		AttachmentAccess::MappingRevoked
+			| AttachmentAccess::MessageHidden
+			| AttachmentAccess::DigestChanged
+	) {
 		for _ in 0..8 {
 			if p.peers.attachment_fetches.load(Ordering::Acquire) > 0
 				&& p.requests.lock().await.len() == 2
@@ -1124,6 +1234,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 		);
 		let fetched = p.peers.attachment_fetches.load(Ordering::Acquire);
 		assert!(fetched > 0);
+		assert_eq!(p.peers.attachment_starts.load(Ordering::Acquire), 0);
 		match access {
 			AttachmentAccess::MappingRevoked => {
 				assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
@@ -1166,7 +1277,9 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 				.unwrap();
 				assert_eq!(changed.rows_affected(), 1);
 			}
-			AttachmentAccess::Accessible => unreachable!(),
+			AttachmentAccess::Accessible
+			| AttachmentAccess::MappingMissing
+			| AttachmentAccess::WithdrawnAtOpen => unreachable!(),
 		}
 		Some(fetched)
 	} else {
@@ -1206,7 +1319,11 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	let fetches = p.peers.attachment_fetches.load(Ordering::Acquire);
 	assert!(fetches > 0);
 	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-	if before_change.is_some() {
+	if access != AttachmentAccess::Accessible {
+		assert_eq!(
+			p.peers.attachment_starts.load(Ordering::Acquire),
+			usize::from(access == AttachmentAccess::WithdrawnAtOpen)
+		);
 		assert!(
 			requests[2..]
 				.iter()
@@ -1216,6 +1333,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	match access {
 		AttachmentAccess::Accessible => {
 			assert!(requests.len() >= 3, "{requests:?}");
+			assert_eq!(p.peers.attachment_starts.load(Ordering::Acquire), 1);
 			assert!(
 				requests[2].to_string().contains(&encoded),
 				"{}",
@@ -1237,7 +1355,9 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			);
 			assert_eq!(requests.len(), 2, "{requests:?}");
 		}
-		AttachmentAccess::MappingRevoked => {
+		AttachmentAccess::MappingMissing
+		| AttachmentAccess::MappingRevoked
+		| AttachmentAccess::WithdrawnAtOpen => {
 			assert!(requests.len() >= 3, "{requests:?}");
 			let messages = requests[2]["messages"].as_array().unwrap();
 			let read = messages
@@ -1331,8 +1451,12 @@ fn multipart_png() -> Vec<u8> {
 }
 
 #[rstest::rstest]
+#[case::verified(SecondPart::Verified)]
+#[case::revoked(SecondPart::Revoked)]
+#[case::corrupted(SecondPart::Corrupted)]
 #[tokio::test]
 async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
+	#[case] outcome: SecondPart,
 	#[future(awt)]
 	#[with(false, false, false, false, false, false, true, true)]
 	scoped_pair: Pair,
@@ -1352,6 +1476,7 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 	p.peers
 		.spool_probe
 		.set(SpoolProbe {
+			outcome,
 			directory: directory.path().to_path_buf(),
 			requests: p.requests.clone(),
 			second_part: std::sync::OnceLock::new(),
@@ -1402,20 +1527,31 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 		p.step().await;
 	}
 	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-	let sent = p
-		.requests
-		.lock()
-		.await
-		.get(2)
-		.is_some_and(|request| request.to_string().contains(&encoded));
+	let requests = p.requests.lock().await.clone();
 	let probe = p.peers.spool_probe.get().unwrap();
 	let observed = probe.second_part.get().copied();
 	let remaining = probe.spool_files().count();
+	let run = p.run().await;
 	p.close().await;
-	assert!(
-		sent,
-		"the real provider must receive the verified original attachment"
-	);
+	match outcome {
+		SecondPart::Verified => assert!(requests[2].to_string().contains(&encoded)),
+		SecondPart::Revoked => {
+			assert!(
+				requests[2]
+					.to_string()
+					.contains("multipart.png: image no longer available")
+			);
+			assert!(
+				requests[2..]
+					.iter()
+					.all(|r| !r.to_string().contains("image_url"))
+			);
+		}
+		SecondPart::Corrupted => {
+			assert_eq!(requests.len(), 2, "corrupt bytes cannot reach the provider");
+			assert!(format!("{:?} {:?}", run.causes, run.context).contains("OBJECT_INTEGRITY"));
+		}
+	}
 	let (written, calls) = observed.expect("Home must serve a second byte part");
 	assert_eq!(
 		calls, 2,

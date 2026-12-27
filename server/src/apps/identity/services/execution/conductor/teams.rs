@@ -83,7 +83,7 @@ pub(crate) struct Member {
 	pub(super) model: Option<TaskModel>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(super) role_prompt: Option<RolePrompt>,
-	/// The member returned its work and waits to be asked again. Cleared when
+	/// The member returned or passed on its work and waits again. Cleared when
 	/// it receives a notice. A settled team completes such members (ADR 0195).
 	#[serde(default)]
 	pub(super) returned: bool,
@@ -1836,6 +1836,15 @@ async fn complete_member_tasks(
 		let Some(owner) = task.owner.clone() else {
 			continue;
 		};
+		// Once the Home refused, the original Run owns the retry after the
+		// person answers. Another settlement must not cancel that continuation.
+		if let Some(run) = run
+			&& crate::store::Store::member_review(&mut **tx, run)
+				.await?
+				.is_some()
+		{
+			continue;
+		}
 		let key = format!("team-settled:{id}");
 		let completion = aidash_domain::deliverable::Completion::new(
 			id,
@@ -1867,6 +1876,13 @@ async fn complete_member_tasks(
 			}
 			tx.rollback_to_savepoint(savepoint).await?;
 			tx.release_savepoint(savepoint).await?;
+			if matches!(error, Error::UnresolvedChildren)
+				&& let Some(run) = run
+			{
+				// The failed completion (including its Fold) is gone. Record
+				// the refusal in the outer Card transaction before releasing it.
+				Box::pin(store.request_member_review(tx, id, run)).await?;
+			}
 			continue;
 		}
 		tx.release_savepoint(savepoint).await?;
@@ -4534,12 +4550,15 @@ async fn participate_inner(
 		.is_some_and(|member| member.task == run.task_id);
 	let more_requests = !state.runtime.work.held_requests(&who).is_empty()
 		|| work_queues::holds_external_item_request(&state.runtime, &who);
+	// Passing the last piece parks this member even when the Pass sent
+	// nothing back to the Conductor. Only the team settling ends its Task.
+	if returned_work || op == "pass" {
+		let idle = !more_requests && (op != "pass" || !state.runtime.work.unfinished(&who));
+		update_member_returned(&mut state, &who, run.task_id, idle);
+	}
 	let mut team_settled = false;
 	if op == "work_return" || returned_work || (caller_is_draining && op == "pass") {
 		state.runtime.last_change_at = Some(chrono::Utc::now());
-		if returned_work {
-			update_member_returned(&mut state, &who, run.task_id, !more_requests);
-		}
 		if !continue_work && !more_requests {
 			complete_draining_members_except(
 				&f.store,

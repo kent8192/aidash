@@ -157,7 +157,13 @@ async fn start(store: &Store, task: Uuid, owner: &str) {
 /// Outside Version evidence belongs to the qualified Home Task, not a bare
 /// UUID that another registered Home can independently use (ADR 0139/0253).
 #[rstest]
-fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, run: Record) {
+#[case::continued(false)]
+#[case::resumed_after_failure(true)]
+fn outside_versions_do_not_cross_home_task_identity(
+	database: DatabaseFuture,
+	run: Record,
+	#[case] first_failed: bool,
+) {
 	const STACK: usize = 64 * 1024 * 1024;
 	std::thread::Builder::new()
 		.stack_size(STACK)
@@ -168,14 +174,20 @@ fn outside_versions_do_not_cross_home_task_identity(database: DatabaseFuture, ru
 				.enable_all()
 				.build()
 				.unwrap()
-				.block_on(async move { outside_versions_home_scope(database.await, run).await });
+				.block_on(async move {
+					outside_versions_home_scope(database.await, run, first_failed).await
+				});
 		})
 		.unwrap()
 		.join()
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn outside_versions_home_scope(database: DatabaseFixture, template: Record) {
+async fn outside_versions_home_scope(
+	database: DatabaseFixture,
+	template: Record,
+	first_failed: bool,
+) {
 	use crate::apps::execution::repositories::deliverables;
 	use aidash_domain::{deliverable::OutsideVersion, nodes::NodeAddress};
 
@@ -264,12 +276,157 @@ async fn outside_versions_home_scope(database: DatabaseFixture, template: Record
 	tx.commit().await.unwrap();
 	assert_eq!(
 		store.outside_versions(&acme, &remote).await.unwrap(),
-		vec![foreign]
+		vec![foreign.clone()]
 	);
 	assert_eq!(
 		store.outside_versions(&acme, &local).await.unwrap(),
 		vec![note]
 	);
+	// Simulate the Home adopting the two frozen records after each freeze.
+	// The receiver also hosts an unrelated local Task with this exact UUID.
+	use crate::apps::workspaces::repositories::lineage::outputs;
+	let mut first = None;
+	let mut remote = remote;
+	for index in 0..2 {
+		let attempt = AttemptId::for_run(remote.id, index);
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		// A lost receipt can cause the same invocation key to return again.
+		deliverables::record(
+			&store,
+			tx.as_mut(),
+			&remote,
+			&format!("{}:1:0", remote.id),
+			&foreign,
+		)
+		.await
+		.unwrap();
+		if index == 1 {
+			let next = OutsideVersion {
+				version: "next".into(),
+				..foreign.clone()
+			};
+			deliverables::record(
+				&store,
+				tx.as_mut(),
+				&remote,
+				&format!("{}:2:0", remote.id),
+				&next,
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		let mut completion = aidash_domain::deliverable::Completion::new(
+			task.id,
+			&remote.completion_key(),
+			"Done.".into(),
+			None,
+		);
+		completion.deliverable.outside_versions =
+			store.outside_versions(&acme, &remote).await.unwrap();
+		assert_eq!(
+			completion.deliverable.outside_versions.len(),
+			index as usize + 1
+		);
+		let failed = first_failed && index == 0;
+		let failure = summary_rejected();
+		let ending = Ending {
+			evidence: AttemptEvidence {
+				completion: (!failed).then_some(&completion),
+				causes: failed.then_some(&failure),
+				..Default::default()
+			},
+			message: (!failed).then_some(completion.message_id),
+			..Default::default()
+		};
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let frozen = terminal::freeze_in(
+			tx.as_mut(),
+			&remote.metadata(),
+			if failed {
+				aidash_domain::RunPhase::Failed
+			} else {
+				aidash_domain::RunPhase::Completed
+			},
+			&ending,
+			SettlementVersion::Frozen,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let produced = frozen.record.produced_deliverables();
+		assert_eq!(produced.len(), 1);
+		assert_eq!(produced[0].producer_attempt(), attempt);
+		let id = produced[0].id();
+		let mut tx = store.pool.begin(&acme).await.unwrap();
+		let before = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		assert!(
+			!before.produced().contains_key(&id),
+			"a remote freeze must not write local lineage"
+		);
+		outputs::adopt_in(tx.as_mut(), "acme", &task, produced)
+			.await
+			.unwrap();
+		if !failed {
+			outputs::hand_over_completion_in(tx.as_mut(), "acme", &task, attempt, &completion)
+				.await
+				.unwrap();
+		}
+		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
+			.await
+			.unwrap();
+		if let Some(previous) = first {
+			assert_ne!(id, previous);
+			assert_eq!(
+				graph.handed_over(completion.message_id),
+				BTreeSet::from([previous, id])
+			);
+			assert_eq!(
+				graph.bindings_for(previous),
+				&[
+					aidash_domain::settlement::DeliverableBinding::OutsideVersion {
+						deliverable_id: previous,
+						version: foreign.clone()
+					}
+				]
+			);
+			assert!(graph.is_tainted(previous));
+			assert!(!graph.is_tainted(id));
+		} else {
+			if failed {
+				assert!(graph.bindings_for(id).is_empty());
+				assert!(graph.handed_over(completion.message_id).is_empty());
+			} else {
+				assert_eq!(
+					graph.handed_over(completion.message_id),
+					BTreeSet::from([id])
+				);
+			}
+			lineage::apply_replace_in(
+				tx.as_mut(),
+				"acme",
+				task.id,
+				&task.id.to_string(),
+				&[id],
+				Uuid::new_v4(),
+				&NonEmptyReason::parse("Revision retracted").unwrap(),
+				Utc::now(),
+			)
+			.await
+			.unwrap();
+			first = Some(id);
+		}
+		tx.commit().await.unwrap();
+		if index == 0 {
+			let mut tx = store.pool.begin(&acme).await.unwrap();
+			remote = goals::restart(tx.as_mut(), remote, Uuid::new_v4())
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+	}
 }
 
 /// A Task whose Run is under way with one call of a tool that is not
@@ -1704,6 +1861,217 @@ async fn a_parent_that_does_not_complete_still_names_the_children_it_abandoned(
 		}
 	);
 	assert_eq!(w.settled().await, settled);
+}
+
+#[rstest]
+#[tokio::test]
+async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::{
+		goal::{
+			Judgment, JudgmentOutcome, PendingJudgment, Verdict, VerdictRecord,
+			evidence::JudgmentValidityFingerprint,
+			judge_input_digest,
+			settlement::{JudgmentSubject, LogicalJudgmentKey},
+		},
+		identity::commands,
+		run_state::RunEventKind,
+	};
+	let w = World::new(database.await, run).await;
+	let mut run = w.run().await;
+	let mut tx = w.begin().await;
+	let (goal, revision) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	tx.commit().await.unwrap();
+	let digest = judge_input_digest(&Default::default(), "Report", revision).unwrap();
+	let epoch = run.state.tool().unwrap().response_epoch;
+	let key = LogicalJudgmentKey {
+		subject: JudgmentSubject::StandaloneRun { run_id: run.id },
+		response_epoch: epoch,
+		goal_revision: revision,
+		validity: JudgmentValidityFingerprint::parse(digest.as_str()).unwrap(),
+	};
+	run.context.goal_judging.pending = Some(Box::new(PendingJudgment {
+		key,
+		attempt_index: 0,
+		outcome: JudgmentOutcome::InFlightUnknown,
+	}));
+	let checkpoint = RunEventKind::GoalCheckpoint;
+	let mut claimed = w
+		.store
+		.save_run(&w.acme, &run, w.worker, checkpoint)
+		.await
+		.unwrap();
+	// Even a duplicate continuation with the same live lease cannot overwrite the winner.
+	assert!(matches!(
+		w.store.save_run(&w.acme, &run, w.worker, checkpoint).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let paid = VerdictRecord {
+		run_id: run.id,
+		response_epoch: epoch,
+		goal: goal.unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Met,
+			reason: "Reviewed".into(),
+		},
+		model: Some(aidash_domain::registry::EntityRef {
+			id: "judge".into(),
+			version: "1".into(),
+		}),
+		cost_nanocredits: Some(123),
+		judged_at: Utc::now(),
+		input_digest: Some(digest),
+		identity: None,
+	};
+	claimed
+		.context
+		.goal_judging
+		.pending
+		.as_mut()
+		.unwrap()
+		.outcome = JudgmentOutcome::Recorded(Box::new(paid.clone()));
+	w.store
+		.save_run(&w.acme, &claimed, w.worker, checkpoint)
+		.await
+		.unwrap();
+	let first = commands::goal_verdict(run.id, &paid, revision);
+	let mut tx = w.begin().await;
+	let receipt = goals::record_at(tx.as_mut(), w.task, &paid, revision)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	// Lose the acknowledgment, recover from PostgreSQL and resend through the scoped wire format.
+	let restored = w.run().await.context.goal_judging.pending.unwrap();
+	let JudgmentOutcome::Recorded(recovered) = restored.outcome else {
+		panic!("missing paid verdict")
+	};
+	let replay = commands::goal_verdict(run.id, &recovered, restored.key.goal_revision);
+	let a = commands::prepare("goal_verdict", &first).unwrap();
+	let b = commands::prepare("goal_verdict", &replay).unwrap();
+	assert_eq!((a.request_key, a.digest), (b.request_key, b.digest));
+	let proposed = serde_json::from_value(replay["verdict"].clone()).unwrap();
+	assert_eq!(paid, proposed);
+	let mut tx = w.begin().await;
+	assert_eq!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, revision)
+			.await
+			.unwrap(),
+		receipt
+	);
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	assert_eq!(
+		goals::detail(tx.as_mut(), &task).await.unwrap().verdicts,
+		vec![receipt]
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::goal::{Judgment, Verdict, VerdictRecord};
+
+	let w = World::new(database.await, run).await;
+	let mut tx = w.begin().await;
+	let original = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let (_, previous) = goals::judgment_target(tx.as_mut(), w.task).await.unwrap();
+	let proposed = VerdictRecord {
+		run_id: w.run,
+		response_epoch: 1,
+		goal: original.goal.clone().unwrap(),
+		judgment: Judgment {
+			verdict: Verdict::Impossible,
+			reason: "The original request cannot be met".into(),
+		},
+		model: None,
+		cost_nanocredits: None,
+		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
+	};
+	for goal in [Some("Review last year's figures".into()), original.goal] {
+		let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+		let change = goals::Change {
+			goal,
+			expected_revision: task.revision,
+			resume: false,
+			operation_id: None,
+		};
+		goals::change(tx.as_mut(), &task, &task.created_by, change)
+			.await
+			.unwrap();
+	}
+	let task = goals::locked_task(tx.as_mut(), w.task).await.unwrap();
+	let current = goals::detail(tx.as_mut(), &task).await.unwrap().revision();
+	assert_ne!(previous, current);
+	assert_eq!(
+		goals::judgment_target(tx.as_mut(), w.task).await.unwrap(),
+		(task.goal.clone(), current)
+	);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let mut fresh = proposed.clone();
+	fresh.judgment.verdict = Verdict::Met;
+	fresh.judgment.reason = "Reviewed the latest figures".into();
+	let recorded = goals::record_at(tx.as_mut(), w.task, &fresh, current)
+		.await
+		.unwrap();
+	assert_eq!(recorded.identity.unwrap().goal_revision, current);
+	assert!(matches!(
+		goals::record_at(tx.as_mut(), w.task, &proposed, previous).await,
+		Err(crate::Error::Conflict(_))
+	));
+	let detail = goals::detail(tx.as_mut(), &task).await.unwrap();
+	assert_eq!(detail.verdicts.len(), 1);
+	assert_eq!(detail.verdicts[0].judgment.verdict, Verdict::Met);
+	tx.commit().await.unwrap();
+
+	// Reuse the very same response epoch for a fresh prompt. A stale Human
+	// Request would conflict on the key even if the Run save had been skipped.
+	use crate::apps::execution::repositories::store::RunSave;
+	let run = w.run().await;
+	let stale = RunSave::LocalGoal {
+		revision: previous,
+		prompt: Some("Obsolete question".into()),
+	};
+	assert!(
+		w.store
+			.save_step(&w.acme, &run, w.worker, stale)
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert_eq!(w.run().await.phase(), run.phase());
+	let fresh = RunSave::LocalGoal {
+		revision: current,
+		prompt: Some("What is the new target?".into()),
+	};
+	let saved = w
+		.store
+		.save_step(&w.acme, &run, w.worker, fresh)
+		.await
+		.unwrap()
+		.unwrap();
+	let id = saved.context.goal_judging.pending_goal_request.unwrap();
+	assert_eq!(
+		w.run().await.context.goal_judging.pending_goal_request,
+		Some(id)
+	);
+	assert_eq!(
+		w.store
+			.human_request_by_id(&w.acme, id)
+			.await
+			.unwrap()
+			.prompt,
+		"What is the new target?"
+	);
 }
 
 /// A worker may stop after closing the inbox but before freezing the result.

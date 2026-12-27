@@ -451,21 +451,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }
