@@ -83,6 +83,7 @@ struct IdleHolder {
 }
 
 struct HolderCandidate {
+	pod_state: PodState,
 	idle: IdleHolder,
 	task_generation: i64,
 	pod_id: Uuid,
@@ -310,6 +311,7 @@ async fn find_candidates(
 	let mut stmt = Query::select();
 	stmt.columns([
 		("execution_task_pods", "id"),
+		("execution_task_pods", "state"),
 		("execution_task_pods", "generation"),
 		("execution_task_pods", "layer_id"),
 		("execution_task_pods", "task_id"),
@@ -330,13 +332,13 @@ async fn find_candidates(
 		Expr::col(("tasks", "id")).equals(("execution_task_pods", "task_id")),
 	)
 	.and_where(Expr::col(("execution_task_pods", "task_id")).ne(Expr::value(waiting_task)))
+	// ReturnReservation follows volume removal, not the end of a Pod (ADR 0217).
 	.and_where(
-		Expr::col(("execution_task_pods", "state")).is_in(
-			PodState::ALL
-				.iter()
-				.filter(|state| state.live())
-				.map(|state| state.as_str()),
-		),
+		Condition::any()
+			.add(Expr::col(("execution_task_pods", "state")).is_in(
+				PodState::ALL.iter().filter(|state| state.live()).map(|state| state.as_str()),
+			))
+			.add(Expr::col(("execution_task_pods", "storage_bytes")).gt(0)),
 	)
 	.and_where(
 		Expr::col(("execution_task_layers", "state")).eq(Expr::value(LayerState::Active.as_str())),
@@ -380,7 +382,10 @@ async fn find_candidates(
 			IdleHolderTier::Waiting => CandidateTier::Waiting,
 			IdleHolderTier::Paused => CandidateTier::Paused,
 		};
+		let state: String = row.try_get("state")?;
 		let holder = HolderCandidate {
+			pod_state: PodState::parse(&state)
+				.ok_or_else(|| Error::Invalid("invalid Task Layer Pod state".into()))?,
 			idle,
 			task_generation: row.try_get("task_generation")?,
 			pod_id,
@@ -401,17 +406,23 @@ async fn find_candidates(
 	Ok(waiting)
 }
 
+enum SpaceFit {
+	Fits,
+	StorageShort,
+	ComputeShort,
+}
+
 /// Whether `waiting_task` fits in `space` once the storage already being
 /// freed is gone: Layers that are being saved or released give theirs back
 /// when their volume goes, so a second holder is not stowed for the same
 /// room.
-async fn can_fit_in_space(
+async fn space_fit(
 	store: &Store,
 	tenant: &str,
 	space: Uuid,
 	waiting_task: Uuid,
 	settings: &ExecutionPodSettings,
-) -> Result<bool> {
+) -> Result<SpaceFit> {
 	let tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
@@ -473,16 +484,24 @@ async fn can_fit_in_space(
 		.collect();
 	let used = occupied(&staying);
 	let budget = settings.capacity();
-	Ok(match existing {
-		Some(p) if live(p) => true,
-		Some(_) => budget.can_place(
-			used,
-			PodCapacity {
-				storage_bytes: 0,
-				..first
-			},
-		),
-		None => budget.can_place(used, first),
+	let next = match existing {
+		Some(p) if live(p) => return Ok(SpaceFit::Fits),
+		Some(_) => PodCapacity {
+			storage_bytes: 0,
+			..first
+		},
+		None => first,
+	};
+	Ok(if budget.can_place(used, next) {
+		SpaceFit::Fits
+	} else if used
+		.storage_bytes
+		.checked_add(next.storage_bytes)
+		.is_none_or(|n| n > budget.storage_bytes)
+	{
+		SpaceFit::StorageShort
+	} else {
+		SpaceFit::ComputeShort
 	})
 }
 
@@ -534,7 +553,8 @@ async fn stow_holder(
 		|| pod.scratch_space_id != holder.space
 		|| pod.id != holder.pod_id
 		|| pod.generation != holder.pod_generation
-		|| !live(pod)
+		|| holder.pod_state.as_str() != pod.state
+		|| (!holder.pod_state.live() && pod.storage_bytes <= 0)
 		|| rows.layer.task_generation != holder.task_generation
 		|| rows.layer.task_id != holder.task_id
 		|| rows.layer.task_ended
@@ -688,16 +708,20 @@ async fn release_for_request(
 	)
 	.await?;
 	for holder in candidates {
+		if !holder.pod_state.live() && !cluster_wide && need.is_none() {
+			continue;
+		}
 		if !cluster_wide && let Some(settings) = need {
 			match sweep::attempt(
 				"capacity_check",
 				space,
-				can_fit_in_space(store, tenant, space, waiting_task, settings),
+				space_fit(store, tenant, space, waiting_task, settings),
 			)
 			.await
 			{
-				Ok(true) => break,
-				Ok(false) => {}
+				Ok(SpaceFit::Fits) => break,
+				Ok(SpaceFit::ComputeShort) if !holder.pod_state.live() => continue,
+				Ok(SpaceFit::ComputeShort | SpaceFit::StorageShort) => {}
 				Err(error) if sweep::busy(&error) => {
 					outcome.contended = true;
 					break;

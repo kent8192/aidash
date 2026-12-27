@@ -1303,6 +1303,68 @@ fn pending_operation_state() -> Value {
 }
 
 #[rstest::rstest]
+#[case::cluster(PodEndReason::Lost, "lost", true)]
+#[case::space(PodEndReason::Stopped, "stopped", false)]
+#[tokio::test]
+async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpoint(
+	#[future] database: DatabaseFixture,
+	#[case] reason: PodEndReason,
+	#[case] state: &str,
+	#[case] cluster: bool,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let holder = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let requester = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(holder.id, "reader", "WAITING", None).await;
+	let placed = rig.place_task(holder.id).await.unwrap();
+	rig.start_pod(&placed).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let report = pod_report(
+		&placed,
+		placed.fence.pod_generation.get(),
+		ObservationKind::PodGone {
+			uid: format!("uid-{}", placed.fence.pod_id),
+			reason,
+		},
+	);
+	ingest(&mut tx, &placed, &report).await;
+	let pod = pod_row(&mut tx, placed.fence.pod_id).await;
+	assert_eq!(pod.state, state);
+	assert!(pod.storage_bytes > 0);
+	tx.commit().await.unwrap();
+
+	let mut settings = rig.settings.clone();
+	settings.capacity_bytes = 200 << 30;
+	settings.memory_bytes = 1;
+	assert!(!release(&rig, requester.id, &settings).await.released_any);
+	assert!(active(&rig, holder.id).await);
+	settings.capacity_bytes = pod.storage_bytes as u64;
+	settings.memory_bytes = rig.settings.memory_bytes;
+	let outcome = super::super::wait_release::release_for_capacity(
+		&rig.store,
+		"acme",
+		rig.space,
+		requester.id,
+		cluster,
+		Some(&settings),
+	)
+	.await
+	.unwrap();
+	assert!(outcome.released_any);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = lifecycle::load(&mut tx, placed.layer_id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rows.layer.state, "saving");
+	assert_eq!(rows.layer.purpose.as_deref(), Some("stow"));
+	assert_eq!(rows.checkpoints.last().unwrap().state, "pending");
+	assert_eq!(rows.pod.unwrap().storage_bytes, pod.storage_bytes);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
 #[tokio::test]
 async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_and_ended_tasks(
 	#[future] database: DatabaseFixture,
