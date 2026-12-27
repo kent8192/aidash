@@ -809,7 +809,7 @@ async fn a_recorded_drive_copy_is_withheld_once_its_file_cannot_be_read(
 				tools::copy(
 					outside,
 					&fixture.store,
-					access,
+					tools::CopyAuthority::Standalone(Box::new(access)),
 					&run,
 					arguments.clone(),
 					None,

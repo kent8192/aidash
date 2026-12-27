@@ -481,11 +481,16 @@ struct Receipt {
 	ids: Vec<Uuid>,
 }
 type Reply = Arc<std::sync::OnceLock<Result<Receipt>>>;
+enum ReturnedKeys {
+	Uuids(LockResource, LockMode, &'static str),
+	Definitions,
+}
+
 pub(super) struct Request {
 	entries: Vec<RequestEntry>,
 	blocking: bool,
 	proof_column: Option<&'static str>,
-	record_column: Option<(LockResource, LockMode, &'static str)>,
+	returned_keys: Option<ReturnedKeys>,
 	record_true_only: bool,
 	record_if_affected: bool,
 	fresh_insert: Option<FreshInsert>,
@@ -541,7 +546,7 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 			.collect(),
 		blocking,
 		proof_column: Some("locked_id"),
-		record_column: None,
+		returned_keys: None,
 		record_true_only: false,
 		record_if_affected: false,
 		fresh_insert: None,
@@ -767,7 +772,23 @@ impl Tracker {
 					.or_insert(mode);
 				ids.push(id);
 			}
-		} else if let Some((resource, mode, col)) = request.record_column {
+		} else if let Some(ReturnedKeys::Definitions) = request.returned_keys {
+			// A missing pin has no lock. Recording every requested key would
+			// allow a later request to wait for it out of rank.
+			for row in rows {
+				let (Ok(id), Ok(version)) = (row.get::<String>("id"), row.get::<String>("version"))
+				else {
+					let _ = request.reply.set(Err(Error::LockOrderViolation));
+					return self.reject(LockResource::Registry);
+				};
+				Arc::make_mut(&mut self.history.held)
+					.entry((
+						LockResource::Registry,
+						LockKey::Text(format!("{id}@{version}")),
+					))
+					.or_insert(LockMode::Share);
+			}
+		} else if let Some(ReturnedKeys::Uuids(resource, mode, col)) = request.returned_keys {
 			for row in rows {
 				if let Ok(id) = row.get::<Uuid>(col) {
 					let key = (resource, LockKey::Uuid(id));

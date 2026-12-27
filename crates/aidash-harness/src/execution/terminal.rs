@@ -18,7 +18,12 @@ pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
 }
 
 pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
-	scope.admit().await?;
+	if let Err(error) = scope.admit().await {
+		if let Some(status) = scope.recover_terminal_transition(&error).await? {
+			return Ok(status);
+		}
+		return Err(error);
+	}
 	let result = async {
 		scope.deliver_inputs().await?;
 		let task = scope.task().await?;

@@ -11,9 +11,30 @@ use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatem
 use uuid::Uuid;
 
 impl Store {
-	/// Record that Dreaming does not extract this Run, because it is disabled. An
+	/// Record that Dreaming does not apply to this Run (ADR 0243). An
 	/// extraction that already ran, or a cancellation, keeps its own outcome.
 	pub async fn journal_not_extracted(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		// Binding resolution may already hold higher-ranked Memory locks.
+		// Use the journal's late lock path before the guarded write.
+		let pending: Option<Uuid> = lock_order::late::scalar_optional(
+			&mut *tx,
+			LockResource::RunContextJournals,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			// orm-query-exception: lock_order adds the row lock
+			Query::select()
+				.column("run_id")
+				.from("run_context_journals")
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("journal_state").eq("Closed"))
+				.and_where(Expr::col("extraction_outcome").eq("pending"))
+				.to_owned(),
+		)
+		.await?;
+		if pending.is_none() {
+			return Ok(());
+		}
 		let outcome = serde_json::to_value(ExtractionOutcome::NotApplicable)?;
 		native::query(
 			// orm-query-exception: one guarded UPDATE cannot overwrite a newer outcome

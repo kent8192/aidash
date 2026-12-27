@@ -135,7 +135,7 @@ if [[ -x scripts/install-ci-protoc.sh && ${GITHUB_ACTIONS:-} == true ]]; then
 	scripts/install-ci-protoc.sh
 fi
 
-cargo build --locked --release -p aidash-server --bin aidash --bin manage
+"$(dirname "$0")/build-ci-server-release.sh"
 release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
 mkdir -p "$dir"
 cp "$release/aidash" "$release/manage" "$dir/"

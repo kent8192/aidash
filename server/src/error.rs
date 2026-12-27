@@ -81,6 +81,8 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error("task has unresolved children")]
+	UnresolvedChildren,
 	#[error(
 		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
 	)]
@@ -347,7 +349,9 @@ impl Error {
 				(status, self.to_string())
 			}
 			Self::ScratchSettings(refusal) => (StatusCode::BAD_REQUEST, refusal.to_string()),
-			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
+			Self::ProjectionRetired(_) | Self::UnresolvedChildren => {
+				(StatusCode::CONFLICT, self.to_string())
+			}
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
@@ -647,6 +651,7 @@ impl Error {
 				value
 			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::UnresolvedChildren => json!({"error": message, "code": "unresolved_children"}),
 			Self::StaleInference => json!({
 				"error": message,
 				"code": crate::database::visibility::VISIBILITY_CHANGED_CODE,
@@ -937,6 +942,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::UnresolvedChildren => Self::UnresolvedChildren,
 			ApplicationError::StaleTaskPodRead => Self::StaleTaskPodRead,
 			ApplicationError::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
@@ -1218,6 +1224,7 @@ impl From<Error> for aidash_application::Error {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::UnresolvedChildren => Self::UnresolvedChildren,
 			Error::StaleTaskPodRead => Self::StaleTaskPodRead,
 			Error::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			Error::QueueLimit => Self::QueueLimit,
