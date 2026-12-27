@@ -1,0 +1,115 @@
+"""Collector export and three-Space trial contracts for #909."""
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import unittest
+
+from egress_transaction_trial import interval, parse
+
+POOLS = """
+aidash_db_pool_max_connections{pool="egress"} 8
+aidash_db_pool_connections{state="idle",pool="egress"} 2
+aidash_db_pool_connections{pool="egress",state="in_use"} 6
+"""
+
+
+class EgressTrial(unittest.TestCase):
+    def test_a_dropped_counter_or_replica_change_cannot_turn_into_a_faster_run(self):
+        before = parse(POOLS + "aidash_egress_debit_retries_total 4")
+        for suffix in (
+            "",
+            "aidash_egress_debit_retries_total 1",
+            "aidash_egress_debit_retries_total 4\naidash_egress_debit_seconds_count 1",
+        ):
+            with self.assertRaises(ValueError):
+                interval(before, parse(POOLS + suffix))
+        with self.assertRaises(ValueError):
+            parse(
+                POOLS
+                + 'aidash_db_pool_max_connections{pool="egress",instance="other"} 8'
+            )
+
+    def test_cli_measures_three_installs_and_separates_lock_operations(self):
+        class Export(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                n = self.server.count
+                self.server.count += 1
+                lines = [
+                    POOLS,
+                    'aidash_egress_open_connections{tenant="private"} 3',
+                    "aidash_egress_open_connections_total 3",
+                    f"aidash_egress_debit_retries_total {10 + n}",
+                ]
+                for metric, operation in [
+                    ("budget_lock", "refund"),
+                    ("budget_lock", "debit"),
+                    ("store_begin", ""),
+                    ("host_connection_check", ""),
+                    ("refund", ""),
+                    ("debit", ""),
+                ]:
+                    labels = f'{{operation="{operation}"}}' if operation else ""
+                    lines.extend(
+                        [
+                            f"aidash_egress_{metric}_seconds_sum{labels} {20 + n}",
+                            f"aidash_egress_{metric}_seconds_count{labels} {40 + 4 * n}",
+                        ]
+                    )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write("\n".join(lines).encode())
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            HTTPServer(("127.0.0.1", 0), Export) as server,
+        ):
+            server.count = 0
+            thread = Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            launcher = Path(tmp) / "install"
+            launcher.write_text('#!/bin/sh\nprintf "%s" "$2" > "$1"\nsleep 0.05\n')
+            launcher.chmod(0o700)
+            command = [
+                sys.executable,
+                Path(__file__).resolve().with_name("egress_transaction_trial.py"),
+                "--load",
+                "quiet",
+                "--limit",
+                "32",
+                "--interval",
+                "0.02",
+                "--collector",
+                f"http://127.0.0.1:{server.server_port}/metrics",
+                launcher,
+                "one",
+                "two",
+                "three",
+            ]
+            try:
+                output = subprocess.check_output(
+                    command, cwd=tmp, timeout=10, text=True
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+            self.assertEqual(
+                [(Path(tmp) / name).read_text() for name in ("one", "two", "three")],
+                ["pnpm", "pnpm", "bun"],
+            )
+            self.assertNotIn("private", output)
+            result = json.loads(output)
+            total = result["total"]
+            self.assertEqual(total["gauges"]["connections/egress/in_use"], 6)
+            self.assertEqual(
+                total["counters"]["debit_retries_total"], len(result["samples"])
+            )
+            for op in ("refund", "debit"):
+                self.assertEqual(total["seconds"]["budget_lock/" + op]["mean"], 0.25)
