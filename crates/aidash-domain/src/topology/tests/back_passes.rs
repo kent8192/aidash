@@ -513,3 +513,85 @@ fn schema_accepts_omitted_control_and_limits_fixed_to_counted_rounds() {
 		assert!(validator.is_valid(&raw), "{back}");
 	}
 }
+
+#[test]
+fn team_tool_shape_derives_role_capabilities_from_topology() {
+	// Plain worker with no Ask, no Node Participant, no Exit Point, no controlled loop.
+	let mut doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[],
+		&[("a", "b"), ("b", "a"), ("b", "c")],
+	);
+	// Add a controlled back pass b -> a and a Node Participant `ext` reachable by c.
+	doc.threads[1].back.push(BackPass {
+		pair: ["b".into(), "a".into()],
+		rounds: Some(2),
+		control: Some(LoopControl::BreakContinue),
+	});
+	doc.participants.push(Participant::Node {
+		id: "ext".into(),
+		node: "other-node".into(),
+		agent: None,
+		model: None,
+		why: "External review node.".into(),
+	});
+	doc.threads.push(Thread {
+		id: "ask_b".into(),
+		participants: vec!["a".into(), "b".into()],
+		writers: vec!["a".into()],
+		ask: vec![["a".into(), "b".into()]],
+		pass: vec![],
+		back: vec![],
+		wake: None,
+		why: "a asks b.".into(),
+	});
+	doc.threads.push(Thread {
+		id: "to_node".into(),
+		participants: vec!["c".into(), "ext".into()],
+		writers: vec!["c".into()],
+		ask: vec![["c".into(), "ext".into()]],
+		pass: vec![],
+		back: vec![],
+		wake: None,
+		why: "c consults ext.".into(),
+	});
+
+	let a = team::tool_shape(&doc, "a", true);
+	// a receives a Pass from b (which can be asked), so a inherits `can_be_asked`.
+	assert!(a.can_be_asked);
+	assert!(!a.can_reach_node);
+	assert!(!a.confirms_named_result);
+	assert!(!a.closes_controlled_loop);
+
+	let b = team::tool_shape(&doc, "b", true);
+	assert!(b.can_be_asked);
+	assert!(!b.can_reach_node);
+	assert!(!b.confirms_named_result);
+	assert!(b.closes_controlled_loop);
+
+	let c_planned = team::tool_shape(&doc, "c", true);
+	assert!(c_planned.can_be_asked);
+	assert!(c_planned.can_reach_node);
+	assert!(c_planned.confirms_named_result);
+	assert!(!c_planned.closes_controlled_loop);
+
+	let c_unplanned = team::tool_shape(&doc, "c", false);
+	assert!(!c_unplanned.confirms_named_result);
+
+	// Switching the back pass to fixed clears closes_controlled_loop.
+	doc.threads[1].back[0].control = Some(LoopControl::Fixed);
+	assert!(!team::tool_shape(&doc, "b", false).closes_controlled_loop);
+
+	// Removing the Ask leaves a plain worker with all flags false.
+	let plain = flow(
+		&["entry", "exit"],
+		&["entry"],
+		&["exit"],
+		&[],
+		&[("entry", "exit")],
+	);
+	let entry = team::tool_shape(&plain, "entry", false);
+	assert_eq!(entry, team::TeamToolShape::default());
+}

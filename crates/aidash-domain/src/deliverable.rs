@@ -340,6 +340,7 @@ impl Completion {
 		NoticeText::Work {
 			aidash: self.report_notices(),
 			words: vec![Said {
+				producers: Vec::new(),
 				by: Writer::Agent,
 				text: self.text.clone(),
 			}],

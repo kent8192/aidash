@@ -24394,6 +24394,22 @@
         "schema": {
           "$ref": "#/components/schemas/Task"
         }
+      },
+      "400": {
+        "definitions": {
+          "TaskCreateError": {
+            "properties": {
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TaskCreateError"
+        }
       }
     },
     "source": "server/src/apps/workspaces/views/management.rs",
@@ -48399,7 +48415,7 @@
             "type": "object"
           },
           "ExposureDelivery": {
-            "description": "How a Run delivers Load/Unload to the model.",
+            "description": "How a Run delivers Loads to the model.",
             "oneOf": [
               {
                 "description": "Today's behaviour: every change rebuilds the Request Head.",
@@ -48415,14 +48431,8 @@
           },
           "ExposureEntry": {
             "additionalProperties": false,
-            "description": "The history item appended where a Load or Unload takes effect. Recorded\nonce in the Context Journal and rendered from these bytes ever after.",
+            "description": "The history item appended where a Load takes effect. Recorded once in the\nContext Journal and rendered from these bytes ever after.",
             "properties": {
-              "available_again": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
               "generation": {
                 "description": "The head generation the Entry belongs to. It leaves the Context\nProjection once the head is rewritten.",
                 "format": "uint32",
@@ -48440,13 +48450,6 @@
                   "$ref": "#/components/schemas/ToolSpec"
                 },
                 "type": "array"
-              },
-              "withdrawn": {
-                "description": "Capabilities the model may no longer call.",
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
               }
             },
             "required": ["generation"],
@@ -48457,7 +48460,7 @@
             "description": "Durable Exposure set changes of one Run, in load order.",
             "properties": {
               "appended": {
-                "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite. Budgets count them with the head.",
+                "description": "Capabilities whose definition became visible in an Exposure Entry since\nthe last head rewrite.",
                 "items": {
                   "$ref": "#/components/schemas/Appended"
                 },
@@ -48472,7 +48475,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "How this Run delivers Load/Unload to the model, fixed once when the\nRun first builds a request (ADR 0188). Absent means head rebuild."
+                "description": "How this Run delivers Loads to the model, fixed once when the Run first\nbuilds a request (ADR 0188). Absent means head rebuild."
               },
               "fallback": {
                 "description": "The provider refused Exposure Entries, so the Run rebuilds its head\nfor the rest of its life (ADR 0188).",
@@ -48503,23 +48506,14 @@
                 "type": "array"
               },
               "pending": {
-                "description": "Load/Unload results of the current model response, in call order. Every\ncall of a response is checked against the Exposure set its request\nadvertised; these take effect with the next inference.",
+                "description": "Load results of the current model response, in call order. Every call of\na response is checked against the Exposure set its request advertised;\nthese take effect with the next inference.",
                 "items": {
                   "$ref": "#/components/schemas/ExposureUpdate"
                 },
                 "type": "array"
-              },
-              "unloaded_eager": {
-                "default": [],
-                "description": "Aliases whose eager exposure was withdrawn. An Unload records every\nalias here; only Eager bindings consult it, and a Load removes it.",
-                "items": {
-                  "type": "string"
-                },
-                "type": "array",
-                "uniqueItems": true
               }
             },
-            "required": ["loaded", "unloaded_eager"],
+            "required": ["loaded"],
             "type": "object"
           },
           "ExposureUpdate": {
@@ -48533,23 +48527,6 @@
                   }
                 },
                 "required": ["load"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "unload": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "alias": {
-                        "type": "string"
-                      }
-                    },
-                    "required": ["alias"],
-                    "type": "object"
-                  }
-                },
-                "required": ["unload"],
                 "type": "object"
               }
             ]
@@ -48566,7 +48543,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "How the Run delivered Load/Unload; absent for head rebuild."
+                "description": "How the Run delivered Loads; absent for head rebuild."
               },
               "exposed": {
                 "description": "`(alias, digest)` of every exposed capability, by alias.",
@@ -75010,7 +74987,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -75542,7 +75519,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -76071,7 +76048,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -76795,7 +76772,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -77013,6 +76990,7 @@
                 "$ref": "#/components/schemas/TickStatus"
               },
               "task_id": {
+                "description": "The Root Task on this tick's Card, if a Task started.",
                 "format": "uuid",
                 "type": ["string", "null"]
               }
@@ -77453,7 +77431,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -77982,7 +77960,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -78511,7 +78489,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -79040,7 +79018,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -79329,10 +79307,12 @@
           "RunNowView": {
             "properties": {
               "task_id": {
+                "description": "The Root Task started by this request.",
                 "format": "uuid",
                 "type": "string"
               },
               "thread_id": {
+                "description": "The new Card's Thread. The Duty retains its registration Thread.",
                 "format": "uuid",
                 "type": "string"
               }
@@ -81236,6 +81216,7 @@
                 "$ref": "#/components/schemas/EventSource"
               },
               "task_id": {
+                "description": "A started event names its new Root Task. A delivered event names the existing Task.",
                 "format": "uuid",
                 "type": ["string", "null"]
               },
@@ -81362,7 +81343,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
                 "properties": {
                   "action": {
                     "enum": ["task"],
@@ -83222,7 +83203,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -83858,7 +83839,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -84429,7 +84410,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -98109,6 +98090,7 @@
                 "$ref": "#/components/schemas/EventSource"
               },
               "task_id": {
+                "description": "A started event names its new Root Task. A delivered event names the existing Task.",
                 "format": "uuid",
                 "type": ["string", "null"]
               },
@@ -98235,7 +98217,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
                 "properties": {
                   "action": {
                     "enum": ["task"],

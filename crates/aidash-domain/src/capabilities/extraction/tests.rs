@@ -46,11 +46,25 @@ fn an_extraction_gets_30_s_a_page_plus_its_start_allowance() {
 }
 
 #[test]
-fn removed_cap_states_are_no_longer_extraction_states() {
-	for state in ["page_limit", "text_limit", "file_limit", "output_limit"] {
+fn extraction_accepts_parser_results_and_rejects_transient_and_removed_states() {
+	for state in [
+		"ready",
+		"non_extractable",
+		"encrypted",
+		"expanded_size_limit",
+	] {
+		assert!(state_supported(state), "{state}");
+	}
+	for state in [
+		"page_limit",
+		"text_limit",
+		"file_limit",
+		"output_limit",
+		"running",
+		"unknown",
+	] {
 		assert!(!state_supported(state), "{state}");
 	}
-	assert!(state_supported("non_extractable"));
 }
 
 #[test]

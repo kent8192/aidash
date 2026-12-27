@@ -143,6 +143,10 @@ Traces, logs and metrics leave over OTLP (ADR 0195). Nothing is exported unless
 `1.0`). There is no `/metrics` listener; Prometheus reads the series from the
 Collector's Prometheus export.
 
+When Aidash installs its own recorder without a metrics exporter, it skips
+periodic pool, outage and Runner capacity sampling. An embedding host that
+installs its own recorder first still receives these samples.
+
 Each inbound request runs in a span that carries `request_id`, the
 `X-Request-Id` the response returns. Calls to the Runner send W3C
 `traceparent`, and the Runner's `runner_request` log lines carry the same

@@ -7,8 +7,11 @@
 //! versions are extracted at runtime from the actual host-authored notices and
 //! tool responses.
 
-use super::super::conductor_requests::{delivery_refs, quoted_fields, unquoted};
-use super::super::{RunPhase, Scenario, call, common, say};
+use super::super::conductor_requests::{quoted_fields, unquoted};
+use super::super::{
+	RunPhase, Scenario, call, common, extract_delivery_refs, say, tool_results_for,
+	user_text_leaves,
+};
 use super::{
 	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,
 	judge_item_id, ocr_topology, participant_from_text, pending_human_request_matching,
@@ -29,55 +32,6 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 // Runtime notice / tool-result extractors
 // ---------------------------------------------------------------------------
-
-fn collect_string_leaves(value: &Value, out: &mut Vec<String>) {
-	match value {
-		Value::String(s) => {
-			if let Ok(nested) = serde_json::from_str::<Value>(s)
-				&& (nested.is_object() || nested.is_array())
-			{
-				collect_string_leaves(&nested, out);
-			} else {
-				out.push(s.clone());
-			}
-		}
-		Value::Array(items) => {
-			for item in items {
-				collect_string_leaves(item, out);
-			}
-		}
-		Value::Object(map) => {
-			for val in map.values() {
-				collect_string_leaves(val, out);
-			}
-		}
-		_ => {}
-	}
-}
-
-/// Unwrap all `user`-role message text leaves from a provider request body.
-/// Native projection wraps team notices in JSON `Envelope` strings, so JSON
-/// string leaves must be decoded before scanning line prefixes.
-fn user_text_leaves(body: &Value) -> Vec<String> {
-	let mut leaves = Vec::new();
-	for msg in body["messages"].as_array().into_iter().flatten() {
-		if msg["role"] != "user" {
-			continue;
-		}
-		collect_string_leaves(&msg["content"], &mut leaves);
-	}
-	leaves
-}
-
-/// The unique delivery_refs that the `user` notices name, in arrival order.
-fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
-	let mut seen = BTreeSet::new();
-	user_text_leaves(body)
-		.iter()
-		.flat_map(|leaf| delivery_refs(leaf))
-		.filter(|id| seen.insert(*id))
-		.collect()
-}
 
 /// Extract unique request IDs from `user` Ask notices in order.
 fn extract_request_ids(body: &Value) -> Vec<String> {
@@ -102,41 +56,6 @@ fn extract_wave_id(body: &Value, queue: &str) -> Option<String> {
 		let fields = quoted_fields(leaf, "work_queue_wave_settled")?;
 		(fields["queue"] == queue).then(|| fields["wave"].as_str().map(str::to_owned))?
 	})
-}
-
-/// Return unwrapped tool results in chronological order for `tool_name`.
-fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
-	let messages = body["messages"].as_array().into_iter().flatten();
-	let mut call_names: BTreeMap<String, String> = BTreeMap::new();
-	let mut out = Vec::new();
-	for msg in messages {
-		if msg["role"] == "assistant" {
-			for tc in msg["tool_calls"].as_array().into_iter().flatten() {
-				if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str())
-				{
-					call_names.insert(id.to_owned(), name.to_owned());
-				}
-			}
-			continue;
-		}
-		if msg["role"] != "tool" {
-			continue;
-		}
-		let raw = match msg["content"].as_str() {
-			Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.into())),
-			None => msg["content"].clone(),
-		};
-		let provenance_tool = raw["provenance"]["tool"].as_str();
-		let matched_by_id = msg["tool_call_id"]
-			.as_str()
-			.and_then(|id| call_names.get(id))
-			.is_some_and(|name| name == tool_name);
-		if provenance_tool == Some(tool_name) || matched_by_id {
-			let result = raw.get("content").cloned().unwrap_or(raw);
-			out.push(super::super::receipt(&result));
-		}
-	}
-	out
 }
 
 fn is_refusal_result(result: &Value) -> bool {
@@ -494,6 +413,21 @@ async fn ocr_delivery_verification_proves_current_ask_and_settles_hold_to_accept
 				}
 			}
 			"feeder" => {
+				if st.feeder_turn == 0 {
+					let enqueue = body["tools"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.map(|tool| &tool["function"])
+						.find(|function| function["name"] == "queue_enqueue")
+						.expect("the Feeder receives queue_enqueue");
+					let description = enqueue["description"].as_str().unwrap();
+					assert!(description.contains("final=false (default)"));
+					assert!(description.contains("final=true"));
+					assert!(description.contains("Other notices can wake you sooner"));
+					assert!(description.contains("host-assigned wave ID for queue_wave_read"));
+					assert!(enqueue["parameters"]["properties"].get("final").is_some());
+				}
 				st.feeder_turn += 1;
 				let turn = st.feeder_turn;
 				st.feeder_tools.push(tools);

@@ -3,11 +3,14 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	TaskStatus,
 	approval_rules::ApprovalMode,
-	duties::{Definition, Duty, Halt, Tick, TickStatus},
+	duties::{Definition, Duty, Halt, Tick, TickStatus, events::EventOutcome},
 	registry::EntityRef,
 };
 use chrono::{DateTime, Utc};
-use reinhardt::db::{backends::TransactionExecutor, orm::Model};
+use reinhardt::db::{
+	backends::TransactionExecutor,
+	orm::{Filter as OrmFilter, FilterOperator, FilterValue, Model, OuterRef},
+};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
@@ -15,7 +18,7 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::apps::workspaces::models::{DutyRecord, DutyTickRecord};
+use crate::apps::workspaces::models::{DutyEventRecord, DutyRecord, DutyTickRecord};
 use crate::database::native::{self, Pool};
 use crate::{Error, Result};
 
@@ -813,19 +816,57 @@ pub(crate) async fn ticks(
 	duty: Uuid,
 	limit: u32,
 ) -> Result<Vec<Tick>> {
-	ticks_page(tx, tenant, duty, 0, limit as usize).await
+	ticks_page(tx, tenant, duty, TickHistory::All, 0, limit as usize).await
+}
+
+pub(crate) enum TickHistory {
+	All,
+	/// The caller includes event starts separately in the same history.
+	Standalone,
 }
 
 pub(crate) async fn ticks_page(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	duty: Uuid,
+	history: TickHistory,
 	offset: usize,
 	limit: usize,
 ) -> Result<Vec<Tick>> {
-	DutyTickRecord::objects()
+	let mut ticks = DutyTickRecord::objects()
 		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyTickRecord::field_duty_id().eq(duty))
+		.filter(DutyTickRecord::field_duty_id().eq(duty));
+	if matches!(history, TickHistory::Standalone) {
+		// Direct and Router starts write a tick for Task settlement. Its event
+		// can fall on another page. A delivery to an existing Task, however,
+		// must leave the original firing visible. NULL Task IDs never match.
+		let task = OuterRef::new(format!(
+			"{}.{}",
+			DutyTickRecord::table_name(),
+			DutyTickRecord::field_task_id().name()
+		));
+		ticks = ticks
+			.filter_not_exists::<DutyEventRecord, _>(|events| {
+				events
+					.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+					.filter(DutyEventRecord::field_duty_id().eq(duty))
+					// Settlement changes a start to Failed but retains its Task.
+					// Deliveries target an existing Run and never own its tick.
+					.filter(DutyEventRecord::field_run_id().is_null())
+					.filter(DutyEventRecord::field_outcome().is_in([
+						EventOutcome::Started.as_str(),
+						EventOutcome::Failed.as_str(),
+					]))
+					.filter(OrmFilter::new(
+						DutyEventRecord::field_task_id().name(),
+						FilterOperator::Eq,
+						FilterValue::OuterRef(task),
+					))
+					.values(&["id"])
+			})
+			.map_err(framework)?;
+	}
+	ticks
 		.order_by(&["-scheduled_at", "-recorded_at", "-id"])
 		.offset(offset)
 		.limit(limit)

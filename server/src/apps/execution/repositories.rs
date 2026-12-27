@@ -230,7 +230,6 @@ pub(crate) mod node_cancellations;
 pub(crate) mod run_stops;
 pub(crate) mod settle;
 pub mod settlement;
-pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;
 pub(crate) mod provider_container;

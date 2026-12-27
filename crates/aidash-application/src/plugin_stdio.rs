@@ -642,6 +642,8 @@ impl StdioPluginSessions for RunStdio {
 			.error()
 			.into());
 		}
+		// The warm-session lock and cold startup can both outlive admission.
+		self.host.recheck_call().await?;
 		let message = session.request("tools/call", json!({"name": tool, "arguments": arguments}));
 		let reply = opened
 			.pod
@@ -656,7 +658,16 @@ impl StdioPluginSessions for RunStdio {
 			)
 			.await;
 		match reply {
-			Ok(reply) => call_result(reply.message, replay_safe),
+			Ok(reply) => {
+				self.host.recheck_call().await.map_err(|_| {
+					Error::upstream(
+						Service::Plugin,
+						"call tool",
+						"stdio authority unconfirmed after send",
+					)
+				})?;
+				call_result(reply.message, replay_safe)
+			}
 			Err(ExecutionPodError::Remote { code, message, .. }) if unsent(&code) => {
 				// The session is gone or busy, so the request never reached the server. A busy
 				// one still runs, so it is stopped before it is forgotten.
@@ -797,7 +808,37 @@ async fn prepare_start(
 			pod
 		}
 	};
-	pod.ensure(outside).await?;
+	// Placement can precede the lifecycle worker's first volume observation.
+	// Discovery pins failures for the whole Run. Retry only this pre-send
+	// refusal on the same placement, before restoring files or starting MCP.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(PREPARE_SECONDS.into());
+	loop {
+		match pod.ensure(outside).await {
+			Err(
+				error @ ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::UnconfirmedLayerVolume,
+					call: None,
+					..
+				},
+			) => {
+				// A Runner HTTP 409 can mean immutable claim labels disagree.
+				// Only the local wait for a first UID can clear on this placement.
+				tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + PREPARE_POLL))
+					.await;
+				if tokio::time::Instant::now() >= deadline {
+					return Err(error.into());
+				}
+				if !state.host.approved().await? {
+					return Err(Setup::new(NOT_APPROVED));
+				}
+			}
+			result => {
+				result?;
+				break;
+			}
+		}
+	}
+	state.host.recheck_call().await?;
 	let restore = !state.restored.contains(&server.plugin);
 	let tree = state.host.plugin_files(&server.digest).await?;
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
@@ -824,6 +865,7 @@ async fn prepare_start(
 	if restore {
 		state.restored.insert(server.plugin.clone());
 	}
+	state.host.recheck_call().await?;
 	let owner = Arc::new(());
 	let process = Process {
 		plugin_root: launch.plugin_root,
@@ -1069,6 +1111,7 @@ async fn command(
 				run_id: run.to_string(),
 				code,
 				expected_session_id: None,
+				duty_thread_id: None,
 				cwd: None,
 				timeout_seconds: Some(PREPARE_SECONDS),
 				background: false,

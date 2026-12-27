@@ -604,14 +604,6 @@
     },
     {
       "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "judge_failed",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/settle.rs",
       "site": "next_judge_intervention",
       "kind": "tx-owner",
       "count": 1,
@@ -1836,23 +1828,7 @@
     },
     {
       "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::apply_correction_request",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
       "site": "impl LineageRepositoryPort for LineageRepository::apply_replace",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::confirm_dispute",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1868,46 +1844,6 @@
     },
     {
       "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_binding",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_confirmed_result",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_consumed_input",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_derivation",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_dispute",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
       "site": "impl LineageRepositoryPort for LineageRepository::record_produced",
       "kind": "tx-owner",
       "count": 1,
@@ -1916,39 +1852,7 @@
     },
     {
       "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::record_waivers",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
       "site": "impl LineageRepositoryPort for LineageRepository::roots_with_confirmed_taints",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::verify_clean_parent_completion",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::verify_deliverable_reuse",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/workspaces/repositories/lineage.rs",
-      "site": "impl LineageRepositoryPort for LineageRepository::verify_unblocked_dispatch",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",

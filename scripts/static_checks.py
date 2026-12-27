@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -19,7 +19,9 @@ import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from http import HTTPStatus
+from itertools import repeat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -6039,7 +6041,7 @@ COMPUTED_LIFECYCLE_WRITES = {
     # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
     ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
     ("server/src/apps/execution/repositories/store.rs", "save_run_transition"),
-    ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    ("server/src/apps/execution/repositories/store/run_state.rs", "resolve_failure_delivery"),
     # Puts back the ResumeState that the Settle Wait kept, which is never an end.
     ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
     # Admits a tool call of a Run that is about to make it.
@@ -6279,6 +6281,51 @@ def _default_tools(root, name, declaration):
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
     errors, enums, found = [], set(), set()
+    # Agent registration refuses these fields (#1022) and uses `thread_read`
+    # instead of the retired `workspace_read` operation. Other examples, such
+    # as Source definitions, still use schema_version. Leave evidence alone.
+    retired_agent_fields = {"tool_parallelism", "schema_version", "max_steps"}
+    non_agent_keys = {
+        "source",
+        "adapter",
+        "provider",
+        "operation",
+        "transport",
+        "sandbox",
+        "workbench",
+        "policy",
+        "entries",
+        "participants",
+    }
+    agent_signal_keys = {"instructions", "bindings", "remove_default", "exposure"}
+    for name in tracked(root, "README.md", ":(glob)docs/features/*.md", ":(glob)docs/operations/*.md"):
+        text = (root / name).read_text()
+        for match in re.finditer(r"`workspace_read`", text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: documentation advertises retired `workspace_read`; "
+                "use `thread_read`, `human_request`, and `task_outcome` for newly registered Agents"
+            )
+        for block in re.finditer(r"(?ms)^```json[ \t]*\n(.*?)^```", text):
+            try:
+                parsed = json.loads(block.group(1))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("kind") == "agent" and isinstance(parsed.get("config"), dict):
+                config = parsed["config"]
+            elif not (parsed.keys() & non_agent_keys) and (
+                bool(parsed.keys() & agent_signal_keys)
+                or ("model" in parsed and bool(parsed.keys() & retired_agent_fields))
+            ):
+                config = parsed
+            else:
+                continue
+            for field in sorted(retired_agent_fields & config.keys()):
+                line = text.count("\n", 0, block.start(1)) + 1
+                errors.append(f"{name}:{line}: Agent configuration example uses retired field {field}")
+
     for name in tracked(root, "crates/aidash-domain/src/*.rs"):
         source = _strip_comments((root / name).read_text())
         for attributes, enum, body in RUST_ENUM.findall(source):
@@ -7025,6 +7072,11 @@ CHECKS = {
 }
 
 
+def run_check(name, root):
+    # Two pinned literals can fail for one reason. Report each message once.
+    return list(dict.fromkeys(CHECKS[name](root)))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
@@ -7032,14 +7084,22 @@ def main(argv=None):
     parser.add_argument(
         "--write-baseline", action="store_true", help="record removed and moved queries before `orm-queries` runs"
     )
+    parser.add_argument("--jobs", type=int, default=1, help="maximum number of concurrent checks")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.write_baseline and not write_orm_query_baseline(args.root.resolve()):
         print("the baseline does not take new queries")
     names = list(CHECKS) if args.check == "all" else [args.check]
+    root = args.root.resolve()
+    if args.jobs == 1:
+        results = map(run_check, names, repeat(root))
+    else:
+        # Preserve the serial diagnostic order, including when several checks fail.
+        with ProcessPoolExecutor(max_workers=min(args.jobs, len(names))) as pool:
+            results = pool.map(run_check, names, repeat(root))
     failed = False
-    for name in names:
-        # Two pinned literals can fail for one reason; report each message once.
-        errors = list(dict.fromkeys(CHECKS[name](args.root.resolve())))
+    for name, errors in zip(names, results, strict=True):
         print(f"{'FAIL' if errors else 'ok  '} {name}")
         for error in errors:
             print(f"  {error}")

@@ -121,7 +121,7 @@ export interface AggregateRow {
 export interface RecordWriteResult {
   record: RecordObject;
   version: number;
-  changedFields: string[];
+  changedFields?: string[];
 }
 
 /** Outcome of one operation inside `data.records.batch`. */
@@ -254,11 +254,15 @@ export interface RecordAggregateOptions extends CollectionTargetOptions {
 export interface RecordWriteOptions extends CollectionTargetOptions {
   evidence?: EvidenceRef[];
   idempotencyKey?: string;
+  /** Request only identifiers and version so write-only callers succeed without `records:read`. */
+  writeOnly?: boolean;
 }
 
 /** Options for `data.records.batch`. */
 export interface RecordBatchOptions extends CollectionTargetOptions {
   idempotencyKey?: string;
+  /** Request only identifiers and version so write-only callers succeed without `records:read`. */
+  writeOnly?: boolean;
 }
 
 /** Options for read-only Aidash data queries (#1866). */

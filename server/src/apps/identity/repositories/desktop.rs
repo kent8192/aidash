@@ -42,10 +42,10 @@ const SESSION_COLUMNS: [&str; 13] = [
 	"token_hash",
 ];
 
-struct Policy {
-	access: i64,
-	idle: i64,
-	absolute: i64,
+pub(super) struct Policy {
+	pub(super) access: i64,
+	pub(super) idle: i64,
+	pub(super) absolute: i64,
 }
 impl Policy {
 	fn load() -> Result<Self> {
@@ -449,52 +449,15 @@ pub(crate) async fn exchange(
 				refresh_token: format!("{REFRESH_PREFIX}{}", random_secret()),
 				expires_in: policy.access,
 			};
-			let insert = Query::insert()
-				.into_table(table("dashboard_sessions"))
-				.columns(
-					[
-						"id",
-						"identity_id",
-						"token_hash",
-						"csrf_hash",
-						"created_at",
-						"last_activity_at",
-						"expires_at",
-						"desktop",
-						"desktop_idle_seconds",
-						"access_expires_at",
-						"provider_sid",
-						"auth_time",
-					]
-					.map(table),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::cust("$1"))
-						.expr(Expr::cust("$2"))
-						.expr(Expr::cust("$3"))
-						.expr(Expr::cust("$4"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
-						.expr(Expr::val(true))
-						.expr(Expr::cust("$6"))
-						.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
-						.expr(Expr::val(provider_sid))
-						.expr(Expr::val(browser.auth_time))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			execute_query(&insert)
-				.bind(session_id)
-				.bind(identity_id)
-				.bind(digest(&tokens.access_token))
-				.bind(digest(&random_secret()))
-				.bind(policy.absolute as f64)
-				.bind(policy.idle)
-				.bind(policy.access as f64)
-				.execute(&mut **tx)
-				.await?;
+			insert_native_session(
+				tx,
+				session_id,
+				&browser,
+				provider_sid,
+				&tokens.access_token,
+				policy,
+			)
+			.await?;
 			insert_refresh(tx, session_id, &tokens.refresh_token).await?;
 			Ok(tokens)
 		})
@@ -528,6 +491,65 @@ pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode
 		Some((issuer, valid, disabled)),
 	)
 }
+/// Desktop and MCP share a native session row. Each caller selects its own
+/// provider session, token prefix and expiration policy before insertion.
+pub(super) async fn insert_native_session(
+	tx: &mut Transaction,
+	session_id: Uuid,
+	browser: &BrowserSession,
+	provider_sid: Option<String>,
+	access_token: &str,
+	policy: Policy,
+) -> Result<()> {
+	let insert = Query::insert()
+		.into_table(table("dashboard_sessions"))
+		.columns(
+			[
+				"id",
+				"identity_id",
+				"token_hash",
+				"csrf_hash",
+				"created_at",
+				"last_activity_at",
+				"expires_at",
+				"desktop",
+				"desktop_idle_seconds",
+				"access_expires_at",
+				"provider_sid",
+				"auth_time",
+			]
+			.map(table),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::cust("$1"))
+				.expr(Expr::cust("$2"))
+				.expr(Expr::cust("$3"))
+				.expr(Expr::cust("$4"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $5)"))
+				.expr(Expr::val(true))
+				.expr(Expr::cust("$6"))
+				.expr(Expr::cust("clock_timestamp()+make_interval(secs => $7)"))
+				.expr(Expr::val(provider_sid))
+				.expr(Expr::val(browser.auth_time))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	execute_query(&insert)
+		.bind(session_id)
+		.bind(browser.identity_id())
+		.bind(digest(access_token))
+		.bind(digest(&random_secret()))
+		.bind(policy.absolute as f64)
+		.bind(policy.idle)
+		.bind(policy.access as f64)
+		.execute(&mut **tx)
+		.await?;
+	Ok(())
+}
+
 async fn insert_refresh(tx: &mut Transaction, session: Uuid, token: &str) -> Result<()> {
 	let insert = Query::insert()
 		.into_table(table("desktop_refresh_credentials"))
@@ -702,7 +724,7 @@ pub(crate) async fn revoke_refresh(
 		.await?;
 	Ok(StatusCode::NO_CONTENT)
 }
-fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
+pub(super) fn valid_session(session: &BrowserSession, access: bool) -> Result<()> {
 	let state = aidash_domain::identity::desktop::Session {
 		desktop: session.desktop,
 		revoked_at: session.revoked_at,

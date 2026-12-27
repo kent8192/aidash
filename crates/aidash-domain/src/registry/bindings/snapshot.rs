@@ -5,6 +5,86 @@ use crate::tool::providers::{
 };
 
 impl BindingSnapshot {
+	pub(super) fn references(
+		&self,
+		definition: &ResolvedDefinition,
+	) -> Result<Vec<(QualifiedRef, String)>> {
+		definition_references_with(&definition.identity, &definition.definition, |config| {
+			self.normalized_agent(definition, config)
+		})
+	}
+
+	/// Built-in Agents can omit the saved normalization. Only the retained
+	/// four-tool set proves which implicit defaults applied before 0138.
+	/// Never infer them from budget fields or change an authored version.
+	fn normalized_agent(
+		&self,
+		agent: &ResolvedDefinition,
+		config: &AgentBindings,
+	) -> Result<Vec<NormalizedBinding>> {
+		let node = &agent.identity.registry_deployment;
+		let entry = &agent.definition;
+		let mut items = entry.normalized_bindings(node)?;
+		if entry.binding_normalization.is_some() || !config.exposure_policy().is_deferred() {
+			return Ok(items);
+		}
+		let required_v1 = |id: &str| {
+			let Some(operation) = id.strip_prefix("aidash.") else {
+				return false;
+			};
+			let mut pins = self
+				.definitions
+				.iter()
+				.filter(|d| d.identity.registry_deployment == *node && d.identity.id == id);
+			let Some(pin) = pins.next() else {
+				return false;
+			};
+			// No mixed historical/current pair, including extra metadata left
+			// outside the root's dispatch list. Search did not change in 0138.
+			if pins.next().is_some() || pin.identity.version != "1.0.0" {
+				return false;
+			}
+			let exact = if operation == "capability_search" {
+				pin.definition.kind == "tool"
+					&& pin.definition.config["operation"] == operation
+					&& pin.definition.config["provider"] == "core.exposure@1"
+			} else {
+				canonical_exposure_entry(node, operation, "1.0.0")
+					.is_some_and(|canonical| pin.definition == canonical)
+			};
+			// A delegated Agent retains metadata, without root dispatch bindings.
+			// Even when a pre-0138 Agent explicitly configured an exposure tool,
+			// `normalize_mode` gave `Required` precedence over `Explicit`.
+			exact
+				&& (agent.identity != self.agent
+					|| self.bindings.iter().any(|b| {
+						b.identity == pin.identity
+							&& b.origin == BindingOrigin::Required
+							&& b.excluded_reason.is_none()
+							&& b.definition == pin.definition
+							&& b.digest == pin.digest
+					}))
+		};
+		if [
+			"aidash.capability_unload",
+			"aidash.capability_search",
+			"aidash.capability_describe",
+			"aidash.capability_load",
+		]
+		.into_iter()
+		.all(required_v1)
+			&& !config.bindings.iter().any(|b| {
+				b.target.registry_deployment == *node
+					&& matches!(
+						b.target.id.as_str(),
+						"aidash.capability_describe" | "aidash.capability_load"
+					) && b.target.version != "1.0.0"
+			}) {
+			Entry::pin_historical_exposure(node, &mut items, |_| true);
+		}
+		Ok(items)
+	}
+
 	/// Closure definitions that the root Agent does not use directly, each with
 	/// the nearest Agents above it on every closure path (ADR 0095).
 	///
@@ -21,8 +101,7 @@ impl BindingSnapshot {
 			.collect();
 		let mut edges = vec![];
 		for definition in &self.definitions {
-			for (target, _) in definition_references(&definition.identity, &definition.definition)?
-			{
+			for (target, _) in self.references(definition)? {
 				if kinds.contains_key(&target) {
 					edges.push((definition.identity.clone(), target));
 				}
@@ -88,11 +167,10 @@ impl BindingSnapshot {
 		definitions: &BTreeMap<&QualifiedRef, &ResolvedDefinition>,
 	) -> Result<()> {
 		self.validate_agent_plugins(config)?;
-		let mut normalized = definitions
+		let agent = definitions
 			.get(&self.agent)
-			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
-			.definition
-			.normalized_bindings(&self.agent.registry_deployment)?;
+			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
+		let mut normalized = self.normalized_agent(agent, config)?;
 		if self.agent.id == crate::tool::conductor::ID {
 			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 		} else {
@@ -161,6 +239,11 @@ impl BindingSnapshot {
 				.get(&binding.target)
 				.ok_or_else(|| Error::Invalid("snapshot lacks a bound definition".into()))?
 				.definition;
+			// A Run admitted before migration 0138 may still hold retired
+			// `capability_unload` in its immutable snapshot; it grants nothing now (ADR 0272).
+			if binding.kind == BindingKind::Tool && super::is_retired_capability_unload(entry) {
+				continue;
+			}
 			let kind = match binding.kind {
 				BindingKind::Tool => "tool",
 				BindingKind::Bundle => "bundle",
@@ -350,11 +433,19 @@ impl BindingSnapshot {
 				SKILL_TOOLS.to_vec()
 			};
 			for operation in support {
+				let key = QualifiedRef::builtin(&self.agent.registry_deployment, operation);
+				let key = if expected.contains_key(&key)
+					|| !matches!(operation, "capability_describe" | "capability_load")
+				{
+					key
+				} else {
+					QualifiedRef {
+						version: "1.0.0".into(),
+						..key
+					}
+				};
 				let binding = expected
-					.get_mut(&QualifiedRef::builtin(
-						&self.agent.registry_deployment,
-						operation,
-					))
+					.get_mut(&key)
 					.ok_or_else(|| Error::Invalid("snapshot lacks native Skill support".into()))?;
 				if binding.binding.alias.as_deref() != Some(operation) {
 					return Err(Error::Invalid(
@@ -367,11 +458,15 @@ impl BindingSnapshot {
 			}
 		}
 		let mut seen = BTreeSet::new();
-		// A Run admitted before #738 may still hold one; it grants nothing now.
+		// Runs admitted before #738 or ADR 0272 may still hold an external_service
+		// or retired `capability_unload` binding; neither grants anything now.
 		let saved_bindings = self
 			.bindings
 			.iter()
-			.filter(|binding| binding.definition.kind != "external_service")
+			.filter(|binding| {
+				binding.definition.kind != "external_service"
+					&& !super::is_retired_capability_unload(&binding.definition)
+			})
 			.collect::<Vec<_>>();
 		if saved_bindings.len() != expected.len() {
 			return Err(Error::Invalid(

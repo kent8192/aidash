@@ -89,7 +89,7 @@ export type Duty = {
   playbook?: { id: string; version: string } | null;
   task_model?: TaskModel | null;
   id: string;
-  /** The Duty's own Thread, where its Tasks belong (#1008). */
+  /** The registration Thread for access and history. Each invocation opens a separate Card. */
   thread_id: string;
   /** The Thread it was registered from; null before #1008. */
   origin_thread_id: string | null;

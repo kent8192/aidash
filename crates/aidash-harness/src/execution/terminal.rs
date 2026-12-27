@@ -3,14 +3,21 @@ use aidash_application::{
 	Error, Result, authorization::refusal_note, ports::execution::terminal::*,
 	recovery::AuthorityFailure,
 };
-use aidash_domain::{RunControl, TaskStatus};
+use aidash_domain::{RunControl, TaskStatus, run_state::TerminalKind};
 
 /// Receiver cancellation after revocation must not require reaching its Home node.
 pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
-	if scope.metadata().control == RunControl::Cancelled
-		&& scope.target() == TaskStatus::Cancelled
-		&& scope.remote_grant().await?
+	if scope.metadata().control != RunControl::Cancelled {
+		return Ok(false);
+	}
+	// Recovery preserves a declared could_not as a failure even when the
+	// grant was cancelled during the next inference (#1848).
+	if scope.target() == TaskStatus::Failed
+		&& scope.metadata().causes.ended_by() == Some(TerminalKind::CouldNot)
 	{
+		return scope.finish_cancelled_declaration().await;
+	}
+	if scope.target() == TaskStatus::Cancelled && scope.remote_grant().await? {
 		scope.finish(Ok(TaskStatus::Cancelled)).await?;
 		return Ok(true);
 	}
@@ -18,7 +25,12 @@ pub async fn finish_cancelled(scope: &mut dyn FailureScope) -> Result<bool> {
 }
 
 pub async fn deliver(scope: &mut dyn FailureScope) -> Result<TaskStatus> {
-	scope.admit().await?;
+	if let Err(error) = scope.admit().await {
+		if let Some(status) = scope.recover_terminal_transition(&error).await? {
+			return Ok(status);
+		}
+		return Err(error);
+	}
 	let result = async {
 		scope.deliver_inputs().await?;
 		let task = scope.task().await?;
@@ -46,12 +58,13 @@ pub async fn settle(scope: &mut dyn FailureScope, result: Result<TaskStatus>) ->
 		_ => None,
 	};
 	if let Some(failure) = failure {
-		// Stopping a Run can also revoke what it ran under. A stopped Run is
-		// always due, so a pause would only have it claimed again at once.
-		if scope.metadata().control == RunControl::Cancelled
-			&& scope.target() == TaskStatus::Cancelled
-		{
-			return scope.cancel().await;
+		// A stopped Run cannot resume from an authority pause. Preserve a
+		// saved failure and let the delivery store schedule its next attempt.
+		if scope.metadata().control == RunControl::Cancelled {
+			if scope.target() == TaskStatus::Cancelled {
+				return scope.cancel().await;
+			}
+			return scope.finish(result).await;
 		}
 		let failure = failure.named("failure delivery", refusal_note::take());
 		scope.pause_authority(&failure).await?;

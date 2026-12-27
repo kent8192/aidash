@@ -442,15 +442,19 @@ pub async fn run_agent(
 	let deadline = tokio::time::Instant::now() + timeout;
 	let call = dispatch(f, identity, scope, &input, None).await?;
 	loop {
-		match progress(f, &call).await? {
-			Progress::Answered => return answered(f, identity, scope, &call).await,
-			Progress::Ended(reason) => {
+		match progress(f, &call).await {
+			Ok(Progress::Answered) => return answered(f, identity, scope, &call).await,
+			Ok(Progress::Ended(reason)) => {
 				return Err(Error::Unprocessable(format!(
 					"the Agent's Task {} {reason}",
 					call.task_id
 				)));
 			}
-			Progress::Working => {}
+			Ok(Progress::Working) => {}
+			Err(error) => {
+				let _ = stop(f, &call).await;
+				return Err(error);
+			}
 		}
 		if tokio::time::Instant::now() >= deadline {
 			stop(f, &call).await?;

@@ -218,80 +218,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		snapshot: &Snapshot,
 		actor: &str,
 	) -> aidash_application::Result<()> {
-		let tx = &mut *self.transaction;
-
-		let query_bind_1 = &job.tenant;
-		let query_bind_2 = snapshot.revision;
-		let query_bind_3 = json!(snapshot.bundle);
-		crate::database::native::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("authorization_bundles"))
-				.value_expr(
-					reinhardt::query::Alias::new("revision"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("document"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("updated_at"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(tenant = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-
-		let query_bind_1 = &job.tenant;
-		let query_bind_2 = snapshot.revision;
-		let query_bind_3 = json!(snapshot.bundle);
-		let query_bind_4 = actor;
-		crate::database::native::query(
-			&reinhardt::query::Query::insert()
-				.into_table(reinhardt::query::Alias::new("authorization_revisions"))
-				.columns([
-					reinhardt::query::Alias::new("tenant"),
-					reinhardt::query::Alias::new("revision"),
-					reinhardt::query::Alias::new("document"),
-					reinhardt::query::Alias::new("actor"),
-				])
-				.from_subquery(
-					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
-						.to_owned(),
-				)
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-
-		Ok(())
+		save_authority_in(self.transaction, &job.tenant, snapshot, actor).await
 	}
 
 	async fn retire_catalog(&mut self, job: &Request) -> aidash_application::Result<Option<i64>> {
@@ -387,28 +314,13 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 				])
 				.from_subquery(
 					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_1.to_owned()))
 						.expr(Expr::value(job.node.as_str().to_owned()))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_2.to_owned()))
+						.expr(Expr::value(query_bind_3.to_owned()))
+						.expr(Expr::value(query_bind_4.to_owned()))
 						.expr(reinhardt::query::Expr::cust("FALSE"))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_5.to_owned()).into()],
-						))
+						.expr(Expr::value(query_bind_5.to_owned()))
 						.to_owned(),
 				)
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -457,53 +369,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {
-		let tx = &mut *self.transaction;
-
-		let query_bind_1 = job.id;
-		let query_bind_2 = status;
-		let query_bind_3 = actor;
-		let query_bind_4 = reason;
-		crate::database::native::query(
-			&reinhardt::query::Query::insert()
-				.into_table(reinhardt::query::Alias::new("generation_history"))
-				.columns([
-					reinhardt::query::Alias::new("request_id"),
-					reinhardt::query::Alias::new("status"),
-					reinhardt::query::Alias::new("actor"),
-					reinhardt::query::Alias::new("reason"),
-					reinhardt::query::Alias::new("tenant"),
-				])
-				.from_subquery(
-					reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
-						.expr(crate::database::scope::tenant_of(
-							"generation_requests",
-							"id",
-							query_bind_1,
-						))
-						.to_owned(),
-				)
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-
-		Ok(())
+		record_history(self.transaction, job.id, status, actor, reason).await
 	}
 
 	async fn event(
@@ -543,6 +409,79 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		load(self.transaction, tenant, id).await.map_err(Into::into)
 	}
 }
+
+pub(super) async fn save_authority_in(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	snapshot: &Snapshot,
+	actor: &str,
+) -> aidash_application::Result<()> {
+	let document = json!(snapshot.bundle);
+	// orm-query-exception: the bundle timestamp is the database transaction time.
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("authorization_bundles"))
+			.value("revision", snapshot.revision)
+			.value("document", document.clone())
+			.value_expr("updated_at", Expr::current_timestamp())
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+
+	// orm-query-exception: use the database default for the revision's creation time.
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("authorization_revisions"))
+			.columns(["tenant", "revision", "document", "actor"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(tenant))
+					.expr(Expr::value(snapshot.revision))
+					.expr(Expr::value(document))
+					.expr(Expr::value(actor))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+pub(super) async fn record_history(
+	tx: &mut crate::database::native::Transaction,
+	id: Uuid,
+	status: &str,
+	actor: &str,
+	reason: &str,
+) -> aidash_application::Result<()> {
+	// orm-query-exception: derive the tenant from the request in the same insert.
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("generation_history"))
+			.columns(["request_id", "status", "actor", "reason", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(id))
+					.expr(Expr::value(status))
+					.expr(Expr::value(actor))
+					.expr(Expr::value(reason))
+					.expr(crate::database::scope::tenant_of(
+						"generation_requests",
+						"id",
+						id,
+					))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 /// The request, which nobody else changes until this transaction ends.
 ///
 /// Whoever changes the status of a request holds the authorization policy of

@@ -87,16 +87,19 @@ impl From<&ModelResponse> for Answer {
 	}
 }
 
+/// One admitted model request awaiting dispatch.
+struct AskRequest {
+	model: String,
+	config: ModelConfig,
+	access: aidash_application::provider_access::Context,
+	charge: budgets::Charge,
+	attempt: Attempt,
+}
+
 /// What admission found: an answer given before, or a question to ask.
 enum Admitted {
 	Answered(Uuid, String, Answer),
-	Ask {
-		model: String,
-		config: ModelConfig,
-		access: aidash_application::provider_access::Context,
-		charge: budgets::Charge,
-		attempt: Attempt,
-	},
+	Ask(Box<AskRequest>),
 }
 
 /// The envelope providers take an output schema in.
@@ -275,7 +278,7 @@ pub async fn generate_with_model(
 			)
 			.await?;
 		}
-		Ok(Admitted::Ask {
+		Ok(Admitted::Ask(Box::new(AskRequest {
 			model,
 			config,
 			access: aidash_application::provider_access::Context {
@@ -287,20 +290,23 @@ pub async fn generate_with_model(
 			},
 			charge,
 			attempt,
-		})
+		})))
 	}
 	.await;
 	let (model, config, provider, charge, attempt) = match access.finish(admitted).await? {
 		Admitted::Answered(call, model, answer) => {
 			return result(call, model, answer, schema.as_ref());
 		}
-		Admitted::Ask {
-			model,
-			config,
-			access,
-			charge,
-			attempt,
-		} => (model, config, access, charge, attempt),
+		Admitted::Ask(ask) => {
+			let AskRequest {
+				model,
+				config,
+				access,
+				charge,
+				attempt,
+			} = *ask;
+			(model, config, access, charge, attempt)
+		}
 	};
 	let call = attempt.call;
 	// The answer is paid for even when the caller hangs up, so asking and

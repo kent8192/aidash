@@ -791,6 +791,30 @@ pub fn legacy_fixed_goal_entries(
 	Ok(old)
 }
 
+/// Keep the 1.0.0 exposure tool declarations (before ADR 0272 retired
+/// exposure budgets) available to upgraded Tenant Registries byte for byte.
+pub fn legacy_exposure_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let description = match entry.id.as_str() {
+			"aidash.capability_describe" => {
+				"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget."
+			}
+			"aidash.capability_load" => {
+				"Load a Discoverable capability by alias and digest. A loaded tool can be called and loaded Skill instructions appear from the next request. Loading never evicts anything; when the budget is exceeded, unload a capability first."
+			}
+			_ => continue,
+		};
+		entry.version = "1.0.0".into();
+		entry.description.insert("en".into(), description.into());
+		old.push(entry);
+	}
+	Ok(old)
+}
+
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -812,6 +836,7 @@ fn legacy_tool_entries(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(legacy_workspace_entries(validation, node)?
 		.into_iter()
+		.chain(legacy_exposure_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_fixed_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
@@ -830,6 +855,7 @@ pub fn pinned_declarations(
 ) -> Result<impl Iterator<Item = Entry>> {
 	Ok(declarations(validation, node)?
 		.into_iter()
+		.chain(conductor::historical_definitions(node)?)
 		.chain(preinstalled_entries(validation, node)?)
 		.chain(offered_entries(validation, node)?)
 		.chain(legacy_tool_entries(validation, node)?)
@@ -997,9 +1023,11 @@ pub async fn seed(
 	// Pre-acquire Registry (1300) Share locks in deterministic ascending
 	// "{id}@{version}" order before dependency-ordered writes (ADR 0256).
 	let mut lock_keys: Vec<(String, String)> = scope.prepare_seed(&entries).await?;
+	let historical = conductor::historical_definitions(node)?;
 	lock_keys.extend(
 		entries
 			.iter()
+			.chain(&historical)
 			.map(|entry| (entry.id.clone(), entry.version.clone())),
 	);
 	lock_keys.sort_by(|a, b| format!("{}@{}", a.0, a.1).cmp(&format!("{}@{}", b.0, b.1)));
@@ -1015,6 +1043,14 @@ pub async fn seed(
 		};
 		existing.insert((id, version), saved);
 	}
+	// A supported pin that predates today's installed versions still reads
+	// the build's bytes (ADR 0202). Only repair rows the upgrade actually found.
+	let mut entries = entries;
+	entries.extend(historical.into_iter().filter(|entry| {
+		existing
+			.get(&(entry.id.clone(), entry.version.clone()))
+			.is_some_and(Option::is_some)
+	}));
 	for entry in dependencies_first(entries, node) {
 		match existing
 			.get(&(entry.id.clone(), entry.version.clone()))

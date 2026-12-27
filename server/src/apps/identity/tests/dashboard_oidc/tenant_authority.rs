@@ -3535,9 +3535,12 @@ async fn configurator_configures_and_reuses_a_tenant_scratch_space(
 }
 
 #[rstest::rstest]
+#[case::default_members(false)]
+#[case::no_groups(true)]
 #[tokio::test]
 async fn configurator_approval_covers_agent_and_tool(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] empty_groups: bool,
 ) {
 	let t = Team::new(runtime).await;
 	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
@@ -3566,7 +3569,10 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	}
-	let input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	let mut input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	if empty_groups {
+		input["root_groups"] = json!([]);
+	}
 	let member = configurator_context(&t, &t.bob, &t.bob_context).await;
 	let refused =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -3629,6 +3635,31 @@ async fn configurator_approval_covers_agent_and_tool(
 		.await
 		.unwrap();
 	assert_eq!(repeat["approved"]["bindings"], json!([]));
+	assert_eq!(repeat["ready"], true, "{repeat}");
+	for result in [&approved, &repeat] {
+		if empty_groups {
+			let notice = result["root_group_notice"].as_str().unwrap();
+			assert!(notice.contains("no groups"), "{notice}");
+			assert!(notice.contains("existing"), "{notice}");
+		} else {
+			assert!(result.get("root_group_notice").is_none(), "{result}");
+		}
+	}
+
+	let (status, policy) = t.alice("GET", "", Value::Null).await;
+	assert_eq!(status, 200, "{policy}");
+	let address =
+		t.d.federation
+			.config
+			.deployment
+			.node(aidash_domain::nodes::NodeName::parse(&t.node).unwrap());
+	let subject = aidash_domain::qualified_agent(&address, "review-agent", "1.0.0");
+	let expected = if empty_groups {
+		json!([])
+	} else {
+		json!(["members"])
+	};
+	assert_eq!(policy["bundle"]["subjects"][&subject]["groups"], expected);
 	t.finish().await;
 }
 
@@ -3861,7 +3892,11 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 
 	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
 	let worker_url = common::with_login(&t.d.url, "aidash_worker");
-	let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+	let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	assert_eq!(
 		sqlx::query_scalar::<_, String>("SELECT current_user::text")
 			.fetch_one(&worker_pool)
@@ -3919,6 +3954,16 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 	let overview = invoke("tenant_overview", json!({}), "overview-initial")
 		.await
 		.unwrap();
+	let help = overview["configurator"]["agent_groups"].as_str().unwrap();
+	for term in [
+		"root_groups",
+		"catalog_approve",
+		"members",
+		"assignable",
+		"no groups",
+	] {
+		assert!(help.contains(term), "Missing {term} in {help}");
+	}
 	for section in [
 		"nodes",
 		"members",
@@ -4133,7 +4178,11 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 
 	let build_worker = async |base_url: &str, base_f: &Federation| {
 		let worker_url = common::with_login(base_url, "aidash_worker");
-		let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+		let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 		assert_eq!(
 			sqlx::query_scalar::<_, String>("SELECT current_user::text")
 				.fetch_one(&worker_pool)

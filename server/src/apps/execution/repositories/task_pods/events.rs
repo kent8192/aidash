@@ -50,22 +50,29 @@ pub(super) async fn page(
 	owner: &'static str,
 	after: Option<Candidate>,
 ) -> Result<Vec<Candidate>> {
+	let timestamp = || {
+		if time == "last_active_at" {
+			heartbeat::feed_activity()
+		} else {
+			Expr::col(("c", time))
+		}
+	};
 	if let Some(last) = after {
 		query.and_where(
 			Condition::any()
-				.add(Expr::col(("c", time)).gt(Expr::value(last.at)))
+				.add(timestamp().gt(Expr::value(last.at)))
 				.add(
 					Condition::all()
-						.add(Expr::col(("c", time)).eq(Expr::value(last.at)))
+						.add(timestamp().eq(Expr::value(last.at)))
 						.add(Expr::col(("c", "id")).gt(Expr::value(last.id))),
 				),
 		);
 	}
 	query
 		.column(("c", "id"))
-		.column(("c", time))
+		.expr_as(timestamp(), time)
 		.expr_as(Expr::col(("c", owner)), "owner_id")
-		.order_by(("c", time), Order::Asc)
+		.order_by_expr(timestamp(), Order::Asc)
 		.order_by(("c", "id"), Order::Asc)
 		.limit(BATCH);
 	let mut tx = store.control_pool.begin(&scope()).await?;
@@ -403,7 +410,7 @@ pub(crate) async fn tick(store: &Store) -> Result<()> {
 		.and_where(Expr::col("state").is_in(live))
 		.cond_where(
 			Condition::any()
-				.add(Expr::col("lease_expires_at").lte(Expr::value(now)))
+				.add(heartbeat::deadline().lte(Expr::value(now)))
 				.add(Expr::col("stop_at").lte(Expr::value(now))),
 		)
 		.to_owned();

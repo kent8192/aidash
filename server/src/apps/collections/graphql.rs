@@ -31,7 +31,6 @@ use crate::{
 	federation::Federation,
 	store::Store,
 };
-use aidash_application::collections::RecordWriteOp;
 use aidash_domain::app_api::AppCallerScope;
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
@@ -936,37 +935,6 @@ fn parse_evidence(evidence: Option<Json<Value>>) -> async_graphql::Result<Vec<Ev
 		return Ok(Vec::new());
 	};
 	parse_json_value(raw, "evidence")
-}
-
-fn parse_batch_ops(operations: Json<Value>) -> async_graphql::Result<Vec<BatchOp>> {
-	let parsed: Vec<RecordWriteOp> = parse_json_value(operations, "operations")?;
-	Ok(parsed
-		.into_iter()
-		.map(|op| match op {
-			RecordWriteOp::Insert { id, data, evidence } => BatchOp::Insert { id, data, evidence },
-			RecordWriteOp::Update {
-				id,
-				expected_version,
-				patch,
-				evidence,
-			} => BatchOp::Update {
-				id,
-				expected_version,
-				patch,
-				evidence,
-			},
-			RecordWriteOp::Delete {
-				id,
-				expected_version,
-				evidence,
-			} => BatchOp::Delete {
-				id,
-				expected_version,
-				evidence,
-			},
-			RecordWriteOp::Restore { id, evidence } => BatchOp::Restore { id, evidence },
-		})
-		.collect())
 }
 
 async fn resolve_collection_ref_to_id(
@@ -2325,7 +2293,7 @@ impl MutationRoot {
 			idempotency_key.as_deref(),
 			&operations.0,
 		)?;
-		let ops = parse_batch_ops(operations)?;
+		let ops: Vec<BatchOp> = parse_json_value(operations, "operations")?;
 		let outcomes = service::batch_write(
 			&gql.federation,
 			caller,
@@ -2348,7 +2316,7 @@ impl MutationRoot {
 		ctx: &Context<'_>,
 		node: String,
 		tool_ref: String,
-		input: Json<Value>,
+		input: Option<Json<Value>>,
 		idempotency_key: Option<String>,
 	) -> async_graphql::Result<ScriptCallResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
@@ -2358,13 +2326,15 @@ impl MutationRoot {
 			&gql.scope,
 			&node,
 			&tool_ref,
-			input.0,
+			input.map_or(Value::Null, |Json(value)| value),
 			idempotency_key.as_deref(),
 		)
 		.await
 		.map_err(app_api_script::gql_error)
 	}
 
+	// GraphQL ABI requires flat named arguments on the resolver method.
+	#[allow(clippy::too_many_arguments)]
 	async fn emit_event(
 		&self,
 		ctx: &Context<'_>,

@@ -1569,7 +1569,10 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 		identity: None,
 	};
 	let legacy_progress = JudgingProgress {
+		pending: None,
 		consecutive_not_yet: 4,
+		budget: None,
+		pending_goal_request: None,
 		last: Some(Box::new(legacy_record)),
 	};
 	let mut migrated = NotYetBudget::from_legacy_progress(&legacy_progress, GoalRevision(2));

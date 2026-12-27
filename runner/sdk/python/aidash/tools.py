@@ -29,7 +29,7 @@ _MUTATION_CALL_SCRIPT_TOOL = """
 mutation CallScriptTool(
   $node: String!,
   $toolRef: String!,
-  $input: JSON!,
+  $input: JSON,
   $idempotencyKey: String
 ) {
   callScriptTool(
@@ -99,6 +99,7 @@ def call(
         _MUTATION_CALL_SCRIPT_TOOL,
         variables,
         timeout=WAIT_TIMEOUT_SECONDS,
+        keep_nulls=("input",),
     )["callScriptTool"]
     status = result["status"]
     if status != "succeeded":

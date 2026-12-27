@@ -22,7 +22,14 @@ use aidash_domain::{
 	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
 	run_state::{RecoveryState, RunState, TerminalState},
 };
-use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::orm::Model,
+	query::{
+		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SimpleExpr,
+	},
+};
 use rstest::rstest;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
@@ -192,6 +199,32 @@ async fn setup(db: DatabaseFixture, multi_party_thread: bool) -> Fixture {
 impl Fixture {
 	fn driver(&self) -> &sqlx::PgPool {
 		self.store.pool.fixture_driver()
+	}
+
+	async fn wait_for_blocked_writer(&self, pid: i32) {
+		let waiting = Query::select()
+			.column("pid")
+			.from("pg_stat_activity")
+			.and_where(Expr::value(pid).eq(SimpleExpr::FunctionCall(
+				"ANY".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"pg_blocking_pids".into_iden(),
+					vec![Expr::col("pid").into()],
+				)],
+			)))
+			.to_string(PostgresQueryBuilder);
+		tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			while sqlx::query(&waiting)
+				.fetch_optional(self.driver())
+				.await
+				.unwrap()
+				.is_none()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("a concurrent writer waits on the held transaction");
 	}
 
 	async fn create_run(
@@ -461,6 +494,143 @@ impl Fixture {
 }
 
 #[rstest]
+#[case::first_promotion(false)]
+#[case::existing_personal_episode(true)]
+#[tokio::test]
+async fn concurrent_promotions_replay_only_the_same_active_episode(
+	#[future] database: DatabaseFixture,
+	#[case] existing: bool,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run_id, _) = f.create_run("alice", alice.credential_id, true).await;
+	let request = || PromoteRequest {
+		source: PromotionSource::Run { run_id },
+		target: PromotionTarget::default(),
+		title: Some("Migration hygiene".into()),
+		markdown: "Always pin migrations in CI.".into(),
+		topic: Some("migrations".into()),
+		expected_source_revision: None,
+		idempotency_key: Some("share-once".into()),
+	};
+	if existing {
+		// The same key in a different target scope grants independently.
+		let mut other = request();
+		other.target = PromotionTarget::Node {
+			node: Some(f.node_b.clone()),
+		};
+		let result = promote(&f.store, f.alice.clone(), thread, other)
+			.await
+			.unwrap();
+		assert!(!result.reused);
+	}
+
+	// Keep the winner uncommitted until PostgreSQL observes a waiting retry.
+	// With no prior Episode the retry first waits at the source insert. With
+	// an existing Episode it reaches the grant race directly.
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let ctx = repo::load_source_context(&mut tx, TENANT, "alice", thread, request().source)
+		.await
+		.unwrap();
+	assert_eq!(ctx.existing_episode.is_some(), existing);
+	let winner = repo::write_promotion(
+		&mut tx,
+		repo::PromotionWrite {
+			tenant: TENANT,
+			actor_subject: "alice",
+			ctx: &ctx,
+			target_scope: &MemoryScope::Node(f.node_a.clone()),
+			title: "Migration hygiene",
+			markdown: "Always pin migrations in CI.",
+			topic_domain: "migrations",
+			inherited_provenance: &Default::default(),
+			idempotency_key: Some("share-once"),
+			expected_source_revision: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!winner.reused);
+	let pid: i32 = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let mut pending = tokio::task::JoinSet::new();
+	let (store, actor, retry) = (f.store.clone(), f.alice.clone(), request());
+	pending.spawn(async move { promote(&store, actor, thread, retry).await });
+	f.wait_for_blocked_writer(pid).await;
+	tx.commit().await.unwrap();
+	let replay = pending.join_next().await.unwrap().unwrap().unwrap();
+	assert!(replay.reused);
+	assert_eq!(replay.grant_id, winner.grant.id);
+	assert_eq!(replay.document_id.unwrap(), winner.document_id.unwrap());
+	assert_eq!(replay.virtual_path, winner.virtual_path);
+	assert_eq!(replay.topic, winner.topic);
+
+	for changed in [
+		PromoteRequest {
+			markdown: "Different text".into(),
+			..request()
+		},
+		PromoteRequest {
+			title: Some("Different title".into()),
+			..request()
+		},
+		PromoteRequest {
+			topic: Some("Different topic".into()),
+			..request()
+		},
+	] {
+		assert!(matches!(
+			promote(&f.store, f.alice.clone(), thread, changed).await,
+			Err(Error::Conflict(_))
+		));
+	}
+	let listed = list_grants(
+		&f.store,
+		f.alice.clone(),
+		ListGrantsQuery {
+			thread_id: Some(thread),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(listed.grants.len(), if existing { 2 } else { 1 });
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	for key in [
+		format!("origin:{}", replay.source_id),
+		format!("promotion:{}", replay.grant_id),
+	] {
+		let versions = MemoryDocumentVersion::objects()
+			.filter(MemoryDocumentVersion::field_tenant().eq(TENANT))
+			.filter(MemoryDocumentVersion::field_idempotency_key().eq(key))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+	}
+	tx.commit().await.unwrap();
+	unshare(&f.store, f.alice.clone(), replay.grant_id)
+		.await
+		.unwrap();
+	assert!(matches!(
+		promote(&f.store, f.alice.clone(), thread, request()).await,
+		Err(Error::Conflict(_))
+	));
+}
+
+#[rstest]
 #[tokio::test]
 async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 	#[future] database: DatabaseFixture,
@@ -665,19 +835,7 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
 		tokio::spawn(async move { unshare(&store, alice, grant).await })
 	};
-	tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
-			.bind(pid)
-			.fetch_optional(f.driver())
-			.await
-			.unwrap()
-			.is_none()
-		{
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("the Unshare waits for the source");
+	f.wait_for_blocked_writer(pid).await;
 	crate::database::lock_order::query_optional(
 		reader.as_mut(),
 		crate::database::lock_order::LockResource::MemorySharingGrants,

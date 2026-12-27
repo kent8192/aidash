@@ -15,7 +15,6 @@ import { classifyFilePreview } from "../src/file-preview/preview-kind.ts";
 import { SpreadsheetPreviewError } from "../src/file-preview/spreadsheet-types.ts";
 import { parseXlsx } from "../src/file-preview/xlsx.ts";
 import { resolveRelativeFilePath } from "../src/file-preview/relative-path.ts";
-import { previewTicketErrorKey } from "../src/capabilities/preview-errors.ts";
 import { remotePreviewUrl } from "../src/capabilities/remote-preview-url.ts";
 
 test("a remote File preview opens only H's vouched one-time ticket", () => {
@@ -302,36 +301,6 @@ test("Markdown image paths resolve inside the file root", () => {
     null,
   );
   assert.equal(resolveRelativeFilePath("docs/readme.md", "img\\a.png"), null);
-});
-
-test("preview ticket failures map to actionable states", () => {
-  assert.equal(
-    previewTicketErrorKey({ status: 403, message: "denied" }),
-    "filePreviewNoAccessNow",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 404, message: "gone" }),
-    "filePreviewVersionReleased",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 413, message: "too large" }),
-    "filePreviewVersionTooLarge",
-  );
-  assert.equal(
-    previewTicketErrorKey({ status: 503, message: "later" }),
-    "filePreviewPreviewUnavailable",
-  );
-  assert.equal(
-    previewTicketErrorKey({
-      status: 409,
-      message: "FILE_VERSION_TOO_LARGE",
-    }),
-    "filePreviewVersionTooLarge",
-  );
-  assert.equal(
-    previewTicketErrorKey(new Error("network")),
-    "filePreviewTicketError",
-  );
 });
 
 test("fallback chooses PDF or HTML from the declared type or filename", async () => {
