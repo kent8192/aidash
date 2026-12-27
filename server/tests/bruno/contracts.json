@@ -104298,11 +104298,7 @@
     "method": "GET",
     "name": "memory-grants-list",
     "path": "/api/memory/grants",
-    "query_parameters": [
-      "include_revoked",
-      "run_id",
-      "thread_id"
-    ],
+    "query_parameters": ["include_revoked", "run_id", "thread_id"],
     "responses": {
       "200": {
         "definitions": {
@@ -104315,19 +104311,14 @@
                 "type": "array"
               }
             },
-            "required": [
-              "grants"
-            ],
+            "required": ["grants"],
             "type": "object"
           },
           "SharingGrantView": {
             "properties": {
               "document_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -104341,24 +104332,15 @@
                 "type": "string"
               },
               "node": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "origin_run_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "revoked_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "scope_kind": {
                 "type": "string"
@@ -104368,10 +104350,7 @@
                 "type": "string"
               },
               "source_kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "source_revision": {
                 "format": "int64",
@@ -104379,16 +104358,10 @@
               },
               "thread_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "title": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -104422,20 +104395,14 @@
     "method": "GET",
     "name": "memory-reconciliation-counter-evidence-list",
     "path": "/api/memory/reconciliation/counter-evidence",
-    "query_parameters": [
-      "include_acknowledged",
-      "include_shadow"
-    ],
+    "query_parameters": ["include_acknowledged", "include_shadow"],
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": []
   },
   {
     "name": "memory-reconciliation-supersessions-list",
     "path": "/api/memory/reconciliation/supersessions",
-    "query_parameters": [
-      "include_undone",
-      "include_shadow"
-    ],
+    "query_parameters": ["include_undone", "include_shadow"],
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": []
   },
@@ -104459,10 +104426,7 @@
                 "type": "string"
               }
             },
-            "required": [
-              "id",
-              "version"
-            ],
+            "required": ["id", "version"],
             "type": "object"
           },
           "ScriptEffectsResponse": {
@@ -104494,10 +104458,7 @@
                 "type": "string"
               },
               "image": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "input_schema": {},
               "language": {
@@ -104531,20 +104492,12 @@
           },
           "ScriptLanguage": {
             "description": "Supported implementation languages for Script tools (#1657 d2, d31).",
-            "enum": [
-              "python",
-              "shell",
-              "typescript"
-            ],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "ScriptReplay": {
             "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
-            "enum": [
-              "read_only",
-              "idempotent",
-              "unsafe"
-            ],
+            "enum": ["read_only", "idempotent", "unsafe"],
             "type": "string"
           },
           "ScriptToolDependency": {
@@ -104599,11 +104552,7 @@
     "method": "GET",
     "name": "script-tool-invocations",
     "path": "/api/registry/{id}/{version}/script/invocations",
-    "query_parameters": [
-      "invocation",
-      "limit",
-      "offset"
-    ],
+    "query_parameters": ["invocation", "limit", "offset"],
     "responses": {
       "200": {
         "definitions": {
@@ -104618,47 +104567,29 @@
               },
               "dispatched_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "duty_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "ended_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "id": {
                 "format": "uuid",
                 "type": "string"
               },
               "idempotency_key": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "image_digest": {
                 "description": "The image the Runner reported; empty until the command ended.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "logs": {},
               "node": {
@@ -104667,20 +104598,14 @@
               "output": {},
               "parent_invocation_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "replay": {
                 "$ref": "#/components/schemas/ScriptReplay"
               },
               "run_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "started_at": {
                 "format": "date-time",
@@ -104691,10 +104616,7 @@
               },
               "task_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "tenant": {
                 "type": "string"
@@ -104758,20 +104680,12 @@
                 "type": "string"
               }
             },
-            "required": [
-              "id",
-              "version",
-              "invocations"
-            ],
+            "required": ["id", "version", "invocations"],
             "type": "object"
           },
           "ScriptReplay": {
             "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
-            "enum": [
-              "read_only",
-              "idempotent",
-              "unsafe"
-            ],
+            "enum": ["read_only", "idempotent", "unsafe"],
             "type": "string"
           }
         },
@@ -104811,22 +104725,14 @@
                 "type": "string"
               }
             },
-            "required": [
-              "id",
-              "version",
-              "all_passed",
-              "tests"
-            ],
+            "required": ["id", "version", "all_passed", "tests"],
             "type": "object"
           },
           "ScriptToolTestReceipt": {
             "description": "Deterministic example test receipt stored for a Script tool version.",
             "properties": {
               "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "image_digest": {
                 "description": "The image the Runner reported for this example.",
@@ -104836,10 +104742,7 @@
                 "type": "string"
               },
               "output_digest": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "passed": {
                 "type": "boolean"
@@ -104896,10 +104799,7 @@
                 "type": "string"
               },
               "node": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "rebuild_status": {
                 "type": "string"
@@ -104944,9 +104844,7 @@
       }
     },
     "source": "server/src/apps/knowledge/views/memory.rs",
-    "uuid_parameters": [
-      "grant"
-    ]
+    "uuid_parameters": ["grant"]
   },
   {
     "json": false,
@@ -104955,9 +104853,7 @@
     "path": "/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge",
     "query_parameters": [],
     "source": "server/src/apps/knowledge/views/memory.rs",
-    "uuid_parameters": [
-      "counter_evidence"
-    ]
+    "uuid_parameters": ["counter_evidence"]
   },
   {
     "json": false,
@@ -104966,9 +104862,7 @@
     "path": "/api/memory/reconciliation/pins/{pin}/clear",
     "query_parameters": [],
     "source": "server/src/apps/knowledge/views/memory.rs",
-    "uuid_parameters": [
-      "pin"
-    ]
+    "uuid_parameters": ["pin"]
   },
   {
     "json": false,
@@ -104977,9 +104871,7 @@
     "path": "/api/memory/reconciliation/supersessions/{supersession}/undo",
     "query_parameters": [],
     "source": "server/src/apps/knowledge/views/memory.rs",
-    "uuid_parameters": [
-      "supersession"
-    ]
+    "uuid_parameters": ["supersession"]
   },
   {
     "json": true,
@@ -105001,19 +104893,12 @@
                 "type": "string"
               }
             },
-            "required": [
-              "id",
-              "version"
-            ],
+            "required": ["id", "version"],
             "type": "object"
           },
           "ScriptReplay": {
             "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
-            "enum": [
-              "read_only",
-              "idempotent",
-              "unsafe"
-            ],
+            "enum": ["read_only", "idempotent", "unsafe"],
             "type": "string"
           },
           "TryScriptToolResponse": {
@@ -105026,17 +104911,11 @@
                 "type": "boolean"
               },
               "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "image_digest": {
                 "description": "The image the command ran in. Empty until the command ended.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "invocation_id": {
                 "format": "uuid",
@@ -105052,17 +104931,11 @@
               },
               "task_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "thread_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "tool": {
                 "$ref": "#/components/schemas/EntityRef"
@@ -105102,19 +104975,12 @@
                 "type": "string"
               }
             },
-            "required": [
-              "id",
-              "version"
-            ],
+            "required": ["id", "version"],
             "type": "object"
           },
           "ScriptReplay": {
             "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
-            "enum": [
-              "read_only",
-              "idempotent",
-              "unsafe"
-            ],
+            "enum": ["read_only", "idempotent", "unsafe"],
             "type": "string"
           },
           "TryScriptToolResponse": {
@@ -105127,17 +104993,11 @@
                 "type": "boolean"
               },
               "error": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "image_digest": {
                 "description": "The image the command ran in. Empty until the command ended.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "invocation_id": {
                 "format": "uuid",
@@ -105153,17 +105013,11 @@
               },
               "task_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "thread_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "tool": {
                 "$ref": "#/components/schemas/EntityRef"
@@ -105207,29 +105061,17 @@
             "properties": {
               "decided_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "decided_by": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "detail": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "expected_space_base_version_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "review_id": {
                 "format": "uuid",
@@ -105243,11 +105085,7 @@
                 "type": "integer"
               }
             },
-            "required": [
-              "review_id",
-              "status",
-              "thread_revision"
-            ],
+            "required": ["review_id", "status", "thread_revision"],
             "type": "object"
           },
           "CardEvidenceSummary": {
@@ -105274,20 +105112,13 @@
                 "type": "integer"
               }
             },
-            "required": [
-              "passed",
-              "failed",
-              "pending"
-            ],
+            "required": ["passed", "failed", "pending"],
             "type": "object"
           },
           "CardFileDelta": {
             "properties": {
               "drive": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "kind": {
                 "$ref": "#/components/schemas/FileDeltaKind"
@@ -105296,16 +105127,10 @@
                 "type": "string"
               },
               "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               }
             },
-            "required": [
-              "path",
-              "kind"
-            ],
+            "required": ["path", "kind"],
             "type": "object"
           },
           "CardFileDeltaSummary": {
@@ -105342,11 +105167,7 @@
                 "type": "array"
               }
             },
-            "required": [
-              "added",
-              "modified",
-              "deleted"
-            ],
+            "required": ["added", "modified", "deleted"],
             "type": "object"
           },
           "CardFoldStatus": {
@@ -105367,16 +105188,10 @@
                 "type": "integer"
               },
               "command_passed": {
-                "type": [
-                  "boolean",
-                  "null"
-                ]
+                "type": ["boolean", "null"]
               },
               "detail": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "integration_verdict": {
                 "anyOf": [
@@ -105392,33 +105207,22 @@
                 "type": "string"
               }
             },
-            "required": [
-              "status",
-              "attempt_count"
-            ],
+            "required": ["status", "attempt_count"],
             "type": "object"
           },
           "CardGoalVerdict": {
             "properties": {
               "distinct_judge_family": {
-                "type": [
-                  "boolean",
-                  "null"
-                ]
+                "type": ["boolean", "null"]
               },
               "judge_model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "verdict": {
                 "$ref": "#/components/schemas/Verdict"
               }
             },
-            "required": [
-              "verdict"
-            ],
+            "required": ["verdict"],
             "type": "object"
           },
           "CardOutcomeSummary": {
@@ -105426,16 +105230,10 @@
             "properties": {
               "budget_limit_nanocredits": {
                 "format": "int64",
-                "type": [
-                  "integer",
-                  "null"
-                ]
+                "type": ["integer", "null"]
               },
               "budget_scope": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "card_number": {
                 "description": "1. Card (`T-<number>`) and Root Task revision.",
@@ -105460,10 +105258,7 @@
                 "description": "4. Evidence check status, Goal judge verdict, and Fold verification."
               },
               "failure_premise": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "file_deltas": {
                 "$ref": "#/components/schemas/CardFileDeltaSummary",
@@ -105472,10 +105267,7 @@
               "flow_spend_nanocredits": {
                 "description": "5. Viewer-authorized flow spend against applicable Budget (`None` when\nthe viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).",
                 "format": "int64",
-                "type": [
-                  "integer",
-                  "null"
-                ]
+                "type": ["integer", "null"]
               },
               "fold_verification": {
                 "anyOf": [
@@ -105489,16 +105281,10 @@
               },
               "goal": {
                 "description": "2. Goal text or failure premise.",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "goal_reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "goal_verdict": {
                 "anyOf": [
@@ -105519,10 +105305,7 @@
               "prior_space_base_version_id": {
                 "description": "6. Rollback target / prior version references + Completion Review gate.",
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "root_task_id": {
                 "format": "uuid",
@@ -105554,11 +105337,7 @@
             "type": "string"
           },
           "FileDeltaKind": {
-            "enum": [
-              "added",
-              "modified",
-              "deleted"
-            ],
+            "enum": ["added", "modified", "deleted"],
             "type": "string"
           },
           "NodeName": {
@@ -105615,31 +105394,18 @@
               },
               "version_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "version_number": {
                 "format": "int64",
-                "type": [
-                  "integer",
-                  "null"
-                ]
+                "type": ["integer", "null"]
               }
             },
-            "required": [
-              "drive_id",
-              "drive_name"
-            ],
+            "required": ["drive_id", "drive_name"],
             "type": "object"
           },
           "Verdict": {
-            "enum": [
-              "met",
-              "not_yet",
-              "impossible"
-            ],
+            "enum": ["met", "not_yet", "impossible"],
             "type": "string"
           }
         },
@@ -105667,29 +105433,17 @@
             "properties": {
               "decided_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "decided_by": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "detail": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "expected_space_base_version_id": {
                 "format": "uuid",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "review_id": {
                 "format": "uuid",
@@ -105703,11 +105457,7 @@
                 "type": "integer"
               }
             },
-            "required": [
-              "review_id",
-              "status",
-              "thread_revision"
-            ],
+            "required": ["review_id", "status", "thread_revision"],
             "type": "object"
           },
           "CompletionReviewStatus": {
@@ -105727,9 +105477,7 @@
       }
     },
     "source": "server/src/apps/execution/views/management.rs",
-    "uuid_parameters": [
-      "id"
-    ]
+    "uuid_parameters": ["id"]
   },
   {
     "json": true,
