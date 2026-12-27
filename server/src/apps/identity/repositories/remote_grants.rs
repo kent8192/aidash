@@ -193,6 +193,7 @@ pub(crate) fn task_has_live_receiver() -> SimpleExpr {
 			.and_where(live_condition("goal_grant"))
 			.to_owned(),
 	)
+	.into()
 }
 
 /// An activated Run whose Task is still at the revision recorded by its binding.
