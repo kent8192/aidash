@@ -173,6 +173,16 @@ The historical fixed-task live command assumes per-Agent caps removed in
 ADR 0141. Do not bypass that guard or use its reservations as a hard cap.
 Retain a separate copy of the printed digest before collecting observations.
 
+For the pilot/3 OCR comparison, freeze an `ocr_roles` map in the plan using
+the exact Agent IDs from the Run inventory, for example
+`{"reader":"ocr","conductor":"orchestration"}`. Unmapped Agents and
+unowned calls stay in `unknown`. Inspect `ocr_by_role` by input size and
+actual route for the pooled gaps to 95% hits and 99.99% previous-input
+reuse. Use `cache_breakdown` for purpose and recorded `image_compaction`.
+Missing eligibility counts distinguish absent diagnostics, unknown eligible
+token counts and unknown read attribution. Keep independent delivery quality
+at the Task level. Freeze image-cap experiments separately.
+
 ```sh
 python3 scripts/native_cache_evaluation.py freeze private/plan.json private/frozen.json
 python3 scripts/native_cache_evaluation.py ocr private/reference.json private/retrieved.json
