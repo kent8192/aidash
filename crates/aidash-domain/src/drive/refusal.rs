@@ -234,7 +234,8 @@ pub enum DriveRefusal {
 	ByproductMissing {
 		detail: String,
 	},
-	/// A Root Task may not complete while an exchanged file has no retained Drive copy.
+	/// Historical refusal from Roots that waited for an exchange copy. Kept
+	/// so recorded results remain readable after the ADR 0191 change.
 	ExchangeNotArchived {
 		job: Uuid,
 		detail: String,
