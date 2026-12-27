@@ -776,7 +776,16 @@ impl Controller {
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
 		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
-		let gone = crate::allocation::node_lost(&json!(pod));
+		let evidence = json!(pod);
+		let gone = crate::allocation::node_lost(&evidence);
+		if !proven
+			&& !gone && container.is_none()
+			&& (evidence["status"]["phase"] == "Running"
+				|| crate::allocation::has_start_evidence(&evidence))
+		{
+			// Wait for an identity the guard can use. Deletion could lose it for good.
+			return Err(unavailable());
+		}
 		if let Some((role, container)) = container
 			&& !proven
 			&& !gone
