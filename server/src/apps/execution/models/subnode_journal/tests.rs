@@ -857,7 +857,8 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 		queue: "items".into(),
 		item: item.into(),
 		task,
-		investigate: false,
+		// One queue straddles adoption. The first dispatch predates the new flag.
+		investigate: item == "p2",
 		budget_refused: false,
 		thread: None,
 	};
@@ -899,7 +900,10 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 	let mut expected = before.runtime.queues["items"].summary();
 	assert_eq!(expected.running, 2);
 	assert_eq!(expected.items[0].participants[0].task_id, Some(worker));
-	let pin = before.runtime.queues["items"].executions["p1"].pinned();
+	let executions = &before.runtime.queues["items"].executions;
+	assert!(!executions["p1"].investigate);
+	assert!(executions["p2"].investigate);
+	let pin = executions["p1"].pinned();
 	assert_eq!(pin.unwrap().item_task_id, first);
 	assert_eq!(expected.items[0].wait_reason, None);
 	expected.items[0].wait_reason = Some("Waiting to deliver result to recipient".into());
@@ -971,6 +975,8 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 		let mut tx = pool.begin(&read_scope).await.unwrap();
 		let restored = read(&mut *tx, thread.id).await.unwrap().unwrap();
 		let reloaded = &restored.runtime.queues["items"];
+		assert!(!reloaded.executions["p1"].investigate);
+		assert!(reloaded.executions["p2"].investigate);
 		assert_eq!(reloaded.summary(), expected);
 		assert_eq!(
 			reloaded.executions["p1"].participants["worker"].run,

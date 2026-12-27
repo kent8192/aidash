@@ -859,6 +859,7 @@ impl ItemExecution {
 	pub fn retry(&mut self) {
 		let previous =
 			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
+		self.investigate = previous.investigate;
 		self.participants = previous.participants;
 		self.submitter_task = previous.submitter_task;
 		self.source_link = previous.source_link;
