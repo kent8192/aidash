@@ -1074,6 +1074,12 @@ impl Access {
 		}
 		Ok(())
 	}
+	pub(crate) fn exclude_preloaded_definitions(&mut self, keys: &mut BTreeSet<EntryKey>) {
+		if let Some(rows) = self.current_state_rows() {
+			keys.retain(|key| !rows.definitions.asked.contains(key));
+		}
+	}
+
 	pub(crate) fn state_definition(
 		&mut self,
 		reference: &EntityRef,

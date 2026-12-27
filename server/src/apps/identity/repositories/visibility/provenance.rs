@@ -3,6 +3,7 @@ use super::{NativeReads, Reads};
 use crate::Result as NativeResult;
 use crate::apps::execution::generation::repositories::contracts::RequestAccess;
 use crate::apps::identity::models::AuthorizationPublication;
+use crate::apps::identity::services::catalog::{self, PinnedDefinitions};
 use aidash_application::{
 	Result,
 	ports::authorization::visibility::provenance::{
@@ -129,13 +130,13 @@ async fn load_journal_producers(
 		for row in tx.fetch_all(&sql, convert_values(values)).await? {
 			let kind: String = row.get("resource_kind").map_err(FrameworkError::from)?;
 			let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-			let producer: Option<Uuid> =
-				row.get("producer_run_id").map_err(FrameworkError::from)?;
-			let relays: Option<Value> = row.get("relay_runs").map_err(FrameworkError::from)?;
-			let mut runs: Vec<Uuid> = relays
-				.map(serde_json::from_value)
-				.transpose()?
-				.unwrap_or_default();
+			let producer: Option<Uuid> = match row.data.get("producer_run_id") {
+				Some(reinhardt::db::backends::QueryValue::Null) => None,
+				_ => Some(row.get("producer_run_id").map_err(FrameworkError::from)?),
+			};
+			let mut runs: Vec<Uuid> =
+				super::super::node_registrations::optional_json(&row, "relay_runs")?
+					.unwrap_or_default();
 			runs.extend(producer);
 			map.insert((kind, id), runs);
 		}
@@ -309,7 +310,7 @@ impl ReadProvenanceScope for Reads<'_> {
 		{
 			return Ok(());
 		}
-		crate::apps::identity::services::catalog::read_recorded(self.access, reference)
+		catalog::read_recorded(self.access, reference, &self.pins)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.access
@@ -463,7 +464,8 @@ impl ReadProvenanceScope for Reads<'_> {
 					binding
 				}
 			};
-			if let Some(snapshot) = snapshot {
+			let mut deciders = Vec::new();
+			if let Some(snapshot) = &snapshot {
 				for definition in &snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
@@ -471,20 +473,7 @@ impl ReadProvenanceScope for Reads<'_> {
 					if aidash_domain::registry::bindings::sources::is_selection_decider(
 						&definition.definition,
 					) {
-						// Dormant metadata remains a live policy dependency, without
-						// manufacturing a completed approval-gated Registry read.
-						let current = crate::apps::identity::services::catalog::metadata(
-							this,
-							&definition.identity.local(),
-						)
-						.await?;
-						if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
-							!= definition.digest
-						{
-							return Err(crate::Error::Conflict(
-								"admitted definition changed".into(),
-							));
-						}
+						deciders.push((definition.identity.local(), definition.digest.as_str()));
 					} else {
 						entries.push((
 							definition.identity.id.clone(),
@@ -495,6 +484,16 @@ impl ReadProvenanceScope for Reads<'_> {
 			}
 			entries.sort();
 			entries.dedup();
+			self.pins = PinnedDefinitions::load(this, &entries, &deciders).await?;
+			for (reference, digest) in deciders {
+				// Dormant metadata remains a live policy dependency, without
+				// manufacturing a completed approval-gated Registry read.
+				let current = catalog::metadata_from(this, &reference, Some(&self.pins)).await?;
+				if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != digest
+				{
+					return Err(crate::Error::Conflict("admitted definition changed".into()));
+				}
+			}
 			Ok(entries
 				.into_iter()
 				.map(|(id, version)| EntityRef { id, version })
@@ -751,13 +750,21 @@ impl ReadProvenanceScope for NativeReads<'_> {
 	}
 	async fn registry_entries(&mut self, run: Uuid) -> Result<Vec<EntityRef>> {
 		let include_run_only = self.access.checks_own_discovery(run);
-		crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
+		let entries = crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
 			self.access.tx.as_mut(),
 			run,
 			include_run_only,
 		)
 		.await
-		.map_err(Into::into)
+		.map_err(aidash_application::Error::from)?;
+		let keys: Vec<_> = entries
+			.iter()
+			.map(|r| (r.id.clone(), r.version.clone()))
+			.collect();
+		self.pins = PinnedDefinitions::load(self.access, &keys, &[])
+			.await
+			.map_err(aidash_application::Error::from)?;
+		Ok(entries)
 	}
 	async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access.open_run_reads(run).await.map_err(Into::into)
@@ -780,7 +787,7 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		{
 			return Ok(());
 		}
-		crate::apps::identity::services::catalog::read_recorded(self.access, reference)
+		catalog::read_recorded(self.access, reference, &self.pins)
 			.await
 			.map_err(aidash_application::Error::from)?;
 		self.access

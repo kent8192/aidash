@@ -437,7 +437,7 @@ impl effects::HandOnRepository for HandOnHome {
 				worker: None,
 				chain: Some(chain),
 			};
-			aidash_application::authorization::home::delegate_with_model(
+			aidash_application::authorization::home::delegate_with_selection(
 				&repository,
 				onward.child,
 				&onward.node,

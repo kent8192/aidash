@@ -241,6 +241,7 @@ async fn initialize_as(
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
 		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
+		.with_image_hold_recovery(settings.deployment.image_hold_recovery_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -2377,13 +2378,17 @@ pub(crate) fn run_visibility_scope(
 ) -> crate::apps::identity::repositories::visibility::Reads<'_> {
 	crate::apps::identity::repositories::visibility::Reads {
 		access,
+		pins: Default::default(),
 		tool_thread: None,
 	}
 }
 pub(crate) fn native_run_visibility_scope(
 	access: &mut crate::authorization::access::NativeAccess,
 ) -> crate::apps::identity::repositories::visibility::NativeReads<'_> {
-	crate::apps::identity::repositories::visibility::NativeReads { access }
+	crate::apps::identity::repositories::visibility::NativeReads {
+		access,
+		pins: Default::default(),
+	}
 }
 
 pub(crate) fn native_generation_visibility_scope(

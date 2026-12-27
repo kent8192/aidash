@@ -147,12 +147,22 @@ fn outside_settle_wait() -> SimpleExpr {
 	.into()
 }
 
+/// Runs fenced by a Work Queue `JudgmentHold` cannot be claimed by activation
+/// unless cancelled for terminal cleanup (ADR 0238 acceptance #8).
+fn not_queue_hold_fenced() -> SimpleExpr {
+	Expr::cust(
+		"(task_executions.control = 'CANCELLED' OR COALESCE(task_executions.pending->'recovery'->>'queue_hold_fenced', 'false') <> 'true')",
+	)
+	.into()
+}
+
 /// Runs no live lease holds that are runnable now, before the capability filter.
 fn leasable() -> SelectStatement {
 	Query::select()
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
+		.and_where(not_queue_hold_fenced())
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
 		.and_where(outside_settle_wait())
@@ -317,6 +327,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 				.is_not_in(["COMPLETED", "FAILED", "CANCELLED"]),
 		)
 		.and_where(Expr::col(("task_executions", "control")).ne(Expr::value("PAUSED")))
+		.and_where(not_queue_hold_fenced())
 		.and_where(Expr::col(("task_executions", "revision")).lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
 		.and_where(outside_settle_wait())
@@ -858,6 +869,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 					.value(Alias::new("ledger_worker_ready"), true)
 					.and_where(Expr::col("id").eq(Expr::value(run.id)))
 					.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+					.and_where(not_queue_hold_fenced())
 					.and_where(worker_context())
 					.returning_all();
 			},

@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
-import { tenantSubject } from "./registry-fixture";
+import { minimalAgentConfig, tenantSubject } from "./registry-fixture";
 
 const thread = "019c0000-0000-7000-8000-000000000001";
 const participant = "019c0000-0000-7000-8000-000000000002";
@@ -74,11 +74,7 @@ async function fixture(
       },
     ],
     registry: [
-      entry("agent", "agent", {
-        schema_version: 1,
-        bindings: [],
-        model: ref("model"),
-      }),
+      entry("agent", "agent", minimalAgentConfig()),
       entry("model", "model"),
       entry("embedding", "embedding"),
     ],

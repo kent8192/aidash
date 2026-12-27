@@ -239,6 +239,11 @@ Each retained Drive file version counts once, including history and trash.
 Moving a Drive during the deletion grace period transfers its bytes to the
 receiving Node, even if the original Node is later restored.
 
+A confirmed `move` on `POST /api/nodes/{node}/drive` requires `node.administer`
+on both Nodes. A live source, a nonempty destination, or a concurrent Drive
+change returns 409. If a concurrent lifecycle change holds the deletion row,
+the move rolls back and returns 503. Retry the request after the change finishes.
+
 `POST /api/tenants/{tenant}/nodes` with `{"label":…}` creates a Node under
 `node.create`, answers 201, and answers 403 `node_limit_reached` when the live
 Node count reaches `nodes_per_tenant` or the Tier's limit, whichever is lower.
@@ -750,6 +755,15 @@ The dashboard uses an OIDC session, such as a direct Google one, and a selected 
 | Abandon a failed, blocked or cancelled task, or an open task nobody has started | `thread.read`, `task.read` and `task.abandon`                                                                                        |
 
 An open task nobody has started is an Unassigned Task: no Run of it is under way, no other Node has confirmed it started it, and no generated specialist awaits approval for it (#772). A person with `task.abandon` may abandon one with a reason, like a failed task, unless a Run is under way. A finishing Run abandons the Unassigned Tasks its own Runs created, in the transaction that completes it, after it has been told once and still gives a final answer. It needs `task.abandon` on each Task, checked before the completion like `task.complete`; a refusal is an ordinary Authority Pause. On a Run on another Node, the Home checks `task.abandon` for the caller's chain and only abandons Tasks that execution created.
+
+The Home checks all children when it commits a parent Task's completion. A
+Run can see only children it wrote or received as Run Inputs and may still
+read. If the Home refuses completion for unresolved children, the Run checks
+its own view again. When that view would still allow completion, the Run
+holds the answer and asks a person to review outstanding work. The request
+contains no child names, IDs, counts or statuses. A person can resolve the
+work and answer the request, or cancel the parent. A lost completion reply
+still requires replay with the original settlement.
 
 Conversation admission atomically creates thread ownership, selects or creates its Scratch Space, and creates the conversation, initial message, task, local delegation and execution grant. It requires `node.use` and Scratch Space membership; creating a named Scratch Space separately also requires `scratch.create`; automatically created dedicated spaces do not. A late policy denial rolls back all these changes while retaining its authorization decisions. Conversation and message authors come from the authenticated subject. The returned task reflects its committed claim. Cluster approvals are rechecked at every worker boundary, even when the agent configuration does not repeat the conversation's cluster reference.
 

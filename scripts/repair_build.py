@@ -60,8 +60,11 @@ def build(root, journal, reserve, package):
     if not root.is_dir() or not journal.is_dir() or reserve <= 0:
         raise ValueError("supply existing directories and a positive reserve")
     paths = {"target_directory": root / "target", "build_directory": root / "build"}
+    # A compiler cache daemon can start rustc outside the group we monitor.
+    # Empty overrides also disable wrappers from Cargo configuration files.
     env = dict(os.environ, CARGO_TARGET_DIR=str(paths["target_directory"]),
-               CARGO_BUILD_BUILD_DIR=str(paths["build_directory"]))
+               CARGO_BUILD_BUILD_DIR=str(paths["build_directory"]),
+               RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"], env=env
     ))
