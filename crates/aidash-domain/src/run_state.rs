@@ -773,6 +773,11 @@ pub struct ContextRetryIntervention {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	/// The main attempt and input watermark durably admitted before provider I/O.
+	/// The response save consumes this marker together with acceptance.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub main_inference: Option<(Uuid, i64)>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_continuation: Option<crate::WaitContinuation>,
 	/// Only an Egress hard limit stops background traffic during a pause.

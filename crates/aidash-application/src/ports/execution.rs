@@ -447,6 +447,16 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) -> Result<()>;
+	/// Bind a main attempt to the exact inbox prefix the provider will see.
+	async fn start_main_inference(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		_included_input_seq: i64,
+	) -> Result<()> {
+		self.start_inference(run, token, attempt).await
+	}
 	/// Append one bounded batch of Inference Progress under the lease, allocating
 	/// the Run's next `progress_seq` values in order.
 	async fn append_inference_progress(

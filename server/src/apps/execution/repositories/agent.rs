@@ -590,6 +590,24 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	async fn start_main_inference(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+		included_input_seq: i64,
+	) -> Result<()> {
+		self.store
+			.start_inference_with_input(
+				&self.scope,
+				run.id,
+				token,
+				attempt,
+				Some(included_input_seq),
+			)
+			.await
+			.map_err(Into::into)
+	}
 	async fn append_inference_progress(
 		&self,
 		run: &Run,

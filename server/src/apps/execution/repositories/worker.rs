@@ -577,6 +577,16 @@ impl WorkerStep for Step {
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
+		if self.run.phase() == aidash_domain::RunPhase::Thinking
+			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
+			&& self
+				.federation
+				.store
+				.hold_unaccepted_response(outside, &self.run, token, attempt, included)
+				.await?
+		{
+			return Ok(());
+		}
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()
