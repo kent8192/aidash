@@ -1971,7 +1971,9 @@ async fn document_cancel_intent_before_submit_and_restart() {
 #[tokio::test]
 async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_unavailable() {
 	let root = tempfile::tempdir().unwrap();
-	let legacy_op = Uuid::new_v4();
+	let collision = refusal_case("document_job_legacy");
+	let path = collision["path"].as_str().unwrap();
+	let legacy_op = Uuid::parse_str(path.rsplit('/').next().unwrap()).unwrap();
 	let legacy_path = root.path().join(format!("{legacy_op}.json"));
 	let legacy_bytes = format!(
 		"{{\"operation_id\":\"{legacy_op}\",\"status\":\"running\",\"termination_confirmed\":false}}\n"
@@ -2051,6 +2053,20 @@ async fn legacy_document_journal_survives_startup_and_refuses_all_endpoints_as_u
 		.exchange(&format!("/v2/document-jobs/{legacy_op}"), None)
 		.await;
 	unavailable(status, &body, "lookup-after-restart");
+	assert_eq!(
+		(json!(status), body),
+		(collision["status"].clone(), collision["body"].clone())
+	);
+
+	// Only after reconciliation can the same lookup prove absence.
+	fs::remove_file(&legacy_path).unwrap();
+	let absent = refusal_case("document_job_unknown");
+	assert_eq!(absent["path"], path);
+	let (status, body) = restarted.exchange(path, None).await;
+	assert_eq!(
+		(json!(status), body),
+		(absent["status"].clone(), absent["body"].clone())
+	);
 }
 
 /// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
