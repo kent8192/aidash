@@ -881,13 +881,14 @@ pub async fn list_tasks(
 					.fetch_all(&mut **access.tx)
 					.await?;
 
-				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
-				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+				// Match the board's (created_at DESC, id DESC) independently of
+				// App pagination. A hidden winner must not transfer its column.
+				let mut latest_root_by_thread = BTreeMap::new();
 				for task in &tasks {
 					if task.parent_id.is_none() {
-						latest_root_by_thread
-							.entry(task.thread_id)
-							.or_insert(task.id);
+						let key = (task.created_at, task.id);
+						let latest = latest_root_by_thread.entry(task.thread_id).or_insert(key);
+						*latest = (*latest).max(key);
 					}
 				}
 
@@ -900,7 +901,8 @@ pub async fn list_tasks(
 						continue;
 					}
 					let kanban_column = if task.parent_id.is_none()
-						&& latest_root_by_thread.get(&task.thread_id) == Some(&task.id)
+						&& latest_root_by_thread.get(&task.thread_id)
+							== Some(&(task.created_at, task.id))
 					{
 						card_columns
 							.get(&task.thread_id)
