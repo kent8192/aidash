@@ -5303,17 +5303,9 @@ async fn participate_in_item_inner(
 			}
 
 			let drive_job = if let Some(prepared) = file_exchange {
-				let mut exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let mut exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				exchange.request_id = Some(req_id.clone());
 				if !target_in_same_item {
 					let member = state
@@ -5522,17 +5514,9 @@ async fn participate_in_item_inner(
 				.await?;
 			}
 			let drive_job = if let Some(prepared) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in reply_recipients {
@@ -5823,17 +5807,9 @@ async fn participate_in_item_inner(
 				}
 			}
 			let drive_job = if let Some(prepared) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					let targets: BTreeSet<String> =
 						pass_res.destinations.values().flatten().cloned().collect();
