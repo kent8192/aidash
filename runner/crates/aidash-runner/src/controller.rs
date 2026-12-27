@@ -33,6 +33,7 @@ pub struct Controller {
 	pub(crate) probe: Arc<OnceLock<Probe>>,
 	pub(crate) index: Arc<std::sync::Mutex<Option<Arc<allocation::Index>>>>,
 	pub(crate) postgres_journal: Option<Arc<crate::journal::postgres::PostgresJournal>>,
+	pub(crate) ready_file: Option<PathBuf>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
 	pub(crate) task_lock: Lock,
@@ -71,6 +72,9 @@ impl Controller {
 			probe: Default::default(),
 			index: Default::default(),
 			postgres_journal: None,
+			ready_file: std::env::var_os("AIDASH_RUNNER_READY_FILE")
+				.filter(|v| !v.is_empty())
+				.map(PathBuf::from),
 			external_state: Default::default(),
 			external_lock: Default::default(),
 			task_lock: Default::default(),
@@ -259,13 +263,33 @@ impl Controller {
 		Ok(())
 	}
 
+	fn set_leader_ready(&self, ready: bool) {
+		let Some(path) = &self.ready_file else {
+			return;
+		};
+		if ready {
+			if let Some(parent) = path.parent() {
+				let _ = std::fs::create_dir_all(parent);
+			}
+			if let Err(err) = std::fs::write(path, b"ready\n") {
+				tracing::warn!(%err, path = %path.display(), "failed to write Runner readiness marker");
+			}
+		} else if let Err(err) = std::fs::remove_file(path)
+			&& err.kind() != std::io::ErrorKind::NotFound
+		{
+			tracing::warn!(%err, path = %path.display(), "failed to remove Runner readiness marker");
+		}
+	}
+
 	pub async fn initialize(&self) -> anyhow::Result<()> {
+		self.set_leader_ready(false);
 		if let Some(pg) = &self.postgres_journal {
 			match pg.acquire_or_renew_lease() {
 				Ok(lease) if lease.acquired => {
 					pg.hydrate_into(&self.global_root)?;
 					self.reset_index();
 					self.activate_leader().await?;
+					self.set_leader_ready(true);
 				}
 				Ok(_) => {
 					tracing::info!(
@@ -278,10 +302,16 @@ impl Controller {
 			}
 			return Ok(());
 		}
-		self.activate_leader().await
+		self.activate_leader().await?;
+		self.set_leader_ready(true);
+		Ok(())
 	}
 
 	pub async fn monitor(&self) {
+		if let Some(pg) = &self.postgres_journal {
+			self.monitor_with_postgres(pg).await;
+			return;
+		}
 		let recovery = async {
 			while self.verified.get().is_none() {
 				if let Err(error) = self.initialize().await {
@@ -292,44 +322,158 @@ impl Controller {
 		};
 		tokio::join!(recovery, self.monitor_work());
 	}
-	async fn monitor_work(&self) {
-		let period = if self.postgres_journal.is_some() {
-			std::time::Duration::from_secs(5)
-		} else {
-			std::time::Duration::from_secs(10)
-		};
-		let mut interval = tokio::time::interval(period);
-		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-		loop {
-			interval.tick().await;
-			if let Some(pg) = &self.postgres_journal {
-				match pg.acquire_or_renew_lease() {
-					Ok(lease) if lease.acquired => {
-						if lease.newly_acquired {
+
+	async fn monitor_with_postgres(&self, pg: &Arc<crate::journal::postgres::PostgresJournal>) {
+		// Run leader lease renewal independently of activation and supervision so
+		// long Pod operations cannot starve lease heartbeats (ADR 0268).
+		let initial = pg.fencing_epoch();
+		let (leader_tx, mut leader_rx) = tokio::sync::watch::channel::<Option<u64>>(initial);
+		let renew_pg = pg.clone();
+		let renew_self = self.clone();
+		let renewal = async move {
+			let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+			let mut hydrated_once = initial.is_some();
+			loop {
+				interval.tick().await;
+				let pg_call = renew_pg.clone();
+				let result =
+					tokio::task::spawn_blocking(move || pg_call.acquire_or_renew_lease()).await;
+				match result {
+					Ok(Ok(lease)) if lease.acquired => {
+						if lease.newly_acquired || !hydrated_once {
+							hydrated_once = true;
 							tracing::info!(
 								epoch = lease.epoch,
 								instance = %lease.runner_instance,
 								"aidash-runner acquired leader lease"
 							);
-							if let Err(err) = pg.hydrate_into(&self.global_root) {
-								tracing::warn!(%err, "runner journal hydration failed; stepping down");
-								pg.release_lease();
-								continue;
-							}
-							self.reset_index();
-							if let Err(err) = self.activate_leader().await {
-								tracing::warn!(%err, "runner leader activation failed");
-								continue;
-							}
 						}
+						// Only notify the supervisor when leadership actually transitions
+						// so steady-state renewals never cancel in-flight supervision ticks.
+						let next = Some(lease.epoch);
+						leader_tx.send_if_modified(|cur| {
+							if *cur == next {
+								false
+							} else {
+								*cur = next;
+								true
+							}
+						});
 					}
-					Ok(_) => continue,
+					Ok(Ok(_)) => {
+						hydrated_once = false;
+						renew_self.set_leader_ready(false);
+						leader_tx.send_if_modified(|cur| {
+							if cur.is_none() {
+								false
+							} else {
+								*cur = None;
+								true
+							}
+						});
+					}
+					Ok(Err(err)) => {
+						tracing::warn!(%err, "runner leader lease renewal failed; stepping down");
+						hydrated_once = false;
+						renew_self.set_leader_ready(false);
+						leader_tx.send_if_modified(|cur| {
+							if cur.is_none() {
+								false
+							} else {
+								*cur = None;
+								true
+							}
+						});
+					}
 					Err(err) => {
-						tracing::warn!(%err, "runner leader lease renewal failed; waiting in standby");
-						continue;
+						tracing::warn!(%err, "runner leader lease renewal task failed; stepping down");
+						hydrated_once = false;
+						renew_self.set_leader_ready(false);
+						leader_tx.send_if_modified(|cur| {
+							if cur.is_none() {
+								false
+							} else {
+								*cur = None;
+								true
+							}
+						});
 					}
 				}
 			}
+		};
+		let supervise = async move {
+			let mut active_epoch: Option<u64> = initial;
+			loop {
+				let current = *leader_rx.borrow_and_update();
+				let Some(epoch) = current else {
+					self.set_leader_ready(false);
+					active_epoch = None;
+					if leader_rx.changed().await.is_err() {
+						break;
+					}
+					continue;
+				};
+				let need_hydrate = active_epoch != Some(epoch);
+				let work = async {
+					if need_hydrate {
+						self.set_leader_ready(false);
+						if let Err(err) = pg.hydrate_into(&self.global_root) {
+							tracing::warn!(%err, "runner journal hydration failed; stepping down");
+							pg.release_lease();
+							return;
+						}
+						self.reset_index();
+						if let Err(err) = self.activate_leader().await {
+							tracing::warn!(%err, "runner leader activation failed");
+							return;
+						}
+					}
+					self.set_leader_ready(true);
+					let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+					interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+					loop {
+						interval.tick().await;
+						tokio::join!(
+							self.monitor_tasks(),
+							self.observe_allocations(),
+							self.sample_storage()
+						);
+					}
+				};
+				tokio::select! {
+					() = work => {
+						// Activation/hydration failed for this epoch; wait for a change.
+						self.set_leader_ready(false);
+						active_epoch = None;
+						if leader_rx.changed().await.is_err() {
+							break;
+						}
+					}
+					changed = leader_rx.changed() => {
+						if changed.is_err() {
+							self.set_leader_ready(false);
+							break;
+						}
+						let next = *leader_rx.borrow();
+						if next != Some(epoch) {
+							self.set_leader_ready(false);
+							active_epoch = None;
+						} else {
+							active_epoch = Some(epoch);
+						}
+					}
+				}
+			}
+		};
+		tokio::join!(renewal, supervise);
+	}
+
+	async fn monitor_work(&self) {
+		let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		loop {
+			interval.tick().await;
 			tokio::join!(
 				self.monitor_tasks(),
 				self.observe_allocations(),

@@ -7,8 +7,130 @@ use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use std::{
 	path::PathBuf,
 	sync::{OnceLock, RwLock},
-	time::Duration,
+	time::{Duration, Instant},
 };
+
+#[derive(serde::Deserialize)]
+struct MetadataTokenResponse {
+	access_token: String,
+	expires_in: u64,
+}
+
+static CLOUD_SQL_IAM_TOKEN: OnceLock<tokio::sync::Mutex<Option<(String, Instant)>>> =
+	OnceLock::new();
+
+fn metadata_token_endpoint() -> Result<String> {
+	let host = std::env::var("GCE_METADATA_HOST")
+		.unwrap_or_else(|_| "metadata.google.internal".to_owned());
+	let host = host.trim();
+	if host.is_empty()
+		|| host.contains('/')
+		|| host.contains('?')
+		|| host.contains('#')
+		|| host.contains('@')
+		|| host.chars().any(char::is_whitespace)
+	{
+		return Err(Error::Invalid("invalid GCE_METADATA_HOST".into()));
+	}
+	Ok(format!(
+		"http://{host}/computeMetadata/v1/instance/service-accounts/default/token"
+	))
+}
+
+async fn fetch_cloud_sql_iam_token(force_refresh: bool) -> Result<(String, u64)> {
+	let cache = CLOUD_SQL_IAM_TOKEN.get_or_init(|| tokio::sync::Mutex::new(None));
+	let mut guard = cache.lock().await;
+	let now = Instant::now();
+	if !force_refresh
+		&& let Some((token, expires_at)) = &*guard
+		&& *expires_at > now
+	{
+		return Ok((
+			token.clone(),
+			expires_at.saturating_duration_since(now).as_secs().max(60),
+		));
+	}
+	let endpoint = metadata_token_endpoint()?;
+	let client = reqwest::Client::builder()
+		.no_proxy()
+		.redirect(reqwest::redirect::Policy::none())
+		.connect_timeout(Duration::from_secs(5))
+		.timeout(Duration::from_secs(5))
+		.build()
+		.map_err(|_| Error::Internal("failed to build GCP metadata HTTP client".into()))?;
+	let response = client
+		.get(&endpoint)
+		.header("Metadata-Flavor", "Google")
+		.send()
+		.await
+		.map_err(|error| {
+			Error::Internal(format!(
+				"failed to request Cloud SQL IAM access token: {error}"
+			))
+		})?;
+	if !response.status().is_success() {
+		return Err(Error::Internal(format!(
+			"GCP metadata server refused Cloud SQL IAM token request: HTTP {}",
+			response.status()
+		)));
+	}
+	let payload: MetadataTokenResponse = response.json().await.map_err(|error| {
+		Error::Internal(format!(
+			"invalid Cloud SQL IAM token response from metadata server: {error}"
+		))
+	})?;
+	if payload.access_token.is_empty()
+		|| payload.access_token.len() > 16384
+		|| payload.expires_in == 0
+	{
+		return Err(Error::Internal(
+			"GCP metadata server returned an unusable Cloud SQL IAM access token".into(),
+		));
+	}
+	let usable_secs = payload.expires_in.saturating_sub(60).max(30);
+	let expires_at = Instant::now() + Duration::from_secs(usable_secs);
+	*guard = Some((payload.access_token.clone(), expires_at));
+	Ok((payload.access_token, payload.expires_in))
+}
+
+pub(crate) async fn options_with_credentials(url: &str) -> Result<PgConnectOptions> {
+	let policy = current_auth_policy()?;
+	let options = options_for(url, policy.mode, policy.expected_role.as_deref())?;
+	if policy.mode == DatabaseAuthMode::CloudSqlIam {
+		let (token, _) = fetch_cloud_sql_iam_token(false).await?;
+		return Ok(options.password(&token));
+	}
+	Ok(options)
+}
+
+pub(crate) fn spawn_cloud_sql_token_refresher(
+	pool: sqlx::PgPool,
+	base_options: PgConnectOptions,
+	mode: DatabaseAuthMode,
+) {
+	if mode != DatabaseAuthMode::CloudSqlIam {
+		return;
+	}
+	tokio::spawn(async move {
+		let mut delay = Duration::from_secs(300);
+		loop {
+			tokio::time::sleep(delay).await;
+			if pool.is_closed() {
+				break;
+			}
+			match fetch_cloud_sql_iam_token(true).await {
+				Ok((token, expires_in)) => {
+					pool.set_connect_options(base_options.clone().password(&token));
+					delay = Duration::from_secs(expires_in.saturating_sub(120).clamp(60, 1800));
+				}
+				Err(error) => {
+					tracing::warn!(%error, "Cloud SQL IAM token refresh failed; retrying");
+					delay = Duration::from_secs(15);
+				}
+			}
+		}
+	});
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkloadAuthPolicy {
@@ -392,7 +514,7 @@ pub(crate) async fn check_for_options(
 
 pub(crate) async fn reachable(url: &str) -> Result<bool> {
 	let policy = current_auth_policy()?;
-	let options = options_for(url, policy.mode, policy.expected_role.as_deref())?;
+	let options = options_with_credentials(url).await?;
 	let auth = session_auth_for_options(&options, &policy)?;
 	let connection =
 		tokio::time::timeout(Duration::from_secs(5), PgConnection::connect_with(&options)).await;

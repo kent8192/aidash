@@ -28,7 +28,7 @@ use std::{
 
 use aidash_acp::{
 	CancellationToken, PermissionBroker, PermissionDecision, PermissionQuery,
-	process::{self, Job, JobOutcome, JobRequest, Mounts, Reply},
+	process::{self, Harness, Job, JobOutcome, JobRequest, Mounts, Reply},
 };
 use aidash_runner_protocol::job::{File as Material, Manifest};
 use reqwest::{Client, StatusCode};
@@ -315,6 +315,87 @@ fn parse_proxy() -> Result<Option<SocketAddr>, Box<dyn Error>> {
 		.transpose()
 }
 
+/// Relative directories under `$HOME` where each harness stores session
+/// history separately from OAuth/account credential files (ADR 0269).
+/// Credentials (`.claude/.credentials.json`, `.claude.json`, `.codex/auth.json`,
+/// `.gemini/oauth_creds.json`) are intentionally excluded.
+fn home_session_dirs(harness: Harness) -> &'static [&'static str] {
+	match harness {
+		Harness::ClaudeCode => &[
+			".claude/projects",
+			".claude/todos",
+			".claude/plans",
+			".claude/session-env",
+		],
+		Harness::Codex => &[".codex/sessions", ".codex/archived_sessions"],
+		Harness::Antigravity => &[
+			".gemini/antigravity/conversations",
+			".gemini/antigravity/brain",
+		],
+	}
+}
+
+/// Copy a regular-file directory tree without following symlinks.
+fn copy_tree_no_symlink(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
+	let meta = fs::symlink_metadata(src)?;
+	if meta.file_type().is_symlink() {
+		return Ok(());
+	}
+	if meta.is_dir() {
+		fs::DirBuilder::new()
+			.mode(0o700)
+			.recursive(true)
+			.create(dst)?;
+		for entry in fs::read_dir(src)? {
+			let entry = entry?;
+			copy_tree_no_symlink(&entry.path(), &dst.join(entry.file_name()))?;
+		}
+	} else if meta.is_file() {
+		if let Some(parent) = dst.parent() {
+			fs::DirBuilder::new()
+				.mode(0o700)
+				.recursive(true)
+				.create(parent)?;
+		}
+		fs::copy(src, dst)?;
+	}
+	Ok(())
+}
+
+fn restore_home_sessions(
+	harness: Harness,
+	session_dir: &Path,
+	profile_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+	let home_root = session_dir.join("home");
+	for rel in home_session_dirs(harness) {
+		let src = home_root.join(rel);
+		if src.try_exists()? {
+			copy_tree_no_symlink(&src, &profile_dir.join(rel))?;
+		}
+	}
+	Ok(())
+}
+
+fn stage_home_sessions(
+	harness: Harness,
+	profile_dir: &Path,
+	session_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+	let home_root = session_dir.join("home");
+	for rel in home_session_dirs(harness) {
+		let src = profile_dir.join(rel);
+		if src.try_exists()? {
+			let dst = home_root.join(rel);
+			if dst.try_exists()? {
+				let _ = fs::remove_dir_all(&dst);
+			}
+			copy_tree_no_symlink(&src, &dst)?;
+		}
+	}
+	Ok(())
+}
+
 /// Drive one ACP job end-to-end against Aidash's internal ACP control API.
 pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let control = Arc::new(ControlClient::from_env()?);
@@ -346,6 +427,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		&& let Some(bytes) = control.download_optional("/session").await?
 	{
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
+		restore_home_sessions(manifest.job.harness, &session, &profile)?;
 	}
 	for input in &manifest.files {
 		let bytes = control
@@ -415,7 +497,8 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		})
 	});
 
-	// Background history streamer so records reach Aidash durably as they happen.
+	// Background history streamer: keep each batch until Aidash acknowledges it
+	// with a 2xx response so transient 503/network errors never drop records.
 	let (history_tx, mut history_rx) = mpsc::unbounded_channel::<Value>();
 	let history_control = Arc::clone(&control);
 	let history_task = tokio::spawn(async move {
@@ -427,10 +510,28 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 					Err(_) => break,
 				}
 			}
-			let _ = history_control
-				.post_json("/history", &json!({ "records": batch }))
-				.await;
+			let payload = json!({ "records": batch });
+			let mut attempt: u32 = 0;
+			loop {
+				match history_control.post_json("/history", &payload).await {
+					Ok(status) if status.is_success() => break,
+					Ok(status)
+						if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS =>
+					{
+						return Err(format!("history batch rejected with {status}"));
+					}
+					Ok(_) | Err(_) => {
+						attempt = attempt.saturating_add(1);
+						if attempt >= 12 {
+							return Err("history batch acknowledgement timed out".to_owned());
+						}
+						let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt.min(5));
+						tokio::time::sleep(Duration::from_millis(backoff_ms.min(5_000))).await;
+					}
+				}
+			}
 		}
+		Ok::<(), String>(())
 	});
 
 	let permissions = is_prompt.then(|| {
@@ -484,7 +585,18 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	};
 
 	drop(history_tx);
-	let _ = tokio::time::timeout(Duration::from_secs(15), history_task).await;
+	match tokio::time::timeout(Duration::from_secs(30), history_task).await {
+		Ok(Ok(Ok(()))) => {}
+		Ok(Ok(Err(reason))) => {
+			return Err(format!("history flush failed before completion: {reason}").into());
+		}
+		Ok(Err(join_err)) => {
+			return Err(format!("history task failed before completion: {join_err}").into());
+		}
+		Err(_) => {
+			return Err("history flush timed out before completion".into());
+		}
+	}
 	if let Some(task) = auth_task {
 		cancel.cancel();
 		task.abort();
@@ -500,6 +612,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	};
 
 	if manifest.session_writable && !is_auth {
+		stage_home_sessions(manifest.job.harness, &profile, &session)?;
 		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
 		control
 			.upload_bytes("/session", packed, "application/gzip")

@@ -25,13 +25,7 @@ use axum::http::StatusCode;
 use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-	collections::HashMap,
-	fs,
-	path::PathBuf,
-	sync::Arc,
-	time::Duration,
-};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -697,6 +691,12 @@ impl Jobs {
 		}
 		if let Some(addr) = control_egress_addr(control, c)? {
 			rules.push(rule(addr));
+		} else {
+			rules.extend(control_service_egress_rules(
+				control,
+				c,
+				self.controller.config["namespace"].as_str(),
+			)?);
 		}
 		let policy = json!({
 			"apiVersion": "networking.k8s.io/v1",
@@ -1004,6 +1004,89 @@ fn rule(addr: std::net::SocketAddr) -> Value {
 		"to": [{"ipBlock": {"cidr": format!("{}/{}", addr.ip(), if addr.is_ipv4() { 32 } else { 128 })}}],
 		"ports": [{"protocol": "TCP", "port": addr.port()}],
 	})
+}
+
+/// When the control endpoint is a Kubernetes Service hostname instead of a
+/// literal IP, permit scoped DNS resolution plus TCP egress to the configured
+/// backend Service Pods (ADR 0269). Fails closed if the backend selector cannot
+/// be determined.
+fn control_service_egress_rules(
+	control: Option<&AcpControl>,
+	config: &Value,
+	fallback_namespace: Option<&str>,
+) -> Reply<Vec<Value>> {
+	let raw_url = control
+		.map(|ctrl| ctrl.url.as_str())
+		.or_else(|| config["control_endpoint"].as_str())
+		.filter(|s| !s.trim().is_empty());
+	let Some(raw_url) = raw_url else {
+		return Ok(Vec::new());
+	};
+	let uri = raw_url.parse::<axum::http::Uri>().map_err(io)?;
+	let Some(host) = uri.host() else {
+		return Err(unavailable());
+	};
+	let port = uri.port_u16().unwrap_or_else(|| {
+		if uri.scheme_str() == Some("https") {
+			443
+		} else {
+			80
+		}
+	});
+	let host_trimmed = host.trim_matches(['[', ']']);
+	if host_trimmed.is_empty() || host_trimmed.eq_ignore_ascii_case("localhost") || port == 0 {
+		return Err(unavailable());
+	}
+	let namespace = config["control_namespace"]
+		.as_str()
+		.filter(|ns| !ns.trim().is_empty())
+		.or_else(|| {
+			// Parse `<service>.<namespace>.svc...` Kubernetes DNS names.
+			let mut parts = host_trimmed.split('.');
+			let _svc = parts.next()?;
+			let ns = parts.next()?;
+			let svc_kw = parts.next()?;
+			(svc_kw == "svc" && !ns.is_empty()).then_some(ns)
+		})
+		.or_else(|| fallback_namespace.filter(|ns| !ns.trim().is_empty()))
+		.ok_or_else(unavailable)?;
+	let Some(selector) = config["control_selector"]
+		.as_object()
+		.filter(|m| !m.is_empty())
+	else {
+		tracing::error!(
+			host = host_trimmed,
+			"ACP control Service DNS egress requires external_agent_jobs.control_selector"
+		);
+		return Err(unavailable());
+	};
+	Ok(vec![
+		json!({
+			"to": [{
+				"namespaceSelector": {
+					"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+				},
+				"podSelector": {
+					"matchLabels": {"k8s-app": "kube-dns"}
+				},
+			}],
+			"ports": [
+				{"protocol": "UDP", "port": 53},
+				{"protocol": "TCP", "port": 53},
+			],
+		}),
+		json!({
+			"to": [{
+				"namespaceSelector": {
+					"matchLabels": {"kubernetes.io/metadata.name": namespace}
+				},
+				"podSelector": {
+					"matchLabels": selector
+				},
+			}],
+			"ports": [{"protocol": "TCP", "port": port}],
+		}),
+	])
 }
 
 fn name(r: &Value) -> Reply<String> {

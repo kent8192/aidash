@@ -349,7 +349,7 @@ data:
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $acpImage) }}{{- fail "execution.runner.externalAgentJobs.image must be digest pinned" }}{{- end }}
     {{- $proxyIP := required "execution.runner.externalAgentJobs.proxyIP is required" .proxyIP }}
     {{- $controlEndpoint := .controlEndpoint | default (printf "http://%s-backend.%s.svc:8080" $.Release.Name $.Release.Namespace) }}
-    {{- $acp := dict "image" $acpImage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) "control_endpoint" $controlEndpoint }}
+    {{- $acp := dict "image" $acpImage "proxy_ip" $proxyIP "proxy_port" (int .proxyPort) "control_endpoint" $controlEndpoint "control_namespace" $.Release.Namespace "control_selector" (dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" "server") }}
     {{- $gatewayPort := int (.gatewayPort | default 0) }}
     {{- if or $e.egress.enabled .gatewayIP (gt $gatewayPort 0) .gatewayOrigin }}
     {{- $gatewayIP := .gatewayIP | default (ternary $e.egress.clusterIP "" $e.egress.enabled) }}
@@ -466,8 +466,8 @@ spec:
             - { name: DATABASE_URL, value: {{ include "aidash.workloadDatabaseURL" (dict "root" $ "role" "aidash_runner") | quote }} }
             {{- include "aidash.databaseAuthEnv" (dict "root" $ "role" "aidash_runner") | nindent 12 }}
             - { name: AIDASH_RUNNER_BLOB_STORAGE, value: {{ $blobStorage | quote }} }
-            - name: AIDASH_RUNNER_POD_NAME
-              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: AIDASH_RUNNER_POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            - { name: AIDASH_RUNNER_READY_FILE, value: /tmp/aidash-runner-leader }
             {{- if $e.pods.enabled }}
             - { name: AIDASH_EXECUTION_POD_CONFIG, value: /etc/aidash/execution-pods.json }
             {{- end }}
@@ -478,8 +478,12 @@ spec:
           ports: [{ name: http, containerPort: 8949 }]
           resources: {{ toYaml $e.runner.resources | nindent 12 }}
           startupProbe: { tcpSocket: { port: http }, periodSeconds: 5, failureThreshold: 120 }
-          readinessProbe:
+          livenessProbe:
             {{- include "aidash.workloadReady" 8949 | nindent 12 }}
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, "8949", --leader-file, /tmp/aidash-runner-leader] }
             periodSeconds: 5
           volumeMounts:
             {{- include "aidash.materialMounts" $ | nindent 12 }}

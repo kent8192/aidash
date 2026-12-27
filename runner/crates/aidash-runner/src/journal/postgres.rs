@@ -192,6 +192,9 @@ impl PostgresJournal {
 	}
 
 	pub fn acquire_or_renew_lease(&self) -> io::Result<LeaseAcquisition> {
+		// Measure round-trip start so delayed SQL replies never overestimate
+		// the remaining local lease window (ADR 0268).
+		let sent_at = Instant::now();
 		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 		self.tx
 			.send(DbCommand::AcquireLease { reply: reply_tx })
@@ -205,11 +208,22 @@ impl PostgresJournal {
 			.map_err(|_| io::Error::other("lease state poisoned"))?;
 		match result {
 			Some((epoch, runner_instance, ttl)) => {
+				let expires_at = sent_at + ttl;
+				if Instant::now() >= expires_at {
+					state.is_leader = false;
+					state.expires_at = Instant::now();
+					return Ok(LeaseAcquisition {
+						acquired: false,
+						newly_acquired: false,
+						epoch,
+						runner_instance,
+					});
+				}
 				let newly_acquired = !state.is_leader || state.epoch != epoch;
 				state.is_leader = true;
 				state.epoch = epoch;
 				state.runner_instance = Some(runner_instance);
-				state.expires_at = Instant::now() + ttl;
+				state.expires_at = expires_at;
 				Ok(LeaseAcquisition {
 					acquired: true,
 					newly_acquired,
@@ -538,34 +552,53 @@ async fn handle_command(
 			reply,
 		} => {
 			let epoch = epoch as i64;
+			if let Err(err) = client.batch_execute("BEGIN").await {
+				let closed = err.is_closed();
+				let _ = reply.send(Err(io::Error::other(err.to_string())));
+				return closed;
+			}
+			let lock_sql = "SELECT 1 FROM runner.leader_leases \
+				WHERE lease_name = $1 AND holder_id = $2 \
+				  AND fencing_epoch = $3 AND expires_at > clock_timestamp() \
+				FOR UPDATE";
+			let held = match client
+				.query_opt(lock_sql, &[&config.lease_name, &config.holder_id, &epoch])
+				.await
+			{
+				Ok(row) => row.is_some(),
+				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					return closed;
+				}
+			};
+			if !held {
+				let _ = client.batch_execute("ROLLBACK").await;
+				let _ = reply.send(Ok(false));
+				return false;
+			}
 			let sql = "INSERT INTO runner.journal_entries (entry_key, payload, fencing_epoch, updated_at) \
-				SELECT $1, $2, $3, now() \
-				WHERE EXISTS ( \
-					SELECT 1 FROM runner.leader_leases \
-					WHERE lease_name = $4 AND holder_id = $5 \
-					  AND fencing_epoch = $3 AND expires_at > now() \
-				) \
+				VALUES ($1, $2, $3, clock_timestamp()) \
 				ON CONFLICT (entry_key) DO UPDATE \
 				SET payload = EXCLUDED.payload, \
 				    fencing_epoch = EXCLUDED.fencing_epoch, \
-				    updated_at = now() \
-				WHERE EXISTS ( \
-					SELECT 1 FROM runner.leader_leases \
-					WHERE lease_name = $4 AND holder_id = $5 \
-					  AND fencing_epoch = $3 AND expires_at > now() \
-				)";
-			match client
-				.execute(
-					sql,
-					&[&key, &value, &epoch, &config.lease_name, &config.holder_id],
-				)
-				.await
-			{
-				Ok(count) => {
-					let _ = reply.send(Ok(count > 0));
-					false
-				}
+				    updated_at = clock_timestamp() \
+				WHERE runner.journal_entries.fencing_epoch <= EXCLUDED.fencing_epoch";
+			match client.execute(sql, &[&key, &value, &epoch]).await {
+				Ok(count) => match client.batch_execute("COMMIT").await {
+					Ok(()) => {
+						let _ = reply.send(Ok(count > 0));
+						false
+					}
+					Err(err) => {
+						let closed = err.is_closed();
+						let _ = reply.send(Err(io::Error::other(err.to_string())));
+						closed
+					}
+				},
 				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					closed
@@ -583,14 +616,35 @@ async fn handle_command(
 			let acknowledged = value["acknowledged"] == true;
 			let released = value["released"] == true;
 			let quarantined = value["quarantined"] == true;
+			if let Err(err) = client.batch_execute("BEGIN").await {
+				let closed = err.is_closed();
+				let _ = reply.send(Err(io::Error::other(err.to_string())));
+				return closed;
+			}
+			let lock_sql = "SELECT 1 FROM runner.leader_leases \
+				WHERE lease_name = $1 AND holder_id = $2 \
+				  AND fencing_epoch = $3 AND expires_at > clock_timestamp() \
+				FOR UPDATE";
+			let held = match client
+				.query_opt(lock_sql, &[&config.lease_name, &config.holder_id, &epoch])
+				.await
+			{
+				Ok(row) => row.is_some(),
+				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					return closed;
+				}
+			};
+			if !held {
+				let _ = client.batch_execute("ROLLBACK").await;
+				let _ = reply.send(Ok(false));
+				return false;
+			}
 			let sql = "INSERT INTO runner.allocation_receipts \
 				(allocation_id, runner_instance, payload, acknowledged, released, quarantined, fencing_epoch, updated_at) \
-				SELECT $1, $2, $3, $4, $5, $6, $7, now() \
-				WHERE EXISTS ( \
-					SELECT 1 FROM runner.leader_leases \
-					WHERE lease_name = $8 AND holder_id = $9 \
-					  AND fencing_epoch = $7 AND expires_at > now() \
-				) \
+				VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
 				ON CONFLICT (allocation_id) DO UPDATE \
 				SET runner_instance = EXCLUDED.runner_instance, \
 				    payload = EXCLUDED.payload, \
@@ -598,12 +652,8 @@ async fn handle_command(
 				    released = EXCLUDED.released, \
 				    quarantined = EXCLUDED.quarantined, \
 				    fencing_epoch = EXCLUDED.fencing_epoch, \
-				    updated_at = now() \
-				WHERE EXISTS ( \
-					SELECT 1 FROM runner.leader_leases \
-					WHERE lease_name = $8 AND holder_id = $9 \
-					  AND fencing_epoch = $7 AND expires_at > now() \
-				)";
+				    updated_at = clock_timestamp() \
+				WHERE runner.allocation_receipts.fencing_epoch <= EXCLUDED.fencing_epoch";
 			match client
 				.execute(
 					sql,
@@ -615,17 +665,23 @@ async fn handle_command(
 						&released,
 						&quarantined,
 						&epoch,
-						&config.lease_name,
-						&config.holder_id,
 					],
 				)
 				.await
 			{
-				Ok(count) => {
-					let _ = reply.send(Ok(count > 0));
-					false
-				}
+				Ok(count) => match client.batch_execute("COMMIT").await {
+					Ok(()) => {
+						let _ = reply.send(Ok(count > 0));
+						false
+					}
+					Err(err) => {
+						let closed = err.is_closed();
+						let _ = reply.send(Err(io::Error::other(err.to_string())));
+						closed
+					}
+				},
 				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					closed
@@ -634,45 +690,48 @@ async fn handle_command(
 		}
 		DbCommand::DeleteEntry { key, epoch, reply } => {
 			let epoch = epoch as i64;
-			let check_sql = "SELECT EXISTS ( \
-				SELECT 1 FROM runner.leader_leases \
+			if let Err(err) = client.batch_execute("BEGIN").await {
+				let closed = err.is_closed();
+				let _ = reply.send(Err(io::Error::other(err.to_string())));
+				return closed;
+			}
+			let lock_sql = "SELECT 1 FROM runner.leader_leases \
 				WHERE lease_name = $1 AND holder_id = $2 \
-				  AND fencing_epoch = $3 AND expires_at > now() \
-			)";
-			let still_leader: bool = match client
-				.query_one(check_sql, &[&config.lease_name, &config.holder_id, &epoch])
+				  AND fencing_epoch = $3 AND expires_at > clock_timestamp() \
+				FOR UPDATE";
+			let still_leader = match client
+				.query_opt(lock_sql, &[&config.lease_name, &config.holder_id, &epoch])
 				.await
 			{
-				Ok(row) => row.get(0),
+				Ok(row) => row.is_some(),
 				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					return closed;
 				}
 			};
 			if !still_leader {
+				let _ = client.batch_execute("ROLLBACK").await;
 				let _ = reply.send(Ok(false));
 				return false;
 			}
 			let del_sql = "DELETE FROM runner.journal_entries \
-				WHERE entry_key = $1 \
-				  AND EXISTS ( \
-					SELECT 1 FROM runner.leader_leases \
-					WHERE lease_name = $2 AND holder_id = $3 \
-					  AND fencing_epoch = $4 AND expires_at > now() \
-				  )";
-			match client
-				.execute(
-					del_sql,
-					&[&key, &config.lease_name, &config.holder_id, &epoch],
-				)
-				.await
-			{
-				Ok(_) => {
-					let _ = reply.send(Ok(true));
-					false
-				}
+				WHERE entry_key = $1 AND fencing_epoch <= $2";
+			match client.execute(del_sql, &[&key, &epoch]).await {
+				Ok(_) => match client.batch_execute("COMMIT").await {
+					Ok(()) => {
+						let _ = reply.send(Ok(true));
+						false
+					}
+					Err(err) => {
+						let closed = err.is_closed();
+						let _ = reply.send(Err(io::Error::other(err.to_string())));
+						closed
+					}
+				},
 				Err(err) => {
+					let _ = client.batch_execute("ROLLBACK").await;
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					closed

@@ -2104,6 +2104,49 @@ impl Controller {
 				.and_then(|s| s["last_command_at"].as_f64())
 				.is_some_and(|t| t > now()))
 	}
+
+	/// Stop any active commands (and background children they spawned) on the
+	/// live Pod before capturing a final Task Layer checkpoint so no writer
+	/// races verification or disappears between verification and `StopPod`
+	/// (ADR 0268). Keeps the owning Pod and its ephemeral volume alive.
+	pub(crate) async fn quiesce_active_commands(
+		&self,
+		pod_name: &str,
+		pod_uid: &str,
+		placement: &Value,
+	) -> Reply<()> {
+		let active_ids: Vec<String> = self
+			.records()?
+			.into_iter()
+			.filter(|r| r["pod"] == pod_name && active(r))
+			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
+			.collect();
+		for id in &active_ids {
+			// Use `stop` (not `stop-command`) so background processes started by
+			// the command are halted as well while retaining the Pod.
+			if let Err(err) = self.helper(pod_name, &["stop", id, pod_uid]).await {
+				tracing::warn!(%err, pod = pod_name, operation = id, "helper stop before final checkpoint failed");
+			}
+		}
+		if active_ids.is_empty() {
+			return Ok(());
+		}
+		let body = json!({"placement": placement});
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		loop {
+			if !self.has_activity(&body)? {
+				return Ok(());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(refusal(
+					StatusCode::CONFLICT,
+					aidash_runner_protocol::ExecutionPodErrorCode::CommandConflict,
+					"Task Layer still has active writers; refusing racing final checkpoint",
+				));
+			}
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	}
 }
 /// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
 /// its Thread wipes identify the volume behind the Pod (#2188, ADR 0268).

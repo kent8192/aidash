@@ -251,7 +251,9 @@ pub(super) async fn open_for_test(
 	max_lifetime: Duration,
 	hook: TestReleaseHook,
 ) -> Result<Pool> {
-	let options = limits::with_server_keepalive(super::workload::options(url)?);
+	let base_options = limits::with_server_keepalive(super::workload::options(url)?);
+	let options =
+		limits::with_server_keepalive(super::workload::options_with_credentials(url).await?);
 	let session_auth = super::workload::current_session_auth(&options)?;
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
@@ -270,6 +272,7 @@ pub(super) async fn open_for_test(
 		})
 		.connect_with(options)
 		.await?;
+	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth.mode);
 	Ok(Pool::new(pool, None, false))
 }
 
@@ -280,8 +283,16 @@ async fn open(
 	name: Option<&'static str>,
 	fair: bool,
 ) -> Result<Pool> {
-	let options = limits::with_statement_limit(
+	let base_options = limits::with_statement_limit(
 		limits::with_server_keepalive(super::workload::options(url)?),
+		statement_limit,
+	);
+	let base_options = match base_options.get_application_name() {
+		Some(_) => base_options,
+		None => base_options.application_name(super::labels::process()),
+	};
+	let options = limits::with_statement_limit(
+		limits::with_server_keepalive(super::workload::options_with_credentials(url).await?),
 		statement_limit,
 	);
 	// A URL that names its connections keeps that name; tests name theirs
@@ -321,6 +332,7 @@ async fn open(
 			}
 			(_, error) => Error::from(error),
 		})?;
+	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth.mode);
 	Ok(Pool::new(pool, name, fair))
 }
 

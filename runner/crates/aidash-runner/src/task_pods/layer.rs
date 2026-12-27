@@ -78,17 +78,23 @@ impl Controller {
 		let placement = live::effective(&pod, &p)?;
 		let pod_name = name(&p);
 		let pod_uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
+		let scope = self.execution_scope(&json!({"placement": placement}))?;
 		if is_final {
-			// Freeze new command admission on the live Pod before capturing the
-			// pre-stop final checkpoint (ADR 0268).
+			// Freeze new command admission and stop any active guest writers
+			// while retaining the owning Pod so the final checkpoint captures a
+			// quiescent filesystem before StopPod deletes the ephemeral volume
+			// (ADR 0268).
 			let slots = self.space_record(&p)?["command_slots"]
 				.as_u64()
 				.unwrap_or(32);
 			self.allow_commands(&pod_name, pod_uid, false, slots)
 				.await?;
+			scope
+				.quiesce_active_commands(&pod_name, pod_uid, &placement)
+				.await?;
+			still_granted(&p, lease)?;
 		}
 		self.renew_lease(&p, lease.unsigned_abs()).await?;
-		let scope = self.execution_scope(&json!({"placement": placement}))?;
 
 		let (to, mut chunks) = mpsc::channel(4);
 		let (settled, outcome) = oneshot::channel();
