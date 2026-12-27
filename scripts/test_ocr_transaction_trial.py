@@ -296,5 +296,72 @@ class Campaign(unittest.TestCase):
             self.assertNotEqual(check()["status"], "pass")
 
 
+class ReaderTrial(unittest.TestCase):
+    def test_page_calls_and_a_completed_item_do_not_prove_transcription(self):
+        import json
+        import subprocess
+        import sys
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / "pages.txt"
+            export = Path(temp) / "reader.json"
+            script = Path(__file__).with_name("ocr_transaction_trial.py")
+            output.write_bytes(b"".join(f"page {p}\n".encode() for p in range(11, 41)))
+            scope = dict(run="r", item="i", source_digest="b" * 64)
+            reads = [dict(scope, call=str(p), page=p) for p in range(11, 41)]
+            verdicts = [dict(page=p, verified=True) for p in range(11, 41)]
+            review = dict(
+                scope,
+                sha256=sha256(output.read_bytes()).hexdigest(),
+                pages=verdicts,
+                reread_loop=False,
+            )
+            trial = dict(
+                scope,
+                sha="a" * 40,
+                model="gpt-6-luna",
+                outcome="completed",
+                receipt="journal:1",
+                review=review,
+                reads=reads,
+            )
+
+            def check(code, **changes):
+                export.write_text(json.dumps(trial | changes))
+                result = subprocess.run(
+                    [sys.executable, script, export, "--reader", output],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    result.returncode, code, result.stderr or result.stdout
+                )
+                return json.loads(result.stdout)
+
+            self.assertEqual(check(0, reads=reads + [reads[0]])["rereads"], 0)
+            self.assertEqual(
+                check(0, reads=reads + [dict(reads[0], call="again")])["rereads"], 1
+            )
+            # The original reader read 30 pages but left 26 unverified.
+            partial = [dict(v, verified=i >= 26) for i, v in enumerate(verdicts)]
+            self.assertEqual(
+                check(1, review=dict(review, pages=partial))["verified_pages"], 4
+            )
+            self.assertEqual(
+                check(1, reads=reads[:2])["unread_pages"], list(range(13, 41))
+            )
+            check(1, review=dict(review, reread_loop=True))
+            check(1, reads=reads + [dict(reads[0], run="other")])
+            check(1, reads=reads + [dict(reads[0], page=12)])
+            check(1, review=dict(review, pages=verdicts[:-1] + [verdicts[0]]))
+            check(2, review=dict(review, reread_loop=None))
+            check(2, outcome="running", receipt=None, reads=reads[:2])
+            output.write_text("a different publication")
+            check(1)
+
+
 if __name__ == "__main__":
     unittest.main()

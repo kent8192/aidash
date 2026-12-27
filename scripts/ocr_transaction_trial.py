@@ -38,6 +38,19 @@ mapping and validator results must come from authorized observations. File
 hashes alone cannot establish transcription accuracy or Skill quality.
 Provider metrics have independent verdicts.
 
+With --reader FILE, check one gpt-6-luna Item assigned pages 11–40
+(#1512, #1496). FILE is its exported transcription. Supply:
+
+* sha, model, item, run, source_digest (PDF SHA-256), outcome (lower case),
+  receipt (Journal settlement ID) and reads (all successful page_image
+  calls with item, run, source_digest, call ID in call and physical page in
+  page). Replaying pixels during inference does not count as a new call.
+* review: item, run, source_digest, sha256 of FILE, pages (one page and
+  boolean verified per physical page) and boolean reread_loop. An independent
+  reviewer compares each transcription with the source and checks the Run
+  history for a loop. A legitimate second read alone is not a loop. Use null
+  for absent review or unresolved verdicts.
+
 Exit codes are 0 for pass, 1 for failure and 2 for inconclusive or bad input.
 """
 
@@ -432,16 +445,100 @@ def group_usage(records, field):
     return {key: provider_stats(rows) for key, rows in groups.items()}
 
 
+def reader_trial(trial, output):
+    """Score the specific 11–40 reader case independently of throughput."""
+    if not re.fullmatch(r"[0-9a-f]{40}", trial["sha"]) or not re.fullmatch(
+        r"[0-9a-f]{64}", trial["source_digest"]
+    ):
+        raise ValueError("expected a full commit SHA and source SHA-256")
+    if trial["model"] != "gpt-6-luna":
+        raise ValueError("this trial requires gpt-6-luna")
+    scope = ("item", "run", "source_digest")
+    if not all(isinstance(trial[k], str) and trial[k].strip() for k in scope):
+        raise ValueError("missing reader identity")
+    expected = set(range(11, 41))
+    failures, holds = [], []
+    if trial["outcome"] in ("failed", "cancelled"):
+        failures.append("reader stopped without completing the item")
+    elif trial["outcome"] != "completed":
+        holds.append("reader has no final outcome")
+    receipt = trial.get("receipt")
+    if not isinstance(receipt, str) or not receipt.strip():
+        holds.append("no Journal settlement receipt")
+
+    calls = {}
+    for row in trial["reads"]:
+        call, page = row["call"], row["page"]
+        if not isinstance(call, str) or not call.strip() or not nonnegative(page):
+            raise ValueError("expected page_image call identity and physical page")
+        if any(row[k] != trial[k] for k in scope) or page not in expected:
+            failures.append("read outside the assigned item")
+        elif calls.setdefault(call, page) != page:
+            failures.append("conflicting page_image receipt")
+    unread = expected.difference(calls.values())
+    if unread and trial["outcome"] == "completed":
+        failures.append("completed item left pages unread")
+
+    verified, reviewed = set(), set()
+    review = trial.get("review")
+    if review is None:
+        holds.append("no independent review")
+    elif any(review[k] != trial[k] for k in scope):
+        failures.append("review belongs to another reader or source")
+    else:
+        with output.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if not output.stat().st_size or digest != review["sha256"]:
+            failures.append("transcription differs from the reviewed file")
+        else:
+            for row in review["pages"]:
+                page = row["page"]
+                if not nonnegative(page) or page not in expected or page in reviewed:
+                    failures.append("duplicate or out-of-range page review")
+                    continue
+                reviewed.add(page)
+                if row["verified"] is True:
+                    verified.add(page)
+                elif row["verified"] is False:
+                    failures.append(f"page {page} unverified")
+            if verified != expected:
+                holds.append("incomplete page verification")
+        if review.get("reread_loop") is True:
+            failures.append("reader entered a re-read loop")
+        elif review.get("reread_loop") is not False:
+            holds.append("re-read loop assessment missing")
+    return {
+        "sha": trial["sha"],
+        "run": trial["run"],
+        "item": trial["item"],
+        "verified_pages": len(verified),
+        "unread_pages": sorted(unread),
+        "rereads": len(calls) - len(set(calls.values())),
+        "violations": failures,
+        "interruptions": holds,
+        "status": "fail" if failures else "inconclusive" if holds else "pass",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--reader", type=Path, help="check a reviewed 30-page Luna transcription"
+    )
+    mode.add_argument(
         "--drive", type=Path, help="verify a 37-book campaign against a Drive export"
     )
     args = parser.parse_args()
     try:
         trial = json.loads(args.export.read_text(encoding="utf-8"))
-        result = campaign(trial, args.drive) if args.drive else summarize(trial)
+        if args.reader:
+            result = reader_trial(trial, args.reader)
+        elif args.drive:
+            result = campaign(trial, args.drive)
+        else:
+            result = summarize(trial)
     except (
         ValueError,
         KeyError,
