@@ -505,9 +505,12 @@ submission succeeds. A stream request with `Last-Event-ID: -1` starts from the
 current high-water mark; the dashboard refreshes state after the connection is
 established and then resumes from acknowledged event IDs on reconnect.
 
-Optional thread snapshots are reduced to the selected model's available
-context budget before history compaction, with a `snapshot_truncated` marker.
-The durable thread remains intact and tools can retrieve omitted details.
+Before history compaction, the harness can shorten a Task description in
+the Native request and set `snapshot_truncated`. The stored Task stays
+intact. The snapshot shares at most `context_window / 4` bytes across
+identity and Task fields, with less space when fixed content is large.
+See [how much of a Task description reaches the Agent](features/context-projection.md#how-much-of-a-task-description-reaches-the-agent)
+for the calculation and when `thread_read` can retrieve omitted text.
 Automatic semantic retrieval skips budgets too small to contain provenance.
 
 Agent registration uses the registered window to size optional context.
