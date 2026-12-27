@@ -849,7 +849,6 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	.await
 	.unwrap();
 	assert_eq!(archives.len(), 2, "{archives:?}");
-	let client = p.app.client();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 	for (archive, bytes) in archives
 		.iter()
@@ -859,35 +858,46 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			archive["destination"],
 			format!("private/alice/tasks/{}/exchanges", root.task_id)
 		);
-		let changes: Vec<aidash_application::drive::Change> =
-			serde_json::from_value(archive["changes"].clone()).unwrap();
-		let [change] = changes.as_slice() else {
-			panic!("Expected one archived file: {archive}");
-		};
-		let digest = aidash_server::capabilities::objects::digest(bytes);
-		assert_eq!(change.digest(), Some(digest.as_str()), "{archive}");
-		let path = change.path();
-		let download = format!("/api/nodes/{}/drive/file?path={path}", address.node);
-		loop {
-			let response = client
-				.request(http::Method::GET, &download)
-				.header(http::header::AUTHORIZATION, format!("Bearer {}", p.token))
-				.send()
-				.await
-				.unwrap();
-			if response.status_code() == 200 {
-				assert_eq!(response.body().as_ref(), bytes);
-				break;
-			}
-			assert_eq!(response.status_code(), 404, "{}", response.text());
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"Drive file {path} was never published."
-			);
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
+		assert_archived_file(&p, &address.node, archive, bytes, deadline).await;
 	}
 	p.close().await;
+}
+
+async fn assert_archived_file(
+	p: &Pod,
+	node: &aidash_domain::nodes::NodeName,
+	archive: &Value,
+	bytes: &[u8],
+	deadline: tokio::time::Instant,
+) {
+	let changes: Vec<aidash_application::drive::Change> =
+		serde_json::from_value(archive["changes"].clone()).unwrap();
+	let [change] = changes.as_slice() else {
+		panic!("Expected one archived file: {archive}");
+	};
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	assert_eq!(change.digest(), Some(digest.as_str()), "{archive}");
+	let path = change.path();
+	let download = format!("/api/nodes/{node}/drive/file?path={path}");
+	let client = p.app.client();
+	loop {
+		let response = client
+			.request(http::Method::GET, &download)
+			.header(http::header::AUTHORIZATION, format!("Bearer {}", p.token))
+			.send()
+			.await
+			.unwrap();
+		if response.status_code() == 200 {
+			assert_eq!(response.body().as_ref(), bytes);
+			break;
+		}
+		assert_eq!(response.status_code(), 404, "{}", response.text());
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"Drive file {path} was never published."
+		);
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
 }
 
 /// #1344 end to end (ADR 0253 Section 6): the Conductor checks a member's file
@@ -1048,6 +1058,25 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 	)]);
 	let copy = participant_tool_result(&p, &harness, conductor, "thread_read", 0).await;
 	assert!(copy.to_string().contains("report.txt"), "{copy}");
+	// Stopping the capability worker also stopped Drive publication. The
+	// Conductor can finish with its Thread Attachment alone (ADR 0191).
+	let archive = {
+		use aidash_server::apps::drives::models::DriveJobsRow;
+		use reinhardt::db::orm::Model;
+
+		let mut tx = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let jobs = DriveJobsRow::objects()
+			.filter(DriveJobsRow::field_task_id().eq(writer))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let [job] = jobs.as_slice() else {
+			panic!("Expected one exchange job, found {}", jobs.len());
+		};
+		assert_eq!(job.state, "pending");
+		json!(job.plan)
+	};
 	p.runner.script([
 		json!({"role":"assistant","content":"The report is ready."}),
 		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report was returned."}"#}),
@@ -1060,6 +1089,19 @@ async fn a_conductor_completes_from_the_published_file_when_its_last_search_meet
 		ended.causes
 	);
 	assert_eq!(p.runner.calls("/v2/files/search"), 1);
+	assert_eq!(archive["exchange"]["root"], json!(ended.task_id));
+
+	// Completion must leave the queued copy available to the next worker.
+	let capabilities = CapabilityWorker::start(&p);
+	assert_archived_file(
+		&p,
+		&address.node,
+		&archive,
+		b"settled numbers",
+		tokio::time::Instant::now() + Duration::from_secs(90),
+	)
+	.await;
+	capabilities.stop().await;
 	p.close().await;
 }
 
