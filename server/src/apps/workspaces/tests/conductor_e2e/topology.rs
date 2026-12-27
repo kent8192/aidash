@@ -2292,7 +2292,7 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 				continue;
 			}
 			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
-			if task.title == name {
+			if task.title == name || task.description.contains(&seat_marker(name)) {
 				return Some((run, task));
 			}
 		}
@@ -2301,9 +2301,13 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let (reader, task) = loop {
 		if let Some((run, task)) = member("reader").await
-			&& run.phase() == RunPhase::Waiting
-			&& root_tool_result(&run, "work_return")
-				.is_some_and(|receipt| receipt["team_wait"] == true)
+			// The tool result enters history only after the wait resumes.
+			&& run.recovery.team_wait
+			&& let aidash_domain::RunState::Waiting(wait) = &run.state
+			&& let aidash_domain::WaitingState::TaskWait {
+				resume: aidash_domain::ResumeState::ToolCall(tool), ..
+			} = wait.as_ref()
+			&& tool.response.tool_calls.get(tool.cursor).is_some_and(|call| call.name == "work_return")
 		{
 			break (run, task);
 		}
@@ -2355,11 +2359,51 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	let request_id = intervention.unwrap_or_else(|| panic!(
 		"the declined automatic completion must surface intervention instead of leaving the returned member parked: {current}"
 	));
-	let lead = store.run(&TEST_FIXTURE, lead.id).await.unwrap();
-	assert!(
-		root_tool_result(&lead, "work_return").is_some(),
-		"lead did not return the team result"
+	// Reload with a new worker. The Lead must finish through its own turn
+	// without a repeated settlement consuming the Reader's intervention.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	loop {
+		let current_lead = store.run(&TEST_FIXTURE, lead.id).await.unwrap();
+		if current_lead.phase().is_terminal() {
+			assert_eq!(
+				current_lead.phase(),
+				RunPhase::Completed,
+				"{:?}",
+				current_lead.causes
+			);
+			assert!(root_tool_result(&current_lead, "work_return").is_some());
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"lead did not finish"
+		);
+		tick(&worker).await;
+	}
+	assert_eq!(
+		store
+			.task(&TEST_FIXTURE, lead.task_id)
+			.await
+			.unwrap()
+			.status,
+		aidash_domain::TaskStatus::Completed
 	);
+	let (status, page) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests?run={}", reader.id),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	let questions = page["items"].as_array().unwrap();
+	assert_eq!(questions.len(), 1, "{page}");
+	assert_eq!(questions[0]["id"], json!(request_id));
+	let prompt = questions[0]["prompt"].as_str().unwrap();
+	assert!(prompt.contains("subtasks"));
+	assert!(!prompt.contains("private-child-canary") && !prompt.contains(&child_id.to_string()));
 	assert_eq!(
 		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
 		aidash_domain::TaskStatus::Open,
@@ -2373,6 +2417,14 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
+	assert_eq!(
+		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
+		aidash_domain::TaskStatus::Abandoned
+	);
+	let held = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+	assert!(
+		matches!(&held.state, aidash_domain::RunState::Waiting(w) if w.request_id() == Some(request_id))
+	);
 	let (status, result) = common::post(
 		&scenario.app,
 		&scenario.token,
