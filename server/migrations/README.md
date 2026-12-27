@@ -15,8 +15,9 @@ those retired exposure budget keys.
 For rewritten native Agents, the nullable `registry.pre_0138_metadata` column
 retains the original definition under the same Tenant scope. Marketplace
 resolution requires both the frozen digest of that definition and the exact
-migration result in the live catalog. Rollback restores the native definition
-before dropping the column. Installed Agents already have immutable revisions.
+migration result in the live catalog. Rollback holds the Registry write lock
+and refuses to overwrite a definition changed since migration. It restores
+unchanged native definitions before dropping the column and rewrite functions. Installed Agents already have immutable revisions.
 It intentionally leaves `aidash_descriptor_is_valid` permissive for existing
 historical `aidash.capability_unload@1.0.0` tool rows so Cell moves, shared
 refreshes, and backup restores copy them without CHECK violations, while API

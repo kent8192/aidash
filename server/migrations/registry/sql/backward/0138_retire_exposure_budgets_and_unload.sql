@@ -5,6 +5,7 @@ DO $$
 DECLARE original text; restored text;
 BEGIN
  SET LOCAL aidash.scope = 'deployment';
+ LOCK TABLE public.registry IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS (
   SELECT 1 FROM public.registry
   WHERE kind = 'agent'
@@ -208,6 +209,16 @@ BEGIN
   END IF;
  END IF;
 
+ IF EXISTS (
+  SELECT 1 FROM public.registry
+  WHERE pre_0138_metadata IS NOT NULL
+   AND metadata IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(pre_0138_metadata, false)
+ ) THEN
+  RAISE EXCEPTION 'registry 0138 cannot be reversed: native Agent changed since migration'
+   USING ERRCODE = '55000',
+         HINT = 'Reconcile the changed native definition before reversing.';
+ END IF;
+
  original := pg_get_functiondef('public.aidash_agent_before_exposure_retire_0138(jsonb)'::regprocedure);
  restored := replace(original, 'FUNCTION public.aidash_agent_before_exposure_retire_0138(', 'FUNCTION public.aidash_agent_bindings_is_valid(');
  IF restored = original THEN RAISE EXCEPTION 'Agent contract backup header missing'; END IF;
@@ -218,3 +229,5 @@ BEGIN
  UPDATE public.registry SET metadata = pre_0138_metadata
  WHERE pre_0138_metadata IS NOT NULL;
 END $$;
+DROP FUNCTION public.aidash_retire_exposure_budgets_0138(jsonb, boolean);
+DROP FUNCTION public.aidash_retire_exposure_config_0138(jsonb, boolean);

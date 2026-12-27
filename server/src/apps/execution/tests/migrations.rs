@@ -9349,8 +9349,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		"{refused_run}"
 	);
 
-	// Deleting the post-0138 Run leaves zero post-0138 admissions, so rollback and
-	// re-apply roundtrip cleanly.
+	// Clear the last post-upgrade admission before testing native row drift.
 	let mut delete_tx = aidash_server::database::native::Pool::from(pool.clone())
 		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
@@ -9369,6 +9368,36 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 	assert_eq!(deleted, 1);
 	delete_tx.commit().await.unwrap();
 
+	// Replacing an existing native definition must never let rollback
+	// overwrite its new instructions with the archived version.
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{config,instructions}', to_jsonb('Changed'::text)) WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let changed = executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap_err();
+	assert!(
+		changed
+			.to_string()
+			.contains("native Agent changed since migration"),
+		"{changed}"
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let preserved: String = sqlx::query_scalar(
+		"SELECT metadata #>> '{config,instructions}' FROM public.registry WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	).fetch_one(&mut *tx).await.unwrap();
+	assert_eq!(preserved, "Changed");
+	sqlx::query(
+		"UPDATE public.registry SET metadata = jsonb_set(metadata, '{config,instructions}', pre_0138_metadata #> '{config,instructions}') WHERE tenant = 'acme' AND id = 'legacy-agent' AND version = '1.0.0'",
+	).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
 	executor
 		.rollback_migrations(std::slice::from_ref(&migration))
 		.await

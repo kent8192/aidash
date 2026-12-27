@@ -4,7 +4,8 @@
 -- operations.
 SET LOCAL aidash.scope = 'deployment';
 
-CREATE FUNCTION pg_temp.aidash_retire_exposure_config_0138(config jsonb, repin_v1 boolean) RETURNS jsonb
+-- Retain the exact rewrite until rollback so it can check for intervening edits.
+CREATE FUNCTION public.aidash_retire_exposure_config_0138(config jsonb, repin_v1 boolean) RETURNS jsonb
 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
 BEGIN
  IF jsonb_typeof(config) IS DISTINCT FROM 'object' THEN RETURN config; END IF;
@@ -39,7 +40,7 @@ BEGIN
  RETURN config;
 END $$;
 
-CREATE FUNCTION pg_temp.aidash_retire_exposure_budgets_0138(entry jsonb, repin_v1 boolean) RETURNS jsonb
+CREATE FUNCTION public.aidash_retire_exposure_budgets_0138(entry jsonb, repin_v1 boolean) RETURNS jsonb
 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
 DECLARE config jsonb; rewritten jsonb;
 BEGIN
@@ -47,7 +48,7 @@ BEGIN
   OR jsonb_typeof(entry->'config') IS DISTINCT FROM 'object' THEN
   RETURN entry;
  END IF;
- config := pg_temp.aidash_retire_exposure_config_0138(entry->'config', repin_v1);
+ config := public.aidash_retire_exposure_config_0138(entry->'config', repin_v1);
  rewritten := jsonb_set(entry, '{config}', config);
  IF rewritten IS DISTINCT FROM entry
   OR jsonb_path_exists(
@@ -66,18 +67,18 @@ ALTER TABLE public.registry DISABLE TRIGGER marketplace_registry_fence;
 -- their immutable Marketplace revision.
 UPDATE public.registry SET
  pre_0138_metadata = CASE WHEN metadata->>'installation' IS NULL THEN metadata END,
- metadata = pg_temp.aidash_retire_exposure_budgets_0138(metadata, false)
+ metadata = public.aidash_retire_exposure_budgets_0138(metadata, false)
 WHERE kind = 'agent' AND jsonb_typeof(metadata->'config') = 'object'
- AND metadata IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(metadata, false);
+ AND metadata IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(metadata, false);
 ALTER TABLE public.registry ENABLE TRIGGER marketplace_registry_fence;
-UPDATE public.registry_requests SET request = pg_temp.aidash_retire_exposure_budgets_0138(request, false)
+UPDATE public.registry_requests SET request = public.aidash_retire_exposure_budgets_0138(request, false)
 WHERE request->>'kind' = 'agent' AND jsonb_typeof(request->'config') = 'object'
- AND request IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(request, false);
+ AND request IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(request, false);
 -- Workbench drafts are mutable future registration inputs, not immutable Run snapshots,
 -- so re-pin explicit 1.0.0 exposure tool bindings to 1.1.0 just like generation templates.
-UPDATE public.agent_drafts SET entry = pg_temp.aidash_retire_exposure_budgets_0138(entry, true)
+UPDATE public.agent_drafts SET entry = public.aidash_retire_exposure_budgets_0138(entry, true)
 WHERE jsonb_typeof(entry->'config') = 'object'
- AND entry IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(entry, true);
+ AND entry IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(entry, true);
 
 -- Generation policies, their immutable revision history, and queued generation
 -- requests store complete Agent Entries (including optional binding_normalization)
@@ -90,33 +91,30 @@ BEGIN
   SET spec = jsonb_set(
    spec,
    '{template}',
-   pg_temp.aidash_retire_exposure_budgets_0138(spec->'template', true)
+   public.aidash_retire_exposure_budgets_0138(spec->'template', true)
   )
   WHERE jsonb_typeof(spec->'template') = 'object'
    AND jsonb_typeof(spec#>'{template,config}') = 'object'
-   AND (spec->'template') IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(spec->'template', true);
+   AND (spec->'template') IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(spec->'template', true);
  END IF;
  IF to_regclass('public.generation_policy_history') IS NOT NULL THEN
   UPDATE public.generation_policy_history
   SET spec = jsonb_set(
    spec,
    '{template}',
-   pg_temp.aidash_retire_exposure_budgets_0138(spec->'template', true)
+   public.aidash_retire_exposure_budgets_0138(spec->'template', true)
   )
   WHERE jsonb_typeof(spec->'template') = 'object'
    AND jsonb_typeof(spec#>'{template,config}') = 'object'
-   AND (spec->'template') IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(spec->'template', true);
+   AND (spec->'template') IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(spec->'template', true);
  END IF;
  IF to_regclass('public.generation_requests') IS NOT NULL THEN
   UPDATE public.generation_requests
-  SET definition = pg_temp.aidash_retire_exposure_budgets_0138(definition, true)
+  SET definition = public.aidash_retire_exposure_budgets_0138(definition, true)
   WHERE definition->>'kind' = 'agent' AND jsonb_typeof(definition->'config') = 'object'
-   AND definition IS DISTINCT FROM pg_temp.aidash_retire_exposure_budgets_0138(definition, true);
+   AND definition IS DISTINCT FROM public.aidash_retire_exposure_budgets_0138(definition, true);
  END IF;
 END $$;
-
-DROP FUNCTION pg_temp.aidash_retire_exposure_budgets_0138(jsonb, boolean);
-DROP FUNCTION pg_temp.aidash_retire_exposure_config_0138(jsonb, boolean);
 
 DO $$
 DECLARE original text; copied text;
