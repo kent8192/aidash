@@ -339,6 +339,8 @@ impl Pair {
 /// Every scoped worker step performs peer calls, so served work distinguishes
 /// a slowly progressing Run from a stalled one independently of host speed.
 struct PeerActivity {
+	/// Hold a completed activation response before the Home can record it.
+	activation_reply: std::sync::OnceLock<(Notify, Notify)>,
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
@@ -350,6 +352,7 @@ struct PeerActivity {
 impl PeerActivity {
 	fn new() -> Self {
 		Self {
+			activation_reply: std::sync::OnceLock::new(),
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
@@ -390,7 +393,18 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
 		}
+		let activation = request
+			.uri
+			.path()
+			.starts_with("/federation/v0.1/scoped/execution/admissions/")
+			&& request.uri.path().ends_with("/activate");
 		let response = next.handle(request).await;
+		if activation && let Some((entered, release)) = self.0.activation_reply.get() {
+			entered.notify_one();
+			tokio::time::timeout(std::time::Duration::from_secs(15), release.notified())
+				.await
+				.expect("release the activation response");
+		}
 		if federation {
 			if let Ok(reply) = &response {
 				self.0.observe(&reply.body);

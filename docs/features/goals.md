@@ -5,9 +5,11 @@ when requesting work in a Thread, when defining a Duty that starts Tasks, or
 when creating a child Task. An Agent can update a Goal it wrote by calling
 `task_delegate` with just the child Task's `task_id` and the new `goal`.
 
-Set the Goal before preparing a Remote Grant. An edit before activation
-invalidates the old grant. While the receiver's Run has a live grant, changing
-or clearing the Goal would invalidate the Task revision the receiver holds.
+Set the Goal before preparing a Remote Grant. Preparation and admission
+alone allow an edit, which invalidates the old grant. The Home pins the Goal
+when it commits the execution binding before sending activation. A missing
+reply can hide a queued Run. If activation fails and the binding is still
+live, revoke the grant before changing or clearing the Goal.
 `PATCH /api/tasks/{id}/goal` returns 409 for such a change, and
 `task_delegate` reports `remote_goal_pinned` to the parent Agent. Older workers receive
 a definite generic `target_refused` tool result. Upgraded workers recognize

@@ -42,6 +42,49 @@ async fn editing_before_activation_invalidates_the_old_admission(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn an_unclaimed_run_pins_the_goal_before_and_after_a_lost_activation_reply(
+	#[future(awt)]
+	#[with(false, false, false, false, false, false, false, false)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let original = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let (entered, release) = p
+		.peers
+		.activation_reply
+		.get_or_init(|| (Notify::new(), Notify::new()));
+	*p.drop_reply.lock().await = Some("execution.activate".into());
+	let path = p.activation();
+	let (activation, during) =
+		tokio::join!(request(&p.aa, &p.token, "POST", &path, json!({})), async {
+			tokio::time::timeout(std::time::Duration::from_secs(60), entered.notified())
+				.await
+				.expect("receiver reached the activation response");
+			assert_eq!(p.run().await.id, p.admission);
+			let queued = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+			assert_eq!(queued.status, aidash_domain::TaskStatus::Open);
+			assert!(queued.owner.is_none());
+			let result = patch(&p, original.revision, Some("Replace the report")).await;
+			release.notify_one();
+			result
+		});
+	assert_eq!(during.0, 409, "{during:?}");
+	assert!(
+		p.drop_reply.lock().await.is_none(),
+		"the receiver committed activation"
+	);
+	assert!(activation.0 >= 400, "{activation:?}");
+	let (status, body) = patch(&p, original.revision, Some("Replace the report")).await;
+	assert_eq!(status, 409, "{body}");
+	let unchanged = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	assert_eq!(unchanged.revision, original.revision);
+	assert_eq!(unchanged.goal, original.goal);
+	assert_eq!(running(&p).await.id, p.task);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn adding_a_goal_cannot_strand_a_queued_or_running_receiver(
 	#[future(awt)] scoped_pair: Pair,
 ) {

@@ -310,8 +310,8 @@ pub(crate) async fn change_under(
 		&Query::select()
 			.column(Alias::new("tenant"))
 			.expr_as(
-				crate::apps::identity::repositories::remote_grants::task_has_live_receiver(),
-				Alias::new("remote_active"),
+				crate::apps::identity::repositories::remote_grants::task_goal_pinned_by_remote_execution(),
+				Alias::new("remote_goal_pinned"),
 			)
 			.from(Alias::new("tasks"))
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
@@ -343,7 +343,7 @@ pub(crate) async fn change_under(
 		}
 	} else if task.status.is_terminal() {
 		return Err(Error::Conflict("Task is terminal".into()));
-	} else if input.goal != task.goal && scope.try_get::<bool>("remote_active")? {
+	} else if input.goal != task.goal && scope.try_get::<bool>("remote_goal_pinned")? {
 		// Only the authorized resume above can carry a new Goal into an existing
 		// remote execution. Advancing this Task alone would strand its receiver.
 		return Err(Error::ToolRefused(
