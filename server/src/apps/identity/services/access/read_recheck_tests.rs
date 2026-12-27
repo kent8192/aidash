@@ -1151,6 +1151,67 @@ async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 	(operation, preview)
 }
 
+#[rstest]
+#[tokio::test]
+async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::capabilities::models::CoreLivePreviews;
+	use aidash_application::ports::capabilities::read_recheck::{ReadRecheckRepository, Target};
+	use reinhardt::db::orm::Model;
+
+	let fixture = fixture(database.await, 1).await;
+	let stale_run = finished_run(&fixture).await;
+	let starting_run = finished_run(&fixture).await;
+	let [stale, running] = [Uuid::new_v4(), Uuid::new_v4()];
+	let now = chrono::Utc::now();
+	let mut tx = fixture._database.begin_fixture().await;
+	for (id, run, state, reason) in [
+		(stale, stale_run, "stale", None),
+		(Uuid::new_v4(), fixture.run, "stopped", Some("replaced")),
+		(running, fixture.run, "running", None),
+		(Uuid::new_v4(), starting_run, "starting", None),
+	] {
+		let row = CoreLivePreviews::build()
+			.id(id)
+			.tenant("acme".to_owned())
+			.run(run)
+			.port(3000)
+			.state(state.to_owned())
+			.stop_reason(reason.map(str::to_owned))
+			.idle_seconds(900)
+			.absolute_seconds(7200)
+			.started_at(now)
+			.last_request_at(now)
+			.expires_at(now + chrono::Duration::hours(2))
+			.pod_host(None)
+			.termination_confirmed(reason.is_some())
+			.unconfirmed_since(None)
+			.updated_at(now)
+			.finish();
+		CoreLivePreviews::objects()
+			.insert_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let (targets, statements) = recorded(repository.targets()).await;
+	assert_eq!(
+		targets.unwrap(),
+		[Target::LivePreview(running), Target::LivePreview(stale)]
+	);
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|s| s.contains("core_live_previews"))
+			.count(),
+		1
+	);
+}
+
 async fn operation_state(fixture: &Fixture, id: Uuid) -> (String, Value) {
 	sqlx::query_as("SELECT state, result FROM core_operations WHERE id=$1")
 		.bind(id)
