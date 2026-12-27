@@ -183,15 +183,8 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
 	assert_eq!(result["version"], "1.0.0");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let entry = aidash_server::database::test_root(async |outside| {
-		scenario
-			.runtime
-			.registry
-			.get(outside, &tenant, id, "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let entry =
+		crate::common::registry_entry(&scenario.runtime.registry, &tenant, id, "1.0.0").await;
 	assert_eq!(entry.name["en"], "First draft name");
 	assert_eq!(entry.kind, "playbook");
 	let tasks = entry.config["tasks"].as_array().unwrap();
