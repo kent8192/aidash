@@ -2502,23 +2502,25 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 
 	// Lease expires; actor B commits a strictly newer DB claim (revision = rev_b > rev_a).
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	crate::database::lock_order::execute_update_for_mode(
+	let expired = crate::database::lock_order::execute_update_for_mode(
 		&mut *tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockResource::RunLeases,
 		vec![crate::database::lock_order::LockKey::Uuid(run_a.id)],
 		crate::database::lock_order::LockMode::NoKeyUpdate,
 		true,
 		|update| {
 			update
 				.value_expr(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::cust("CURRENT_TIMESTAMP - interval '5 seconds'"),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(run_a.id)));
+				.and_where(Expr::col("run_id").eq(Expr::value(run_a.id)))
+				.and_where(Expr::col("owner").eq(Expr::value(token_a)));
 		},
 	)
 	.await
 	.unwrap();
+	assert_eq!(expired, 1, "only actor A's lease must expire");
 	tx.commit().await.unwrap();
 	let token_b = Uuid::new_v4();
 	let run_b = store.lease_run(token_b, 30).await.unwrap().unwrap();
