@@ -90,7 +90,7 @@ impl Run {
 	}
 
 	/// Read committed control outside the worker's retained authority transaction.
-	pub(crate) async fn committed_control<E: OrmExecutor>(
+	pub(crate) async fn committed_control<E: TransactionExecutor>(
 		db: &mut E,
 		id: Uuid,
 	) -> Result<aidash_domain::RunControl> {
