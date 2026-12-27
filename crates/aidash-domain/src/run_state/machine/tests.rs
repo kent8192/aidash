@@ -215,9 +215,7 @@ impl StateMachineTest for SystemUnderTest {
 				})
 			}
 			Transition::FinishDeliveryFailed => RunEvent::FinishFailureDelivery {
-				delivered_status: Some(crate::TaskStatus::Failed),
-				retry_at: None,
-				error: None,
+				delivered_status: crate::TaskStatus::Failed,
 			},
 		};
 

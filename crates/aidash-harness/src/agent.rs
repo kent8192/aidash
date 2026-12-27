@@ -2286,6 +2286,21 @@ impl<'a> Executor<'a> {
 		if let RunState::Waiting(wait) = &run.state
 			&& let WaitingState::FailureDelivery { target, .. } = wait.as_ref()
 		{
+			if let Some(budget) = &run.recovery.failure_delivery_budget {
+				let attempt = aidash_domain::settlement::AttemptId::for_run(
+					run.id,
+					run.context.completion_attempt,
+				);
+				if budget.stopped
+					|| chrono::Utc::now() >= budget.deadline
+					|| budget.unit
+						!= (aidash_domain::run_state::host_retry::Unit::FailureDelivery { attempt })
+				{
+					return Err(Error::Conflict(
+						"Failure delivery needs an operator decision".into(),
+					));
+				}
+			}
 			let target = *target;
 			self.environment
 				.transition_terminal_run_messages(run, target.task_status())
@@ -6652,12 +6667,12 @@ fn clear_completion_draft(context: &mut Context) {
 /// feedback count across turns.
 fn discard_completion(context: &mut Context) {
 	clear_completion_draft(context);
-	if context
-		.goal_judging
-		.last
-		.as_deref()
-		.is_some_and(|record| record.judgment.verdict != aidash_domain::goal::Verdict::NotYet)
-	{
+	if context.goal_judging.last.as_deref().is_some_and(|record| {
+		matches!(
+			record.judgment.verdict,
+			aidash_domain::goal::Verdict::Met | aidash_domain::goal::Verdict::Impossible
+		)
+	}) {
 		context.goal_judging.last = None;
 	}
 }

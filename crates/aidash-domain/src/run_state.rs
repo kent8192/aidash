@@ -22,6 +22,7 @@ pub use contracts::{
 	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
 	failure_delivery_immediate,
 };
+pub mod host_retry;
 pub mod machine;
 pub use machine::{
 	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
@@ -772,6 +773,9 @@ pub struct ContextRetryIntervention {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub failure_delivery_budget: Option<host_retry::Budget>,
 	/// The main attempt and input watermark durably admitted before provider I/O.
 	/// The response save consumes this marker together with acceptance.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

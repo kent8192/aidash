@@ -3,7 +3,8 @@ pub const ID: &str = "aidash.conductor";
 /// The calls that leave a call record in the transaction of their change, so that a
 /// stopped worker reads there whether anything was committed (ADR 0258).
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
-pub const VERSION: &str = "0.1.17";
+pub const VERSION: &str = "0.1.18";
+pub const REQUESTS_VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.
 pub const DECISIONS_VERSION: &str = "0.1.16";
@@ -48,8 +49,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 18] = [
+pub const SUPPORTED_VERSIONS: [&str; 19] = [
 	VERSION,
+	REQUESTS_VERSION,
 	DECISIONS_VERSION,
 	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
@@ -80,6 +82,7 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -97,6 +100,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -126,7 +130,7 @@ pub const LOST_CALL_HUMAN_REQUEST: &str = "1.2.0";
 /// `conductor_ask` and a request blocks its waits until it is decided. A Card
 /// whose Conductor binding predates it keeps the earlier contract.
 pub fn supports_conductor_requests(version: &str) -> bool {
-	version == VERSION
+	matches!(version, VERSION | REQUESTS_VERSION)
 }
 
 /// The tools the current Conductor version binds. `playbook_search` and
@@ -210,7 +214,7 @@ pub fn resumes_breaker(version: &str) -> bool {
 
 /// Whether `version` decides about Deliverable Taints and Pilot Gates.
 pub fn decides_on_results(version: &str) -> bool {
-	matches!(version, VERSION | DECISIONS_VERSION)
+	matches!(version, VERSION | REQUESTS_VERSION | DECISIONS_VERSION)
 }
 
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
@@ -368,7 +372,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				}
 				&& (matches!(
 					version,
-					VERSION
+					VERSION | REQUESTS_VERSION
 						| DECISIONS_VERSION
 						| BREAKER_HOLD_VERSION
 						| MEDIA_EVIDENCE_VERSION
@@ -769,7 +773,7 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.17");
+		assert_eq!(VERSION, "0.1.18");
 		assert_eq!(DECISIONS_VERSION, "0.1.16");
 		assert_eq!(BREAKER_HOLD_VERSION, "0.1.15");
 		assert_eq!(MEDIA_EVIDENCE_VERSION, "0.1.14");
@@ -783,6 +787,7 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			REQUESTS_VERSION,
 			DECISIONS_VERSION,
 			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
@@ -800,6 +805,7 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			REQUESTS_VERSION,
 			DECISIONS_VERSION,
 			BREAKER_HOLD_VERSION,
 			MEDIA_EVIDENCE_VERSION,
@@ -821,7 +827,7 @@ mod tests {
 				matches!(
 					version,
 					VERSION
-						| DECISIONS_VERSION
+						| REQUESTS_VERSION | DECISIONS_VERSION
 						| BREAKER_HOLD_VERSION
 						| MEDIA_EVIDENCE_VERSION
 						| SETTLEMENT_VERSION
@@ -832,18 +838,24 @@ mod tests {
 			// Only the current Conductor answers Conductor Requests (ADR 0240).
 			assert_eq!(
 				permits(ID, version, "request_reply"),
-				version == VERSION,
+				matches!(version, VERSION | REQUESTS_VERSION),
 				"{version}"
 			);
-			assert_eq!(supports_conductor_requests(version), version == VERSION);
+			assert_eq!(
+				supports_conductor_requests(version),
+				matches!(version, VERSION | REQUESTS_VERSION)
+			);
 			assert_eq!(
 				permits(ID, version, BREAKER_RESUME),
-				matches!(version, VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION)
+				matches!(
+					version,
+					VERSION | REQUESTS_VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION
+				)
 			);
 			for op in DECISION_TOOLS {
 				assert_eq!(
 					permits(ID, version, op),
-					matches!(version, VERSION | DECISIONS_VERSION),
+					matches!(version, VERSION | REQUESTS_VERSION | DECISIONS_VERSION),
 					"{version}: {op}"
 				);
 				assert!(!permits("worker", version, op), "{op}");
@@ -852,6 +864,7 @@ mod tests {
 		assert!(!permits("worker", VERSION, "request_reply"));
 		for op in [
 			"queue_delivery_read",
+			"queue_delivery_ask",
 			"queue_delivery_decide",
 			"report_invalid_input",
 		] {

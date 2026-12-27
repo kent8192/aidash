@@ -2096,6 +2096,7 @@ pub const TOOLS: &[&str] = &[
 	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
+	"queue_delivery_ask",
 	"queue_delivery_decide",
 	"queue_wave_read",
 	"report_invalid_input",
@@ -2442,6 +2443,7 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 		),
 		("queue_enqueue", may_enqueue),
 		("queue_delivery_read", is_delivery_recipient),
+		("queue_delivery_ask", is_delivery_recipient),
 		("queue_delivery_decide", is_delivery_recipient),
 		("queue_wave_read", may_enqueue),
 	] {

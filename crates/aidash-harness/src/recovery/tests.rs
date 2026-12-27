@@ -601,15 +601,33 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 	.unwrap();
 	// Assert
 	assert!(!retry);
-	let run = repository.run.lock().unwrap();
-	let run = run.as_ref().unwrap();
-	assert!(
-		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, wake_at, last_delivery_error: Some(error) } if *wake_at == now + chrono::Duration::seconds(5) && error == "home unavailable"))
-	);
-	assert_eq!(
-		*repository.writes.lock().unwrap(),
-		[Write::Save("execution.failure_pending".into())]
-	);
+	{
+		let mut state = repository.run.lock().unwrap();
+		let run = state.as_mut().unwrap();
+		assert!(
+			matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed,last_delivery_error:Some(error),.. } if error=="home unavailable"))
+		);
+		assert!(
+			run.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.unwrap()
+				.stopped
+		);
+		run.revision += 42;
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Other("home unavailable".into()),
+		now + chrono::Duration::seconds(5),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		repository.writes.lock().unwrap().as_slice(),
+		[Write::Pause(_, _)]
+	));
 }
 /// The boundary an adapter named survives into the Run's cause, where its
 /// settlement reads it (ADR 0253).

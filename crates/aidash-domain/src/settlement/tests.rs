@@ -2024,6 +2024,8 @@ mod attempt_ends {
 			response_epoch: 1,
 			goal: "Ship the report".into(),
 			judgment: Judgment {
+				unmet_criterion: None,
+				correction: None,
 				verdict,
 				reason: "checked".into(),
 			},
@@ -2290,4 +2292,29 @@ mod attempt_ends {
 			Some(BoundaryFailure::Authority(ForbiddenReason::PolicyDenied))
 		);
 	}
+}
+
+#[test]
+fn inspecting_a_defect_does_not_exempt_reuse_or_taint_a_clean_replacement() {
+	let (mut graph, [source, clean, _]) = small_lineage();
+	let tainted = taint(&mut graph, source);
+	let new = produced(AttemptId::new(), 'd');
+	let amendment = new.id();
+	graph.record_produced(new).unwrap();
+	let link = super::CorrectiveLink {
+		original: source,
+		amendment,
+		defect: reason("March is missing"),
+	};
+	graph.record_corrective_link(link.clone()).unwrap();
+	graph
+		.record_derivation(amendment, BTreeSet::from([clean]))
+		.unwrap();
+	assert_eq!(graph.corrective_link(amendment), Some(&link));
+	assert!(graph.reaches(tainted, source));
+	assert!(!graph.reaches(tainted, amendment));
+	graph
+		.record_derivation(amendment, BTreeSet::from([source]))
+		.unwrap();
+	assert!(graph.reaches(tainted, amendment));
 }

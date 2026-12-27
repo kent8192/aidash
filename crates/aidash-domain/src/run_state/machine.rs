@@ -503,7 +503,6 @@ pub enum RetryKind {
 	Semantic,
 	Decider,
 	Node,
-	FailureDelivery,
 }
 
 impl RetryKind {
@@ -513,7 +512,6 @@ impl RetryKind {
 			Self::Semantic => RunEventKind::SemanticRetrying,
 			Self::Decider => RunEventKind::DeciderRetrying,
 			Self::Node => RunEventKind::NodeRetrying,
-			Self::FailureDelivery => RunEventKind::FailurePending,
 		}
 	}
 }
@@ -621,12 +619,9 @@ pub enum RunEvent {
 		failed: bool,
 		terminal_cause: Option<TerminalCause>,
 	},
-	/// Complete or retry Failure Delivery.
-	FinishFailureDelivery {
-		delivered_status: Option<crate::TaskStatus>,
-		retry_at: Option<DateTime<Utc>>,
-		error: Option<String>,
-	},
+	/// Only an authoritative Home outcome finishes the obligation. Recovery
+	/// schedules retries separately against the durable Attempt budget.
+	FinishFailureDelivery { delivered_status: crate::TaskStatus },
 	/// Restore a Run from `WaitingState::Outage` to its saved `ResumeState`.
 	OutageWake,
 	/// Suspend the Run in a Task Wait (`WaitingState::TaskWait`). The only way
@@ -712,11 +707,9 @@ pub fn next(mut slot: RunSlot, event: RunEvent, now: DateTime<Utc>) -> Result<Ru
 			failed,
 			terminal_cause,
 		} => apply_complete_settle(slot, request_id, failed, terminal_cause),
-		RunEvent::FinishFailureDelivery {
-			delivered_status,
-			retry_at,
-			error,
-		} => apply_finish_failure_delivery(slot, delivered_status, retry_at, error, now),
+		RunEvent::FinishFailureDelivery { delivered_status } => {
+			apply_finish_failure_delivery(slot, delivered_status)
+		}
 		RunEvent::OutageWake => {
 			ensure_non_terminal(&slot)?;
 			let RunState::Waiting(wait) = &slot.state else {
@@ -1134,10 +1127,12 @@ fn apply_observation(
 		} => {
 			let publishing = retry_kind == RetryKind::Generic
 				&& slot.state.tool().is_ok_and(|tool| tool.finalizing);
-			if slot.control == RunControl::Cancelled
-				&& retry_kind != RetryKind::FailureDelivery
-				&& !publishing
-			{
+			if slot.state.failure_delivery() {
+				return Err(Error::Conflict(
+					"Failure delivery requires its Attempt retry budget".into(),
+				));
+			}
+			if slot.control == RunControl::Cancelled && !publishing {
 				return Err(Error::Conflict(
 					"cancelled Run cannot schedule a step retry".into(),
 				));
@@ -1282,6 +1277,21 @@ fn apply_observation(
 			Ok(RunTransition { slot, effects })
 		}
 		StepObservation::FailureDeliveryRetried { wake_at, error } => {
+			if !slot
+				.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.is_some_and(|b| {
+					matches!(b.unit, super::host_retry::Unit::FailureDelivery { .. })
+						&& !b.stopped && b.attempts > 0
+						&& b.attempts <= b.ceiling
+						&& now < b.deadline
+						&& wake_at <= b.deadline
+				}) {
+				return Err(Error::Conflict(
+					"Failure delivery has no authorized retry".into(),
+				));
+			}
 			let RunState::Waiting(wait) = &mut slot.state else {
 				return Err(Error::Conflict("expected FailureDelivery wait".into()));
 			};
@@ -1543,51 +1553,34 @@ fn apply_complete_settle(
 
 fn apply_finish_failure_delivery(
 	mut slot: RunSlot,
-	delivered_status: Option<crate::TaskStatus>,
-	retry_at: Option<DateTime<Utc>>,
-	error: Option<String>,
-	now: DateTime<Utc>,
+	delivered_status: crate::TaskStatus,
 ) -> Result<RunTransition> {
-	let RunState::Waiting(wait) = &slot.state else {
+	if !slot.state.failure_delivery() {
 		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let WaitingState::FailureDelivery { target, .. } = wait.as_ref() else {
-		return Err(Error::Conflict("expected FailureDelivery wait".into()));
-	};
-	let target = *target;
+	}
+	if let Some(budget) = slot.recovery.failure_delivery_budget.as_mut() {
+		budget.stopped = true;
+	}
 	let event_kind = match delivered_status {
-		Some(status) => match status {
-			crate::TaskStatus::Completed => {
-				slot.state = RunState::Completed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Completed
-			}
-			crate::TaskStatus::Failed => {
-				slot.state = RunState::Failed(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Failed
-			}
-			crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
-				slot.state = RunState::Cancelled(TerminalState {});
-				slot.causes.current_wait = None;
-				RunEventKind::Cancelled
-			}
-			_ => {
-				return Err(Error::Invalid(
-					"terminal delivery returned an executable task".into(),
-				));
-			}
-		},
-		None => {
-			let detail = error.unwrap_or_else(|| "failure delivery failed".into());
-			slot.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-				target,
-				wake_at: retry_at.unwrap_or_else(|| now + chrono::Duration::seconds(5)),
-				last_delivery_error: Some(detail.clone()),
-			}));
-			slot.causes
-				.wait(WaitKind::Delivery, detail, Some(TransientError::Delivery));
-			RunEventKind::FailurePending
+		crate::TaskStatus::Completed => {
+			slot.state = RunState::Completed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Completed
+		}
+		crate::TaskStatus::Failed => {
+			slot.state = RunState::Failed(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Failed
+		}
+		crate::TaskStatus::Cancelled | crate::TaskStatus::Abandoned => {
+			slot.state = RunState::Cancelled(TerminalState {});
+			slot.causes.current_wait = None;
+			RunEventKind::Cancelled
+		}
+		_ => {
+			return Err(Error::Invalid(
+				"terminal delivery returned an executable task".into(),
+			));
 		}
 	};
 	let mut effects = RunEffects::base(event_kind);

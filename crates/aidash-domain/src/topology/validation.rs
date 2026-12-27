@@ -294,6 +294,35 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Chec
 	let mut queued_members = BTreeMap::new();
 	for (i, lb) in doc.load_balancing.iter().enumerate() {
 		let path = format!("/load_balancing/{i}");
+		if mode == ValidationMode::Admission {
+			if lb.acceptance.as_ref().is_some_and(|r| r.require_evidence) {
+				c.error(
+                    Rule::WorkQueues,
+                    "require_evidence_retired",
+                    format!("{path}/acceptance/require_evidence"),
+                    "Keep recipients without require_evidence. Recipients can use queue_delivery_ask for missing work.",
+                );
+			}
+			let mut refuse = |path: String| {
+				c.error(
+					Rule::WorkQueues,
+					"evidence_requirements_retired",
+					path,
+					super::evidence::RETIRED,
+				)
+			};
+			if !lb.evidence_requirements.is_empty() {
+				refuse(format!("{path}/evidence_requirements"));
+			}
+			if let Some(super::QueueSource::Items { items }) = &lb.source {
+				for (index, item) in items.iter().enumerate() {
+					if matches!(item,super::QueueItemInput::Structured(spec) if !spec.evidence_requirements.is_empty())
+					{
+						refuse(format!("{path}/source/items/{index}/evidence_requirements"));
+					}
+				}
+			}
+		}
 		c.queue_name(&lb.queue, format!("{path}/queue"));
 		if !lb_queues.insert(lb.queue.as_str()) {
 			c.error(

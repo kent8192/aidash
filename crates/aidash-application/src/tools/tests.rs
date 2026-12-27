@@ -3401,3 +3401,37 @@ fn a_target_refusal_after_task_create_keeps_the_task_and_the_reason() {
 		"{receipt}"
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn queue_delivery_ask_preserves_the_operation_and_is_only_for_a_recipient(
+	mut fixture: Fixture,
+) {
+	let tool = builtins().remove("queue_delivery_ask").unwrap();
+	let input = json!({"delivery_ref":"11111111-1111-4111-8111-111111111111","question":"Add the missing March file"});
+	let worker = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	invoke_builtin(&tool, &worker, input.clone(), "ask-key")
+		.await
+		.unwrap();
+	{
+		let inputs = fixture.operations.inputs.lock().unwrap();
+		assert_eq!(inputs[0].0, "ask-key");
+		assert_eq!(inputs[0].1["operation"], "queue_delivery_ask");
+		assert_eq!(inputs[0].1["input"], input);
+	}
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let conductor = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(
+		invoke_builtin(&tool, &conductor, input, "second-key")
+			.await
+			.is_err()
+	);
+	assert_eq!(fixture.operations.inputs.lock().unwrap().len(), 1);
+}

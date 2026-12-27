@@ -662,3 +662,16 @@ fn queue_delivery_and_wave_tools_follow_recipient_and_feeder_routes() {
 	assert!(!observer_tools.contains(&"queue_delivery_read"));
 	assert!(!observer_tools.contains(&"queue_delivery_decide"));
 }
+
+#[test]
+fn admission_retires_proof_fields_without_breaking_pinned_pass_only_queues() {
+	let mut raw = queue_document();
+	raw["load_balancing"][0]["acceptance"] = json!({"recipients":["finish"]});
+	assert!(parse(&raw.to_string(), &ALL_PARTICIPANTS).is_ok());
+	raw["load_balancing"][0]["acceptance"]["require_evidence"] = json!(true);
+	let doc = decode(&raw.to_string()).unwrap();
+	assert!(validate_for_replay(&doc, &ALL_PARTICIPANTS).is_empty());
+	let errors = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap_err();
+	assert!(errors.iter().any(|v| v.code == "require_evidence_retired"
+		&& v.path == "/load_balancing/0/acceptance/require_evidence"));
+}

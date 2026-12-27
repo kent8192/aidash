@@ -6,8 +6,8 @@ use aidash_domain::registry::{
 pub use aidash_domain::tool::conductor::{
 	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
 	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION,
-	QUEUE_SIZING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
-	VERSION, WORK_QUEUE_ITEMS_VERSION,
+	QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION, SETTLEMENT_VERSION, THREADS_VERSION,
+	TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -22,8 +22,9 @@ pub const GUIDE: &str = "aidash.conducting-guide";
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 15] = [
+pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
+	REQUESTS_VERSION,
 	DECISIONS_VERSION,
 	BREAKER_HOLD_VERSION,
 	MEDIA_EVIDENCE_VERSION,
@@ -85,6 +86,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut instructions = if matches!(
 		version,
 		VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -97,6 +99,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		if matches!(
 			version,
 			VERSION
+				| REQUESTS_VERSION
 				| DECISIONS_VERSION
 				| BREAKER_HOLD_VERSION
 				| MEDIA_EVIDENCE_VERSION
@@ -189,9 +192,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	) {
 		instructions.push_str(include_str!("conducting-request-research.md"));
 	}
-	if matches!(
+	if version == VERSION {
+		instructions.push_str("\n## Work Queue results and downstream acceptance\nWrite completion_criteria for the combined result of each item. Use parallel Topology branches and joins for independent work. Use structured media inputs for assigned sources. A Recipient Decision is optional unless an explicit downstream Goal names acceptance.recipients. Only recipients can decide. Never make the sending item wait for acceptance. Read queue_wave_read for the terminal manifest and current decisions. A recipient may use queue_delivery_ask for missing information or files from the delivering Agent on the same Node. All recipients and amendments share two requests and 900 seconds from first admission. Revise the plan on rejection, an ended recipient, an unresolved hold or expiry. A missing observation does not prove work was skipped, and a read does not prove correctness.\n");
+	} else if matches!(
 		version,
-		VERSION
+		REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -204,6 +209,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	if matches!(
 		version,
 		VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -219,7 +225,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	}
 	if matches!(
 		version,
-		VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+		REQUESTS_VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
 	) {
 		instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
 	}
@@ -260,6 +266,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let wave_read: &[&str] = if matches!(
 		version,
 		VERSION
+			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
 			| MEDIA_EVIDENCE_VERSION
@@ -301,7 +308,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		}
 		// Every earlier Conductor keeps the declarations before Conductor
 		// Requests; the pins below restore older ones still.
-		if version != VERSION
+		if !supports_conductor_requests(version)
 			&& let Some(prior) = crate::tools::conductor::version_before_requests(name)
 		{
 			target.version = prior.into();
@@ -339,7 +346,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			}
 		} else if !matches!(
 			version,
-			VERSION | DECISIONS_VERSION | BREAKER_HOLD_VERSION | MEDIA_EVIDENCE_VERSION
+			VERSION
+				| REQUESTS_VERSION
+				| DECISIONS_VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
 		) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
@@ -700,7 +711,13 @@ mod tests {
 			definitions_for_version(node, DECISIONS_VERSION).unwrap();
 		assert_eq!(decisions.version, "0.1.16");
 		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.17");
+		assert_eq!(current.version, "0.1.18");
+		assert!(
+			current.config["instructions"]
+				.as_str()
+				.unwrap()
+				.contains("queue_delivery_ask")
+		);
 		let [breaker_hold, breaker_hold_agent] =
 			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
 		assert_eq!(breaker_hold.version, "0.1.15");
@@ -757,7 +774,9 @@ mod tests {
 		}
 		assert_eq!(current_agent.config, expected);
 		assert_eq!(
-			current.config["instructions"].as_str().unwrap(),
+			definitions_for_version(node, REQUESTS_VERSION).unwrap()[0].config["instructions"]
+				.as_str()
+				.unwrap(),
 			format!(
 				"{}{}",
 				decisions.config["instructions"].as_str().unwrap(),

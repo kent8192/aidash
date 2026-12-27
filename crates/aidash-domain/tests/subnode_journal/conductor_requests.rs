@@ -1030,9 +1030,35 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	replays(&events, &state);
 }
 
+/// Reproduce old item requirements from the stored stream. The current
+/// writer must reject those exact same documents on new admission.
+fn replay_before_retirement(state: &mut State, change: Change) -> Event {
+	let cmd = command(state, change);
+	assert!(matches!(
+		decide(state, command(state, cmd.change.clone())).unwrap(),
+		Decision::Refused {
+			reason: Refusal::Invalid(_),
+			..
+		}
+	));
+	let event = Event {
+		sender_task: cmd.sender_task,
+		sequence: state.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	state.apply(&event).unwrap();
+	event
+}
+
 #[test]
 fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
-	use aidash_domain::{goal::machine::HoldCause, media::MediaSourceRef};
+	use aidash_domain::media::MediaSourceRef;
 	use topology::{EvidenceRequirement, EvidenceSource};
 	let (mut state, mut events) = setup(0);
 	let mut add = enqueue(0, 1);
@@ -1048,7 +1074,7 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 			page: 1,
 			participant: "d".into(),
 		});
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let mut exec = state.queues["q"].executions["0"].clone();
 	exec.push_event(
@@ -1081,6 +1107,7 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 		})),
 	);
 	let hold = |held| Change::JudgmentHold {
+		cause: None,
 		queue: "q".into(),
 		item: "0".into(),
 		task: task(0, 1),
@@ -1088,10 +1115,14 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 	};
 	admitted(&mut state, &mut events, hold(true));
 	let q = &state.queues["q"];
-	assert_eq!(
-		q.executions["0"].hold_cause(),
-		Some(HoldCause::CapabilityMismatch)
-	);
+	assert_eq!(q.executions["0"].held_image_reader.as_deref(), Some("d"));
+	let mut cutover = state.clone();
+	accept(&mut cutover, Change::EvidenceGatesRetired);
+	let after = &cutover.queues["q"];
+	assert!(!after.state.items["0"].judgment_hold);
+	assert!(after.executions["0"].held_image_reader.is_none());
+	assert!(after.executions["0"].evidence_requirements().is_empty());
+	assert_eq!(after.executions["0"].judge_not_yet_attempts, 0);
 	assert_eq!(q.state.running_count(), 0);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	assert_eq!(
@@ -1113,7 +1144,7 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 	assert_eq!(q.state.running_count(), 1);
 	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
 	assert!(!q.state.items["0"].judgment_hold);
-	assert_eq!(q.executions["0"].hold_cause(), None);
+	assert_eq!(q.executions["0"].judgment_hold_cause, None);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	replays(&events, &state);
 }
@@ -1153,7 +1184,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 			page: 1,
 			participants: vec!["b".into(), "d".into()],
 		});
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let sibling_task = Uuid::from_u128(0xa10);
 	let sibling_run = Uuid::from_u128(0xa11);
@@ -1209,6 +1240,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1298,7 +1330,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 				participants: vec!["b".into(), "d".into()],
 			});
 	}
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let orig_b_task = Uuid::from_u128(0xb10);
 	let orig_b_run = Uuid::from_u128(0xb11);
@@ -1378,6 +1410,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1477,6 +1510,7 @@ fn repeated_image_recovery_preserves_multiple_historical_origins_per_seat() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -1540,7 +1574,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 			page: 1,
 			participants: vec!["b".into(), "d".into()],
 		});
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let orig_b_task = Uuid::from_u128(0xb30);
 	let orig_b_run = Uuid::from_u128(0xb31);
@@ -1616,6 +1650,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1633,7 +1668,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 			page: 2,
 			participants: vec!["b".into(), "d".into()],
 		});
-	events.push(accept(
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
@@ -1676,7 +1711,7 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 			page: 1,
 			participant: "d".into(),
 		});
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let orig_b_task = Uuid::from_u128(0xb50);
 	let orig_b_run = Uuid::from_u128(0xb51);
@@ -1736,6 +1771,7 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -1753,7 +1789,7 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 			page: 1,
 			participant: "b".into(),
 		});
-	events.push(accept(
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
@@ -1798,7 +1834,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 			page: 1,
 			participants: vec!["b".into(), "d".into()],
 		});
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let orig_b_task = Uuid::from_u128(0xb40);
 	let orig_b_run = Uuid::from_u128(0xb41);
@@ -1927,6 +1963,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 
 	// Phase-1 writer must also refuse `JudgmentHold(true)` for a `page_image_mismatch` item.
 	let hold_change = Change::JudgmentHold {
+		cause: None,
 		queue: "q".into(),
 		item: "0".into(),
 		task: task(0, 1),
@@ -2055,6 +2092,7 @@ fn image_hold_recovery_rollout_fence_and_golden_event_replay() {
 	let (_, _, r2) = send(
 		&mut rolled_back,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2105,7 +2143,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 				participants: vec!["b".into(), "d".into()],
 			});
 	}
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let orig_b_task = Uuid::from_u128(0xb50);
 	let orig_b_run = Uuid::from_u128(0xb51);
@@ -2185,6 +2223,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -2279,6 +2318,7 @@ fn partial_reading_withdrawal_prunes_revoked_origin_and_preserves_other_valid_pa
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2347,7 +2387,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 				participants: vec!["b".into(), "d".into()],
 			});
 	}
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let b0_task = Uuid::from_u128(0xb70);
 	let b0_run = Uuid::from_u128(0xb71);
@@ -2427,6 +2467,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),
@@ -2517,6 +2558,7 @@ fn mixed_standalone_page_image_and_independent_reading_survives_second_recovery(
 		&mut state,
 		&mut events,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 2),
@@ -2579,6 +2621,7 @@ fn ordinary_historical_judgment_hold_releases_slot_and_replays_cleanly() {
 	events.push(accept(
 		&mut state,
 		Change::JudgmentHold {
+			cause: None,
 			queue: "q".into(),
 			item: "0".into(),
 			task: task(0, 1),

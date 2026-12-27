@@ -3,6 +3,7 @@
 //! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+pub mod follow_up;
 mod pilot;
 pub mod resolver;
 
@@ -999,7 +1000,12 @@ impl WorkQueueState {
 		for event in events {
 			gate.apply(event)?;
 		}
-		if events.contains(&PilotGateEvent::RetryGranted) {
+		if events.iter().any(|event| {
+			matches!(
+				event,
+				PilotGateEvent::RetryGranted | PilotGateEvent::RetryDecided { .. }
+			)
+		}) {
 			self.reopen_unsettled();
 		}
 		self.pilot_gate = Some(gate);
@@ -3368,6 +3374,8 @@ mod tests {
 			t(2),
 		);
 		let places = crate::settlement::ReadPlaces {
+			expected: Default::default(),
+			observed: Default::default(),
 			files: Sha256Digest::parse(&"4".repeat(64)).unwrap(),
 			space_base: Some(crate::settlement::SpaceBaseRead {
 				version: Sha256Digest::parse(&"5".repeat(64)).unwrap(),
@@ -3405,7 +3413,7 @@ mod tests {
 			Some("item-0002")
 		);
 
-		let mut delivery = delivery::Delivery::new("collector".into(), None);
+		let mut delivery = delivery::Delivery::legacy("collector".into(), None);
 		assert!(
 			delivery
 				.bind_consumer_receipt("bulk-ocr", "item-0001", (*receipt).clone())

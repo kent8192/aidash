@@ -138,6 +138,12 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
+	// A delivery already owes Home one specific outcome. Classify it before
+	// generic outage, capacity or worker retries can replace that obligation.
+	if current.state.failure_delivery() {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+		return Ok(false);
+	}
 	// Cancellation stops new work. A transient publication failure after
 	// the completion fence must retry only that saved delivery.
 	let retry_completion = current.context.final_completion.is_some()
@@ -150,20 +156,16 @@ pub async fn recover(
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).
-		if current.state.failure_delivery() {
-			retry_failure_delivery(store, &mut current, token, &failure, now).await?;
-		} else {
-			enter_failure_delivery(
-				store,
-				&mut current,
-				token,
-				FailureTarget::Cancelled,
-				&failure,
-				boundary,
-				now,
-			)
-			.await?;
-		}
+		enter_failure_delivery(
+			store,
+			&mut current,
+			token,
+			FailureTarget::Cancelled,
+			&failure,
+			boundary,
+			now,
+		)
+		.await?;
 		return Ok(false);
 	}
 	let attempts = current
@@ -787,8 +789,6 @@ pub async fn recover(
 			);
 		}
 		return Ok(true);
-	} else if current.state.failure_delivery() {
-		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
 	} else if failure.retryable() && attempts <= 5 {
 		let backoff = chrono::Duration::seconds(2_i64.pow(attempts));
 		let stated = match &failure {
@@ -866,12 +866,63 @@ async fn retry_failure_delivery(
 	failure: &ExecutionFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	use aidash_domain::run_state::host_retry::{Action, Budget, Outcome, Preconditions};
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	let facts = Preconditions {
+		attempt,
+		home_terminal: None,
+		owner: run.task_id,
+		generation: u64::from(run.context.completion_attempt),
+		cancelled: run.control == RunControl::Cancelled,
+	};
+	let budget = run
+		.recovery
+		.failure_delivery_budget
+		.get_or_insert_with(|| Budget::failure_delivery(attempt, now));
+	let outcome = match failure {
+		ExecutionFailure::DatabaseUnavailable => Outcome::TransientDatabaseFault,
+		ExecutionFailure::DependencyWait(_)
+		| ExecutionFailure::ServiceOutage(_)
+		| ExecutionFailure::Deferred => Outcome::ExternalDependencyPending,
+		ExecutionFailure::NodeUnreachable { .. } => Outcome::UnknownExternalEffect,
+		_ => Outcome::PermanentRefusal,
+	};
+	let previous = budget.clone();
+	let wake_at = match budget.observe(outcome, facts, now) {
+		Action::Retry => (now + chrono::Duration::seconds(2_i64.pow(budget.attempts.min(5))))
+			.min(budget.deadline),
+		// Wake on the dependency's change. The timer only enforces expiry.
+		Action::WaitForChange if *budget == previous => return Ok(()),
+		Action::WaitForChange => budget.deadline,
+		Action::Intervene(_) | Action::RetireObsolete => {
+			let error = failure.message();
+			if let RunState::Waiting(wait) = &mut run.state
+				&& let WaitingState::FailureDelivery {
+					last_delivery_error,
+					..
+				} = wait.as_mut()
+			{
+				*last_delivery_error = Some(error.clone());
+			}
+			return store
+				.pause(
+					run,
+					token,
+					&error,
+					aidash_application::recovery::Pause::OperatorNeeded,
+					None,
+				)
+				.await;
+		}
+		Action::Stopped | Action::FinishReconciled => return Ok(()),
+	};
 	apply_and_save(
 		store,
 		run,
 		token,
 		StepObservation::FailureDeliveryRetried {
-			wake_at: now + chrono::Duration::seconds(5),
+			wake_at,
 			error: failure.message(),
 		},
 		now,
@@ -888,6 +939,11 @@ async fn enter_failure_delivery(
 	boundary: BoundaryFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
+		aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now)
+	});
 	// A could_not the Agent declared before this failure stays the cause, even
 	// if the save that would have recorded it is what failed.
 	let declared_cause = TerminalCause::declared(run.context.task_outcome.as_ref());
