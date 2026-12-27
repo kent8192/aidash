@@ -202,6 +202,45 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	panic!("tool result not recorded: {:?}", p.run().await);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_trigger_wait_refuses_the_booking_without_losing_the_lease(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let mut tools = DEFAULT_TOOLS.to_vec();
+	tools.push("task_wait");
+	set_lists(&p.a, &p.b, &tools, 1).await;
+	set_lists(&p.b, &p.a, &tools, 1).await;
+	// A receiver must refuse before looking up the trigger on either Node.
+	let trigger = Uuid::new_v4();
+	p.model.material_calls.lock().await.push_back((
+		"task_wait".into(),
+		json!({"on_trigger":trigger,"seconds":170}),
+	));
+	let receipt = read_result(&p, 1).await;
+	assert_eq!(
+		receipt["error"],
+		"a Run that arrived through Federation cannot book Duty events"
+	);
+	assert_eq!(p.run().await.control, aidash_domain::RunControl::Active);
+	// orm-query-exception: count bookings independently on both Nodes.
+	let query = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new("duty_bookings"))
+		.and_where(Expr::col("run_id").eq(Expr::value(p.admission)))
+		.to_string(PostgresQueryBuilder);
+	for node in [&p.a, &p.b] {
+		let booked: i64 = sqlx::query_scalar(&query)
+			.fetch_one(node.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(booked, 0);
+	}
+	step_to_model_request(&p, 2).await;
+	p.close().await;
+}
+
 /// `result` is the stored error of a resource that does not exist, which quotes nothing.
 fn assert_unavailable(result: &Value) {
 	assert_eq!(result["error"]["code"], "not_found", "{result}");

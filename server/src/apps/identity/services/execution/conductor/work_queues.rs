@@ -11,6 +11,7 @@ use aidash_domain::agent_result::{
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
+use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
@@ -1285,15 +1286,11 @@ pub(crate) fn pinned_document_for_task(saved: &Saved, task_id: Uuid) -> &Topolog
 /// Whether `who` (typically an outside persistent Participant) holds any active open `ask`
 /// request from any running Work Queue Item.
 pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -> bool {
-	runtime.queues.values().any(|queue_rt| {
-		queue_rt.executions.values().any(|exec| {
-			!exec.phase.is_terminal()
-				&& exec
-					.open_requests
-					.iter()
-					.any(|req| req.target == who && req.kind == OpenRequestKind::ExternalMember)
-		})
-	})
+	runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.any(|item| item.awaits_external_reply_from(who))
 }
 
 fn group_pass_notices_by_queue(
@@ -5897,6 +5894,13 @@ async fn participate_in_item_inner(
 			let recipients = note_recipients(thread, who, &named).map_err(|e| {
 				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
 			})?;
+			if file_exchange.is_some()
+				&& (recipients.is_empty() || recipients.iter().any(|id| !item_members.contains(id)))
+			{
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::FileRecipientNotRelated.refused(),
+				));
+			}
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5920,6 +5924,16 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
+			// Archive once. Only the recipients of this note receive a copy,
+			// even when the board has other members or a reader is deferred.
+			let exchange = if let Some(id) = file_exchange {
+				Some(
+					files::archive(access, f, run, task.id, key, text, id, input, state.cause())
+						.await?,
+				)
+			} else {
+				None
+			};
 			{
 				let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 					Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
@@ -5938,6 +5952,12 @@ async fn participate_in_item_inner(
 						);
 						for target in &recipients {
 							if item_members.contains(target) {
+								if let Some(exchange) = &exchange {
+									prog.files
+										.entry(target.clone())
+										.or_default()
+										.push(exchange.clone());
+								}
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
 									messages: vec![
@@ -5960,6 +5980,9 @@ async fn participate_in_item_inner(
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
+			if let Some(job_id) = file_exchange {
+				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			}
 			Ok(out)
 		}
 		_ => Err(Error::Internal(

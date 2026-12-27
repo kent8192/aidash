@@ -77,6 +77,7 @@ pub enum Effect<'a> {
 	},
 	GoalVerdict {
 		verdict: &'a aidash_domain::goal::VerdictRecord,
+		revision: aidash_domain::goal::scope::GoalRevision,
 	},
 	Complete {
 		completion: &'a Completion,
@@ -166,6 +167,10 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
+	async fn judgment_target(
+		&mut self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)>;
 
 	async fn snapshot(&mut self, thread: Uuid) -> Result<Value>;
 	/// `exclude_run` leaves that Run's own events out of the view (#942).

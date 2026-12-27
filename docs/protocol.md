@@ -41,6 +41,28 @@ A Run that a Remote Grant started may call `agent_discover` and `task_delegate` 
 - `task_delegate` sends the scoped command `delegate` for a child the grant created. For the Home's own Node the Home admits the child locally, as before. For any other Node, the receiver's own Node included, the Home checks the child under the command's lease, releases it, and then prepares and activates a Remote Grant of its own for the child under the grant's whole chain, never as its root person alone: every subject of the chain, the receiver's executor included, must be allowed `task.delegate` on the child and `federation.execute` on the target Node, the new grant carries that chain, and a prepared grant is reused only for exactly that chain. A retry reuses the prepared grant.
 - The receiving Node of the Run consents through its policy's `tool.invoke` on the tool, the Agent's `allow_task_delegation`, and `task.delegate` on the Home's Task as the foreign resource `{home}/tasks/{id}`. Only `task_delegate` names a Task other than the Run's own, and only one the Home records as this grant's output (it asks with the scoped command `created_task` before taking its lease); that Task is judged with its own attributes (`source_thread_id`, `source_task_id`, `source_parent_task_id`), never the admitted Task's. Any other id is answered like a Task that does not exist. The Home judges the chain by its own policy: the root person, every Agent of the chain its policy knows, and `federation.execute` on the target Node; it strips only the new receiver's executor when it does not know it. An earlier receiver's executor therefore must be an Agent subject of the Home's policy, as it already must for the Home to admit a Task that executor created; otherwise the hop is refused. Each target decides by its own Node Registration, Peer Mapping, policy and Catalog Approval.
 - There is no depth limit (ADR 0143). A Run admitted from another Node, or working a Task another Node's Run created, already runs under the strictest Data Protection policy (ADR 0104). Results reach the Home directly from every hop; a Run fetches Thread Attachments only from its direct Home, through `POST /thread-attachment/1/fetch`, in parts of at most 4 MiB (`offset` in, `next_offset` out) and checks the whole attachment's SHA-256 after the last part.
+- A Remote Grant may disclose attachment metadata while the direct Home denies the byte fetch. The Home also requires a current Peer Mapping for the delegate's request. An `offset` equal to the attachment size requests an empty final part under that same authority. The receiver uses it to check availability during selection and replay. Every subsequent part is authorized again. If access ends, the next inference names the unavailable attachment and omits its bytes (ADR 0108).
+
+### Goal judgment during scoped execution
+
+Before judging a standalone Task, the worker requests `task` with
+`with_goal_revision: true`. The Home returns the Goal and its `goal_revision`
+from the same snapshot. The initial revision is 1 and each edit increments it,
+including an edit that restores earlier text. Claiming the Task changes the
+Task revision independently.
+
+Upgrade Homes before deploying workers that require Goal revisions. A worker
+refuses a Task with a Goal before calling the judge if the Home omits
+`goal_revision` or returns anything other than a positive integer. An older
+Home can still return a plain Task without a Goal or accept a declared
+`could_not` failure without judgment. The Task revision cannot
+stand in for a missing Goal revision.
+
+The worker includes that Goal revision in the `goal_verdict` command and its
+replay key. The Home checks the expected revision under the Task lock before
+recording a verdict. A peer that omits the field can submit a new verdict only
+for the initial revision. Existing command receipts keep their replay identity.
+The grant, owner and Task revision checks still apply to each command.
 
 ### `run_queued`
 

@@ -588,6 +588,21 @@ async fn a_delegated_closure_definition_is_restricted_to_its_nearest_agents() {
 		scope.restriction_checks,
 		scope.calls
 	);
+	// A cached preflight does not survive withdrawal of the child's approval.
+	scope.restriction_admits.clear();
+	let denied = resolve_for(
+		&mut scope,
+		&reference("first"),
+		&admitted.kind,
+		"registry.read",
+		&[reference("b")],
+	)
+	.await;
+	assert!(matches!(
+		denied,
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
+	));
+	scope.restriction_admits.insert("agent:b".into());
 	// Every nearest agent must be admitted.
 	let refused = closure_entry(
 		&mut scope,
