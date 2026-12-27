@@ -1335,6 +1335,70 @@ async fn the_port_refuses_a_remote_run_and_a_queue_item(
 	.await;
 }
 
+#[rstest]
+#[tokio::test]
+async fn child_creation_checks_for_replay_only_after_the_parent_ends(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let (store, acme, _blobs) = setup_store(&database).await;
+	let thread = store
+		.create_thread(&acme, "alice", "Children")
+		.await
+		.unwrap();
+	let parent = store
+		.create_task(
+			&acme,
+			thread.id,
+			&new_task("Parent", None, None),
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let input = new_task("Child", None, Some(parent.id));
+	let key = Some("child");
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	let (child, sql) = crate::egress_tests::statements::recorded(
+		store.create_task_in(&mut tx, thread.id, &input, "alice", key),
+	)
+	.await;
+	let child = child.unwrap();
+	tx.commit().await.unwrap();
+	// Only the INSERT needs the key while the parent is open.
+	assert_eq!(sql.iter().filter(|s| s.contains("creation_key")).count(), 1);
+	let replay = async || {
+		store
+			.create_task(&acme, thread.id, &input, "alice", key)
+			.await
+			.unwrap()
+	};
+	assert_eq!(replay().await.id, child.id);
+	let different = new_task("Different", None, Some(parent.id));
+	assert!(matches!(
+		store
+			.create_task(&acme, thread.id, &different, "alice", key)
+			.await,
+		Err(crate::Error::Conflict(_))
+	));
+
+	for task in [&child, &parent] {
+		store
+			.abandon_task(&acme, task.id, task.revision, "Done")
+			.await
+			.unwrap();
+	}
+	assert_eq!(replay().await.id, child.id);
+	for fresh in [Some("new-child"), None] {
+		assert!(matches!(
+			store
+				.create_task(&acme, thread.id, &input, "alice", fresh)
+				.await,
+			Err(crate::Error::Conflict(_))
+		));
+	}
+}
+
 /// A Task that nobody started has no Run whose phase could name its end. The
 /// port abandons it all the same, and once.
 #[rstest]
