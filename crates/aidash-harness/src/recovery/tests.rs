@@ -416,6 +416,13 @@ async fn a_cancel_racing_fenced_completion_recovery_keeps_the_saved_answer(
 		.state
 		.ending_tool()
 		.expect("a fenced completion must remain deliverable after cancellation");
+	assert!(
+		run.recovery
+			.retry
+			.as_ref()
+			.is_some_and(|retry| retry.at > now)
+	);
+	assert_eq!(run.control, RunControl::Cancelled);
 	assert!(tool.finalizing);
 	assert_eq!(tool.response_epoch, 7);
 	assert_eq!(tool.response.text, text);
