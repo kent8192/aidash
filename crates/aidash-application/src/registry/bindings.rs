@@ -642,7 +642,24 @@ pub async fn resolve_with_model(
 	}
 	if source_skill_support {
 		for operation in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
-			let identity = QualifiedRef::builtin(&agent.registry_deployment, operation);
+			let latest = QualifiedRef::builtin(&agent.registry_deployment, operation);
+			let historical: &[&str] = match operation {
+				"capability_describe" | "capability_load" => &["1.1.0", "1.0.0"],
+				"capability_search" | "skill_asset_read" => &["1.0.0"],
+				_ => &[],
+			};
+			let identity = if resolved.contains_key(&latest) {
+				latest
+			} else {
+				historical
+					.iter()
+					.map(|version| QualifiedRef {
+						version: (*version).into(),
+						..latest.clone()
+					})
+					.find(|candidate| resolved.contains_key(candidate))
+					.unwrap_or(latest)
+			};
 			let support = resolved.get_mut(&identity).ok_or_else(|| {
 				Error::Invalid("native Skills require all Skill support tools".into())
 			})?;

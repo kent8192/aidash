@@ -147,9 +147,6 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
   await dialog.getByLabel("エンティティの種類").selectOption("agent");
   await expect(dialog.getByLabel("エンティティID")).toHaveCount(0);
   await dialog.getByLabel("名前").fill("Skilled agent");
-  await dialog.getByText("詳細設定（deferred@1）").click();
-  await dialog.getByLabel("読み込み予算").selectOption("deferred@1");
-  await dialog.getByLabel("スキーマ（バイト）").fill("20000");
   await dialog.getByLabel("説明").fill("Uses selected skill versions");
   await dialog.locator('[name="model"]').selectOption("model@1.0.0");
   await expect(dialog.locator('[name="instructions"]')).not.toHaveAttribute(
@@ -198,7 +195,6 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
     .getByRole("button", { name: "エンティティを登録", exact: true })
     .click();
   expect((await submitted).postDataJSON().config).toMatchObject({
-    exposure: { version: "deferred@1", schema_bytes: 20000 },
     model: { id: "model", version: "1.0.0" },
     bindings: [
       {

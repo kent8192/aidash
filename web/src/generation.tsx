@@ -450,7 +450,7 @@ function PolicyEditor({
   const initial = policy?.spec;
   const config = initial?.template.config as AgentFields | undefined;
   const [bindings, setBindings] = useState<BindingConfiguration>({
-    exposure: config?.exposure,
+    exposure: config?.exposure ?? { version: "deferred@1" },
     bindings: config?.bindings ?? [],
     remove_default: config?.remove_default ?? [],
   });
