@@ -5670,28 +5670,62 @@ async fn streamed_progress_is_stored_before_the_response_is_accepted(fixture: Fi
 }
 
 #[rstest]
+#[case::before_recheck(FLUSH_INTERVAL * 2, false, false)]
+#[case::during_recheck(Duration::from_millis(1500), true, false)]
+#[case::late_revocation(Duration::from_millis(1500), true, true)]
 #[tokio::test(start_paused = true)]
-async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixture: Fixture) {
+async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(
+	fixture: Fixture,
+	#[case] cancel_after: Duration,
+	#[case] during_recheck: bool,
+	#[case] revoked: bool,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.recheck_delay = Some(Duration::from_secs(1));
+	state.deny_recheck = revoked;
 	fixture.backend.script(vec![
 		text("Partial"),
-		Step::Sleep(FLUSH_INTERVAL * 2),
+		Step::Sleep(cancel_after),
 		Step::Interrupt(InferenceInterruption::Cancelled),
 		Step::Sleep(Duration::from_secs(60)),
 	]);
 	// Act
-	let result = advance_sources(&mut fixture).await;
+	let result = tokio::time::timeout(Duration::from_secs(3), advance_sources(&mut fixture))
+		.await
+		.expect("cancellation must drain the check without waiting for the provider");
 	// Assert
-	assert!(matches!(result, Err(Error::Conflict(_))));
+	let reason = if revoked {
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		));
+		InterruptionReason::Revoked
+	} else {
+		assert!(matches!(result, Err(Error::Conflict(_))));
+		InterruptionReason::Cancelled
+	};
 	assert_eq!(fixture.backend.progress_text(), "Partial");
 	assert_eq!(
 		fixture.backend.outcomes(),
-		[[ProgressOutcome::Interrupted(InterruptionReason::Cancelled)]]
+		[[ProgressOutcome::Interrupted(reason)]]
 	);
 	let calls = fixture.backend.calls();
+	for event in ["authority.recheck", "authority.rechecked"] {
+		assert_eq!(
+			calls.iter().filter(|&&call| call == event).count(),
+			usize::from(during_recheck)
+		);
+	}
+	if during_recheck {
+		let pending = &calls[position(&calls, "authority.recheck")..];
+		assert!(position(pending, "authority.rechecked") < position(pending, "authority.release"));
+	}
 	assert!(!calls.contains(&"reservation.settle"));
 	assert!(!calls.contains(&"provider.response"));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
@@ -5702,7 +5736,11 @@ async fn cancellation_mid_stream_interrupts_without_settling_or_tool_state(fixtu
 			.contains(&"model.completed".to_owned())
 	);
 	assert_eq!(
-		metrics.get("aidash_inference_interruptions_total{reason=cancelled}"),
+		metrics.get(if revoked {
+			"aidash_inference_interruptions_total{reason=revoked}"
+		} else {
+			"aidash_inference_interruptions_total{reason=cancelled}"
+		}),
 		1
 	);
 }
