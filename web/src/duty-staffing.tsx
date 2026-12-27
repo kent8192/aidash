@@ -17,12 +17,14 @@ const copy = {
   "en-US": {
     agent: "Agent",
     chooseAgent: "Choose an Agent",
+    conductor: "Conductor (chooses the team for the Goal)",
     agentId: "Agent ID",
     agentVersion: "Agent version",
   },
   "ja-JP": {
     agent: "Agent",
     chooseAgent: "Agent を選択",
+    conductor: "Conductor（ゴールに合わせて担当を選ぶ）",
     agentId: "Agent ID",
     agentVersion: "Agent のバージョン",
   },
@@ -37,11 +39,14 @@ type ModelRun = <T>(
 function TemplateTaskModel({
   data,
   agent,
+  conductor,
   node,
   onChange,
 }: {
   data: State;
   agent: AgentRef | undefined;
+  /** The Conductor carries the Duty out; its model is optional. */
+  conductor: boolean;
   node?: string;
   onChange: (ready: boolean, run: ModelRun) => void;
 }) {
@@ -53,7 +58,14 @@ function TemplateTaskModel({
           e.version === agent.version,
       )
     : undefined;
-  const taskModel = useTaskModel(data, entry, node);
+  const taskModel = useTaskModel(
+    data,
+    entry,
+    node,
+    undefined,
+    conductor,
+    conductor,
+  );
   useEffect(() => onChange(taskModel.ready, taskModel.run));
   return (
     <>
@@ -65,7 +77,7 @@ function TemplateTaskModel({
 
 export type DutyStaffing = {
   agent: AgentRef | undefined;
-  /** An Agent is chosen, with a model when it needs one. */
+  /** An Agent or the Conductor is chosen, with a model when it needs one. */
   ready: boolean;
   loading: boolean;
   run: ModelRun;
@@ -77,6 +89,7 @@ export function useDutyStaffing({
   node,
   open,
   suggested,
+  conductor = false,
 }: {
   tenant: string;
   /** The Node whose Catalog Approvals decide which Agents may be chosen. */
@@ -84,6 +97,9 @@ export function useDutyStaffing({
   open: boolean;
   /** Chosen at first, when the person may choose it. */
   suggested?: AgentRef | null;
+  /** The template hands its work to the Conductor unless an Agent is picked
+   *  (#1659). */
+  conductor?: boolean;
 }): DutyStaffing {
   const { locale } = useI18n();
   const words = copy[locale];
@@ -113,16 +129,17 @@ export function useDutyStaffing({
   const wanted = suggested ? agentKey(suggested) : undefined;
   const initial =
     choices.find((value) => agentKey(value) === wanted) ??
-    (choices.length === 1 ? choices[0] : undefined);
+    (choices.length === 1 && !conductor ? choices[0] : undefined);
   const choice = chosen ?? (initial ? agentKey(initial) : "");
   const agent: AgentRef | undefined = choices.length
     ? choices.find((value) => agentKey(value) === choice)
     : manual.id.trim() && manual.version.trim()
       ? { id: manual.id.trim(), version: manual.version.trim() }
       : undefined;
+  const conducted = conductor && !agent;
   return {
     agent,
-    ready: Boolean(agent) && modelReady,
+    ready: (Boolean(agent) || conducted) && modelReady,
     loading: agents.isLoading,
     run: (action) => (modelRun.current ? modelRun.current(action) : action({})),
     fields: (
@@ -133,7 +150,9 @@ export function useDutyStaffing({
               value={choice}
               onChange={(event) => setChosen(event.target.value)}
             >
-              <option value="">{words.chooseAgent}</option>
+              <option value="">
+                {conductor ? words.conductor : words.chooseAgent}
+              </option>
               {choices.map((value) => (
                 <option key={agentKey(value)} value={agentKey(value)}>
                   {agentKey(value)}
@@ -167,6 +186,7 @@ export function useDutyStaffing({
           <TemplateTaskModel
             data={display}
             agent={agent}
+            conductor={conducted}
             node={node}
             onChange={(ready, run) => {
               modelRun.current = run;

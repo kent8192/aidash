@@ -1905,7 +1905,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -1947,7 +1947,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -3144,7 +3144,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -3186,7 +3186,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -4418,7 +4418,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -4460,7 +4460,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -5599,7 +5599,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -5641,7 +5641,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -6981,7 +6981,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -7023,7 +7023,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -8655,7 +8655,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -8697,7 +8697,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -39673,7 +39673,7 @@
           },
           "ConductorRefusals": {
             "additionalProperties": false,
-            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 \u00a76). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
+            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 §6). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
             "properties": {
               "count": {
                 "format": "uint32",
@@ -39707,7 +39707,7 @@
             "type": "object"
           },
           "ConductorRequestId": {
-            "description": "Identifies one Conductor Request on its Card (ADR 0240 \u00a71).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-\u2026` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
+            "description": "Identifies one Conductor Request on its Card (ADR 0240 §1).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-…` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
             "format": "uuid",
             "type": "string"
           },
@@ -40509,7 +40509,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -41224,7 +41224,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
+                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 §6)."
               },
               "conductor_request": {
                 "anyOf": [
@@ -41235,7 +41235,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
+                "description": "The Conductor Request this Participant waits on (ADR 0240 §2). Its Task\nWait resumes only once the reply reached this Run."
               },
               "connection_refusals": {
                 "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
@@ -43028,7 +43028,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 \u00a72); no Thread event wakes it.",
+                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 §2); no Thread event wakes it.",
                 "properties": {
                   "ConductorReply": {
                     "properties": {
@@ -43246,7 +43246,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
+                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
                 "properties": {
                   "hold": {
                     "$ref": "#/components/schemas/ProfileHoldKind"
@@ -43377,7 +43377,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
+                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.",
                 "properties": {
                   "reason": {
                     "enum": ["settle"],
@@ -44527,7 +44527,7 @@
           },
           "ConductorRefusals": {
             "additionalProperties": false,
-            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 \u00a76). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
+            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 §6). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
             "properties": {
               "count": {
                 "format": "uint32",
@@ -44561,7 +44561,7 @@
             "type": "object"
           },
           "ConductorRequestId": {
-            "description": "Identifies one Conductor Request on its Card (ADR 0240 \u00a71).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-\u2026` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
+            "description": "Identifies one Conductor Request on its Card (ADR 0240 §1).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-…` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
             "format": "uuid",
             "type": "string"
           },
@@ -46079,6 +46079,20 @@
                 "type": "object"
               },
               {
+                "description": "The Task asks for a form the final answer does not have (#1657 d21).",
+                "properties": {
+                  "goal": {
+                    "enum": ["answer_form_refused"],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": ["goal", "reason"],
+                "type": "object"
+              },
+              {
                 "properties": {
                   "goal": {
                     "enum": ["holding_work"],
@@ -46514,7 +46528,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -48110,7 +48124,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
+                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 §6)."
               },
               "conductor_request": {
                 "anyOf": [
@@ -48121,7 +48135,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
+                "description": "The Conductor Request this Participant waits on (ADR 0240 §2). Its Task\nWait resumes only once the reply reached this Run."
               },
               "connection_refusals": {
                 "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
@@ -50554,7 +50568,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 \u00a72); no Thread event wakes it.",
+                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 §2); no Thread event wakes it.",
                 "properties": {
                   "ConductorReply": {
                     "properties": {
@@ -50772,7 +50786,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
+                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
                 "properties": {
                   "hold": {
                     "$ref": "#/components/schemas/ProfileHoldKind"
@@ -50903,7 +50917,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
+                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.",
                 "properties": {
                   "reason": {
                     "enum": ["settle"],
@@ -56934,6 +56948,87 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppReview": {
+            "description": "Everything an app version may do once approved (#1658 d43). It names no\nsource code, difference or test result.",
+            "properties": {
+              "agents": {
+                "items": {
+                  "$ref": "#/components/schemas/AppReviewAgent"
+                },
+                "type": "array"
+              },
+              "builtin_agents": {
+                "description": "The built-in Agents a place may be given without an approval, when the\napprover has a place to fill.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "effects": {
+                "description": "What the app's own server and page may do.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nodes": {
+                "description": "The Nodes it may reach. Absent, every Node its Placement and viewer allow.",
+                "items": {
+                  "type": "string"
+                },
+                "type": ["array", "null"]
+              },
+              "tools": {
+                "items": {
+                  "$ref": "#/components/schemas/AppReviewTool"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["effects", "agents", "tools"],
+            "type": "object"
+          },
+          "AppReviewAgent": {
+            "description": "An Agent an app version asks.",
+            "properties": {
+              "agent": {
+                "description": "The Agent the app names. Absent, the approver chooses.",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "description": "Names the place that asks it.",
+                "type": "string"
+              },
+              "kept": {
+                "description": "The choice made for this or an earlier version. It stays.",
+                "type": ["string", "null"]
+              },
+              "purpose": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "purpose"],
+            "type": "object"
+          },
+          "AppReviewTool": {
+            "description": "What one Script tool an app brings may do.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "description", "effects"],
+            "type": "object"
+          },
           "ApprovalReview": {
             "description": "The whole review of one root on one Node.",
             "properties": {
@@ -57056,6 +57151,17 @@
           "ReviewItem": {
             "description": "One exact definition in the reviewed closure.",
             "properties": {
+              "app": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppReview"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Everything an app version may do, for an item that is one."
+              },
               "approved": {
                 "type": "boolean"
               },
@@ -61238,7 +61344,7 @@
           },
           "ConductorRefusals": {
             "additionalProperties": false,
-            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 \u00a76). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
+            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 §6). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
             "properties": {
               "count": {
                 "format": "uint32",
@@ -61272,7 +61378,7 @@
             "type": "object"
           },
           "ConductorRequestId": {
-            "description": "Identifies one Conductor Request on its Card (ADR 0240 \u00a71).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-\u2026` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
+            "description": "Identifies one Conductor Request on its Card (ADR 0240 §1).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-…` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
             "format": "uuid",
             "type": "string"
           },
@@ -61738,7 +61844,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -62292,7 +62398,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
+                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 §6)."
               },
               "conductor_request": {
                 "anyOf": [
@@ -62303,7 +62409,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
+                "description": "The Conductor Request this Participant waits on (ADR 0240 §2). Its Task\nWait resumes only once the reply reached this Run."
               },
               "connection_refusals": {
                 "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
@@ -63823,7 +63929,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 \u00a72); no Thread event wakes it.",
+                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 §2); no Thread event wakes it.",
                 "properties": {
                   "ConductorReply": {
                     "properties": {
@@ -64041,7 +64147,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
+                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
                 "properties": {
                   "hold": {
                     "$ref": "#/components/schemas/ProfileHoldKind"
@@ -64172,7 +64278,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
+                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.",
                 "properties": {
                   "reason": {
                     "enum": ["settle"],
@@ -66797,7 +66903,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -66839,7 +66945,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -68152,7 +68258,7 @@
             "type": "string"
           },
           "IdentityAutoRecoveryKind": {
-            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 §3).",
             "oneOf": [
               {
                 "description": "The deployment's identity status refresher is actively retrying the origin.",
@@ -68194,7 +68300,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -69516,7 +69622,7 @@
           },
           "ConductorRefusals": {
             "additionalProperties": false,
-            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 \u00a76). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
+            "description": "The Conductor's consecutive refused turn ends over the same open requests.\n\nThe second refusal with an identical set opens a Run-owned Intervention on\nthe Root Conductor Run (ADR 0240 §6). A different set starts over, and a\nsuccessor Conductor Run starts without it.",
             "properties": {
               "count": {
                 "format": "uint32",
@@ -69550,7 +69656,7 @@
             "type": "object"
           },
           "ConductorRequestId": {
-            "description": "Identifies one Conductor Request on its Card (ADR 0240 \u00a71).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-\u2026` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
+            "description": "Identifies one Conductor Request on its Card (ADR 0240 §1).\n\nThe ID space is separate from Keyed Asks (ADR 0239): a Keyed Ask is a\n`req-…` string derived from the federation trace, while this is a UUID\nderived from the local Card and the host admission key. The host mints it\nonce at admission, so retrying the same admission yields the same ID and\nnever opens a second request.",
             "format": "uuid",
             "type": "string"
           },
@@ -70016,7 +70122,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -70570,7 +70676,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 \u00a76)."
+                "description": "The Conductor's consecutive refused turn ends over the same open\nConductor Requests (ADR 0240 §6)."
               },
               "conductor_request": {
                 "anyOf": [
@@ -70581,7 +70687,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The Conductor Request this Participant waits on (ADR 0240 \u00a72). Its Task\nWait resumes only once the reply reached this Run."
+                "description": "The Conductor Request this Participant waits on (ADR 0240 §2). Its Task\nWait resumes only once the reply reached this Run."
               },
               "connection_refusals": {
                 "description": "Transport-proven, still-unsatisfied refusals. Tool result JSON never populates these.",
@@ -72101,7 +72207,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 \u00a72); no Thread event wakes it.",
+                "description": "A Participant gated on its Conductor Request wakes only for the reply\n(ADR 0240 §2); no Thread event wakes it.",
                 "properties": {
                   "ConductorReply": {
                     "properties": {
@@ -72319,7 +72425,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 \u00a76). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
+                "description": "The turn in `resume` was proven never sent and waits for a hold the\nProfile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes\nwhen its own subscription to this hold generation is resolved.",
                 "properties": {
                   "hold": {
                     "$ref": "#/components/schemas/ProfileHoldKind"
@@ -72450,7 +72556,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 \u00a71). Preserves `resume` so handback restores execution.",
+                "description": "Waiting for the Card Writer to settle held Card work and end the Run\n(ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.",
                 "properties": {
                   "reason": {
                     "enum": ["settle"],
@@ -73028,6 +73134,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -73244,6 +73354,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -73564,6 +73675,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -73780,6 +73895,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -74097,6 +74213,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -74313,6 +74433,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -74825,6 +74946,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -75041,6 +75166,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -75174,6 +75300,10 @@
           "Tick": {
             "description": "One tick of a Duty, as its history shows it.",
             "properties": {
+              "conductor": {
+                "description": "Its work was handed to the Conductor, whose result comes back to the\nDuty as an event (#1659).",
+                "type": "boolean"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": "string"
@@ -75488,6 +75618,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -75704,6 +75838,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -76021,6 +76156,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -76237,6 +76376,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -76554,6 +76694,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -76770,6 +76914,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -77087,6 +77232,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -77303,6 +77452,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -78574,6 +78724,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -78658,8 +78819,12 @@
                     "type": ["string", "null"]
                   },
                   "secret": {
-                    "description": "The webhook's signing secret, shown once on creation or replacement.",
+                    "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                     "type": ["string", "null"]
+                  },
+                  "secret_issued": {
+                    "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                    "type": ["boolean", "null"]
                   },
                   "url": {
                     "description": "Where a webhook trigger receives events.",
@@ -78678,6 +78843,7 @@
                   "created_by",
                   "url",
                   "secret",
+                  "secret_issued",
                   "node_id"
                 ],
                 "type": "object"
@@ -78885,6 +79051,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -78969,8 +79146,12 @@
                     "type": ["string", "null"]
                   },
                   "secret": {
-                    "description": "The webhook's signing secret, shown once on creation or replacement.",
+                    "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                     "type": ["string", "null"]
+                  },
+                  "secret_issued": {
+                    "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                    "type": ["boolean", "null"]
                   },
                   "url": {
                     "description": "Where a webhook trigger receives events.",
@@ -78989,6 +79170,7 @@
                   "created_by",
                   "url",
                   "secret",
+                  "secret_issued",
                   "node_id"
                 ],
                 "type": "object"
@@ -79221,6 +79403,17 @@
                     "type": "object"
                   },
                   {
+                    "description": "The Conductor finished work the Duty handed to it (#1659). Managed by\nthe Duty like [`Self::Watcher`]: the trigger API never creates one.",
+                    "properties": {
+                      "kind": {
+                        "enum": ["conductor_result"],
+                        "type": "string"
+                      }
+                    },
+                    "required": ["kind"],
+                    "type": "object"
+                  },
+                  {
                     "description": "An event another Node sends (#1013): a Node of the same Tenant when\nthe Tenant's policy lets its sender use this Duty's Node, a Node of\nanother Tenant only when this Tenant registered it. `from_node`, when\nset, admits only that Node's events.",
                     "properties": {
                       "from_node": {
@@ -79305,8 +79498,12 @@
                     "type": ["string", "null"]
                   },
                   "secret": {
-                    "description": "The webhook's signing secret, shown once on creation or replacement.",
+                    "description": "The webhook's signing secret, shown once on creation or replacement. The\nTenant Configurator never receives it (#1675).",
                     "type": ["string", "null"]
+                  },
+                  "secret_issued": {
+                    "description": "Whether a webhook has a signing secret. It refuses every request until a\nperson issues one.",
+                    "type": ["boolean", "null"]
                   },
                   "url": {
                     "description": "Where a webhook trigger receives events.",
@@ -79325,6 +79522,7 @@
                   "created_by",
                   "url",
                   "secret",
+                  "secret_issued",
                   "node_id"
                 ],
                 "type": "object"
@@ -79370,6 +79568,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConductorWork": {
+            "additionalProperties": false,
+            "description": "Work a Router hands to the Conductor instead of the Duty's own target.",
+            "properties": {
+              "goal": {
+                "description": "What the Conductor has to reach. It is an instruction, so what the event\nsays belongs in the Task's description, which the Conductor reads as data.",
+                "type": "string"
+              }
+            },
+            "required": ["goal"],
+            "type": "object"
+          },
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
@@ -79532,16 +79742,25 @@
           },
           "EventSource": {
             "description": "How an event entered a Duty's durable intake (#1656).",
-            "enum": [
-              "webhook",
-              "duty_completed",
-              "node_event",
-              "watcher",
-              "topic",
-              "delayed",
-              "data_change"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "webhook",
+                  "duty_completed",
+                  "node_event",
+                  "watcher",
+                  "topic",
+                  "delayed",
+                  "data_change"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "What the Conductor reached with work this Duty handed to it (#1659).",
+                "enum": ["conductor_result"],
+                "type": "string"
+              }
+            ]
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -79578,9 +79797,24 @@
                     "enum": ["task"],
                     "type": "string"
                   },
+                  "conductor": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ConductorWork"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Hand this Task to the Conductor, whatever carries the Duty out."
+                  },
                   "description": {
                     "default": "",
                     "type": "string"
+                  },
+                  "key": {
+                    "description": "What the Task is about, at most 256 bytes. While a Task started under\na key is open, an event with that key goes to it and starts no second\none, and an unchanged event does not wake it (#1659).",
+                    "type": ["string", "null"]
                   },
                   "title": {
                     "type": "string"
@@ -80390,6 +80624,10 @@
                   }
                 ]
               },
+              "conductor": {
+                "description": "Its work goes to the Conductor, which chooses the team (#1659).",
+                "type": "boolean"
+              },
               "created_by_task": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -80441,6 +80679,7 @@
               "requester",
               "agent",
               "playbook",
+              "conductor",
               "state"
             ],
             "type": "object"
@@ -80926,6 +81165,10 @@
                 },
                 "type": "array"
               },
+              "conductor": {
+                "description": "The Conductor carries the Duty out, unless whoever installs it chooses\nan Agent (#1659).",
+                "type": "boolean"
+              },
               "goal": {
                 "type": ["string", "null"]
               },
@@ -81303,6 +81546,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -81519,6 +81766,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -81943,6 +82191,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -82159,6 +82411,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -82518,6 +82771,10 @@
                 ],
                 "description": "None follows the Requester's own default mode."
               },
+              "conductor": {
+                "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+                "type": "boolean"
+              },
               "completion_review": {
                 "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
                 "type": ["boolean", "null"]
@@ -82734,6 +82991,7 @@
               "goal",
               "agent",
               "playbook",
+              "conductor",
               "task_model",
               "trigger",
               "approval_mode",
@@ -86434,7 +86692,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -94282,7 +94540,7 @@
                 "type": "string"
               },
               {
-                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 \u00a76). A person guides or resumes it, or\nreplaces the Conductor.",
+                "description": "The Root Conductor ended two turns in a row leaving the same Conductor\nRequests undecided (ADR 0240 §6). A person guides or resumes it, or\nreplaces the Conductor.",
                 "enum": ["conductor_requests_unresolved"],
                 "type": "string"
               },
@@ -96573,6 +96831,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "ConductorWork": {
+            "additionalProperties": false,
+            "description": "Work a Router hands to the Conductor instead of the Duty's own target.",
+            "properties": {
+              "goal": {
+                "description": "What the Conductor has to reach. It is an instruction, so what the event\nsays belongs in the Task's description, which the Conductor reads as data.",
+                "type": "string"
+              }
+            },
+            "required": ["goal"],
+            "type": "object"
+          },
           "DutyEvent": {
             "description": "One event a Duty received.",
             "properties": {
@@ -96735,16 +97005,25 @@
           },
           "EventSource": {
             "description": "How an event entered a Duty's durable intake (#1656).",
-            "enum": [
-              "webhook",
-              "duty_completed",
-              "node_event",
-              "watcher",
-              "topic",
-              "delayed",
-              "data_change"
-            ],
-            "type": "string"
+            "oneOf": [
+              {
+                "enum": [
+                  "webhook",
+                  "duty_completed",
+                  "node_event",
+                  "watcher",
+                  "topic",
+                  "delayed",
+                  "data_change"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "What the Conductor reached with work this Duty handed to it (#1659).",
+                "enum": ["conductor_result"],
+                "type": "string"
+              }
+            ]
           },
           "RouterAction": {
             "description": "What a Router decided about one event.",
@@ -96781,9 +97060,24 @@
                     "enum": ["task"],
                     "type": "string"
                   },
+                  "conductor": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ConductorWork"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Hand this Task to the Conductor, whatever carries the Duty out."
+                  },
                   "description": {
                     "default": "",
                     "type": "string"
+                  },
+                  "key": {
+                    "description": "What the Task is about, at most 256 bytes. While a Task started under\na key is open, an event with that key goes to it and starts no second\none, and an unchanged event does not wake it (#1659).",
+                    "type": ["string", "null"]
                   },
                   "title": {
                     "type": "string"
@@ -101771,6 +102065,40 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -101897,6 +102225,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -101912,6 +102244,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -101948,7 +102291,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -102056,6 +102401,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -102070,8 +102426,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -102116,6 +102498,40 @@
     "responses": {
       "200": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -102242,6 +102658,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -102257,6 +102677,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -102293,7 +102724,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -102401,6 +102834,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -102415,8 +102859,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -102914,6 +103384,10 @@
                   }
                 ],
                 "description": "The Approval Mode of its Runs. None follows the Requester's own default."
+              },
+              "conductor": {
+                "description": "Hand each piece of work to the Conductor, which chooses the team, in\nplace of an Agent or a Playbook. `goal` says what it has to reach (#1659).",
+                "type": "boolean"
               },
               "goal": {
                 "description": "Write commands that must run as inline code spans in backticks.",
@@ -103425,6 +103899,40 @@
     "responses": {
       "201": {
         "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
           "AppPlacementDto": {
             "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
             "properties": {
@@ -103551,6 +104059,10 @@
                 "format": "date-time",
                 "type": "string"
               },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
               "declared_effects": {
                 "items": {
                   "type": "string"
@@ -103566,6 +104078,17 @@
               "id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
               },
               "name": {
                 "additionalProperties": {
@@ -103602,7 +104125,9 @@
               "withdrawn",
               "withdrawn_at",
               "created_at",
-              "cdn_urls"
+              "cdn_urls",
+              "listing",
+              "customized_from"
             ],
             "type": "object"
           },
@@ -103710,6 +104235,17 @@
               "source": {
                 "$ref": "#/components/schemas/AppSource"
               },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
               "versions": {
                 "items": {
                   "$ref": "#/components/schemas/AppVersionDto"
@@ -103724,8 +104260,34 @@
               "description",
               "versions",
               "serving",
-              "placements"
+              "placements",
+              "upstream_update"
             ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
             "type": "object"
           },
           "ViewerRestrictionDto": {
@@ -103819,6 +104381,611 @@
     "name": "tenant-app-version-withdraw",
     "path": "/api/tenant-apps/{app_id}/versions/{version}/withdraw",
     "query_parameters": [],
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "marketplace-take-in-app",
+    "path": "/api/marketplace/packages/{key}/app",
+    "query_parameters": [],
+    "responses": {
+      "201": {
+        "definitions": {
+          "AppListingOrigin": {
+            "description": "The Listing a Tenant's app version was taken from.",
+            "properties": {
+              "customizable": {
+                "type": "boolean"
+              },
+              "key": {
+                "description": "The Marketplace version's key.",
+                "type": "string"
+              },
+              "owner_tenant": {
+                "type": "string"
+              },
+              "package_id": {
+                "type": "string"
+              },
+              "repository": {
+                "description": "The Node that published it.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "repository",
+              "owner_tenant",
+              "package_id",
+              "version",
+              "customizable"
+            ],
+            "type": "object"
+          },
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "AppVersionDto": {
+            "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "approved_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "bundled_tools": {
+                "items": {
+                  "$ref": "#/components/schemas/BundledScriptToolDto"
+                },
+                "type": "array"
+              },
+              "cdn_urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "customized_from": {
+                "description": "`<app id>@<version>` of the app it was customized from.",
+                "type": ["string", "null"]
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "listing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AppListingOrigin"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The Marketplace Listing the version was taken from."
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "settings_schema": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "version": {
+                "type": "string"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              },
+              "withdrawn_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "source",
+              "name",
+              "description",
+              "declared_effects",
+              "bundled_tools",
+              "settings_schema",
+              "approved",
+              "approved_at",
+              "withdrawn",
+              "withdrawn_at",
+              "created_at",
+              "cdn_urls",
+              "listing",
+              "customized_from"
+            ],
+            "type": "object"
+          },
+          "BundledScriptToolDto": {
+            "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runtime": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "runtime", "description", "declared_effects"],
+            "type": "object"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          },
+          "TenantAppSummaryDto": {
+            "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "placements": {
+                "items": {
+                  "$ref": "#/components/schemas/AppPlacementDto"
+                },
+                "type": "array"
+              },
+              "serving": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ServingVersionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "upstream_update": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/UpstreamUpdateDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "A newer version of the app this one was customized from. Only a Tenant\nAdministrator is told."
+              },
+              "versions": {
+                "items": {
+                  "$ref": "#/components/schemas/AppVersionDto"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "name",
+              "description",
+              "versions",
+              "serving",
+              "placements",
+              "upstream_update"
+            ],
+            "type": "object"
+          },
+          "UpstreamUpdateDto": {
+            "description": "A newer version of the app a customized app came from (#1658 d42).",
+            "properties": {
+              "app_id": {
+                "type": "string"
+              },
+              "from": {
+                "description": "The version the customized app was made from.",
+                "type": "string"
+              },
+              "latest": {
+                "type": "string"
+              },
+              "listing": {
+                "description": "The Listing that offers it, when it is not in the Registry yet.",
+                "type": ["string", "null"]
+              },
+              "mergeable": {
+                "description": "Whether the newer version may be merged: a Listing can stop allowing\ncustomization.",
+                "type": "boolean"
+              }
+            },
+            "required": ["app_id", "from", "latest", "listing", "mergeable"],
+            "type": "object"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantAppSummaryDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-version-publish",
+    "path": "/api/tenant-apps/{app_id}/versions/{version}/publish",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PublishedAppDto": {
+            "description": "The published version and the digest others review.",
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              }
+            },
+            "required": ["key", "digest"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PublishedAppDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-version-trial",
+    "path": "/api/tenant-apps/{app_id}/versions/{version}/trial",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
     "source": "server/src/apps/tenant_apps/views.rs",
     "uuid_parameters": []
   }
