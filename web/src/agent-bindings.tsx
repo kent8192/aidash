@@ -116,12 +116,6 @@ export const defaults = [
   "duty_delete",
   "skill_asset_read",
 ];
-const legacySkillTools = ["skill_list", "skill_load", "skill_read"];
-const deferredDefaults = [
-  ...defaults.filter((name) => !legacySkillTools.includes(name)),
-  "skill_asset_read",
-];
-
 export type BindingPolicy = {
   exposure?: { version: string };
   agent_plugins?: AgentPluginRef[];
@@ -226,9 +220,8 @@ export function AgentBindings({
       : undefined) ?? `${t("unavailableEntity")} · ${binding.target.version}`;
   const bindings = value.bindings ?? [];
   const removed = removedTools(value.remove_default);
-  const deferred = policy?.exposure?.version === "deferred@1";
-  const tools = deferred ? deferredDefaults : defaults;
-  const skillTools = deferred ? ["skill_asset_read"] : legacySkillTools;
+  const tools = defaults;
+  const skillTools = ["skill_asset_read"];
   const requiredDefaults = (selected: Binding[]) => [
     ...(hasSkillBinding(
       selected,

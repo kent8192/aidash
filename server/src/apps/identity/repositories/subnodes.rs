@@ -348,6 +348,7 @@ impl CreateScope for Creation<'_> {
 					title,
 					scratch_space_id,
 					created_by: &created_by,
+					completion_review: None,
 				},
 			)
 			.await?;

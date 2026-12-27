@@ -4463,6 +4463,18 @@ impl<'a> Executor<'a> {
 					&& run.state.tool()?.finalizing
 					&& let Some(completion) = run.context.final_completion.clone()
 				{
+					let _ = record_final_turn(run)?;
+					if !self.prepare_before_complete(
+						outside,
+						home.as_ref(),
+						run,
+						token,
+						&completion,
+					)
+					.await?
+					{
+						return Ok(());
+					}
 					let abandon = run.state.tool()?.abandoning.iter().map(|task| task.id).collect::<Vec<_>>();
 					match home.complete(&run.completion_key(), &completion, &abandon).await {
 						Ok(message) => {
@@ -4934,12 +4946,26 @@ impl<'a> Executor<'a> {
 							store.save_run(run, token, RunEventKind::MessageReceived).await?;
 							return Ok(());
 						}
+						// The database fence sets this on its own copy. A review or
+						// retry must retain the same fence in the saved continuation.
+						run.state.tool_mut()?.finalizing = true;
 						// The final answer is a Model Turn without calls.
 						record_model_turn(
 							run,
 							&result.text,
 							&result.tool_calls,
 						)?;
+						if !self.prepare_before_complete(
+							outside,
+							home.as_ref(),
+							run,
+							token,
+							&completion,
+						)
+						.await?
+						{
+							return Ok(());
+						}
 						let abandon_ids: Vec<Uuid> = abandoning.iter().map(|task| task.id).collect();
 						let impossible = match home.complete(&key, &completion, &abandon_ids).await {
 							Ok(published) => {
@@ -6551,6 +6577,11 @@ impl<'a> Executor<'a> {
 					}
 					WaitingState::Approval { resume, .. }
 					| WaitingState::Reconciliation { resume, .. } => RunState::ToolCall(resume),
+					WaitingState::CompletionReview { review_id, resume } => {
+						return Box::pin(self.resume_completion_review(
+							outside, home.as_ref(), run, token, review_id, resume,
+						)).await;
+					}
 					// Only a direct External Agent seat waits for its account's hold.
 					WaitingState::ProfileHold { .. } => {
 						return Err(Error::Invalid(
@@ -7801,6 +7832,7 @@ mod approval;
 mod auxiliary;
 mod cache;
 mod completion;
+mod completion_review;
 mod conductor_gate;
 mod duty_script;
 mod external_agent;

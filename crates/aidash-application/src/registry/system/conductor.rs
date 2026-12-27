@@ -57,7 +57,7 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 15] = [
+pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
 	REQUESTS_VERSION,
 	DECISIONS_VERSION,
@@ -356,8 +356,8 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	} else {
 		&[]
 	};
-	// Only the Conductors from 0.1.17 onward answer Conductor Requests (ADR 0240).
-	// They also ask people about lost calls, so they pin that `human_request`.
+	// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
+	// It also asks people about lost calls, so it pins that `human_request`.
 	let request_tools = supports_conductor_requests(version)
 		.then(|| REQUEST_TOOLS.iter().chain(&["human_request"]))
 		.into_iter()
@@ -374,8 +374,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		if name == "human_request" {
 			target.version = LOST_CALL_HUMAN_REQUEST.into();
 		}
-		// Every earlier Conductor keeps the declarations before Conductor
+		// Older Conductors keep the declarations before Fold Verification and Conductor
 		// Requests; the pins below restore older ones still.
+		if version != VERSION && matches!(name, "topology_check" | "task_plan_apply") {
+			target.version = "1.4.0".into();
+		}
 		if !supports_conductor_requests(version)
 			&& let Some(prior) = crate::tools::conductor::version_before_requests(name)
 		{
@@ -875,8 +878,8 @@ mod tests {
 				include_str!("conducting-requests.md")
 			)
 		);
-		// 0.1.18 (ADR 0268) slims the resident guide to core rules + bundled
-		// references/*.md and defers rare Conductor tools.
+		// 0.1.18 combines the modular Conducting guide and deferred rare tools
+		// (ADR 0268) with Fold Verification tool upgrades (ADR 0271).
 		let mut expected_current = requests_agent.config.clone();
 		for operation in [
 			"task_plan_reject",
@@ -899,6 +902,12 @@ mod tests {
 		}
 		expected_current["bindings"][0]["target"]["version"] = json!(VERSION);
 		for binding in expected_current["bindings"].as_array_mut().unwrap() {
+			if matches!(
+				binding["alias"].as_str(),
+				Some("task_plan_apply" | "topology_check")
+			) {
+				binding["target"]["version"] = json!("1.5.0");
+			}
 			if let Some(alias) = binding["alias"].as_str()
 				&& DEFERRED_TOOLS.contains(&alias)
 			{
@@ -931,6 +940,7 @@ mod tests {
 		assert!(core_text.contains("Apply the split gate before adding multiple Participants"));
 		assert!(core_text.contains("When any answer is no, use a single-Participant `one` team"));
 		assert!(core_text.contains("five-part Goal brief"));
+		assert!(core_text.contains("fold_verification"));
 		// Each Conductor has exactly one human_request, in its required seat.
 		for (agent, version) in [
 			(&decisions_agent, "1.1.0"),

@@ -32,6 +32,7 @@ fn scope() -> Scope {
 			id: Uuid::from_u128(1),
 			title: "saved".into(),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -144,9 +145,18 @@ impl ThreadMutations for Scope {
 		assert_eq!(id, self.thread.id);
 		self.touch("owner_record")
 	}
-	async fn update_title(&mut self, id: Uuid, revision: i64, title: &str) -> Result<Thread> {
+	async fn update_thread(
+		&mut self,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+		completion_review: Option<Option<bool>>,
+	) -> Result<Thread> {
 		assert_eq!(id, self.thread.id);
 		self.touch("title_update")?;
+		if let Some(review) = completion_review {
+			self.thread.completion_review = review;
+		}
 		self.title_writes.push((revision, title.to_owned()));
 		Ok(self.thread.clone())
 	}

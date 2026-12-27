@@ -4,8 +4,8 @@ pub const ID: &str = "aidash.conductor";
 /// stopped worker reads there whether anything was committed (ADR 0258).
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.18";
-/// Conductor Requests (ADR 0240) with resident guide and eager schemas,
-/// before the modular Conducting guide and deferred rare schemas (ADR 0268).
+/// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271) and the
+/// modular Conducting guide with deferred rare schemas (ADR 0268).
 pub const REQUESTS_VERSION: &str = "0.1.17";
 /// Decisions about Deliverable Taints and Pilot Gates (ADR 0253), before
 /// Conductor Requests (ADR 0240) added `request_reply` and `resolves`.
@@ -119,7 +119,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	)
 }
 
-/// The Conductor Request tools (ADR 0240) only the current version binds.
+/// The Conductor Request tools (ADR 0240) introduced in 0.1.17.
 pub const REQUEST_TOOLS: &[&str] = &["request_reply"];
 
 /// The `human_request` a Conductor with Conductor Requests binds. It adds
@@ -836,7 +836,7 @@ mod tests {
 						| ASK_VERIFICATION_VERSION
 				)
 			);
-			// Only the Conductors with Conductor Requests answer them (ADR 0240).
+			// Conductors from 0.1.17 answer Conductor Requests (ADR 0240).
 			assert_eq!(
 				permits(ID, version, "request_reply"),
 				supports_conductor_requests(version),

@@ -569,12 +569,9 @@ impl AgentBindings {
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
 				"agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
-				"capability_search"
-				| "capability_describe"
-				| "capability_load"
-				| "skill_asset_read" => &["1.0.0"],
+				"capability_search" | "skill_asset_read" => &["1.0.0"],
+				"capability_describe" | "capability_load" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
-				"capability_describe" | "capability_load" => &["1.0.0"],
 				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
@@ -705,7 +702,9 @@ impl Entry {
 				&& let Some(item) = bindings.iter_mut().find(|item| {
 					matches!(
 						item.origin,
-						BindingOrigin::Required | BindingOrigin::SkillSupport
+						BindingOrigin::Required
+							| BindingOrigin::SkillSupport
+							| BindingOrigin::Default
 					) && item.binding.target.registry_deployment == node
 						&& item.binding.target.id == id
 				}) {
@@ -795,7 +794,8 @@ impl Entry {
 									.find(|item| {
 										matches!(
 											item.origin,
-											BindingOrigin::Required | BindingOrigin::SkillSupport
+											BindingOrigin::Required
+												| BindingOrigin::SkillSupport | BindingOrigin::Default
 										) && item.binding.target.registry_deployment == node
 											&& item.binding.target.id == id
 									})
@@ -1232,8 +1232,9 @@ impl QualifiedRef {
 			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
 			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"topology_apply" => "1.5.0",
-				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
+				// Fold Verification adds to the schemas embedded by the two plan tools.
+				"topology_apply" | "topology_check" | "task_plan_apply" => "1.5.0",
+				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "file_read"
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
 				"workspace_search"

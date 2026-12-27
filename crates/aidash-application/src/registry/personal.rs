@@ -189,6 +189,7 @@ pub async fn register(
 	}
 	scope.authorize(&registration.entry).await?;
 	let preview_source = registration.source.id.clone();
+	super::apply_definition_defaults(scope, &mut registration.entry).await;
 	super::validation::check_registration_pins(&registration.entry)?;
 	let mut input: aidash_domain::registry::bindings::AgentBindings =
 		serde_json::from_value(registration.entry.config.clone())?;
@@ -197,7 +198,6 @@ pub async fn register(
 	registration.documents = serde_json::to_value(&canonical)?;
 	registration.source =
 		super::bindings::private::attach(&mut registration.entry, node, &registration.documents)?;
-	super::apply_definition_defaults(scope, &mut registration.entry).await;
 	registration.entry.normalize_agent(node)?;
 	scope.authorize(&registration.source).await?;
 	register_definition(scope, validation, &registration.source, node).await?;

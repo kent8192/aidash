@@ -39,6 +39,7 @@ fn ocr_parallel_doc() -> Topology {
 		scaling: None,
 		completion_criteria: "Verify independent readings.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Process each page with two isolated readers.".into(),
 	}];
 	doc
@@ -60,6 +61,7 @@ fn ocr_ask_doc() -> Topology {
 		scaling: None,
 		completion_criteria: "Verify reading.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Reader asks reviewer.".into(),
 	}];
 	doc
@@ -516,6 +518,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			scaling: None,
 			completion_criteria: "Read.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "OCR.".into(),
 		},
 		LoadBalancing {
@@ -526,6 +529,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			scaling: None,
 			completion_criteria: "Review.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "Review.".into(),
 		},
 	];
@@ -594,6 +598,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		scaling: None,
 		completion_criteria: "Read page independently.".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "Chained pass.".into(),
 	}];
 	chained.entry_points.push("reader_a".into());
@@ -649,6 +654,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		scaling: None,
 		completion_criteria: "Read independently.".into(),
 		evidence_requirements: vec![independent.clone()],
+		fold_verification: None,
 		why: "Split origins.".into(),
 	}];
 	let errs = validate(&split_origin, &ALL_PARTICIPANTS);
@@ -694,6 +700,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		scaling: None,
 		completion_criteria: "Read.".into(),
 		evidence_requirements: vec![independent],
+		fold_verification: None,
 		why: "Back pass only.".into(),
 	}];
 	let errs = validate(&back_only, &ALL_PARTICIPANTS);

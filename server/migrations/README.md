@@ -1963,3 +1963,15 @@ and `registry/0125_playbook_definition_lock`, #2298) adds a tenant-scoped
 gateway function to lock and return exact Registry pins in key order. The
 existing single-definition function remains available. Reversal drops only
 the batch function.
+
+`workspaces/0161_completion_review_overrides` (after
+`workspaces/0160_record_write_digest`) adds nullable Completion Review
+overrides to Threads and Duties. Existing records inherit the Scratch Space
+default. Reversing it drops both overrides.
+
+`execution/0341_fold_verification_and_completion_reviews` (after
+`execution/0340_script_tool_model_calls` and `workspaces/0161_completion_review_overrides`)
+stores verification attempts per Fold target and decisions per Card (ADR 0271).
+PostgreSQL DDL enforces tenant isolation, references, and partial unique indexes
+for one verification per target and one open review per Thread. Reversal drops
+both tables and their history. Drain pending verifications and reviews first.

@@ -20,16 +20,28 @@ pub async fn create(
 	scope.record_owner(id).await?;
 	Ok(thread)
 }
-/// Rename a Thread; its title is the only attribute that changes.
+/// Rename a Thread without changing its Completion Review setting.
 pub async fn update(
 	scope: &mut dyn ThreadMutations,
 	id: Uuid,
 	revision: i64,
 	title: &str,
 ) -> Result<Thread> {
+	update_with_options(scope, id, revision, title, None).await
+}
+
+pub async fn update_with_options(
+	scope: &mut dyn ThreadMutations,
+	id: Uuid,
+	revision: i64,
+	title: &str,
+	completion_review: Option<Option<bool>>,
+) -> Result<Thread> {
 	scope.require_thread(id, "thread.read").await?;
 	scope.require_thread(id, "thread.update").await?;
-	scope.update_title(id, revision, title).await
+	scope
+		.update_thread(id, revision, title, completion_review)
+		.await
 }
 pub async fn create_task(
 	scope: &mut dyn ThreadMutations,

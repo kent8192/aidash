@@ -12,9 +12,27 @@ fn compact(schema: &serde_json::Value) -> String {
 	serde_json::to_string(schema).expect("a derived schema serialises")
 }
 
+/// Restore the document embedded in the 1.4.0 declarations, including the
+/// standalone Topology embedded by even earlier versions.
+pub(crate) fn before_fold_verification(schema: &serde_json::Value) -> serde_json::Value {
+	let mut prior = schema.clone();
+	if let Some(defs) = prior["$defs"].as_object_mut() {
+		defs.remove("FoldVerificationPolicy");
+		for name in ["PlannedTask", "LoadBalancing"] {
+			if let Some(fields) = defs
+				.get_mut(name)
+				.and_then(|def| def["properties"].as_object_mut())
+			{
+				fields.remove("fold_verification");
+			}
+		}
+	}
+	prior
+}
+
 // Frozen string selectors used by pre-ADR 0232 tool declarations.
 pub(crate) fn prior_media_schema(schema: &serde_json::Value) -> serde_json::Value {
-	let mut prior = schema.clone();
+	let mut prior = before_fold_verification(schema);
 	let Some(defs) = prior["$defs"].as_object_mut() else {
 		return prior;
 	};
@@ -103,7 +121,7 @@ fn before_requests(name: &str) -> &'static serde_json::Value {
 }
 
 /// Add what `human_request` 1.2.0 takes beyond 1.1.0: the lost tool call the
-/// question is about. Only the current Conductor binds that version.
+/// question is about. Conductors from 0.1.17 bind that version.
 pub(crate) fn add_uncertain_call(schema: &mut serde_json::Value) {
 	schema["properties"]["uncertain_call"] = json!({"type":"string","description":"The one tool call whose answer was lost, exactly as the refused migrate_item listed it. The person then states what became of that call. Ask once for each call."});
 }
@@ -214,12 +232,12 @@ pub(super) fn invocation_schema<'a>(
 	use aidash_domain::tool::conductor::{
 		ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
 		MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION, SETTLEMENT_VERSION,
-		WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
+		WORK_QUEUE_ITEMS_VERSION, supports_conductor_requests, uses_playbooks,
 	};
 	if run.agent_id != ID {
 		return &tool.schema;
 	}
-	if aidash_domain::tool::conductor::supports_conductor_requests(&run.agent_version) {
+	if supports_conductor_requests(&run.agent_version) {
 		return if tool.name == "human_request" {
 			&LOST_CALL_SCHEMA
 		} else {

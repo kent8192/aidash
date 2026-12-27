@@ -131,3 +131,5 @@ Read the bundled reference files with `skill_asset_read` only when that workflow
 - `references/work-queue-acceptance.md`: Work Queue boundary rules, `load_balancing.source`, `queue_enqueue` waves, `queue_wave_read`, downstream `acceptance`, and structured `$input` media evidence.
 - `references/graph-view-edits.md`: Applying or refusing Graph View team edits sent by a person.
 - `references/back-pass-examples.md`: Complete Topology JSON examples for Back Passes and Work Queues.
+
+For cross-task checks, set `fold_verification` on a planned Task or `load_balancing` queue. Supply a command, `integration_criteria` for the Goal judge, or both. Checks run on the combined files before each Fold. Only a person may answer Completion Review.

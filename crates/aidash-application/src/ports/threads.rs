@@ -13,6 +13,7 @@ pub trait ConversationScope: Send {
 		title: &str,
 		node: Option<&NodeName>,
 		scratch_space_id: Option<Uuid>,
+		completion_review: Option<bool>,
 	) -> Result<Thread>;
 	async fn thread_context(&mut self, thread: Uuid) -> Result<()>;
 	async fn require_thread(&mut self, action: &str) -> Result<()>;
