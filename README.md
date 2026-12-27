@@ -475,6 +475,8 @@ Use `scripts/test-acceptance.sh` to build the current checkout's binary and fron
 
 The script's default run keeps only the browser specs tagged `@golden-path`, which need the state its scenarios create. `scripts/test-acceptance.sh --browser-suite` runs every other browser spec after the Node setup alone, so a Golden Path failure does not hide the browser suite. CI runs the two modes as separate jobs.
 
+The default acceptance run first tests the release Worker with two Tokio threads. Two Agents race to claim one Task, then a coordinator delegates a child. Both cases run with `RUST_MIN_STACK` unset and again with an explicit 32 MiB stack. To run only these checks against an existing release build, use `python3 scripts/e2e_worker_stack.py --binary /path/to/release/aidash` with `manage` in the same directory and Docker Compose available.
+
 The Golden Path starts its own disposable PostgreSQL and NATS Compose services and provisions Workload Certificates for its servers, workers, and migrations.
 
 For browser tests, keep that completed fixture environment running in one terminal:
