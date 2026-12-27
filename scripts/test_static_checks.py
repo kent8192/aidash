@@ -3892,7 +3892,14 @@ class TxOwnerTests(unittest.TestCase):
         self.assertNotIn("helpers.rs:15:", joined)
 
         allowlist = {
-            ("server/src/helpers.rs", "bad", "tx-owner"): (7, "permanent", "approved control"),
+            ("server/src/helpers.rs", "bad", "tx-owner"): {
+                "path": "server/src/helpers.rs",
+                "site": "bad",
+                "kind": "tx-owner",
+                "count": 7,
+                "stage": "permanent",
+                "reason": "approved control",
+            }
         }
         tree.write(
             "server/src/helpers.rs",
