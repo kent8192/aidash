@@ -99,7 +99,7 @@ async function core(page: Page, options: Parameters<typeof setup>[1] = {}) {
           version: "1.0.0",
           kind: "source",
           name: { en: "Reviewed Skills" },
-          config: {},
+          config: { source: { adapter: "skill_roots" } },
         },
         {
           id: "conversation-memory",
@@ -213,6 +213,109 @@ async function core(page: Page, options: Parameters<typeof setup>[1] = {}) {
   });
   return { ...fixture, calls };
 }
+
+async function openAgentSettings(page: Page) {
+  await core(page);
+  await page.route("**/api/registry/*/*/secret-readiness", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("**/api/registry?kind=agent", (route) =>
+    route.fulfill({
+      json: ["alpha", "beta", "deferred"].map((id) => ({
+        id,
+        version: "1.0.0",
+        kind: "agent",
+        name: { en: id },
+        config: {
+          ...minimalAgentConfig(),
+          ...(id === "deferred" ? { exposure: { version: "deferred@1" } } : {}),
+        },
+      })),
+    }),
+  );
+  await page.goto("/settings?view=agents");
+  const panel = page.locator("details").filter({
+    has: page.locator("summary", {
+      hasText: "Agent capabilities, Skills and original references",
+    }),
+  });
+  await panel.locator("summary").click();
+  return panel;
+}
+
+test("Agent capability retries reuse keys only for the same Agent", async ({
+  page,
+}) => {
+  const panel = await openAgentSettings(page);
+  const calls: { path: string; key: string }[] = [];
+  await page.route("**/api/agents/*/capabilities", (route) => {
+    const request = route.request();
+    calls.push({
+      path: new URL(request.url()).pathname,
+      key: request.postDataJSON().idempotency_key,
+    });
+    if (calls.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { catalog_approval_required: true } });
+  });
+  const source = panel.getByLabel("Source Agent version");
+  const save = panel.getByRole("button", { name: "Save a new version" });
+  await source.selectOption("alpha@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  await source.selectOption("beta@1.0.0");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  expect(calls.map((c) => c.path)).toEqual([
+    "/api/agents/alpha/capabilities",
+    "/api/agents/alpha/capabilities",
+    "/api/agents/beta/capabilities",
+  ]);
+  expect(calls[0].key).toBeTruthy();
+  expect(calls[1].key).toBe(calls[0].key);
+  expect(calls[2].key).toBeTruthy();
+  expect(calls[2].key).not.toBe(calls[0].key);
+});
+
+test("Agent settings follow the pinned Skill exposure policy", async ({
+  page,
+}) => {
+  const panel = await openAgentSettings(page);
+  const source = panel.getByLabel("Source Agent version");
+  const tool = (name: string) =>
+    panel.getByRole("checkbox", { name, exact: true });
+  await source.selectOption("alpha@1.0.0");
+  await expect(tool("skill_list")).toBeEnabled();
+  await expect(tool("skill_asset_read")).toHaveCount(0);
+  await source.selectOption("deferred@1.0.0");
+  for (const name of ["skill_list", "skill_load", "skill_read"])
+    await expect(tool(name)).toHaveCount(0);
+  const asset = tool("skill_asset_read");
+  await asset.uncheck();
+  const saved: Record<string, unknown>[] = [];
+  await page.route("**/api/agents/deferred/capabilities", (route) => {
+    saved.push(route.request().postDataJSON());
+    return route.fulfill({ json: { catalog_approval_required: true } });
+  });
+  const save = panel.getByRole("button", { name: "Save a new version" });
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.1");
+  expect(saved[0].remove_default).toEqual(["skill_asset_read"]);
+  expect(saved[0]).not.toHaveProperty("exposure");
+  await panel
+    .getByLabel("Item to add")
+    .selectOption("source:skill-source@1.0.0");
+  await panel
+    .getByRole("button", { name: "Add to this Agent", exact: true })
+    .click();
+  await expect(asset).toBeChecked();
+  await expect(asset).toBeDisabled();
+  await panel.getByLabel("New immutable version").fill("1.0.2");
+  await save.click();
+  await expect(panel.getByRole("status")).toContainText("Saved 1.0.2");
+  expect(saved[1].remove_default).toEqual([]);
+});
 
 test("Binding setup saves explicit Sources and Host packages in a new immutable version", async ({
   page,

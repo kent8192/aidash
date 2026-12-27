@@ -6,6 +6,7 @@ import { Button } from "../components/ui/button";
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "../transport";
+import type { BindingPolicy } from "../agent-bindings";
 import type { Entry } from "../types";
 import { Field, useI18n } from "../ui";
 import { post } from "./client";
@@ -16,8 +17,11 @@ import {
 } from "./configuration";
 import { SecretReadiness } from "./secret-readiness";
 import type { SecretReadinessFact } from "./secret-readiness-model";
-type Agent = Pick<Entry, "id" | "version" | "kind" | "name" | "installation"> & {
-  config: Partial<CoreConfiguration>;
+type Agent = Pick<
+  Entry,
+  "id" | "version" | "kind" | "name" | "installation"
+> & {
+  config: Partial<CoreConfiguration> & BindingPolicy;
 };
 
 // Deployment definitions (ADR 0033) and Marketplace installations cannot be
@@ -67,7 +71,9 @@ export function AgentCapabilities() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
-  const request = useRef<{ body: string; key: string } | undefined>(undefined);
+  const request = useRef<{ signature: string; key: string } | undefined>(
+    undefined,
+  );
   return (
     <details className={panelClass}>
       <summary>
@@ -114,6 +120,7 @@ export function AgentCapabilities() {
           </Field>
           <CapabilityConfiguration
             node={session.data?.node_id}
+            policy={agent.config}
             value={configuration}
             change={setConfiguration}
           />
@@ -137,16 +144,17 @@ export function AgentCapabilities() {
                   new_version: version,
                   ...configuration,
                 };
-                const signature = JSON.stringify(body);
-                if (request.current?.body !== signature)
+                const path = `/agents/${encodeURIComponent(agent.id)}/capabilities`;
+                const signature = JSON.stringify([path, body]);
+                if (request.current?.signature !== signature)
                   request.current = {
-                    body: signature,
+                    signature,
                     key: crypto.randomUUID(),
                   };
-                await post(
-                  `/agents/${encodeURIComponent(agent.id)}/capabilities`,
-                  { ...body, idempotency_key: request.current.key },
-                );
+                await post(path, {
+                  ...body,
+                  idempotency_key: request.current.key,
+                });
                 setSaved(
                   ja
                     ? `${version} を保存しました。管理者の利用承認後に選択できます。`
