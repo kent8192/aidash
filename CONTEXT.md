@@ -291,6 +291,10 @@ _Avoid_: lock timeout, transaction pending
 An External Identity mapped to a subject that its Tenant's policy permits to decide Registration Requests addressed to that Tenant, issue its Invitations, create user subjects for approved requests, place user and agent subjects in Assignable Groups, disable that Tenant's Mappings, and read and replace that Tenant's policy. It needs no Tenant Binding, and it remains an ordinary user of the Tenant through the same Mapping. Aidash refuses any change by a Tenant's own members that would leave it without a Tenant Administrator.
 _Avoid_: tenant admin, tenant operator, owner, scoped Deployment Administrator
 
+**Initial Policy**:
+The policy Aidash gives a new Tenant. It includes the Assignable Groups `administrators` and `members` and the policies that grant them access. A whole-policy replacement can remove these entries. The Tenant's current policy determines who can administer it.
+_Avoid_: standard groups, default policy, built-in groups
+
 **Assignable Group**:
 A group that a Tenant's policy marks as one Tenant Administrators may add user and agent subjects to or remove them from without replacing the policy. It is the only authority a Tenant Administrator can confer without permission to replace the policy.
 _Avoid_: admin group, delegable role

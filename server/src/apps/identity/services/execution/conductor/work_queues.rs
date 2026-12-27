@@ -42,7 +42,7 @@ pub(super) mod source;
 mod taint;
 
 use super::{
-	Access, Error, Federation, Result, Saved,
+	Access, Error, ExchangeFiles, Federation, Result, Saved,
 	entry_inputs::{PlanInputs, admit_to_run},
 	nodes, plan, teams,
 };
@@ -4674,7 +4674,7 @@ pub(crate) async fn persist_state_in_tx(
 /// Handle a Participant tool call (`ask`, `pass`, `work_return`, `write_note`, `topology_request`)
 /// scoped inside one Work Queue Item's internal Topology.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn participate_in_item<'a>(
+pub(super) fn participate_in_item<'a>(
 	access: &'a mut Access,
 	f: &'a Federation,
 	state: &'a mut Saved,
@@ -4685,7 +4685,7 @@ pub(crate) fn participate_in_item<'a>(
 	who: &'a str,
 	op: &'a str,
 	input: &'a Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&'a ExchangeFiles>,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(participate_in_item_inner(
 		access,
@@ -4714,7 +4714,7 @@ async fn participate_in_item_inner(
 	who: &str,
 	op: &str,
 	input: &Value,
-	file_exchange: Option<Uuid>,
+	file_exchange: Option<&ExchangeFiles>,
 ) -> Result<Value> {
 	if op == "queue_enqueue" {
 		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
@@ -5302,7 +5302,7 @@ async fn participate_in_item_inner(
 				}
 			}
 
-			let drive_job = if let Some(ex_id) = file_exchange {
+			let drive_job = if let Some(prepared) = file_exchange {
 				let mut exchange = files::archive(
 					access,
 					f,
@@ -5310,8 +5310,7 @@ async fn participate_in_item_inner(
 					task.id,
 					key,
 					text,
-					ex_id,
-					input,
+					prepared,
 					state.cause(),
 				)
 				.await?;
@@ -5353,7 +5352,7 @@ async fn participate_in_item_inner(
 							.push(exchange.clone());
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5522,7 +5521,7 @@ async fn participate_in_item_inner(
 				)
 				.await?;
 			}
-			let drive_job = if let Some(ex_id) = file_exchange {
+			let drive_job = if let Some(prepared) = file_exchange {
 				let exchange = files::archive(
 					access,
 					f,
@@ -5530,8 +5529,7 @@ async fn participate_in_item_inner(
 					task.id,
 					key,
 					text,
-					ex_id,
-					input,
+					prepared,
 					state.cause(),
 				)
 				.await?;
@@ -5550,7 +5548,7 @@ async fn participate_in_item_inner(
 						}
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5824,7 +5822,7 @@ async fn participate_in_item_inner(
 					.await?;
 				}
 			}
-			let drive_job = if let Some(ex_id) = file_exchange {
+			let drive_job = if let Some(prepared) = file_exchange {
 				let exchange = files::archive(
 					access,
 					f,
@@ -5832,8 +5830,7 @@ async fn participate_in_item_inner(
 					task.id,
 					key,
 					text,
-					ex_id,
-					input,
+					prepared,
 					state.cause(),
 				)
 				.await?;
@@ -5848,7 +5845,7 @@ async fn participate_in_item_inner(
 						}
 					});
 				}
-				Some(ex_id)
+				Some(prepared.id)
 			} else {
 				None
 			};
@@ -5903,9 +5900,9 @@ async fn participate_in_item_inner(
 			}
 			// Archive once. Only the recipients of this note receive a copy,
 			// even when the board has other members or a reader is deferred.
-			let exchange = if let Some(id) = file_exchange {
+			let exchange = if let Some(prepared) = file_exchange {
 				Some(
-					files::archive(access, f, run, task.id, key, text, id, input, state.cause())
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
 						.await?,
 				)
 			} else {
@@ -5957,8 +5954,8 @@ async fn participate_in_item_inner(
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
 			out["status"] = json!("noted");
-			if let Some(job_id) = file_exchange {
-				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
+			if let Some(prepared) = file_exchange {
+				out["drive_archive"] = json!({"job_id": prepared.id, "status": "pending"});
 			}
 			Ok(out)
 		}
