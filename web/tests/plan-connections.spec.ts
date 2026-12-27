@@ -202,7 +202,9 @@ async function setup(
         return route.fulfill({
           json: {
             attempt_id,
-            expires_at: new Date(Date.now() + 900_000).toISOString(),
+            expires_at: new Date(
+              (await page.evaluate(() => Date.now())) + 900_000,
+            ).toISOString(),
             authorization_url: consent,
             redirect_uri: options.listening
               ? redirect
