@@ -1722,6 +1722,7 @@ impl WorkQueueState {
 				item.retry_of = item.child_task_id.take().or(item.retry_of);
 				item.pass = None;
 				item.attempts = 0;
+				item.clear_waits();
 			}
 		}
 	}
@@ -1842,12 +1843,14 @@ impl WorkQueueState {
 		reason: String,
 	) {
 		let scope = format!("acp:{}:{}", profile.requester, profile.harness);
-		let generation = match self.outage_hold.as_ref() {
+		// Always mint a fresh monotonic per-item outage generation so re-opening
+		// the same Item attempt while a sibling remains held can never reuse a
+		// previously released generation (ADR 0227 §6).
+		self.outage_generation = self.outage_generation.saturating_add(1);
+		let item_generation = self.outage_generation;
+		let hold_generation = match self.outage_hold.as_ref() {
 			Some(existing) if existing.dependency_scope == scope => existing.generation,
-			_ => {
-				self.outage_generation = self.outage_generation.saturating_add(1);
-				self.outage_generation
-			}
+			_ => item_generation,
 		};
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::WaitingOutage;
@@ -1856,7 +1859,7 @@ impl WorkQueueState {
 			item.outage_scope = Some(OutageHoldScope {
 				dependency_scope: scope.clone(),
 				attempt: item.attempts,
-				generation,
+				generation: item_generation,
 			});
 			item.outage_continuation = None;
 		}
@@ -1865,7 +1868,7 @@ impl WorkQueueState {
 			reason,
 			reset_at,
 			metered_fallback_forbidden: true,
-			generation,
+			generation: hold_generation,
 		});
 	}
 
@@ -2204,14 +2207,17 @@ impl WorkQueueState {
 		item.outage_continuation = Some(continuation);
 		let others_held_on_scope = self.items.values().any(|other| {
 			other.status == QueueItemStatus::WaitingOutage
-				&& other.outage_scope.as_ref().is_some_and(|s| {
-					s.dependency_scope == dependency_scope && s.generation == generation
-				})
+				&& other
+					.outage_scope
+					.as_ref()
+					.is_some_and(|s| s.dependency_scope == dependency_scope)
 		});
 		if !others_held_on_scope
-			&& self.outage_hold.as_ref().is_some_and(|h| {
-				h.dependency_scope == dependency_scope && h.generation == generation
-			}) {
+			&& self
+				.outage_hold
+				.as_ref()
+				.is_some_and(|h| h.dependency_scope == dependency_scope)
+		{
 			self.outage_hold = None;
 		}
 		Ok(())
@@ -2385,6 +2391,11 @@ impl QueueItemRecord {
 		self.held_by_hold_ids.clear();
 		self.unreconciled.clear();
 		self.keeps_slot = false;
+		self.slot_parked = false;
+		self.resume_authorized = false;
+		self.parked_intervention_id = None;
+		self.parked_intervention_generation = None;
+		self.parked_intervention_kind = None;
 	}
 
 	/// Whether the item waits for a profile hold or for a reconciliation.
@@ -3386,6 +3397,117 @@ mod tests {
 		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
 		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingOutage);
 		assert!(q.outage_hold.is_some());
+	}
+
+	#[test]
+	fn reopening_same_attempt_outage_while_sibling_held_mints_new_generation() {
+		let mut q = WorkQueueState::new("q", Some(2));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let alice = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		q.record_acp_allowance_exhausted("a", &alice, None, "quota".into());
+		let a_gen_1 = q.items["a"].outage_scope.as_ref().unwrap().generation;
+		q.record_acp_allowance_exhausted("b", &alice, None, "quota".into());
+		let b_gen = q.items["b"].outage_scope.as_ref().unwrap().generation;
+		assert_ne!(a_gen_1, b_gen);
+
+		// Release A while B stays held on the same scope.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"a",
+			1,
+			a_gen_1,
+			OutageContinuation::NewTaskInput,
+		)
+		.unwrap();
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+
+		// Re-open A on the same attempt while B retains the scope hold.
+		q.record_acp_allowance_exhausted("a", &alice, None, "quota again".into());
+		let a_gen_2 = q.items["a"].outage_scope.as_ref().unwrap().generation;
+		assert!(a_gen_2 > a_gen_1);
+		assert_ne!(a_gen_2, b_gen);
+
+		// Delayed duplicate release from A's first outage must be rejected.
+		assert_eq!(
+			q.resume_after_outage_scoped(
+				"acp:alice:claude_code",
+				"a",
+				1,
+				a_gen_1,
+				OutageContinuation::NewTaskInput,
+			),
+			Err("stale_holder")
+		);
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+
+		// Releasing A's fresh generation leaves B held and keeps outage_hold active.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"a",
+			1,
+			a_gen_2,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+
+		// Releasing B finally clears outage_hold.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"b",
+			1,
+			b_gen,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert!(q.outage_hold.is_none());
+	}
+
+	#[test]
+	fn reopening_failed_parked_item_clears_parking_metadata() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.circuit_breaker.threshold = 1;
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				safe,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+
+		assert!(q.record_logical_failure("a", "boom".into()));
+		assert!(!q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+		assert!(q.items["a"].parked_intervention_id.is_none());
+
+		q.resume_breaker(BreakerResumer::Conductor).unwrap();
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert!(!q.items["a"].slot_parked);
+		assert_eq!(q.next_runnable(|_| false, t(1)), Some("a"));
 	}
 
 	fn ext_profile(

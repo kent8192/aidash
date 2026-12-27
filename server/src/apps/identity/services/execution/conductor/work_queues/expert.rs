@@ -268,16 +268,16 @@ fn task_status_is_terminal(status: &str) -> bool {
 	matches!(status, "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED")
 }
 
-fn intervention_wake_key(
-	queue: &str,
-	item_id: &str,
-	seat: &str,
-	request_id: &str,
-	marker: &str,
-) -> String {
-	format!(
-		"{TEAM_NOTICE_PREFIX}{INTERVENTION_KEY_PART}:{queue}:{item_id}:{seat}:{request_id}:{marker}"
-	)
+fn intervention_wake_key(seat: &str, marker: &str) -> String {
+	format!("{TEAM_NOTICE_PREFIX}{INTERVENTION_KEY_PART}:{seat}:{marker}")
+}
+
+fn paused_wait_reason_prefix(seat: &str) -> String {
+	format!("External expert seat `{seat}` is paused pending Intervention")
+}
+
+fn is_paused_wait_reason_for(reason: &str, seat: &str) -> bool {
+	reason.starts_with(&paused_wait_reason_prefix(seat))
 }
 
 fn paused_wait_reason(
@@ -302,11 +302,11 @@ fn paused_wait_reason(
 	)
 }
 
-fn event_has_intervention_marker(history: &[QueueEvent], request_id: &str, marker: &str) -> bool {
+fn event_has_intervention_marker(history: &[QueueEvent], seat: &str, marker: &str) -> bool {
 	let marker_prefix = format!("marker={marker};");
 	history.iter().any(|e| {
 		e.operation == OP_EXPERT_INTERVENTION
-			&& e.request_id.as_deref() == Some(request_id)
+			&& e.to.as_deref() == Some(seat)
 			&& e.reason
 				.as_deref()
 				.is_some_and(|r| r.starts_with(&marker_prefix))
@@ -337,7 +337,7 @@ fn apply_paused_expert_to_item(
 	let wait = paused_wait_reason(queue, item_id, req, *kind, *input_admission);
 	let wait_update = pending_asker_wait_reason(participants, &req.asker, wait.clone());
 	let marker = liveness.marker();
-	if event_has_intervention_marker(&prog.history, &req.request_id, &marker) {
+	if event_has_intervention_marker(&prog.history, &req.target, &marker) {
 		return (false, wait_update, None);
 	}
 	super::push_progress_event(
@@ -365,7 +365,7 @@ fn apply_paused_expert_to_item(
 		"input_admission": input_admission_label(*input_admission),
 	});
 	let wake = PendingWake {
-		key: intervention_wake_key(queue, item_id, &req.target, &req.request_id, &marker),
+		key: intervention_wake_key(&req.target, &marker),
 		notice: QueueNotice::ExpertIntervention {
 			fields,
 			state: wait,
@@ -1641,6 +1641,7 @@ async fn recheck_inner(
 		}
 	}
 
+	let mut seen_intervention_wakes = BTreeSet::new();
 	for (queue_name, item_id, req, liveness) in paused_ops {
 		let participants = state
 			.runtime
@@ -1667,7 +1668,9 @@ async fn recheck_inner(
 			if let Some((asker, reason)) = wait_update {
 				wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
 			}
-			if let Some(wake) = wake {
+			if let Some(wake) = wake
+				&& seen_intervention_wakes.insert(wake.key.clone())
+			{
 				wakes.push(wake);
 			}
 		}
@@ -1732,6 +1735,19 @@ async fn recheck_inner(
 		let participants = exec.participants.clone();
 		let action = redelivery_for_run(&exec.history, &req.request_id, new_run_id, received);
 		if action == Redelivery::Skip {
+			// Restore the normal Ask wait reason when the same expert Run resumes
+			// from a Paused Intervention back to Live without needing redelivery.
+			if participants
+				.get(&req.asker)
+				.and_then(|p| p.wait_reason.as_deref())
+				.is_some_and(|w| is_paused_wait_reason_for(w, &req.target))
+				&& let Some((asker, reason)) = pending_asker_wait_reason(
+					&participants,
+					&req.asker,
+					redelivered_wait_reason(&req.target),
+				) {
+				wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+			}
 			continue;
 		}
 		if action == Redelivery::CheckPriorLedger
@@ -2606,6 +2622,30 @@ mod tests {
 		);
 		assert!(!second_changed);
 		assert!(second_wake.is_none());
+		// A second open Ask for the same paused seat and Intervention must not emit a duplicate wake.
+		let mut second_req = paused_req.clone();
+		second_req.request_id = "req-p2".into();
+		let (dup_changed, _, dup_wake) = apply_paused_expert_to_item(
+			Uuid::new_v4(),
+			"ocr",
+			"page-p",
+			&paused_exec.participants,
+			&mut prog,
+			&second_req,
+			&liveness,
+		);
+		assert!(!dup_changed);
+		assert!(dup_wake.is_none());
+		assert!(is_paused_wait_reason_for(
+			&paused_wait_reason(
+				"ocr",
+				"page-p",
+				&paused_req,
+				InterventionKind::ContextUnreducible,
+				InputAdmission::Accept
+			),
+			"ocr-expert"
+		));
 		prog.apply_to(&mut paused_exec);
 		assert_eq!(paused_exec.open_requests.len(), 1);
 		assert!(

@@ -342,25 +342,56 @@ async fn has_pending_external_operation(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
 ) -> Result<bool> {
+	use reinhardt::query::{
+		Alias, BinOper, Cond, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, types::PgBinOper,
+	};
+	let proof = |field: &str| {
+		Func::coalesce(vec![
+			Expr::col("result")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+					Expr::value(field),
+				)
+				.eq(Expr::value(serde_json::json!(true))),
+			Expr::value(false).into(),
+		])
+	};
+	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
 	let found: Option<i32> = crate::database::native::query_scalar(
-		&reinhardt::query::Query::select()
-			.expr(reinhardt::query::Expr::value(1_i32))
-			.from(reinhardt::query::Alias::new("core_operations"))
-			.and_where(
-				reinhardt::query::Expr::col("run_id").eq(reinhardt::query::Expr::value(run_id)),
+		&Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.cond_where(
+				Cond::any()
+					.add(Expr::col("state").is_in([
+						"prepared",
+						"submitted",
+						"running",
+						"cancelling",
+					]))
+					.add(Expr::col("state").eq("uncertain").and(stopped.not())),
 			)
-			.and_where(reinhardt::query::Expr::col("state").is_in([
-				"prepared",
-				"submitted",
-				"running",
-				"cancelling",
-			]))
 			.limit(1)
-			.to_string(reinhardt::query::PostgresQueryBuilder),
+			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
+	.scalar_optional(&mut *tx)
 	.await?;
-	Ok(found.is_some())
+	if found.is_some() {
+		return Ok(true);
+	}
+	let calls =
+		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, &[run_id]).await?;
+	for call in calls {
+		if call.outcome == crate::apps::execution::models::LostOutcome::Uncertain
+			&& HumanRequest::confirmed_outcome(&mut *tx, &call.key)
+				.await?
+				.is_none()
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 async fn read_tenant_deletion_marker(

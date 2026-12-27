@@ -475,6 +475,7 @@ struct RecipientIntervention {
 	protection: Protection,
 	resolvers: Vec<aidash_domain::intervention::Resolver>,
 	summary: Option<InterventionSummary>,
+	input_admission: &'static str,
 }
 
 enum RecipientCheck {
@@ -522,6 +523,7 @@ fn classify_recipient_intervention(
 	run: &Run,
 	open_intervention: Option<&InterventionSummary>,
 	tenant_deletion: Option<Uuid>,
+	input_admission: &'static str,
 ) -> Option<RecipientIntervention> {
 	let progress = derive_progress(
 		&run.state,
@@ -556,6 +558,7 @@ fn classify_recipient_intervention(
 				protection,
 				resolvers,
 				summary: open_intervention.cloned(),
+				input_admission,
 			})
 		}
 		_ => None,
@@ -976,8 +979,17 @@ async fn inspect_recipient(
 			.await?
 			.remove(&run.id);
 	let tenant_deletion = read_tenant_deletion_marker(&mut **tx, run.id).await?;
-	let intervention =
-		classify_recipient_intervention(&run, open_intervention.as_ref(), tenant_deletion);
+	let admission_label = match permission_blocker {
+		Some(BLOCKER_DENIED) => "refuse",
+		Some(_) => "defer",
+		None => "accept",
+	};
+	let intervention = classify_recipient_intervention(
+		&run,
+		open_intervention.as_ref(),
+		tenant_deletion,
+		admission_label,
+	);
 	if let Some(denied_or_pending) = permission_blocker {
 		return Ok(RecipientCheck::Hold {
 			code: denied_or_pending,
@@ -1240,7 +1252,7 @@ async fn notify_conductor_intervention_once(
 		"protection": info.protection,
 		"resolvers": info.resolvers,
 		"intervention": info.summary,
-		"input_admission": "accept",
+		"input_admission": info.input_admission,
 	});
 	let notice: [NoticeText; 1] = [QueueNotice::CollectorIntervention { fields }.into()];
 	tx.savepoint("wq_outbox_intervention").await?;
@@ -6114,16 +6126,29 @@ mod tests {
 		);
 		assert_eq!(classify_recipient_admission(&paused, false), Ok(()));
 		let summary = InterventionKind::ContextUnreducible.summary(Uuid::new_v4(), true);
-		let info = classify_recipient_intervention(&paused, Some(&summary), None).unwrap();
+		let info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "accept").unwrap();
 		assert_eq!(info.kind, InterventionKind::ContextUnreducible);
+		assert_eq!(info.input_admission, "accept");
 		assert_eq!(
 			info.marker,
 			format!("intervention:{}", summary.intervention_id)
 		);
+		let denied_info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "refuse").unwrap();
+		assert_eq!(denied_info.input_admission, "refuse");
+		let deferred_info =
+			classify_recipient_intervention(&paused, Some(&summary), None, "defer").unwrap();
+		assert_eq!(deferred_info.input_admission, "defer");
 		// Tenant deletion owns progress responsibility during grace period (ADR 0060).
 		assert!(
-			classify_recipient_intervention(&paused, Some(&summary), Some(Uuid::new_v4()))
-				.is_none()
+			classify_recipient_intervention(
+				&paused,
+				Some(&summary),
+				Some(Uuid::new_v4()),
+				"accept"
+			)
+			.is_none()
 		);
 
 		let allowance_wait = make_run(
@@ -6138,7 +6163,7 @@ mod tests {
 		);
 		assert_eq!(classify_recipient_admission(&allowance_wait, false), Ok(()));
 		assert_eq!(
-			classify_recipient_intervention(&allowance_wait, None, None)
+			classify_recipient_intervention(&allowance_wait, None, None, "accept")
 				.unwrap()
 				.kind,
 			InterventionKind::ExternalAgentAllowance

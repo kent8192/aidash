@@ -17,7 +17,22 @@ pub fn evaluate_slot_parking_safety(
 			&& (rec.item_task == run.task_id
 				|| rec.participants.values().any(|p| p.task == run.task_id))
 	});
-	let writer_fenced = run.lease_owner.is_none() && run.control == crate::RunControl::Paused;
+	// Every other participant and Run bound to this attempt must be ended/fenced
+	// before returning the entire item's concurrency slot (ADR 0227 §6).
+	let other_writers_fenced = attempt.is_some_and(|rec| {
+		let no_other_live_run = rec
+			.runs
+			.values()
+			.all(|other| other.run == run.id || !other.is_live());
+		let no_other_active_participant = rec
+			.participants
+			.values()
+			.all(|p| p.task == run.task_id || p.ended || p.status.is_terminal());
+		no_other_live_run && no_other_active_participant
+	});
+	let writer_fenced = run.lease_owner.is_none()
+		&& run.control == crate::RunControl::Paused
+		&& other_writers_fenced;
 	let side_effects_settled_or_fenced = !external_operation_pending
 		&& side_effects_fenced
 		&& !matches!(

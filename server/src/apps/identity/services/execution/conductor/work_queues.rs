@@ -5316,17 +5316,9 @@ async fn participate_in_item_inner(
 			}
 
 			let drive_job = if let Some(prepared) = file_exchange {
-				let mut exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let mut exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				exchange.request_id = Some(req_id.clone());
 				if !target_in_same_item {
 					let member = state
@@ -5535,17 +5527,9 @@ async fn participate_in_item_inner(
 				.await?;
 			}
 			let drive_job = if let Some(prepared) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in reply_recipients {
@@ -5836,17 +5820,9 @@ async fn participate_in_item_inner(
 				}
 			}
 			let drive_job = if let Some(prepared) = file_exchange {
-				let exchange = files::archive(
-					access,
-					f,
-					run,
-					task.id,
-					key,
-					text,
-					prepared,
-					state.cause(),
-				)
-				.await?;
+				let exchange =
+					files::archive(access, f, run, task.id, key, text, prepared, state.cause())
+						.await?;
 				if let Some(queue_rt) = state.runtime.queues.get_mut(&queue_name) {
 					let targets: BTreeSet<String> =
 						pass_res.destinations.values().flatten().cloned().collect();
@@ -6672,20 +6648,59 @@ pub(crate) fn item_eligible_for_activation(state: &Saved, queue: &str, item: &st
 
 async fn has_pending_external_operation(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	run_id: Uuid,
+	run_ids: &[Uuid],
 ) -> Result<bool> {
+	if run_ids.is_empty() {
+		return Ok(false);
+	}
+	use reinhardt::query::{BinOper, Cond, Func, types::PgBinOper};
+	let proof = |field: &str| {
+		Func::coalesce(vec![
+			Expr::col("result")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+					Expr::value(field),
+				)
+				.eq(Expr::value(serde_json::json!(true))),
+			Expr::value(false).into(),
+		])
+	};
+	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
 	let found: Option<i32> = native::query_scalar(
 		&Query::select()
 			.expr(Expr::value(1_i32))
 			.from(Alias::new("core_operations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
-			.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
+			.cond_where(
+				Cond::any()
+					.add(Expr::col("state").is_in([
+						"prepared",
+						"submitted",
+						"running",
+						"cancelling",
+					]))
+					.add(Expr::col("state").eq("uncertain").and(stopped.not())),
+			)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
+	.scalar_optional(&mut *tx)
 	.await?;
-	Ok(found.is_some())
+	if found.is_some() {
+		return Ok(true);
+	}
+	let calls =
+		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, run_ids).await?;
+	for call in calls {
+		if call.outcome == crate::apps::execution::models::LostOutcome::Uncertain
+			&& crate::apps::execution::models::HumanRequest::confirmed_outcome(&mut *tx, &call.key)
+				.await?
+				.is_none()
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Records an Intervention on a running Work Queue item, returning its slot
@@ -6720,7 +6735,12 @@ pub(crate) async fn park_paused_item_in_tx(
 		.and_then(|q| q.attempts.get(item_id))
 		.and_then(|m| m.get(&item.attempts))
 		.cloned();
-	let external_op_pending = has_pending_external_operation(tx, run.id).await?;
+	let mut attempt_runs = BTreeSet::from([run.id]);
+	if let Some(rec) = attempt_rec.as_ref() {
+		attempt_runs.extend(rec.runs.keys().copied());
+	}
+	let attempt_runs: Vec<Uuid> = attempt_runs.into_iter().collect();
+	let external_op_pending = has_pending_external_operation(tx, &attempt_runs).await?;
 	let safety = aidash_domain::topology::journal::evaluate_slot_parking_safety(
 		run,
 		&item,
