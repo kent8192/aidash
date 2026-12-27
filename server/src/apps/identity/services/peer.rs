@@ -1351,13 +1351,21 @@ mod authority_tests {
 			Error::CredentialUnauthorized(CredentialReason::Revoked),
 			Error::CredentialUnauthorized(CredentialReason::Expired),
 		] {
+			let denied = mapped_authority_error(error);
 			assert!(matches!(
-				mapped_authority_error(error),
+				denied,
 				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 			));
+			let response = denied.http_response();
+			assert_eq!(response.status, reinhardt::StatusCode::FORBIDDEN);
+			assert!(!response.headers.contains_key("www-authenticate"));
 		}
-		assert!(
-			matches!(mapped_authority_error(Error::Conflict("changed".into())), Error::Conflict(message) if message == "changed")
+
+		let conflict = mapped_authority_error(Error::Conflict("changed".into()));
+		assert!(matches!(&conflict, Error::Conflict(message) if message == "changed"));
+		assert_eq!(
+			conflict.http_response().status,
+			reinhardt::StatusCode::CONFLICT
 		);
 	}
 
