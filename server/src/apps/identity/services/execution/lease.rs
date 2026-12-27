@@ -533,7 +533,10 @@ impl WorkerAuthority {
 
 	/// Children under a lease may use only definitions the lease itself read. The
 	/// Run's own Agent is always one.
-	pub(super) async fn remember_agent(access: &mut Access, run: &RunMetadata) -> Result<()> {
+	pub(in crate::apps::identity::services::execution) async fn remember_agent(
+		access: &mut Access,
+		run: &RunMetadata,
+	) -> Result<()> {
 		catalog::entry(
 			access,
 			&aidash_domain::registry::EntityRef {

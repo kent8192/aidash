@@ -2523,6 +2523,7 @@ pub(crate) fn thread_mutations<'a>(
 		store,
 		scratch_policy: None,
 		requested_scratch: None,
+		requested_completion_review: None,
 	}
 }
 

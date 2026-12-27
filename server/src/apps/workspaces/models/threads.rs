@@ -71,4 +71,6 @@ pub struct Thread {
 	pub playbooks: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 	#[field(null = true)]
 	pub reference_snapshots: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub completion_review: Option<bool>,
 }

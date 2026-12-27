@@ -1094,7 +1094,8 @@ async fn beside_step<T: Send + 'static>(
 	output.value.map_err(Into::into)
 }
 
-struct NativeHome(Home);
+use super::task_pods::fold::gate;
+struct NativeHome(Home, std::sync::Mutex<Option<Arc<gate::Prepared>>>);
 
 #[async_trait]
 impl ExecutionHome for NativeHome {
@@ -1355,6 +1356,37 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
+	async fn prepare_completion(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		let _ = outside;
+		let (home, run, completion) = (self.0.clone(), run.clone(), completion.clone());
+		let (outcome, prepared) = beside_step(move |outside| {
+			Box::pin(async move { gate::prepare(outside, &home, &run, &completion).await })
+		})
+		.await?;
+		*self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.map(Arc::new);
+		Ok(outcome)
+	}
+	async fn completion_review_status(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		let _ = outside;
+		let (home, run) = (self.0.clone(), run.clone());
+		beside_step(move |outside| {
+			Box::pin(async move { gate::decision(outside, &home, &run, id).await })
+		})
+		.await
+	}
 	async fn complete(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1362,9 +1394,17 @@ impl ExecutionHome for NativeHome {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<aidash_domain::deliverable::Completion> {
-		Home::complete(&self.0, outside, key, completion, abandon)
-			.await
-			.map_err(Into::into)
+		let prepared = self
+			.1
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.take();
+		let result =
+			Home::complete_prepared(&self.0, key, completion, abandon, prepared.clone()).await;
+		if let Some(prepared) = prepared.and_then(Arc::into_inner) {
+			prepared.release().await;
+		}
+		result.map_err(Into::into)
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		Home::abandon_unassigned(&self.0, parent, ids)
@@ -2177,7 +2217,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			.map(|authority| authority as &dyn ExecutionAuthority)
 	}
 	fn home(&self, _run: &Run) -> Box<dyn ExecutionHome> {
-		Box::new(NativeHome(self.native_home()))
+		Box::new(NativeHome(self.native_home(), Default::default()))
 	}
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent> {
 		let _ = entry;

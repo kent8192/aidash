@@ -1459,9 +1459,16 @@ impl WorkerAuthority {
 		self.retake(&mut call)
 			.await
 			.map_err(authority_gone_after_effect)?;
-		self.lend_own_agent()
-			.await
-			.map_err(authority_gone_after_effect)?;
+		// Remember the Agent through the already-held `call` instead of
+		// calling `self.lend_own_agent()`, which would deadlock on the same
+		// `OwnedRwLockWriteGuard`.
+		let lent = match Self::remember_agent(call.access_mut()?, &run.metadata()).await {
+			Err(Error::ForbiddenBecause(_)) => Ok(()),
+			remembered => remembered,
+		};
+		if let Err(error) = lent {
+			return call.end(Err(authority_gone_after_effect(error))).await;
+		}
 		call.end(result).await
 	}
 

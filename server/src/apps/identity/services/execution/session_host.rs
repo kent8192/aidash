@@ -65,7 +65,8 @@ impl SessionHost {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
 		pods::require_app_writable_storage(&self.store, self.tenant()?, self.run.task_id).await?;
 		let mut fresh = self.access().await?;
-		if let Err(error) = WorkerAuthority::lend_own_agent(&mut fresh, &self.run).await {
+		if let Err(error) = WorkerAuthority::remember_agent(&mut fresh, &self.run.metadata()).await
+		{
 			return fresh.finish(Err(error)).await;
 		}
 		let authority = WorkerAuthority::new(

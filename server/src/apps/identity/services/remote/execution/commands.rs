@@ -339,6 +339,7 @@ async fn handle_once(
 			}
 		};
 	}
+	let tenant = access.identity.tenant.clone();
 	let result = effects::execute(&mut command_scope, command, agent)
 		.await
 		.map_err(Into::into);
@@ -350,7 +351,73 @@ async fn handle_once(
 	} else {
 		result
 	};
-	access.finish(result).await
+	let outcome = access.finish(result).await;
+	// Persist the Home-side Completion Review outside the rolled-back
+	// Effect::Complete transaction so a person can approve it and the remote
+	// Node's retry succeeds once approved without caching a false receipt.
+	if input.operation == "run_message_complete"
+		&& matches!(
+			&outcome,
+			Err(crate::Error::Conflict(msg))
+				if msg == "Completion Review required at Home before completing remote Root Task"
+		) && let (Ok(completion), Some(key)) = (
+		serde_json::from_value::<aidash_domain::deliverable::Completion>(
+			input.data["completion"].clone(),
+		),
+		input.data["key"].as_str(),
+	) {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		let admission = input.admission_id;
+		let key = key.to_owned();
+		let review_id = f
+			.store
+			.control_pool
+			.atomic(&scope, async |tx| {
+				use reinhardt::db::orm::Model;
+				let task_id: Uuid =
+					crate::apps::execution::models::RunInput::read_run(tx.as_mut(), admission)
+						.await?
+						.task_id;
+				let thread_id: Option<Uuid> = crate::apps::workspaces::models::Task::objects()
+					.filter(crate::apps::workspaces::models::Task::field_id().eq(task_id))
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?
+					.pop()
+					.map(|t| t.thread_id);
+				let Some(thread_id) = thread_id else {
+					return Ok(None);
+				};
+				let Some(thread) = crate::apps::workspaces::models::Thread::objects()
+					.filter(crate::apps::workspaces::models::Thread::field_id().eq(thread_id))
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?
+					.pop()
+				else {
+					return Ok(None);
+				};
+				let domain_thread: aidash_domain::Thread = thread.into();
+				let id = crate::apps::execution::repositories::completion_reviews::open_remote(
+					tx.as_mut(),
+					&tenant,
+					admission,
+					task_id,
+					&domain_thread,
+					&completion,
+					&key,
+				)
+				.await?;
+				Ok(Some(id))
+			})
+			.await?;
+		if let Some(id) = review_id {
+			return Err(crate::Error::Conflict(format!(
+				"Completion Review required at Home before completing remote Root Task (review_id={id})"
+			)));
+		}
+	}
+	outcome
 }
 
 async fn reconcile_terminal_replay(f: &Federation, node: &str, input: &Input) -> Result<Value> {

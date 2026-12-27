@@ -4383,12 +4383,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
-	let card_space = |card: Uuid| async move {
-		sqlx::query_scalar::<_, Uuid>("SELECT scratch_space_id FROM threads WHERE id = $1")
-			.bind(card)
-			.fetch_one(pool)
-			.await
-			.unwrap()
+	let card_settings = |card: Uuid| async move {
+		sqlx::query_as::<_, (Uuid, Option<bool>)>(
+			"SELECT scratch_space_id, completion_review FROM threads WHERE id = $1",
+		)
+		.bind(card)
+		.fetch_one(pool)
+		.await
+		.unwrap()
 	};
 
 	// Act / Assert: a space the Requester may not pick is refused.
@@ -4406,8 +4408,10 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 
 	// Act / Assert: "Run now" opens its Card in the named space.
 	input["scratch_space_id"] = json!(space);
+	input["completion_review"] = json!(false);
 	let registered = register(&c, host, input).await;
 	assert_eq!(registered["scratch_space_id"], json!(space));
+	assert_eq!(registered["completion_review"], false);
 	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
 	let run_now = || async {
 		let (status, started) = request(
@@ -4424,7 +4428,7 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 		(card, task)
 	};
 	let (card, task) = run_now().await;
-	assert_eq!(card_space(card).await, space);
+	assert_eq!(card_settings(card).await, (space, Some(false)));
 	finish_task(&c, task).await;
 
 	// Act / Assert: "default" moves later Tasks back to the Node's space.
@@ -4433,15 +4437,15 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 		&c.token,
 		"PATCH",
 		&format!("/api/duties/{duty}"),
-		json!({"scratch_space_id":"default"}),
+		json!({"scratch_space_id":"default","completion_review":null}),
 	)
 	.await;
 	assert_eq!(status, 200, "{changed}");
 	assert!(changed["scratch_space_id"].is_null(), "{changed}");
 	let (card, _) = run_now().await;
 	assert_eq!(
-		card_space(card).await,
-		card_space(duty_thread(&c, duty).await).await
+		card_settings(card).await,
+		(card_settings(duty_thread(&c, duty).await).await.0, None)
 	);
 	c.close().await;
 }

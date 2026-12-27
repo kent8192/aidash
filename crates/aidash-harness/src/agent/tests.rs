@@ -342,6 +342,9 @@ struct State {
 	/// How the Script tool call the Run was made for ends (#1657).
 	script_tool: Mutex<Option<Result<Value>>>,
 	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
+	seat_jobs: Mutex<Vec<ExternalAgentSeatJobRequest>>,
+	pre_completion_outcomes: Mutex<VecDeque<PreCompletionOutcome>>,
+	completion_review_states: Mutex<VecDeque<CompletionReviewDecisionState>>,
 	goal_attachment_digests: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::AttachmentDigest>>>,
 	goal_verified_reads: Mutex<VecDeque<Vec<aidash_domain::goal::evidence::VerifiedReadDigest>>>,
 	goal_verified_publications:
@@ -1117,9 +1120,13 @@ impl ExecutionStore for Backend {
 #[async_trait]
 impl ExecutionCatalog for Backend {
 	async fn get_for_run(&self, run: &Run, id: &str, version: &str) -> Result<Entry> {
-		let _ = (run, version);
+		let _ = version;
 		self.record("catalog");
-		Ok(self.entry(id))
+		let mut entry = self.entry(id);
+		if run.context.is_external_agent_seat() {
+			entry.kind = "external_agent".into();
+		}
+		Ok(entry)
 	}
 
 	fn skill_instructions(&self, entry: &Entry) -> Result<String> {
@@ -1432,6 +1439,36 @@ impl ExecutionHome for Backend {
 		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
 	}
+	async fn prepare_completion(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_completion: &aidash_domain::deliverable::Completion,
+	) -> Result<PreCompletionOutcome> {
+		self.record("home.prepare_completion");
+		Ok(self
+			.0
+			.pre_completion_outcomes
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or(PreCompletionOutcome::Proceed))
+	}
+	async fn completion_review_status(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_review_id: Uuid,
+	) -> Result<CompletionReviewDecisionState> {
+		self.record("home.completion_review_status");
+		Ok(self
+			.0
+			.completion_review_states
+			.lock()
+			.unwrap()
+			.pop_front()
+			.unwrap_or(CompletionReviewDecisionState::Pending))
+	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		let _ = parent;
 		self.record("home.abandon_unassigned");
@@ -1717,6 +1754,34 @@ impl ExecutionAuthority for Backend {
 
 #[async_trait]
 impl ExecutionEnvironment for Backend {
+	async fn submit_external_agent_seat_job(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		self.0.seat_jobs.lock().unwrap().push(request);
+		self.poll_external_agent_seat_job(run, Uuid::new_v4()).await
+	}
+	async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Ok(ExternalAgentSeatJobStatus {
+			operation_id,
+			state: "completed".into(),
+			result: json!({"status":"completed", "response":"Files updated"}),
+			profile: aidash_domain::external_agent::AcpProfileKey {
+				tenant: "acme".into(),
+				requester_subject: "requester".into(),
+				harness: run.context.external_agent_seat().unwrap().harness,
+			},
+			credential_generation: 1,
+			secret_scope: None,
+		})
+	}
+
 	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
 		Ok(self.0.external_services.clone())
 	}
@@ -2685,6 +2750,9 @@ fn fixture() -> Fixture {
 		duty_script: Default::default(),
 		script_tool: Mutex::new(None),
 		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
+		seat_jobs: Mutex::new(Vec::new()),
+		pre_completion_outcomes: Mutex::new(VecDeque::new()),
+		completion_review_states: Mutex::new(VecDeque::new()),
 		goal_attachment_digests: Mutex::new(VecDeque::new()),
 		goal_verified_reads: Mutex::new(VecDeque::new()),
 		goal_verified_publications: Mutex::new(VecDeque::new()),
@@ -10073,6 +10141,7 @@ async fn a_read_cut_to_fit_is_the_largest_one_that_fits_as_recorded(mut fixture:
 mod answer_deadline;
 mod approvals;
 mod batch;
+mod completion_review_and_fold_verification;
 mod decider;
 mod degraded;
 mod handover;
