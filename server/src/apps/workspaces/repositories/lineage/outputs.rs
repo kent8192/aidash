@@ -106,7 +106,7 @@ pub(crate) struct Output {
 }
 
 impl Output {
-	fn outside(version: &OutsideVersion) -> Self {
+	pub(crate) fn outside(version: &OutsideVersion) -> Self {
 		Self {
 			place: Place::Outside(version.clone()),
 			digest: None,
@@ -199,6 +199,24 @@ impl Output {
 			Place::Outside(version) => format!("outside:{}", serde_json::to_string(version)?),
 		};
 		Ok(DeliverableId::of_output(attempt, &locator))
+	}
+
+	/// Resolve retained notes by their exact pinned version within this Task.
+	/// The existing graph also covers ledgers written before note-time recording.
+	fn prior_outside(&self, graph: &LineageGraph, task: Uuid) -> Option<DeliverableId> {
+		let Place::Outside(version) = &self.place else {
+			return None;
+		};
+		let task = task.to_string();
+		graph
+			.produced()
+			.values()
+			.find(|made| {
+				made.producer_task()==task && graph.bindings_for(made.id()).iter().any(|binding| {
+matches!(binding, DeliverableBinding::OutsideVersion { version: saved, .. } if saved == version)
+})
+			})
+			.map(ProducedDeliverable::id)
 	}
 
 	fn produced(&self, attempt: AttemptId, task: Uuid) -> Result<ProducedDeliverable> {
@@ -609,6 +627,8 @@ impl Recorder {
 		let id = output.id(self.attempt)?;
 		let known = if self.graph.produced().contains_key(&id) {
 			Some(id)
+		} else if let Some(prior) = output.prior_outside(&self.graph, self.task) {
+			Some(prior)
 		} else if let Some(named) = self.named_by_attachment(output) {
 			Some(named)
 		} else if from_children.is_empty() {
@@ -1019,7 +1039,7 @@ pub(crate) async fn published_in(
 /// every file the completion publishes or attaches, whoever made it. A file of
 /// another Task that the attempt only passed on in an earlier Message is left out
 /// on purpose. It went to whoever that Message was for, whose own work rests on it.
-/// An Outside Version is always the work of the Run that declares it.
+/// Retained Outside Versions keep the attempt that first declared them.
 pub(crate) async fn completed_in(
 	tx: &mut dyn TransactionExecutor,
 	graph: &LineageGraph,
@@ -1027,6 +1047,13 @@ pub(crate) async fn completed_in(
 	completion: &Completion,
 ) -> Result<BTreeSet<DeliverableId>> {
 	let mut all = made_in(&mut *tx, graph, task).await?;
+	all.extend(
+		completion
+			.deliverable
+			.outside_versions
+			.iter()
+			.filter_map(|version| Output::outside(version).prior_outside(graph, task)),
+	);
 	all.extend(
 		published_in(
 			tx,
@@ -1365,7 +1392,12 @@ pub(crate) async fn hand_over_completion_in(
 	)
 	.await?;
 	for version in &completion.deliverable.outside_versions {
-		handed.insert(Output::outside(version).id(attempt)?);
+		let output = Output::outside(version);
+		handed.insert(
+			output
+				.prior_outside(&graph, task.id)
+				.unwrap_or(output.id(attempt)?),
+		);
 	}
 	handed.insert(DeliverableId::of_output(attempt, ITEM_RESULT));
 	handed.retain(|id| graph.produced().contains_key(id));

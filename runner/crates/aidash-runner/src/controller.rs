@@ -422,6 +422,7 @@ impl ControlPlane for Controller {
 					"freeze",
 					"status",
 					"node-cache",
+					"space-stream",
 					"v2_limits",
 					"v2_ready",
 					"read",

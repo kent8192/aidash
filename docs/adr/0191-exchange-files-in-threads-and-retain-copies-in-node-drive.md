@@ -24,8 +24,13 @@ use another authorized destination under the existing Drive rules.
 
 For a file exchange, include local Task Layer paths in `files` on `ask`, `pass`,
 `work_return` or `write_note`. An intended recipient receives attachment IDs and
-SHA-256 digests in its Thread. Call `attachment_copy` with the attachment ID to
-import it into the receiver's Task Layer. Its response contains the local path,
+SHA-256 digests in its Thread. A confirmed Task Plan input can name the original
+message without the exchange notice. Read that message with `thread_read`
+(`kind=message`) for the attachment ID, then read the attachment with
+`kind=attachment` and `representation=metadata` for `metadata.sha256`. This
+field is available for files delivered to the Run, including confirmed Node
+inputs, under the current read checks. Call `attachment_copy` with the attachment
+ID to import it into the receiver's Task Layer. Its response contains the local path,
 the byte count and the digest. Pass `expected_sha256` to make the copy fail
 unless the attachment has that digest; the recipient can then reject bytes that
 do not match what the sender reported.

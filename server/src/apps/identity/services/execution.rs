@@ -315,6 +315,7 @@ pub async fn note_outside_version(
 		Box::pin(async move {
 			invoke_run_tool(access, run, "deliverable_note").await?;
 			crate::apps::execution::repositories::deliverables::record(
+				store,
 				&mut **access.tx,
 				run,
 				key,
@@ -753,6 +754,33 @@ pub async fn delegate_with_model(
 		}
 		None => super::remote::execution::delegate(f, identity, task, node, agent, selection).await,
 	}
+}
+
+/// Called under the assignment Task lock. The receiver may already be
+/// queued even when its activation acknowledgement never reached Home.
+pub(crate) async fn select_generation_model(
+	access: &mut Access,
+	task: &aidash_domain::Task,
+	model: &aidash_domain::TaskModel,
+) -> Result<()> {
+	use aidash_application::ports::authorization::commands::effects::TaskModelSelection;
+	if crate::apps::identity::repositories::remote_grants::has_execution_for_revision(
+		&mut **access.tx,
+		task.id,
+		task.revision,
+	)
+	.await?
+	{
+		return Err(Error::Conflict(
+			"Remote execution pins the Task Model".into(),
+		));
+	}
+	set_task_model(
+		access,
+		task.id,
+		Some(&TaskModelSelection::Inherited(model.clone())),
+	)
+	.await
 }
 
 pub(crate) async fn set_task_model(
@@ -3666,6 +3694,25 @@ impl WorkerAuthority {
 		input: Value,
 		key: &'a str,
 	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+		self.drive_tool_before_restore(
+			outside,
+			store,
+			run,
+			(name, key),
+			input,
+			std::future::ready(()),
+		)
+	}
+
+	fn drive_tool_before_restore<'a>(
+		&'a self,
+		outside: &'a mut aidash_application::OutsideTx,
+		store: &'a Store,
+		run: &'a Run,
+		(name, key): (&'a str, &'a str),
+		input: Value,
+		before_restore: impl std::future::Future<Output = ()> + Send + 'a,
+	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 		Box::pin(async move {
 			if !run.is_local(store.deployment.as_str()) {
 				return Err(Error::ForbiddenBecause(
@@ -3785,11 +3832,10 @@ impl WorkerAuthority {
 				let mut placed = None;
 				let mut rounds = 0;
 				loop {
-					let access = Access::under_lease(outer.active_ref()?).await?;
 					match crate::apps::drives::tools::copy(
 						outside,
 						store,
-						access,
+						crate::apps::drives::tools::CopyAuthority::Worker(&mut outer),
 						run,
 						input.clone(),
 						placed.take(),
@@ -3812,8 +3858,13 @@ impl WorkerAuthority {
 					.await
 			};
 			if was_active && !outer.is_active() {
+				// A Drive copy or publication may already have committed. Loss
+				// of the step's authority must leave the invocation STARTED
+				// and withhold its receipt, never report a rejected call.
+				before_restore.await;
 				self.refresh_pod_file_authority(&mut outer, store, run)
-					.await?;
+					.await
+					.map_err(authority_gone_after_effect)?;
 			} else if !was_active && outer.is_active() {
 				outer.release().await?;
 			}
@@ -4850,7 +4901,7 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let lease = slot.active_mut()?;
 		// Read potential references under the outer lease before opening the mutation transaction.
-		catalog::list_in(lease, &Search::default()).await?;
+		catalog::pin_for_delegation(lease).await?;
 		let mut access = Access::under_lease(lease).await?;
 		let target = lease.delegation_task_read(task, &run.metadata()).await?;
 		if target.thread_id == run.thread_id && target.task_model.is_none() {
@@ -5512,11 +5563,26 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 	) -> Result<Value> {
-		self.worker_thread_record(thread, kind, id, true).await
+		self.worker_thread_record(thread, kind, id, true)
+			.await
+			.map(|(record, _)| record)
+	}
+
+	/// Keep the delivery decision from the same authorized read. A file
+	/// exchange can be delivered in the receiver's own Thread.
+	pub(crate) async fn tool_attachment_record(
+		&self,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<(Value, bool)> {
+		self.worker_thread_record(thread, "attachment", id, true)
+			.await
 	}
 
 	pub async fn thread_record(&self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value> {
-		self.worker_thread_record(thread, kind, id, false).await
+		self.worker_thread_record(thread, kind, id, false)
+			.await
+			.map(|(record, _)| record)
 	}
 
 	async fn worker_thread_record(
@@ -5525,7 +5591,7 @@ impl WorkerAuthority {
 		kind: &str,
 		id: Uuid,
 		tool: bool,
-	) -> Result<Value> {
+	) -> Result<(Value, bool)> {
 		let mut slot = self.access.write().await;
 		let access = slot.active_mut()?;
 		let source = if let Some(run) = access.read_run {
@@ -5544,6 +5610,7 @@ impl WorkerAuthority {
 			access.context["subnode_read_threads"] =
 				json!(conductor::teams::delivery_proof_threads(access, source).await?);
 		}
+		let delivered = source.is_some();
 		let source = source.unwrap_or(thread);
 		let result = if tool {
 			access.tool_thread_record(thread, source, kind, id).await
@@ -5551,7 +5618,7 @@ impl WorkerAuthority {
 			access.thread_record(source, kind, id).await
 		};
 		access.context = context;
-		result
+		result.map(|record| (record, delivered))
 	}
 
 	pub async fn thread_child_summary(

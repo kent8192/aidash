@@ -970,7 +970,7 @@ fn waiting_pending_state() -> Value {
 #[tokio::test]
 async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	#[future]
-	#[with(FakeRunner::with_staging())]
+	#[with(false, FakeRunner::with_staging())]
 	pod: Pod,
 ) {
 	let p = pod.await;

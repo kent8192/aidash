@@ -919,9 +919,11 @@ async fn an_open_request_refuses_idle_waits_and_the_second_refusal_pauses_the_co
 	let prompts = conductor_prompts(&shared);
 	// The no-op wait: refused, the open request named, nothing committed.
 	assert!(
-		prompts
-			.iter()
-			.any(|text| text.contains("Open Conductor Requests") && text.contains(id.as_str())),
+		prompts.iter().any(|text| {
+			text.contains("plan_open_conductor_requests")
+				&& text.contains("Open Conductor Requests")
+				&& text.contains(id.as_str())
+		}),
 		"{prompts:?}"
 	);
 	// The first refused turn end comes back as Goal feedback naming it.
@@ -1932,6 +1934,32 @@ async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
 		"{}",
 		denial.message()
 	);
+	assert!(denial.open_requests().is_empty());
+
+	// The no-op plan call sees the same missing reader. There is no decision
+	// left to make on the delivered request.
+	let error = authority
+		.task_plan_call(
+			&s.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan(1, []).to_string()}),
+			"wait-after-delivery",
+		)
+		.await
+		.expect_err("the Conductor must restart the reader before it can wait");
+	let aidash_server::Error::ToolRefused(refusal) = error else {
+		panic!("expected a refused wait, got {error:?}");
+	};
+	let result = refusal.nothing_ran();
+	let reason = result.explanation().unwrap();
+	assert_eq!(reason.code().as_str(), "plan_wait_missing_progress_owner");
+	assert!(
+		reason.quotes()[0]
+			.text()
+			.contains("Awaited work cannot move")
+	);
+	assert!(!refusal.words().contains("Open Conductor Requests"));
 }
 
 /// 12. A request a Proposal opened is settled only through its Proposal:
@@ -4018,7 +4046,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	};
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
-	script.conductor = VecDeque::from([
+	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
 		call(
@@ -4068,7 +4096,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	let gate = pending_human_request_matching(&s, "Set concurrency limit to 1?")
 		.await
 		.unwrap();
-	answer_human(&s, &gate, "Proceed at limit 1.").await;
+	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -4642,7 +4670,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	};
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
-	script.conductor = VecDeque::from([
+	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
 		call(
@@ -4692,7 +4720,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	let gate = pending_human_request_matching(&s, "Set concurrency limit to 1?")
 		.await
 		.unwrap();
-	answer_human(&s, &gate, "Proceed at limit 1.").await;
+	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
 		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -6519,18 +6547,16 @@ fn three_seat_recovery_topology(extra_reqs: Vec<Value>) -> Value {
 }
 
 async fn seed_saved_layer(s: &Scenario, task_id: Uuid, files: BTreeMap<String, Vec<u8>>) {
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			testing::seed_saved_task_layer(outside, &s.runtime.store, "acme", task_id, files).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		testing::seed_saved_task_layer(outside, &s.runtime.store, "acme", task_id, files).await
+	}))
 	.await
 	.unwrap();
 }
 
 async fn seed_read_back(s: &Scenario, run_id: Uuid, rel_path: &str, content: &str) {
-	let ctx = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
+	let ctx =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			testing::seed_read_back_event(
 				outside,
 				&s.runtime.store,
@@ -6540,10 +6566,9 @@ async fn seed_read_back(s: &Scenario, run_id: Uuid, rel_path: &str, content: &st
 				content,
 			)
 			.await
-		}),
-	)
-	.await
-	.unwrap();
+		}))
+		.await
+		.unwrap();
 	update_run_context(s, run_id, &ctx).await;
 }
 

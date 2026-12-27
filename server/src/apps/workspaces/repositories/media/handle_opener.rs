@@ -150,6 +150,56 @@ impl StoreMediaOpener {
 		file.map_err(|refusal| aidash_application::Error::from(refusal).into())
 	}
 
+	async fn spool_remote(
+		&self,
+		handle: &MediaHandle,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<Option<OpenedMedia>> {
+		let MediaSource::RemoteAttachment { selection } = &handle.source else {
+			unreachable!()
+		};
+		let home = self
+			.home
+			.as_ref()
+			.ok_or_else(|| Error::Internal("remote attachment requires a Run Home".into()))?;
+		if selection.expected_digest != handle.sha256 {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let mut spool = self
+			.spool_file(handle, "remote_attachment_verify", reservation)
+			.await?;
+		let mut writer = tokio::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(spool.path())
+			.await
+			.map_err(|e| spool.map_io_error(e))?;
+		if home
+			.write_thread_attachment(
+				selection.attachment_id,
+				selection.message_id,
+				&selection.expected_digest,
+				Some((&handle.media_type, handle.size_bytes)),
+				&mut writer,
+			)
+			.await?
+			.is_none()
+		{
+			return Ok(None);
+		}
+		writer.flush().await.map_err(|e| spool.map_io_error(e))?;
+		drop(writer);
+		spool.set_written_bytes(handle.size_bytes);
+		let file = tokio::fs::File::open(spool.path())
+			.await
+			.map_err(|e| spool.map_io_error(e))?;
+		Ok(Some(OpenedMedia {
+			reader: Box::pin(file),
+			size_bytes: handle.size_bytes,
+			sha256: handle.sha256.clone(),
+			_guard: Some(Box::new(spool)),
+		}))
+	}
 	async fn spool_and_verify(
 		&self,
 		handle: &MediaHandle,
@@ -227,9 +277,7 @@ impl StoreMediaOpener {
 		.ok_or_else(|| Error::NotFound(missing.into()))
 	}
 
-	/// A missing reader means the direct Home withdrew access after resolution.
-	/// Corruption and I/O errors still fail the read.
-	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<Option<BlobReader>> {
+	async fn open_raw_reader(&self, handle: &MediaHandle) -> Result<BlobReader> {
 		match &handle.source {
 			MediaSource::BlobStore { selection, .. } => {
 				let digest = match selection {
@@ -243,9 +291,7 @@ impl StoreMediaOpener {
 				if digest != handle.sha256 {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
-				self.stored_reader(handle, "media object unavailable")
-					.await
-					.map(Some)
+				self.stored_reader(handle, "media object unavailable").await
 			}
 			MediaSource::LegacyInlineAttachment {
 				attachment_id,
@@ -273,34 +319,17 @@ impl StoreMediaOpener {
 				if sha != handle.sha256 || u64::try_from(size).ok() != Some(handle.size_bytes) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
-				Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
+				Ok(Box::pin(std::io::Cursor::new(bytes)))
 			}
-			MediaSource::TranscodedAudio { .. } => self
-				.stored_reader(handle, "transcoded audio unavailable")
-				.await
-				.map(Some),
+			MediaSource::TranscodedAudio { .. } => {
+				self.stored_reader(handle, "transcoded audio unavailable")
+					.await
+			}
 			MediaSource::ScratchSpace { .. } => {
 				unreachable!("ScratchSpace streams directly to spool via spool_scratch_and_verify")
 			}
-			MediaSource::RemoteAttachment { selection } => {
-				let home = self.home.as_ref().ok_or(Error::Internal(
-					"a remote attachment handle was opened without a Run Home".into(),
-				))?;
-				let Some((_filename, fetched_media_type, bytes)) = home
-					.thread_attachment(
-						selection.attachment_id,
-						selection.message_id,
-						&selection.expected_digest,
-					)
-					.await?
-				else {
-					return Ok(None);
-				};
-				if fetched_media_type != handle.media_type {
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-				}
-				aidash_domain::provider::validate_media_header(&handle.media_type, &bytes)?;
-				Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
+			MediaSource::RemoteAttachment { .. } => {
+				unreachable!("remote attachments stream directly into the reserved spool")
 			}
 		}
 	}
@@ -810,11 +839,13 @@ impl StoreMediaOpener {
 				.await
 				.map_err(Into::into);
 		}
-		let Some(reader) = self.open_raw_reader(handle).await? else {
-			return Err(aidash_application::Error::Port(Box::new(
-				RemoteAttachmentChanged,
-			)));
-		};
+		if matches!(&handle.source, MediaSource::RemoteAttachment { .. }) {
+			return self
+				.spool_remote(handle, reservation)
+				.await?
+				.ok_or_else(|| aidash_application::Error::Port(Box::new(RemoteAttachmentChanged)));
+		}
+		let reader = self.open_raw_reader(handle).await?;
 		if handle.requires_pre_egress_spool() {
 			let purpose = match &handle.source {
 				MediaSource::ScratchSpace { .. } => unreachable!(),

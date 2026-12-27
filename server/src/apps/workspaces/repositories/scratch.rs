@@ -112,23 +112,18 @@ async fn load_with_lock(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	let row = if let Some(lock) = lock {
+		let resource = crate::database::lock_order::LockResource::ScratchSpaces;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
 		let behavior = if crate::database::sweep::active() {
 			Some(crate::database::lock_order::NonBlocking::Nowait)
 		} else {
-			// lock-wait: interactive edits serialize this required row through commit.
-			None
+			// The Item Judge discovers Spaces from participant bindings after
+			// authority checks. A late read must return 55P03 to the owner.
+			crate::database::lock_order::late_in(tx, resource, &keys).await?
 		};
-		crate::database::lock_order::query_optional(
-			tx,
-			crate::database::lock_order::LockResource::ScratchSpaces,
-			vec![crate::database::lock_order::LockKey::Uuid(id)],
-			lock,
-			behavior,
-			query,
-			None,
-		)
-		.await?
-		.map(crate::database::native::Row::into_inner)
+		crate::database::lock_order::query_optional(tx, resource, keys, lock, behavior, query, None)
+			.await?
+			.map(crate::database::native::Row::into_inner)
 	} else {
 		let (sql, values) = query.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values)).await?
