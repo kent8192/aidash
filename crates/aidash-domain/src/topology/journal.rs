@@ -1304,6 +1304,21 @@ pub struct AdmissionPolicy {
 	pub journal_outer_edges: bool,
 }
 
+impl AdmissionPolicy {
+	/// The Card Writer owns parking once outer edges are enabled. Even after
+	/// rollback, never bypass an Intervention that retained the slot because
+	/// another writer or an external operation was still live (ADR 0227 §6).
+	pub fn may_reconcile_blocked_delivery(self, item: &QueueItemRecord) -> bool {
+		!self.journal_outer_edges
+			&& item.parked_intervention_id.is_none()
+			&& !item.slot_parked
+			&& matches!(
+				item.status,
+				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
+			)
+	}
+}
+
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {

@@ -9953,13 +9953,11 @@ async fn park_blocked_deliveries(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	state: &mut Saved,
 ) -> Result<()> {
+	let policy = outer_edges_policy(store);
 	let mut seats = BTreeMap::new();
 	for (name, q) in &state.state.queues {
 		for (id, row) in &q.state.items {
-			if !matches!(
-				row.status,
-				QueueItemStatus::Running | QueueItemStatus::NeedsReconciliation
-			) {
+			if !policy.may_reconcile_blocked_delivery(row) {
 				continue;
 			}
 			let Some(attempt) = state

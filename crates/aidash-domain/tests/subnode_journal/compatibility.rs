@@ -1503,3 +1503,53 @@ fn failure_delivery_reconciliation_returns_capacity_once_without_restarting_the_
 	assert!(q.items["0"].child_task_id.is_none());
 	assert_eq!(json!(fold(&events).unwrap()), json!(state));
 }
+
+#[test]
+fn failure_delivery_reconciliation_never_competes_with_the_intervention_writer() {
+	let legacy = AdmissionPolicy::default();
+	let writer = AdmissionPolicy {
+		journal_outer_edges: true,
+		..legacy
+	};
+	for fenced in [false, true] {
+		let (mut state, mut events) = setup(1);
+		events.push(accept(&mut state, dispatch(0)));
+		let row = &state.queues["q"].state.items["0"];
+		assert!(legacy.may_reconcile_blocked_delivery(row));
+		assert!(!writer.may_reconcile_blocked_delivery(row));
+		let park = || {
+			command(
+				&state,
+				Change::InterventionParked {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					task: task(0, 1),
+					intervention_id: Uuid::from_u128(150),
+					generation: 1,
+					kind: aidash_domain::intervention::Kind::RepeatPause,
+					reason: "Check the Home Task before resuming delivery".into(),
+					safety: topology::work_queue::SlotParkingSafety {
+						attempt_uniquely_identified: true,
+						writer_fenced: true,
+						side_effects_settled_or_fenced: fenced,
+						cannot_double_count: true,
+					},
+				},
+			)
+		};
+		let Decision::Accepted { event, .. } = decide_with(&state, park(), writer).unwrap() else {
+			panic!("expected the Card Writer to record the pause")
+		};
+		events.push(event);
+		let replay = fold(&events).unwrap();
+		let queue = &replay.queues["q"].state;
+		assert_eq!(queue.running_count(), usize::from(!fenced));
+		assert_eq!(queue.items["0"].slot_parked, fenced);
+		assert!(!legacy.may_reconcile_blocked_delivery(&queue.items["0"]));
+		assert!(matches!(
+			decide_with(&replay, park(), writer),
+			Ok(Decision::Duplicate)
+		));
+	}
+}
