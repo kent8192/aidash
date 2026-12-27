@@ -1,4 +1,5 @@
 //! Streamed OpenRouter completions against a scripted server-sent event fixture.
+use crate::common::streaming_http_client as streaming_client;
 use crate::provider_fixtures::fixture_provider;
 use crate::provider_fixtures::upstream_fixtures::{reply, upstream};
 use aidash_application::ports::{InferenceProgressSink, ModelProvider, NoProgress};
@@ -130,13 +131,6 @@ fn whole_router(
 			)
 			.into_server_router(),
 	)
-}
-
-#[fixture]
-fn streaming_client() -> reqwest::Client {
-	// reinhardt-web#6689: the native HTTP client has a 10s total timeout.
-	// Streamed completions keep the provider stall deadline as their only bound.
-	reqwest::Client::builder().build().unwrap()
 }
 
 fn data(chunk: Value) -> Step {

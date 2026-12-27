@@ -1954,7 +1954,11 @@ async fn a_run_that_ended_unread_backs_no_wait_before_the_sweep(
 	let result = refusal.nothing_ran();
 	let reason = result.explanation().unwrap();
 	assert_eq!(reason.code().as_str(), "plan_wait_missing_progress_owner");
-	assert!(reason.quotes()[0].text().contains("Awaited work cannot move"));
+	assert!(
+		reason.quotes()[0]
+			.text()
+			.contains("Awaited work cannot move")
+	);
 	assert!(!refusal.words().contains("Open Conductor Requests"));
 }
 
@@ -3802,14 +3806,18 @@ async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	None
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
+fn book_source() -> Value {
+	json!({"kind":"reference","path":"books/book.pdf"})
+}
+
+fn book_reading(page: u32, text: &str) -> Value {
+	call(
+		"work_return",
+		json!({"content":text,"independent_reading":{"source":book_source(),"page":page}}),
+	)
+}
+
+fn two_reader_script(why: &str, requirements: Value) -> (Value, Script) {
 	let mut team = ocr_topology();
 	for index in [1, 2] {
 		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
@@ -3819,19 +3827,47 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
 	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
 		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
+		"why":why});
+
+	team["load_balancing"][0]["evidence_requirements"] = requirements;
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+
+	(team, script)
+}
+
+fn independent_readers(pages: &[u32]) -> (Value, Script) {
+	let requirements = pages
+		.iter()
+		.map(|page| {
+			json!({"kind":"independent_reading","source":book_source(),"page":page,
+				"participants":["reader","reviewer"]})
+		})
+		.collect();
+	two_reader_script(
+		"Reviewer passes the compared page to collector",
+		requirements,
+	)
+}
+
+fn image_readers() -> (Value, Script) {
+	two_reader_script(
+		"Reviewer passes the reviewed page to collector",
+		json!([
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reader"},
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reviewer"}
+		]),
+	)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -3846,11 +3882,15 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 			say("Queued book."),
 		],
 	);
-	script.seat("reader", "book", [reading("Reader v1 total is 120.")]);
+	script.seat(
+		"reader",
+		"book",
+		[book_reading(1, "Reader v1 total is 120.")],
+	);
 	script.seat(
 		"reviewer",
 		"book",
-		[reading("Reviewer fresh v1 total is 120.")],
+		[book_reading(1, "Reviewer fresh v1 total is 120.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
@@ -4019,29 +4059,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4066,8 +4084,12 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -4161,35 +4183,10 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -4208,18 +4205,18 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 		],
 	);
 	script.seat(
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
@@ -4354,35 +4351,10 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -4401,10 +4373,10 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 			say("Reader done after release."),
 		],
 	);
@@ -4412,8 +4384,8 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
@@ -4643,29 +4615,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4690,8 +4640,12 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -4858,29 +4812,7 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -4895,11 +4827,15 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 			say("Queued book 1."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Reader replacement page 1.")]);
+	script.seat(
+		"reader",
+		"book-1",
+		[book_reading(1, "Reader replacement page 1.")],
+	);
 	script.seat(
 		"reviewer",
 		"book-1",
-		[reading("Reviewer replacement page 1.")],
+		[book_reading(1, "Reviewer replacement page 1.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
@@ -5026,29 +4962,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -5069,7 +4983,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reader",
 		"book",
 		[
-			reading("Reader original v1 page 1."),
+			book_reading(1, "Reader original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reader continued ordinary work after recovery."}),
@@ -5081,7 +4995,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reviewer",
 		"book",
 		[
-			reading("Reviewer original v1 page 1."),
+			book_reading(1, "Reviewer original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reviewer finished comparison for collector."}),
@@ -5246,23 +5160,7 @@ async fn image_recovery_preserves_completed_standalone_page_image_evidence_acros
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -8778,29 +8676,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
@@ -8815,8 +8691,8 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 			say("Queued book."),
 		],
 	);
-	script.seat("reader", "book", [reading("Reader v1 page 1.")]);
-	script.seat("reviewer", "book", [reading("Reviewer v1 page 1.")]);
+	script.seat("reader", "book", [book_reading(1, "Reader v1 page 1.")]);
+	script.seat("reviewer", "book", [book_reading(1, "Reviewer v1 page 1.")]);
 	let (s, _shared) = open(&fixture, script).await;
 	// Simulate phase-1 reader-first rollout where all image-hold writes stay disabled.
 	s.runtime.store.set_image_hold_recovery(false);
@@ -9915,23 +9791,7 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
 	script.member(
