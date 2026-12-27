@@ -7082,6 +7082,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	}
+	stop_recovery::wait_for_return(&scenario, old_task).await;
 	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	let layer: Uuid = sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
 		.bind(old_task)
@@ -7114,14 +7115,22 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			tokio::time::Instant::now() < deadline,
 			"the stopped worker's Pod never stopped: {state:?}"
 		);
-		tick(&worker).await;
+		// The operations worker stops the Pod independently. Advancing the
+		// Conductor here would consume its restart script before the follow-up.
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
 	scenario
 		.followup("The worker stopped. Start it again.")
 		.await;
+	let mut successor = None;
 	loop {
 		let run = store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
+		if run.recovery.team_wait
+			&& let [task] = run.recovery.team_tasks.as_slice()
+			&& *task != old_task
+		{
+			successor = Some(*task);
+		}
 		if run.phase() == RunPhase::Completed {
 			break;
 		}
@@ -7138,12 +7147,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	}
-	let owner: Uuid = sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
-		.bind(layer)
-		.fetch_one(pool)
-		.await
-		.unwrap();
-	assert_ne!(owner, old_task, "the Layer stayed with the stopped Task");
+	let successor = successor.expect("the Conductor handed work to a replacement Task");
 	let old = store.task(&TEST_FIXTURE, old_task).await.unwrap();
 	assert_eq!(old.status, aidash_domain::TaskStatus::Cancelled);
 	// The worker returns as soon as its read starts; the read itself runs once
@@ -7183,6 +7187,37 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		read.to_string().contains("kept"),
 		"the restarted worker did not find the carried file: {read}"
 	);
+	// ADR 0217 §7. Before release the successor owns the original Layer.
+	// After release its new Layer must refer to the stopped Task's saved tree.
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let inherited: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(("current", "id"))
+			.from_as("execution_task_layers", "current")
+			.left_join(
+				reinhardt::query::TableRef::table_alias("execution_task_layer_sources", "source"),
+				Expr::col(("source", "task_id")).equals(("current", "task_id")),
+			)
+			.left_join(
+				reinhardt::query::TableRef::table_alias("execution_task_layers", "previous"),
+				Expr::col(("previous", "task_id")).equals(("source", "source_task_id")),
+			)
+			.and_where(Expr::col(("current", "task_id")).eq(Expr::value(successor)))
+			.and_where(
+				Expr::col(("current", "id"))
+					.eq(Expr::value(layer))
+					.or(Expr::col(("previous", "id"))
+						.eq(Expr::value(layer))
+						.and(Expr::col(("previous", "task_id")).eq(Expr::value(old_task)))
+						.and(Expr::col(("previous", "state")).eq("released"))
+						.and(Expr::col(("previous", "discarded")).eq(false))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("the replacement worker must own the original Layer or inherit its saved tree");
+	eprintln!("restarted worker's Layer: {inherited}, original Layer: {layer}");
 	stop.send(true).unwrap();
 	operations.await.unwrap().unwrap();
 }
