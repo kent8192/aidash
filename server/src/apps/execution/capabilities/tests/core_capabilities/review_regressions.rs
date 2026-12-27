@@ -9,14 +9,13 @@ async fn withdrawn_operation_fixture(
 ) -> (CoreFixture, aidash_server::domain::Run, Value, Uuid) {
 	let c = Box::pin(capability_fixture).await;
 	let run = admit(&c).await;
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{area}");
 	let id = Uuid::new_v4();
 	// Recover a committed dispatch intent whose originating credential was lost.
@@ -159,14 +158,14 @@ async fn authority_withdrawal_before_dispatch_leaves_the_execution_scope_usable(
 		state, "active",
 		"an undispatched operation has no uncertain effects"
 	);
-	let (status, result) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/files/search", run.id),
-		json!({"query":"","mode":"path","scope":"references"}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"references"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	assert!(result["matches"].is_array(), "{result}");
 	c.close().await;
@@ -244,7 +243,7 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 	let stop = worker.stop.clone();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 	let finished = loop {
-		let (status, state) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		let (status, state) = c.app.get_as(&c.token, &path).await;
 		assert_eq!(status, 200, "{state}");
 		if state["state"] == "ready" || tokio::time::Instant::now() >= deadline {
 			break state;
@@ -258,14 +257,7 @@ async fn stale_extraction_credentials_do_not_starve_later_uploads(
 		"stale credentials must not starve later work: {finished}"
 	);
 	assert_eq!(finished["extraction_state"], "admission_disabled");
-	let (status, original) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("{path}/download"),
-		Value::Null,
-	)
-	.await;
+	let (status, original) = c.app.get_as(&c.token, &format!("{path}/download")).await;
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
@@ -334,24 +326,23 @@ async fn missing_pod_runner_refuses_operation_at_either_mount_budget(
 	profile.working_bytes += writable_bytes;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
-	let (status, denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/shell", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
-	)
-	.await;
+	let (status, denied) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/shell", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
+		)
+		.await;
 	assert_eq!(status, 400, "{denied}");
 	assert_eq!(denied["error"]["code"], "runtime_unavailable", "{denied}");
-	let (_, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/execution-scope", run.id),
-		Value::Null,
-	)
-	.await;
+	let (_, area) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/execution-scope", run.id),
+		)
+		.await;
 	assert_eq!(area["state"], "active");
 	let count: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -500,7 +491,7 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 		"/api/state".to_owned(),
 		format!("/api/executions/{}", admitted.id),
 	] {
-		let (status, public) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		let (status, public) = c.app.get_as(&c.token, &path).await;
 		assert_eq!(status, 200, "{public}");
 		let inspected = if path == "/api/state" {
 			public["runs"]
@@ -550,14 +541,14 @@ async fn direct_host_http_rejects_a_withdrawn_bound_tool_before_creating_an_oper
 		"resources":{"kinds":["tool"],"ids":[identity.resource_id()]}
 	}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/outbound", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/data"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/outbound", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/data"}),
+		)
+		.await;
 	assert_eq!(status, 403, "{body}");
 	let count: i64 = sqlx::query_scalar(
 		&Query::select()
@@ -616,14 +607,13 @@ async fn command_cleanup_fixture(
 	let app = application.application;
 	let (policy, token, task) =
 		common::bootstrap_unassigned(&f, &app, "http://localhost:19999", false, false).await;
-	let (status, response) = request(
-		&app,
-		&token,
-		"POST",
-		&format!("/api/tasks/{task}/delegate"),
-		json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
+	let (status, response) = app
+		.post_as(
+			&token,
+			&format!("/api/tasks/{task}/delegate"),
+			json!({"node_id":f.config.deployment,"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let area = Uuid::new_v4();

@@ -199,14 +199,13 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 /// The revision the Catalog holds for `id`@`version`, or 0 when it holds none.
 async fn catalog_revision(c: &CoreFixture, id: &Value, version: &Value) -> i64 {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, catalog) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/authorization/acme/catalog?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (status, catalog) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/authorization/acme/catalog?node={node}"),
+		)
+		.await;
 	assert_eq!(status, 200, "{catalog}");
 	catalog
 		.as_array()
@@ -220,16 +219,17 @@ async fn catalog_revision(c: &CoreFixture, id: &Value, version: &Value) -> i64 {
 }
 
 async fn register_approved(c: &CoreFixture, entry: Value) {
-	let (status, result) = request(&c.app, &c.token, "POST", "/api/registry", entry.clone()).await;
+	let (status, result) = c
+		.app
+		.post_as(&c.token, "/api/registry", entry.clone())
+		.await;
 	assert_eq!(status, 200, "{result}");
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	// Registration may already carry an Approval over to this version, so the
 	// write must fence the revision the Catalog currently holds (ADR 0029).
 	let revision = catalog_revision(c, &entry["id"], &entry["version"]).await;
-	let (status, result) = request(
-		&c.app,
+	let (status, result) = c.app.post_as(
 		&c.token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":node,"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":revision,"enabled":true}),
 	)
@@ -285,14 +285,15 @@ impl Deferred {
 			.collect()
 	}
 	pub(super) async fn delegate(&self, task: Uuid, version: &str) -> Run {
-		let (status, result) = request(
-			&self.c.app,
-			&self.c.token,
-			"POST",
-			&format!("/api/tasks/{task}/delegate"),
-			json!({"node_id":self.c.f.config.deployment,"agent":{"id":"research","version":version}}),
-		)
-		.await;
+		let (status, result) = self
+			.c
+			.app
+			.post_as(
+				&self.c.token,
+				&format!("/api/tasks/{task}/delegate"),
+				json!({"node_id":self.c.f.config.deployment,"agent":{"id":"research","version":version}}),
+			)
+			.await;
 		assert_eq!(status, 200, "{result}");
 		self.c
 			.f
@@ -798,10 +799,8 @@ async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 
 	// Pre-cutover `legacy@1` Agents receive no Built-in Memory tools (ADR 0241).
 	let deferred_requests = requests.len();
-	let (status, thread) = request(
-		&d.c.app,
+	let (status, thread) = d.c.app.post_as(
 		&d.c.token,
-		"POST",
 		"/api/threads",
 		json!({"title":"Legacy memory boundary","request":"Answer directly","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
@@ -990,10 +989,8 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 	let first = d.delegate(d.c.task, DEFERRED).await;
 	// The failed deferred Run keeps its Thread's Working Area (one per Thread
 	// and Agent since #1008), so the legacy twin works in a Thread of its own.
-	let (status, thread) = request(
-		&d.c.app,
+	let (status, thread) = d.c.app.post_as(
 		&d.c.token,
-		"POST",
 		"/api/threads",
 		json!({"title":"Legacy research","request":"Use approved tools","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
@@ -1024,10 +1021,8 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 		}
 		// A Catalog withdrawal applies to the whole pinned Binding, even
 		// when its Skill body has never been loaded into the model context.
-		let (status, result) = request(
-			&d.c.app,
+		let (status, result) = d.c.app.post_as(
 			&d.c.token,
-			"POST",
 			"/api/authorization/acme/catalog",
 			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":1 + 2 * revision,"enabled":false}),
 		)
@@ -1044,10 +1039,8 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 			failed.control,
 			failed.causes.wait_detail().map(str::to_owned),
 		));
-		let (status, result) = request(
-			&d.c.app,
+		let (status, result) = d.c.app.post_as(
 			&d.c.token,
-			"POST",
 			"/api/authorization/acme/catalog",
 			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":2 + 2 * revision,"enabled":true}),
 		)
@@ -1074,25 +1067,21 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	// Approved for this tenant but never bound.
 	register_approved(&d.c, zebra("zebra-unbound")).await;
 	// Registered on this Node but approved nowhere.
-	let (status, result) = request(
-		&d.c.app,
-		&d.c.token,
-		"POST",
-		"/api/registry",
-		zebra("zebra-unapproved"),
-	)
-	.await;
+	let (status, result) =
+		d.c.app
+			.post_as(&d.c.token, "/api/registry", zebra("zebra-unapproved"))
+			.await;
 	assert_eq!(status, 200, "{result}");
 	let foreign = json!({"tenant":"globex","subjects":{"carol":{"kind":"user"}},"policies":[{"id":"globex-work","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]});
 	crate::common::tenant_root(&d.c.f, "globex").await;
-	let (status, result) = request(
-		&d.c.app,
-		&common::administrator_token(&d.c.f.store.pool).await,
-		"POST",
-		"/api/authorization/globex",
-		json!({"expected_revision":0,"bundle":foreign}),
-	)
-	.await;
+	let (status, result) =
+		d.c.app
+			.post_as(
+				&common::administrator_token(&d.c.f.store.pool).await,
+				"/api/authorization/globex",
+				json!({"expected_revision":0,"bundle":foreign}),
+			)
+			.await;
 	assert_eq!(status, 200, "{result}");
 	d.c.f
 		.registry
@@ -1757,14 +1746,14 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	}
 	assert!(refused[1]["notice"].is_string(), "{}", refused[1]);
 
-	let (status, resumed) = request(
-		&d.c.app,
-		&d.c.token,
-		"POST",
-		&format!("/api/executions/{}/control", run.id),
-		json!({"action":"resume"}),
-	)
-	.await;
+	let (status, resumed) =
+		d.c.app
+			.post_as(
+				&d.c.token,
+				&format!("/api/executions/{}/control", run.id),
+				json!({"action":"resume"}),
+			)
+			.await;
 	assert_eq!(status, 200, "{resumed}");
 	let finished = d.drive(run.id).await;
 	completed(&finished);
@@ -1896,14 +1885,14 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 	let task = d.c.f.store.task(&TEST_FIXTURE, d.c.task).await.unwrap();
 	let path = format!("/api/tasks/{}/goal", task.id);
 	let goal = "Explain whether the chart is ready.";
-	let (status, body) = request(
-		&d.c.app,
-		&d.c.token,
-		"PATCH",
-		&path,
-		json!({"expected_revision":task.revision,"goal":goal}),
-	)
-	.await;
+	let (status, body) =
+		d.c.app
+			.patch_as(
+				&d.c.token,
+				&path,
+				json!({"expected_revision":task.revision,"goal":goal}),
+			)
+			.await;
 	assert_eq!(status, 200, "{body}");
 	let mut judgments = 0;
 	d.script(move |request, _| {
@@ -1934,7 +1923,7 @@ async fn goal_feedback_precedes_the_single_judged_completion(
 	let run = d.delegate(task.id, "1.1.0").await;
 	let end = d.drive(run.id).await;
 	assert_eq!(end.phase(), phase, "{end:?}");
-	let (status, detail) = request(&d.c.app, &d.c.token, "GET", &path, Value::Null).await;
+	let (status, detail) = d.c.app.get_as(&d.c.token, &path).await;
 	assert_eq!(status, 200, "{detail}");
 	let judgments = detail["verdicts"].as_array().unwrap();
 	assert_eq!(judgments.len(), 2, "{detail}");
@@ -2078,7 +2067,9 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 
 	// Act
 	let (status, response) =
-		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+		d.c.app
+			.post_as(&d.c.token, "/api/registry", json!(agent))
+			.await;
 
 	// Assert: refused with the aggregate reason; nothing was published, so a
 	// delegation to that version is refused too and reaches no model.
@@ -2096,14 +2087,14 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 			.await
 			.is_err()
 	);
-	let (status, response) = request(
-		&d.c.app,
-		&d.c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", d.c.task),
-		json!({"node_id":d.c.f.config.deployment,"agent":{"id":"research","version":version}}),
-	)
-	.await;
+	let (status, response) =
+		d.c.app
+			.post_as(
+				&d.c.token,
+				&format!("/api/tasks/{}/delegate", d.c.task),
+				json!({"node_id":d.c.f.config.deployment,"agent":{"id":"research","version":version}}),
+			)
+			.await;
 	assert_ne!(status, 200, "{response}");
 	assert!(d.c.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 	assert!(d.requests().is_empty());
@@ -2277,7 +2268,9 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 		agent.binding_normalization = None;
 		mutate(&mut agent.config);
 		let (status, response) =
-			request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+			d.c.app
+				.post_as(&d.c.token, "/api/registry", json!(agent))
+				.await;
 		assert_eq!(status, 400, "{case}: {response}");
 		assert!(
 			response.to_string().contains(reason),
@@ -2297,7 +2290,9 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 	agent.version = "9.1.0".into();
 	agent.binding_normalization = None;
 	let (status, response) =
-		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+		d.c.app
+			.post_as(&d.c.token, "/api/registry", json!(agent))
+			.await;
 	assert_eq!(status, 200, "{response}");
 	assert!(d.requests().is_empty());
 	d.close().await;
@@ -2794,14 +2789,14 @@ async fn skill_http_endpoints_keep_pinned_digests_private(#[future] deferred_fix
 			"load" => json!({"skill_id":id}),
 			_ => json!({"skill_id":id,"path":"SKILL.md"}),
 		};
-		let (status, output) = request(
-			&d.c.app,
-			&d.c.token,
-			"POST",
-			&format!("/api/executions/{}/skills/{operation}", run.id),
-			input,
-		)
-		.await;
+		let (status, output) =
+			d.c.app
+				.post_as(
+					&d.c.token,
+					&format!("/api/executions/{}/skills/{operation}", run.id),
+					input,
+				)
+				.await;
 		assert_eq!(status, 200, "{operation}: {output}");
 		assert!(!output.to_string().contains(r#""digest":"#), "{operation}");
 		if operation == "list" {

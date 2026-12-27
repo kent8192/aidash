@@ -43,14 +43,13 @@ async fn add_files(
 	for (path, text) in files {
 		let name = path.rsplit('/').next().unwrap();
 		let upload_id = common::tus_upload(app, token, name, "text/plain", text.as_bytes()).await;
-		let (status, body) = request(
-			app,
-			token,
-			"POST",
-			"/api/references",
-			json!({"upload_id": upload_id, "path": path}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				token,
+				"/api/references",
+				json!({"upload_id": upload_id, "path": path}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		added.push(body["attachment"].clone());
 	}
@@ -95,10 +94,8 @@ async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {
 		id: id.into(),
 		version: "1.0.0".into(),
 	};
-	let (status, saved) = request(
-		&p.ba,
+	let (status, saved) = p.ba.post_as(
 		&p.receiver_token,
-		"POST",
 		"/api/registry",
 		json!({"id":source_id.id,"version":source_id.version,"kind":"source","name":{"en":"Receiver material"},"description":{"en":"Receiver-only content"},"schema":{},"config":{"schema_version":1,"source":source}}),
 	)
@@ -135,14 +132,9 @@ async fn register_agent(p: &Pair, entry: aidash_domain::registry::Entry) -> Enti
 		id: entry.id.clone(),
 		version: entry.version.clone(),
 	};
-	let (status, saved) = request(
-		&p.ba,
-		&p.receiver_token,
-		"POST",
-		"/api/registry",
-		json!(entry),
-	)
-	.await;
+	let (status, saved) =
+		p.ba.post_as(&p.receiver_token, "/api/registry", json!(entry))
+			.await;
 	assert_eq!(status, 200, "{saved}");
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let executor = aidash_domain::agent_subject(&node_of(&p.b), &agent.id, &agent.version);
@@ -161,10 +153,8 @@ async fn register_agent(p: &Pair, entry: aidash_domain::registry::Entry) -> Enti
 }
 
 async fn prepare(p: &Pair, agent: &EntityRef) -> (u16, Value) {
-	request(
-		&p.aa,
+	p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/tasks/{}/remote-grants", p.task),
 		json!({"id":p.grant,"node_id":node_of(&p.b),"agent":agent,"ttl_seconds":3600,"semantic":{"mode":"disabled"}}),
 	)
@@ -172,7 +162,7 @@ async fn prepare(p: &Pair, agent: &EntityRef) -> (u16, Value) {
 }
 
 async fn activate(p: &mut Pair) {
-	let (status, activated) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, activated) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{activated}");
 	p.admission = serde_json::from_value(activated["admission_id"].clone()).unwrap();
 }
@@ -271,18 +261,17 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	)
 	.await;
 	common::tenant_root(&p.b, "other").await;
-	let (status, policy) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"POST",
-		"/api/authorization/other",
-		json!({"expected_revision":0,"bundle":{
-			"tenant":"other","subjects":{"alice":{"kind":"user"}},
-			"policies":[{"id":"references","effect":"allow","subjects":{"any":true},
-				"actions":["reference.upload"],"resources":{"kinds":["reference"]}}]
-		}}),
-	)
-	.await;
+	let (status, policy) =
+		p.ba.post_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			"/api/authorization/other",
+			json!({"expected_revision":0,"bundle":{
+				"tenant":"other","subjects":{"alice":{"kind":"user"}},
+				"policies":[{"id":"references","effect":"allow","subjects":{"any":true},
+					"actions":["reference.upload"],"resources":{"kinds":["reference"]}}]
+			}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{policy}");
 	let other_token = common::subject_credential(&p.b.store, "other", "alice").await;
 	let foreign = add_files(
@@ -441,10 +430,8 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 ) {
 	let p = scoped_pair;
 	let inspect = async |agent: Value| {
-		request(
-			&p.aa,
+		p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/tasks/{}/remote-grants/inspect", p.task),
 			json!({"node_id":node_of(&p.b),"agent":agent}),
 		)
@@ -985,14 +972,13 @@ async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_me
 	let (status, replayed) = send("commit", open.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["receipt"], stored["receipt"]);
-	let (status, revoked) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, revoked) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{revoked}");
 	let (status, denied) = send("commit", open).await;
 	assert_eq!(status, 403, "{denied}");

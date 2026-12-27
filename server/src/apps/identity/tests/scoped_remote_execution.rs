@@ -623,12 +623,10 @@ mod scoped_pair_composition {
 			[aidash_domain::agent_subject(&node_of(&b), "research", "1.0.0")] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		assert_eq!(
-			request(
-				&aa,
+			aa.post_as(
 				&common::administrator_token(&a.store.pool).await,
-				"POST",
 				"/api/authorization/acme",
-				json!({"expected_revision":1,"bundle":source_policy})
+				json!({"expected_revision":1,"bundle":source_policy}),
 			)
 			.await
 			.0,
@@ -706,24 +704,21 @@ mod scoped_pair_composition {
 			} else {
 				300
 			};
-			let (status, prepared) = request(
-				&aa,
+			let (status, prepared) = aa.post_as(
 				&token,
-				"POST",
 				&format!("/api/tasks/{task}/remote-grants"),
 				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":ttl_seconds,"semantic":mode}),
 			)
 			.await;
 			assert_eq!(status, 200, "{prepared}");
 			if activate {
-				let (status, activated) = request(
-					&aa,
-					&token,
-					"POST",
-					&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
-					json!({}),
-				)
-				.await;
+				let (status, activated) = aa
+					.post_as(
+						&token,
+						&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+						json!({}),
+					)
+					.await;
 				assert_eq!(status, 200, "{activated}");
 				serde_json::from_value(activated["admission_id"].clone()).unwrap()
 			} else {
@@ -789,10 +784,8 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 	let first = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
 	assert_eq!(first.id, p.admission);
 
-	let (status, task) = request(
-		&p.aa,
+	let (status, task) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{}/tasks", first.thread_id),
 		json!({"title":"Follow-up research","description":"Use the same Node Scratch Space","parent_id":p.task}),
 	)
@@ -800,19 +793,19 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 	assert_eq!(status, 200, "{task}");
 	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
 	let grant = Uuid::new_v4();
-	let (status, prepared) = request(
-		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+	let (status, prepared) = p.aa.post_as(
+		&p.token,
+		&format!("/api/tasks/{task}/remote-grants"),
 		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
 	).await;
 	assert_eq!(status, 200, "{prepared}");
-	let (status, activation) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
-		json!({}),
-	)
-	.await;
+	let (status, activation) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{activation}");
 	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
 	let worker = Harness {
@@ -905,7 +898,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	)
 	.await;
 	assert_eq!(status, 200, "{attachment}");
-	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	let (status, message) = p.aa.post_as(&p.token, &format!("/api/threads/{thread}/channel-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
 	let home = Home::new(p.b.clone(), p.run().await);
 	let observation = home.observation(0, 20).await.unwrap();
@@ -1123,12 +1116,10 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		200
 	);
 	assert_eq!(
-		request(
-			&p.aa,
+		p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-			json!({})
+			json!({}),
 		)
 		.await
 		.0,
@@ -1184,7 +1175,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	)
 	.await;
 	assert_eq!(status, 200, "{attachment}");
-	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	let (status, message) = p.aa.post_as(&p.token, &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
 	// The admission already maps the Home subject on the receiver. Fetching
 	// the attachment needs the reverse mapping on the Home as well.
@@ -1224,14 +1215,12 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 				assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
 			}
 			AttachmentAccess::MessageHidden => {
-				let (status, mut policy) = request(
-					&p.aa,
-					&common::administrator_token(&p.a.store.pool).await,
-					"GET",
-					"/api/authorization/acme",
-					Value::Null,
-				)
-				.await;
+				let (status, mut policy) =
+					p.aa.get_as(
+						&common::administrator_token(&p.a.store.pool).await,
+						"/api/authorization/acme",
+					)
+					.await;
 				assert_eq!(status, 200, "{policy}");
 				policy["bundle"]["policies"]
 					.as_array_mut()
@@ -1241,14 +1230,13 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 						"actions":["message.read"],
 						"resources":{"kinds":["message"],"ids":[message["message"]["id"]]}
 					}));
-				let (status, body) = request(
-					&p.aa,
-					&common::administrator_token(&p.a.store.pool).await,
-					"POST",
-					"/api/authorization/acme",
-					json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-				)
-				.await;
+				let (status, body) =
+					p.aa.post_as(
+						&common::administrator_token(&p.a.store.pool).await,
+						"/api/authorization/acme",
+						json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+					)
+					.await;
 				assert_eq!(status, 200, "{body}");
 			}
 			AttachmentAccess::DigestChanged => {
@@ -1483,17 +1471,17 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 		1024 * 1024,
 	)
 	.await;
-	let (status, attachment) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/attachments"),
-		json!({"upload_id":upload}),
-	)
-	.await;
+	let (status, attachment) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/threads/{thread}/attachments"),
+			json!({"upload_id":upload}),
+		)
+		.await;
 	assert_eq!(status, 200, "{attachment}");
-	let (status, message) = request(
-		&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"),
+	let (status, message) = p.aa.post_as(
+		&p.token,
+		&format!("/api/threads/{thread}/channel-messages"),
 		json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]}),
 	).await;
 	assert_eq!(status, 200, "{message}");
@@ -1562,14 +1550,9 @@ async fn media_receiver_agent(
 	let receiver_token = common::tenant_token(&b.store, "acme").await;
 	let mut entries = Vec::new();
 	for id in ["model", "research"] {
-		let (status, mut entry) = request(
-			ba,
-			&receiver_token,
-			"GET",
-			&format!("/api/registry/{id}/1.0.0"),
-			Value::Null,
-		)
-		.await;
+		let (status, mut entry) = ba
+			.get_as(&receiver_token, &format!("/api/registry/{id}/1.0.0"))
+			.await;
 		assert_eq!(status, 200, "{entry}");
 		entry
 			.as_object_mut()
@@ -1587,31 +1570,28 @@ async fn media_receiver_agent(
 	}
 	for entry in entries {
 		let id = entry["id"].as_str().unwrap().to_owned();
-		let (status, body) = request(ba, &receiver_token, "POST", "/api/registry", entry).await;
+		let (status, body) = ba.post_as(&receiver_token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{body}");
-		let (status, body) = request(ba, &receiver_token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+		let (status, body) = ba.post_as(&receiver_token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 	}
 	let subject = aidash_domain::agent_subject(&node_of(b), "research-media", "1.0.0");
 	for (runtime, app) in [(b, ba), (a, aa)] {
-		let (_, mut policy) = request(
-			app,
-			&common::administrator_token(&runtime.store.pool).await,
-			"GET",
-			"/api/authorization/acme",
-			Value::Null,
-		)
-		.await;
+		let (_, mut policy) = app
+			.get_as(
+				&common::administrator_token(&runtime.store.pool).await,
+				"/api/authorization/acme",
+			)
+			.await;
 		policy["bundle"]["subjects"][&subject] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-		let (status, body) = request(
-			app,
-			&common::administrator_token(&runtime.store.pool).await,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				&common::administrator_token(&runtime.store.pool).await,
+				"/api/authorization/acme",
+				json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	source_policy["subjects"][&subject] =
@@ -1632,14 +1612,12 @@ async fn retrieval_receiver_agent(
 	let receiver_token = common::tenant_token(&b.store, "acme").await;
 	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
 	let fetch = |id: &'static str| async move {
-		let (status, mut entry) = request(
-			ba,
-			&common::tenant_token(&b.store, "acme").await,
-			"GET",
-			&format!("/api/registry/{id}/1.0.0"),
-			Value::Null,
-		)
-		.await;
+		let (status, mut entry) = ba
+			.get_as(
+				&common::tenant_token(&b.store, "acme").await,
+				&format!("/api/registry/{id}/1.0.0"),
+			)
+			.await;
 		assert_eq!(status, 200, "{entry}");
 		// A new authored version, not a copy of server-derived normalization.
 		entry
@@ -1657,12 +1635,10 @@ async fn retrieval_receiver_agent(
 	agent["config"]["projection_version"] = json!("native");
 	for entry in [model, agent] {
 		let id = entry["id"].as_str().unwrap().to_owned();
-		let (status, body) = request(ba, &receiver_token, "POST", "/api/registry", entry).await;
+		let (status, body) = ba.post_as(&receiver_token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{body}");
-		let (status, body) = request(
-			ba,
+		let (status, body) = ba.post_as(
 			&receiver_token,
-			"POST",
 			"/api/authorization/acme/catalog",
 			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(&id),"expected_revision":0,"enabled":true}),
 		)
@@ -1671,24 +1647,21 @@ async fn retrieval_receiver_agent(
 	}
 	let subject = aidash_domain::agent_subject(&node_of(b), "research-retrieval", "1.0.0");
 	for (runtime, app) in [(b, ba), (a, aa)] {
-		let (_, mut policy) = request(
-			app,
-			&common::administrator_token(&runtime.store.pool).await,
-			"GET",
-			"/api/authorization/acme",
-			Value::Null,
-		)
-		.await;
+		let (_, mut policy) = app
+			.get_as(
+				&common::administrator_token(&runtime.store.pool).await,
+				"/api/authorization/acme",
+			)
+			.await;
 		policy["bundle"]["subjects"][&subject] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-		let (status, body) = request(
-			app,
-			&common::administrator_token(&runtime.store.pool).await,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				&common::administrator_token(&runtime.store.pool).await,
+				"/api/authorization/acme",
+				json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	source_policy["subjects"][&subject] =
@@ -1730,12 +1703,10 @@ async fn configure_semantic(
 		a.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
 		json!({"provider":"openai_compatible","endpoint":endpoint,"model":"home-vector","model_version":"1","dimensions":3})
 	};
-	let (status, body) = request(app, token, "POST", "/api/registry", json!({"id":"home-embedding","version":"1.0.0","kind":"embedding","name":{"en":"Home embedding"},"description":{"en":"Deterministic semantic fixture"},"config":embedding})).await;
+	let (status, body) = app.post_as(token, "/api/registry", json!({"id":"home-embedding","version":"1.0.0","kind":"embedding","name":{"en":"Home embedding"},"description":{"en":"Deterministic semantic fixture"},"config":embedding})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		app,
+	let (status, body) = app.post_as(
 		token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true}),
 	)
@@ -1784,14 +1755,13 @@ async fn configure_semantic(
 		),
 	] {
 		let source = message_source(a, thread, text).await;
-		let (status, body) = request(
-			app,
-			token,
-			"POST",
-			&format!("/api/threads/{thread}/semantic/entries"),
-			json!({"key":key,"expected_revision":0,"source":source,"agent":owner,"metadata":{}}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				token,
+				&format!("/api/threads/{thread}/semantic/entries"),
+				json!({"key":key,"expected_revision":0,"source":source,"agent":owner,"metadata":{}}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		if key == "shared" {
 			first = serde_json::from_value(body["id"].clone()).unwrap();
@@ -1821,47 +1791,41 @@ async fn remote_live_preview_reports_a_host_without_a_preview_domain(
 	let p = scoped_pair;
 	p.step().await;
 	p.step().await;
-	let (status, inspection) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/executions/{}/remote-preview", p.admission),
-		json!(null),
-	)
-	.await;
+	let (status, inspection) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/executions/{}/remote-preview", p.admission),
+		)
+		.await;
 	assert_eq!(status, 200, "{inspection}");
 	assert_eq!(inspection["preview_available"], false);
 	assert_eq!(inspection["live_preview"], Value::Null, "{inspection}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/executions/{}/preview-tickets", p.admission),
-		json!({
-			"kind": "live",
-			"live_preview_id": Uuid::new_v4(),
-		}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/executions/{}/preview-tickets", p.admission),
+			json!({
+				"kind": "live",
+				"live_preview_id": Uuid::new_v4(),
+			}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert!(body.to_string().contains("PREVIEW_UNAVAILABLE"), "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, _) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/executions/{}/remote-preview", p.admission),
-		json!(null),
-	)
-	.await;
+	let (status, _) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/executions/{}/remote-preview", p.admission),
+		)
+		.await;
 	assert_eq!(
 		status, 403,
 		"a revoked source grant cannot inspect H's Live preview"
@@ -2082,10 +2046,8 @@ async fn write_home_entry(
 		.unwrap();
 		(source, json!({"note":text}))
 	};
-	let (status, body) = request(
-		&p.aa,
+	let (status, body) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{thread}/semantic/entries"),
 		json!({"key":key,"expected_revision":expected_revision,"source":source,"agent":agent,"metadata":metadata}),
 	)
@@ -2546,14 +2508,13 @@ async fn accepted_inputs_lead_the_query_that_both_nodes_agree_on(
 	.enumerate()
 	{
 		// Act: a person corrects the Run before its next retrieval.
-		let (status, body) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&path,
-			json!({"id":Uuid::new_v4(),"content":correction}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.post_as(
+				&p.token,
+				&path,
+				json!({"id":Uuid::new_v4(),"content":correction}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		step_to_model_request(&p, index + 1).await;
 
@@ -2641,7 +2602,7 @@ async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 			json!({"id":Uuid::new_v4(),"content":"Also cover the ochre falcon's range."}),
 		)
 	};
-	let (status, body) = request(&p.aa, &p.token, "POST", &path, body).await;
+	let (status, body) = p.aa.post_as(&p.token, &path, body).await;
 	assert_eq!(status, 200, "{body}");
 	if pending_entry {
 		assert_eq!(body["state"], "PENDING", "{body}");
@@ -2720,14 +2681,13 @@ async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 	p.model.extra_tool_rounds.store(3, Ordering::Release);
 	step_to_model_request(&p, 1).await;
 	if fault == "revoked" {
-		let (status, body) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-			json!({}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.post_as(
+				&p.token,
+				&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+				json!({}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	} else {
 		write_home_entry(&p, "shared", None, 1, "Edited archive marker: slate owl.").await;
@@ -2862,14 +2822,13 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		.unwrap()
 		.unwrap();
 	let source = p.semantic.as_ref().unwrap().entry;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"DELETE",
-		&format!("/api/threads/{thread}/semantic/entries/{source}"),
-		json!({"expected_revision":1}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.delete_as(
+			&p.token,
+			&format!("/api/threads/{thread}/semantic/entries/{source}"),
+			json!({"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = request(&p.ba, &p.receiver_token, "GET", &path, json!({})).await;
 	assert_eq!(status, 403, "{body}");
@@ -2887,16 +2846,15 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 			.0,
 		403
 	);
-	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/semantic/entries"),json!({"key":"derived-reingestion","expected_revision":0,"source":{"kind":"message","id":artifact},"metadata":{}})).await;
+	let (status,body)=p.aa.post_as(&p.token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"derived-reingestion","expected_revision":0,"source":{"kind":"message","id":artifact},"metadata":{}})).await;
 	assert_eq!(status, 403, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/channel-messages"),
-		json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/threads/{thread}/channel-messages"),
+			json!({"content":"independent-stream-tail","idempotency_key":uuid::Uuid::new_v4()}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	tokio::time::timeout(std::time::Duration::from_secs(20), async {
 		loop {
@@ -2937,14 +2895,13 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 		(&p.b, &p.ba, &receiver_policy),
 	] {
 		let revision = live_revision(node).await;
-		let (status, body) = request(
-			app,
-			&common::administrator_token(&node.store.pool).await,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision":revision,"bundle":bundle}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				&common::administrator_token(&node.store.pool).await,
+				"/api/authorization/acme",
+				json!({"expected_revision":revision,"bundle":bundle}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	let viewer = common::issued_credential(&p.b.store, "acme", "bob").await;
@@ -2961,14 +2918,13 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 	let (status, body) = request(&p.ba, token, "GET", &path, json!({})).await;
 	assert_eq!(status, 200, "{body}");
 	source_policy["policies"].as_array_mut().unwrap().push(json!({"id":"reader-source-denial","effect":"deny","subjects":{"ids":["bob"]},"actions":["semantic.read"],"resources":{"kinds":["*"]}}));
-	let (status, body) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":live_revision(&p.a).await,"bundle":source_policy}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":live_revision(&p.a).await,"bundle":source_policy}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(request(&p.ba, token, "GET", &path, json!({})).await.0, 403);
 	assert_eq!(
@@ -3017,14 +2973,13 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 	.unwrap();
 	assert_eq!(ids.len(), 2);
 	for id in ids {
-		let (status, body) = request(
-			&p.aa,
-			&p.token,
-			"DELETE",
-			&format!("/api/threads/{thread}/semantic/entries/{id}"),
-			json!({"expected_revision":1}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.delete_as(
+				&p.token,
+				&format!("/api/threads/{thread}/semantic/entries/{id}"),
+				json!({"expected_revision":1}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	p.step().await;
@@ -3053,7 +3008,7 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 	}
 	.unwrap();
 	assert_eq!(receipt["sources"], json!([]));
-	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/semantic/entries"),json!({"key":"new-current-source","expected_revision":0,"source":message_source(&p.a, thread, "Newly admitted cobalt raven.").await,"metadata":{}})).await;
+	let (status,body)=p.aa.post_as(&p.token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"new-current-source","expected_revision":0,"source":message_source(&p.a, thread, "Newly admitted cobalt raven.").await,"metadata":{}})).await;
 	assert_eq!(status, 200, "{body}");
 	aidash_server::semantic::worker::sweep(&p.a.store)
 		.await
@@ -3101,14 +3056,13 @@ async fn consumed_home_semantic_revision_blocks_next_remote_inference(
 			.unwrap()
 			.thread_id;
 	let source = p.semantic.as_ref().unwrap().entry;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"DELETE",
-		&format!("/api/threads/{thread}/semantic/entries/{source}"),
-		json!({"expected_revision":1}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.delete_as(
+			&p.token,
+			&format!("/api/threads/{thread}/semantic/entries/{source}"),
+			json!({"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
@@ -3120,46 +3074,28 @@ async fn consumed_home_semantic_revision_blocks_next_remote_inference(
 	assert_eq!(body["semantic_reason"], "invalidated");
 	assert!(body.get("context").is_none() && body.get("pending").is_none());
 	assert!(!body.to_string().contains("ochre falcon"));
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control,
-		json!({"action":"resume"}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(&p.token, &control, json!({"action":"resume"}))
+			.await;
 	assert_eq!(status, 409, "{body}");
-	let (status, body) = request(
-		&p.ba,
-		&p.receiver_token,
-		"POST",
-		&management,
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) =
+		p.ba.post_as(&p.receiver_token, &management, json!({"action":"cancel"}))
+			.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["control"], "CANCELLED");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control,
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(&p.token, &control, json!({"action":"cancel"}))
+			.await;
 	assert_eq!(status, 200, "{body}");
 	assert!(!body.to_string().contains("ochre falcon"));
 	let followup = format!("/api/tasks/{}/remote-grants/{}/follow-up", p.task, p.grant);
 	let input = json!({"id":Uuid::new_v4(),"title":"New independent intent","description":"Use only current authorized material.","requirements":{}});
-	let (status, body) = request(&p.aa, &p.token, "POST", &followup, input.clone()).await;
+	let (status, body) = p.aa.post_as(&p.token, &followup, input.clone()).await;
 	assert_eq!(status, 200, "{body}");
 	assert_ne!(body["id"], p.task.to_string());
 	assert!(body["parent_id"].is_null());
 	assert_eq!(body["description"], input["description"]);
-	assert_eq!(
-		body,
-		request(&p.aa, &p.token, "POST", &followup, input).await.1
-	);
+	assert_eq!(body, p.aa.post_as(&p.token, &followup, input).await.1);
 	p.close().await;
 }
 
@@ -3193,14 +3129,13 @@ async fn invalidated_remote_run_stays_paused_across_an_execution_node_restart(
 			.unwrap()
 			.thread_id;
 	let source = p.semantic.as_ref().unwrap().entry;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"DELETE",
-		&format!("/api/threads/{thread}/semantic/entries/{source}"),
-		json!({"expected_revision":1}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.delete_as(
+			&p.token,
+			&format!("/api/threads/{thread}/semantic/entries/{source}"),
+			json!({"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	let stopped = p.run().await;
@@ -3257,14 +3192,9 @@ async fn invalidated_remote_run_stays_paused_across_an_execution_node_restart(
 		json!({"cause":"invalidated","actions":["create_follow_up_task"]})
 	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control,
-		json!({"action":"resume"}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(&p.token, &control, json!({"action":"resume"}))
+			.await;
 	assert_eq!(status, 409, "{body}");
 	p.close().await;
 }
@@ -3346,14 +3276,13 @@ async fn source_deleted_during_remote_model_request_rejects_the_response(
 			.unwrap()
 			.thread_id;
 	let source = p.semantic.as_ref().unwrap().entry;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"DELETE",
-		&format!("/api/threads/{thread}/semantic/entries/{source}"),
-		json!({"expected_revision":1}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.delete_as(
+			&p.token,
+			&format!("/api/threads/{thread}/semantic/entries/{source}"),
+			json!({"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	p.model.release.notify_one();
 	running.await.unwrap().unwrap();
@@ -3423,14 +3352,13 @@ async fn semantic_retry_exhaustion_pauses_and_manual_resume_keeps_attempt_histor
 		.unwrap()
 		.failing
 		.store(false, Ordering::Release);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-		json!({"action":"resume"}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+			json!({"action":"resume"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert!(p.run().await.recovery.retry.is_none());
 	p.step().await;
@@ -3570,7 +3498,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 		vec![("acme".into(), home_thread, "run".into(), p.admission)]
 	);
 	let exchange = p.peers.exchange.get_or_init(Default::default);
-	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, replay) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["run_id"], p.admission.to_string());
 	for _ in 0..10 {
@@ -3664,7 +3592,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 		.map(ToString::to_string)
 		.collect::<String>();
 	assert!(!input.contains(&p.token));
-	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, replay) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["phase"], "COMPLETED");
 	// ADR 0203. Exercise actual delivery before checking for absent data.
@@ -3750,14 +3678,9 @@ async fn new_cross_node_scoped_transaction_is_accepted_now_that_parts_are_sealed
 	manifest
 		.participants
 		.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		"/api/transactions",
-		json!(manifest),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(&p.token, "/api/transactions", json!(manifest))
+			.await;
 	// #869/#1107: the cross-Deployment pause is lifted because each participant
 	// now receives only its own sealed part, so the coordinator accepts and
 	// persists the transaction. The commit itself is covered by
@@ -3797,7 +3720,7 @@ async fn remote_grant_reports_the_receivers_missing_catalog_approval(
 	}))
 	.await
 	.unwrap();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":reference,"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":reference,"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	let reason = body.to_string();
 	assert!(reason.contains("Catalog Approval"), "{reason}");
@@ -4079,7 +4002,7 @@ async fn review_receiver_only_executor_activates_required_home(
 		"ttl_seconds": 3600,
 		"semantic": {"mode":"required_home","embedding":{"id":"home-embedding","version":"1.0.0"}}
 	});
-	let (status, prepared) = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	let (status, prepared) = p.aa.post_as(&p.token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{prepared}");
 	assert_eq!(prepared["id"], p.grant.to_string());
 	assert_eq!(prepared["semantic"]["mode"], "required_home");
@@ -4088,14 +4011,14 @@ async fn review_receiver_only_executor_activates_required_home(
 		input["semantic"]["embedding"]
 	);
 	assert!(prepared["semantic"]["index_revision"].as_i64().unwrap() > 0);
-	let (status, replay) = request(&p.aa, &p.token, "POST", &path, input).await;
+	let (status, replay) = p.aa.post_as(&p.token, &path, input).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay, prepared);
 
-	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, body) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{body}");
 	p.admission = serde_json::from_value(body["admission_id"].clone()).unwrap();
-	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, replay) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["admission_id"], p.admission.to_string());
 	assert_eq!(replay["run_id"], p.admission.to_string());
@@ -4157,7 +4080,7 @@ async fn receiver_ancestor_explicit_deny_is_a_policy_refusal(
 		policy["policies"][0]["subjects"] = json!({"ids":["alice", executor]});
 	}
 	common::replace_policy(&p.b.store, "acme", policy).await;
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	let expected = if explicit_deny {
 		"policy denies"
@@ -4198,7 +4121,7 @@ async fn review_receiver_missing_dependency_catalog_is_classified_and_audited(
 	}))
 	.await
 	.unwrap();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(body.to_string().contains("Catalog Approval"), "{body}");
 	let denied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authorization_decisions WHERE decision->>'reason' = 'catalog_approval_missing' AND resource_id = 'model@1.0.0'").fetch_one(p.b.store.pool.fixture_driver()).await.unwrap();
@@ -4233,18 +4156,17 @@ async fn receiver_owns_the_remote_executor_subject(
 		.await
 		.unwrap();
 	let grant = Uuid::new_v4();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status, body) = p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{body}");
 	// The source describes the grant by its sending chain, so activation starts
 	// remote work although the source policy does not know the executor.
-	let (status, activated) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
-		json!({}),
-	)
-	.await;
+	let (status, activated) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{grant}/activate", p.task),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{activated}");
 	p.close().await;
 }
@@ -5515,10 +5437,8 @@ async fn another_tenants_node_wakes_only_a_trigger_that_names_it(#[future(awt)] 
 			.await
 			.unwrap()
 			.thread_id;
-	let (status, duty) = request(
-		&p.aa,
+	let (status, duty) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{thread}/duties"),
 		json!({"title":"Partner events","mission":"Read what the partner sent.","agent":{"id":"research","version":"1.0.0"}}),
 	)
@@ -5530,14 +5450,9 @@ async fn another_tenants_node_wakes_only_a_trigger_that_names_it(#[future(awt)] 
 		json!({"kind":"node_event"}),
 		json!({"kind":"node_event","from_node":node_of(&p.b)}),
 	] {
-		let (status, trigger) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/duties/{id}/triggers"),
-			body,
-		)
-		.await;
+		let (status, trigger) =
+			p.aa.post_as(&p.token, &format!("/api/duties/{id}/triggers"), body)
+				.await;
 		assert_eq!(status, 200, "{trigger}");
 		triggers.push(trigger["id"].as_str().unwrap().to_owned());
 	}
@@ -5732,8 +5647,7 @@ async fn install_flexible_agent_and_chosen_model(
 	token: &str,
 	extra_subjects: &[String],
 ) -> aidash_domain::TaskModel {
-	let (status, mut model_entry) =
-		request(app, token, "GET", "/api/registry/model/1.0.0", Value::Null).await;
+	let (status, mut model_entry) = app.get_as(token, "/api/registry/model/1.0.0").await;
 	assert_eq!(status, 200, "{model_entry}");
 	model_entry
 		.as_object_mut()
@@ -5741,14 +5655,7 @@ async fn install_flexible_agent_and_chosen_model(
 		.remove("binding_normalization");
 	model_entry["id"] = json!("chosen-model");
 
-	let (status, mut agent_entry) = request(
-		app,
-		token,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
+	let (status, mut agent_entry) = app.get_as(token, "/api/registry/research/1.0.0").await;
 	assert_eq!(status, 200, "{agent_entry}");
 	agent_entry
 		.as_object_mut()
@@ -5762,27 +5669,25 @@ async fn install_flexible_agent_and_chosen_model(
 
 	for entry in [model_entry, agent_entry] {
 		let id = entry["id"].as_str().unwrap().to_owned();
-		let (status, body) = request(app, token, "POST", "/api/registry", entry).await;
+		let (status, body) = app.post_as(token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{body}");
-		let (status, body) = request(
-			app,
-			token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({
-				"node": aidash_domain::nodes::NodeName::derived("acme"),
-				"entry": {"id": id, "version": "1.0.0"},
-				"expected_revision": 0,
-				"enabled": true
-			}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				token,
+				"/api/authorization/acme/catalog",
+				json!({
+					"node": aidash_domain::nodes::NodeName::derived("acme"),
+					"entry": {"id": id, "version": "1.0.0"},
+					"expected_revision": 0,
+					"enabled": true
+				}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 
 	let admin = common::administrator_token(&f.store.pool).await;
-	let (status, current) =
-		request(app, &admin, "GET", "/api/authorization/acme", Value::Null).await;
+	let (status, current) = app.get_as(&admin, "/api/authorization/acme").await;
 	assert_eq!(status, 200, "{current}");
 	let mut bundle = current["bundle"].clone();
 	for subject in extra_subjects {
@@ -5791,14 +5696,13 @@ async fn install_flexible_agent_and_chosen_model(
 			"node": aidash_domain::nodes::NodeName::derived("acme")
 		});
 	}
-	let (status, updated) = request(
-		app,
-		&admin,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision": current["revision"], "bundle": bundle}),
-	)
-	.await;
+	let (status, updated) = app
+		.post_as(
+			&admin,
+			"/api/authorization/acme",
+			json!({"expected_revision": current["revision"], "bundle": bundle}),
+		)
+		.await;
 	assert_eq!(status, 200, "{updated}");
 	aidash_domain::TaskModel {
 		model: EntityRef {
@@ -6147,12 +6051,10 @@ async fn a_changed_execution_boundary_stops_before_inference(
 			let revision = live_revision(f).await;
 			bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-model","effect":"deny","subjects":{"any":true},"actions":["model.infer"],"resources":{"kinds":["model"]}}));
 			assert_eq!(
-				request(
-					app,
+				app.post_as(
 					&common::administrator_token(&f.store.pool).await,
-					"POST",
 					"/api/authorization/acme",
-					json!({"expected_revision":revision,"bundle":bundle})
+					json!({"expected_revision":revision,"bundle":bundle}),
 				)
 				.await
 				.0,
@@ -6161,12 +6063,10 @@ async fn a_changed_execution_boundary_stops_before_inference(
 		}
 		"grant_revocation" => {
 			assert_eq!(
-				request(
-					&p.aa,
+				p.aa.post_as(
 					&p.token,
-					"POST",
 					&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-					json!({})
+					json!({}),
 				)
 				.await
 				.0,
@@ -6354,14 +6254,13 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	lapse_grant(&p).await;
 	// The Home's requester still reaches it, and the receiver takes the input.
 	let messages = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&messages,
-		json!({"id":Uuid::new_v4(),"content":"Still there after the weekend?"}),
-	)
-	.await;
+	let sent =
+		p.aa.post_as(
+			&p.token,
+			&messages,
+			json!({"id":Uuid::new_v4(),"content":"Still there after the weekend?"}),
+		)
+		.await;
 	assert_eq!(sent.0, 200, "{}", sent.1);
 	assert_eq!(
 		p.b.store
@@ -6409,14 +6308,13 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let ended = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&messages,
-		json!({"id":Uuid::new_v4(),"content":"After the end"}),
-	)
-	.await;
+	let ended =
+		p.aa.post_as(
+			&p.token,
+			&messages,
+			json!({"id":Uuid::new_v4(),"content":"After the end"}),
+		)
+		.await;
 	assert_ne!(ended.0, 200, "{}", ended.1);
 	p.close().await;
 }
@@ -6703,10 +6601,8 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 	let mut grants = vec![p.grant];
 	let receiver = node_of(&p.b);
 	for index in 0..25 {
-		let (status, created) = request(
-			&p.aa,
+		let (status, created) = p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/threads/{}/tasks", task.thread_id),
 			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work","parent_id":task.id}),
 		)
@@ -6717,20 +6613,16 @@ async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
 		let grant = Uuid::from_u128(index + 1);
 		grants.push(grant);
 		let path = format!("/api/tasks/{task_id}/remote-grants");
-		let (status, prepared) = request(
-			&p.aa, &p.token, "POST", &path,
+		let (status, prepared) = p.aa.post_as(
+			&p.token,
+			&path,
 			json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{prepared}");
-		let (status, activated) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("{path}/{grant}/activate"),
-			json!({}),
-		)
-		.await;
+		let (status, activated) =
+			p.aa.post_as(&p.token, &format!("{path}/{grant}/activate"), json!({}))
+				.await;
 		assert_eq!(status, 200, "{activated}");
 		// Record the receiver's claim without stepping its Run into model work.
 		let binding = Query::select()
@@ -7084,7 +6976,7 @@ async fn a_broken_chain_refuses_the_viewer_of_a_sleeping_remote_run(
 	p.step().await;
 	lapse_grant(&p).await;
 	let inspect = format!("/api/executions/{}/remote-preview", p.admission);
-	let (status, inspection) = request(&p.aa, &p.token, "GET", &inspect, json!(null)).await;
+	let (status, inspection) = p.aa.get_as(&p.token, &inspect).await;
 	assert_eq!(status, 200, "the chain holds: {inspection}");
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.a.store.pool.clone(),
@@ -7096,16 +6988,15 @@ async fn a_broken_chain_refuses_the_viewer_of_a_sleeping_remote_run(
 		"actions":["federation.execute"],"resources":{"kinds":["node"]}
 	}));
 	common::replace_policy(&p.a.store, "acme", bundle).await;
-	let (status, body) = request(&p.aa, &p.token, "GET", &inspect, json!(null)).await;
+	let (status, body) = p.aa.get_as(&p.token, &inspect).await;
 	assert_eq!(status, 403, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/executions/{}/preview-tickets", p.admission),
-		json!({"kind": "live", "live_preview_id": Uuid::new_v4()}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/executions/{}/preview-tickets", p.admission),
+			json!({"kind": "live", "live_preview_id": Uuid::new_v4()}),
+		)
+		.await;
 	assert_eq!(status, 403, "{body}");
 	p.close().await;
 }
@@ -7126,10 +7017,8 @@ async fn a_remote_working_area_citation_reports_the_retired_format(
 			.unwrap()
 			.thread_id;
 	let cite = async || {
-		request(
-			&p.aa,
+		p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/threads/{thread}/channel-messages"),
 			json!({
 				"content": "See the draft",
@@ -7244,18 +7133,12 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
 	let input =
 		json!({"id":Uuid::new_v4(),"content":"Keep this accepted correction after reconnect."});
-	let first = request(&p.aa, &p.token, "POST", &path, input.clone()).await;
+	let first = p.aa.post_as(&p.token, &path, input.clone()).await;
 	assert_eq!(first.0, 200, "{}", first.1);
-	assert_eq!(
-		first,
-		request(&p.aa, &p.token, "POST", &path, input.clone()).await
-	);
+	assert_eq!(first, p.aa.post_as(&p.token, &path, input.clone()).await);
 	let mut changed = input.clone();
 	changed["content"] = json!("Cannot replace an admitted message");
-	assert_eq!(
-		request(&p.aa, &p.token, "POST", &path, changed).await.0,
-		409
-	);
+	assert_eq!(p.aa.post_as(&p.token, &path, changed).await.0, 409);
 	assert_eq!(
 		p.b.store
 			.run_inputs(&TEST_FIXTURE, p.admission)
@@ -7278,7 +7161,7 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	assert_eq!(
-		request(&p.aa, &p.token, "POST", &control, json!({"action":"pause"}))
+		p.aa.post_as(&p.token, &control, json!({"action":"pause"}))
 			.await
 			.0,
 		200
@@ -7303,15 +7186,9 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	assert_eq!(execution["intervention"]["protection"], "human");
 	assert!(execution["intervention"].get("detail").is_none());
 	assert_eq!(
-		request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&control,
-			json!({"action":"resume"})
-		)
-		.await
-		.0,
+		p.aa.post_as(&p.token, &control, json!({"action":"resume"}))
+			.await
+			.0,
 		200
 	);
 	for _ in 0..10 {
@@ -7337,7 +7214,7 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 			.iter()
 			.any(|r| r.to_string().contains("Keep this accepted correction"))
 	);
-	assert_eq!(first, request(&p.aa, &p.token, "POST", &path, input).await);
+	assert_eq!(first, p.aa.post_as(&p.token, &path, input).await);
 	p.close().await;
 }
 
@@ -7476,14 +7353,13 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 	}
 
 	// A person of the receiver's own Node cannot decline, whatever they hold.
-	let (status, body) = request(
-		&p.ba,
-		&p.receiver_token,
-		"POST",
-		&format!("/api/executions/{}/declined-calls", p.admission),
-		json!({"call": key}),
-	)
-	.await;
+	let (status, body) =
+		p.ba.post_as(
+			&p.receiver_token,
+			&format!("/api/executions/{}/declined-calls", p.admission),
+			json!({"call": key}),
+		)
+		.await;
 	assert_eq!(status, 403, "{body}");
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
 
@@ -7491,27 +7367,25 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 	// paused Run takes no Run message from the Home (see the test of that name). Declining makes
 	// it active, after which the message goes through.
 	let message_path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
-	let (status, declined) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&p.decline_path(),
-		json!({"call": key, "rest_of_run": true}),
-	)
-	.await;
+	let (status, declined) =
+		p.aa.post_as(
+			&p.token,
+			&p.decline_path(),
+			json!({"call": key, "rest_of_run": true}),
+		)
+		.await;
 	assert_eq!(status, 200, "{declined}");
 	assert_eq!(declined["control"], "ACTIVE");
 	assert!(declined.get("declinable_call").is_none(), "{declined}");
 	assert_eq!(p.run().await.control.as_str(), "ACTIVE");
 
-	let after = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&message_path,
-		json!({"id":Uuid::new_v4(),"content":"Find another way to split the work."}),
-	)
-	.await;
+	let after =
+		p.aa.post_as(
+			&p.token,
+			&message_path,
+			json!({"id":Uuid::new_v4(),"content":"Find another way to split the work."}),
+		)
+		.await;
 	assert_eq!(after.0, 200, "{}", after.1);
 	assert_eq!(
 		p.b.store
@@ -7539,14 +7413,9 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 			.unwrap();
 	assert_eq!(status, "COMPLETED");
 	assert_eq!(result, Some(declined));
-	let (status, stale) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&p.decline_path(),
-		json!({"call": key}),
-	)
-	.await;
+	let (status, stale) =
+		p.aa.post_as(&p.token, &p.decline_path(), json!({"call": key}))
+			.await;
 	assert_eq!(status, 409, "{stale}");
 
 	// The receiver's event says the Home declined it and names no one; the Home's names the person.
@@ -7614,7 +7483,8 @@ async fn a_home_member_who_is_not_the_requester_needs_run_decline_call(
 	assert_eq!(states, json!([]));
 
 	let (status, body) =
-		request(&p.aa, &mia, "POST", &p.decline_path(), json!({"call": key})).await;
+		p.aa.post_as(&mia, &p.decline_path(), json!({"call": key}))
+			.await;
 	assert_eq!(status, 403, "{body}");
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	assert!(p.home_events("remote.call_declined").await.is_empty());
@@ -7666,7 +7536,8 @@ async fn a_home_member_who_is_not_the_requester_needs_run_decline_call(
 	assert_eq!(sleeping.as_array().unwrap().len(), 1, "{sleeping}");
 	assert_eq!(sleeping[0]["execution"]["declinable_call"]["call"], key);
 	let (status, declined) =
-		request(&p.aa, &mia, "POST", &p.decline_path(), json!({"call": key})).await;
+		p.aa.post_as(&mia, &p.decline_path(), json!({"call": key}))
+			.await;
 	assert_eq!(status, 200, "{declined}");
 	assert_eq!(p.run().await.control.as_str(), "ACTIVE");
 	let here = p.home_events("remote.call_declined").await;
@@ -7683,12 +7554,14 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	p.step().await;
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
-	let paused = request(&p.aa, &p.token, "POST", &control, json!({"action":"pause"})).await;
+	let paused =
+		p.aa.post_as(&p.token, &control, json!({"action":"pause"}))
+			.await;
 	assert_eq!(paused.0, 200, "{}", paused.1);
 	// The receiver's callback to the Home is refused while the Run is not active, so nothing is
 	// queued for a paused Run on another Node (`home_commands::require_in`).
 	let correction = json!({"id":Uuid::new_v4(),"content":"resend this correction after resume"});
-	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
+	let sent = p.aa.post_as(&p.token, &path, correction.clone()).await;
 	assert_eq!(sent.0, 403, "{}", sent.1);
 	assert!(
 		p.b.store
@@ -7697,19 +7570,14 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 			.unwrap()
 			.is_empty()
 	);
-	let resumed = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control,
-		json!({"action":"resume"}),
-	)
-	.await;
+	let resumed =
+		p.aa.post_as(&p.token, &control, json!({"action":"resume"}))
+			.await;
 	assert_eq!(resumed.0, 200, "{}", resumed.1);
-	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
+	let sent = p.aa.post_as(&p.token, &path, correction.clone()).await;
 	assert_eq!(sent.0, 200, "{}", sent.1);
 	assert_eq!(
-		request(&p.aa, &p.token, "POST", &path, correction.clone()).await,
+		p.aa.post_as(&p.token, &path, correction.clone()).await,
 		sent
 	);
 	let inputs =
@@ -7747,14 +7615,13 @@ async fn the_executor_recovers_all_pages_of_admitted_home_messages(
 	let mut expected = Vec::new();
 	for index in 0..5 {
 		let content = format!("Review correction {index}");
-		let (status, accepted) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&path,
-			json!({"id":Uuid::new_v4(),"content": content}),
-		)
-		.await;
+		let (status, accepted) =
+			p.aa.post_as(
+				&p.token,
+				&path,
+				json!({"id":Uuid::new_v4(),"content": content}),
+			)
+			.await;
 		assert_eq!(status, 200, "{accepted}");
 		expected.push(content);
 	}
@@ -7824,14 +7691,13 @@ async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completi
 	)
 	.await
 	.expect("the second inference reached the provider");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+			json!({"action":"cancel"}),
+		)
+		.await;
 	p.model.hold.store(false, Ordering::Release);
 	p.model.release.notify_one();
 	assert!(
@@ -7943,12 +7809,10 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 	.await
 	.expect("remote inference must reach the held provider within the fixture budget");
 	assert_eq!(
-		request(
-			&p.aa,
+		p.aa.post_as(
 			&p.token,
-			"POST",
 			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-			json!({})
+			json!({}),
 		)
 		.await
 		.0,
@@ -7988,25 +7852,14 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 	);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	assert_eq!(
-		request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&control,
-			json!({"action":"resume"})
-		)
-		.await
-		.0,
+		p.aa.post_as(&p.token, &control, json!({"action":"resume"}))
+			.await
+			.0,
 		403
 	);
-	let cancelled = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control,
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let cancelled =
+		p.aa.post_as(&p.token, &control, json!({"action":"cancel"}))
+			.await;
 	assert_eq!(cancelled.0, 200, "{}", cancelled.1);
 	p.step().await;
 	assert_eq!(p.run().await.phase().as_str(), "CANCELLED");
@@ -8020,15 +7873,9 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 		"CANCELLED"
 	);
 	assert_eq!(
-		request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&control,
-			json!({"action":"cancel"})
-		)
-		.await
-		.0,
+		p.aa.post_as(&p.token, &control, json!({"action":"cancel"}))
+			.await
+			.0,
 		200
 	);
 	p.close().await;
@@ -8083,21 +7930,20 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 		&mut b_keys,
 	)
 	.await;
-	let replay = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let replay = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(replay.1["run_id"], p.admission.to_string());
 	assert_eq!(
 		replay.1["control"], "ACTIVE",
 		"activation preserves the durable control state"
 	);
-	let resumed = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-		json!({"action":"resume"}),
-	)
-	.await;
+	let resumed =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+			json!({"action":"resume"}),
+		)
+		.await;
 	assert_eq!(resumed.0, 200, "{}", resumed.1);
 	// The already-admitted Run reaches a genuinely held provider before either
 	// authoritative schedule activates. Tokens and receiver clocks stay real.
@@ -8124,7 +7970,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 			.unwrap()
 			.unwrap()
 	);
-	let replay = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let replay = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(replay.1["run_id"], p.admission.to_string());
 	a_keys.assert_selected(true);
@@ -8146,7 +7992,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 		&mut b_keys,
 	)
 	.await;
-	let replay = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let replay = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(replay.0, 200, "{}", replay.1);
 	assert_eq!(replay.1["run_id"], p.admission.to_string());
 	a_keys
@@ -8276,14 +8122,13 @@ async fn lost_home_effect_reply_reconciles_without_duplicate_effects(
 		p.step().await;
 		let run = p.run().await;
 		if run.control == aidash_server::domain::RunControl::Paused {
-			let response = request(
-				&p.aa,
-				&p.token,
-				"POST",
-				&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-				json!({"action":"resume"}),
-			)
-			.await;
+			let response =
+				p.aa.post_as(
+					&p.token,
+					&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+					json!({"action":"resume"}),
+				)
+				.await;
 			assert_eq!(response.0, 200, "{}", response.1);
 		}
 	}
@@ -8344,46 +8189,38 @@ async fn prepare_generated_pair(
 	(approval, semantic): (bool, bool),
 ) -> (Uuid, Value, Value) {
 	let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-	let (_, mut parent_template) = request(
-		aa,
-		&common::tenant_token(&a.store, "acme").await,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
-	let (_, child_template) = request(
-		ba,
-		&common::tenant_token(&b.store, "acme").await,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
-	parent_template["capabilities"] = json!(["unique-parent-specialist"]);
-	let model_ref = child_template["config"]["model"].clone();
-	let (_, model) = request(
-		ba,
-		&common::tenant_token(&b.store, "acme").await,
-		"GET",
-		&format!(
-			"/api/registry/{}/{}",
-			model_ref["id"].as_str().unwrap(),
-			model_ref["version"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
-	let descriptor = |node: &str, entry: &Value| json!({"node_id":node,"entry":{"id":entry["id"],"version":entry["version"]},"digest":aidash_server::registry::digest(entry),"configuration_digest":aidash_server::registry::digest(&entry["config"])});
-	let embedding_descriptor = if semantic {
-		let (status, embedding) = request(
-			aa,
+	let (_, mut parent_template) = aa
+		.get_as(
 			&common::tenant_token(&a.store, "acme").await,
-			"GET",
-			"/api/registry/home-embedding/1.0.0",
-			Value::Null,
+			"/api/registry/research/1.0.0",
 		)
 		.await;
+	let (_, child_template) = ba
+		.get_as(
+			&common::tenant_token(&b.store, "acme").await,
+			"/api/registry/research/1.0.0",
+		)
+		.await;
+	parent_template["capabilities"] = json!(["unique-parent-specialist"]);
+	let model_ref = child_template["config"]["model"].clone();
+	let (_, model) = ba
+		.get_as(
+			&common::tenant_token(&b.store, "acme").await,
+			&format!(
+				"/api/registry/{}/{}",
+				model_ref["id"].as_str().unwrap(),
+				model_ref["version"].as_str().unwrap()
+			),
+		)
+		.await;
+	let descriptor = |node: &str, entry: &Value| json!({"node_id":node,"entry":{"id":entry["id"],"version":entry["version"]},"digest":aidash_server::registry::digest(entry),"configuration_digest":aidash_server::registry::digest(&entry["config"])});
+	let embedding_descriptor = if semantic {
+		let (status, embedding) = aa
+			.get_as(
+				&common::tenant_token(&a.store, "acme").await,
+				"/api/registry/home-embedding/1.0.0",
+			)
+			.await;
 		assert_eq!(status, 200, "{embedding}");
 		Some(descriptor(a.config.deployment.as_str(), &embedding))
 	} else {
@@ -8397,26 +8234,24 @@ async fn prepare_generated_pair(
 		parent_spec["embedding"] = json!({"provider":{"id":"home-embedding","version":"1.0.0"},"calls_per_agent":10,"call_budget":40});
 	}
 	parent_spec["remote"] = json!({"inference":[model_descriptor],"memory":[]});
-	let (status, body) = request(
-		aa,
-		&common::tenant_token(&a.store, "acme").await,
-		"POST",
-		"/api/generation/acme/policies/remote-parent",
-		json!({"expected_revision":0,"spec":parent_spec}),
-	)
-	.await;
+	let (status, body) = aa
+		.post_as(
+			&common::tenant_token(&a.store, "acme").await,
+			"/api/generation/acme/policies/remote-parent",
+			json!({"expected_revision":0,"spec":parent_spec}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
-	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","parent_id":task,"requirements":{"capability":"unique-parent-specialist"}})).await;
+	let (status,parent)=aa.post_as(token, &format!("/api/threads/{thread}/tasks"), json!({"title":"Generated origin","description":"Delegate scoped memory research","parent_id":task,"requirements":{"capability":"unique-parent-specialist"}})).await;
 	assert_eq!(status, 200, "{parent}");
 	let parent_id: Uuid = serde_json::from_value(parent["id"].clone()).unwrap();
-	let (status, parent) = request(
-		aa,
-		token,
-		"POST",
-		&format!("/api/generation/acme/tasks/{parent_id}/assign"),
-		json!({"policy_id":"remote-parent","reason":"ancestor restriction fixture"}),
-	)
-	.await;
+	let (status, parent) = aa
+		.post_as(
+			token,
+			&format!("/api/generation/acme/tasks/{parent_id}/assign"),
+			json!({"policy_id":"remote-parent","reason":"ancestor restriction fixture"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{parent}");
 	assert_eq!(parent["kind"], "generated");
 	aidash_server::generation::provision::reconcile(a)
@@ -8528,21 +8363,20 @@ async fn prepare_generated_pair(
 	if let Some(embedding_descriptor) = embedding_descriptor {
 		child_spec["remote"] = json!({"embedding":{"provider":embedding_descriptor,"calls_per_agent":10,"call_budget":40},"memory":[]});
 	}
-	let (status, body) = request(
-		ba,
-		&common::tenant_token(&b.store, "acme").await,
-		"POST",
-		"/api/generation/acme/policies/remote-child",
-		json!({"expected_revision":0,"spec":child_spec}),
-	)
-	.await;
+	let (status, body) = ba
+		.post_as(
+			&common::tenant_token(&b.store, "acme").await,
+			"/api/generation/acme/policies/remote-child",
+			json!({"expected_revision":0,"spec":child_spec}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let input = json!({"id":Uuid::new_v4(),"node_id":node_of(b),"policy_id":"remote-child","policy_revision":1,"ttl_seconds":600,"reason":"foreign task specialist"});
 	let route = format!("/api/tasks/{task}/remote-generation");
-	let (status, prepared) = request(aa, token, "POST", &route, input.clone()).await;
+	let (status, prepared) = aa.post_as(token, &route, input.clone()).await;
 	assert_eq!(status, 200, "{prepared}");
 	assert_eq!(prepared["prepared"], !approval);
-	let (status, replayed) = request(aa, token, "POST", &route, input.clone()).await;
+	let (status, replayed) = aa.post_as(token, &route, input.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, prepared);
 	let count: i64 = {
@@ -8601,8 +8435,8 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	assert_eq!(pending["status"], "PENDING_APPROVAL");
 	let route = format!("/api/tasks/{}/remote-generation", p.task);
 	let (first, second) = tokio::join!(
-		request(&p.aa, &p.token, "POST", &route, input.clone()),
-		request(&p.aa, &p.token, "POST", &route, input.clone()),
+		p.aa.post_as(&p.token, &route, input.clone()),
+		p.aa.post_as(&p.token, &route, input.clone()),
 	);
 	for (status, body) in [first, second] {
 		assert_eq!(status, 200, "{body}");
@@ -8612,16 +8446,9 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	let grant_route = format!("/api/tasks/{}/remote-grants", p.task);
 	let mut nil_grant = grant.clone();
 	nil_grant["id"] = json!(Uuid::nil());
-	assert_eq!(
-		request(&p.aa, &p.token, "POST", &grant_route, nil_grant)
-			.await
-			.0,
-		400
-	);
+	assert_eq!(p.aa.post_as(&p.token, &grant_route, nil_grant).await.0, 400);
 	assert_ne!(
-		request(&p.aa, &p.token, "POST", &grant_route, grant.clone())
-			.await
-			.0,
+		p.aa.post_as(&p.token, &grant_route, grant.clone()).await.0,
 		200
 	);
 	let control = format!(
@@ -8631,13 +8458,13 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	let decision = json!({"action":"approve","reason":"Approve the exact foreign preparation"});
 	let approver = common::tenant_token(&p.b.store, "acme").await;
 	for _ in 0..2 {
-		let (status, body) = request(&p.ba, &approver, "POST", &control, decision.clone()).await;
+		let (status, body) = p.ba.post_as(&approver, &control, decision.clone()).await;
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body["status"], "QUEUED");
 	}
 	let (first, second) = tokio::join!(
-		request(&p.aa, &p.token, "POST", &route, input.clone()),
-		request(&p.aa, &p.token, "POST", &route, input.clone()),
+		p.aa.post_as(&p.token, &route, input.clone()),
+		p.aa.post_as(&p.token, &route, input.clone()),
 	);
 	for (status, body) in [first, second] {
 		assert_eq!(status, 200, "{body}");
@@ -8671,11 +8498,11 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	);
 	// The generation approval publishes everything the receiver needs to admit
 	// the exact version through the bound Remote Grant.
-	let (status, body) = request(&p.aa, &p.token, "POST", &grant_route, grant).await;
+	let (status, body) = p.aa.post_as(&p.token, &grant_route, grant).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, activated) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, activated) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{activated}");
-	let (status, replayed) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, replayed) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["admission_id"], activated["admission_id"]);
 	let approval: (bool, String) = sqlx::query_as(
@@ -8755,23 +8582,16 @@ async fn foreign_generation_policy_can_publish_for_a_requester_without_catalog_a
 		prepare_generated_pair(&p.a, &p.b, &p.aa, &p.ba, &p.token, p.task, (false, false)).await;
 	let grant = Uuid::new_v4();
 	let route = format!("/api/tasks/{task}/remote-grants");
-	let (status, body) = request(
-		&p.aa,
+	let (status, body) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&route,
 		json!({"id":grant,"node_id":node_of(&p.b),"agent":prepared["agent"],"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("{route}/{grant}/activate"),
-		json!({}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(&p.token, &format!("{route}/{grant}/activate"), json!({}))
+			.await;
 	assert_eq!(status, 200, "{body}");
 	let history: (bool, String) = sqlx::query_as(
 		"SELECT enabled, actor FROM authorization_catalog_history \
@@ -8806,14 +8626,13 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	for _ in 0..2 {
 		match action {
 			"deny" => {
-				let (status, body) = request(
-					&p.ba,
-					&common::tenant_token(&p.b.store, "acme").await,
-					"POST",
-					&route,
-					json!({"action":"deny","reason":"Decline foreign preparation"}),
-				)
-				.await;
+				let (status, body) =
+					p.ba.post_as(
+						&common::tenant_token(&p.b.store, "acme").await,
+						&route,
+						json!({"action":"deny","reason":"Decline foreign preparation"}),
+					)
+					.await;
 				assert_eq!(status, 200, "{body}");
 			}
 			"cancel" => {
@@ -8822,7 +8641,7 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 					p.task,
 					pending["intent_id"].as_str().unwrap()
 				);
-				let (status, body) = request(&p.aa, &p.token, "POST", &route, json!({})).await;
+				let (status, body) = p.aa.post_as(&p.token, &route, json!({})).await;
 				assert_eq!(status, 200, "{body}");
 			}
 			"expire" => {
@@ -8883,14 +8702,13 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 		budgets, 0,
 		"only unused allocations are released, exactly once"
 	);
-	let (status, _) = request(
-		&p.ba,
-		&common::tenant_token(&p.b.store, "acme").await,
-		"POST",
-		&route,
-		json!({"action":"approve","reason":"Late approval must not resurrect terminated work"}),
-	)
-	.await;
+	let (status, _) =
+		p.ba.post_as(
+			&common::tenant_token(&p.b.store, "acme").await,
+			&route,
+			json!({"action":"approve","reason":"Late approval must not resurrect terminated work"}),
+		)
+		.await;
 	assert_eq!(status, 409);
 	assert_eq!(p.requests.lock().await.len(), 0);
 	assert_eq!(
@@ -8901,14 +8719,13 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	let (input, _) = p.generation.as_ref().unwrap();
 	let mut replacement = input.clone();
 	replacement["id"] = json!(Uuid::new_v4());
-	let (status, fresh) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-generation", p.task),
-		replacement,
-	)
-	.await;
+	let (status, fresh) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-generation", p.task),
+			replacement,
+		)
+		.await;
 	assert_eq!(status, 200, "{fresh}");
 	assert_ne!(fresh["request_id"], pending["request_id"]);
 	let retained: i64 = {
@@ -8946,10 +8763,7 @@ async fn cancelled_foreign_intent_retries_delivery_after_an_uncertain_ack(
 	let (_, prepared) = p.generation.as_ref().unwrap();
 	let intent: Uuid = serde_json::from_value(prepared["intent_id"].clone()).unwrap();
 	let route = format!("/api/tasks/{}/remote-generation/{intent}/cancel", p.task);
-	assert_eq!(
-		request(&p.aa, &p.token, "POST", &route, json!({})).await.0,
-		200
-	);
+	assert_eq!(p.aa.post_as(&p.token, &route, json!({})).await.0, 200);
 	let delivered = || {
 		let pool = p.a.store.pool.fixture_driver().clone();
 		async move {
@@ -9201,23 +9015,21 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 				format!("/api/executions/{}/semantic", pair.admission),
 			)
 		};
-		let (status, view) = request(app, token, "GET", &route, Value::Null).await;
+		let (status, view) = app.get_as(token, &route).await;
 		assert_eq!(status, 200, "{view}");
 		assert_eq!(view["allowance_node"], node.config.deployment);
 		assert_eq!(view["allowances"].as_array().unwrap().len(), 1);
 		assert_eq!(view["allowances"][0]["used_tokens"], 3);
 		assert_eq!(view["allowances"][0]["embedding_calls"], 1);
-		let (status, usage) = request(
-			app,
-			token,
-			"GET",
-			&format!(
-				"/api/generation/acme/requests/{}/usage",
-				view["allowances"][0]["request_id"].as_str().unwrap()
-			),
-			Value::Null,
-		)
-		.await;
+		let (status, usage) = app
+			.get_as(
+				token,
+				&format!(
+					"/api/generation/acme/requests/{}/usage",
+					view["allowances"][0]["request_id"].as_str().unwrap()
+				),
+			)
+			.await;
 		assert_eq!(status, 200, "{usage}");
 		assert_eq!(usage["inference_attempts"], 1);
 	}
@@ -9275,36 +9087,24 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	let path = format!("/api/events?after={cursor}");
 	// A Deployment Administrator holds no Tenant authority: polling is refused
 	// and carries no event, however many hidden pages precede a visible one.
-	let (status, refused) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"GET",
-		&path,
-		Value::Null,
-	)
-	.await;
+	let (status, refused) =
+		p.aa.get_as(&common::administrator_token(&p.a.store.pool).await, &path)
+			.await;
 	assert_eq!(status, 403, "{refused}");
 	assert!(!refused.to_string().contains("secret"), "{refused}");
 	// A Tenant Subject polls the same cursor and sees no hidden event.
-	let (status, page) = request(
-		&p.aa,
-		&common::tenant_token(&p.a.store, "acme").await,
-		"GET",
-		&path,
-		Value::Null,
-	)
-	.await;
+	let (status, page) =
+		p.aa.get_as(&common::tenant_token(&p.a.store, "acme").await, &path)
+			.await;
 	assert_eq!(status, 200, "{page}");
 	assert!(!page.to_string().contains("\"secret\""), "{page}");
 	// The State keeps the Deployment's identity for an administrator and no Tenant event.
-	let (status, state) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"GET",
-		"/api/state",
-		Value::Null,
-	)
-	.await;
+	let (status, state) =
+		p.aa.get_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/state",
+		)
+		.await;
 	assert_eq!(status, 200, "{state}");
 	assert_eq!(state["events"], json!([]), "{state}");
 	p.close().await;
@@ -9327,14 +9127,12 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.state);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let (status, viewer) = request(
-		&p.ba,
-		&p.receiver_token,
-		"GET",
-		&format!("/api/executions/{}", p.admission),
-		Value::Null,
-	)
-	.await;
+	let (status, viewer) =
+		p.ba.get_as(
+			&p.receiver_token,
+			&format!("/api/executions/{}", p.admission),
+		)
+		.await;
 	assert_eq!(status, 200, "{viewer}");
 	assert_eq!(viewer["run"]["id"], p.admission.to_string());
 	assert!(
@@ -9350,14 +9148,9 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		] {
 			// `/api/state` answers an administrator with no Tenant content; the
 			// Tenant's own content routes refuse it.
-			let (status, body) = request(
-				app,
-				&common::administrator_token(&f.store.pool).await,
-				"GET",
-				&path,
-				Value::Null,
-			)
-			.await;
+			let (status, body) = app
+				.get_as(&common::administrator_token(&f.store.pool).await, &path)
+				.await;
 			let expected = if path == "/api/state" { 200 } else { 403 };
 			assert_eq!(status, expected, "{path}: {body}");
 			for hidden in [
@@ -9392,38 +9185,27 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		format!("/api/threads/{}/message-history", task.thread_id),
 	] {
 		assert_eq!(
-			request(
-				&p.aa,
-				&common::administrator_token(&p.a.store.pool).await,
-				"GET",
-				&path,
-				Value::Null
-			)
-			.await
-			.0,
+			p.aa.get_as(&common::administrator_token(&p.a.store.pool).await, &path)
+				.await
+				.0,
 			403
 		);
 	}
 	assert_eq!(
-		request(
-			&p.ba,
+		p.ba.get_as(
 			&common::administrator_token(&p.b.store.pool).await,
-			"GET",
 			&format!("/api/executions/{}", p.admission),
-			Value::Null
 		)
 		.await
 		.0,
 		403
 	);
-	let (status, control) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"GET",
-		&format!("/api/executions/{}/management?tenant=acme", p.admission),
-		Value::Null,
-	)
-	.await;
+	let (status, control) =
+		p.ba.get_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			&format!("/api/executions/{}/management?tenant=acme", p.admission),
+		)
+		.await;
 	assert_eq!(status, 200, "{control}");
 	let mut keys: Vec<_> = control.as_object().unwrap().keys().cloned().collect();
 	keys.sort();
@@ -9465,14 +9247,12 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		if ended { "no_op" } else { "accepted" },
 		"{receipt}"
 	);
-	let (status, control) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"GET",
-		&format!("/api/executions/{}/management?tenant=acme", p.admission),
-		Value::Null,
-	)
-	.await;
+	let (status, control) =
+		p.ba.get_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			&format!("/api/executions/{}/management?tenant=acme", p.admission),
+		)
+		.await;
 	assert_eq!(status, 200, "{control}");
 	if !ended {
 		assert_eq!(control["control"], "PAUSED");
@@ -9489,12 +9269,10 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		.filter(|message| message.completion.is_some())
 		.find(|message| message.completion.is_some())
 		.unwrap();
-	let (status,_)=request(&p.aa,&common::administrator_token(&p.a.store.pool).await,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
+	let (status,_)=p.aa.post_as(&common::administrator_token(&p.a.store.pool).await, &format!("/api/threads/{}/semantic/entries",task.thread_id), json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"message","id":artifact.id},"metadata":{}})).await;
 	assert_eq!(status, 403);
-	let (status, independent) = request(
-		&p.aa,
+	let (status, independent) = p.aa.post_as(
 		&common::administrator_token(&p.a.store.pool).await,
-		"POST",
 		"/api/threads",
 		json!({"title":"Independent Deployment Administrator work","request":"Must be refused","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
@@ -9503,22 +9281,21 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	// Required-Home content stays protected, and the Tenant's index is configured by
 	// its Subject, never by a Deployment Administrator (#484).
 	let index_path = format!("/api/threads/{}/semantic/index", task.thread_id);
-	let (status, index) = request(&p.aa, &p.token, "GET", &index_path, Value::Null).await;
+	let (status, index) = p.aa.get_as(&p.token, &index_path).await;
 	assert_eq!(status, 200, "{index}");
 	// The HTTP route takes the Thread options; the model is the Tenant's.
 	let mut options = index["spec"].clone();
 	options.as_object_mut().unwrap().remove("embedding");
 	let update = json!({"expected_revision":index["revision"],"spec":options});
-	let (status, refused) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"POST",
-		&index_path,
-		update.clone(),
-	)
-	.await;
+	let (status, refused) =
+		p.aa.post_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			&index_path,
+			update.clone(),
+		)
+		.await;
 	assert_eq!(status, 403, "{refused}");
-	let (status, configured) = request(&p.aa, &p.token, "POST", &index_path, update).await;
+	let (status, configured) = p.aa.post_as(&p.token, &index_path, update).await;
 	assert_eq!(status, 200, "{configured}");
 	p.close().await;
 }
@@ -9607,17 +9384,16 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 		}
 		.unwrap();
 	} else if let Some(action) = control {
-		let (status, body) = request(
-			&p.ba,
-			&common::tenant_token(&p.b.store, "acme").await,
-			"POST",
-			&format!(
-				"/api/generation/acme/requests/{}/control",
-				job.as_str().unwrap()
-			),
-			json!({"action":action,"reason":"Retire an executor while retaining its journal"}),
-		)
-		.await;
+		let (status, body) =
+			p.ba.post_as(
+				&common::tenant_token(&p.b.store, "acme").await,
+				&format!(
+					"/api/generation/acme/requests/{}/control",
+					job.as_str().unwrap()
+				),
+				json!({"action":action,"reason":"Retire an executor while retaining its journal"}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	aidash_server::generation::provision::reconcile(&p.b)
@@ -9666,7 +9442,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 		"terminal lifecycle must retire the generated executor"
 	);
 	let path = format!("/api/executions/{}", p.admission);
-	let (status, view) = request(&p.ba, &p.receiver_token, "GET", &path, Value::Null).await;
+	let (status, view) = p.ba.get_as(&p.receiver_token, &path).await;
 	assert_eq!(
 		status, 200,
 		"terminal execution must remain readable: {view}"
@@ -9675,7 +9451,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
 	let home_path = format!("/api/threads/{}", run.thread_id);
-	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
+	let (status, output) = p.aa.get_as(&p.token, &home_path).await;
 	assert_eq!(status, 200, "{output}");
 	assert_eq!(output["unconfirmed"], json!([]), "{output}");
 	assert!(
@@ -9688,25 +9464,16 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 			}),
 		"{output}"
 	);
-	let (status, revoked) = request(
-		&p.ba,
+	let (status, revoked) = p.ba.post_as(
 		&p.receiver_token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.0"},"expected_revision":1,"enabled":false}),
 	)
 	.await;
 	assert_eq!(status, 200, "{revoked}");
-	assert_ne!(
-		request(&p.ba, &p.receiver_token, "GET", &path, Value::Null)
-			.await
-			.0,
-		200
-	);
-	let (status, restored) = request(
-		&p.ba,
+	assert_ne!(p.ba.get_as(&p.receiver_token, &path).await.0, 200);
+	let (status, restored) = p.ba.post_as(
 		&p.receiver_token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.0"},"expected_revision":2,"enabled":true}),
 	)
@@ -9724,50 +9491,37 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 		"subjects":{"ids":[aidash_domain::agent_subject(&node_of(&p.b), &run.agent_id,&run.agent_version)]},
 		"actions":["model.infer"], "resources":{"kinds":["model"]}
 	}));
-	let (status, policy) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":snapshot.revision,"bundle":denied}),
-	)
-	.await;
+	let (status, policy) =
+		p.ba.post_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":snapshot.revision,"bundle":denied}),
+		)
+		.await;
 	assert_eq!(status, 200, "{policy}");
 	assert_ne!(
-		request(&p.ba, &p.receiver_token, "GET", &path, Value::Null)
-			.await
-			.0,
+		p.ba.get_as(&p.receiver_token, &path).await.0,
 		200,
 		"current denies must still govern the retired executor's reads"
 	);
-	let (status, restored) = request(
-		&p.ba,
-		&common::administrator_token(&p.b.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":snapshot.revision+1,"bundle":snapshot.bundle}),
-	)
-	.await;
+	let (status, restored) =
+		p.ba.post_as(
+			&common::administrator_token(&p.b.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":snapshot.revision+1,"bundle":snapshot.bundle}),
+		)
+		.await;
 	assert_eq!(status, 200, "{restored}");
-	assert_eq!(
-		request(&p.ba, &p.receiver_token, "GET", &path, Value::Null)
-			.await
-			.0,
-		200
-	);
-	let (status, revoked) = request(
-		&p.ba,
+	assert_eq!(p.ba.get_as(&p.receiver_token, &path).await.0, 200);
+	let (status, revoked) = p.ba.post_as(
 		&p.receiver_token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":run.agent_id,"version":run.agent_version},"expected_revision":catalog.1,"enabled":false}),
 	)
 	.await;
 	assert_eq!(status, 200, "{revoked}");
 	assert_ne!(
-		request(&p.ba, &p.receiver_token, "GET", &path, Value::Null)
-			.await
-			.0,
+		p.ba.get_as(&p.receiver_token, &path).await.0,
 		200,
 		"explicit catalog revocation must supersede automatic retirement"
 	);
@@ -9848,7 +9602,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	let path = format!("/api/tasks/{}/remote-grants/{}/semantic", p.task, p.grant);
 	let (status, body) = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		request(&p.aa, &p.token, "GET", &path, Value::Null),
+		p.aa.get_as(&p.token, &path),
 	)
 	.await
 	.expect("cross-node cycle must terminate");
@@ -9856,12 +9610,10 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	let mut denied = p.receiver_policy.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-cycle-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"]}}));
 	assert_eq!(
-		request(
-			&p.ba,
+		p.ba.post_as(
 			&common::administrator_token(&p.b.store.pool).await,
-			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":live_revision(&p.b).await,"bundle":denied})
+			json!({"expected_revision":live_revision(&p.b).await,"bundle":denied}),
 		)
 		.await
 		.0,
@@ -9869,19 +9621,14 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	);
 	let (status, body) = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		request(&p.aa, &p.token, "GET", &path, Value::Null),
+		p.aa.get_as(&p.token, &path),
 	)
 	.await
 	.expect("denied cross-node cycle must also terminate");
 	assert_eq!(status, 403, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/threads/{}", task.thread_id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) =
+		p.aa.get_as(&p.token, &format!("/api/threads/{}", task.thread_id))
+			.await;
 	assert_eq!(status, 200, "{body}");
 	assert!(
 		!body["messages"]
@@ -10161,12 +9908,9 @@ async fn remote_status_uses_one_deadline_and_skips_unavailable_dependencies(
 	let start = tokio::time::Instant::now();
 	let response = tokio::time::timeout(
 		std::time::Duration::from_secs(3),
-		request(
-			&p.aa,
+		p.aa.get_as(
 			&p.token,
-			"GET",
 			&format!("/api/tasks/{}/remote-executions", p.task),
-			Value::Null,
 		),
 	)
 	.await;
@@ -10230,14 +9974,13 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 		let intent = p.generation.as_ref().unwrap().1["intent_id"]
 			.as_str()
 			.unwrap();
-		let (status, body) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/tasks/{}/remote-generation/{intent}/cancel", p.task),
-			json!({}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.post_as(
+				&p.token,
+				&format!("/api/tasks/{}/remote-generation/{intent}/cancel", p.task),
+				json!({}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		{
 			let query_bind_1 = intent.parse::<Uuid>().unwrap();
@@ -10362,14 +10105,13 @@ async fn generated_home_lineage_is_rechecked_when_semantic_memory_is_disabled(
 		.await
 		.unwrap();
 		spec["enabled"] = json!(false);
-		let (status, body) = request(
-			&p.aa,
-			&common::tenant_token(&p.a.store, "acme").await,
-			"POST",
-			"/api/generation/acme/policies/remote-parent",
-			json!({"expected_revision":1,"spec":spec}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.post_as(
+				&common::tenant_token(&p.a.store, "acme").await,
+				"/api/generation/acme/policies/remote-parent",
+				json!({"expected_revision":1,"spec":spec}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 	let still_enabled: bool = sqlx::query_scalar(&Query::select().expr(Expr::cust("COUNT(*)=1"))
@@ -10995,7 +10737,7 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 			.unwrap();
 		}
 		"home_catalog" => {
-			assert_eq!(request(&p.aa, &p.token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":1,"enabled":false})).await.0, 200);
+			assert_eq!(p.aa.post_as(&p.token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":1,"enabled":false})).await.0, 200);
 		}
 		"receiver_expiry" => {
 			sqlx::query(
@@ -11537,14 +11279,12 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		home.human_request_by_id(saved.id).await.unwrap().id,
 		saved.id
 	);
-	let projection = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/tasks/{}/remote-executions", p.task),
-		Value::Null,
-	)
-	.await;
+	let projection =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
 	assert_eq!(projection.0, 200, "{}", projection.1);
 	assert_eq!(projection.1[0]["human_requests"][0]["id"], json!(saved.id));
 	let events: Vec<Value> = sqlx::query_scalar(
@@ -11568,14 +11308,13 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		"/api/tasks/{}/remote-grants/{}/human-requests/answer",
 		p.task, p.grant
 	);
-	let (status, answered) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":saved.id,"response":{"answer":"Continue"}}),
-	)
-	.await;
+	let (status, answered) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":saved.id,"response":{"answer":"Continue"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{answered}");
 	assert_eq!(
 		home.human_request_by_id(saved.id).await.unwrap().response,
@@ -11591,12 +11330,9 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		.unwrap();
 	let response = json!({"approved":true});
 	let input = json!({"id":approval.id,"response":response});
-	let first = request(&p.aa, &p.token, "POST", &answer_path, input.clone()).await;
+	let first = p.aa.post_as(&p.token, &answer_path, input.clone()).await;
 	assert_eq!(first.0, 200, "{}", first.1);
-	assert_eq!(
-		request(&p.aa, &p.token, "POST", &answer_path, input).await,
-		first
-	);
+	assert_eq!(p.aa.post_as(&p.token, &answer_path, input).await, first);
 	assert_eq!(
 		home.human_request_by_id(approval.id)
 			.await
@@ -11612,14 +11348,13 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		)
 		.await
 		.unwrap();
-	let denied = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":denial.id,"response":{"approved":false}}),
-	)
-	.await;
+	let denied =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":denial.id,"response":{"approved":false}}),
+		)
+		.await;
 	assert_eq!(denied.0, 200, "{}", denied.1);
 	let unanswered = home
 		.human_request(
@@ -11678,32 +11413,29 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		Some(json!({"approved":false,"expired":true}))
 	);
 	assert_eq!(expired.answered_by.as_deref(), Some("system"));
-	let (status, wrong) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":Uuid::new_v4(),"response":{"answer":"Wrong request"}}),
-	)
-	.await;
+	let (status, wrong) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":Uuid::new_v4(),"response":{"answer":"Wrong request"}}),
+		)
+		.await;
 	assert_eq!(status, 403, "{wrong}");
-	let (status, revoked) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		json!({}),
-	)
-	.await;
+	let (status, revoked) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{revoked}");
-	let (status, denied) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":saved.id,"response":{"answer":"Continue"}}),
-	)
-	.await;
+	let (status, denied) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":saved.id,"response":{"answer":"Continue"}}),
+		)
+		.await;
 	assert_eq!(status, 403, "{denied}");
 	assert!(home.human_request_by_id(saved.id).await.is_err());
 	assert!(
@@ -11763,21 +11495,18 @@ async fn remote_human_authorization_uses_the_home_nodes_address(
 		}
 		"human.read" => {
 			let denied = home.human_request_by_id(saved.id).await;
-			let (status, projection) = request(
-				&p.aa,
-				&p.token,
-				"GET",
-				&format!("/api/tasks/{}/remote-executions", p.task),
-				Value::Null,
-			)
-			.await;
+			let (status, projection) =
+				p.aa.get_as(
+					&p.token,
+					&format!("/api/tasks/{}/remote-executions", p.task),
+				)
+				.await;
 			assert_eq!(status, 200, "{projection}");
 			assert_eq!(projection[0]["human_requests"], json!([]), "{projection}");
 			assert!(denied.is_err(), "{denied:?}");
 		}
 		"human.answer" => {
-			let (status, response) =
-				request(&p.aa, &p.token, "POST", &answer_path, answer.clone()).await;
+			let (status, response) = p.aa.post_as(&p.token, &answer_path, answer.clone()).await;
 			assert_eq!(status, 403, "{response}");
 			assert_eq!(
 				home.human_request_by_id(saved.id).await.unwrap().response,
@@ -11804,7 +11533,7 @@ async fn remote_human_authorization_uses_the_home_nodes_address(
 			);
 		}
 		"human.answer" => {
-			let (status, response) = request(&p.aa, &p.token, "POST", &answer_path, answer).await;
+			let (status, response) = p.aa.post_as(&p.token, &answer_path, answer).await;
 			assert_eq!(status, 200, "{response}");
 			assert_eq!(
 				home.human_request_by_id(saved.id).await.unwrap().response,
@@ -12043,7 +11772,7 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	let (status, body) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, body) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert!(
 		matches!(status, 403 | 409),
 		"late activation must reject original cancelled admission: {status} {body}"
@@ -13191,9 +12920,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(
-		request(&p.aa, &p.token, "POST", &p.activation(), json!({}))
-			.await
-			.0,
+		p.aa.post_as(&p.token, &p.activation(), json!({})).await.0,
 		403
 	);
 	aidash_server::generation::provision::reconcile(&p.a)
@@ -13223,14 +12950,13 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		let recovery_before:Value=sqlx::query_scalar("SELECT jsonb_build_object('receipt',to_jsonb(r),'trust',to_jsonb(n)) FROM authorization_remote_terminal_receipts r JOIN node_registrations n ON n.tenant=r.tenant AND n.node=r.node AND n.source_node=r.source_node WHERE r.id=$1")
             .bind(p.admission).fetch_one(p.b.store.pool.fixture_driver()).await.unwrap();
 
-		let (status, body) = request(
-			&p.ba,
-			&common::administrator_token(&p.b.store.pool).await,
-			"POST",
-			"/api/tenants/acme/deletion",
-			json!({"confirmation":"acme"}),
-		)
-		.await;
+		let (status, body) =
+			p.ba.post_as(
+				&common::administrator_token(&p.b.store.pool).await,
+				"/api/tenants/acme/deletion",
+				json!({"confirmation":"acme"}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 		let denied = exact_request(
 			&p,
@@ -13311,8 +13037,11 @@ async fn node_deletion_fences_source_preparation_before_maintenance(
 			.as_str(),
 		"OPEN"
 	);
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task),
-		json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
+	let (status, body) = p.aa.post_as(
+		&p.token,
+		&format!("/api/tasks/{}/remote-grants", p.task),
+		json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	).await;
 	assert!(
 		matches!(status, 403 | 409),
 		"captured source Task minted a new grant: {status} {body}"
@@ -13479,35 +13208,30 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		.unwrap()
 		.unwrap();
 	assert_eq!(registered.counterpart, Counterpart::SameDeployment);
-	let (status, mut policy) = request(
-		&app,
-		&common::administrator_token(&f.store.pool).await,
-		"GET",
-		"/api/authorization/beta",
-		Value::Null,
-	)
-	.await;
+	let (status, mut policy) = app
+		.get_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/beta",
+		)
+		.await;
 	assert_eq!(status, 200, "{policy}");
 	policy["bundle"]["subjects"]
 		[aidash_domain::agent_subject(&receiver.to_string(), "research", "1.0.0")] =
 		json!({"kind":"agent","node":source.node});
-	let (status, body) = request(
-		&app,
-		&common::administrator_token(&f.store.pool).await,
-		"POST",
-		"/api/authorization/beta",
-		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-	)
-	.await;
+	let (status, body) = app
+		.post_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/beta",
+			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	// A person's credential and Peer Mapping are set from the host (#484).
 	let credential = common::issued_credential(&f.store, "acme", "alice").await;
 	let (status, body) = common::set_peer_mapping(&f, "acme", "alice", json!({"node":receiver.node,"source_node":source,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, thread) = request(
-		&app,
+	let (status, thread) = app.post_as(
 		&beta_token,
-		"POST",
 		"/api/threads",
 		json!({"title":"Local Home","request":"Never activate","target_kind":"node","target":{"id":source.node,"version":"1"}}),
 	)
@@ -13515,7 +13239,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	assert_eq!(status, 200, "{thread}");
 	let task = &thread["task"];
 	let grant = Uuid::new_v4();
-	let (status, prepared) = request(&app, &beta_token, "POST", &format!("/api/tasks/{}/remote-grants",task["id"].as_str().unwrap()), json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
+	let (status, prepared) = app.post_as(&beta_token, &format!("/api/tasks/{}/remote-grants",task["id"].as_str().unwrap()), json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{prepared}");
 	let sender = Sender {
 		tenant: TenantName::new("beta").unwrap(),
@@ -13792,14 +13516,13 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 		p.step().await;
 		let run = p.run().await;
 		if run.control == aidash_server::domain::RunControl::Paused {
-			let response = request(
-				&p.aa,
-				&p.token,
-				"POST",
-				&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-				json!({"action":"resume"}),
-			)
-			.await;
+			let response =
+				p.aa.post_as(
+					&p.token,
+					&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
+					json!({"action":"resume"}),
+				)
+				.await;
 			assert_eq!(response.0, 200, "{}", response.1);
 		}
 	}
@@ -13851,23 +13574,16 @@ async fn remote_question_closes_when_home_observes_cancelled_run(#[future(awt)] 
 		.await
 		.unwrap();
 	let management = format!("/api/executions/{}/management", p.admission);
-	let (status, body) = request(
-		&p.ba,
-		&p.receiver_token,
-		"POST",
-		&management,
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) =
+		p.ba.post_as(&p.receiver_token, &management, json!({"action":"cancel"}))
+			.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/tasks/{}/remote-executions", p.task),
-		Value::Null,
-	)
-	.await;
+	let (status, body) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let requests = body[0]["human_requests"].as_array().unwrap();
 	let closed = requests
@@ -13898,7 +13614,7 @@ async fn remote_question_closes_when_home_observes_cancelled_run(#[future(awt)] 
 	let list_path = format!("/api/tasks/{}/remote-executions", p.task);
 	let (status, body) = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		request(&p.aa, &p.token, "GET", &list_path, Value::Null),
+		p.aa.get_as(&p.token, &list_path),
 	)
 	.await
 	.expect("a repeated status poll tried to lock an already closed journal");
@@ -13910,14 +13626,13 @@ async fn remote_question_closes_when_home_observes_cancelled_run(#[future(awt)] 
 		"/api/tasks/{}/remote-grants/{}/human-requests/answer",
 		p.task, p.grant
 	);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&path,
-		json!({"id":question.id,"response":{"answer":"late"}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&path,
+			json!({"id":question.id,"response":{"answer":"late"}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	p.close().await;
 }
@@ -13942,14 +13657,13 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 		.human_request("QUESTION", "Already answered?", "home-answer-before-cancel")
 		.await
 		.unwrap();
-	let (status, response) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":answered.id,"response":{"answer":"yes"}}),
-	)
-	.await;
+	let (status, response) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":answered.id,"response":{"answer":"yes"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{response}");
 	let control_path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
 	let (status, body) = {
@@ -13974,13 +13688,8 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 		)
 		.await
 		.unwrap();
-		let cancel = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&control_path,
-			json!({"action":"cancel"}),
-		);
+		let cancel =
+			p.aa.post_as(&p.token, &control_path, json!({"action":"cancel"}));
 		tokio::pin!(cancel);
 		tokio::select! {
 			result = &mut cancel => panic!("cancel did not wait for the Task: {result:?}"),
@@ -14031,23 +13740,21 @@ async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
 		closed["request"]["response"],
 		json!({"answered":false,"reason":"run_ended"})
 	);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":question.id,"response":{"answer":"late"}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":question.id,"response":{"answer":"late"}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&answer_path,
-		json!({"id":answered.id,"response":{"answer":"yes"}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&answer_path,
+			json!({"id":answered.id,"response":{"answer":"yes"}}),
+		)
+		.await;
 	assert_eq!(status, 403, "{body}");
 	p.close().await;
 }
@@ -14186,14 +13893,13 @@ async fn stopping_a_flow_cancels_the_work_it_handed_to_another_deployment(
 	p.step().await;
 	assert_eq!(p.run().await.phase().as_str(), "CANCELLED");
 	// The grant takes no more input, and a second stop finds it stopped.
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant),
-		json!({"id": Uuid::new_v4(), "content": "Still there?"}),
-	)
-	.await;
+	let sent =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant),
+			json!({"id": Uuid::new_v4(), "content": "Still there?"}),
+		)
+		.await;
 	assert_ne!(sent.0, 200, "{}", sent.1);
 	let (status, again) = alice.send("POST", &path, Value::Null).await;
 	assert_eq!(status, 200, "{again}");
@@ -14270,10 +13976,8 @@ async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
 	let p = scoped_pair;
 	p.b.store.set_role_prompts(true);
 	let first = p.run().await;
-	let (status, task) = request(
-		&p.aa,
+	let (status, task) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{}/tasks", first.thread_id),
 		json!({"title":"Cross-node role","description":"Verify AnotherNode role prompt","parent_id":p.task}),
 	)
@@ -14281,20 +13985,20 @@ async fn cross_node_run_pins_another_node_role_prompt_when_enabled(
 	assert_eq!(status, 200, "{task}");
 	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
 	let grant = Uuid::new_v4();
-	let (status, prepared) = request(
-		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+	let (status, prepared) = p.aa.post_as(
+		&p.token,
+		&format!("/api/tasks/{task}/remote-grants"),
 		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{prepared}");
-	let (status, activation) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
-		json!({}),
-	)
-	.await;
+	let (status, activation) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "{activation}");
 	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
 	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
@@ -14338,14 +14042,12 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
 
 	// Home status exposes summary_exhaustion on RemoteExecutionActivation when paused for it.
-	let (status, listed) = request(
-		&p.aa,
-		&p.token,
-		"GET",
-		&format!("/api/tasks/{}/remote-executions", p.task),
-		Value::Null,
-	)
-	.await;
+	let (status, listed) =
+		p.aa.get_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-executions", p.task),
+		)
+		.await;
 	assert_eq!(status, 200, "{listed}");
 	let execution = &listed[0]["execution"];
 	assert_eq!(execution["context_reason"], "summary_allowance_exhausted");
@@ -14364,14 +14066,13 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	let bob_token = common::subject_credential(&p.a.store, "acme", "bob").await;
 	let deployment_token = common::administrator_token(&p.a.store.pool).await;
 	for caller_token in [&agent_token, &bob_token, &deployment_token] {
-		let (status, body) = request(
-			&p.aa,
-			caller_token,
-			"POST",
-			&control_path,
-			json!({"action": {"recompact": {"pause_id": pause_id}}}),
-		)
-		.await;
+		let (status, body) =
+			p.aa.post_as(
+				caller_token,
+				&control_path,
+				json!({"action": {"recompact": {"pause_id": pause_id}}}),
+			)
+			.await;
 		assert_eq!(status, 403, "{body}");
 	}
 	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
@@ -14423,52 +14124,44 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	)
 	.await;
 	assert_eq!(stop.status_code(), 200);
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": {"recompact": {"pause_id": pause_id}}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": pause_id}}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
 
 	// Restore system pause: explicit run scope and stale pause_id are rejected.
 	let explicit_pause = Uuid::new_v4();
 	pause_remote_for_summary_exhaustion(&p, explicit_pause, "run", "system").await;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": {"recompact": {"pause_id": explicit_pause}}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": explicit_pause}}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
 
 	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": {"recompact": {"pause_id": Uuid::new_v4()}}}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": Uuid::new_v4()}}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert!(receiver_manual_recompaction_events(&p).await.is_empty());
 
 	// Ordinary remote resume grants no manual recompaction.
-	let (status, ordinary) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": "resume"}),
-	)
-	.await;
+	let (status, ordinary) =
+		p.aa.post_as(&p.token, &control_path, json!({"action": "resume"}))
+			.await;
 	assert_eq!(status, 200, "{ordinary}");
 	assert_eq!(ordinary["control"], "ACTIVE");
 	assert!(ordinary.get("summary_exhaustion").is_none(), "{ordinary}");
@@ -14477,14 +14170,13 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 
 	// Valid human recompact resumes, clears summary_exhaustion, audits once, and rejects replay.
 	pause_remote_for_summary_exhaustion(&p, pause_id, "until_accepted", "system").await;
-	let (status, activation) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": {"recompact": {"pause_id": pause_id}}}),
-	)
-	.await;
+	let (status, activation) =
+		p.aa.post_as(
+			&p.token,
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": pause_id}}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{activation}");
 	assert_eq!(activation["control"], "ACTIVE");
 	assert!(
@@ -14500,14 +14192,13 @@ async fn federated_manual_recompaction_preserves_exhaustion_and_enforces_request
 	assert_eq!(audited[0]["run_id"], json!(p.admission));
 	assert_eq!(audited[0]["pause_id"], json!(pause_id));
 
-	let (status, replay) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&control_path,
-		json!({"action": {"recompact": {"pause_id": pause_id}}}),
-	)
-	.await;
+	let (status, replay) =
+		p.aa.post_as(
+			&p.token,
+			&control_path,
+			json!({"action": {"recompact": {"pause_id": pause_id}}}),
+		)
+		.await;
 	assert_eq!(status, 409, "{replay}");
 	assert_eq!(receiver_manual_recompaction_events(&p).await.len(), 1);
 	p.close().await;
@@ -14530,18 +14221,17 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 
 	// The optional Task Model is valid, but the generation reason is not.
 	// Returning 400 must leave the Task and its existing binding unchanged.
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/generation/acme/tasks/{}/assign", p.task),
-		json!({
-			"policy_id": "missing",
-			"reason": "",
-			"task_model": {"model": {"id": "model", "version": "1.0.0"}}
-		}),
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/generation/acme/tasks/{}/assign", p.task),
+			json!({
+				"policy_id": "missing",
+				"reason": "",
+				"task_model": {"model": {"id": "model", "version": "1.0.0"}}
+			}),
+		)
+		.await;
 	assert_eq!(status, 400, "{body}");
 	assert!(
 		body["error"]
@@ -14551,15 +14241,14 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 	);
 
 	// A valid reason reaches the live binding guard before policy lookup.
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/generation/acme/tasks/{}/assign", p.task),
-		json!({"policy_id":"missing", "reason":"Select a worker",
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/generation/acme/tasks/{}/assign", p.task),
+			json!({"policy_id":"missing", "reason":"Select a worker",
 			"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
-	)
-	.await;
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 
 	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();

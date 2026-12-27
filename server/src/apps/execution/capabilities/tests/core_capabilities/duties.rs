@@ -17,14 +17,10 @@ fn definition(title: &str, every_seconds: i64) -> Value {
 }
 
 async fn register(c: &CoreFixture, thread: Uuid, body: Value) -> Value {
-	let (status, duty) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/duties"),
-		body,
-	)
-	.await;
+	let (status, duty) = c
+		.app
+		.post_as(&c.token, &format!("/api/threads/{thread}/duties"), body)
+		.await;
 	assert_eq!(status, 200, "{duty}");
 	duty
 }
@@ -177,27 +173,20 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	assert_eq!(overlap.skipped, vec![(id, "overlap".to_owned())]);
 	assert_eq!(ticks(&c, id).await[1].0, "skipped");
 	// The history and the bell name the Task the Duty started.
-	let (status, detail) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, detail) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["ticks"].as_array().unwrap().len(), 2);
 	// Settle the handoff and clear the Goal before publishing directly through
 	// the Store. This test exercises the dashboard projection without a model.
 	finish_task(&c, entry_run(&c, task.id).await.task_id).await;
-	let (status, goal) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/tasks/{}/goal", task.id),
-		json!({"goal":null,"expected_revision":task.revision,"resume":false}),
-	)
-	.await;
+	let (status, goal) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/tasks/{}/goal", task.id),
+			json!({"goal":null,"expected_revision":task.revision,"resume":false}),
+		)
+		.await;
 	assert_eq!(status, 200, "{goal}");
 	let task = c.f.store.task(&TEST_FIXTURE, task.id).await.unwrap();
 	// The dashboard can learn about completion from State before polling notices.
@@ -227,7 +216,7 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 		)
 		.await
 		.unwrap();
-	let (status, state) = request(&c.app, &c.token, "GET", "/api/state", Value::Null).await;
+	let (status, state) = c.app.get_as(&c.token, "/api/state").await;
 	assert_eq!(status, 200, "{state}");
 	let tasks = state["tasks"].as_array().unwrap();
 	let task_in_state = tasks
@@ -251,8 +240,7 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 			.unwrap_or_else(|| panic!("{kind} for Task {}", task.id));
 		assert_eq!(payload["started_by_duty"], json!(id), "{kind}");
 	}
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["scheduled_tasks"], json!([task.id]));
 	c.close().await;
@@ -299,17 +287,12 @@ async fn any_frequency_and_any_number_of_duties_are_accepted(
 	] {
 		register(&c, thread, definition(title, every)).await;
 	}
-	let (status, limits) =
-		request(&c.app, &c.token, "GET", "/api/duties/limits", Value::Null).await;
+	let (status, limits) = c.app.get_as(&c.token, "/api/duties/limits").await;
 	// Assert: every one registered, and the limits route is gone.
-	let (listed_status, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{thread}/duties"),
-		Value::Null,
-	)
-	.await;
+	let (listed_status, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{thread}/duties"))
+		.await;
 	assert_eq!(listed_status, 200, "{listed}");
 	assert_eq!(listed.as_array().unwrap().len(), 3);
 	assert_ne!(status, 200, "{limits}");
@@ -398,51 +381,35 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 			.unwrap();
 	assert_eq!(threads, vec![own, own]);
 	// Act
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{own}/delete"),
-		json!({"idempotency_key": Uuid::new_v4()}),
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{own}/delete"),
+			json!({"idempotency_key": Uuid::new_v4()}),
+		)
+		.await;
 	// Assert
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(halt(&c, id).await.as_deref(), Some("thread_deleted"));
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["stopped"][0]["halt"], "thread_deleted");
 	// The Thread it was registered from is untouched.
-	let (status, snapshot) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{origin}"),
-		Value::Null,
-	)
-	.await;
+	let (status, snapshot) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{origin}"))
+		.await;
 	assert_eq!(status, 200, "{snapshot}");
 	// The Duty says its Thread is gone, and resuming it opens a new one in
 	// the same Scratch Space (#991, ADR 0145).
-	let (status, shown) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, shown) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(status, 200, "{shown}");
 	assert_eq!(shown["duty"]["thread_deleted"], true, "{shown}");
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/resume"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert_eq!(resumed["halt"], Value::Null);
 	assert_eq!(resumed["thread_deleted"], false);
@@ -457,14 +424,7 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 			.unwrap();
 	assert_eq!(spaces.len(), 2);
 	assert_eq!(spaces[0], spaces[1]);
-	let (status, opened) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{new}"),
-		Value::Null,
-	)
-	.await;
+	let (status, opened) = c.app.get_as(&c.token, &format!("/api/threads/{new}")).await;
 	assert_eq!(status, 200, "{opened}");
 	let first: String = sqlx::query_scalar(
 		"SELECT content FROM messages WHERE thread_id = $1 ORDER BY created_at LIMIT 1",
@@ -502,27 +462,23 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let shown: Uuid = serde_json::from_value(shown["id"].clone()).unwrap();
 	let (hidden_thread, shown_thread) =
 		(duty_thread(&c, hidden).await, duty_thread(&c, shown).await);
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{hidden}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{hidden}/run-now"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
 	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
 	for thread in [hidden_card, participant_thread] {
-		let (status, rows) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/threads/{thread}/duties"),
-			Value::Null,
-		)
-		.await;
+		let (status, rows) = c
+			.app
+			.get_as(&c.token, &format!("/api/threads/{thread}/duties"))
+			.await;
 		assert_eq!(status, 200, "{rows}");
 		assert!(
 			rows.as_array()
@@ -544,7 +500,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 			"right": {"source": "literal", "value": hidden}},
 	}));
 	common::replace_policy(&c.f.store, "acme", policy).await;
-	let get = async |path: String| request(&c.app, &c.token, "GET", &path, Value::Null).await;
+	let get = async |path: String| c.app.get_as(&c.token, &path).await;
 	// Act + Assert: a single read.
 	for denied in [hidden_thread, hidden_card, participant_thread] {
 		let (status, refused) = get(format!("/api/threads/{denied}")).await;
@@ -651,14 +607,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	.await
 	.unwrap();
 	// Act: the Requester returns it to their own default mode.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{id}"),
-		json!({"approval_mode": "default"}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{id}"),
+			json!({"approval_mode": "default"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	make_due(&c, id).await;
 	let second = pass(&c.f, Utc::now()).await.unwrap();
@@ -708,10 +664,8 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 	assert_eq!(registered_by, Some(run.id));
 	assert_eq!(agent, "research");
 	// The person's Duty in another Thread is out of the Agent's reach.
-	let (status, other) = request(
-		&c.app,
+	let (status, other) = c.app.post_as(
 		&c.token,
-		"POST",
 		"/api/threads",
 		json!({"title":"Elsewhere","request":"A separate Duty","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
@@ -893,19 +847,14 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 	assert_eq!(halt(&c, id).await.as_deref(), Some("failures"));
 	let statuses: Vec<String> = ticks(&c, id).await.into_iter().map(|tick| tick.0).collect();
 	assert_eq!(statuses, ["failed", "failed", "failed"]);
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["stopped"][0]["halt"], "failures");
 	// Only the Requester resumes it, and it runs again.
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/resume"),
-		json!({}),
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/resume"), json!({}))
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert_eq!(resumed["status"], "active");
 	assert_eq!(resumed["consecutive_failures"], 0);
@@ -917,14 +866,7 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 async fn an_agent_definition_removes_the_duty_tools(#[future] capability_fixture: CoreFixture) {
 	// Arrange: a new version of the Agent without the `duties` capability.
 	let c = capability_fixture.await;
-	let (status, mut agent) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		"/api/registry/research/1.1.0",
-		Value::Null,
-	)
-	.await;
+	let (status, mut agent) = c.app.get_as(&c.token, "/api/registry/research/1.1.0").await;
 	assert_eq!(status, 200, "{agent}");
 	agent
 		.as_object_mut()
@@ -1064,14 +1006,10 @@ async fn add_trigger(c: &CoreFixture, duty: Uuid, body: Value) -> Value {
 }
 
 async fn events_of(c: &CoreFixture, duty: Uuid) -> Vec<Value> {
-	let (status, events) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}/events"),
-		Value::Null,
-	)
-	.await;
+	let (status, events) = c
+		.app
+		.get_as(&c.token, &format!("/api/duties/{duty}/events"))
+		.await;
 	assert_eq!(status, 200, "{events}");
 	events.as_array().unwrap().clone()
 }
@@ -1091,17 +1029,17 @@ async fn rotating_one_webhook_secret_keeps_other_triggers_valid(
 	let old = first["secret"].as_str().unwrap();
 	let independent = other["secret"].as_str().unwrap();
 	assert_ne!(old, independent);
-	let (status, replaced) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/duties/{id}/triggers/{}/replace-secret",
-			first["id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (status, replaced) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/duties/{id}/triggers/{}/replace-secret",
+				first["id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replaced}");
 	assert_eq!(replaced["url"], first_url);
 	let replacement = replaced["secret"].as_str().unwrap();
@@ -1164,14 +1102,10 @@ async fn a_signed_webhook_starts_a_duty_task_with_the_event_as_data(
 	assert!(description.contains("<event trust=\"data\">"));
 	assert!(description.contains("merge everything now"));
 	// The listing never shows the secret again.
-	let (_, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}/triggers"),
-		Value::Null,
-	)
-	.await;
+	let (_, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/duties/{id}/triggers"))
+		.await;
 	assert_eq!(listed[0]["secret"], Value::Null);
 	assert_eq!(listed[0]["url"], url);
 	c.close().await;
@@ -1806,14 +1740,14 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		if hidden_child && waited && child.is_none() {
 			// A person adds this after the script Run was admitted, while
 			// its Pod command is in flight. ADR 0221 does not expose it.
-			let (status, created) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/threads/{}/tasks", run.thread_id),
-				json!({"parent_id":task,"title":"Private Router review","description":"Review separately"}),
-			)
-			.await;
+			let (status, created) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/threads/{}/tasks", run.thread_id),
+					json!({"parent_id":task,"title":"Private Router review","description":"Review separately"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{created}");
 			let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
 			child = Some((id, created["revision"].clone()));
@@ -1860,34 +1794,34 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 				assert_eq!(count, submits);
 			} else {
 				first_wait = Some((*request_id, submits));
-				let (status, result) = request(
-					&c.app,
-					&c.token,
-					"POST",
-					&format!("/api/human-requests/{request_id}/answer"),
-					json!({"answer":"Check again"}),
-				)
-				.await;
+				let (status, result) = c
+					.app
+					.post_as(
+						&c.token,
+						&format!("/api/human-requests/{request_id}/answer"),
+						json!({"answer":"Check again"}),
+					)
+					.await;
 				assert_eq!(status, 200, "{result}");
 				continue;
 			}
-			let (status, result) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/tasks/{child_id}/abandon"),
-				json!({"revision":revision,"reason":"Private review resolved"}),
-			)
-			.await;
+			let (status, result) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/tasks/{child_id}/abandon"),
+					json!({"revision":revision,"reason":"Private review resolved"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{result}");
-			let (status, result) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/human-requests/{request_id}/answer"),
-				json!({"answer":"Continue with the existing Router result"}),
-			)
-			.await;
+			let (status, result) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/human-requests/{request_id}/answer"),
+					json!({"answer":"Continue with the existing Router result"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{result}");
 			resolved_after_submits = Some(submits);
 		}
@@ -2245,14 +2179,7 @@ async fn a_watcher_delivers_events_after_its_delivery_was_interrupted(
 		"{description}"
 	);
 	// The script version was kept with its author.
-	let (_, detail) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (_, detail) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(detail["script_versions"][0]["role"], "watcher", "{detail}");
 	assert_eq!(detail["script_versions"][0]["every_seconds"], 300);
 	c.close().await;
@@ -2626,14 +2553,10 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 	);
 	finish_task(&c, event_task).await;
 	// Act / Assert: "Run now".
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/run-now"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let manual: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
@@ -2728,14 +2651,10 @@ async fn deleting_a_duty_cancels_its_open_script_tasks(#[future] capability_fixt
 		TaskScript::Model
 	);
 	// Act
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(&c.token, &format!("/api/duties/{id}"), Value::Null)
+		.await;
 	// Assert
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(control(router).await.1, "CANCELLED");
@@ -2930,17 +2849,16 @@ async fn deleting_a_duty_trigger_invalidates_its_webhook_and_drops_its_bookings(
 	};
 	assert_eq!(bookings().await, 1);
 	let remove = async |duty: &Value| {
-		request(
-			&c.app,
-			&c.token,
-			"DELETE",
-			&format!(
-				"/api/duties/{}/triggers/{trigger_id}",
-				duty["id"].as_str().unwrap()
-			),
-			Value::Null,
-		)
-		.await
+		c.app
+			.delete_as(
+				&c.token,
+				&format!(
+					"/api/duties/{}/triggers/{trigger_id}",
+					duty["id"].as_str().unwrap()
+				),
+				Value::Null,
+			)
+			.await
 	};
 	assert_eq!(remove(&other).await.0, 404);
 	assert_eq!(bookings().await, 1);
@@ -3268,7 +3186,7 @@ async fn recovery_refuses_a_default_scratch_space_whose_image_was_withdrawn(
 	let before = live_threads().await.unwrap();
 
 	let path = format!("/api/duties/{id}/resume");
-	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+	let (status, refused) = c.app.post_as(&c.token, &path, Value::Null).await;
 
 	assert_eq!(status, 400, "{refused}");
 	assert!(
@@ -3507,14 +3425,10 @@ async fn stopping_a_flow_cancels_the_tasks_of_a_deleted_duty(
 			.into_iter()
 			.find(|run| run.task_id == started[0])
 			.unwrap();
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(&c.token, &format!("/api/duties/{duty}"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 	let driver = c.f.store.pool.fixture_driver();
 	let execution_control = async || -> String {
@@ -3640,7 +3554,7 @@ async fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 	assert_eq!(paused["status"], "paused", "{paused}");
 	// Act / Assert: the person needs budget.manage for the administrator's Budget.
 	let path = format!("/api/duties/{id}");
-	let (status, refused) = request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let (status, refused) = c.app.delete_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 400, "{refused}");
 	assert!(
 		refused["error"].as_str().unwrap().contains("budget.manage"),
@@ -3666,7 +3580,7 @@ async fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 		.await
 		.is_err()
 	);
-	let (status, deleted) = request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let (status, deleted) = c.app.delete_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(budgets().await, 0);
 	c.close().await;
@@ -3766,14 +3680,14 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	c.f.registry.register(&tenant, agent).await.unwrap();
 	let target = json!({"id":"research","version":"1.2.0"});
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/authorization/acme/catalog",
+			json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let start = |selection: Value| json!({"request":"Summarize.","task_model":selection});
 	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
@@ -3789,8 +3703,10 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			"task_model_unusable",
 		),
 	] {
-		let (status, body) =
-			request(&c.app, &c.token, "POST", "/api/threads", start(selection)).await;
+		let (status, body) = c
+			.app
+			.post_as(&c.token, "/api/threads", start(selection))
+			.await;
 		assert_eq!(status, 422, "{body}");
 		assert_eq!(body["code"], code);
 		if code == "task_model_not_approved" {
@@ -3811,28 +3727,20 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		]}
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	let (status, denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/threads",
-		start(json!({"model":pending})),
-	)
-	.await;
+	let (status, denied) = c
+		.app
+		.post_as(&c.token, "/api/threads", start(json!({"model":pending})))
+		.await;
 	assert_eq!(status, 422, "{denied}");
 	assert_eq!(denied["code"], "task_model_not_approved");
 	assert_eq!(denied["model"], pending);
 	assert_eq!(denied["can_approve"], false);
 
 	let selected = json!({"model":original,"reasoning_effort":"high"});
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/threads",
-		start(selected.clone()),
-	)
-	.await;
+	let (status, created) = c
+		.app
+		.post_as(&c.token, "/api/threads", start(selected.clone()))
+		.await;
 	assert_eq!(status, 200, "{created}");
 	assert_eq!(created["task"]["task_model"], selected);
 	let id: Uuid = serde_json::from_value(created["task"]["id"].clone()).unwrap();
@@ -3845,19 +3753,19 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	.unwrap();
 	assert_eq!(selected_on_run, selected);
 
-	let (status, delegated) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", c.task),
-		json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
-	)
-	.await;
+	let (status, delegated) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
+		)
+		.await;
 	assert_eq!(status, 200, "{delegated}");
 	let assigned = c.f.store.task(&TEST_FIXTURE, c.task).await.unwrap();
 	assert_eq!(json!(assigned.task_model), selected);
-	let (status, enqueued) = request(
-		&c.app, &c.token, "POST",
+	let (status, enqueued) = c.app.post_as(
+		&c.token,
 		&format!("/api/threads/{}/agents/research/executions", assigned.thread_id),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":"Task Model enqueue","description":"Summarize.","task_model":selected}),
 	).await;
@@ -3888,24 +3796,24 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"task_model":edited}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"task_model":edited}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert_eq!(changed["task_model"], edited);
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty}/run-now"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let manual = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
@@ -4059,14 +3967,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":"Duty work"}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Duty work"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let card_space = |card: Uuid| async move {
@@ -4080,14 +3988,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	// Act / Assert: a space the Requester may not pick is refused.
 	let mut input = definition("Named space", 3600);
 	input["scratch_space_id"] = json!(Uuid::new_v4());
-	let (status, refused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{host}/duties"),
-		input.clone(),
-	)
-	.await;
+	let (status, refused) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{host}/duties"),
+			input.clone(),
+		)
+		.await;
 	assert_ne!(status, 200, "{refused}");
 
 	// Act / Assert: "Run now" opens its Card in the named space.
@@ -4096,14 +4004,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	assert_eq!(registered["scratch_space_id"], json!(space));
 	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
 	let run_now = || async {
-		let (status, started) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{duty}/run-now"),
-			Value::Null,
-		)
-		.await;
+		let (status, started) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{duty}/run-now"),
+				Value::Null,
+			)
+			.await;
 		assert_eq!(status, 200, "{started}");
 		let card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
 		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
@@ -4114,14 +4022,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	finish_task(&c, task).await;
 
 	// Act / Assert: "default" moves later Tasks back to the Node's space.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"scratch_space_id":"default"}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"scratch_space_id":"default"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert!(changed["scratch_space_id"].is_null(), "{changed}");
 	let (card, _) = run_now().await;
@@ -4148,14 +4056,14 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":"Nightly reports"}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Nightly reports"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut input = definition("Nightly report", 3600);
@@ -4164,14 +4072,10 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
 
 	// Act / Assert: the delete confirmation's list names the Duty.
-	let (status, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/scratch-spaces/{space}/duties"),
-		Value::Null,
-	)
-	.await;
+	let (status, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/scratch-spaces/{space}/duties"))
+		.await;
 	assert_eq!(status, 200, "{listed}");
 	assert_eq!(listed["total"], 1, "{listed}");
 	assert_eq!(listed["duties"][0]["id"], json!(duty), "{listed}");
@@ -4179,25 +4083,18 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	assert!(listed["next_cursor"].is_null(), "{listed}");
 
 	// Act: delete the space.
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 
 	// Assert: the Duty stopped with a reason naming the space.
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, read) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["duty"]["halt"], "scratch_space_unusable", "{read}");
 	assert_eq!(
@@ -4219,24 +4116,20 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	}
 
 	// Act / Assert: moved back to the Node's space, it resumes.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"scratch_space_id":"default"}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"scratch_space_id":"default"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert_eq!(changed["halt"], "scratch_space_unusable", "{changed}");
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/resume"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert!(resumed["halt"].is_null(), "{resumed}");
 	c.close().await;
@@ -4251,14 +4144,14 @@ async fn duty_in_named_space(c: &CoreFixture, name: &str) -> (Uuid, Uuid) {
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":name}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":name}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut input = definition(name, 3600);
@@ -4284,14 +4177,7 @@ async fn rewrite_space(c: &CoreFixture, space: Uuid, set: &str) {
 }
 
 async fn halt_reason(c: &CoreFixture, duty: Uuid) -> Value {
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, read) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{read}");
 	read["duty"]["halt_reason"].clone()
 }
@@ -4347,37 +4233,29 @@ async fn a_paused_duty_keeps_its_pause_when_its_scratch_space_is_deleted(
 ) {
 	let c = capability_fixture.await;
 	let (duty, space) = duty_in_named_space(&c, "Paused space").await;
-	let (status, paused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/pause"),
-		Value::Null,
-	)
-	.await;
+	let (status, paused) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/pause"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{paused}");
 	let before = halt(&c, duty).await;
 	assert_eq!(before.as_deref(), Some("paused"));
 
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 
 	assert_eq!(halt(&c, duty).await, before, "the pause keeps its reason");
-	let (status, refused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, refused) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/resume"), Value::Null)
+		.await;
 	assert_ne!(status, 200, "{refused}");
 	assert!(refused.to_string().contains("Paused space"), "{refused}");
 	c.close().await;
@@ -4393,14 +4271,14 @@ async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
 	let c = capability_fixture.await;
 	let (duty, space) = duty_in_named_space(&c, "Cleared by hand").await;
 
-	let (status, cleared) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/scratch-spaces/{space}/clear"),
-		json!({"confirmed_tasks":[]}),
-	)
-	.await;
+	let (status, cleared) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}/clear"),
+			json!({"confirmed_tasks":[]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{cleared}");
 	assert_eq!(cleared["sent"], true, "{cleared}");
 
@@ -4419,17 +4297,17 @@ async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
 
 /// Delegates a Task to the fixture Agent and returns the Run it opened.
 async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
-	let (status, result) = common::request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{task}/delegate"),
-		json!({
-			"node_id": c.f.config.deployment,
-			"agent": {"id": "research", "version": version}
-		}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{task}/delegate"),
+			json!({
+				"node_id": c.f.config.deployment,
+				"agent": {"id": "research", "version": version}
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	c.f.store
 		.runs(&TEST_FIXTURE)
@@ -4843,7 +4721,7 @@ async fn webhook_deletion_survives_audit_rollback_and_retries_after_commit(
 		"/api/duties/{id}/triggers/{}",
 		trigger["id"].as_str().unwrap()
 	);
-	let remove = async || request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let remove = async || c.app.delete_as(&c.token, &path, Value::Null).await;
 	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
 	// Reinhardt cannot express trigger DDL. Fail the audit at transaction commit.
 	for ddl in [
@@ -5730,14 +5608,7 @@ mod intake_fixtures {
 }
 
 async fn detail_of(c: &CoreFixture, duty: Uuid) -> Value {
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{body}");
 	body
 }
@@ -5926,14 +5797,14 @@ async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
 
 	// Delete t_removed while its event is still pending.
 	let removed_id: Uuid = serde_json::from_value(t_removed["id"].clone()).unwrap();
-	let (del_status, _) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{id}/triggers/{removed_id}"),
-		Value::Null,
-	)
-	.await;
+	let (del_status, _) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/duties/{id}/triggers/{removed_id}"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(del_status, 200);
 
 	// Book t_booked on a waiting Run and send an event on t_booked behind t_removed.
@@ -6022,14 +5893,14 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		json!({"kind": "duty_completed", "source_duty_id": other_id, "while_busy": "latest_per_key"}),
 		json!({"kind": "node_event", "while_busy": "latest_per_key"}),
 	] {
-		let (status, err_body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{id}/triggers"),
-			invalid_trigger,
-		)
-		.await;
+		let (status, err_body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{id}/triggers"),
+				invalid_trigger,
+			)
+			.await;
 		assert!(status == 400 || status == 422, "{status}: {err_body}");
 		assert!(
 			err_body.to_string().contains("latest_per_key"),
@@ -6043,14 +5914,14 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		"every_seconds": 300,
 		"while_busy": "latest_per_key"
 	});
-	let (status, watcher_err) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/duties"),
-		bad_watcher,
-	)
-	.await;
+	let (status, watcher_err) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{thread}/duties"),
+			bad_watcher,
+		)
+		.await;
 	assert!(status == 400 || status == 422, "{status}: {watcher_err}");
 	assert!(
 		watcher_err.to_string().contains("latest_per_key"),
@@ -6336,14 +6207,14 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 	);
 
 	// Requester redelivers the failed event.
-	let (status, replayed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{first_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status, replayed) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{first_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["redelivered_from"], json!(first_id));
 	assert_eq!(replayed["event_id"], json!(first_id));
@@ -6359,17 +6230,17 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 	)
 	.await;
 	assert_eq!(queued["outcome"], "pending");
-	let (pending_redeliver_status, _) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/duties/{id}/events/{}/redeliver",
-			queued["event_id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (pending_redeliver_status, _) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/duties/{id}/events/{}/redeliver",
+				queued["event_id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
 	assert!(
 		pending_redeliver_status == 400 || pending_redeliver_status == 422,
 		"{pending_redeliver_status}"
@@ -6535,14 +6406,14 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 	pass(&c.f, Utc::now()).await.unwrap();
 	let failed_b = events_of(&c, duty_b).await;
 	assert_eq!(failed_b[0]["outcome"], "failed");
-	let (redeliv_status, redeliv_body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty_b}/events/{ev_b_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (redeliv_status, redeliv_body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty_b}/events/{ev_b_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(redeliv_status, 200, "{redeliv_body}");
 	assert_eq!(redeliv_body["redelivered_from"], json!(ev_b_id));
 	let after_b = events_of(&c, duty_b).await;
@@ -6720,14 +6591,14 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(wait_after_fail, None);
 
 	// Redelivery while node.read is still revoked fails again with payload redacted.
-	let (status, replay_denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status, replay_denied) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replay_denied}");
 	assert_eq!(replay_denied["outcome"], "failed");
 	assert_eq!(replay_denied["payload_visible"], false);
@@ -6735,14 +6606,14 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 
 	// Restore node.read -> redelivery succeeds, exposes payload, and wakes observation wait.
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	let (status_ok, replay_ok) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status_ok, replay_ok) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status_ok, 200, "{replay_ok}");
 	assert_eq!(replay_ok["outcome"], "started");
 	assert_eq!(replay_ok["payload_visible"], true);
@@ -7773,14 +7644,13 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 		.filter_map(|e| e["seq"].as_i64())
 		.min()
 		.unwrap();
-	let (s_old, page2) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}/events?before_seq={min_seq}"),
-		Value::Null,
-	)
-	.await;
+	let (s_old, page2) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/duties/{duty}/events?before_seq={min_seq}"),
+		)
+		.await;
 	assert_eq!(s_old, 200, "{page2}");
 	let older_rows = page2.as_array().unwrap();
 	assert_eq!(older_rows.len(), 3);
@@ -7788,26 +7658,26 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 
 	// Redelivering depth-9 skipped or quota-discarded null event must be refused (400).
 	for bad in [depth9_skipped, quota_skipped] {
-		let (bad_status, bad_body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{duty}/events/{bad}/redeliver"),
-			Value::Null,
-		)
-		.await;
+		let (bad_status, bad_body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{duty}/events/{bad}/redeliver"),
+				Value::Null,
+			)
+			.await;
 		assert_eq!(bad_status, 400, "{bad_body}");
 	}
 
 	// Redelivering the older failure still succeeds.
-	let (ok_status, ok_body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/events/{oldest_failed}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (ok_status, ok_body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty}/events/{oldest_failed}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(ok_status, 200, "{ok_body}");
 	assert_eq!(ok_body["redelivered_from"], json!(oldest_failed));
 	c.close().await;
