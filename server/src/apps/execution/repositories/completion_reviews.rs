@@ -121,6 +121,69 @@ pub(crate) async fn open(
 	Ok(id)
 }
 
+/// Idempotently open a Home-side Completion Review for a remote Root Task
+/// completion (`Effect::Complete`) so a person can approve or request changes
+/// before the remote completion is accepted (ADR 0271).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_remote(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run_id: Uuid,
+	task_id: Uuid,
+	thread: &Thread,
+	completion: &Completion,
+	key: &str,
+) -> Result<Uuid> {
+	if let Some(existing) = Review::objects()
+		.filter(Review::field_run_id().eq(run_id))
+		.filter(Review::field_completion_key().eq(key.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop()
+	{
+		return Ok(existing.id);
+	}
+	retire_open_for_thread(
+		tx,
+		thread.id,
+		key,
+		"Superseded by a newer completion attempt",
+	)
+	.await?;
+	let id = Uuid::new_v4();
+	let now = Utc::now();
+	let row = Review {
+		id,
+		tenant: tenant.to_owned(),
+		node: thread.node.to_string(),
+		thread_id: thread.id,
+		root_task_id: task_id,
+		run_id,
+		scratch_space_id: thread.scratch_space_id,
+		status: "pending".into(),
+		thread_revision: thread.revision,
+		verified_space_base_version_id: None,
+		prior_space_base_version_id: None,
+		candidate_digest: None,
+		completion_key: key.to_owned(),
+		outcome_snapshot: Some(
+			json!({"drive_proposals": [], "card_file_deltas": null, "verdict": completion.verdict})
+				.into(),
+		),
+		detail: None,
+		decided_by: None,
+		decided_at: None,
+		created_at: now,
+		updated_at: now,
+	};
+	Review::objects()
+		.insert_with_executor(tx, &row)
+		.await
+		.map_err(FrameworkError::from)?;
+	Ok(id)
+}
+
 pub(crate) fn card(review: &Review) -> Result<CardCompletionReview> {
 	let status: CompletionReviewStatus = serde_json::from_value(json!(review.status))?;
 	Ok(CardCompletionReview {
@@ -313,6 +376,7 @@ pub(crate) async fn retire_for_run(
 				.save_with_executor(tx, &row)
 				.await
 				.map_err(FrameworkError::from)?;
+			RunInput::request_wake(tx, row.run_id, "completion_review").await?;
 		}
 	}
 	Ok(())
@@ -342,6 +406,7 @@ pub(crate) async fn retire_for_task(
 				.save_with_executor(tx, &row)
 				.await
 				.map_err(FrameworkError::from)?;
+			RunInput::request_wake(tx, row.run_id, "completion_review").await?;
 		}
 	}
 	Ok(())
@@ -372,6 +437,7 @@ async fn retire_open_for_thread(
 				.save_with_executor(tx, &row)
 				.await
 				.map_err(FrameworkError::from)?;
+			RunInput::request_wake(tx, row.run_id, "completion_review").await?;
 		}
 	}
 	Ok(())

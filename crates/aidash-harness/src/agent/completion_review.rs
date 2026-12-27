@@ -166,6 +166,21 @@ impl Executor<'_> {
 			.await
 		{
 			Ok(message) => message,
+			Err(Error::UnresolvedChildren) => {
+				if run.state.tool().is_ok() {
+					return Box::pin(self.hold_rejected_completion(outside, home, run, token))
+						.await;
+				}
+				self.revise_completion(
+					home,
+					run,
+					GoalNotice::CompletionReviewChangesRequested {
+						feedback: "An unassigned child task became active during Completion Review; resolve it before completing.".into(),
+					},
+				)
+				.await?;
+				return store.save_run(run, token, RunEventKind::Resumed).await;
+			}
 			Err(Error::Settling) => return Ok(()),
 			Err(Error::ConductorWaitDenied(denial)) => {
 				run.context.final_completion = None;

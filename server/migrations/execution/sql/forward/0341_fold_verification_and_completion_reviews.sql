@@ -102,7 +102,7 @@ BEGIN
             SELECT 1 FROM public.execution_completion_reviews review
              WHERE review.id = public.aidash_try_uuid(v_data->>'review_id')
                AND review.run_id = p_id
-               AND review.status IN ('approved', 'changes_requested')
+               AND review.status IN ('approved', 'changes_requested', 'retired')
         );
     ELSIF v_reason = 'reconciliation' THEN$new$);
     IF revised = original THEN RAISE EXCEPTION 'expected wake function branch missing'; END IF;

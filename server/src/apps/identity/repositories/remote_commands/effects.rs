@@ -558,7 +558,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 									.completion_review
 									.unwrap_or(space.is_some_and(|s| s.settings.completion_review));
 								if review_required {
-									let approved =
+									let existing =
 										crate::apps::execution::models::CompletionReviewRecord::objects()
 											.filter(
 												crate::apps::execution::models::CompletionReviewRecord::field_run_id()
@@ -571,8 +571,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 											.all_with_executor(self.access.tx.as_mut())
 											.await
 											.map_err(reinhardt::core::exception::Error::from)?
-											.into_iter()
-											.any(|r| r.status == "approved");
+											.pop();
+									let approved =
+										existing.as_ref().is_some_and(|r| r.status == "approved");
 									if !approved {
 										return Err(crate::Error::Conflict(
 											"Completion Review required at Home before completing remote Root Task"

@@ -1071,7 +1071,7 @@ async fn read_review_decided(reader: Reader<'_>, id: Uuid) -> Result<bool> {
 		.expr(Expr::value(1_i64))
 		.from(Alias::new("execution_completion_reviews"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("status").is_in(["approved", "changes_requested"]))
+		.and_where(Expr::col("status").is_in(["approved", "changes_requested", "retired"]))
 		.to_owned();
 	exists(reader, decided).await
 }
