@@ -40,7 +40,19 @@ impl Retrieval {
 		let Some(end) = start.checked_add(text.len() as u64) else {
 			return;
 		};
-		if !r["error"].is_null()
+		// Drive text pagination rounds down to the first byte of the
+		// requested scalar. It may exceed max_bytes for that scalar alone.
+		let requested = a["offset"].as_u64().unwrap_or(0);
+		let limit = a["max_bytes"].as_u64().unwrap_or(65536);
+		let first = text.chars().next().map_or(0, |c| c.len_utf8() as u64);
+		if node.is_empty()
+			|| path.trim_matches('/').is_empty()
+			|| digest.is_empty()
+			|| !matches!(limit, 1..=1048576)
+			|| requested < start
+			|| requested - start >= first
+			|| (end - requested > limit && end - start != first)
+			|| !r["error"].is_null()
 			|| r["encoding"] != "utf8"
 			|| version <= 0
 			|| f["path"] != path.trim_matches('/')

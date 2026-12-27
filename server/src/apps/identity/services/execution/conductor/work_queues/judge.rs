@@ -4399,6 +4399,9 @@ async fn judge_step(
 		.and_then(|r| r.reported.cost.map(|c| c.nanocredits));
 		p.state
 			.settle(prepared.receipt.id, outcome, elapsed, cost, calls)?;
+		if p.state.exhausted() && outcome != AttemptOutcome::Verdict {
+			continuing = true;
+		}
 		p.until = None;
 	}
 	let observed = match &response {
@@ -4613,7 +4616,7 @@ async fn prepare_judge_call(
 				}
 				if let Some(p) = checkpoint.as_ref() {
 					candidate
-						.recheck_results(access, &f.store, &p.state)
+						.recheck_results(access, &f.store, &p.state, Some(&model))
 						.await?;
 					judge_tools::equip(
 						&mut request,
@@ -5182,7 +5185,9 @@ async fn apply_judgment_in_tx(
 		None
 	};
 	let access_result = if let Some(p) = &progress {
-		candidate.recheck_results(access, &f.store, &p.state).await
+		candidate
+			.recheck_results(access, &f.store, &p.state, None)
+			.await
 	} else {
 		Ok(())
 	};

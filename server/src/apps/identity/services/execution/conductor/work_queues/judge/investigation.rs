@@ -142,11 +142,32 @@ impl JudgeCandidate {
 		access: &mut Access,
 		store: &Store,
 		state: &Investigation,
+		model: Option<&aidash_domain::registry::EntityRef>,
 	) -> Result<()> {
+		let model = model.or_else(|| state.attempts.last().map(|a| &a.model));
+		if let Some(model) = model {
+			crate::authorization::catalog::entry(access, model, "model.infer").await?;
+			for source in self.exec.participants.values().filter_map(|p| p.source()) {
+				let run = RunInput::read_run(&mut **access.tx, source.run).await?;
+				if run.task_id != source.task {
+					return Err(Error::Conflict(evidence::STALE_MANIFEST.into()));
+				}
+				let mut retire = BTreeSet::new();
+				let mut reader = super::super::borrow_run(access, &mut retire, store, &run)
+					.await?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ReadRecheckFailed,
+					))?;
+				let checked =
+					crate::authorization::catalog::entry(&mut reader, model, "model.infer").await;
+				reader.finish_borrow().await?;
+				checked?;
+			}
+		}
 		for observation in &state.observations {
-			if let (Some(run), Some(id)) = (observation.source_run, observation.target) {
+			if let Some(run) = observation.source_run {
 				let source = RunInput::read_run(&mut **access.tx, run).await?;
-				goal_evidence::verify_judge_target(access, store, &source, id).await?;
+				goal_evidence::recheck_observation(access, store, &source, observation).await?;
 			}
 		}
 		Ok(())
@@ -155,18 +176,14 @@ impl JudgeCandidate {
 
 pub(super) async fn verify(access: &mut Access, store: &Store, run: &Run) -> Result<()> {
 	let refused = || Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed);
-	access.recheck_run_reads(run.id).await?;
+	goal_evidence::recheck_conversation(access, run).await?;
 	let mut retire = BTreeSet::new();
 	let mut reader = super::super::borrow_run(access, &mut retire, store, run)
 		.await?
 		.ok_or_else(refused)?;
-	let checked = reader.recheck_run_reads(run.id).await;
+	let checked = goal_evidence::recheck_conversation(&mut reader, run).await;
 	reader.finish_borrow().await?;
-	checked?;
-	if run.context.revoked_summary_dependencies.is_some() {
-		return Err(refused());
-	}
-	Ok(())
+	checked
 }
 
 async fn lookup(
@@ -211,6 +228,15 @@ async fn lookup(
 			}
 			verify(access, &f.store, &run).await?;
 			if let tools::Query::Journal(j) = &query {
+				crate::authorization::execution::invoke_run_tool(access, &run, "journal_read")
+					.await?;
+				crate::authorization::execution::recheck_run_tool(
+					access,
+					&f.store,
+					&run,
+					"journal_read",
+				)
+				.await?;
 				if j.through > run.context.journal.head {
 					return Ok(Some(refused()));
 				}
@@ -232,6 +258,34 @@ async fn lookup(
 	))?;
 	if let Some(o) = observation {
 		return Ok(o);
+	}
+	if let tools::Query::Check(check) = &query {
+		let op = Uuid::new_v5(
+			&progress.state.id,
+			format!("tests:{}:{turn}:{ordinal}", run.id).as_bytes(),
+		);
+		if let Some((mut result, elapsed)) =
+			crate::apps::execution::repositories::task_pods::judgment::check(
+				outside,
+				&f.store,
+				&creator,
+				&run,
+				check.suite,
+				op,
+				progress.state.remaining().1,
+			)
+			.await?
+		{
+			result["active_ms"] = json!(elapsed);
+			return Ok(Observation {
+				turn,
+				ordinal,
+				operation: "rerun_tests".into(),
+				source_run: Some(run.id),
+				target: None,
+				result,
+			});
+		}
 	}
 	if let tools::Query::File(file) = query
 		&& let Some((id, result)) =
@@ -279,10 +333,15 @@ pub(super) async fn resume(
 	{
 		return Ok(None);
 	}
-	while progress.state.next().is_some() {
+	while progress.state.remaining().1 > 0 && progress.state.next().is_some() {
 		let o = lookup(outside, f, scope, c, &progress).await?;
 		let before = progress.clone();
-		progress.state.observe(o, 0)?;
+		let elapsed = if o.operation == "rerun_tests" {
+			o.result["active_ms"].as_u64().unwrap_or_default()
+		} else {
+			0
+		};
+		progress.state.observe(o, elapsed)?;
 		f.store
 			.control_pool
 			.atomic_with(outside, scope, async |tx| {
@@ -321,11 +380,9 @@ pub(super) async fn resume(
 						.state
 						.answer(ext.request, answer["approved"] == true, ceiling);
 				} else if let Some(increment) = progress.state.extension(ceiling) {
-					if !access.allowed(creator.thread_id, "human.request").await? {
-						return Err(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						));
-					}
+					let thread = access.thread(creator.thread_id).await?;
+					let resource = access.resource("run", creator.id, thread.attributes);
+					access.require(&resource, "human.request").await?;
 					let request = f
 						.store
 						.human_request_in(

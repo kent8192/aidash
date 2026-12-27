@@ -55,6 +55,27 @@ fn restart_and_explicit_extension_do_not_refill_consumption() {
 		request,
 		increment: state.extension(ceiling).unwrap(),
 	});
+	let mut lowered = restart(&state);
+	assert!(lowered.answer(
+		request,
+		true,
+		Limits {
+			dispatches: 44,
+			..ceiling
+		}
+	));
+	assert!(lowered.incomplete);
+	let mut raised = restart(&state);
+	assert!(raised.answer(
+		request,
+		true,
+		Limits {
+			dispatches: 50,
+			..ceiling
+		}
+	));
+	assert_eq!(raised.remaining().0, 5);
+	assert!(last.extension(ceiling).is_none());
 	let mut denied = restart(&state);
 	assert!(denied.answer(request, false, ceiling));
 	assert!(denied.incomplete);
@@ -116,7 +137,7 @@ fn durable_results_advance_one_turn_and_never_enter_activity_reports() {
 #[test]
 fn duplicate_or_invalid_reads_cannot_bridge_a_gap() {
 	let mut reads = retrieval::Retrieval::default();
-	let call = ToolCall {
+	let mut call = ToolCall {
 		id: "1".into(),
 		name: "file_read".into(),
 		arguments: json!({"drive":{"node":"fixture","path":"a","version":7},"expected_digest":"abc"}),
@@ -128,8 +149,12 @@ fn duplicate_or_invalid_reads_cannot_bridge_a_gap() {
 		read(3, "abc"),
 		read(9, "xyz"),
 	] {
+		call.arguments["offset"] = r["offset"].clone();
 		reads.record(&call, &r)
 	}
+	// The request for the last three bytes cannot account for a gap before it.
+	reads.record(&call, &read(6, "界"));
+	call.arguments["offset"] = json!(6);
 	for (k, v) in [
 		("version", json!(8)),
 		("bytes", json!(1)),

@@ -2227,7 +2227,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		let scope = store.run_tenancy(run.id).await?;
 		let tenant = scope
 			.tenant_name()
-			.ok_or(Error::ForbiddenBecause(
+			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::WrongScope,
 			))?
 			.as_str()
@@ -2243,11 +2243,54 @@ impl ExecutionEnvironment for Environment<'_> {
 			})
 		})
 		.await
-		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?
 		.value
 		.map_err(Into::into)
 	}
 
+	async fn judge_check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		suite: investigation::Suite,
+		operation: Uuid,
+		remaining_ms: u64,
+	) -> Result<Option<(Value, u64)>> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result = super::task_pods::judgment::check(
+			outside,
+			&self.federation.store,
+			run,
+			run,
+			suite,
+			operation,
+			remaining_ms,
+		)
+		.await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin().await?
+		}
+		result.map_err(Into::into)
+	}
+	async fn recheck_judgment(
+		&self,
+		run: &Run,
+		model: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		let held = match &self.authority {
+			Some(a) => a.release_if_held().await?,
+			None => false,
+		};
+		let result =
+			super::goal_evidence::recheck_judgment(&self.federation.store, run, model).await;
+		if held && let Some(a) = &self.authority {
+			a.rejoin().await?
+		}
+		result.map_err(Into::into)
+	}
 	async fn judge_file(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

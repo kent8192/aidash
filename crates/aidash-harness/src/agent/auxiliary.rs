@@ -60,6 +60,7 @@ impl Executor<'_> {
 				guard.inference().await?;
 			}
 			if investigating {
+				self.environment.recheck_judgment(run, reference).await?;
 				let state = run.context.investigation.as_deref().unwrap();
 				if state.exhausted() {
 					return Ok((None, None));
@@ -382,6 +383,14 @@ impl Executor<'_> {
 		}
 		if investigating && result.is_err() {
 			store.checkpoint_goal(run, token).await?;
+			if run
+				.context
+				.investigation
+				.as_ref()
+				.is_some_and(|s| s.exhausted())
+			{
+				return Ok((None, None));
+			}
 		}
 		let response = result.map_err(Error::settled)?;
 		Ok((parsed, response.reported.cost.map(|cost| cost.nanocredits)))

@@ -288,7 +288,14 @@ impl Investigation {
 	}
 
 	pub fn extension(&self, ceiling: Limits) -> Option<Limits> {
-		if self.incomplete || !self.exhausted() || self.uncertain() {
+		if self.incomplete
+			|| !self.exhausted()
+			|| self.uncertain()
+			|| self
+				.attempts
+				.last()
+				.is_some_and(|a| a.outcome == Outcome::Verdict)
+		{
 			return None;
 		}
 		let (d, t) = self.remaining();
@@ -336,7 +343,15 @@ impl Investigation {
 		}
 		let inc = ext.increment;
 		self.pending = None;
-		if !approved || self.extension(ceiling) != Some(inc) {
+		if !approved
+			|| !self.extension(ceiling).is_some_and(|max| {
+				(max.dispatches == 0) == (inc.dispatches == 0)
+					&& (max.active_seconds == 0) == (inc.active_seconds == 0)
+					&& inc.dispatches <= max.dispatches
+					&& inc.active_seconds <= max.active_seconds
+			}) || self.allowance.dispatches > ceiling.dispatches
+			|| self.allowance.active_seconds > ceiling.active_seconds
+		{
 			self.incomplete = true;
 		} else {
 			self.allowance.dispatches += inc.dispatches;

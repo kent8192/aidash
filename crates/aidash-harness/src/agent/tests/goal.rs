@@ -47,7 +47,7 @@ async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict
 			.extend(["Check the invoices".into(), original]);
 		fixture.backend.0.goal_replies.lock().unwrap().extend([
 			json!({"verdict": verdict, "reason": "Stale assessment"}).to_string(),
-			r#"{"verdict":"met","reason":"Fresh assessment"}"#.into(),
+			r#"{"verdict":"met","reason":"criteria_satisfied"}"#.into(),
 		]);
 
 		for _ in 0..2 {
@@ -66,7 +66,10 @@ async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict
 		assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 4);
 		let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
 		assert_eq!(verdicts.len(), 1);
-		assert_eq!(verdicts[0].judgment.reason, "Fresh assessment");
+		assert_eq!(
+			verdicts[0].judgment.reason,
+			"The submitted result meets the applicable Goal criteria."
+		);
 		assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 	}
 }
@@ -127,7 +130,7 @@ async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() 
 async fn goal_must_be_judged_before_a_task_completes() {
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"not_yet","reason":"Read the report"}"#.into(),
+		r#"{"verdict":"not_yet","reason":"incomplete_read"}"#.into(),
 		r#"{"verdict":"met","reason":"Transcript shows a successful read"}"#.into(),
 	]);
 
@@ -740,7 +743,7 @@ async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
 		.goal_replies
 		.lock()
 		.unwrap()
-		.push_back(r#"{"verdict":"impossible","reason":"The report was deleted"}"#.into());
+		.push_back(r#"{"verdict":"impossible","reason":"missing_input"}"#.into());
 	for _ in 0..2 {
 		advance_sources(&mut fixture).await.unwrap();
 	}
@@ -749,7 +752,7 @@ async fn impossible_goal_settles_with_a_failed_task_and_one_message() {
 	let completion = fixture.run.context.final_completion.as_ref().unwrap();
 	assert_eq!(
 		completion.verdict.as_ref().unwrap().reason,
-		"The report was deleted"
+		"A required input is unavailable. Check access to the assigned version before retrying."
 	);
 	assert_eq!(fixture.backend.0.published.lock().unwrap().len(), 1);
 }
@@ -1725,7 +1728,7 @@ async fn a_paid_goal_judgment_survives_a_failed_home_verdict_write() {
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"met","reason":"Original paid judgment"}"#.into(),
+		r#"{"verdict":"met","reason":"reading_uncertain"}"#.into(),
 		r#"{"verdict":"met","reason":"Unexpected duplicate judgment"}"#.into(),
 	]);
 	fixture
@@ -1788,7 +1791,10 @@ async fn a_paid_goal_judgment_survives_a_failed_home_verdict_write() {
 	);
 	let verdicts = backend.0.goal_verdicts.lock().unwrap();
 	assert_eq!(verdicts.len(), 1);
-	assert_eq!(verdicts[0].judgment.reason, "Original paid judgment");
+	assert_eq!(
+		verdicts[0].judgment.reason,
+		"The result supports the Goal. The available records cannot establish exactly what reached the working model."
+	);
 	assert_eq!(backend.0.published.lock().unwrap().len(), 1);
 }
 
@@ -1924,4 +1930,99 @@ async fn a_judge_tool_turn_resumes_at_the_next_dispatch_without_publishing_twice
 	);
 	assert_eq!(f.backend.0.published.lock().unwrap().len(), 1);
 	assert_eq!(f.backend.0.goal_verdicts.lock().unwrap().len(), 1);
+}
+
+/// Exercise real waiting, restart and completion against a synthetic versioned file.
+#[tokio::test]
+async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_requests() {
+	for (approved, revoked) in [(true, false), (false, false), (true, true)] {
+		let mut f = goal_fixture();
+		let backend = Arc::get_mut(&mut f.backend.0).unwrap();
+		backend.judgment_limits.defaults.dispatches = 1;
+		backend.judgment_limits.ceilings.dispatches = 2;
+		backend.goal_replies.lock().unwrap().extend([
+            json!([{"id":"inspect","name":"file_read","arguments":{"run":f.run.id,"version":2,"path":"result.json","max_bytes":4096}}]).to_string(),
+            json!({"verdict":"met","reason":"criteria_satisfied 0 synthetic-source"}).to_string(),
+        ]);
+		advance_sources(&mut f).await.unwrap();
+		advance_sources(&mut f).await.unwrap();
+		assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
+		assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
+		assert!(f.backend.0.published.lock().unwrap().is_empty());
+		f.run = last_write(&f).1;
+		let checkpoint = f.run.context.investigation.as_ref().unwrap();
+		assert_eq!(checkpoint.spent, 1);
+		assert_eq!(checkpoint.turn, 1);
+		assert_eq!(checkpoint.observations.len(), 1);
+		let id = checkpoint.id;
+		let pending = checkpoint.pending.as_ref().unwrap().request;
+		{
+			let mut request = f.backend.0.human.lock().unwrap();
+			let request = request.as_mut().unwrap();
+			assert_eq!(request.id, pending);
+			assert_eq!(request.kind, "APPROVAL_REQUIRED");
+			assert!(request.prompt.contains("Used 1 of 1"));
+			request.response = Some(json!({"approved":approved}));
+			request.answered_by = Some("alice".into());
+		}
+		f.backend.0.deny_judge_read.store(revoked, Ordering::SeqCst);
+		for _ in 0..2 {
+			advance_sources(&mut f).await.unwrap();
+			if !matches!(f.run.state, RunState::ToolCall(_)) {
+				break;
+			}
+		}
+		let state = f.run.context.investigation.as_ref().unwrap();
+		assert_eq!(state.id, id);
+		assert_eq!(
+			f.backend.0.judge_reads.lock().unwrap().as_slice(),
+			&[f.run.id]
+		);
+		assert!(f.run.context.goal_judging.budget.is_none());
+		if approved && !revoked {
+			assert_eq!(f.run.phase(), RunPhase::Completed);
+			assert_eq!(state.spent, 2);
+			let requests = f.backend.0.requests.lock().unwrap();
+			assert_eq!(requests.len(), 3);
+			let ModelContext::Native(n) = &requests[2].context else {
+				panic!()
+			};
+			assert!(n.volatile.contains("synthetic-source"));
+			let verdicts = f.backend.0.goal_verdicts.lock().unwrap();
+			assert_eq!(verdicts.len(), 1);
+			assert!(!verdicts[0].judgment.reason.contains("synthetic-source"));
+			assert_eq!(f.backend.0.published.lock().unwrap().len(), 1);
+		} else {
+			assert!(matches!(f.run.state, RunState::Waiting(_)));
+			assert_eq!(state.spent, 1);
+			assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
+			assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
+			assert!(f.backend.0.published.lock().unwrap().is_empty());
+			if !approved {
+				assert!(state.incomplete)
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_pre_adoption_context_keeps_the_existing_tool_free_judge() {
+	let mut f = goal_fixture();
+	let mut serialized = json!(f.run.context);
+	serialized
+		.as_object_mut()
+		.unwrap()
+		.remove("judgment_policy");
+	f.run.context = serde_json::from_value(serialized).unwrap();
+	f.backend
+		.0
+		.goal_replies
+		.lock()
+		.unwrap()
+		.push_back(json!({"verdict":"met","reason":"Recorded legacy judgment"}).to_string());
+	advance_sources(&mut f).await.unwrap();
+	advance_sources(&mut f).await.unwrap();
+	assert!(f.backend.0.requests.lock().unwrap()[1].tools.is_empty());
+	assert!(f.run.context.investigation.is_none());
+	assert_eq!(f.run.phase(), RunPhase::Completed);
 }

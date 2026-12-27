@@ -1467,6 +1467,28 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<aidash_domain::goal::investigation::Settings> {
 		Ok(Default::default())
 	}
+	async fn judge_check(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_suite: investigation::Suite,
+		_operation: Uuid,
+		_remaining_ms: u64,
+	) -> Result<Option<(Value, u64)>> {
+		Ok(None)
+	}
+	async fn recheck_judgment(
+		&self,
+		run: &Run,
+		_model: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		if run.context.revoked_summary_dependencies.is_some() {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		Ok(())
+	}
 	async fn judge_file(
 		&self,
 		_outside: &mut crate::OutsideTx,

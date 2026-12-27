@@ -869,6 +869,7 @@ async fn judge_target(
 	{
 		return Ok(None);
 	}
+	crate::authorization::execution::invoke_run_tool(access, run, "file_read").await?;
 	crate::authorization::execution::recheck_run_tool(access, store, run, "file_read").await?;
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
@@ -913,6 +914,92 @@ async fn judge_target(
 		row.try_get("digest")?,
 		u64::try_from(row.try_get::<i64>("size")?).map_err(|_| Error::ContextOverflow)?,
 	)))
+}
+
+/// A summary may cover messages that are no longer present in native history.
+/// Revalidate the accumulated dependencies as well as the transitive Run reads.
+pub(crate) async fn recheck_conversation(access: &mut Access, run: &Run) -> Result<()> {
+	let current = access.recheck_run_reads(run.id).await?;
+	let mut messages = BTreeSet::new();
+	for context in [&current.context, &run.context] {
+		if context.revoked_summary_dependencies.is_some() {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		if let Some(summary) = &context.execution_summary {
+			messages.extend(summary.dependencies.message_ids.iter().copied());
+		}
+		messages.extend(context.message_inference_coverage.keys().copied());
+	}
+	if !messages.is_empty()
+		&& (!run.is_local(&access.node_id)
+			|| !aidash_application::authorization::records::messages_readable(
+				&mut crate::bootstrap::run_visibility_scope(access),
+				run.thread_id,
+				messages,
+			)
+			.await?)
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
+	}
+	Ok(())
+}
+
+pub(crate) async fn recheck_judgment(
+	store: &Store,
+	run: &Run,
+	model: &aidash_domain::registry::EntityRef,
+) -> Result<()> {
+	let mut access = required_access_for_run(store, &run.metadata(), true).await?;
+	let checked = async {
+		recheck_conversation(&mut access, run).await?;
+		crate::authorization::catalog::entry(&mut access, model, "model.infer").await?;
+		if let Some(state) = run.context.investigation.as_ref() {
+			for o in &state.observations {
+				if o.source_run.is_some_and(|id| id != run.id) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
+				}
+				recheck_observation(&mut access, store, run, o).await?;
+			}
+		}
+		Ok(())
+	}
+	.await;
+	access.finish(checked).await
+}
+
+pub(crate) async fn recheck_observation(
+	access: &mut Access,
+	store: &Store,
+	run: &Run,
+	o: &aidash_domain::goal::investigation::Observation,
+) -> Result<()> {
+	match o.operation.as_str() {
+		"rerun_tests" => super::task_pods::judgment::recheck(access, store, run, &o.result).await,
+		"file_read" => {
+			crate::authorization::execution::invoke_run_tool(access, run, "file_read").await?;
+			crate::authorization::execution::recheck_run_tool(access, store, run, "file_read")
+				.await?;
+			let target = o.target.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			))?;
+			verify_judge_target(access, store, run, target).await
+		}
+		"journal_read" => {
+			crate::authorization::execution::invoke_run_tool(access, run, "journal_read").await?;
+			crate::authorization::execution::recheck_run_tool(access, store, run, "journal_read")
+				.await
+		}
+		"refused" => Ok(()),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
+	}
 }
 
 pub(crate) async fn verify_judge_target(

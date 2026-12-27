@@ -276,6 +276,9 @@ struct State {
 	explicit_cache_model_id: Option<&'static str>,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
+	judgment_limits: aidash_domain::goal::investigation::Settings,
+	judge_reads: Mutex<Vec<Uuid>>,
+	deny_judge_read: AtomicBool,
 	edits_during_judgment: Mutex<Vec<String>>,
 	edits_after_record: Mutex<Vec<String>>,
 	legacy_judgment_reply: Mutex<bool>,
@@ -2002,6 +2005,41 @@ impl ExecutionEnvironment for Backend {
 		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
 	}
+	async fn judgment_settings(
+		&self,
+		_: &Run,
+	) -> Result<aidash_domain::goal::investigation::Settings> {
+		Ok(self.0.judgment_limits.clone())
+	}
+	async fn judge_file(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		run: &Run,
+		file: &aidash_application::ports::execution::investigation::File,
+	) -> Result<Option<(Uuid, Value)>> {
+		if file.run != run.id || file.version != 2 || file.path != "result.json" {
+			return Ok(None);
+		}
+		self.0.judge_reads.lock().unwrap().push(run.id);
+		Ok(Some((
+			Uuid::from_u128(22),
+			json!({"version":2,"content":{"nested":{"value":"synthetic-source"}}}),
+		)))
+	}
+	async fn recheck_judgment(
+		&self,
+		run: &Run,
+		_: &aidash_domain::registry::EntityRef,
+	) -> Result<()> {
+		if self.0.deny_judge_read.load(Ordering::SeqCst)
+			|| run.context.revoked_summary_dependencies.is_some()
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
+		Ok(())
+	}
 	async fn goal_evidence(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -2554,6 +2592,9 @@ fn fixture() -> Fixture {
 		explicit_cache_model_id: None,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
+		judgment_limits: Default::default(),
+		judge_reads: Default::default(),
+		deny_judge_read: Default::default(),
 		edits_during_judgment: Mutex::new(Vec::new()),
 		edits_after_record: Mutex::new(Vec::new()),
 		legacy_judgment_reply: Mutex::new(false),

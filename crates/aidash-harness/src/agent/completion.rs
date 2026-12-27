@@ -196,7 +196,15 @@ impl Executor<'_> {
 			}
 			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
 				if investigating {
-					self.investigate_tools(outside, run, token).await?;
+					match self.investigate_tools(outside, run, token).await {
+						Err(Error::ForbiddenBecause(_)) => {
+							last_error = Some(Error::Invalid(
+								"Judgment Hold. Essential evidence is no longer authorized.".into(),
+							));
+							break;
+						}
+						checked => checked?,
+					}
 					let state = run.context.investigation.as_ref().unwrap();
 					if state.exhausted() || state.incomplete {
 						let ceiling = self.environment.judgment_settings(run).await?.ceilings;
@@ -259,6 +267,12 @@ impl Executor<'_> {
 					)
 					.await;
 				let (parsed, model, cost_nanocredits) = match call {
+					Err(Error::ForbiddenBecause(_)) if investigating => {
+						last_error = Some(Error::Invalid(
+							"Judgment Hold. Essential evidence is no longer authorized.".into(),
+						));
+						break;
+					}
 					Err(Error::ContextOverflow) if investigating => {
 						last_error = Some(Error::Invalid(
 							"The required evidence could not fit the judge window.".into(),
@@ -342,14 +356,26 @@ impl Executor<'_> {
 			self.restart_after_goal_edit(run, token).await?;
 			return Ok(None);
 		}
+		if investigating && let Some(model) = record.as_ref().and_then(|paid| paid.model.as_ref()) {
+			let checked = async {
+				if let Some(g) = guard {
+					g.recheck_inference().await?;
+				}
+				self.environment.recheck_judgment(run, model).await
+			}
+			.await;
+			match checked {
+				Err(Error::ForbiddenBecause(_)) => {
+					record = None;
+					last_error = Some(Error::Invalid(
+						"Judgment Hold. Essential evidence is no longer authorized.".into(),
+					));
+				}
+				other => other?,
+			}
+		}
 		let mut candidate;
 		let prompt = if let Some(record) = record {
-			if investigating
-				&& record.model.is_some()
-				&& let Some(g) = guard
-			{
-				g.recheck_inference().await?;
-			}
 			let record = match home.record_goal_verdict(&record, revision).await {
 				Ok(record) => record,
 				Err(Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_)))
@@ -558,6 +584,7 @@ impl Executor<'_> {
 			.context
 			.investigation
 			.as_deref()
+			.filter(|s| s.remaining().1 > 0)
 			.and_then(|s| s.next().map(|(i, c)| (s, i, c)))
 		{
 			if let Some(g) = self.environment.authority() {
@@ -565,6 +592,7 @@ impl Executor<'_> {
 				g.action("run.read", "run", run.id).await?;
 			}
 			let turn = state.turn;
+			let mut active = 0;
 			let mut observation = investigate::refused(turn, ordinal);
 			match investigate::Query::parse(call).filter(|q| q.run() == run.id) {
 				Some(investigate::Query::Journal(j)) if j.through <= run.context.journal.head => {
@@ -574,6 +602,27 @@ impl Executor<'_> {
 						.context_journal(run.id, j.from, j.through)
 						.await?;
 					observation = investigate::journal(turn, ordinal, run, &j, &entries);
+				}
+				Some(investigate::Query::Check(check)) => {
+					let operation = Uuid::new_v5(
+						&state.id,
+						format!("tests:{}:{turn}:{ordinal}", run.id).as_bytes(),
+					);
+					if let Some((result, duration)) = self
+						.environment
+						.judge_check(outside, run, check.suite, operation, state.remaining().1)
+						.await?
+					{
+						observation = Observation {
+							turn,
+							ordinal,
+							operation: "rerun_tests".into(),
+							source_run: Some(run.id),
+							target: None,
+							result,
+						};
+						active = duration;
+					}
 				}
 				Some(investigate::Query::File(f)) => {
 					if let Some((target, result)) =
@@ -595,7 +644,7 @@ impl Executor<'_> {
 				.investigation
 				.as_deref_mut()
 				.unwrap()
-				.observe(observation, 0)?;
+				.observe(observation, active)?;
 			self.environment.store().checkpoint_goal(run, token).await?;
 		}
 		Ok(())
@@ -692,15 +741,17 @@ impl Executor<'_> {
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
 					prompt_cache: agent.prompt_cache,
-					retry_key: format!(
-						"{}:{}",
-						format!(
+					retry_key: match run.context.investigation.as_ref() {
+						Some(s) => format!(
+							"judgment:{}:turn:{}:parse:{}",
+							s.id, s.turn, pending.attempt_index
+						),
+						None => format!(
 							"{}:{}",
 							pending.key.canonical_digest(),
-							run.context.investigation.as_ref().map_or(0, |s| s.turn)
+							pending.attempt_index
 						),
-						pending.attempt_index
-					),
+					},
 					judgment: Some(pending),
 				},
 				|text| Judgment::parse(text).ok(),

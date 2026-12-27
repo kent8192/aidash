@@ -386,8 +386,7 @@ pub(super) async fn prefetch(
 	c: &JudgeCandidate,
 ) -> Result<storage::FetchedFiles> {
 	let mut runs = BTreeMap::new();
-	let mut shared = Vec::new();
-	let exits = c.final_submitters();
+
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
@@ -485,6 +484,8 @@ pub(super) async fn assemble(
 	files: &storage::FetchedFiles,
 ) -> Result<Snapshot> {
 	let exec = &c.exec;
+	let mut shared = Vec::new();
+	let exits = c.final_submitters();
 	let mut runs = BTreeMap::new();
 	let mut records = Vec::new();
 	let mut order = Vec::new();
