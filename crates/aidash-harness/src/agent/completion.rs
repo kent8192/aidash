@@ -717,15 +717,25 @@ impl Executor<'_> {
 		} else {
 			transcript.as_ref()
 		};
-		let (mut request, window) =
-			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
+		let (mut request, mut window) = build_assessment(
+			goal,
+			transcript,
+			answer,
+			&config,
+			evidence,
+			cache.as_ref(),
+			run.context.investigation.is_some(),
+		)?;
 		if let Some(state) = &run.context.investigation {
-			investigate::equip(
+			let omitted = investigate::equip(
 				&mut request,
 				state,
 				json!([{"run":run.id,"journal_head":run.context.journal.head}]),
 				config.context_window,
 			)?;
+			if let Some(HistoryWindow::Goal { messages, .. }) = &mut window {
+				*messages = omitted;
+			}
 		}
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
@@ -866,13 +876,7 @@ pub(super) fn judge_request(
 		.map(|(request, _)| request)
 }
 
-/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
-/// oldest history messages are left out first, then the Run-stable attachments; the judge
-/// receives as many recent turns as fit, sees the answer, and is told how many
-/// messages were left out. Captured command output is shortened if it still
-/// prevents the request from fitting, while retaining the command and exit code.
-///
-/// Candidate windows borrow the transcript. Only the selected window needs a clone (ADR 0246).
+#[cfg(test)]
 pub(super) fn build_judge_request(
 	goal: &str,
 	transcript: &ModelContext,
@@ -880,6 +884,25 @@ pub(super) fn build_judge_request(
 	config: &ModelConfig,
 	evidence: &Evidence,
 	cache: Option<&JudgeCache>,
+) -> Result<(ModelRequest, Option<HistoryWindow>)> {
+	build_assessment(goal, transcript, answer, config, evidence, cache, false)
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
+///
+/// Candidate windows borrow the transcript. Only the selected window needs a clone (ADR 0246).
+fn build_assessment(
+	goal: &str,
+	transcript: &ModelContext,
+	answer: &str,
+	config: &ModelConfig,
+	evidence: &Evidence,
+	cache: Option<&JudgeCache>,
+	investigating: bool,
 ) -> Result<(ModelRequest, Option<HistoryWindow>)> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
@@ -1046,6 +1069,12 @@ pub(super) fn build_judge_request(
 		}
 	};
 
+	// Let the investigation fit its entire copy together with the tools and
+	// receipts. The legacy cutoff could drop a human instruction or a summary
+	// before the judge got a chance to offload recoverable results.
+	if investigating {
+		return Ok(build_owned(0, true, &judge_commands(&commands, usize::MAX)));
+	}
 	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
 		.iter()
