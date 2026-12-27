@@ -71059,7 +71059,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -71565,7 +71565,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -72068,7 +72068,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -72766,7 +72766,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -72977,6 +72977,7 @@
                 "$ref": "#/components/schemas/TickStatus"
               },
               "task_id": {
+                "description": "The Root Task on this tick's Card, if a Task started.",
                 "format": "uuid",
                 "type": ["string", "null"]
               }
@@ -73397,7 +73398,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -73900,7 +73901,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -74403,7 +74404,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -74906,7 +74907,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -75180,10 +75181,12 @@
           "RunNowView": {
             "properties": {
               "task_id": {
+                "description": "The Root Task started by this request.",
                 "format": "uuid",
                 "type": "string"
               },
               "thread_id": {
+                "description": "The new Card's Thread. The Duty retains its registration Thread.",
                 "format": "uuid",
                 "type": "string"
               }
@@ -77087,6 +77090,7 @@
                 "$ref": "#/components/schemas/EventSource"
               },
               "task_id": {
+                "description": "A started event names its new Root Task. A delivered event names the existing Task.",
                 "format": "uuid",
                 "type": ["string", "null"]
               },
@@ -77213,7 +77217,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
                 "properties": {
                   "action": {
                     "enum": ["task"],
@@ -79039,7 +79043,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -79649,7 +79653,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -80194,7 +80198,7 @@
                 "type": "boolean"
               },
               "thread_id": {
-                "description": "The Duty's own Thread, where its Tasks belong (#1008).",
+                "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
                 "format": "uuid",
                 "type": "string"
               },
@@ -93148,6 +93152,7 @@
                 "$ref": "#/components/schemas/EventSource"
               },
               "task_id": {
+                "description": "A started event names its new Root Task. A delivered event names the existing Task.",
                 "format": "uuid",
                 "type": ["string", "null"]
               },
@@ -93274,7 +93279,7 @@
               },
               {
                 "additionalProperties": false,
-                "description": "Start a model Task in the Duty's Thread. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
+                "description": "Open a new Card for the model Task. The Task keeps the Duty's\nown title; the Router's title and description reach the Agent only\nas data, beside the event they were computed from.",
                 "properties": {
                   "action": {
                     "enum": ["task"],
