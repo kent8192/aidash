@@ -7938,11 +7938,13 @@ tx.as_mut(),
 				store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+						let Some(leased) =
+							RunRecord::hold_usage_run(tx.as_mut(), run.id, worker).await?
+						else {
 							return Err(Error::Conflict(
 								"worker lease lost before dispatching inference".into(),
 							));
-						}
+						};
 						// Every model call passes the Budgets that cover its Run (#1012).
 						let (gate, _) = crate::apps::identity::repositories::budgets::gate(
 							tx.as_mut(),
@@ -7951,7 +7953,7 @@ tx.as_mut(),
 						)
 						.await?;
 						crate::apps::identity::repositories::budgets::admit(gate)?;
-						InferenceUsage::dispatch(tx.as_mut(), run.id, &dispatch).await
+						InferenceUsage::dispatch(tx.as_mut(), leased, &dispatch).await
 					})
 					.await
 			})
