@@ -3888,7 +3888,11 @@ async fn configurator_executes_tenant_settings_and_overview_under_aidash_worker(
 
 	let seeded = Box::pin(configurator_context(&t, &t.alice, &t.alice_context)).await;
 	let worker_url = common::with_login(&t.d.url, "aidash_worker");
-	let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+	let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
 	assert_eq!(
 		sqlx::query_scalar::<_, String>("SELECT current_user::text")
 			.fetch_one(&worker_pool)
@@ -4170,7 +4174,11 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 
 	let build_worker = async |base_url: &str, base_f: &Federation| {
 		let worker_url = common::with_login(base_url, "aidash_worker");
-		let worker_pool = sqlx::PgPool::connect(&worker_url).await.unwrap();
+		let worker_pool = aidash_server::database::runtime::connect(&worker_url, 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 		assert_eq!(
 			sqlx::query_scalar::<_, String>("SELECT current_user::text")
 				.fetch_one(&worker_pool)

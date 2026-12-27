@@ -1,7 +1,6 @@
 //! PostgreSQL's lock manager and privilege checks with the two gateway logins.
 use super::{
-	BackendConnection, MigrationFixture, deployment_command, fresh_database, moved_channel,
-	postgres, settings,
+	MigrationFixture, deployment_command, fresh_database, moved_channel, postgres, settings,
 };
 use futures_util::FutureExt as _;
 use reinhardt::query::{
@@ -199,9 +198,16 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			"{identity} as {login}: {err}"
 		);
 	}
-	let own_worker = PgPool::connect(&postgres::with_login(&db.server_url, "aidash_worker"))
-		.await
-		.unwrap();
+	// The Store clones these pool options for control and recovery. Its
+	// disposal fences need the runtime release hook on every connection.
+	let own_worker = aidash_server::database::runtime::connect(
+		&postgres::with_login(&db.server_url, "aidash_worker"),
+		10,
+	)
+	.await
+	.unwrap()
+	.into_postgres()
+	.unwrap();
 	assert!(
 		sqlx::query_scalar::<_, bool>(
 			"SELECT current_user = 'aidash_worker' AND SYSTEM_USER LIKE 'cert:%'"
@@ -435,7 +441,7 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	let mut server_f = aidash_server::bootstrap::initialize(
 		&api_ctx,
 		&server_settings,
-		BackendConnection::connect_postgres_with_pool_size(&db.server_url, Some(8))
+		aidash_server::database::runtime::connect(&db.server_url, 8)
 			.await
 			.unwrap(),
 	)
@@ -827,7 +833,16 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 			if reached_this_run() {
 				break;
 			}
-			let progressed = worker_harness.worker_once().await.unwrap();
+			let progressed =
+				tokio::time::timeout(Duration::from_secs(90), worker_harness.worker_once())
+					.await
+					.unwrap_or_else(|_| {
+						panic!(
+							"Configurator worker step timed out before controlled inference for {} (upgrade={upgrade})",
+							cfg_run.id
+						)
+					})
+					.unwrap();
 			let current = server_f.store.run(&acme_scope, cfg_run.id).await.unwrap();
 			assert_ne!(
 				current.phase(),

@@ -3147,9 +3147,12 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	}));
 	// Use the Cell's worker certificate for the entire discovery and dispatch,
 	// including the requester check and persistence of the discovery cursors.
-	let worker_pool = sqlx::PgPool::connect(&common::with_login(&b.url, "aidash_worker"))
-		.await
-		.unwrap();
+	let worker_pool =
+		aidash_server::database::runtime::connect(&common::with_login(&b.url, "aidash_worker"), 10)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap();
 	let mut worker = Store::from_pool(worker_pool, b.f.store.deployment.clone())
 		.await
 		.unwrap()
