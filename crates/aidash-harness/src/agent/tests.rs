@@ -6384,6 +6384,75 @@ async fn url_intents_are_rendered_from_their_records_only_into_steps_that_carry_
 }
 
 #[rstest]
+#[case::reference(false)]
+#[case::wrapped_reference(true)]
+#[tokio::test]
+async fn media_intake_keeps_task_carried_and_admitted_reference_pages(
+	mut fixture: Fixture,
+	#[case] is_data: bool,
+) {
+	use aidash_domain::research::intent::UrlIntent;
+
+	// The previous intake consumed message 1. This intake stops at message 2.
+	fixture.run.state = RunState::Thinking(ThinkingState {
+		media_intake_through_seq: Some(1),
+		..ThinkingState::default()
+	});
+	fixture.run.context.media_inferred_seq = 1;
+	fixture.run.observed_input_seq = 1;
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.scoped = true;
+	backend.human_media_pending = true;
+	backend.tools = default_tools();
+	backend.url_intents = vec![UrlIntent {
+		input_key: None,
+		pages: vec!["https://example.org/task".into()],
+	}];
+	for seq in 1..=3 {
+		let key = format!("input-{seq}");
+		backend.inputs.get_mut().unwrap().push(RunInput {
+			seq,
+			sender: "human".into(),
+			content: format!("Message {seq}"),
+			idempotency_key: key.clone(),
+			message_id: Some(Uuid::new_v4()),
+			reference_only: seq == 2,
+			is_data: seq == 2 && is_data,
+		});
+		backend.url_intents.push(UrlIntent {
+			input_key: Some(key),
+			pages: vec![format!("https://example.org/{seq}")],
+		});
+	}
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let request = requests.last().unwrap();
+	let state = step_state(request);
+	assert_eq!(
+		state["url_intents"]["pages"],
+		json!([
+			"https://example.org/task",
+			"https://example.org/1",
+			"https://example.org/2"
+		])
+	);
+	let messages = state["run_messages"].as_array().unwrap();
+	assert_eq!(messages.len(), 1);
+	let mut reference = &messages[0];
+	if is_data {
+		assert_eq!(reference["trust"], "data");
+		reference = &reference["content"];
+	}
+	assert_eq!(reference["seq"], 2);
+	assert_eq!(reference["requires_thread_read"], true);
+	assert_eq!(reference["read_pages"], json!(["https://example.org/2"]));
+	let wire = request.input_body().to_string();
+	assert!(!wire.contains("https://example.org/3"));
+}
+
+#[rstest]
 #[tokio::test]
 async fn url_intents_of_summarized_run_messages_are_carried_forward(mut fixture: Fixture) {
 	// Arrange: the run message that asked for a page was folded into the
@@ -7347,6 +7416,48 @@ async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 	assert!(results.next().is_none());
 }
 
+#[test]
+fn queue_wake_keeps_only_a_committed_final_wave() {
+	let identity = aidash_domain::tool::builtin_contract("queue_enqueue")
+		.unwrap()
+		.identity;
+	let wave = Uuid::new_v4();
+	let mut data = json!({"queue":"pages","wave":wave,"final":true,"private":"omit"});
+	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
+		.write_receipt(&mut data);
+	let mut invocation = InvocationOutcome {
+		status: "COMPLETED".into(),
+		agent_refusal: false,
+		result: Some(json!({"status":"waiting","data":data})),
+		uncertain_reason: None,
+		retrying: false,
+		unexecuted: false,
+	};
+	assert_eq!(
+		super::team_action_receipt(&identity, &invocation),
+		Some(("wave", json!(wave)))
+	);
+	invocation.agent_refusal = true;
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.agent_refusal = false;
+	invocation.status = "STARTED".into();
+	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+	invocation.status = "COMPLETED".into();
+	for (field, value) in [
+		("wave", json!("display name")),
+		("wave", Value::Null),
+		("team_wait", json!(false)),
+		("final", json!(false)),
+		("queue", json!("")),
+	] {
+		let mut invalid = invocation.result.clone().unwrap();
+		invalid["data"][field] = value;
+		let original = invocation.result.replace(invalid);
+		assert_eq!(super::team_action_receipt(&identity, &invocation), None);
+		invocation.result = original;
+	}
+}
+
 #[rstest]
 #[case::missing("work_return", "COMPLETED", false, None)]
 #[case::unfinished("work_return", "STARTED", false, Some("returned"))]
@@ -7362,14 +7473,16 @@ fn team_wait_never_infers_acceptance(
 	let invocation = InvocationOutcome {
 		agent_refusal,
 		status: status.into(),
-		result: action.map(|a| json!({"team_wait":true, "status":a})),
+		result: action.map(
+			|a| json!({"status":"waiting","data":{"team_wait":true, "wait_seconds":3600, "status":a}}),
+		),
 		uncertain_reason: None,
 		retrying: false,
 		unexecuted: false,
 	};
 	let contract = aidash_domain::tool::builtin_contract(name).unwrap();
 	assert_eq!(
-		super::team_action_status(&contract.identity, &invocation),
+		super::team_action_receipt(&contract.identity, &invocation),
 		None
 	);
 }
@@ -7496,15 +7609,20 @@ async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixt
 }
 
 #[rstest]
-#[case::return_deadline("work_return", "returned", false)]
-#[case::pass_before_deadline("pass", "passed", true)]
-#[case::ask_before_deadline("ask", "asked", true)]
+#[case::return_deadline("work_return", "returned", false, false)]
+#[case::pass_before_deadline("pass", "passed", true, false)]
+#[case::ask_before_deadline("ask", "asked", true, false)]
+#[case::queue_deadline("queue_enqueue", "wave", false, false)]
+#[case::queue_early("queue_enqueue", "wave", true, false)]
+#[case::correction("queue_enqueue", "wave", false, true)]
+#[case::correction_with_changes("queue_enqueue", "wave", true, true)]
 #[tokio::test]
 async fn team_wait_reports_the_committed_action_and_wake_reason(
 	mut fixture: Fixture,
 	#[case] name: &str,
 	#[case] status: &str,
 	#[case] early: bool,
+	#[case] correction: bool,
 ) {
 	let tool = Scripted::new(
 		ToolSpec {
@@ -7514,13 +7632,24 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
+	let wave = Uuid::new_v4();
 	let outcome = match name {
+		"queue_enqueue" => {
+			ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
+		}
 		"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle),
 		"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }),
 		_ => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
 	};
 	let mut receipt = outcome.receipt();
-	receipt["status"] = json!(status);
+	if name == "queue_enqueue" {
+		receipt["queue"] = json!("reading");
+		receipt["wave"] = json!(wave);
+		receipt["final"] = json!(true);
+		receipt["enqueued"] = json!(146);
+	} else {
+		receipt["status"] = json!(status);
+	}
 	receipt["private"] = json!("not for replay");
 
 	*tool.outputs.lock().unwrap() = [receipt].into();
@@ -7528,7 +7657,11 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		.unwrap()
 		.custom
 		.insert(name.into(), tool.clone());
-	respond(&mut fixture.run, vec![call("call-1", name, json!({}))]);
+	let mut calls = vec![call("call-1", name, json!({}))];
+	if correction {
+		calls.push(call("stale", "thread_message", json!({"content":"stale"})));
+	}
+	respond(&mut fixture.run, calls);
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.recovery.team_wait);
 	let RunState::Waiting(wait) = &mut fixture.run.state else {
@@ -7554,37 +7687,76 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 				outcome_reason: None,
 				duty_event: Some(json!({"kind":"event"})),
 			});
-	} else {
+	} else if !correction {
 		*wake_at = chrono::Utc::now() - chrono::Duration::seconds(1);
 	}
+	if correction {
+		fixture.backend.add_input("Please check the transcription.");
+	}
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		fixture.run = last_write(&fixture).1;
+		let saved = fixture.run.stored_pending().unwrap();
+		(fixture.run.state, fixture.run.recovery) =
+			aidash_domain::run_state::decode(fixture.run.phase(), saved).unwrap();
+	}
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(count(&fixture, "invocation.start"), 1);
+		assert_eq!(fixture.backend.0.invocations.lock().unwrap().len(), 1);
+		assert!(
+			!fixture.run.context.events().any(
+				|event| matches!(event, ContextEvent::Tool { call, .. } if call.id == "stale")
+			)
+		);
+	}
+	let expected_reason = if correction {
+		"input"
+	} else if early {
+		"duty_event"
+	} else {
+		"ceiling"
+	};
 	let result = fixture
 		.run
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.name == name => Some(result),
+			ContextEvent::Tool { call, result, .. } if call.name == name && call.id == "call-1" => {
+				Some(result)
+			}
 			_ => None,
 		})
 		.expect("team result in model context");
 	assert_eq!(tool.invocations(), 1);
 	assert_eq!(result["status"], "done", "{result}");
 	let result = &result["data"];
-	assert_eq!(
-		result["reason"],
-		if early { "duty_event" } else { "ceiling" }
-	);
+	assert_eq!(result["reason"], expected_reason);
 	assert_eq!(
 		result["changes"].as_array().unwrap().len(),
 		usize::from(early)
 	);
-	assert_eq!(result["status"], status);
+	if name == "queue_enqueue" {
+		assert_eq!(result["wave"], json!(wave));
+		assert!(result.get("status").is_none());
+		if correction {
+			assert_eq!(result.as_object().unwrap().len(), 4);
+			assert_eq!(result["has_more"], false);
+			assert!(!result.to_string().contains("not for replay"));
+		}
+	} else {
+		assert_eq!(result["status"], status);
+	}
 	for key in ["wait_seconds", "team_wait", "private"] {
 		assert!(result.get(key).is_none());
 	}
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
+	if correction {
+		assert_eq!(count(&fixture, "invocation.start"), 1);
+		assert_eq!(tool.invocations(), 1);
+	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	let body = requests[0].input_body();
@@ -7595,11 +7767,12 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "call-1")
 		.expect("the resumed tool reply reaches the next model request");
 	let content = reply["content"].as_str().expect("text tool result");
-	assert!(content.contains(status), "{content}");
-	assert!(
-		content.contains(if early { "duty_event" } else { "ceiling" }),
-		"{content}"
-	);
+	if name == "queue_enqueue" {
+		assert!(content.contains(&wave.to_string()), "{content}");
+	} else {
+		assert!(content.contains(status), "{content}");
+	}
+	assert!(content.contains(expected_reason), "{content}");
 	assert!(!content.contains("not for replay"));
 }
 
@@ -11881,6 +12054,61 @@ fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
 
 	// Assert
 	assert_eq!(envelope["error"]["available"], available);
+}
+
+#[rstest]
+#[case::attachment("attachment_copy", Some(("thread_read", "thread_read")), json!(["thread_read"]))]
+#[case::pinned(
+	"attachment_copy",
+	Some(("workspace_read", "workspace_read")),
+	json!(["workspace_read"])
+)]
+#[case::alias("attachment_copy", Some(("thread_read", "lookup")), json!(["lookup"]))]
+#[case::no_thread_reader("attachment_copy", None, Value::Null)]
+#[case::drive("drive_copy", Some(("thread_read", "thread_read")), json!(["file_read"]))]
+fn a_refused_copy_offers_only_the_bound_reader_for_its_source(
+	fixture: Fixture,
+	#[case] operation: &str,
+	#[case] thread_reader: Option<(&str, &str)>,
+	#[case] available: Value,
+) {
+	use aidash_domain::drive::refusal::{DataRefusal, DriveRefusal};
+
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	tools.insert("file_read".into(), Advertised::builtin("file_read"));
+	if let Some((reader, name)) = thread_reader {
+		tools.insert(name.into(), Advertised::builtin(reader));
+	}
+	let tool = Advertised::builtin(operation);
+	let receipt = if operation == "drive_copy" {
+		DataRefusal::Drive(DriveRefusal::CopyWouldDisclose).receipt()
+	} else {
+		aidash_application::scratch::copy_would_disclose()
+	};
+	let message = receipt["error"]["message"].clone();
+
+	// Act
+	let envelope = boundary::Outcome::Receipt(receipt)
+		.envelope(
+			tool.as_ref(),
+			tool.replay_safe(),
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["status"], "rejected");
+	let error = &envelope["error"];
+	assert_eq!(error["code"], "copy_would_disclose");
+	assert_eq!(error["message"], message);
+	assert_eq!(error["may_have_run"], false);
+	assert_eq!(error["same_call"], "fails_again");
+	assert_eq!(error["available"], available);
 }
 
 fn provider_wait() -> aidash_application::recovery::DependencyWait {

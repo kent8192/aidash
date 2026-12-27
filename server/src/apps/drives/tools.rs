@@ -118,6 +118,13 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
+/// A worker's admission runs under the step lease. The byte transfer must
+/// end that lease too, not only the transaction opened for admission.
+pub(crate) enum CopyAuthority<'a> {
+	Worker(&'a mut crate::apps::identity::services::execution::AuthoritySlot),
+	Standalone(Box<Access>),
+}
+
 /// `drive_copy`, which streams with no transaction open, so it takes the
 /// access. A copy places the Task Pod outside every transaction (ADR 0255
 /// §4): without `placed`, what its lease's owner places, it hands the
@@ -125,16 +132,20 @@ pub struct Status {
 pub(crate) async fn copy(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
-	access: Access,
+	authority: CopyAuthority<'_>,
 	run: &Run,
 	input: Value,
 	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
 ) -> Result<Value> {
+	let (access, owner) = match authority {
+		CopyAuthority::Worker(slot) => (Access::under_lease(slot.active_ref()?).await?, Some(slot)),
+		CopyAuthority::Standalone(access) => (*access, None),
+	};
 	let input = match serde_json::from_value(input) {
 		Ok(input) => input,
 		Err(error) => return access.finish(Err(error.into())).await,
 	};
-	super::copy::copy(outside, store, access, run, input, placed).await
+	super::copy::copy(outside, store, access, owner, run, input, placed).await
 }
 
 pub(crate) async fn invoke(
@@ -160,7 +171,15 @@ pub(crate) async fn invoke(
 			.map(publication);
 	}
 	if name == "drive_copy" {
-		return copy(outside, store, access, run, input, None).await;
+		return copy(
+			outside,
+			store,
+			CopyAuthority::Standalone(Box::new(access)),
+			run,
+			input,
+			None,
+		)
+		.await;
 	}
 	let result = match name {
 		"drive_search" => Err(Error::Invalid(
