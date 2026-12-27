@@ -10,6 +10,14 @@ pub struct JobRequest {
 	#[serde(deserialize_with = "canonical_id")]
 	pub operation_id: Uuid,
 	pub profile_id: String,
+	/// Owning Tenant identity propagated into allocation billing receipts
+	/// (ADR 0268/0269). Distinct from the hashed `profile_id` / `profile` key.
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub tenant: Option<String>,
 	pub job: Job,
 	#[serde(
 		default,

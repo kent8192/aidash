@@ -31,8 +31,13 @@ pub struct RunnerAllocationJournal {
 /// Record the active Runner instance serving allocation receipts for `deployment`.
 /// Active-Standby failover and Runner Pod replacement advance the recorded
 /// instance without refusing receipt delivery (ADR 0268).
-pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uuid) -> Result<()> {
-	pool.atomic(&TenancyScope::NoTenant, async |tx| {
+pub(crate) async fn confirm(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	deployment: &DeploymentId,
+	instance: Uuid,
+) -> Result<()> {
+	pool.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 		// orm-query-exception: ON CONFLICT serializes concurrent failover updates across replicas.
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(RunnerAllocationJournal::table_name()))

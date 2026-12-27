@@ -97,7 +97,7 @@ pub type OperationReconciliationScopeWork<'o> = Box<
 
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
+	async fn snapshot(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<Snapshot>;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,

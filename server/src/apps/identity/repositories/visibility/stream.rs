@@ -49,11 +49,15 @@ impl StreamAuthorityStore for Authority<'_> {
 	fn now(&self) -> chrono::DateTime<chrono::Utc> {
 		chrono::Utc::now()
 	}
-	async fn current(&self, thread: Option<Uuid>) -> Result<Option<AuthorityRecord>> {
+	async fn current(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Option<Uuid>,
+	) -> Result<Option<AuthorityRecord>> {
 		let result: NativeResult<Option<AuthorityRecord>> = async {
 			self.threads
 				.identity
-				.check_binding(&self.threads.store.pool)
+				.check_binding(outside, &self.threads.store.pool)
 				.await?;
 			struct Current {
 				revision: i64,
@@ -195,7 +199,7 @@ impl StreamAuthorityStore for Authority<'_> {
 						self.threads
 							.store
 							.pool
-							.in_scope(&self.threads.identity.tenancy()?),
+							.in_scope_with(outside, &self.threads.identity.tenancy()?),
 					)
 					.await?;
 			if let Some(current) = &current {
@@ -214,7 +218,7 @@ impl StreamAuthorityStore for Authority<'_> {
 					self.threads
 						.store
 						.pool
-						.atomic(&self.threads.identity.tenancy()?, async |tx| {
+						.atomic_with(outside, &self.threads.identity.tenancy()?, async |tx| {
 							crate::authorization::identity::require_live_subject(
 								tx, &snapshot, subject,
 							)
@@ -405,10 +409,12 @@ mod tests {
 		// Act
 		let open = transactions(StreamCheck::Open).await;
 		let idle = transactions(StreamCheck::Idle).await;
-		let epoch = VisibilityEpoch::begin_for(&threads.store, "sse")
-			.await
-			.unwrap()
-			.commit_epoch();
+		let epoch = crate::database::test_root(async |outside| {
+			VisibilityEpoch::begin_for(outside, &threads.store, "sse").await
+		})
+		.await
+		.unwrap()
+		.commit_epoch();
 		let (checked, stale) = scope_expected_epoch(
 			ExpectedVisibilityEpoch(epoch),
 			transactions(StreamCheck::Idle),

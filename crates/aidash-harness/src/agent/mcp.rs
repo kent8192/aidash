@@ -180,7 +180,14 @@ impl Executor<'_> {
 						}
 						Err(error) => {
 							return self
-								.mcp_error(run, token, &checkpoint, call.tool.replay_safe(), error)
+								.mcp_error(
+									outside,
+									run,
+									token,
+									&checkpoint,
+									call.tool.replay_safe(),
+									error,
+								)
 								.await
 								.map(Some);
 						}
@@ -194,6 +201,7 @@ impl Executor<'_> {
 				{
 					return self
 						.mcp_error(
+							outside,
 							run,
 							token,
 							&checkpoint,
@@ -498,7 +506,9 @@ impl Executor<'_> {
 						return Err(Error::Port(source));
 					}
 					Err(error) if error.is_placement_contention() => {
-						store.invocation_unplaced(run, token, &round_key).await?;
+						store
+							.invocation_unplaced(outside, run, token, &round_key)
+							.await?;
 						return Err(error);
 					}
 					Err(error @ Error::TaskPodCapacityPending(_)) => {
@@ -533,6 +543,7 @@ impl Executor<'_> {
 					if let Err(error) = checkpoint.accept(input) {
 						return self
 							.mcp_error(
+								outside,
 								run,
 								token,
 								&checkpoint,
@@ -551,6 +562,7 @@ impl Executor<'_> {
 
 	async fn mcp_error(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		_token: Uuid,
 		checkpoint: &CallCheckpoint,
@@ -563,6 +575,7 @@ impl Executor<'_> {
 		self.environment
 			.store()
 			.emit(
+				outside,
 				Some(run.thread_id),
 				"mcp.input_failed",
 				json!({"run_id":run.id,"call":checkpoint.key,"code":failure.wire()}),
@@ -616,6 +629,7 @@ impl Executor<'_> {
 					run.state.tool_mut()?.mcp = Some(checkpoint.clone());
 					self.environment.store().checkpoint_mcp(run, token).await?;
 					self.mcp_error(
+						outside,
 						run,
 						token,
 						&checkpoint,
@@ -669,8 +683,8 @@ impl Executor<'_> {
 					call.guard.release().await?;
 					call.visibility.suspend().await?;
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-					call.visibility.resume().await?;
-					call.guard.resume().await?;
+					call.visibility.resume(outside).await?;
+					call.guard.resume(outside).await?;
 					call.guard.inference(outside).await?;
 				}
 			}
@@ -712,6 +726,7 @@ impl Executor<'_> {
 					.environment
 					.store()
 					.completed_invocation(
+						outside,
 						run,
 						token,
 						&input_key,
@@ -808,18 +823,20 @@ impl Executor<'_> {
 						.to_string();
 				let home = self.environment.home(run);
 				let question = home
-					.human_request(run, "MCP_ELICITATION", &prompt, &input_key)
+					.human_request(outside, run, "MCP_ELICITATION", &prompt, &input_key)
 					.await?;
 				let answer = if let Some(answer) = question.response {
 					Some(answer)
 				} else if deadline <= now {
 					match home
-						.close_human_request(question.id, json!({"action":"decline"}))
+						.close_human_request(outside, question.id, json!({"action":"decline"}))
 						.await
 					{
 						Ok(question) => question.response,
 						Err(Error::Conflict(_)) => {
-							home.human_request_by_id(question.id).await?.response
+							home.human_request_by_id(outside, question.id)
+								.await?
+								.response
 						}
 						Err(error) => return Err(error),
 					}
@@ -893,7 +910,7 @@ impl Executor<'_> {
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let (attempt, result) = loop {
 			let attempt = InferenceAttemptId::new();
-			let scope = self.environment.cache_scope(run).await.ok();
+			let scope = self.environment.cache_scope(outside, run).await.ok();
 			let reservation = call
 				.guard
 				.admit_inference(outside, attempt.0, &request)
@@ -908,7 +925,7 @@ impl Executor<'_> {
 			.await
 			{
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				if !error.provider_dispatch_blocked() {
 					return Err(error);
@@ -945,9 +962,9 @@ impl Executor<'_> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
-				call.visibility.resume().await?;
+				call.visibility.resume(outside).await?;
 				return Err(error);
 			}
 			if let Err(error) = store.start_inference(run, token, attempt).await {
@@ -960,9 +977,9 @@ impl Executor<'_> {
 					)
 					.await?;
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
-				call.visibility.resume().await?;
+				call.visibility.resume(outside).await?;
 				return Err(error);
 			}
 			let mut progress =
@@ -1120,7 +1137,7 @@ impl Executor<'_> {
 					Err(error) => match error.terminal_usage() {
 						Some(response) => reservation.settle(outside, response).await?,
 						None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
-							reservation.abort().await?
+							reservation.abort(outside).await?
 						}
 						None => {}
 					},
@@ -1128,12 +1145,12 @@ impl Executor<'_> {
 			}
 			let resumed = async {
 				call.visibility
-					.resume()
+					.resume(outside)
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
 				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
-					.resume()
+					.resume(outside)
 					.await
 					.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard

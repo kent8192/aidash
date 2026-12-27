@@ -161,6 +161,11 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 	{
 		return Err(bad());
 	}
+	if let Some(tenant) = &request.tenant
+		&& (tenant.is_empty() || tenant.len() > 255 || tenant.chars().any(char::is_control))
+	{
+		return Err(bad());
+	}
 	if serde_json::to_vec(job).map_err(|_| bad())?.len() > 1 << 20 {
 		return Err(refusal(
 			StatusCode::PAYLOAD_TOO_LARGE,
@@ -480,6 +485,9 @@ impl Jobs {
 			"status": "accepted",
 			"effective_profile_mode": mode,
 		});
+		if let Some(tenant) = &request.tenant {
+			r["tenant"] = json!(tenant);
+		}
 		if gateway.is_some() {
 			r["requires_gateway"] = json!(true);
 		}
@@ -832,8 +840,13 @@ impl Jobs {
 		let mut pod: Pod = serde_json::from_value(pod_json).map_err(io)?;
 		// Attach the `aidash.dev/allocation-receipt` finalizer and billing origin
 		// annotations from creation so billing receipts survive DB outages (ADR 0268/0269).
+		let billing_tenant = r["tenant"]
+			.as_str()
+			.filter(|s| !s.is_empty())
+			.ok_or_else(bad)?
+			.to_owned();
 		allocation::Origin {
-			tenant: r["profile"].as_str().unwrap_or("external").to_owned(),
+			tenant: billing_tenant,
 			digest: r["digest"].as_str().ok_or_else(unavailable)?.to_owned(),
 		}
 		.mark(op_id, &mut pod);

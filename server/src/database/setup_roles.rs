@@ -8,11 +8,17 @@ pub struct Command;
 impl reinhardt::commands::CapabilityCommand for Command {
 	fn cli(&self) -> clap::Command {
 		clap::Command::new("setup-roles")
-			.about("Create the PostgreSQL roles for a self-hosted Deployment")
+			.about("Create the PostgreSQL roles for a self-hosted or Cloud SQL Deployment")
 			.arg(
 				clap::Arg::new("superuser-url")
 					.long("superuser-url")
 					.value_name("URL"),
+			)
+			.arg(
+				clap::Arg::new("iam-role-map")
+					.long("iam-role-map")
+					.value_name("ROLE=IAM_USER")
+					.action(clap::ArgAction::Append),
 			)
 	}
 	fn requirements(
@@ -55,6 +61,36 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			)
 			.await
 			.map_err(|_| fail("could not provision Workload database roles"))?;
+		if let Some(mappings) = args.get_many::<String>("iam-role-map") {
+			for mapping in mappings {
+				let Some((role_key, iam_user)) = mapping.split_once('=') else {
+					return Err(fail(
+						"invalid --iam-role-map entry; expected <role>=<iam_user>",
+					));
+				};
+				let target_role = match role_key {
+					"owner" => "aidash_owner",
+					"server" => "aidash_server",
+					"worker" => "aidash_worker",
+					"egress" => "aidash_egress",
+					"preview" => "aidash_preview",
+					"runner" => "aidash_runner",
+					"memory_recovery" | "memoryRecovery" => "aidash_memory_recovery",
+					_ => return Err(fail("unknown role key in --iam-role-map")),
+				};
+				if iam_user.is_empty()
+					|| iam_user.len() > 256
+					|| iam_user.chars().any(|c| c.is_control() || c.is_whitespace())
+				{
+					return Err(fail("invalid IAM database username in --iam-role-map"));
+				}
+				let quoted_user = format!("\"{}\"", iam_user.replace('"', "\"\""));
+				let grant_sql = format!("GRANT {target_role} TO {quoted_user}");
+				transaction.execute(&grant_sql, vec![]).await.map_err(|_| {
+					fail(&format!("could not grant {target_role} to IAM principal"))
+				})?;
+			}
+		}
 
 		transaction
 			.commit()

@@ -11,6 +11,7 @@ use aidash_server::apps::identity::services::node_purge;
 use aidash_server::authorization::Authorization;
 use aidash_server::database::authority_change;
 use aidash_server::database::native::{Pool, Transaction};
+use aidash_server::database::test_root;
 use endpoint_fixtures::{EndpointFixture, endpoint};
 use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use reinhardt::test::{APIClient, api_client_from_url};
@@ -100,11 +101,14 @@ async fn hold(pool: &Pool, tenant: &str) -> Transaction {
 }
 
 async fn revision(pool: &Pool, tenant: &str) -> i64 {
-	Authorization { pool: pool.clone() }
-		.snapshot(tenant)
-		.await
-		.unwrap()
-		.revision
+	aidash_server::database::test_root(async |outside| {
+		Authorization { pool: pool.clone() }
+			.snapshot(outside, tenant)
+			.await
+	})
+	.await
+	.unwrap()
+	.revision
 }
 
 /// Asks to replace the policy as a Deployment Administrator would: an Authority
@@ -358,12 +362,21 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 	tenant(&app, "revoking").await;
 	let pool = app.runtime.store.pool.clone();
 	let service = Authorization { pool: pool.clone() };
-	let issued = service
-		.issue_credential("revoking", "member", 3600, "deployment_administrator")
-		.await
-		.unwrap();
+	let issued = test_root(async |outside| {
+		service
+			.issue_credential(
+				outside,
+				"revoking",
+				"member",
+				3600,
+				"deployment_administrator",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	// A running step keeps its credential shared as well as the policy.
-	let mut step = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut step = pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_all(
 		step.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationCredentials,
@@ -383,19 +396,23 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 	.await
 	.unwrap();
 	assert!(matches!(
-		service
-			.revoke_credential("revoking", issued.credential.id)
-			.await,
+		test_root(async |outside| service
+			.revoke_credential(outside, "revoking", issued.credential.id)
+			.await)
+		.await,
 		Err(aidash_server::Error::PolicyBusy {
 			retry_after: PAUSE_SECONDS
 		})
 	));
 	step.commit().await.unwrap();
 	tokio::time::sleep(Duration::from_secs(PAUSE_SECONDS)).await;
-	service
-		.revoke_credential("revoking", issued.credential.id)
-		.await
-		.expect("the revocation passes once the step has ended");
+	test_root(async |outside| {
+		service
+			.revoke_credential(outside, "revoking", issued.credential.id)
+			.await
+	})
+	.await
+	.expect("the revocation passes once the step has ended");
 }
 
 #[rstest]
@@ -510,7 +527,8 @@ async fn a_busy_tenant_does_not_stop_the_purge_of_other_tenants(
 	let quiet = deletion(&app, "quiet-purge", 1, None).await;
 	let step = hold(&pool, "busy-purge").await;
 
-	let claimed = node_purge::claim(&app.runtime.store).await;
+	let claimed =
+		test_root(async |outside| node_purge::claim(outside, &app.runtime.store).await).await;
 	step.commit().await.unwrap();
 	let claimed = claimed.expect("a Tenant that stays busy leaves its Node to the next pass");
 	assert_eq!(
@@ -538,7 +556,9 @@ async fn a_busy_tenant_does_not_stop_the_audit_erasure_of_other_tenants(
 	let quiet = deletion(&app, "quiet-audit", 400, Some(399)).await;
 	let step = hold(&pool, "busy-audit").await;
 
-	let erased = node_purge::erase_audit(&app.runtime.store, 365).await;
+	let erased =
+		test_root(async |outside| node_purge::erase_audit(outside, &app.runtime.store, 365).await)
+			.await;
 	step.commit().await.unwrap();
 	erased.expect("a Tenant that stays busy leaves its audit to the next pass");
 	assert_eq!(deletions(&app, quiet).await, 0);

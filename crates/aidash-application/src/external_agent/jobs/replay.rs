@@ -134,6 +134,7 @@ impl Replay {
 				find_or_withdraw(outside, runner, &path).await?
 			} else {
 				let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+				"tenant":snapshot.tenant,
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
 				if let Some(gateway) = gateway {

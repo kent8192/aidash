@@ -144,6 +144,7 @@ impl Login {
 			// sign-in job was prepared. Repeating either call is idempotent.
 			acknowledge(outside, runner, expected.id).await?;
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+				"tenant":snapshot.tenant,
 				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
 			if let Some(capabilities) = &self.runner_capabilities {

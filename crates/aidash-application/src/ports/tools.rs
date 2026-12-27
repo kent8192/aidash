@@ -293,6 +293,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Read this Run's resolved Journal, under its execution authority.
 	async fn journal(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
 	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
@@ -316,6 +317,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Home has no personal authentication and the local shared/anonymous path applies.
 	async fn connection_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_call: &aidash_domain::identity::commands::connections::ConnectionCall,
 	) -> Result<Option<Value>> {
 		Ok(None)
@@ -327,7 +329,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 
 	/// Only locally owned Runs whose chain root is a person can request a connection.
-	async fn connection_person(&self) -> Result<bool> {
+	async fn connection_person(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(false)
 	}
 	async fn registered_skills(&self) -> Result<Vec<EntityRef>>;
@@ -352,7 +354,13 @@ pub trait ToolOperations: Send + Sync {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
-	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
+	async fn set_child_goal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_task: Uuid,
+		_goal: &str,
+	) -> Result<()> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
@@ -505,19 +513,36 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<super::execution::CallRecord> {
 		Ok(super::execution::CallRecord::Unknown)
 	}
-	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
+	async fn configure(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Internal(
 			"this host does not implement the operation".into(),
 		))
 	}
-	async fn node(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
+	async fn node(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
 	/// A Versioned Collections tool call (#1655). The Home enforces Tenant/Node
 	/// scope and collection permissions for the calling Run.
-	async fn collection(&self, _key: &str, _name: &str, _input: Value) -> Result<Value> {
+	async fn collection(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_name: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Collections are unavailable to this Run".into(),
 		))
@@ -537,6 +562,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_lookup(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: aidash_domain::memory::lookup::Lookup,
 		_ere: Option<aidash_domain::memory::ere::Ere>,
 	) -> Result<aidash_domain::memory::lookup::Data> {
@@ -546,6 +572,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_amend(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
@@ -577,7 +604,13 @@ pub trait ToolOperations: Send + Sync {
 			aidash_domain::ForbiddenReason::CapabilityUnapproved,
 		))
 	}
-	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;
+	async fn human_request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest>;
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
 	/// exactly as dispatch advertises them (`bound_specification`).
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>>;
@@ -616,6 +649,7 @@ pub trait ToolOperations: Send + Sync {
 	/// The chain-root person's OAuth Connection, or `connection_required` when none applies.
 	async fn connection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_resource: &str,
 		_call: SecretCall,
 		_key: &str,
@@ -629,13 +663,14 @@ pub trait ToolOperations: Send + Sync {
 	/// registered key that cannot be used.
 	async fn preinstalled_secret(
 		&self,
+		outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
 		call: SecretCall,
 		key: &str,
 	) -> Result<Option<CallSecret>> {
-		self.tenant_secret_for(name, endpoint, owner, call, key)
+		self.tenant_secret_for(outside, name, endpoint, owner, call, key)
 			.await
 			.map(Some)
 	}
@@ -648,6 +683,7 @@ pub trait ToolOperations: Send + Sync {
 	/// records its Tenant Secret id, version and host on.
 	async fn tenant_secret(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_name: &str,
 		_endpoint: &str,
 		_call: SecretCall,
@@ -661,6 +697,7 @@ pub trait ToolOperations: Send + Sync {
 	/// An ownerless adapter may use shared secrets only for `Any`.
 	async fn tenant_secret_for(
 		&self,
+		outside: &mut crate::OutsideTx,
 		name: &str,
 		endpoint: &str,
 		owner: aidash_domain::tool::SecretOwner,
@@ -670,6 +707,6 @@ pub trait ToolOperations: Send + Sync {
 		if owner == aidash_domain::tool::SecretOwner::Personal {
 			return Err(crate::tenant_secrets::personal_required(name));
 		}
-		self.tenant_secret(name, endpoint, call, key).await
+		self.tenant_secret(outside, name, endpoint, call, key).await
 	}
 }

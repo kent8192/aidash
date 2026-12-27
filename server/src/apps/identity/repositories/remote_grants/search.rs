@@ -99,7 +99,13 @@ impl SemanticSearchRepository for Repository {
 		outside.require_disposed("SemanticSearchRepository::description")?;
 		outside.assert_current_task("SemanticSearchRepository::description");
 		let (access, description) =
-			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
+			crate::database::native::Open::lending(&mut *outside, async |outside| {
+				crate::authorization::remote::description_lease(outside, &self.runtime, node, grant)
+					.await
+			})
+			.await?
+			.split();
+		let access = access.detach();
 		Ok((
 			Scope {
 				_outside: outside,
@@ -109,8 +115,14 @@ impl SemanticSearchRepository for Repository {
 			description,
 		))
 	}
-	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool> {
+	async fn verify_operation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+		operation: &Operation,
+	) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
+			outside,
 			&self.runtime,
 			operation.admission_id,
 			operation.grant_id,
@@ -127,8 +139,14 @@ impl SemanticSearchRepository for Repository {
 		.await
 		.map_err(Into::into)
 	}
-	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>> {
+	async fn receiver_reservations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		node: &str,
+		input: &Input,
+	) -> Result<Vec<Reserved>> {
 		let sender = crate::authorization::peer::usage_sender(
+			outside,
 			&self.runtime,
 			input.usage.admission_id,
 			input.usage.grant_id,
@@ -207,14 +225,13 @@ impl SemanticSearchScope for Scope<'_> {
 	async fn finish_search(
 		&mut self,
 		prepared: PreparedSearch,
-		vector: &[f32],
+		points: Vec<aidash_domain::semantic::Point>,
 	) -> Result<SearchResult> {
 		let store = self.runtime.store.clone();
 		aidash_application::semantic::retrieval::finish(
-			&crate::bootstrap::semantic_transport(&store),
 			&mut crate::bootstrap::semantic_retrieval_scope(&store, &mut self.lease),
 			prepared,
-			vector,
+			points,
 			true,
 		)
 		.await

@@ -61,10 +61,12 @@ resource "google_storage_bucket_iam_member" "capabilities_preview_reader" {
 }
 
 resource "google_storage_bucket_iam_member" "memory_ledger_writers" {
-  for_each = google_service_account.workload
-  bucket   = google_storage_bucket.memory_ledger.name
-  role     = "roles/storage.objectAdmin"
-  member   = "serviceAccount:${each.value.email}"
+  for_each = merge(google_service_account.workload, {
+    migration = google_service_account.migration
+  })
+  bucket = google_storage_bucket.memory_ledger.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${each.value.email}"
 }
 
 resource "google_storage_bucket_iam_member" "memory_ledger_backup_reader" {

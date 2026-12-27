@@ -285,7 +285,8 @@ async fn put_encrypted_blob(
 ) -> Result<EncryptedBundleRef> {
 	let (nonce_b64, ciphertext) =
 		seal_bundle(seed_key, tenant, kind, owner, generation, plaintext)?;
-	let entry = put_raw_blob(outside, store, tenant, ciphertext).await?;
+	let holder_kind = format!("acp_{kind}");
+	let entry = put_raw_blob(outside, store, tenant, &holder_kind, owner, ciphertext).await?;
 	Ok(EncryptedBundleRef {
 		digest: entry.digest,
 		bytes: entry.size,
@@ -327,6 +328,8 @@ async fn put_raw_blob(
 	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
+	holder_kind: &str,
+	holder_id: &str,
 	bytes: Vec<u8>,
 ) -> Result<StoredBlobEntry> {
 	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
@@ -342,10 +345,12 @@ async fn put_raw_blob(
 			Box::pin(std::io::Cursor::new(bytes)),
 		)
 		.await?;
-	// Register the object in `core_blobs` so `reclamation::unreferenced_blobs_query`
-	// can track and garbage-collect abandoned ACP manifests, inputs, outputs, and
-	// superseded profile/session bundles (ADR 0269).
+	// Register both the object and its live `core_blob_references` row in the
+	// same transaction so `reclamation::unreferenced_blobs_query` and
+	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
+	// inputs, outputs, credentials, and session archives (ADR 0269).
 	let digest_str = digest.to_string();
+	let ref_id = Uuid::new_v4();
 	let scope = TenancyScope::tenant(tenant)?;
 	store
 		.pool
@@ -354,7 +359,7 @@ async fn put_raw_blob(
 				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
 			// orm-query-exception: ON CONFLICT DO NOTHING registers shared content-addressed blobs idempotently across replicas.
-			let sql = Query::insert()
+			let blob_sql = Query::insert()
 				.into_table(Alias::new("core_blobs"))
 				.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 				.values_expr(vec![
@@ -370,7 +375,30 @@ async fn put_raw_blob(
 						.to_owned(),
 				)
 				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&sql)
+			crate::database::native::query(&blob_sql)
+				.execute(&mut **tx)
+				.await?;
+			// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
+			let ref_sql = Query::insert()
+				.into_table(Alias::new("core_blob_references"))
+				.columns(["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
+				.values_expr(vec![
+					Expr::value(ref_id).into(),
+					Expr::value(tenant).into(),
+					Expr::value(digest_str.as_str()).into(),
+					Expr::value(holder_kind).into(),
+					Expr::value(holder_id).into(),
+				])
+				.map_err(Error::Invalid)?
+				.on_conflict(
+					OnConflict::columns(
+						["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
+					)
+					.do_nothing()
+					.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&ref_sql)
 				.execute(&mut **tx)
 				.await?;
 			Ok(())
@@ -380,6 +408,71 @@ async fn put_raw_blob(
 		digest: digest_str,
 		size,
 	})
+}
+
+async fn release_acp_blob_refs(
+	store: &Store,
+	tenant: &str,
+	holder_kind: &str,
+	holder_id: &str,
+	keep_digest: Option<&str>,
+) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			let mut stmt = Query::delete();
+			stmt.from_table(Alias::new("core_blob_references"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+				.and_where(Expr::col(Alias::new("holder_kind")).eq(holder_kind))
+				.and_where(Expr::col(Alias::new("holder_id")).eq(holder_id));
+			if let Some(keep) = keep_digest {
+				stmt.and_where(Expr::col(Alias::new("digest")).ne(keep));
+			}
+			// orm-query-exception: Deletes superseded ACP blob reference rows under explicit tenant scope.
+			let sql = stmt.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **tx)
+				.await?;
+			Ok(())
+		})
+		.await
+}
+
+async fn release_acp_job_refs(
+	store: &Store,
+	tenant: &str,
+	profile_scope: &str,
+	job_id: Uuid,
+) -> Result<()> {
+	let manifest_owner = format!("{profile_scope}:{job_id}");
+	release_acp_blob_refs(store, tenant, "acp_manifest", &manifest_owner, None).await?;
+	let scope = TenancyScope::tenant(tenant)?;
+	let job_prefix = format!("{job_id}/%");
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			// orm-query-exception: Deletes all staged input/output blob references owned by a completed ACP job.
+			let sql = Query::delete()
+				.from_table(Alias::new("core_blob_references"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+				.and_where(
+					Expr::col(Alias::new("holder_kind")).is_in(["acp_input", "acp_output"]),
+				)
+				.and_where(Expr::col(Alias::new("holder_id")).like(job_prefix.as_str()))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **tx)
+				.await?;
+			Ok(())
+		})
+		.await
 }
 
 async fn read_blob_optional(
@@ -462,7 +555,16 @@ pub(crate) async fn prepare_job(
 	// Stage input files into `BlobStore` outside PostgreSQL transactions.
 	let mut input_blobs = BTreeMap::new();
 	for (file_id, bytes) in input_bytes {
-		let entry = put_raw_blob(outside, store, &profile.tenant, bytes).await?;
+		let holder_id = format!("{job_id}/{file_id}");
+		let entry = put_raw_blob(
+			outside,
+			store,
+			&profile.tenant,
+			"acp_input",
+			&holder_id,
+			bytes,
+		)
+		.await?;
 		input_blobs.insert(file_id, entry);
 	}
 
@@ -591,6 +693,7 @@ pub(crate) async fn finish_job(store: &Store, profile: &AcpProfileKey, job_id: U
 		})
 		.await?;
 	drop_local(job_id);
+	release_acp_job_refs(store, &profile.tenant, &profile.scope_key(), job_id).await?;
 	Ok(())
 }
 
@@ -726,6 +829,7 @@ pub(crate) async fn put_profile(
 		now,
 	)
 	.await?;
+	let bundle_digest = bundle_ref.digest.clone();
 	let scope = TenancyScope::tenant(&claims.tenant)?;
 	let generation = runtime
 		.store
@@ -742,6 +846,16 @@ pub(crate) async fn put_profile(
 			.await
 		})
 		.await?;
+	// Release references to superseded profile bundles only after the new
+	// generation is durably committed in PostgreSQL.
+	release_acp_blob_refs(
+		&runtime.store,
+		&claims.tenant,
+		"acp_profile",
+		&profile.scope_key(),
+		Some(&bundle_digest),
+	)
+	.await?;
 	Ok(json!({ "saved": true, "credential_generation": generation }))
 }
 
@@ -806,6 +920,7 @@ pub(crate) async fn put_session(
 	let scope = TenancyScope::tenant(&claims.tenant)?;
 	let saved_digest = bundle_ref.digest.clone();
 	let saved_bytes = bundle_ref.bytes;
+	let mut evicted_owners = Vec::new();
 	runtime
 		.store
 		.control_pool
@@ -815,7 +930,7 @@ pub(crate) async fn put_session(
 					claims.operation_id,
 					StoredSessionArchive {
 						bundle: bundle_ref,
-						owner,
+						owner: owner.clone(),
 					},
 				);
 				while state.session_archives.len() > MAX_SESSION_ARCHIVES_PER_PROFILE {
@@ -827,13 +942,28 @@ pub(crate) async fn put_session(
 					let Some(id) = oldest else {
 						break;
 					};
-					state.session_archives.remove(&id);
+					if let Some(removed) = state.session_archives.remove(&id) {
+						evicted_owners.push(removed.owner);
+					}
 				}
 				Ok(())
 			})
 			.await
 		})
 		.await?;
+	// Release references to superseded copies for this owner and any evicted session archives.
+	release_acp_blob_refs(
+		&runtime.store,
+		&claims.tenant,
+		"acp_session",
+		&owner,
+		Some(&saved_digest),
+	)
+	.await?;
+	for evicted in evicted_owners {
+		release_acp_blob_refs(&runtime.store, &claims.tenant, "acp_session", &evicted, None)
+			.await?;
+	}
 	Ok(json!({ "saved": true, "digest": saved_digest, "bytes": saved_bytes }))
 }
 
@@ -874,7 +1004,16 @@ pub(crate) async fn put_output(
 		return Err(Error::Invalid("ACP output file exceeds limit".into()));
 	}
 	let profile = claims.profile_key()?;
-	let entry = put_raw_blob(outside, &runtime.store, &claims.tenant, bytes).await?;
+	let holder_id = format!("{}/{file_id}", claims.operation_id);
+	let entry = put_raw_blob(
+		outside,
+		&runtime.store,
+		&claims.tenant,
+		"acp_output",
+		&holder_id,
+		bytes,
+	)
+	.await?;
 	let now = Utc::now();
 	let scope = TenancyScope::tenant(&claims.tenant)?;
 	let digest = entry.digest.clone();

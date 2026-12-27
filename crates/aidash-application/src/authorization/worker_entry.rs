@@ -73,11 +73,12 @@ pub struct WorkerEntry<S> {
 	pub scratch_space_id: Option<uuid::Uuid>,
 }
 async fn acquire<S: Send>(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<WorkerEntry<S>> {
-	if let Some((scope, agent)) = repository.receiver_lease(run).await? {
+	if let Some((scope, agent)) = repository.receiver_lease(outside, run).await? {
 		return Ok(WorkerEntry {
 			scope,
 			agent: AuthorizedRunTarget::Internal(Box::new(agent)),
@@ -86,7 +87,7 @@ async fn acquire<S: Send>(
 		});
 	}
 	let Some(mut scope) = repository
-		.local_lease(run, true)
+		.local_lease(outside, run, true)
 		.await
 		.map_err(|error| named("local_lease", error))?
 	else {
@@ -113,10 +114,11 @@ async fn acquire<S: Send>(
 	})
 }
 pub async fn execution<S: Send>(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &Run,
 ) -> Result<WorkerEntry<S>> {
-	let mut entry = acquire(repository, &run.metadata(), true).await?;
+	let mut entry = acquire(outside, repository, &run.metadata(), true).await?;
 	entry.scratch_space_id = Some(
 		repository
 			.scratch_space(&mut entry.scope, run)
@@ -151,10 +153,11 @@ pub async fn execution<S: Send>(
 	Ok(entry)
 }
 pub async fn delivery<S: Send>(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn WorkerEntryRepository<S>,
 	run: &RunMetadata,
 ) -> Result<WorkerEntry<S>> {
-	acquire(repository, run, false).await
+	acquire(outside, repository, run, false).await
 }
 #[cfg(test)]
 mod tests;

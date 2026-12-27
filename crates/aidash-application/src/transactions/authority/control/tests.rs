@@ -474,10 +474,10 @@ impl AuthorityRepository for Repository {
 	fn seed(&self, _: &Manifest) -> Result<String> {
 		Ok(DERIVED.into())
 	}
-	async fn origin(&self, _: Uuid) -> Result<Option<Origin>> {
+	async fn origin(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Origin>> {
 		Ok(self.state.lock().unwrap().origin.clone())
 	}
-	async fn binding(&self, _: Uuid) -> Result<Option<Binding>> {
+	async fn binding(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Binding>> {
 		Ok(self.state.lock().unwrap().binding.clone())
 	}
 	async fn with_source(
@@ -722,11 +722,13 @@ async fn ticket_requires_an_undecided_record_and_a_pending_attempt(
 		state.pending = pending;
 	}
 	assert!(matches!(
-		ticket(
+		crate::OutsideTx::test_root(async |outside| ticket(
+			outside,
 			Arc::new(repository.clone()),
 			manifest.id,
 			"aidash://peer/airy-hawk-2lu4as22"
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
@@ -753,7 +755,14 @@ async fn issue_faults_preserve_only_committed_attempts(
 	let repository = Repository::new(origin);
 	repository.state.lock().unwrap().failure = Some(fault.into());
 	assert!(matches!(
-		issue(Arc::new(repository.clone()), &status(&manifest), PEER).await,
+		crate::OutsideTx::test_root(async |outside| issue(
+			outside,
+			Arc::new(repository.clone()),
+			&status(&manifest),
+			PEER
+		)
+		.await)
+		.await,
 		Err(Error::Internal(_))
 	));
 	let state = repository.state.lock().unwrap();
@@ -776,15 +785,29 @@ async fn deployment_administrator_recovery_does_not_invent_subject_authority(
 ) {
 	let repository = Repository::new(origin);
 	repository.state.lock().unwrap().origin = None;
-	issue(Arc::new(repository.clone()), &status(&manifest), PEER)
+	crate::OutsideTx::test_root(async |outside| {
+		issue(
+			outside,
+			Arc::new(repository.clone()),
+			&status(&manifest),
+			PEER,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(repository.log(), Vec::<String>::new());
 	let share = manifest.share(SEED, &manifest.coordinator).unwrap();
 	assert_eq!(
-		prepare_admission(&repository, &manifest.coordinator, &share)
-			.await
-			.unwrap(),
+		crate::OutsideTx::test_root(async |outside| prepare_admission(
+			outside,
+			&repository,
+			&manifest.coordinator,
+			&share
+		)
+		.await)
+		.await
+		.unwrap(),
 		None
 	);
 	repository.state.lock().unwrap().origin = Some(Origin {
@@ -793,7 +816,14 @@ async fn deployment_administrator_recovery_does_not_invent_subject_authority(
 		subject: "owner".into(),
 	});
 	assert!(matches!(
-		prepare_admission(&repository, &manifest.coordinator, &share).await,
+		crate::OutsideTx::test_root(async |outside| prepare_admission(
+			outside,
+			&repository,
+			&manifest.coordinator,
+			&share
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 }
@@ -810,17 +840,27 @@ async fn immutable_owner_survives_rotation_but_reads_use_the_current_credential(
 	let mut identity = principal(&origin);
 	identity.credential_id = Uuid::from_u128(99);
 	assert_eq!(
-		require_owner(&repository, &identity, manifest.id)
-			.await
-			.unwrap(),
+		crate::OutsideTx::test_root(async |outside| require_owner(
+			outside,
+			&repository,
+			&identity,
+			manifest.id
+		)
+		.await)
+		.await
+		.unwrap(),
 		origin
 	);
-	manage(
-		Arc::new(repository.clone()),
-		&identity,
-		&stored,
-		"transaction.read",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		manage(
+			outside,
+			Arc::new(repository.clone()),
+			&identity,
+			&stored,
+			"transaction.read",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let calls = repository.log();
@@ -837,7 +877,14 @@ async fn immutable_owner_survives_rotation_but_reads_use_the_current_credential(
 	assert!(!calls.iter().any(|call| call == "abort"));
 	identity.subject = "other".into();
 	assert!(matches!(
-		require_owner(&repository, &identity, manifest.id).await,
+		crate::OutsideTx::test_root(async |outside| require_owner(
+			outside,
+			&repository,
+			&identity,
+			manifest.id
+		)
+		.await)
+		.await,
 		Err(Error::NotFound(_))
 	));
 }
@@ -870,10 +917,12 @@ async fn admission_requires_the_reserved_subject_chain_and_exact_remote_proof(
 		}
 	}
 	let share = manifest.share(SEED, &repository.node).unwrap();
-	let prepared = prepare_admission(&repository, &manifest.coordinator, &share)
-		.await
-		.unwrap()
-		.unwrap();
+	let prepared = crate::OutsideTx::test_root(async |outside| {
+		prepare_admission(outside, &repository, &manifest.coordinator, &share).await
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	let mut scope = repository.control(&origin);
 	assert!(matches!(
 		check_admission(&mut scope, &repository, &prepared, &manifest.coordinator).await,
@@ -909,7 +958,14 @@ async fn read_access_rejects_current_local_identity_changes_before_policy_checks
 		state.local = Some(changed);
 	}
 	assert!(matches!(
-		read_access(Arc::new(repository.clone()), &manifest.coordinator, &input).await,
+		crate::OutsideTx::test_root(async |outside| read_access(
+			outside,
+			Arc::new(repository.clone()),
+			&manifest.coordinator,
+			&input
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
@@ -988,11 +1044,13 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 	let repository = Repository::new(origin.clone());
 	repository.state.lock().unwrap().status = Some(status(&manifest));
 	assert_eq!(
-		ticket(
+		crate::OutsideTx::test_root(async |outside| ticket(
+			outside,
 			Arc::new(repository.clone()),
 			manifest.id,
 			"aidash://peer/airy-hawk-2lu4as22"
 		)
+		.await)
 		.await
 		.unwrap(),
 		sealed_request(&manifest, SEED, &origin, PEER).unwrap()
@@ -1007,11 +1065,13 @@ async fn live_trust_revocation_blocks_ticket_even_when_an_attempt_remains_pendin
 		state.denial = Some("trusted".into());
 	}
 	assert!(matches!(
-		ticket(
+		crate::OutsideTx::test_root(async |outside| ticket(
+			outside,
 			Arc::new(repository.clone()),
 			manifest.id,
 			"aidash://peer/airy-hawk-2lu4as22"
 		)
+		.await)
 		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
@@ -1039,12 +1099,14 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 		}
 	}
 	assert!(
-		manage(
+		crate::OutsideTx::test_root(async |outside| manage(
+			outside,
 			Arc::new(repository.clone()),
 			&principal(&origin),
 			&stored,
 			"transaction.abort"
 		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -1071,12 +1133,16 @@ async fn abort_requires_both_live_subject_permission_and_remote_read_access(
 		state.denial = None;
 		state.failure = None;
 	}
-	manage(
-		Arc::new(repository.clone()),
-		&principal(&origin),
-		&stored,
-		"transaction.abort",
-	)
+	crate::OutsideTx::test_root(async |outside| {
+		manage(
+			outside,
+			Arc::new(repository.clone()),
+			&principal(&origin),
+			&stored,
+			"transaction.abort",
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
@@ -1118,12 +1184,16 @@ async fn concurrent_commit_remains_irrevocable_after_authorized_subject_abort(
 	let mut committed = stale.clone();
 	committed.decision = Some("COMMIT".into());
 	repository.state.lock().unwrap().status = Some(committed);
-	let result = manage(
-		Arc::new(repository.clone()),
-		&principal(&origin),
-		&stale,
-		"transaction.abort",
-	)
+	let result = crate::OutsideTx::test_root(async |outside| {
+		manage(
+			outside,
+			Arc::new(repository.clone()),
+			&principal(&origin),
+			&stale,
+			"transaction.abort",
+		)
+		.await
+	})
 	.await;
 	assert!(matches!(result, Err(Error::Conflict(message)) if message == "commit is irrevocable"));
 	assert_eq!(
@@ -1171,7 +1241,7 @@ async fn subject_abort_faults_preserve_the_native_commit_boundary(
 		state.failure = Some(failure.into());
 	}
 	assert!(
-		matches!(manage(Arc::new(repository.clone()), &principal(&origin), &stored, "transaction.abort").await, Err(Error::Internal(message)) if message == failure)
+		matches!(crate::OutsideTx::test_root(async |outside|manage(outside,Arc::new(repository.clone()), &principal(&origin), &stored, "transaction.abort").await).await, Err(Error::Internal(message)) if message == failure)
 	);
 	assert_eq!(
 		repository
@@ -1253,15 +1323,28 @@ async fn a_participant_admits_only_the_binding_made_for_its_own_targets(
 	let own = manifest.share(SEED, &repository.node).unwrap();
 	repository.state.lock().unwrap().binding = Some(binding(&repository.node));
 	assert!(
-		prepare_admission(&repository, &manifest.coordinator, &own)
-			.await
-			.unwrap()
-			.is_some()
+		crate::OutsideTx::test_root(async |outside| prepare_admission(
+			outside,
+			&repository,
+			&manifest.coordinator,
+			&own
+		)
+		.await)
+		.await
+		.unwrap()
+		.is_some()
 	);
 
 	repository.state.lock().unwrap().binding = Some(binding(&manifest.coordinator));
 	assert!(matches!(
-		prepare_admission(&repository, &manifest.coordinator, &own).await,
+		crate::OutsideTx::test_root(async |outside| prepare_admission(
+			outside,
+			&repository,
+			&manifest.coordinator,
+			&own
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 }
@@ -1283,7 +1366,14 @@ async fn a_participant_refuses_a_share_whose_part_is_for_another_node(
 		subjects: vec!["owner".into()],
 	});
 	assert!(matches!(
-		prepare_admission(&repository, &manifest.coordinator, &other).await,
+		crate::OutsideTx::test_root(async |outside| prepare_admission(
+			outside,
+			&repository,
+			&manifest.coordinator,
+			&other
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 }

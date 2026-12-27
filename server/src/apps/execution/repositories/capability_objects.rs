@@ -1201,6 +1201,7 @@ impl Runtime {
 	/// reservations for a deleted Tenant (ADR 0266).
 	pub(crate) async fn purge_tenant_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {
@@ -1213,7 +1214,7 @@ impl Runtime {
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(pool.in_scope(&MAINTENANCE))
+		.scalar_optional(pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		if transferring.is_some() {
 			return Err(transfer::busy());

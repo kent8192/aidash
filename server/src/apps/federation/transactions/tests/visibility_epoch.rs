@@ -4,6 +4,7 @@ use aidash_application::{
 	task_group::{ExpectedVisibilityEpoch, scope_expected_epoch},
 	tenancy::TenancyScope,
 };
+use aidash_server::database::test_root;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -55,7 +56,10 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let mut unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let mut unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		store
 			.pool
 			.begin(&TenancyScope::NoTenant)
@@ -69,7 +73,9 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 		let refused = store.pool.begin(&TenancyScope::NoTenant).await.err();
 		// A caller that swallowed the first refusal is refused again.
 		let still = store.pool.begin(&TenancyScope::NoTenant).await.err();
-		let resumed = unit.resume(store).await;
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
 		let next = store.pool.begin(&TenancyScope::NoTenant).await;
 		// Assert
 		assert!(
@@ -94,7 +100,10 @@ async fn a_read_only_snapshot_under_a_unit_is_checked_without_the_gate_lock(
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let _unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		let snapshot = store
 			.pool
 			.begin_read_only(&TenancyScope::NoTenant)
@@ -127,12 +136,17 @@ async fn a_suspended_unit_is_not_checked_and_resume_reports_the_commit(
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let mut unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let mut unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		unit.suspend().await.unwrap();
 		commit_atomic_transaction(&app).await;
 		// Act
 		let progress = store.pool.begin(&TenancyScope::NoTenant).await;
-		let resumed = unit.resume(store).await;
+		let resumed =
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await;
 		// Assert
 		progress
 			.expect("a suspended unit does not check")
@@ -152,7 +166,10 @@ async fn an_autocommit_statement_under_a_unit_is_checked(#[future] endpoint: End
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		let expected = ExpectedVisibilityEpoch(unit.commit_epoch());
 		let child_store = store.clone();
 		commit_atomic_transaction(&app).await;
@@ -190,7 +207,10 @@ async fn an_idle_unit_holds_nothing_a_commit_waits_for(#[future] endpoint: Endpo
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let _unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		let mut writer = store
 			.control_pool
 			.begin(&aidash_application::tenancy::TEST_FIXTURE)
@@ -224,7 +244,10 @@ async fn a_transaction_in_flight_keeps_the_commit_out_until_it_ends(
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let _unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		let in_flight = store.pool.begin(&TenancyScope::NoTenant).await.unwrap();
 		let mut writer = store
 			.control_pool
@@ -251,7 +274,10 @@ async fn cancelled_work_releases_the_gate_and_cannot_resume_a_stale_epoch(
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let mut unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let mut unit =
+			test_root(async |outside| VisibilityEpoch::begin_for(outside, store, "test").await)
+				.await
+				.unwrap();
 		let (ready, entered) = tokio::sync::oneshot::channel();
 		let mut job = Box::pin(async {
 			let _admission = store.step_admission.admit().await;
@@ -286,7 +312,8 @@ async fn cancelled_work_releases_the_gate_and_cannot_resume_a_stale_epoch(
 			Err(Error::StaleInference)
 		));
 		assert!(matches!(
-			unit.resume(store).await,
+			aidash_server::database::test_root(async |outside| unit.resume(outside, store).await)
+				.await,
 			Err(Error::StaleInference)
 		));
 		store

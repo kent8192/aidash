@@ -1664,16 +1664,13 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let Invocation::Pod(call) = reply.unwrap() else {
 			panic!("expected a Scratch Space request")
 		};
-		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				call.execute(outside, run, &Claims(scope.cache_entry.clone()))
-					.await
-			},
-		))
-		.await
-		.unwrap()
-		.settle(scope, run, name, "test")
+		let page = crate::OutsideTx::test_root(async |outside| {
+			call.execute(outside, run, &Claims(scope.cache_entry.clone()))
+				.await
+				.unwrap()
+				.settle(scope, run, name, "test")
+				.await
+		})
 		.await
 		.unwrap()
 		.result;

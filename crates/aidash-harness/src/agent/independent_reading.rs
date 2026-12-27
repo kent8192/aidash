@@ -638,11 +638,16 @@ mod tests {
 			*self.0.last_diagnostic.lock().unwrap() = Some((attempt, diagnostic.clone()));
 			Ok(())
 		}
-		async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
+		async fn run_message_has_media(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &[Uuid],
+		) -> Result<bool> {
 			Ok(false)
 		}
 		async fn context_journal(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: Uuid,
 			_: u64,
 			_: u64,
@@ -777,7 +782,7 @@ mod tests {
 		async fn recheck_inference(&self) -> Result<()> {
 			Ok(())
 		}
-		async fn resume(&self) -> Result<()> {
+		async fn resume(&self, _outside: &mut aidash_application::OutsideTx) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -951,10 +956,19 @@ mod tests {
 		) -> Result<Option<String>> {
 			Ok(None)
 		}
-		async fn source_revision(&self, _: &ContextSourceHandle, _: &Run) -> Result<Option<i64>> {
+		async fn source_revision(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &ContextSourceHandle,
+			_: &Run,
+		) -> Result<Option<i64>> {
 			Ok(None)
 		}
-		async fn cache_scope(&self, _: &Run) -> Result<aidash_domain::projection::CacheScope> {
+		async fn cache_scope(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<aidash_domain::projection::CacheScope> {
 			Ok(aidash_domain::projection::CacheScope {
 				tenant: "tenant-a".into(),
 				key_version: 1,
@@ -994,25 +1008,41 @@ mod tests {
 				self.retrieval_scope(outside, run).await?,
 			))
 		}
-		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
+		async fn run_message_limit(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<usize> {
 			Ok(16_000)
 		}
-		async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
+		async fn deliver_run_messages(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn reconcile_run_messages(&self, _: &Run) -> Result<()> {
+		async fn reconcile_run_messages(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
-		async fn require_terminal_safe_delivery(&self, _: &Run) -> Result<()> {
+		async fn require_terminal_safe_delivery(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn transition_terminal_run_messages(
 			&self,
 			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
-			_: TaskStatus,
-		) -> Result<()> {
-			Ok(())
+			status: TaskStatus,
+		) -> Result<TaskStatus> {
+			Ok(status)
 		}
 		async fn wait_for_inference_interruption(
 			&self,

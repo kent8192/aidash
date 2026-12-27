@@ -69,7 +69,11 @@ impl StreamAuthorityStore for Authority {
 	fn now(&self) -> DateTime<Utc> {
 		now()
 	}
-	async fn current(&self, _: Option<Uuid>) -> Result<Option<AuthorityRecord>> {
+	async fn current(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Option<Uuid>,
+	) -> Result<Option<AuthorityRecord>> {
 		self.reads.fetch_add(1, Ordering::SeqCst);
 		if self.fail {
 			return Err(Error::Port(Box::new(std::io::Error::other("snapshot"))));
@@ -97,7 +101,9 @@ async fn idle_authority_uses_one_snapshot_and_the_saved_owner_environment(
 	authority_store: Authority,
 	#[case] thread: Option<Uuid>,
 ) {
-	authority(&authority_store, thread).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, thread).await)
+		.await
+		.unwrap();
 	assert_eq!(authority_store.reads.load(Ordering::SeqCst), 1);
 }
 /// An idle stream on a Duty's Thread evaluates the same `duty_id` a read of
@@ -114,7 +120,10 @@ async fn idle_authority_on_a_duty_thread_evaluates_its_duty(
 ) {
 	authority_store.document = json!({"tenant":"tenant","subjects":{"reader":{"kind":"user"}},"policies":[{"id":"duty","effect":"allow","subjects":{"any":true},"actions":["thread.read","thread.events"],"resources":{"kinds":["thread"]},"condition":{"op":"eq","left":{"source":"resource","path":"/duty_id"},"right":{"source":"literal","value":Uuid::from_u128(7)}}}]});
 	authority_store.duty = Some(duty);
-	let result = authority(&authority_store, Some(Uuid::from_u128(1))).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		authority(outside, &authority_store, Some(Uuid::from_u128(1))).await
+	})
+	.await;
 	assert_eq!(result.is_ok(), allowed, "{result:?}");
 	if !allowed {
 		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
@@ -148,7 +157,10 @@ async fn a_node_administrator_streams_every_thread_of_their_node(
 	authority_store.document =
 		json!({"tenant":"tenant","subjects":{"reader":{"kind":"user"}},"policies":policies});
 	// Act
-	let result = authority(&authority_store, Some(thread)).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		authority(outside, &authority_store, Some(thread)).await
+	})
+	.await;
 	// Assert
 	assert_eq!(result.is_ok(), allowed, "{result:?}");
 	if !allowed {
@@ -163,7 +175,10 @@ async fn a_node_administrator_streams_every_thread_of_their_node(
 async fn absent_current_credentials_remain_unauthorized(mut authority_store: Authority) {
 	authority_store.present = false;
 	assert!(matches!(
-		authority(&authority_store, None).await,
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
 		Err(Error::Unauthorized)
 	));
 	assert_eq!(authority_store.reads.load(Ordering::SeqCst), 1);
@@ -180,7 +195,10 @@ async fn disabled_dashboard_mapping_denies_before_policy_decoding(
 	authority_store.mapping_enabled = enabled;
 	authority_store.document = json!("invalid");
 	assert!(matches!(
-		authority(&authority_store, None).await,
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
@@ -200,7 +218,10 @@ async fn incomplete_dashboard_status_denies_idle_streams(
 		_ => authority_store.disabled = Some(now()),
 	};
 	assert!(matches!(
-		authority(&authority_store, None).await,
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AccountSuspended))
 	));
 }
@@ -216,7 +237,10 @@ async fn idle_provider_status_retains_the_unavailable_contract_and_google_rule(
 	authority_store.mapping = true;
 	authority_store.issuer = Some(issuer.into());
 	authority_store.validated = Some(now() - Duration::minutes(15));
-	let result = authority(&authority_store, None).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		authority(outside, &authority_store, None).await
+	})
+	.await;
 	if allowed {
 		assert!(result.is_ok());
 	} else {
@@ -230,7 +254,9 @@ async fn mappings_absent_from_the_snapshot_do_not_require_dashboard_status(
 ) {
 	authority_store.issuer = None;
 	authority_store.validated = None;
-	authority(&authority_store, None).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, None).await)
+		.await
+		.unwrap();
 }
 #[rstest]
 #[case::disabled_subject(0)]
@@ -257,7 +283,10 @@ async fn invalid_or_revoked_subject_authority_denies_idle_streams(
 		_ => authority_store.document["tenant"] = json!("invalid tenant"),
 	};
 	assert!(matches!(
-		authority(&authority_store, None).await,
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 }
@@ -274,7 +303,13 @@ async fn selected_stream_requires_both_current_thread_actions(
 		.unwrap();
 	actions.retain(|value| value != omitted);
 	assert!(matches!(
-		authority(&authority_store, Some(Uuid::from_u128(1))).await,
+		crate::OutsideTx::test_root(async |outside| authority(
+			outside,
+			&authority_store,
+			Some(Uuid::from_u128(1))
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(_))
 	));
 }
@@ -285,17 +320,28 @@ async fn absent_ownership_denies_selected_streams_but_does_not_expand_global_idl
 ) {
 	authority_store.owner = None;
 	assert!(matches!(
-		authority(&authority_store, Some(Uuid::from_u128(1))).await,
+		crate::OutsideTx::test_root(async |outside| authority(
+			outside,
+			&authority_store,
+			Some(Uuid::from_u128(1))
+		)
+		.await)
+		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
-	authority(&authority_store, None).await.unwrap();
+	crate::OutsideTx::test_root(async |outside| authority(outside, &authority_store, None).await)
+		.await
+		.unwrap();
 }
 #[rstest]
 #[tokio::test]
 async fn malformed_snapshot_json_keeps_its_error_identity(mut authority_store: Authority) {
 	authority_store.document = json!("invalid");
 	assert!(matches!(
-		authority(&authority_store, None).await,
+		crate::OutsideTx::test_root(
+			async |outside| authority(outside, &authority_store, None).await
+		)
+		.await,
 		Err(Error::Json(_))
 	));
 }
@@ -303,7 +349,11 @@ async fn malformed_snapshot_json_keeps_its_error_identity(mut authority_store: A
 #[tokio::test]
 async fn snapshot_adapter_failure_keeps_its_opaque_identity(mut authority_store: Authority) {
 	authority_store.fail = true;
-	let Error::Port(error) = authority(&authority_store, None).await.unwrap_err() else {
+	let Error::Port(error) = crate::OutsideTx::test_root(async |outside| {
+		authority(outside, &authority_store, None).await
+	})
+	.await
+	.unwrap_err() else {
 		panic!("expected opaque error");
 	};
 	assert!(error.is::<std::io::Error>());

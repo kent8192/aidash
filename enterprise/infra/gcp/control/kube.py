@@ -860,9 +860,19 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
     env.append({"name": "AIDASH_EXPECTED_DATABASE_ROLE", "value": OWNER_ROLE})
     container["env"] = env
     container["command"] = ["/bin/sh", "-ec"]
-    container["args"] = [
-        "aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
-    ]
+    if cloudsql:
+        role_maps = " ".join(
+            f"--iam-role-map {role_key}={iam_user}"
+            for role_key, iam_user in sorted(cloudsql["iam_users"].items())
+        )
+        container["args"] = [
+            f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "
+            "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+        ]
+    else:
+        container["args"] = [
+            "aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+        ]
     if demo:
         container["args"][0] += f" && aidash demo-data --from {DEMO_STRUCTURE}"
         if people is not None:

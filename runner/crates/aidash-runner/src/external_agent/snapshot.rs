@@ -141,6 +141,7 @@ mod tests {
 		let mut value = json!({
 			"operation_id": uuid::Uuid::nil(),
 			"profile_id": "b".repeat(64),
+			"tenant": "acme",
 			"job": {"harness": "codex", "timeout_seconds": 5, "request": call},
 		});
 		if let Some(mode) = mode {
