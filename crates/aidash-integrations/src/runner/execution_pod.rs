@@ -362,17 +362,18 @@ impl RunnerHttp {
 		}
 		let deadline_at =
 			if let Some(directory) = &self.directory {
-				let cleanup = matches!(
-					path,
-					"/v2/pods/delete"
-						| "/v2/pods/stop" | "/v2/files/clear-status"
-						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
-						| script::STOP_PATH | "/v2/background/ended"
-						| "/v2/layer/checkpoint"
-						| "/v2/layer/release" | "/v2/layer/prune"
-						| "/v2/layer/prune-chunk"
-						| "/v2/files/usage"
-				);
+				let cleanup =
+					matches!(
+						path,
+						"/v2/pods/delete"
+							| "/v2/pods/stop" | "/v2/files/clear-status"
+							| "/v2/runs/stop" | "/v2/runs/stop_sessions"
+							| script::STOP_PATH | "/v2/background/ended"
+							| "/v2/layer/checkpoint"
+							| "/v2/layer/release" | "/v2/layer/prune"
+							| "/v2/layer/prune-chunk"
+							| "/v2/files/usage"
+					);
 				let (expires, claim) = directory.lease(binding, cleanup).await?;
 				// Workers hold a placement, which predates the first claim observation.
 				// Only the lifecycle command may authorize creating a new volume.

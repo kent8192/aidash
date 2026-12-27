@@ -485,7 +485,12 @@ export function validateJsonSchema(
       for (const [regex, subSchema] of patternProperties) {
         if (regex.test(key)) {
           matchedKeys.add(key);
-          validateJsonSchema(value[key], subSchema, `${path}.${key}`, rootSchema);
+          validateJsonSchema(
+            value[key],
+            subSchema,
+            `${path}.${key}`,
+            rootSchema,
+          );
         }
       }
     }
