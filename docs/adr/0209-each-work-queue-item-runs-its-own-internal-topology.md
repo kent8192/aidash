@@ -4,6 +4,8 @@ status: accepted
 
 # Each Work Queue Item runs its own internal Topology
 
+Amended by [ADR 0273](0273-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Item Goals use written criteria. Recipients can ask the delivering Agent for missing work after settlement.
+
 [ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
 
 Amended by [ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md): a Work Queue Item Participant may submit a Conductor Request (`topology_request` or `conductor_ask`) linked through the Subnode Journal to the Card-scoped ledger; preserving the item's `pinned_document` (`continue_item`) is the default, while re-running an in-flight item under an updated Topology revision requires an explicit [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md) Migration (`migrate_item`).
