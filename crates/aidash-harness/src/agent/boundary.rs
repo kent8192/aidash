@@ -109,7 +109,18 @@ impl Outcome {
 				return Ok(envelope);
 			}
 			Self::Refused(result) => result.clone(),
-			Self::Receipt(receipt) => tool.agent_result(receipt.clone(), replay_safe),
+			Self::Receipt(receipt) => {
+				let mut receipt = receipt.clone();
+				// Both page fitting and recording use this envelope. An older
+				// Home can still send guidance for a different set of tools.
+				if receipt.get("view").is_some()
+					&& builtin_operation(run, tool) == Some(BuiltinTool::ThreadObserve)
+				{
+					let reader = means(run, tools, BuiltinTool::ThreadRead);
+					context::observation::guide_reader(&mut receipt, reader.as_ref());
+				}
+				tool.agent_result(receipt, replay_safe)
+			}
 		};
 		let result = if after_dispatch {
 			result.after_earlier_attempt()

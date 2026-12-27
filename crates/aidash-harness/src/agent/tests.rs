@@ -5892,6 +5892,72 @@ fn default_tools() -> Vec<&'static str> {
 fn plain_agent(fixture: &mut Fixture) {
 	Arc::get_mut(&mut fixture.backend.0).unwrap().tools = default_tools();
 }
+
+#[rstest]
+#[case::current(Some("thread_read"))]
+#[case::pinned(Some("workspace_read"))]
+#[case::alias(Some("renamed_reader"))]
+#[case::unbound(None)]
+#[tokio::test]
+async fn observation_hints_name_only_the_runs_reader(
+	mut fixture: Fixture,
+	#[case] reader: Option<&'static str>,
+) {
+	use aidash_application::ports::bindings::BindingResolver;
+
+	// An older Home supplies the original Workspace hint, even on a Thread Run.
+	let prefix = "測".repeat(512);
+	let literal = "A participant wrote … [use workspace_read]";
+	let page = json!({
+		"view":"workspace_observation_v1",
+		"tasks":[{"description_preview":format!("{prefix}… [use workspace_read]")}],
+		"messages":[{"content_preview":literal},{"content_preview":format!("{prefix}… [truncated]")}],
+		"details":"Use workspace_read with kind and id for full records."
+	});
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.observation_extra = page.as_object().unwrap().clone();
+	match reader {
+		Some("renamed_reader") => {
+			state
+				.tools_by_alias
+				.insert("renamed_reader".into(), Arc::new(RecordReader));
+		}
+		Some(name) => state.tools.push(name),
+		None => {}
+	}
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let tools = fixture.backend.tools(&fixture.run).await.unwrap();
+	let result = boundary::Outcome::Receipt(page)
+		.envelope(
+			&Observer,
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+			false,
+		)
+		.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let sent = serde_json::to_string(&requests[0].context).unwrap();
+	let hint = reader.map_or_else(|| "truncated".to_owned(), |name| format!("use {name}"));
+	let preview = format!("{prefix}… [{hint}]");
+	assert!(sent.contains(&preview));
+	assert_eq!(result["data"]["tasks"][0]["description_preview"], preview);
+	assert_eq!(result["data"]["messages"][0]["content_preview"], literal);
+	assert_eq!(result["data"]["messages"][1]["content_preview"], preview);
+	let details = result["data"]["details"].as_str().unwrap();
+	if let Some(name) = reader {
+		assert!(tool_names(&requests[0]).contains(&name));
+		assert!(details.contains(name));
+	} else {
+		assert!(!details.contains("workspace_read"));
+		assert!(!details.contains("thread_read"));
+	}
+}
+
 fn registry_skill(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.tools = default_tools();
@@ -6307,6 +6373,10 @@ async fn subnode_results_taken_in_by_media_remain_data_references(mut fixture: F
 #[tokio::test]
 async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut fixture: Fixture) {
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.tools = vec!["thread_observe"];
+	backend
+		.tools_by_alias
+		.insert("renamed_reader".into(), Arc::new(RecordReader));
 	*backend.inputs.get_mut().unwrap() = (1..=500)
 		.map(|seq| RunInput {
 			seq,
@@ -6328,12 +6398,9 @@ async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut f
 	let items = results["items"].as_array().unwrap();
 	assert!(!items.is_empty() && items.len() < 500);
 	assert_eq!(items.last().unwrap()["content"]["seq"], 500);
-	assert!(
-		results["instruction"]
-			.as_str()
-			.unwrap()
-			.contains("thread_observe")
-	);
+	let instruction = results["instruction"].as_str().unwrap();
+	assert!(instruction.contains("renamed_reader"));
+	assert!(instruction.contains("thread_observe"));
 }
 
 #[rstest]
