@@ -137,8 +137,10 @@ impl NativeRepository {
 		let tenant_owned = tenant.to_owned();
 		let subject_owned = subject.to_owned();
 		let row = row.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, tenant, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Re-check authority before taking claim/row locks so lock order
 				// matches DashboardIdentities -> site_signin_claims -> SiteSignins.
 				if let Some(authority) = &authority {
@@ -187,8 +189,10 @@ impl NativeRepository {
 		let tenant_owned = tenant.to_owned();
 		let subject_owned = subject.to_owned();
 		let ids = ids.to_vec();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, tenant, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}

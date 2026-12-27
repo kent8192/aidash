@@ -836,6 +836,7 @@ async fn agent_create(
 	.snapshot(&tenant)
 	.await?;
 	let exclusive = read.bundle.may_allow(&identity.subject, rules::NODE_CREATE);
+	let expected = identity.checked_source(&f.store.pool).await?;
 	let policy = f.config.dashboard_policy();
 	let denial = std::sync::Mutex::new(None);
 	let result = f
@@ -847,7 +848,9 @@ async fn agent_create(
 			)
 			.await?;
 			nodes::lock_tenant(tx, &tenant).await?;
-			let mut snapshot = identity.lock_holder(tx, snapshot, policy.as_ref()).await?;
+			let mut snapshot = identity
+				.lock_holder(expected, tx, snapshot, policy.as_ref())
+				.await?;
 			if !exclusive
 				&& snapshot
 					.bundle
@@ -980,6 +983,7 @@ async fn agent_delete(
 	if !own {
 		return Err(refused());
 	}
+	let expected = identity.checked_source(&f.store.pool).await?;
 	let policy = f.config.dashboard_policy();
 	f.store
 		.pool
@@ -989,7 +993,9 @@ async fn agent_delete(
 			)
 			.await?;
 			let current = lock_change_target(tx, &tenant, name).await?;
-			identity.lock_holder(tx, snapshot, policy.as_ref()).await?;
+			identity
+				.lock_holder(expected, tx, snapshot, policy.as_ref())
+				.await?;
 			if !created_by_own_flow(tx, &tenant, name, run.task_id).await? {
 				return Err(refused());
 			}

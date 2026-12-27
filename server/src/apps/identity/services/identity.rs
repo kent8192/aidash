@@ -1,3 +1,5 @@
+#[path = "origin_checks.rs"]
+mod origin_checks;
 use super::{Authorization, Snapshot};
 use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
@@ -9,6 +11,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
 use aidash_domain::tenancy::TenantName;
 use chrono::{DateTime, Utc};
+pub(crate) use origin_checks::OriginChecks;
 use reinhardt::DiError;
 use reinhardt::DiResult;
 use reinhardt::Injectable;
@@ -254,6 +257,16 @@ impl Authorization {
 }
 
 impl Actor {
+	pub(crate) async fn checked_source(
+		&self,
+		pool: &crate::database::native::Pool,
+	) -> Result<Option<Uuid>> {
+		match self {
+			Self::Subject(identity) => identity.checked_source(pool).await,
+			Self::DeploymentAdministrator => Ok(None),
+		}
+	}
+
 	/// The scope of work the actor does without naming a Thread: a
 	/// Subject's own Tenant, or the Deployment Administrator's rows without a Tenant.
 	pub(crate) fn tenancy(&self) -> Result<TenancyScope> {
@@ -285,6 +298,12 @@ impl SubjectIdentity {
 
 	/// Persist missing-Binding disablement before taking any execution lease.
 	pub(crate) async fn check_binding(&self, pool: &crate::database::native::Pool) -> Result<()> {
+		self.checked_source(pool).await.map(drop)
+	}
+	pub(crate) async fn checked_source(
+		&self,
+		pool: &crate::database::native::Pool,
+	) -> Result<Option<Uuid>> {
 		self.check_binding_with_mode(pool, true).await
 	}
 	/// Maintenance proofs deny a removed Binding without changing live Identity or Run state.
@@ -292,17 +311,37 @@ impl SubjectIdentity {
 		&self,
 		pool: &crate::database::native::Pool,
 	) -> Result<()> {
-		self.check_binding_with_mode(pool, false).await
+		self.check_binding_with_mode(pool, false).await.map(drop)
 	}
 	async fn check_binding_with_mode(
 		&self,
 		pool: &crate::database::native::Pool,
 		persist: bool,
-	) -> Result<()> {
+	) -> Result<Option<Uuid>> {
 		let row = pool
 			.scoped(&self.tenancy()?, async |tx| self.binding(&mut **tx).await)
 			.await?;
-		if let Some(id) = self.removed_binding(pool, row).await? {
+		if let (Some(session), Some(authority)) = (
+			&self.http_session,
+			pool.dashboard_policy().and_then(|policy| policy.authority),
+		) {
+			crate::dashboard_auth::check_session_online(
+				authority,
+				session.identity_id,
+				session.provider_session.ok_or(Error::Unauthorized)?,
+				session.recheck,
+			)
+			.await?;
+		}
+		if let (None, Some((id, _)), Some(authority)) = (
+			&self.http_session,
+			&row,
+			pool.dashboard_policy().and_then(|p| p.authority),
+		) {
+			check_origin_online(authority, *id).await?;
+		}
+		let source = row.as_ref().map(|r| r.0);
+		if let Some(id) = self.removed_binding(pool, row)? {
 			if persist {
 				Self::retire_binding(pool, id).await?;
 			}
@@ -310,7 +349,7 @@ impl SubjectIdentity {
 				aidash_domain::ForbiddenReason::AuthorityChanged,
 			));
 		}
-		Ok(())
+		Ok(source)
 	}
 
 	/// A Queue reader already holds a Tenant transaction. Retiring a missing
@@ -320,7 +359,7 @@ impl SubjectIdentity {
 		tx: &mut crate::database::native::Transaction,
 	) -> Result<Option<Uuid>> {
 		let row = self.binding(&mut **tx).await?;
-		self.removed_binding(tx.pool(), row).await
+		self.removed_binding(tx.pool(), row)
 	}
 
 	async fn binding(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<(Uuid, String)>> {
@@ -359,7 +398,7 @@ impl SubjectIdentity {
 			.await
 	}
 
-	async fn removed_binding(
+	fn removed_binding(
 		&self,
 		pool: &crate::database::native::Pool,
 		row: Option<(Uuid, String)>,
@@ -367,18 +406,13 @@ impl SubjectIdentity {
 		let Some((id, issuer)) = row else {
 			return Ok(None);
 		};
-		if let Some(authority) = pool.dashboard_policy().and_then(|policy| policy.authority) {
-			if let Some(session) = &self.http_session {
-				authority
-					.check_interactive(
-						id,
-						session.provider_session.ok_or(Error::Unauthorized)?,
-						session.recheck,
-					)
-					.await?;
-			} else {
-				authority.validate_origin(id).await?;
-			}
+		if pool
+			.dashboard_policy()
+			.is_some_and(|p| p.authority.is_some())
+			&& let Some(session) = &self.http_session
+			&& session.identity_id != id
+		{
+			return Err(Error::Unauthorized);
 		}
 		Ok((!admits_identity(pool.dashboard_policy().as_ref(), &issuer)).then_some(id))
 	}
@@ -404,13 +438,25 @@ impl SubjectIdentity {
 	}
 	pub(crate) async fn lock_native(
 		&self,
+		expected: Option<Uuid>,
 		tx: &mut dyn TransactionExecutor,
 		exclusive: bool,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<Snapshot> {
 		super::policy::identifier(&self.tenant)?;
 		let snapshot = AuthorizationBundle::lock_snapshot(tx, &self.tenant, exclusive).await?;
-		self.lock_holder(tx, snapshot, policy).await
+		self.lock_holder(expected, tx, snapshot, policy).await
+	}
+
+	/// Check the home Mapping before acquiring any locks on the copy.
+	pub(crate) async fn check_home_binding(
+		&self,
+		directory: &crate::store::Store,
+		home: &str,
+	) -> Result<Option<std::sync::Arc<OriginChecks>>> {
+		let pool = directory.cells.pool(&directory.pool, home).await?;
+		self.check_binding(&pool).await?;
+		OriginChecks::credentials(&pool, &self.tenancy()?).await
 	}
 
 	/// A moved Node owns its non-user credentials. Keep Tenant-wide
@@ -418,6 +464,7 @@ impl SubjectIdentity {
 	/// through the Node commit. Never trust an unrelated local user record.
 	pub(crate) async fn lock_on_copy(
 		&self,
+		origins: Option<std::sync::Arc<OriginChecks>>,
 		directory: &crate::store::Store,
 		tx: &mut dyn TransactionExecutor,
 		node: &str,
@@ -436,17 +483,20 @@ impl SubjectIdentity {
 		}
 		let local_bearer = !owners.is_empty();
 		if read && local_bearer {
-			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
+			return Ok((
+				self.lock_holder(None, tx, local, policy.as_ref()).await?,
+				None,
+			));
 		}
 		let pool = directory.cells.pool(&directory.pool, home).await?;
-		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
+		authority.origins = origins;
 		let snapshot = if local_bearer {
 			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {
 				Ok(current) if current.revision != local.revision => {
 					Err(Error::Unavailable("Node policy is catching up".into()))
 				}
-				Ok(current) => self.lock_holder(tx, current, policy.as_ref()).await,
+				Ok(current) => self.lock_holder(None, tx, current, policy.as_ref()).await,
 				Err(error) => Err(error),
 			}
 		} else {
@@ -461,12 +511,12 @@ impl SubjectIdentity {
 	/// Locks this subject's credential and session under an already-held policy.
 	pub(crate) async fn lock_holder(
 		&self,
+		expected: Option<Uuid>,
 		tx: &mut dyn TransactionExecutor,
 		snapshot: Snapshot,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<Snapshot> {
-		self.validate_common(tx, policy).await?;
-		AuthorizationCredential::lock_valid(
+		let mapped = AuthorizationCredential::lock_valid(
 			tx,
 			self.credential_id,
 			&self.tenant,
@@ -474,12 +524,20 @@ impl SubjectIdentity {
 			policy,
 		)
 		.await?;
+		if policy.is_some_and(|p| p.authority.is_some())
+			&& (mapped.map(|m| m.0) != expected
+				|| self.http_session.as_ref().is_some_and(|s| {
+					Some(s.identity_id) != expected || s.provider_session.is_none()
+				})) {
+			return Err(Error::Unauthorized);
+		}
 		require_live_subject(tx, &snapshot, &self.subject).await?;
 		if let Some(session) = &self.http_session {
 			DashboardSession::require_current(
 				tx,
 				session.id,
 				session.identity_id,
+				session.provider_session,
 				session.idle_seconds,
 				session.access_expires_at,
 			)
@@ -533,8 +591,17 @@ impl SubjectIdentity {
 		tx: &mut crate::database::native::Transaction,
 		snapshot: &Snapshot,
 	) -> Result<()> {
-		let common_policy = tx.pool().dashboard_policy();
-		self.validate_common(tx, common_policy.as_ref()).await?;
+		if tx
+			.pool()
+			.dashboard_policy()
+			.is_some_and(|p| p.authority.is_some())
+			&& let Some((id, _)) = self.binding(&mut **tx).await?
+		{
+			tx.origins
+				.as_ref()
+				.ok_or(Error::Unauthorized)?
+				.require_source(id)?;
+		}
 		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
 		self.session_current(tx, true).await
 	}
@@ -545,58 +612,39 @@ impl SubjectIdentity {
 		tx: &mut crate::database::native::Transaction,
 	) -> Result<()> {
 		let common_policy = tx.pool().dashboard_policy();
-		self.validate_common(tx, common_policy.as_ref()).await?;
-		AuthorizationCredential::lock_valid(
+		let mapped = AuthorizationCredential::lock_valid(
 			&mut **tx,
 			self.credential_id,
 			&self.tenant,
 			&self.subject,
 			common_policy.as_ref(),
 		)
-		.await
-	}
-
-	/// Original source authority is checked independently of a departed browser
-	/// session for durable Run/Subject Credentials. No positive result survives
-	/// this operation boundary.
-	async fn validate_common<E: TransactionExecutor + ?Sized>(
-		&self,
-		tx: &mut E,
-		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
-	) -> Result<()> {
-		let Some(authority) = policy.and_then(|policy| policy.authority.as_ref()) else {
-			return Ok(());
-		};
-		if let Some(session) = &self.http_session {
-			let remote = session.provider_session.ok_or(Error::Unauthorized)?;
-			return authority
-				.check_interactive(session.identity_id, remote, session.recheck)
-				.await
-				.map_err(Into::into);
-		}
-		// User-issued credentials also follow the Mapping they were issued through.
-		let query = Query::select()
-			.column(Alias::new("identity_id"))
-			.from(Alias::new("dashboard_mappings"))
-			.and_where(
-				Condition::any()
-					.add(Expr::col("credential_id").eq(Expr::value(self.credential_id)))
-					.add(
-						Expr::col("id").in_subquery(
-							Query::select()
-								.column(Alias::new("mapping_id"))
-								.from(Alias::new("authorization_credentials"))
-								.and_where(Expr::col("id").eq(Expr::value(self.credential_id)))
-								.to_owned(),
-						),
-					),
-			)
-			.to_string(PostgresQueryBuilder);
-		let identity: Option<Uuid> = crate::database::native::query_scalar(&query)
-			.scalar_optional(tx)
-			.await?;
-		if let Some(identity) = identity {
-			authority.validate_origin(identity).await?;
+		.await?;
+		if common_policy.is_some_and(|p| p.authority.is_some()) {
+			if let Some(session) = &self.http_session {
+				if session.provider_session.is_none()
+					|| mapped.map(|m| m.0) != Some(session.identity_id)
+				{
+					return Err(Error::Unauthorized);
+				}
+			} else if tx.origins.is_none() {
+				if mapped.map(|m| m.0) != tx.checked_actor {
+					return Err(Error::Unauthorized);
+				}
+			} else if let Some((id, mapping, revision)) = mapped {
+				tx.origins
+					.as_ref()
+					.ok_or(Error::IdentityStatusUnavailable)?
+					.require_mapping(id, mapping, revision)?;
+			} else if tx
+				.origins
+				.as_ref()
+				.is_some_and(|checks| checks.was_mapped(self.credential_id))
+			{
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
+			}
 		}
 		Ok(())
 	}
@@ -615,27 +663,44 @@ impl SubjectIdentity {
 	}
 }
 
+pub(crate) async fn check_origin_online(
+	authority: std::sync::Arc<dyn aidash_application::ports::accounts::Authority>,
+	identity_id: Uuid,
+) -> Result<()> {
+	crate::database::provider_io::require_no_transaction("dashboard origin");
+	crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			outside
+				.exclusive(async || authority.validate_origin(identity_id).await)
+				.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Unavailable(error.to_string()))??;
+	Ok(())
+}
+
 impl HttpSession {
-	pub(crate) async fn current(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
-		if let Some(authority) = &self.common_authority {
-			authority
-				.check_interactive(
-					self.identity_id,
-					self.provider_session.ok_or(Error::Unauthorized)?,
-					self.recheck,
-				)
-				.await?;
-		}
-		self.current_local(tx, lock).await
+	pub(crate) async fn prepare_renewal(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		authority: &dyn aidash_application::ports::accounts::Authority,
+	) -> Result<aidash_domain::accounts::DurableOrigin> {
+		crate::dashboard_auth::check_browser_session(
+			outside,
+			authority,
+			self.identity_id,
+			self.provider_session.ok_or(Error::Unauthorized)?,
+			aidash_application::ports::accounts::Recheck::Online,
+		)
+		.await?;
+		Ok(outside
+			.exclusive(async || authority.origin_binding(self.identity_id).await)
+			.await?)
 	}
 
-	/// The request already checked its upstream session before opening
-	/// the administrator transaction. Serialize only with local changes.
-	pub(crate) async fn current_local(
-		&self,
-		tx: &mut dyn TransactionExecutor,
-		lock: bool,
-	) -> Result<()> {
+	/// Serialize with local logout and expiry after the upstream check.
+	pub(crate) async fn current(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
 		let mut query = Query::select();
 		query
 			.column(Alias::new("id"))
@@ -648,6 +713,9 @@ impl HttpSession {
 				"last_activity_at > clock_timestamp() - ?::bigint * interval '1 second'",
 				[Expr::value(self.idle_seconds)],
 			));
+		if let Some(sid) = self.provider_session {
+			query.and_where(Expr::col("provider_sid").eq(Expr::value(sid.to_string())));
+		}
 		if let Some(expires) = self.access_expires_at {
 			query.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}

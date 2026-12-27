@@ -42,7 +42,7 @@ impl<'a> Recipient<'a> {
 			));
 		}
 
-		// Take the loan before any online checks. A cancelled future must
+		// The owner already checked upstream. A cancelled local recheck must
 		// restore the executor and prevent the owner from committing a prefix.
 		let snapshot = Authorization::load(tx, &identity.tenant).await?;
 		let (mut reader, retire, same_credential) = match self {

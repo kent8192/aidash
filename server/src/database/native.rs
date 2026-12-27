@@ -581,6 +581,8 @@ impl Pool {
 /// Only the original owner may terminate a local transaction. Authority
 /// adapters temporarily move the same executor out and return it unchanged.
 pub struct Transaction {
+	pub(crate) origins: Option<Arc<crate::authorization::identity::OriginChecks>>,
+	pub(crate) checked_actor: Option<uuid::Uuid>,
 	executor: Option<Box<poison::Remembering>>,
 	pool: Pool,
 	scope: Option<Box<TenancyScope>>,
@@ -603,6 +605,8 @@ impl std::ops::DerefMut for Transaction {
 impl Transaction {
 	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
 		Self {
+			origins: None,
+			checked_actor: None,
 			executor: Some(executor),
 			pool,
 			scope: scope.map(Box::new),
@@ -637,6 +641,8 @@ impl Transaction {
 		let executor = self.executor.take().expect("active transaction");
 		self.outstanding = Some(token.clone());
 		Self {
+			origins: self.origins.clone(),
+			checked_actor: self.checked_actor,
 			executor: Some(executor),
 			pool: self.pool.clone(),
 			scope: self.scope.clone(),

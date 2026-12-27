@@ -100,6 +100,7 @@ impl Channels {
 			work(runtime.clone(), &mut lease, guard).await
 		};
 		if let Some(home) = &location.placement.home {
+			let origins = identity.check_home_binding(directory, home).await?;
 			let scope = identity.tenancy()?;
 			Access::scoped_with_opened_tx(
 				outside,
@@ -115,6 +116,7 @@ impl Channels {
 					}
 					let locked = identity
 						.lock_on_copy(
+							origins,
 							directory,
 							&mut *tx,
 							&location.node,

@@ -300,13 +300,33 @@ pub(crate) async fn check_browser_session(
 	remote_session: Uuid,
 	recheck: aidash_application::ports::accounts::Recheck,
 ) -> Result<()> {
-	outside
-		.exclusive(async || {
-			authority
-				.check_interactive(identity, remote_session, recheck)
-				.await
-		})
+	authority
+		.check_interactive(outside, identity, remote_session, recheck)
 		.await?;
+	Ok(())
+}
+
+pub(crate) async fn check_session_online(
+	authority: std::sync::Arc<dyn aidash_application::ports::accounts::Authority>,
+	identity: Uuid,
+	remote_session: Uuid,
+	recheck: aidash_application::ports::accounts::Recheck,
+) -> Result<()> {
+	crate::database::provider_io::require_no_transaction("browser session check");
+	crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			check_browser_session(
+				outside,
+				authority.as_ref(),
+				identity,
+				remote_session,
+				recheck,
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Unavailable(error.to_string()))??;
 	Ok(())
 }
 
@@ -332,21 +352,7 @@ async fn validate_session_identity_with_recheck(
 			.and_then(|sid| Uuid::parse_str(sid).ok())
 			.ok_or(Error::Unauthorized)?;
 		let identity = session.identity_id();
-		crate::database::provider_io::require_no_transaction("browser session check");
-		crate::database::provider_io::try_isolated_root(move |outside| {
-			Box::pin(async move {
-				check_browser_session(
-					outside,
-					authority.as_ref(),
-					identity,
-					remote_session,
-					recheck,
-				)
-				.await
-			})
-		})
-		.await
-		.map_err(|error| Error::Unavailable(error.to_string()))??;
+		check_session_online(authority, identity, remote_session, recheck).await?;
 		account_recheck = recheck;
 	}
 	crate::bootstrap::dashboard_authority(f)
@@ -1582,7 +1588,7 @@ impl BrowserOrigin {
 				} else {
 					identity::validate_dashboard_status(Some(status))?;
 				}
-				session.current_local(tx, lock).await
+				session.current(tx, lock).await
 			}
 			OriginCredential::HostToken(hash) => {
 				if status.2.is_some() {

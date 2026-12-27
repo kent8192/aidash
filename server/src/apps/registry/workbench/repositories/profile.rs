@@ -64,12 +64,12 @@ impl ProfileRepository for Repository<'_> {
 		let actor = self.actor.clone();
 		let configured = self.runtime.store.provider_credentials.is_some();
 		let node = self.runtime.config.deployment.to_string();
-		let actions = self.tenant_actions();
 		Box::pin(async move {
-			actions.check_binding(pool).await?;
 			let tenancy = actor.tenancy()?;
+			let checked = actor.checked_source(pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
+					tx.checked_actor = checked;
 					let mut scope = Scope {
 						configured,
 						node,
@@ -98,12 +98,13 @@ impl ProfileRepository for Repository<'_> {
 	async fn administered(&self, tenant: &str, after: Option<&str>) -> Result<Vec<TestProfile>> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		let expected = actions.check_binding(pool).await?;
 		let result = pool
 			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				actions
 					.require(
 						&mut *tx,
+						expected,
 						pool.dashboard_policy().as_ref(),
 						tenant,
 						aidash_domain::identity::tenant_administration::TEST_PROFILE_UPDATE,
@@ -119,7 +120,7 @@ impl ProfileRepository for Repository<'_> {
 	async fn authorize_update(&self, tenant: &str, id: &str) -> Result<()> {
 		let pool = self.runtime.store.pool.clone();
 		let actions = self.tenant_actions();
-		actions.check_binding(&pool).await?;
+		let expected = actions.check_binding(&pool).await?;
 		let scope = TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let id = id.to_owned();
@@ -133,6 +134,7 @@ impl ProfileRepository for Repository<'_> {
 						let result = actions_for_task
 							.require(
 								&mut *tx,
+								expected,
 								pool_for_task.dashboard_policy().as_ref(),
 								&tenant,
 								aidash_domain::identity::tenant_administration::TEST_PROFILE_UPDATE,
@@ -157,7 +159,7 @@ impl ProfileRepository for Repository<'_> {
 	async fn tenant_secret_hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		let expected = actions.check_binding(pool).await?;
 		// A Subject names a Tenant Secret only with `secret.use`, which is
 		// separate from the `secret.manage` that chose its hosts (ADR 0051).
 		let result = pool
@@ -165,6 +167,7 @@ impl ProfileRepository for Repository<'_> {
 				actions
 					.require(
 						&mut *tx,
+						expected,
 						pool.dashboard_policy().as_ref(),
 						tenant,
 						aidash_domain::identity::tenant_administration::SECRET_USE,
@@ -193,12 +196,13 @@ impl ProfileRepository for Repository<'_> {
 	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile> {
 		let pool = &self.runtime.store.pool;
 		let actions = self.tenant_actions();
-		actions.check_binding(pool).await?;
+		let expected = actions.check_binding(pool).await?;
 		let result = pool
 			.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
 				actions
 					.require(
 						&mut *tx,
+						expected,
 						pool.dashboard_policy().as_ref(),
 						tenant,
 						aidash_domain::identity::tenant_administration::TEST_PROFILE_UPDATE,

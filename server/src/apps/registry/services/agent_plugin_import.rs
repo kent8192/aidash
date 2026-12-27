@@ -34,9 +34,10 @@ pub async fn import(
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
+			let owner = library_owner(outside, runtime, &identity.tenant, &request.url).await;
 			Access::scoped(outside, &runtime.store, &identity, async |access| {
 				require_agent_create(access).await?;
-				require_library(runtime, access, &request.url).await
+				require_library(runtime, access, owner, &request.url).await
 			})
 			.await?;
 			match source.import(request).await? {
@@ -52,9 +53,10 @@ pub async fn import(
 					plugin,
 					files,
 				} => {
+					let owner = library_owner(outside, runtime, &identity.tenant, &source).await;
 					let selected =
 						Access::scoped(outside, &runtime.store, &identity, async |access| {
-							require_library(runtime, access, &source).await?;
+							require_library(runtime, access, owner, &source).await?;
 							let selected = store(
 								access,
 								&runtime.registry.validation(),
@@ -120,9 +122,39 @@ async fn store(
 	Ok(ImportedAgentPlugin { reference, denied })
 }
 
+// Recompute on both sides of the fetch. A failed owner check can only
+// fall back to an explicit Tenant policy.
+async fn library_owner(
+	outside: &mut aidash_application::OutsideTx,
+	runtime: &Federation,
+	tenant: &str,
+	source: &str,
+) -> Option<uuid::Uuid> {
+	if !source.starts_with("marketplace://") {
+		return None;
+	}
+	let connection = runtime.config.marketplace.connection(tenant)?;
+	if connection.owner_tenant_id.as_deref() == Some(tenant) {
+		return None;
+	}
+	let authority = runtime.config.common_auth.as_ref()?;
+	let identity = connection.personal_identity_id?;
+	let bound = outside
+		.exclusive(async || authority.origin_binding(identity).await)
+		.await
+		.ok()?;
+	(bound.identity_id == identity && bound.account_id == Some(connection.owner_account_id))
+		.then_some(identity)
+}
+
 /// A personal Library may enter its owner's Personal Tenant by default. Other
 /// Tenants need their own explicit policy; configuration alone grants no right.
-async fn require_library(runtime: &Federation, access: &mut Access, source: &str) -> Result<()> {
+async fn require_library(
+	runtime: &Federation,
+	access: &mut Access,
+	owner: Option<uuid::Uuid>,
+	source: &str,
+) -> Result<()> {
 	if !source.starts_with("marketplace://") {
 		return Ok(());
 	}
@@ -136,31 +168,31 @@ async fn require_library(runtime: &Federation, access: &mut Access, source: &str
 	if connection.owner_tenant_id.as_deref() == Some(&access.identity.tenant) {
 		return Ok(());
 	}
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	if let Some(identity) = connection.personal_identity_id {
-		let (sql, values) = Query::select()
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
+	if let Some(identity) = owner {
+		let keys = vec![LockKey::Uuid(identity)];
+		let resource = LockResource::PersonalTenants;
+		let behavior = lock_order::late_in(&mut **access.tx, resource, &keys).await?;
+		// orm-query-exception: serialize the owner check with changes to the personal tenant.
+		let query = Query::select()
 			.column(Alias::new("identity_id"))
 			.from(Alias::new("personal_tenants"))
 			.and_where(Expr::col("identity_id").eq(Expr::value(identity)))
 			.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
-			.limit(1)
-			.build(PostgresQueryBuilder);
-		if access
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_some()
-			&& let Some(authority) = runtime.config.common_auth.as_ref()
-			&& authority
-				.origin_binding(identity)
-				.await
-				.is_ok_and(|binding| {
-					binding.identity_id == identity
-						&& binding.account_id == Some(connection.owner_account_id)
-				}) {
+			.to_owned();
+		if lock_order::query_optional(
+			&mut **access.tx,
+			resource,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+			None,
+		)
+		.await?
+		.is_some()
+		{
 			return Ok(());
 		}
 	}

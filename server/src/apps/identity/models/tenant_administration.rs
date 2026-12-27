@@ -443,7 +443,7 @@ impl TenantAdministrator {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		self.identity
-			.lock_native(tx, exclusive, Some(&self.policy))
+			.lock_native(Some(self.identity_id), tx, exclusive, Some(&self.policy))
 			.await
 	}
 
@@ -462,7 +462,7 @@ impl TenantAdministrator {
 		)
 		.await?;
 		self.identity
-			.lock_holder(tx, snapshot, Some(&self.policy))
+			.lock_holder(Some(self.identity_id), tx, snapshot, Some(&self.policy))
 			.await
 	}
 
@@ -486,7 +486,7 @@ impl TenantAdministrator {
 		snapshot: Snapshot,
 	) -> Result<Snapshot> {
 		self.identity
-			.lock_holder(tx, snapshot, Some(&self.policy))
+			.lock_holder(Some(self.identity_id), tx, snapshot, Some(&self.policy))
 			.await
 	}
 

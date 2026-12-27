@@ -99,6 +99,14 @@ impl TenantAdministrations {
 				crate::database::cells::Data::TenantAndNode(&node),
 			)
 			.await?;
+		let origins = if let Some(home) = &placement.home {
+			administrator
+				.identity
+				.check_home_binding(store, home)
+				.await?
+		} else {
+			None
+		};
 		// Keep a separate credential lease only if this subject requires one.
 		let scope = administrator.scope()?;
 		let mut policy = None;
@@ -122,7 +130,7 @@ impl TenantAdministrations {
 				let snapshot = if let Some(home) = &placement.home {
 					let (snapshot, guard) = administrator
 						.identity
-						.lock_on_copy(store, tx, &node, home, update.is_none())
+						.lock_on_copy(origins, store, tx, &node, home, update.is_none())
 						.await?;
 					policy = guard;
 					snapshot

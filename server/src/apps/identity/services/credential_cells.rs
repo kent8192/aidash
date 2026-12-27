@@ -532,14 +532,14 @@ impl<'a> Routes<'a> {
 		if matches!(beside, Beside::Directory) {
 			wanted.insert("default");
 		}
+		let expected = identity.checked_source(&store.pool).await?;
 		if self.layout.nodes.is_empty() {
-			// This can ask the identity provider, so nothing is open yet.
-			identity.check_binding(&store.pool).await?;
 			let (mut tx, cells) = self
 				.plan(&store.pool, wanted, |store| &store.pool)
 				.await?
 				.open_with_home(&identity.tenancy()?)
 				.await?;
+			tx.checked_actor = expected;
 			let snapshot = match identity.lock_with_mode(&mut tx, false).await {
 				Ok(snapshot) => snapshot,
 				Err(error) => return Err(tx.abandon(error).await),
@@ -586,7 +586,7 @@ impl<'a> Routes<'a> {
 				owner.lock_serving(&mut *holder, tenant, node).await?;
 			}
 			let snapshot = identity
-				.lock_holder(holder, snapshot, accounts.as_ref())
+				.lock_holder(expected, holder, snapshot, accounts.as_ref())
 				.await?;
 			Ok::<_, Error>((snapshot, away))
 		}

@@ -681,7 +681,7 @@ pub(crate) enum Proof {
 	/// Lock the policy, the credential and the session as it opens.
 	Now { exclusive: bool },
 	/// Leave every lock to [`Access::refresh_execution`], which follows at once.
-	AtRefresh,
+	AtRefresh(Uuid),
 }
 
 impl Access {
@@ -1049,8 +1049,8 @@ impl Access {
 		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
 	) -> Result<T> {
 		lease.tx.ensure_usable()?;
-		identity.check_binding(&store.pool).await?;
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match identity.lock_with_mode(&mut tx, exclusive).await {
 			Ok(snapshot) => snapshot,
@@ -1086,6 +1086,7 @@ impl Access {
 			subject: subject.into(),
 		};
 		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
 			Ok(snapshot) => snapshot,
@@ -1357,7 +1358,10 @@ impl Access {
 	/// The same policy, credential and session locks still delimit the proof.
 	pub(crate) async fn begin_proof(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		identity.check_binding_read_only(&store.pool).await?;
-		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
+		let scope = identity.tenancy()?;
+		let checks = super::identity::OriginChecks::prepare(&store.pool, &scope).await?;
+		let mut tx = store.pool.begin(&scope).await?;
+		tx.origins = checks;
 		let snapshot = match identity.lock_with_mode(&mut tx, false).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1379,6 +1383,7 @@ impl Access {
 	/// [`Self::refresh_execution`] takes the locks and loads the policy.
 	pub(in crate::apps::identity) async fn begin_unproven(
 		store: &Store,
+		run: Uuid,
 		identity: &SubjectIdentity,
 	) -> Result<Self> {
 		Self::begin_on(
@@ -1386,7 +1391,7 @@ impl Access {
 			store.deployment.as_str(),
 			Some(Self::wire_for(store, false)),
 			identity,
-			Proof::AtRefresh,
+			Proof::AtRefresh(run),
 		)
 		.await
 	}
@@ -1479,7 +1484,10 @@ impl Access {
 			tenant: tenant.into(),
 			subject: subject.into(),
 		};
-		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
+		let scope = identity.tenancy()?;
+		let checks = super::identity::OriginChecks::prepare(&store.pool, &scope).await?;
+		let mut tx = store.pool.begin(&scope).await?;
+		tx.origins = checks;
 		let snapshot = match Authorization::load_with_mode(&mut tx, tenant, exclusive).await {
 			Ok(snapshot) => snapshot,
 			Err(error) => return Err(tx.abandon(error).await),
@@ -1508,17 +1516,27 @@ impl Access {
 		proof: Proof,
 	) -> BoxFuture<'a, Result<Self>> {
 		Box::pin(async move {
-			if matches!(proof, Proof::Now { .. }) {
-				identity.check_binding(pool).await?;
-			}
-			let mut tx = pool.begin(&identity.tenancy()?).await?;
+			let scope = identity.tenancy()?;
+			let checks = match proof {
+				Proof::Now { .. } => {
+					identity.check_binding(pool).await?;
+					super::identity::OriginChecks::prepare(pool, &scope).await?
+				}
+				Proof::AtRefresh(run) => {
+					identity.check_binding_read_only(pool).await?;
+					super::identity::OriginChecks::for_worker(pool, &scope, &identity.subject, run)
+						.await?
+				}
+			};
+			let mut tx = pool.begin(&scope).await?;
+			tx.origins = checks;
 			let snapshot = match proof {
 				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
 				{
 					Ok(snapshot) => snapshot,
 					Err(error) => return Err(tx.abandon(error).await),
 				},
-				Proof::AtRefresh => PolicySnapshot {
+				Proof::AtRefresh(_) => PolicySnapshot {
 					revision: 0,
 					bundle: PolicyBundle {
 						evaluation_chain: None,
@@ -1820,6 +1838,7 @@ impl Access {
 	) -> Result<Self> {
 		lease.tx.ensure_usable()?;
 		// The lease retains its distribution lock until this authority is done with it.
+		tx.origins = lease.tx.origins.clone();
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))
 	}
@@ -1902,12 +1921,9 @@ impl Access {
 				.require_live_node(&self.identity.tenant, node.as_str())
 				.await?;
 		}
-		let policy = self.pool.dashboard_policy();
 		crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-			&mut **self.tx,
+			&mut self.tx,
 			run_id,
-			policy.as_ref(),
-			aidash_application::ports::accounts::Recheck::WithinT,
 		)
 		.await?;
 		self.tx.admissions.clear();
@@ -1985,12 +2001,9 @@ impl Access {
 	/// sign-in it was started from since the last one.
 	pub(crate) async fn resume_posture(&mut self, posture: &Posture) -> Result<()> {
 		if let Some(run) = posture.read_run {
-			let policy = self.pool.dashboard_policy();
 			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-				&mut **self.tx,
+				&mut self.tx,
 				run,
-				policy.as_ref(),
-				aidash_application::ports::accounts::Recheck::WithinT,
 			)
 			.await?;
 		}

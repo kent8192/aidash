@@ -109,6 +109,21 @@ impl Client {
 			Error::Internal("Authentication Server returned a malformed product session id".into())
 		})
 	}
+	/// Withdraw only the product session created by a refused exchange.
+	pub async fn revoke_product_session(&self, session: Uuid) -> Result<()> {
+		let response = SessionRevocationClient::new(self.channel.clone())
+			.revoke_product_session(super::proto::RevokeProductSessionRequest {
+				product_session_id: session.to_string(),
+				product_client_id: self.product_client_id.clone(),
+			})
+			.await
+			.map_err(rpc_error)?
+			.into_inner();
+		if !response.completed {
+			return Err(Error::IdentityStatusUnavailable);
+		}
+		Ok(())
+	}
 	/// Enables a source again. `restoration` names this call, so that
 	/// [`Self::withdraw_restoration`] can undo or prevent exactly it.
 	pub async fn restore_identity(

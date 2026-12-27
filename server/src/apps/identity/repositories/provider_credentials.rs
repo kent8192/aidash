@@ -135,8 +135,10 @@ impl NativeRepository {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let tenant = tenant.to_owned();
 		let value = value.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Check authority before taking claim/row locks so lock order
 				// matches DashboardIdentities -> provider_credential_claims -> ProviderCredentials.
 				if let Some(authority) = &authority {
@@ -183,8 +185,10 @@ impl NativeRepository {
 		let value = value.clone();
 		let event = lifecycle.event.to_owned();
 		let actor = lifecycle.actor.to_owned();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}
@@ -244,8 +248,10 @@ impl NativeRepository {
 		let tenant = tenant.to_owned();
 		let value = value.clone();
 		let actor = actor.to_owned();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
 				}

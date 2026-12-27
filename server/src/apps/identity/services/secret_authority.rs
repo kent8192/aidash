@@ -55,6 +55,18 @@ pub(crate) struct Authority {
 	check: Check,
 }
 impl Authority {
+	pub(crate) async fn preflight(authority: Option<&Self>) -> Result<Option<uuid::Uuid>> {
+		match authority {
+			Some(authority) => {
+				authority
+					.identity
+					.checked_source(&authority.store.pool)
+					.await
+			}
+			None => Ok(None),
+		}
+	}
+
 	pub(crate) fn new(
 		store: &crate::store::Store,
 		identity: &SubjectIdentity,

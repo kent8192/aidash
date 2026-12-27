@@ -160,7 +160,7 @@ pub(in crate::apps::identity) async fn reopen_slot(
 	if !slot.is_active() {
 		let mut fresh = match run {
 			// The refresh below takes every lock and rechecks the sign-in, once.
-			Some(_) => Access::begin_unproven(store, slot.identity()).await?,
+			Some(run) => Access::begin_unproven(store, run.id, slot.identity()).await?,
 			None => Access::begin(store, slot.identity()).await?,
 		};
 		slot.snapshot_meta().restore_node(&mut fresh);
@@ -7123,8 +7123,13 @@ impl WorkerAuthority {
 		if !home.local() {
 			// The Home checks its Grant, but only the receiver can verify the
 			// Pod that supplied these files after the Runner wait.
-			pods::recheck_attachment_space(store, outer.active_mut()?, &run.metadata(), &staged.pod)
-				.await?;
+			pods::recheck_attachment_space(
+				store,
+				outer.active_mut()?,
+				&run.metadata(),
+				&staged.pod,
+			)
+			.await?;
 			let tenant = outer.identity().tenant.clone();
 			drop(outer);
 			return home
@@ -7240,11 +7245,18 @@ impl StagedAttachments {
 				crate::apps::workspaces::models::ChannelAttachment::stage_completion(
 					&mut **access.tx,
 					crate::apps::workspaces::models::channel_attachments::CompletionAttachment {
-						id: attachment.id, thread: run.thread_id, sender: &sender, message,
-						filename: &attachment.filename, media_type: &attachment.media_type,
-						digest, size: attachment.size, object,
-					}
-				).await?;
+						id: attachment.id,
+						thread: run.thread_id,
+						sender: &sender,
+						message,
+						filename: &attachment.filename,
+						media_type: &attachment.media_type,
+						digest,
+						size: attachment.size,
+						object,
+					},
+				)
+				.await?;
 				lineage::outputs::record_attached_in(
 					&mut **access.tx,
 					&tenant,

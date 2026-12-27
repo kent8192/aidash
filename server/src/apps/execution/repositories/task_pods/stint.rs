@@ -767,7 +767,17 @@ async fn attempt(
 	rebased: Option<&Rebased>,
 ) -> Result<Step> {
 	let scope = TenancyScope::tenant(tenant)?;
+	let checks = match claim {
+		Some(claim) => {
+			claim
+				.authority
+				.preflight(&store.control_pool, &scope)
+				.await?
+		}
+		None => None,
+	};
 	let mut tx = store.control_pool.begin(&scope).await?;
+	tx.origins = checks;
 	let held = match claim {
 		Some(claim) => Some(claim.authority.hold(&mut tx).await?),
 		None => None,
@@ -1222,10 +1232,18 @@ pub(crate) async fn mounted(
 	claim: Option<&Claim>,
 ) -> Result<()> {
 	let fence = placement.fence;
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
+	let scope = TenancyScope::tenant(tenant)?;
+	let checks = match claim {
+		Some(claim) => {
+			claim
+				.authority
+				.preflight(&store.control_pool, &scope)
+				.await?
+		}
+		None => None,
+	};
+	let mut tx = store.control_pool.begin(&scope).await?;
+	tx.origins = checks;
 	if let Some(claim) = claim {
 		let held = claim.authority.hold(&mut tx).await?;
 		same_space(&held, placement.scratch_space_id)?;

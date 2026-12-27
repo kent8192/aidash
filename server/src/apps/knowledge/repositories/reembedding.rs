@@ -93,9 +93,12 @@ struct PreparedSwitch {
 impl PreparedSwitch {
 	async fn activate(self, store: &Store) -> Result<()> {
 		let scope = TenancyScope::tenant(&self.claim.tenant)?;
+		let checks =
+			crate::authorization::identity::OriginChecks::credentials(&store.pool, &scope).await?;
 		store
 			.pool
 			.scoped(&scope, async |tx| {
+				tx.origins = checks;
 				Box::pin(activate(store, tx, &self.claim, self.generations)).await
 			})
 			.await

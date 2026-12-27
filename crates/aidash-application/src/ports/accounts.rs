@@ -32,14 +32,17 @@ pub trait Authority: Send + Sync {
 	}
 	async fn check_interactive(
 		&self,
+		outside: &mut crate::OutsideTx,
 		source: Uuid,
 		session: Uuid,
 		recheck: Recheck,
 	) -> crate::Result<()> {
-		match recheck {
-			Recheck::Online => self.validate_interactive(source, session).await,
-			Recheck::WithinT => self.validate_interactive_within_t(source, session).await,
-		}
+		outside
+			.exclusive(async || match recheck {
+				Recheck::Online => self.validate_interactive(source, session).await,
+				Recheck::WithinT => self.validate_interactive_within_t(source, session).await,
+			})
+			.await
 	}
 	async fn validate_origin(&self, source_identity: Uuid) -> crate::Result<()>;
 	/// Capture only for a newly admitted Run or explicit authorized manual resume.

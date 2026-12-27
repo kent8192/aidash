@@ -40,6 +40,7 @@ impl Authority for Online {
 		self.validate_origin(identity).await
 	}
 	async fn validate_origin(&self, identity: Uuid) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("origin validation");
 		if self.unavailable.load(Ordering::SeqCst) {
 			return Err(aidash_application::Error::IdentityStatusUnavailable);
 		}
@@ -220,41 +221,48 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		personal_tenants: false,
 		demo_data: false,
 	};
-	let mut tx = database.begin_in(&scope).await;
-	DashboardExecutionOrigin::require_current(
-		&mut *tx,
-		run,
-		Some(&policy),
-		aidash_application::ports::accounts::Recheck::Online,
-	)
-	.await
-	.unwrap();
-	online.unavailable.store(true, Ordering::SeqCst);
+	let pool = pool.with_dashboard_policy(Some(policy.clone()));
+	let check = async || -> Result<()> {
+		let checks = crate::authorization::identity::OriginChecks::prepare(&pool, &scope).await?;
+		let mut tx = pool.begin(&scope).await?;
+		tx.origins = checks;
+		let checked = DashboardExecutionOrigin::require_current(&mut tx, run).await;
+		tx.rollback().await?;
+		checked
+	};
+	check().await.unwrap();
+	let stale_checks = crate::authorization::identity::OriginChecks::prepare(&pool, &scope)
+		.await
+		.unwrap();
+	// Admission can persist exactly the checked source and mapping revision.
+	let admitted = stale_checks.as_deref().unwrap();
+	assert_eq!(
+		admitted.source(source, mapping, 1).unwrap(),
+		*online.current.lock().unwrap()
+	);
 	assert!(matches!(
-		DashboardExecutionOrigin::require_current(
-			&mut *tx,
-			run,
-			Some(&policy),
-			aidash_application::ports::accounts::Recheck::Online
-		)
-		.await,
-		Err(crate::Error::IdentityStatusUnavailable)
-	));
-	// A suspension and restore happened while this product could not observe it.
-	online.current.lock().unwrap().suspension_epoch = Some(1);
-	online.unavailable.store(false, Ordering::SeqCst);
-	assert!(matches!(
-		DashboardExecutionOrigin::require_current(
-			&mut *tx,
-			run,
-			Some(&policy),
-			aidash_application::ports::accounts::Recheck::Online
-		)
-		.await,
+		admitted.source(source, mapping, 2),
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::AuthorityChanged
 		))
 	));
+	assert!(admitted.source(Uuid::new_v4(), mapping, 1).is_err());
+	online.unavailable.store(true, Ordering::SeqCst);
+	assert!(matches!(
+		check().await,
+		Err(crate::Error::IdentityStatusUnavailable)
+	));
+
+	// A suspension and restore happened while this product could not observe it.
+	online.current.lock().unwrap().suspension_epoch = Some(1);
+	online.unavailable.store(false, Ordering::SeqCst);
+	assert!(matches!(
+		check().await,
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
+	let mut tx = database.begin_in(&scope).await;
 	let mut identity = SubjectIdentity {
 		http_session: None,
 		credential_id: credential,
@@ -262,7 +270,15 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		subject: "alice".into(),
 	};
 	assert!(matches!(
-		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
+		DashboardExecutionOrigin::renew_manual(
+			&mut *tx,
+			run,
+			&identity,
+			Some(&policy),
+			stale_checks.as_deref(),
+			None
+		)
+		.await,
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::ActorNotAllowed
 		))
@@ -277,37 +293,55 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		access_expires_at: Some(now + Duration::minutes(5)),
 	});
 	assert!(matches!(
-		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
+		DashboardExecutionOrigin::renew_manual(
+			&mut *tx,
+			run,
+			&identity,
+			Some(&policy),
+			stale_checks.as_deref(),
+			None
+		)
+		.await,
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::WrongScope
 		))
 	));
 	identity.http_session.as_mut().unwrap().identity_id = source;
-	DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy))
-		.await
-		.unwrap();
-	DashboardExecutionOrigin::require_current(
+	tx.commit().await.unwrap();
+	let session = identity.http_session.as_ref().unwrap();
+	let renewal = crate::database::run_owner(crate::database::run_root(async |outside| {
+		session.prepare_renewal(outside, online.as_ref()).await
+	}))
+	.await;
+	let mut tx = database.begin_in(&scope).await;
+	DashboardExecutionOrigin::renew_manual(
 		&mut *tx,
 		run,
+		&identity,
 		Some(&policy),
-		aidash_application::ports::accounts::Recheck::Online,
+		stale_checks.as_deref(),
+		Some(renewal),
 	)
 	.await
 	.unwrap();
-	online.current.lock().unwrap().source_disable_epoch = Some(1);
+	tx.commit().await.unwrap();
+	let mut stale = pool.begin(&scope).await.unwrap();
+	stale.origins = stale_checks;
 	assert!(matches!(
-		DashboardExecutionOrigin::require_current(
-			&mut *tx,
-			run,
-			Some(&policy),
-			aidash_application::ports::accounts::Recheck::Online
-		)
-		.await,
+		DashboardExecutionOrigin::require_current(&mut stale, run).await,
 		Err(crate::Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::AuthorityChanged
 		))
 	));
-	tx.commit().await.unwrap();
+	stale.rollback().await.unwrap();
+	check().await.unwrap();
+	online.current.lock().unwrap().source_disable_epoch = Some(1);
+	assert!(matches!(
+		check().await,
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
 	let saved = database
 		.fixture(async |tx| {
 			Ok(DashboardExecutionOrigin::objects()

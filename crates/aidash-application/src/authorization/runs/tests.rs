@@ -137,6 +137,7 @@ impl RunControlRepository for Repository {
 	fn with_scope<'o>(
 		&'o self,
 		_outside: &'o mut OutsideTx,
+		_purpose: crate::ports::authorization::runs::ControlPurpose,
 		work: Box<
 			dyn for<'s> FnOnce(
 					&'s mut dyn RunControlScope,
