@@ -939,6 +939,7 @@ probes: true,
 		| NativeError::JournalExpired
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
+		| NativeError::UnresolvedChildren
 		| NativeError::ApprovalDecided { .. }
 		| NativeError::NotFound(_)
 		| NativeError::FederationDisabled

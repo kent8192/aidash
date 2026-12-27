@@ -1544,6 +1544,133 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 
 #[rstest]
 #[tokio::test]
+async fn app_task_updated_at_tracks_only_its_own_changes(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use crate::apps::execution::models::Event;
+	use crate::apps::workspaces::models::Task as TaskRecord;
+	use reinhardt::db::migrations::{
+		FilesystemSource, MigrationSource, executor::DatabaseMigrationExecutor,
+	};
+	use reinhardt::db::orm::Model as _;
+
+	async fn post(env: &TestEnv, person: &BrowserPerson, path: &str, body: Value) -> Value {
+		let response = env
+			.browser_post(person, path)
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		let status = response.status();
+		let result = response.json::<Value>().await.unwrap();
+		assert!(status.is_success(), "{path} returned {status}: {result}");
+		result
+	}
+
+	fn item<'a>(response: &'a Value, id: &Value) -> &'a Value {
+		response["data"]["tasks"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|row| &row["id"] == id)
+			.unwrap_or_else(|| panic!("missing Task {id} in {response}"))
+	}
+
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let opened = post(
+		&env,
+		&alice,
+		"/api/threads",
+		json!({
+			"title": "Measurements", "request": "Report the units.",
+			"target_kind": "node", "target": {"id": node, "version": "1"}
+		}),
+	)
+	.await;
+	let parent = &opened["task"];
+	let thread = parent["thread_id"].as_str().unwrap();
+	let child = post(
+		&env,
+		&alice,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title": "Read scale", "description": "Record the units.", "parent_id": parent["id"]}),
+	)
+	.await;
+	let query = "{ tasks { items { id status createdAt updatedAt } } }";
+	let before = env.graphql(&alice, query, json!({})).await;
+	let original = item(&before, &child["id"]);
+	assert_eq!(original["status"], "OPEN");
+	assert_eq!(original["updatedAt"], original["createdAt"]);
+
+	let id = child["id"].as_str().unwrap();
+	post(
+		&env,
+		&alice,
+		&format!("/api/tasks/{id}/abandon"),
+		json!({"revision": child["revision"], "reason": "Already measured"}),
+	)
+	.await;
+	let after = env.graphql(&alice, query, json!({})).await;
+	let abandoned = item(&after, &child["id"]);
+	assert_eq!(abandoned["status"], "ABANDONED");
+	assert_eq!(abandoned["createdAt"], original["createdAt"]);
+	let time =
+		|value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap();
+	assert!(time(&abandoned["updatedAt"]) > time(&original["updatedAt"]));
+	assert_eq!(item(&after, &parent["id"]), item(&before, &parent["id"]));
+	let again = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(item(&again, &child["id"]), abandoned);
+
+	let mut tx = env.database.begin_fixture().await;
+	let task = TaskRecord::objects()
+		.filter(TaskRecord::field_id().eq(Uuid::parse_str(id).unwrap()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	let event = Event::objects()
+		.filter(Event::field_thread_id().eq(Some(task.thread_id)))
+		.filter(Event::field_kind().eq("task.abandoned".to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(time(&abandoned["updatedAt"]), task.updated_at.unwrap());
+
+	// Reinstall the migration over the same records. Now neither Task has
+	// a row timestamp and only the child has an abandonment event.
+	let source = FilesystemSource::new(
+		std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+	);
+	let migration = source
+		.get_migration("workspaces", "0157_task_updated_at")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(env.database.owner_connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let legacy = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(
+		time(&item(&legacy, &child["id"])["updatedAt"]),
+		event.created_at
+	);
+	assert_eq!(item(&legacy, &parent["id"]), item(&before, &parent["id"]));
+}
+
+#[rstest]
+#[tokio::test]
 async fn filtered_tasks_journal_only_the_returned_task(#[from(database)] database: DatabaseFuture) {
 	let env = TestEnv::new(database.await).await;
 	let tenant = "acme";

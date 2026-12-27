@@ -529,7 +529,7 @@ impl Resolution {
 	/// Commit what the applied change resolves and report it. `change` names
 	/// the change for the requesters; `migration` names an item Migration.
 	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn commit(
+	pub(in super::super) async fn commit(
 		self,
 		access: &mut Access,
 		f: &Federation,
@@ -600,7 +600,7 @@ impl Resolution {
 	/// Commit the resolution after `topology_apply` applied revision
 	/// `revision`, and record what it resolved in the call's receipt.
 	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn finish_topology_apply(
+	pub(in super::super) async fn finish_topology_apply(
 		self,
 		access: &mut Access,
 		f: &Federation,

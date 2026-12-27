@@ -120,6 +120,10 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	/// The Home checked the children under the parent lock and refused this
+	/// completion. The Run may only act on children its own reads disclose.
+	#[error("task has unresolved children")]
+	UnresolvedChildren,
 	#[error(
 		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
 	)]
@@ -422,6 +426,7 @@ impl Error {
 			},
 			Self::InvalidDocument(_)
 			| Self::Conflict(_)
+			| Self::UnresolvedChildren
 			| Self::QueueLimit
 			| Self::TaskPodCapacityPending(_)
 			| Self::Settling
@@ -487,6 +492,7 @@ impl Error {
 			|| matches!(
 				self,
 				Self::Conflict(_)
+					| Self::UnresolvedChildren
 					| Self::Invalid(_)
 					| Self::NotFound(_)
 					| Self::ToolRefused(_)
