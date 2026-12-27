@@ -255,10 +255,11 @@ impl Controller {
 	/// one with a newer generation in the operation journal. The Pods in
 	/// Kubernetes are the fence when the journal is lost.
 	pub(super) fn refuse_retired(&self, p: &V) -> Reply<()> {
-		if self.retired_generation(id(&p["pod_id"])?)? >= positive(&p["pod_generation"])?
-			|| self.newer_journal(p)?
-		{
-			return Err(stale());
+		if self.retired_generation(id(&p["pod_id"])?)? >= positive(&p["pod_generation"])? {
+			return Err(stale_placement(p, "retired_generation"));
+		}
+		if self.newer_journal(p)? {
+			return Err(stale_placement(p, "newer_journal"));
 		}
 		Ok(())
 	}
@@ -311,7 +312,7 @@ impl Controller {
 				.iter()
 				.any(|pod| later(pod, TASK_GENERATION, "task_generation"))
 		{
-			return Err(stale());
+			return Err(stale_placement(p, "newer_pod"));
 		}
 		pods.extend(mounted);
 		Ok(pods)
@@ -327,7 +328,7 @@ impl Controller {
 			.filter(|pod| !ended(pod))
 			.any(|pod| pod.metadata.name.as_deref() != Some(&own_name))
 		{
-			return Err(stale());
+			return Err(stale_placement(p, "other_writer"));
 		}
 		Ok(())
 	}
@@ -370,7 +371,11 @@ pub(super) fn check_storage(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 		.as_u64()
 		.zip(requested_storage(claim))
 		.is_some_and(|(wanted, held)| wanted < held);
-	if shrinks { Err(stale()) } else { Ok(()) }
+	if shrinks {
+		Err(stale_placement(p, "storage_shrink"))
+	} else {
+		Ok(())
+	}
 }
 
 /// A Warm Pod that this placement may claim: the same incarnation, no Task yet.
@@ -384,7 +389,7 @@ pub(super) fn claimable(pod: &Pod, p: &V) -> bool {
 /// compares it exactly, so a request that differs only in its storage
 /// reservation runs with the recorded one.
 pub(super) fn effective(pod: &Pod, p: &V) -> Reply<V> {
-	let recorded = placement(pod).ok_or_else(stale)?;
+	let recorded = placement(pod).ok_or_else(|| stale_placement(p, "missing_placement"))?;
 	if recorded == *p {
 		return Ok(recorded);
 	}
@@ -395,5 +400,5 @@ pub(super) fn effective(pod: &Pod, p: &V) -> Reply<V> {
 			return Ok(recorded);
 		}
 	}
-	Err(stale())
+	Err(stale_placement(p, "placement_mismatch"))
 }

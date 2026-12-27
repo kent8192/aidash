@@ -7,7 +7,10 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::nodes::DeploymentId;
 use chrono::{DateTime, Utc};
 use reinhardt::{
-	db::orm::{Model, execution::convert_values},
+	db::{
+		backends::TransactionExecutor,
+		orm::{Model, execution::convert_values},
+	},
 	model,
 	query::{Alias, IntoValue, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
@@ -30,7 +33,7 @@ pub struct RunnerAllocationJournal {
 /// instance without refusing receipt delivery (ADR 0268).
 pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uuid) -> Result<()> {
 	pool.atomic(&TenancyScope::NoTenant, async |tx| {
-		// Atomic upsert serializes concurrent failover updates across server replicas.
+		// orm-query-exception: ON CONFLICT serializes concurrent failover updates across replicas.
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(RunnerAllocationJournal::table_name()))
 			.columns(["deployment", "runner_instance", "pinned_at"].map(Alias::new))
@@ -45,8 +48,7 @@ pub(crate) async fn confirm(pool: &Pool, deployment: &DeploymentId, instance: Uu
 					.to_owned(),
 			)
 			.build(PostgresQueryBuilder);
-		reinhardt::db::backends::TransactionExecutor::execute(tx, &sql, convert_values(values))
-			.await?;
+		TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
 		Ok(())
 	})
 	.await

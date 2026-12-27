@@ -259,11 +259,8 @@ function PolicyForm({
         {preview.data &&
           (
             [
-              [ja ? "Agents" : "Agents", preview.data.agents],
-              [
-                ja ? "Catalog Approvals" : "Catalog Approvals",
-                preview.data.catalog_approvals,
-              ],
+              ["Agents", preview.data.agents],
+              ["Catalog Approvals", preview.data.catalog_approvals],
               [ja ? "送信先" : "Destinations", preview.data.destinations],
             ] as const
           ).map(([label, items]) => (

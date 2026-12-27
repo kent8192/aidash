@@ -1,12 +1,58 @@
 # Aidash native migration history
 
-For ADR 0268, `execution/0336_runner_journal_schema` (after
-`execution/0335_journal_maintenance`) creates the dedicated `runner` schema,
-revokes public schema access, and creates `runner.leader_leases`,
+For ADR 0268, `execution/0340_runner_journal_schema` (after
+`execution/0339_pinned_definition_locks`) creates the dedicated `runner`
+schema, revokes public schema access, and creates `runner.leader_leases`,
 `runner.journal_entries`, and `runner.allocation_receipts` with partial indexes
 for pending and active receipts. The step uses raw SQL because Reinhardt has no
 typed operation for creating a schema outside `public` or revoking `PUBLIC`
 schema privileges. Reversal drops the indexes, tables, and `runner` schema.
+
+For ADR 0267, `registry/0139_prompt_cache_ttl` (after
+`registry/0138_retire_exposure_budgets_and_unload`) wraps `public.aidash_agent_bindings_is_valid(jsonb)`
+to admit optional `prompt_cache_ttl` (`"auto"`, `"5m"`, `"1h"`, or `null`) on
+stored Agent definitions. Replacing the PostgreSQL validation function requires
+SQL DDL because Reinhardt has no typed operation for PL/pgSQL function bodies.
+Reversal restores the prior validator and fails while any stored Agent
+definition still declares `prompt_cache_ttl`.
+
+For #2299 (ADR 0272), `registry/0138_retire_exposure_budgets_and_unload` (after
+`registry/0137_retire_memory_providers_and_normalization`) strips the retired
+`metadata_bytes`, `schema_bytes`, and `skill_bytes` fields from `deferred@1`
+Agent definitions in `registry`, `registry_requests`, `agent_drafts`,
+`generation_policies`, `generation_policy_history`, and `generation_requests`,
+removes any bindings to `aidash.capability_unload`, re-pins explicit `1.0.0`
+exposure tool bindings to `1.1.0` in mutable future-registration inputs
+(`agent_drafts`, `generation_policies`, `generation_policy_history`, and
+`generation_requests`), clears stale `binding_normalization` metadata on
+rewritten rows or rows whose saved normalization still pins retired
+`aidash.capability_unload`, and wraps `aidash_agent_bindings_is_valid` to reject
+those retired exposure budget keys.
+For rewritten native Agents, the nullable `registry.pre_0138_metadata` column
+retains the original definition under the same Tenant scope. Marketplace
+resolution requires both the frozen digest of that definition and the exact
+migration result in the live catalog. Rollback holds the Registry write lock
+and refuses to overwrite a definition changed since migration. It restores
+unchanged native definitions before dropping the column and rewrite functions. Installed Agents already have immutable revisions.
+It intentionally leaves `aidash_descriptor_is_valid` permissive for existing
+historical `aidash.capability_unload@1.0.0` tool rows so Cell moves, shared
+refreshes, and backup restores copy them without CHECK violations, while API
+registration and Run execution refuse `capability_unload`. It uses raw SQL
+because PostgreSQL validation function bodies and ordinality-preserving JSONB
+array rewrites have no typed Reinhardt operations. Deploy upgraded binaries
+across all workers before admitting new post-0138 `deferred@1` Runs (pre-0138
+binaries still expect `aidash.capability_unload` and `1.0.0` exposure pins in
+`BindingSnapshot::validate()`). Reversal is an offline/quiesced operation: stop
+all writers and admissions before reversing, and never restart pre-0138 binaries
+during post-0138 writes, because table scans alone do not fence concurrent
+admissions. Reversal guards against any post-0138 `deferred@1` Agent
+normalizations or `1.1.0` exposure pins (omitting `aidash.capability_unload`)
+in `public.registry`, `public.registry_requests`, `public.agent_drafts`,
+`public.generation_requests`, `public.generation_policies`, and
+`public.generation_policy_history`, as well as post-0138 `deferred@1` Runs in
+`public.task_executions` (or pre-0150 `public.runs`), with SQLSTATE `55000`,
+and restores the previous Agent validator cleanly before any post-0138
+admissions exist.
 
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
@@ -21,6 +67,17 @@ rewrites saved Agent definitions, Registry Requests and Agent drafts: a removed
 legacy Memory tool becomes its successor, and a Binding to one goes. It is raw SQL
 because Reinhardt Query has no set-returning function in FROM. Reversal changes
 nothing: the rewritten definitions are also valid under the older schema.
+`registry/0137_retire_memory_providers_and_normalization` (after
+`registry/0136_retire_memory_tools`) is an idempotent follow-up that removes
+retired non-Built-in Memory Provider bindings while keeping automatic-context
+bindings (`schema_version`) and Built-in Memory (`aidash.memory@1.0.0`), and
+clears stale `binding_normalization` caches on rewritten Agents.
+`knowledge/0090_repair_retired_memory_provenance` (after
+`knowledge/0089_retire_legacy_hindsight_state`) is an idempotent follow-up that
+backfills fail-closed `restricted_threads` (`[]` when provenance is incomplete
+or malformed) on pre-retirement Personal sources and retroactively repairs or
+withdraws legacy `memory_edit` sources and shared documents tainted by Drive
+prefix read dependencies or missing Run evidence.
 
 For ADR 0262, `knowledge/0086_memory_reconciliation` extends
 `memory_dreaming_routes` (`configured_by`, `configured_node`,
@@ -1818,6 +1875,16 @@ Reversal deletes the cleared rows before it drops the column, because the older
 schema reads every row as a cap in force. That step is raw SQL: the table forces
 row security, and Reinhardt has no typed operation that opens Deployment Scope.
 
+`workspaces/0157_task_updated_at` (after `workspaces/0156_queue_limit_tombstones`)
+records when each Task last changed for the App API (ADR 0248). A PostgreSQL
+trigger sets `tasks.updated_at` to the creation time on insert and stamps later
+changes, including reopens without a Task event. Existing rows stay null until
+their next change. For these Tasks the App API uses the last recorded Task
+event, falling back to creation when no change can be dated. This preserves
+closed Threads and avoids treating the upgrade as a change to every Task.
+Reversal removes the trigger, its function and the column, losing timestamps
+that were only recorded on the row.
+
 `identity/0200_time_zones` (after `identity/0191_identity_restorations`, #1867)
 adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA
 zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled.
@@ -1830,3 +1897,51 @@ run after `identity/0200_time_zones`, which reached the release branch first (#2
 They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
 Tenant Secret or a Provider Credential for one worker while it talks to the Secret
 Store or the provider outside a transaction (ADR 0234).
+
+`identity/0202_tenant_home_local` (after `identity/0201_journal_retention`, #2285)
+adds the `SECURITY DEFINER` predicate `public.aidash_tenant_home_local(text)`,
+worker write guards on `tenants`, `tenant_instructions`, and
+`tenant_execution_settings` so a Cell-bound `aidash_worker` never writes Tenant-wide
+settings on a non-home replica or multi-Cell Tenant without exposing placement tables,
+and the `cell_notice_tenant_settings` trigger so changes to the five replicated
+`tenants` setting columns advance `cell_home_revisions` for replica refresh
+(ADR 0198). Reversing it drops those triggers and functions.
+
+`identity/0203_decision_counts_state` and `knowledge/0091_drive_index_relations`
+reconcile logical state with the registered models (#1922, #2262). Decision
+counts use the decision stream's sequence and keep their physical guards from 0182. The Drive staging models declare both composite foreign keys installed by 0077. Neither checkpoint changes PostgreSQL tables on apply or rollback.
+
+`execution/0336_cancelled_failure_delivery_backoff` (after
+`execution/0335_journal_maintenance`, #2268) updates
+`public.aidash_compute_task_execution_wake` so a cancelled `FailureDelivery`
+wait with a recorded `last_delivery_error` classifies as `timed` at its
+`wake_at` deadline (agreeing with `derive_scheduling`, `wake_schedule`,
+`activation::due_read_only`, and `claim_failure_delivery`) while an initial
+cancelled `FailureDelivery` (`last_delivery_error` absent/null) and ordinary
+cancelled Runs stay `immediate`, and malformed cancelled rows classify as
+`repair`. It backfills existing rows under Deployment Scope and reverses by
+restoring the `0331` function body and recomputing affected rows.
+
+`execution/0337_pod_heartbeats` (after `execution/0336_cancelled_failure_delivery_backoff`, #1920)
+adds `execution_pod_heartbeats` with its forced row-level policy, physical-only
+`execution_task_pods_heartbeat_key` FK target, and incarnation trigger so pure
+heartbeat renewals stay outside held slot locks. Reversal folds timestamps back
+into the current generation under Deployment Scope before dropping the physical
+FK, unique key, and table.
+
+`identity/0204_relay_runs` (after `identity/0203_decision_counts_state`, #2205)
+records the contributing Runs of combined system notices on their publication.
+Existing rows retain their single producer. Upgrade all readers before enabling
+new writers. Reversing the migration drops this lineage.
+
+`execution/0338_staging_claims` (after `execution/0337_pod_heartbeats`, #1939)
+adds `execution_staging_claims` with a tenant-scoped Space foreign key and
+forced row-level security so short, renewable claims serialize Space Base blob
+transfers across replicas. Reversal drops the claims while the Runner retains
+its resumable uploads.
+
+`execution/0339_pinned_definition_locks` (after `execution/0338_staging_claims`
+and `registry/0125_playbook_definition_lock`, #2298) adds a tenant-scoped
+gateway function to lock and return exact Registry pins in key order. The
+existing single-definition function remains available. Reversal drops only
+the batch function.

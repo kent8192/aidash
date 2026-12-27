@@ -1194,3 +1194,560 @@ async fn journal_lifecycle_expiration_is_not_an_empty_tool_result(
 	}
 	c.close().await;
 }
+
+/// Real registered/pinned `journal_query` dispatch against a controlled Runner
+/// transport (#2289):
+/// 1. Allowed query sends one cell and persists its session/receipt.
+/// 2. Denying only `tool.invoke` before the first authority transaction blocks
+///    dispatch with zero new Runner session opens or cell submissions.
+/// 3. Revoking `tool.invoke` at a barrier after Runner session open and before
+///    the second authority transaction blocks with zero cell submissions.
+/// 4. A cell already submitted to the Runner still settles, acknowledges its
+///    receipt, and reclaims its session on Run completion after withdrawal.
+#[rstest::rstest]
+#[tokio::test]
+async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_settles_sent_cells(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
+
+	type BarrierSlot = Arc<
+		Mutex<
+			Option<(
+				tokio::sync::oneshot::Sender<()>,
+				tokio::sync::oneshot::Receiver<()>,
+			)>,
+		>,
+	>;
+
+	async fn publish_policy(
+		app: &common::TestApplication,
+		driver: &sqlx::PgPool,
+		admin: &str,
+		bundle: Value,
+	) {
+		let revision: i64 =
+			sqlx::query_scalar("SELECT revision FROM authorization_bundles WHERE tenant = 'acme'")
+				.fetch_one(driver)
+				.await
+				.unwrap();
+		let (status, body) = request(
+			app,
+			admin,
+			"POST",
+			"/api/authorization/acme",
+			json!({"expected_revision": revision, "bundle": bundle}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	async fn session_row(driver: &sqlx::PgPool, run_id: Uuid) -> Option<(String, Value)> {
+		sqlx::query_as::<_, (String, Value)>(
+			"SELECT state, data FROM core_records WHERE kind = 'journal_session' AND data->>'run' = $1",
+		)
+		.bind(run_id.to_string())
+		.fetch_optional(driver)
+		.await
+		.unwrap()
+	}
+
+	let mut c = Box::pin(capability_fixture).await;
+	let driver = c.f.store.pool.fixture_driver().clone();
+	let admin = common::administrator_token(&c.f.store.pool).await;
+
+	let journal_query_ref = aidash_domain::registry::bindings::QualifiedRef::builtin(
+		c.f.config.deployment.as_str(),
+		"journal_query",
+	);
+
+	let agent_subject = aidash_server::domain::qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(c.f.config.deployment.as_str(), "acme"),
+		"research",
+		"1.2.0",
+	);
+	let mut allowed_policy = c.policy.clone();
+	allowed_policy["subjects"][&agent_subject] = json!({
+		"kind": "agent",
+		"node": aidash_domain::nodes::NodeName::derived("acme")
+	});
+	publish_policy(&c.app, &driver, &admin, allowed_policy.clone()).await;
+
+	let mut entry =
+		c.f.registry
+			.get(
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.1.0",
+			)
+			.await
+			.unwrap();
+	entry.version = "1.2.0".into();
+	entry.binding_normalization = None;
+	entry.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"kind": "tool",
+			"target": {
+				"registry_deployment": c.f.config.deployment,
+				"id": journal_query_ref.id,
+				"version": journal_query_ref.version
+			},
+			"alias": "journal_query",
+			"narrow": {}
+		}));
+	let (status, registered) =
+		request(&c.app, &c.token, "POST", "/api/registry", json!(entry)).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({
+			"node": aidash_domain::nodes::NodeName::derived("acme"),
+			"entry": {"id": "research", "version": "1.2.0"},
+			"expected_revision": 0,
+			"enabled": true,
+			"carry_over": false,
+			"scope": "node"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+
+	let mut denied_policy = allowed_policy.clone();
+	denied_policy["policies"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"id": "deny-journal-query-invoke-only",
+			"effect": "deny",
+			"subjects": {"ids": [agent_subject]},
+			"actions": ["tool.invoke"],
+			"resources": {
+				"kinds": ["tool"],
+				"ids": ["builtin:journal_query", journal_query_ref.resource_id()]
+			}
+		}));
+
+	let worker = Uuid::new_v4();
+	let (status, delegated_a) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{}/delegate", c.task),
+		json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{delegated_a}");
+	let mut run_a = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(run_a.task_id, c.task);
+
+	let (status, opened_b) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/threads",
+		json!({
+			"title": "Second journal query task",
+			"request": "Exercise pre-dispatch revocation barrier",
+			"target_kind": "node",
+			"target": {
+				"id": aidash_domain::nodes::NodeName::derived("acme"),
+				"version": "1"
+			}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened_b}");
+	let task_b: Uuid = serde_json::from_value(opened_b["task"]["id"].clone()).unwrap();
+	let (status, delegated_b) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{task_b}/delegate"),
+		json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{delegated_b}");
+	let mut run_b = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(run_b.task_id, task_b);
+
+	for run in [&run_a, &run_b] {
+		assert!(
+			run.context
+				.binding_snapshot
+				.as_ref()
+				.is_some_and(|snapshot| snapshot.bindings.iter().any(|binding| {
+					binding.excluded_reason.is_none()
+						&& binding.definition.config["operation"] == "journal_query"
+				})),
+			"Run {} must pin aidash.journal_query in binding_snapshot",
+			run.id
+		);
+	}
+
+	let executor = c.f.store.for_run(TEST_FIXTURE);
+	run_a.context.push(ContextEvent::ModelMediaObservation {
+		text: "case-1 entry".into(),
+		through_seq: None,
+		truncated: false,
+	});
+	executor.journal_context(&run_a, worker).await.unwrap();
+	run_b.context.push(ContextEvent::ModelMediaObservation {
+		text: "case-3 entry".into(),
+		through_seq: None,
+		truncated: false,
+	});
+	executor.journal_context(&run_b, worker).await.unwrap();
+
+	let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+	let recorded = calls.clone();
+	let session_open_barrier: BarrierSlot = Arc::new(Mutex::new(None));
+	let cell_submit_barrier: BarrierSlot = Arc::new(Mutex::new(None));
+	let open_barrier = session_open_barrier.clone();
+	let submit_barrier = cell_submit_barrier.clone();
+
+	let mut profile = (*c.f.store.capabilities.0).clone();
+	let health = runner_health(&profile);
+	let router = reinhardt::ServerRouter::new().handler(
+		"/{*rest}",
+		upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+			let path = request.uri.path().to_owned();
+			let body = request.json::<Value>().unwrap_or(Value::Null);
+			recorded
+				.lock()
+				.unwrap()
+				.push(json!({"path": path, "body": body}));
+			let barrier = if path == "/v2/journal-eval/sessions" {
+				open_barrier.lock().unwrap().take()
+			} else if path.ends_with("/query") {
+				submit_barrier.lock().unwrap().take()
+			} else {
+				None
+			};
+			let response = if path == "/v1/health" {
+				health.clone()
+			} else if path == "/v2/journal-eval/sessions" {
+				json!({
+					"session_id": Uuid::new_v4(),
+					"instance": health["instance"],
+					"run_id": body["run_id"]
+				})
+			} else if path.ends_with("/query") {
+				let bytes = STANDARD
+					.decode(body["chunk"]["data"].as_str().unwrap())
+					.unwrap();
+				let latest = std::str::from_utf8(&bytes)
+					.unwrap()
+					.lines()
+					.last()
+					.unwrap_or("");
+				json!({
+					"profile": "journal_eval",
+					"operation_id": body["operation_id"],
+					"termination_confirmed": false,
+					"acknowledged": false,
+					"status": "completed",
+					"writer_frozen": true,
+					"result_digest": "proof",
+					"stdout": STANDARD.encode(latest),
+					"truncated": false
+				})
+			} else if path.ends_with("/ack") {
+				assert_eq!(body["result_digest"], "proof");
+				json!({"acknowledged": true})
+			} else if path.ends_with("/stop") {
+				json!({"termination_confirmed": true})
+			} else {
+				panic!("unexpected runner request: {path}")
+			};
+			async move {
+				if let Some((entered, release)) = barrier {
+					let _ = entered.send(());
+					let _ = release.await;
+				}
+				reinhardt::Response::ok().with_json(&response).unwrap()
+			}
+		}),
+	);
+	let runner = upstream_fixtures::upstream(Arc::new(router)).await;
+	profile.operation_seconds = 1;
+	profile.maximum_seconds = 1;
+	profile.admission = true;
+	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url).await;
+	set_runner(&mut profile, &secure.endpoint);
+	c.f.store.capabilities = Runtime::new(profile).unwrap().with_runner_tls(secure.tls());
+
+	let tool = aidash_server::tool::builtins()
+		.remove("journal_query")
+		.unwrap();
+	let count_path = |predicate: fn(&str) -> bool| {
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|call| call["path"].as_str().is_some_and(predicate))
+			.count()
+	};
+	let session_creates = || count_path(|p| p == "/v2/journal-eval/sessions");
+	let cell_submits = || count_path(|p| p.ends_with("/query"));
+	let acks = || count_path(|p| p.ends_with("/ack"));
+	let stops = || count_path(|p| p.ends_with("/stop"));
+
+	let context_a = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(c.f.clone(), run_a.clone()),
+		store: c.f.store.clone(),
+		run: run_a.clone(),
+		scope: TEST_FIXTURE,
+	};
+	let context_b = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(c.f.clone(), run_b.clone()),
+		store: c.f.store.clone(),
+		run: run_b.clone(),
+		scope: TEST_FIXTURE,
+	};
+	let input = json!({"code": "journal()"});
+
+	// 1) Allowed query sends one cell and persists its session/receipt.
+	c.f.store
+		.invocation_start(
+			&TEST_FIXTURE,
+			&run_a,
+			worker,
+			"jq-allowed",
+			"journal_query",
+			&input,
+			true,
+		)
+		.await
+		.unwrap();
+	let allowed_out =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context_a, input.clone(), "jq-allowed")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(allowed_out["contract"], "aidash.journal.query/1");
+	assert!(
+		allowed_out["stdout"]
+			.as_str()
+			.unwrap()
+			.contains("case-1 entry"),
+		"{allowed_out}"
+	);
+	assert_eq!(session_creates(), 1);
+	assert_eq!(cell_submits(), 1);
+	let (state, data) = session_row(&driver, run_a.id)
+		.await
+		.expect("session row persisted");
+	assert_eq!(state, "ready");
+	assert_eq!(data["pending"], false);
+	assert_eq!(data["receipt_pending"], true);
+	assert_eq!(data["result_digest"], "proof");
+	assert_eq!(data["key"], "jq-allowed");
+	assert_eq!(data["epoch"], 1);
+	c.f.store
+		.invocation_finish(&TEST_FIXTURE, &run_a, worker, "jq-allowed", &allowed_out)
+		.await
+		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c.f.store.acknowledge_journal_query(outside, &run_a).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(acks(), 1);
+	assert_eq!(
+		session_row(&driver, run_a.id).await.unwrap().1["receipt_pending"],
+		false
+	);
+
+	// 2) Deny only `tool.invoke` before first access: zero new sessions or cells.
+	publish_policy(&c.app, &driver, &admin, denied_policy.clone()).await;
+	let denied_first =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context_b, input.clone(), "jq-denied-first")
+				.await
+		}))
+		.await
+		.expect_err("first authority check must refuse withdrawn tool.invoke");
+	assert!(
+		matches!(&denied_first, aidash_server::Error::AuthorityRefused(refusal)
+			if refusal.action.as_deref() == Some("tool.invoke")),
+		"{denied_first:?}"
+	);
+	assert_eq!(session_creates(), 1, "no new Runner session may open");
+	assert_eq!(cell_submits(), 1, "no cell may be submitted");
+	assert!(
+		session_row(&driver, run_b.id).await.is_none(),
+		"refused first transaction must not persist a journal_session row"
+	);
+
+	// 3) Revoke at a barrier after Runner session open and before the second
+	//    authority transaction: zero cell submissions and no ready session persisted.
+	publish_policy(&c.app, &driver, &admin, allowed_policy.clone()).await;
+	let (open_entered_tx, open_entered_rx) = tokio::sync::oneshot::channel();
+	let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
+	*session_open_barrier.lock().unwrap() = Some((open_entered_tx, open_release_rx));
+	let call_b =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context_b, input.clone(), "jq-revoked-second")
+				.await
+		}));
+	let revoke_after_open = async {
+		tokio::time::timeout(std::time::Duration::from_secs(15), open_entered_rx)
+			.await
+			.expect("Runner must receive session-open request")
+			.unwrap();
+		assert_eq!(cell_submits(), 1);
+		let (before_state, before_data) = session_row(&driver, run_b.id)
+			.await
+			.expect("initial session row created in first transaction");
+		assert_eq!(before_state, "initial");
+		assert!(before_data["session_id"].is_null());
+		publish_policy(&c.app, &driver, &admin, denied_policy.clone()).await;
+		let _ = open_release_tx.send(());
+	};
+	let (denied_second, ()) = tokio::join!(call_b, revoke_after_open);
+	let denied_second = denied_second.expect_err("second authority check must refuse tool.invoke");
+	assert!(
+		matches!(&denied_second, aidash_server::Error::AuthorityRefused(refusal)
+			if refusal.action.as_deref() == Some("tool.invoke")),
+		"{denied_second:?}"
+	);
+	assert_eq!(
+		session_creates(),
+		2,
+		"session open occurred before revocation barrier"
+	);
+	assert_eq!(
+		cell_submits(),
+		1,
+		"zero cell submissions after second-transaction revocation"
+	);
+	let (after_state, after_data) = session_row(&driver, run_b.id).await.unwrap();
+	assert_eq!(after_state, "initial");
+	assert!(after_data["session_id"].is_null());
+	assert_ne!(after_data["pending"], true);
+
+	// 4) A cell already sent to the Runner still settles, acknowledges its
+	//    receipt, and reclaims its session on Run completion after withdrawal.
+	//    `run_b` still has `state = "initial"`, so it opens a fresh session at
+	//    the restored policy revision and submits its cell immediately.
+	publish_policy(&c.app, &driver, &admin, allowed_policy).await;
+	run_b.context.push(ContextEvent::ModelMediaObservation {
+		text: "case-4 in-flight entry".into(),
+		through_seq: None,
+		truncated: false,
+	});
+	executor.journal_context(&run_b, worker).await.unwrap();
+	c.f.store
+		.invocation_start(
+			&TEST_FIXTURE,
+			&run_b,
+			worker,
+			"jq-in-flight",
+			"journal_query",
+			&input,
+			true,
+		)
+		.await
+		.unwrap();
+	let (submit_entered_tx, submit_entered_rx) = tokio::sync::oneshot::channel();
+	let (submit_release_tx, submit_release_rx) = tokio::sync::oneshot::channel();
+	*cell_submit_barrier.lock().unwrap() = Some((submit_entered_tx, submit_release_rx));
+	let call_in_flight =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context_b, input.clone(), "jq-in-flight")
+				.await
+		}));
+	let revoke_in_flight = async {
+		tokio::time::timeout(std::time::Duration::from_secs(15), submit_entered_rx)
+			.await
+			.expect("Runner must receive cell submission")
+			.unwrap();
+		assert_eq!(session_creates(), 3);
+		assert_eq!(cell_submits(), 2);
+		let (_, inflight_data) = session_row(&driver, run_b.id).await.unwrap();
+		assert_eq!(inflight_data["pending"], true);
+		assert_eq!(inflight_data["key"], "jq-in-flight");
+		publish_policy(&c.app, &driver, &admin, denied_policy).await;
+		let _ = submit_release_tx.send(());
+	};
+	let (settled, ()) = tokio::join!(call_in_flight, revoke_in_flight);
+	let settled = settled.expect("in-flight cell must settle after tool.invoke withdrawal");
+	assert_eq!(settled["contract"], "aidash.journal.query/1");
+	assert!(
+		settled["stdout"]
+			.as_str()
+			.unwrap()
+			.contains("case-4 in-flight entry"),
+		"{settled}"
+	);
+	assert_eq!(cell_submits(), 2);
+	let (settled_state, settled_data) = session_row(&driver, run_b.id).await.unwrap();
+	assert_eq!(settled_state, "ready");
+	assert_eq!(settled_data["pending"], false);
+	assert_eq!(settled_data["receipt_pending"], true);
+	assert_eq!(settled_data["result_digest"], "proof");
+	assert_eq!(settled_data["key"], "jq-in-flight");
+	assert_eq!(settled_data["epoch"], 1);
+
+	c.f.store
+		.invocation_finish(&TEST_FIXTURE, &run_b, worker, "jq-in-flight", &settled)
+		.await
+		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c.f.store.acknowledge_journal_query(outside, &run_b).await
+	}))
+	.await
+	.expect("receipt acknowledgement must succeed after tool.invoke withdrawal");
+	assert_eq!(acks(), 2);
+	assert_eq!(
+		session_row(&driver, run_b.id).await.unwrap().1["receipt_pending"],
+		false
+	);
+
+	// Terminal cleanup stops the session and removes the durable record even
+	// while `tool.invoke` remains withdrawn.
+	let mut tx = c.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_b.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(run_b.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let cleanup = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		c.f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+	while session_row(&driver, run_b.id).await.is_some() {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"terminal Run's journal session was not reclaimed after tool.invoke withdrawal"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+	stop.send(true).unwrap();
+	cleanup.await.unwrap().unwrap();
+	assert!(stops() >= 1, "Runner must receive session stop on cleanup");
+	assert!(session_row(&driver, run_b.id).await.is_none());
+
+	c.close().await;
+	drop(runner);
+}

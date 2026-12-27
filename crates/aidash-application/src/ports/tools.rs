@@ -227,6 +227,8 @@ pub trait StdioPluginHost: Send + Sync {
 	/// Sandboxed tool usage gate. A refusal is
 	/// [`Error::Refused`](crate::Error::Refused) or [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause).
 	async fn admit_call(&self) -> Result<()>;
+	/// Recheck the Run, tool and Catalog approval without admitting usage twice.
+	async fn recheck_call(&self) -> Result<()>;
 	/// The files of the Tenant's stored plugin copy.
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>>;
 	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.

@@ -1,7 +1,5 @@
 //! Native Skill contracts adapt to shared application workflows.
 use super::contracts::{Area, FileEntry};
-#[cfg(test)]
-use crate::apps::execution::capabilities::serializers::skills::SkillMetadata;
 pub use crate::apps::execution::capabilities::serializers::skills::{
 	SkillAttachment, SkillList, SkillLoad, SkillRead,
 };
@@ -146,22 +144,7 @@ pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEn
 	.map_err(Into::into)
 }
 #[cfg(test)]
-use super::contracts::FileScope;
-#[cfg(test)]
-use crate::apps::execution::capabilities::serializers::skills::Pinned;
-#[cfg(test)]
 use serde_json::json;
-#[cfg(test)]
-fn escaped_instruction_len(text: &str) -> Result<usize> {
-	aidash_application::capabilities::skills::escaped_instruction_len(text).map_err(Into::into)
-}
-#[cfg(test)]
-fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
-	aidash_application::capabilities::skills::pinned_context_reserve(
-		&pinned.iter().cloned().map(Into::into).collect::<Vec<_>>(),
-	)
-	.map_err(Into::into)
-}
 #[cfg(test)]
 #[path = "../tests/services_skills_review_tests.rs"]
 mod review_tests;
@@ -192,6 +175,8 @@ pub(crate) async fn release_loaded(
 
 /// Legacy Skill readers expose release Skills without mounting their packages
 /// or requiring a Runner or Working Area. Existing mounted Skills share the list.
+/// For `skill_load` the caller holds the Run row, which serializes a first load
+/// and its retry.
 pub(crate) async fn release_tool(
 	store: &Store,
 	access: &mut Access,
@@ -341,9 +326,6 @@ pub(crate) async fn release_tool(
 			));
 		}
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
-			.await?;
-		// Serialize a first load and its retry on the existing Run record.
-		crate::apps::execution::models::RunInput::locked_run(access.tx.native_mut(), run.id)
 			.await?;
 		if !release_loaded(access, run, binding).await? {
 			super::records::insert(

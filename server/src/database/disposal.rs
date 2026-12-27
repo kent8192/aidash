@@ -1519,12 +1519,6 @@ impl Drop for PendingDisposal {
 	}
 }
 
-/// Ensure a future carrying a `Slot` stays `Send` when awaited inside `Pool`.
-#[allow(dead_code)]
-fn _assert_scope_send<F: Future + Send>(future: F) -> impl Future<Output = F::Output> + Send {
-	future
-}
-
 #[cfg(test)]
 #[allow(dead_code, clippy::duplicate_mod)]
 #[path = "../apps/execution/tests/support/workload_pki.rs"]

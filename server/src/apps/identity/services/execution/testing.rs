@@ -221,6 +221,30 @@ pub async fn delegate_external(
 	.await
 }
 
+impl super::Step {
+	/// Run the worker copy and pause between its transaction and the
+	/// attempt to restore the original step lease.
+	pub async fn drive_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &crate::store::Store,
+		input: serde_json::Value,
+		before_restore: impl std::future::Future<Output = ()> + Send,
+	) -> Result<serde_json::Value> {
+		self.0
+			.authority()
+			.drive_tool_before_restore(
+				outside,
+				store,
+				&self.0.run,
+				("drive_copy", "test-copy"),
+				input,
+				before_restore,
+			)
+			.await
+	}
+}
+
 impl super::StepAuthority {
 	/// Exercise the host's Task Plan operations under an admitted Conductor's lease.
 	/// A test can verify the runtime while the model-facing guide is being evaluated.
@@ -237,21 +261,23 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		// The harness opens the execution lease again before dispatching a tool.
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				// The harness opens the execution lease again before dispatching a
+				// tool, inside the root its step runs under.
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
+				let result = self
+					.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 
 	/// Ask a person what became of tool call `call`, as the Conductor's
@@ -305,20 +331,21 @@ impl super::StepAuthority {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
+				let result = self
+					.0
 					.conduct_from_tool(outside, f, run, operation, input, key)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 
 	/// Commit the same local handoff as the worker and lose just the volatile
@@ -470,13 +497,14 @@ impl super::StepAuthority {
 		reason: &str,
 		key: &str,
 	) -> Result<serde_json::Value> {
-		{
-			let mut slot = self.0.access.write().await;
-			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
-		}
-		let result = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				self.0
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				{
+					let mut slot = self.0.access.write().await;
+					super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+				}
+				let result = self
+					.0
 					.conduct_from_tool(
 						outside,
 						f,
@@ -485,12 +513,12 @@ impl super::StepAuthority {
 						serde_json::json!({"reason":reason}),
 						key,
 					)
-					.await
-			}),
-		)
-		.await;
-		self.0.access.write().await.release().await?;
-		result
+					.await;
+				self.0.access.write().await.release().await?;
+				result
+			},
+		))
+		.await
 	}
 }
 
@@ -1235,4 +1263,175 @@ pub async fn run_is_writable(f: &Federation, run: Uuid) -> Result<bool> {
 		Err(error) if error.has_database_code("55P03") => Ok(false),
 		Err(error) => Err(error),
 	}
+}
+
+/// Exercise both authorization gates without dispatching to the Runner.
+pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> {
+	super::journal_query_access(store, run)
+		.await?
+		.finish(Ok(()))
+		.await
+}
+
+/// Transaction-local uncommitted suffix inserted by [`probe_conducted_targets`]
+/// to verify `native::committed_row(None)` and the `direct` suffix probe.
+#[doc(hidden)]
+pub struct ConductedSuffix {
+	pub tenant: String,
+	pub node: String,
+	pub card: Uuid,
+	pub sequence: i64,
+	pub dedup_key: String,
+}
+
+/// Key-share reservation target passed to `lock_order::queries::lock_event_keys`
+/// inside [`probe_conducted_targets`].
+#[doc(hidden)]
+pub struct ConductedEventKeys {
+	pub tenant: String,
+	pub node: String,
+	pub thread: Uuid,
+}
+
+/// Snapshot returned by [`probe_conducted_targets`] from the production
+/// `conductor::journal::fetch_targets` join.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConductedTargetSnapshot {
+	pub identity: crate::cache::JournalIdentity,
+	pub committed_sequence: u64,
+	pub head_dedup_key: Option<String>,
+	pub has_direct_appends: bool,
+}
+
+/// Execute the production `conductor::journal::fetch_targets` join inside the
+/// caller's transaction `tx`, optionally inserting a transaction-local
+/// (uncommitted) suffix row into `subnode_journal_events` before running
+/// `fetch_targets` a second time, and optionally reserving event keys through
+/// `lock_order::queries::lock_event_keys`. The caller owns `tx` and rolls it
+/// back so no transaction-local suffix ever commits.
+#[doc(hidden)]
+pub async fn probe_conducted_targets(
+	tx: &mut crate::database::native::Transaction,
+	deployment: &str,
+	subnode: Uuid,
+	uncommitted_suffix: Option<ConductedSuffix>,
+	reserve_keys: Option<ConductedEventKeys>,
+) -> Result<(
+	Option<ConductedTargetSnapshot>,
+	Option<ConductedTargetSnapshot>,
+)> {
+	use crate::apps::execution::models::subnode_journal::JournalEvent;
+	use reinhardt::db::orm::{Json, Model};
+
+	let map_target = |target: conductor::journal::SubnodeTarget| ConductedTargetSnapshot {
+		identity: target.identity,
+		committed_sequence: target.committed_sequence,
+		head_dedup_key: target.head_dedup_key,
+		has_direct_appends: target.has_direct_appends,
+	};
+	let before = conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+		.await?
+		.remove(&subnode)
+		.map(map_target);
+	let after = if let Some(suffix) = uncommitted_suffix {
+		JournalEvent::objects()
+			.insert_with_executor(
+				&mut **tx,
+				&JournalEvent {
+					subnode,
+					tenant: suffix.tenant,
+					node: suffix.node,
+					card: suffix.card,
+					sequence: suffix.sequence,
+					management_subnode: None,
+					dedup_key: suffix.dedup_key,
+					event: Json(serde_json::json!({"kind": "probe_suffix"})),
+				},
+			)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?;
+		conductor::journal::fetch_targets(&mut **tx, deployment, &[subnode])
+			.await?
+			.remove(&subnode)
+			.map(map_target)
+	} else {
+		None
+	};
+	if let Some(keys) = reserve_keys {
+		crate::database::lock_order::queries::lock_event_keys(
+			&mut **tx,
+			&keys.tenant,
+			Some(&keys.node),
+			Some(keys.thread),
+		)
+		.await?;
+	}
+	Ok((before, after))
+}
+
+/// Seed a released Task Layer backed by real catalogued blobs and a Space Base
+/// manifest so integration tests exercise genuine `judge::storage` file
+/// verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_saved_task_layer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	task_id: Uuid,
+	files: std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<Uuid> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let task = store.task(&scope, task_id).await?;
+	let space = store.thread(&scope, task.thread_id).await?.scratch_space_id;
+	crate::apps::execution::repositories::task_pods::seed_saved_layer(
+		outside, store, tenant, space, task_id, files,
+	)
+	.await
+}
+
+/// Append a real `file_read` (`own_task_layer`) Context Journal event for
+/// `run_id` and return the updated `Context` so callers can keep
+/// `task_executions.context` in sync while integration tests exercise genuine
+/// `judge::storage` ReadBack verification (ADR 0211). Not a production entry point.
+#[doc(hidden)]
+pub async fn seed_read_back_event(
+	outside: &mut aidash_application::OutsideTx,
+	store: &crate::store::Store,
+	tenant: &str,
+	run_id: Uuid,
+	rel_path: &str,
+	content: &str,
+) -> Result<aidash_domain::context::Context> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut run = store.run(&scope, run_id).await?;
+	run.context
+		.push(aidash_domain::context::ContextEvent::Tool {
+			call: aidash_domain::provider::ToolCall {
+				id: format!("readback-{}", Uuid::new_v4()),
+				name: "file_read".into(),
+				arguments: serde_json::json!({"path": rel_path}),
+			},
+			result: serde_json::json!({
+				"path": rel_path,
+				"content": content,
+				"encoding": "utf-8",
+				"size": content.len(),
+				"truncated": false,
+				"read": {"source": "own_task_layer", "task": run.task_id},
+			}),
+			media: None,
+		});
+	let run_id = run.id;
+	let updated = run.context.clone();
+	store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::apps::execution::repositories::context_journal::append(
+				tx, run_id, &updated, false,
+			)
+			.await
+		})
+		.await?;
+	Ok(run.context)
 }

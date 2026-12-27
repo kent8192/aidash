@@ -507,6 +507,9 @@ pub(super) async fn purge(
 	else {
 		return Ok(());
 	};
+	// Acquire the Scratch Space advisory lock before locking task-pod rows so
+	// lifecycle::load's space lock follows the canonical order even when purge
+	// is called directly without clear_ended.
 	locks::space(&mut **tx, &found.tenant, space).await?;
 	locks::before_delete(&mut **tx, space, task).await?;
 	locks::versions(&mut **tx, space).await?;

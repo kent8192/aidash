@@ -35,12 +35,14 @@ export function CapabilityConfiguration({
   node,
   entries,
   coordinator = false,
+  policy,
 }: {
   privateReferences?: boolean;
   value: CoreConfiguration;
   change: (v: CoreConfiguration) => void;
   node?: string;
   coordinator?: boolean;
+  policy?: Parameters<typeof AgentBindings>[0]["policy"];
   entries?: Parameters<typeof AgentBindings>[0]["entries"];
 }) {
   const query = useQuery({
@@ -60,6 +62,7 @@ export function CapabilityConfiguration({
       entries={entries ?? query.data}
       node={node}
       coordinator={coordinator}
+      policy={policy}
     />
   );
 }

@@ -20,6 +20,7 @@ pub use contracts::{
 	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
 	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
 	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+	failure_delivery_immediate,
 };
 pub mod machine;
 pub use machine::{
@@ -37,8 +38,7 @@ mod tests;
 mod wake;
 pub use capability::{LeaseWait, PersistedCapability, StateRequirements};
 pub use reads::RunReadsBlock;
-pub use row::RawRun;
-pub use row::{RunInspection, RunMetadata};
+pub use row::{RawRun, ResumeUpdate, ResumeWait, RunInspection, RunMetadata};
 pub use summary::RunSummary;
 pub use wake::{WakeKind, WakeSchedule, wake_schedule};
 
@@ -772,11 +772,21 @@ pub struct ContextRetryIntervention {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	/// The main attempt and input watermark durably admitted before provider I/O.
+	/// The response save consumes this marker together with acceptance.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(skip)]
+	pub main_inference: Option<(Uuid, i64)>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_continuation: Option<crate::WaitContinuation>,
 	/// Only an Egress hard limit stops background traffic during a pause.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub egress_budget_paused: bool,
+	/// Set when a Work Queue item surrenders its capacity slot on `JudgmentHold`
+	/// so neither activation nor an ordinary Run `Resume` can restart this Run
+	/// without going through item readmission / migration (ADR 0238 acceptance #8).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub queue_hold_fenced: bool,
 	/// No change to the Run phase or its admitted Queue slot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementWait>,

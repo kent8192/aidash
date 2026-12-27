@@ -62,7 +62,7 @@ fn deterministic_event_id(label: &str, value: &impl Serialize) -> Result<Uuid> {
 	Ok(Uuid::new_v5(&LINEAGE_NAMESPACE, &buf))
 }
 
-fn non_empty_reason(raw: &str, fallback: &str) -> NonEmptyReason {
+pub(crate) fn format_reason_or_default(raw: &str, fallback: &str) -> NonEmptyReason {
 	NonEmptyReason::parse(raw)
 		.unwrap_or_else(|_| NonEmptyReason::parse(fallback).expect("non-empty fallback"))
 }
@@ -1111,10 +1111,6 @@ pub(crate) async fn roots_with_confirmed_taints_in(
 	Ok(rows.into_iter().collect())
 }
 
-pub(crate) fn format_reason_or_default(raw: &str, fallback: &str) -> NonEmptyReason {
-	non_empty_reason(raw, fallback)
-}
-
 pub struct LineageRepository {
 	pub store: Store,
 }
@@ -1154,123 +1150,6 @@ impl LineageRepositoryPort for LineageRepository {
 		Ok(())
 	}
 
-	async fn record_binding(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		binding: &DeliverableBinding,
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_binding_in(tx.as_mut(), tenant.as_str(), root_task_id, binding).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn record_confirmed_result(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		result: &ConfirmedResult,
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_confirmed_result_in(tx.as_mut(), tenant.as_str(), root_task_id, result).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn record_consumed_input(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		input: &ConsumedInput,
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_consumed_input_in(tx.as_mut(), tenant.as_str(), root_task_id, input).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn record_derivation(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		derived: DeliverableId,
-		inputs: &BTreeSet<DeliverableId>,
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_derivation_in(tx.as_mut(), tenant.as_str(), root_task_id, derived, inputs).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn record_dispute(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		dispute: &TaintDispute,
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_dispute_in(tx.as_mut(), tenant.as_str(), root_task_id, dispute).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn confirm_dispute(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		source_event_id: Uuid,
-		dispute_id: Uuid,
-		confirmed_by: &str,
-		reason: &NonEmptyReason,
-		recorded_at: DateTime<Utc>,
-	) -> aidash_application::Result<TaintRecord> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		let record = confirm_dispute_in(
-			tx.as_mut(),
-			tenant.as_str(),
-			root_task_id,
-			source_event_id,
-			dispute_id,
-			confirmed_by,
-			reason,
-			recorded_at,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(record)
-	}
-
 	async fn apply_replace(
 		&self,
 		scope: &TenancyScope,
@@ -1300,129 +1179,6 @@ impl LineageRepositoryPort for LineageRepository {
 		.await?;
 		tx.commit().await?;
 		Ok(records)
-	}
-
-	async fn apply_correction_request(
-		&self,
-		scope: &TenancyScope,
-		source_event_id: Uuid,
-		correction_task_id: Uuid,
-		drive_versions: &[DriveVersionRef],
-		deliverable_ids: &[DeliverableId],
-		reason: &NonEmptyReason,
-		recorded_at: DateTime<Utc>,
-	) -> aidash_application::Result<Vec<(Uuid, TaintRecord)>> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		let records = apply_correction_request_in(
-			tx.as_mut(),
-			tenant.as_str(),
-			source_event_id,
-			correction_task_id,
-			drive_versions,
-			deliverable_ids,
-			reason,
-			recorded_at,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(records)
-	}
-
-	async fn record_waivers(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		waivers: &[TaintWaiver],
-	) -> aidash_application::Result<()> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		record_waivers_in(tx.as_mut(), tenant.as_str(), root_task_id, waivers).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-
-	async fn verify_unblocked_dispatch(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		task_id: &str,
-		pinned_inputs: &BTreeSet<DeliverableId>,
-	) -> aidash_application::Result<TaintEvaluation> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		let eval = verify_unblocked_dispatch_in(
-			tx.as_mut(),
-			tenant.as_str(),
-			root_task_id,
-			task_id,
-			pinned_inputs,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(eval)
-	}
-
-	async fn verify_deliverable_reuse(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		consumer_task_id: &str,
-		pinned_inputs: &BTreeSet<DeliverableId>,
-	) -> aidash_application::Result<TaintEvaluation> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		let eval = verify_deliverable_reuse_in(
-			tx.as_mut(),
-			tenant.as_str(),
-			root_task_id,
-			consumer_task_id,
-			pinned_inputs,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(eval)
-	}
-
-	async fn verify_clean_parent_completion(
-		&self,
-		scope: &TenancyScope,
-		root_task_id: Uuid,
-		parent_task_id: &str,
-		pinned_inputs: &BTreeSet<DeliverableId>,
-	) -> aidash_application::Result<TaintEvaluation> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(aidash_application::Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::PolicyDenied,
-			))?;
-		let mut tx = self.store.pool.begin(scope).await?;
-		let eval = verify_clean_parent_completion_in(
-			tx.as_mut(),
-			tenant.as_str(),
-			root_task_id,
-			parent_task_id,
-			pinned_inputs,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(eval)
 	}
 
 	async fn roots_with_confirmed_taints(

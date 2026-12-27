@@ -29,6 +29,27 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+async fn seed_tool_call(pool: &aidash_server::database::native::Pool, run: Uuid, pending: Value) {
+	use aidash_server::database::lock_order::{LockKey, LockResource, execute_update_for};
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let updated = execute_update_for(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		true,
+		|update| {
+			update
+				.value("phase", "TOOL_CALL")
+				.value("pending", pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
+	tx.commit().await.unwrap();
+}
+
 /// The first tool result in a Run's history. Run-start memory recall (#852)
 /// may record a history entry before it.
 fn first_result(context: &Value) -> &Value {
@@ -196,13 +217,25 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		}
 		assert_eq!(current.control.as_str(), "ACTIVE", "{:?}", current.causes);
 		let error = first_result(&json!(current.context))["event"]["result"]["error"].to_string();
-		let expected = match mode {
-			"policy" | "ancestor_policy" => "federation.execute",
-			"catalog" => "Catalog Approval",
-			"unreachable" => "unreachable",
+		let expected: &[&str] = match mode {
+			"policy" | "ancestor_policy" => &["federation.execute"],
+			"catalog" => &[
+				"Catalog Approval",
+				r#""code":"target_catalog_approval""#,
+				r#""same_call":"fails_again""#,
+			],
+			// The destination has no route. A Node that does not answer is the
+			// same refusal, so it claims no more than this.
+			"unreachable" => &[
+				"unreachable",
+				r#""code":"target_node_unreachable""#,
+				r#""same_call":"unknown""#,
+			],
 			_ => unreachable!(),
 		};
-		assert!(error.contains(expected), "{error}");
+		for part in expected {
+			assert!(error.contains(part), "{error}");
+		}
 		assert!(!error.contains("agent_discover returned"), "{error}");
 		assert!(!error.contains(&run.home_node), "{error}");
 		if mode == "unreachable" {
@@ -398,35 +431,14 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		{"id":"read-missing","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/missing.md"}},
 		{"id":"read-guide","name":"skill_read","arguments":{"skill":{"id":"guide","version":"1.0.0"},"path":"references/guide.md"}}
 	],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(
 			json!({"response":response,"cursor":0,"request_window":120000,"request_tokens":0}),
-		);
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+		),
+	)
+	.await;
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1124,8 +1136,10 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		.into_iter()
 		.find(|r| r.task_id == second_id)
 		.unwrap();
-	{ let query_bind_1 = observer.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'TOOL_CALL'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder))
-        .execute(f.store.pool.fixture_driver()).await }.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		observer.id,
+		common::tool_pending(json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0}))).await;
 	Harness {
 		federation: f.clone(),
 	}
@@ -1299,33 +1313,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"child","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = parent_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		parent_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	// Pause the worker at the child's approval so it has its parent lease before
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
@@ -1470,33 +1463,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	);
 	harness.worker_once().await.unwrap();
 	let response = json!({"text":"","tool_calls":[{"id":"effect","name":"plugin_0","arguments":{}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = child_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		child_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	Harness {
 		federation: f.clone(),
 	}
@@ -1753,33 +1725,12 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	harness.worker_once().await.unwrap();
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let response = json!({"text":"","tool_calls":[{"id":"effect","name":"plugin_0","arguments":{}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	// Generic HTTP has no admitted replay guarantee and requires an exact
 	// human decision before the serialization boundary is exercised.
 	harness.worker_once().await.unwrap();
@@ -2059,6 +2010,15 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.find(|definition| definition["definition"]["kind"] == "agent")
 		.expect("the admitted Run pins its Agent");
 	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
+	// A historical snapshot also embeds full Registry entries on resolved
+	// bindings. The inspection projection must handle both copies.
+	let binding = context["binding_snapshot"]["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["alias"] == "plugin_0")
+		.expect("the admitted Run pins the HTTP tool");
+	binding["definition"]["skills"] = json!([]);
 	{
 		use reinhardt::query::{Alias, Expr, ExprTrait as _};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -2294,33 +2254,12 @@ async fn malformed_scoped_delegation_arguments_remain_model_correctable(
 		}],
 		..Default::default()
 	};
-	{
-		let query_bind_1 = run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	harness.worker_once().await.unwrap();
 	let run = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
@@ -2535,7 +2474,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	let context = json!(run.context);
 	let error = first_result(&context)["event"]["result"]["error"].to_string();
-	assert!(error.contains("was not found in this Thread"), "{error}");
+	assert!(error.contains(r#""code":"not_found""#), "{error}");
 	let denials: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -4297,7 +4236,7 @@ mod approval_modes {
 		let results = tool_results(&finished);
 		assert_eq!(results.len(), 1, "{results:?}");
 		assert!(
-			results[0].contains("continue on your own judgment"),
+			results[0].contains("The person asked not to be asked."),
 			"{results:?}"
 		);
 		assert_eq!(finished.phase().as_str(), "COMPLETED");
@@ -5962,33 +5901,12 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	let child_task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 	common::deliver_task(&f, parent_run.id, parent_run.thread_id, child_task).await;
 	let response = json!({"text":"","tool_calls":[{"id":"delegate","name":"task_delegate","arguments":{"task_id":child_task,"node_id":aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string(),"agent":{"id":"delegate","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0});
-	{
-		let query_bind_1 = parent_run.id;
-		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
-		sqlx::query(
-			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("phase"),
-					reinhardt::query::Expr::cust("'TOOL_CALL'"),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.execute(f.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
+	seed_tool_call(
+		&f.store.pool,
+		parent_run.id,
+		common::tool_pending(json!({"response":response,"cursor":0})),
+	)
+	.await;
 	assert!(harness.worker_once().await.unwrap());
 	let parent_after = f.store.run(&TEST_FIXTURE, parent_run.id).await.unwrap();
 	assert_ne!(
@@ -7747,10 +7665,12 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
+		"{result}"
+	);
 	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-leader@2.0.0 was not found"),
+		result.to_string().contains("subnode-leader@2.0.0"),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -7767,10 +7687,20 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	let rig = SubnodeRig::new(
 		&f,
 		&fixture.application,
-		&["subnode-leader", "subnode-second"],
+		&["subnode-leader", "subnode-second", "subnode-hidden"],
 		true,
 	)
 	.await;
+	// `subnode-hidden` stays registered and loses its Catalog Approval.
+	let (status, body) = request(
+		&fixture.application,
+		&rig.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":rig.node.node.as_str(),"entry":{"id":"subnode-hidden","version":"1.0.0"},"expected_revision":1,"enabled":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "withdraw subnode-hidden: {body}");
 	let created = rig
 		.inject(
 			"subnode_create",
@@ -7804,11 +7734,35 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		run.causes
 	);
 	let result = rig.result_of(rig.creator_run, call_id).await.unwrap();
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("registry entry subnode-second@2.0.0 was not found"),
+	assert_eq!(
+		result["error"]["code"], "subnode_member_unavailable",
 		"{result}"
+	);
+	assert!(
+		result.to_string().contains("subnode-second@2.0.0"),
+		"{result}"
+	);
+	// Without a version, an Agent the Run may not use reads as one that is not
+	// registered.
+	let absent = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-absent"}),
+			"add-absent-member",
+		)
+		.await;
+	let hidden = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden"}),
+			"add-hidden-member",
+		)
+		.await;
+	assert_eq!(
+		hidden.to_string(),
+		absent
+			.to_string()
+			.replace("subnode-absent", "subnode-hidden")
 	);
 	let added = rig
 		.inject(
@@ -7818,6 +7772,23 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 		)
 		.await;
 	assert_eq!(added["added"], true, "{added}");
+	// An exact version without a Catalog Approval is an authority pause.
+	assert!(
+		rig.script(
+			rig.creator_run,
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-hidden@1.0.0"}),
+			"add-unapproved-member",
+		)
+		.await
+	);
+	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	assert_eq!(
+		run.control,
+		aidash_domain::RunControl::Paused,
+		"{:?}",
+		run.causes
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7861,10 +7832,12 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 			"add-unknown-member",
 		)
 		.await;
+	assert_eq!(
+		unknown["error"]["code"], "subnode_member_unavailable",
+		"{unknown}"
+	);
 	assert!(
-		unknown["error"]
-			.as_str()
-			.is_some_and(|error| error.contains("subnode-unknown")),
+		unknown.to_string().contains("subnode-unknown@latest"),
 		"{unknown}"
 	);
 	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
@@ -10055,6 +10028,12 @@ async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_re
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
 	let files = LateFiles::new(&mut rig).await;
 	let member = files.late.member.id;
+	// Ordinary channel posts keep their original attachment metadata.
+	let read = json!({"kind":"attachment","id":files.attachment,"representation":"metadata"});
+	assert!(rig.script(member, "thread_read", read, "pixel-info").await);
+	let info = rig.result_of(member, "pixel-info").await.expect("a result");
+	assert_eq!(info["metadata"]["id"], json!(files.attachment), "{info}");
+	assert!(info["metadata"].get("sha256").is_none(), "{info}");
 	let arguments =
 		json!({"id":files.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()});
 	assert!(
@@ -10205,8 +10184,11 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 	let (status, body) = end_subnode(&rig).await;
 	assert_eq!(status, 200, "end: {body}");
 	assert_eq!(subnode_state(&rig, late.subnode).await, "dissolved");
+	// Without a preview domain the start is refused before the Subnode is looked at.
+	let mut store = f.store.clone();
+	store.preview_domain = Some("localhost".into());
 	let started = authority
-		.live_preview_start(&f.store, &late.member, "python3 -m http.server 8000", 8000)
+		.live_preview_start(&store, &late.member, "python3 -m http.server 8000", 8000)
 		.await;
 	let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM core_live_previews WHERE run_id = $1")
 		.bind(late.member.id)
@@ -11568,11 +11550,31 @@ async fn a_duty_tool_writes_nothing_once_the_runs_authority_is_withdrawn(
 		.find(|binding| binding["definition"]["config"]["operation"] == "task_wait")
 		.unwrap();
 	pinned["definition"]["config"]["operation"] = json!("workspace_wait");
-	former.context.binding_snapshot = serde_json::from_value(snapshot).unwrap();
+	former.context.binding_snapshot = serde_json::from_value(snapshot.clone()).unwrap();
+	// The test profile can omit Runner tools. Pin the operation to the
+	// same catalog tool so that the policy change is the only refusal.
+	let pinned = snapshot["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["definition"]["config"]["operation"] == "workspace_wait")
+		.unwrap();
+	pinned["definition"]["config"]["operation"] = json!("journal_query");
+	let mut journal = run.clone();
+	journal.context.binding_snapshot = serde_json::from_value(snapshot).unwrap();
+	let query = async || {
+		aidash_server::authorization::services::execution::testing::check_journal_query(
+			&f.store, &journal,
+		)
+		.await
+		.map(|()| Value::Null)
+	};
+	query().await.unwrap();
 	// Act: the policy takes the Agent's tools away, and the calls go on.
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"agent-tool-deny","effect":"deny","subjects":{"ids":[agent]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]}}));
 	publish(1, &policy).await;
 	for result in [
+		query().await,
 		common::duty_tools::agent_tool(&f, &run, "after", "duty_create", schedule("After")).await,
 		common::duty_tools::book(&f.store, &run, trigger).await,
 		common::duty_tools::book(&f.store, &former, trigger).await,

@@ -238,6 +238,7 @@ impl Bound {
 			run_id: run.into(),
 			code,
 			expected_session_id: None,
+			duty_thread_id: None,
 			cwd: Some(cwd.unwrap_or_else(|| ".".into())),
 			timeout_seconds: None,
 			background: true,
@@ -325,15 +326,25 @@ impl Bound {
 				.session(&session.operation_id, "python_session", &target)
 				.is_err()
 		{
-			let r = self
+			let expired = self
 				.scope
-				.record(&session.operation_id)
-				.map_err(|_| unavailable())?;
-			let stopping = r["interpreter_stopping"] == true && r["terminal_at"].is_null();
-			if r["pod_uid"] == target.uid && (r["status"] == "interrupted" || stopping) {
-				return Err(failure(Code::SessionInterrupted));
+				.command_file(&session.operation_id)?
+				.with_extension("expired");
+			if expired.try_exists().map_err(|_| unavailable())? {
+				// `expire_commands` never expires active or interrupted records,
+				// so an expired session record is a cleanly ended interpreter.
+				prior = None;
+			} else {
+				let r = self
+					.scope
+					.record(&session.operation_id)
+					.map_err(|_| unavailable())?;
+				let stopping = r["interpreter_stopping"] == true && r["terminal_at"].is_null();
+				if r["pod_uid"] == target.uid && (r["status"] == "interrupted" || stopping) {
+					return Err(failure(Code::SessionInterrupted));
+				}
+				prior = None;
 			}
-			prior = None;
 		}
 		let expected = expected.map(|id| id.to_string());
 		if expected.is_some() && prior.as_ref().map(|s| &s.operation_id) != expected.as_ref() {
@@ -379,11 +390,26 @@ impl Bound {
 		let id = operation(&request.operation_id)?.to_owned();
 		request.scratch_space_id.clone_from(&self.allocation);
 		let digest = request_identity(&json!(request));
-		if let Some(old) = load(&self.scope.command_file(&id)?)? {
-			if old["client_digest"] != digest || old["kind"] != "python_cell" {
-				return Err(failure(Code::CommandConflict));
+		{
+			let _lock = self.scope.execution_lock.lock().await;
+			self.scope.expire_commands()?;
+			if let Some(old) = load(&self.scope.command_file(&id)?)? {
+				if old["status"] == "refused" {
+					return Err(failure(Code::CommandRefused));
+				}
+				if old["client_digest"] != digest || old["kind"] != "python_cell" {
+					return Err(failure(Code::CommandConflict));
+				}
+				return self.reply(&old);
 			}
-			return self.reply(&old);
+			let expired = self.scope.command_file(&id)?.with_extension("expired");
+			if let Some(old) = load(&expired)? {
+				return Err(failure(if old["status"] == "refused" {
+					Code::CommandRefused
+				} else {
+					Code::CommandConflict
+				}));
+			}
 		}
 		if text(&request.code)?.len() > 65536 {
 			return Err(bad());
@@ -535,6 +561,9 @@ impl Bound {
 			match load(&path)? {
 				Some(record) => record,
 				None => {
+					if load(&path.with_extension("expired"))?.is_some() {
+						return Err(failure(Code::CommandNotFound));
+					}
 					let refused = json!({
 						"operation_id": id,
 						"kind": "preview",

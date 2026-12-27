@@ -60,14 +60,6 @@ pub enum RunControlState {
 }
 
 impl RunControlState {
-	pub fn as_control(self) -> RunControl {
-		match self {
-			Self::Active => RunControl::Active,
-			Self::Paused(_) => RunControl::Paused,
-			Self::Cancelled => RunControl::Cancelled,
-		}
-	}
-
 	pub fn pause_owner(self) -> Option<PauseOwner> {
 		match self {
 			Self::Paused(owner) => Some(owner),
@@ -530,6 +522,17 @@ impl RunActivity {
 			return Self::Suspended(WaitResolver::from_pause_owner(owner));
 		}
 		if control == RunControlState::Cancelled {
+			if let RunState::Waiting(wait) = state
+				&& let WaitingState::FailureDelivery {
+					last_delivery_error,
+					..
+				} = wait.as_ref()
+				&& !crate::run_state::failure_delivery_immediate(
+					RunControl::Cancelled,
+					last_delivery_error.as_deref(),
+				) {
+				return Self::Suspended(WaitResolver::from_recovered_waiting(wait, recovery));
+			}
 			return Self::Runnable;
 		}
 		if let RunState::Waiting(wait) = state {

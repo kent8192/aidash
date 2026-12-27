@@ -12,7 +12,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import migration_inventory
+from migration_inventory import validate_ledger
 import secrets
 import subprocess
 import tempfile
@@ -36,31 +37,7 @@ QUERIES = {
 
 
 def migration_identities():
-    """Read every native source; refuse missing or duplicate migration headers."""
-    sources = {
-        str(path): path.read_text()
-        for path in sorted((ROOT / "server/migrations").glob("*/*.rs"))
-    }
-    identities = set()
-    for path, source in sources.items():
-        headers = re.findall(
-            r'Migration::new\(\s*"([^"\n]+)"\s*,\s*"([^"\n]+)"\s*\)', source
-        )
-        if len(headers) != 1 or "// reinhardt-migration-source: 1" not in source:
-            raise RuntimeError("invalid native migration header: " + path)
-        name, app = headers[0]
-        identity = (app, name)
-        if identity in identities:
-            raise RuntimeError("duplicate native migration identity: " + repr(identity))
-        identities.add(identity)
-    if not identities:
-        raise RuntimeError("native migration history is empty")
-    return identities
-
-
-def validate_ledger(records, expected):
-    actual = [(record["app"], record["name"]) for record in records]
-    return len(actual) == len(set(actual)) and set(actual) == expected
+    return migration_inventory.migration_identities(ROOT)
 
 
 def reference_history():

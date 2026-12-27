@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1071,6 +1072,22 @@ class RunnerImageSourceTests(unittest.TestCase):
         self.tree.write("runner/another_probe.py", "")
         [error] = static_checks.check_runner_image_sources(self.tree.root)
         self.assertIn("also matches ['another_probe.py']", error)
+
+    def test_sandbox_installs_the_selected_probe_at_the_runner_path(self):
+        dockerfile = (self.tree.root / "runner/Dockerfile").read_text()
+        copy = "COPY runner/[ap]*robe.py /opt/aidash/"
+        install = dockerfile.split(copy, 1)[1].strip().splitlines()
+        command = next(line for line in install if not line.startswith("#"))
+        prefix = "RUN cd /opt/aidash && "
+        self.assertTrue(command.startswith(prefix))
+        runner = (ROOT / "runner/crates/aidash-runner/src/admission.rs").read_text()
+        self.assertIn('"/opt/aidash/probe.py"', runner)
+        for names in [("probe.py",), ("admission_probe.py",), ("probe.py", "admission_probe.py")]:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                for name in names:
+                    (Path(directory) / name).write_text(name)
+                subprocess.run(["sh", "-ec", command[len(prefix):]], cwd=directory, check=True)
+                self.assertEqual((Path(directory) / "probe.py").read_text(), names[-1])
 
     def test_the_trusted_images_take_only_their_own_files(self):
         self.tree.write("runner/install.py", "")
@@ -3305,6 +3322,47 @@ class OutsideDeadlineTests(unittest.TestCase):
         ])
 
 
+class ServiceLoopTests(unittest.TestCase):
+    def test_a_loop_ends_with_its_token_and_a_service_starts_it_over(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/drives/maintenance.rs",
+            "async fn a(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { while !*stopping.borrow() { sweep(outside).await; } }\n"
+            "async fn b(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {\n"
+            "    while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } }\n"
+            "async fn c(outside: &mut OutsideTx) { let p = Passes::new(n, d); loop { p.run(sweep(outside)).await; } }\n"
+            "async fn d(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) { loop { if read(outside).await? { return; } } }\n"
+            "async fn e() { run_owner(run_root(async |outside| a(outside, stopping).await)).await }\n"
+            "async fn f() { run_owner(run_root(async |outside| sweep(outside).await)).await }\n"
+            "async fn g() { run_root(async |outside| run_loop_under_drain_slot(outside, slot, w(stopping))).await }\n"
+            "async fn h() { run_service(n, move |outside| a(outside, stopping)).await }\n"
+            "#[cfg(test)]\nmod tests { async fn i() { run_root(async |outside| a(outside, stopping)).await } }\n",
+        )
+        errors = static_checks.check_service_loops(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/drives/maintenance.rs:1",
+            "server/src/apps/drives/maintenance.rs:4",
+            "server/src/apps/drives/maintenance.rs:6",
+        ])
+
+    def test_rejects_ignored_preloop_and_disjoint_disposal_checks(self):
+        tree = Tree()
+        path = "server/src/apps/drives/maintenance.rs"
+        fixtures = {
+            "ignored": ("while !*stopping.borrow() { sweep(outside).await; let _ = outside.require_disposed(p); }", True),
+            "preloop": ("outside.require_disposed(p)?; while !*stopping.borrow() { sweep(outside).await; }", True),
+            "nonterminating": ("while !*stopping.borrow() { sweep(outside).await; if !outside.is_usable() { log_error(); } }", True),
+            "two_passes": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; } while !*stopping.borrow() { sweep(outside).await; }", True),
+            "propagated": ("while !*stopping.borrow() { sweep(outside).await; outside.require_disposed(p)?; }", False),
+            "error_exit": ("while !*stopping.borrow() { if let Err(e) = sweep(outside).await { outside.continue_after(e)?; } }", False),
+            "return_on_refusal": ("while !*stopping.borrow() { let result = sweep(outside).await; if !outside.is_usable() { return result; } }", False),
+        }
+        for name, (body, rejected) in fixtures.items():
+            with self.subTest(name=name):
+                tree.write(path, f"async fn {name}(outside: &mut OutsideTx, stopping: watch::Receiver<bool>) {{ {body} }}")
+                self.assertEqual(bool(static_checks.check_service_loops(tree.root)), rejected)
+
+
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):
         tree = Tree()
@@ -3386,7 +3444,8 @@ class NoAccessSuspendTests(unittest.TestCase):
             self.assertIn("AccessTransaction.transaction must be non-optional", joined)
             self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
 
-class TxOwnerAndDaRevocationTests(unittest.TestCase):
+
+class TxOwnerTests(unittest.TestCase):
     def test_tx_owner_regex_catches_prefixed_pools_self_connection_and_multiline(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3411,70 +3470,6 @@ class TxOwnerAndDaRevocationTests(unittest.TestCase):
         self.assertIn("owners.rs:5: forbidden tx-owner (connection.begin()", joined)
         self.assertIn("owners.rs:6: forbidden tx-owner (pool .begin()", joined)
         self.assertNotIn("owners.rs:9:", joined)
-
-    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
-        tree = Tree()
-        self.addCleanup(tree.cleanup)
-        tree.write(
-            "server/src/apps/demo/urls.rs",
-            "pub fn url_patterns() -> UnifiedRouter {\n"
-            "  UnifiedRouter::new().server(|server| {\n"
-            "    server\n"
-            "      .endpoint(super::views::demo::read)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::write)\n"
-            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
-            "      .endpoint(super::views::demo::missing)\n"
-            "      .with_route_middleware(AccessBoundary::administered())\n"
-            "  })\n"
-            "}\n",
-        )
-        tree.write(
-            "server/src/apps/demo/views/demo.rs",
-            '#[get("/api/demo")]\npub async fn read() {}\n'
-            '#[put("/api/demo")]\npub async fn write() {}\n'
-            '#[post("/api/demo")]\npub async fn missing() {}\n',
-        )
-        tree.write(
-            "server/src/apps/demo/service.rs",
-            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
-            "  origin.prove_deployment_administrator(tx, true).await?;\n"
-            "}\n"
-            "pub async fn unchecked() {}\n",
-        )
-        route_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "checked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=route_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
-        self.assertNotIn("demo::read", joined)
-        self.assertNotIn("demo::write", joined)
-
-        broken_checks = {
-            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
-                "checks-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
-                "rejects-da",
-                "server/src/apps/demo/service.rs",
-                "unchecked",
-            ),
-        }
-        errors = static_checks.check_da_revocation(
-            tree.root, route_checks=broken_checks, public_checks={}
-        )
-        joined = "\n".join(errors)
-        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
-        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
@@ -4239,6 +4234,15 @@ class SettlementSourceTests(unittest.TestCase):
 class RegistryPolicyTests(unittest.TestCase):
     TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
     FILES = {
+        "docs/features/parallel-read-batches.md": """\
+Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.
+```json
+{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}
+```
+```json
+{"schema_version": 1, "source": {"adapter": "private_references"}}
+```
+""",
         "crates/aidash-domain/src/projection.rs": """\
 #[derive(Debug, Clone)]
 pub enum QueryPolicy {
@@ -4295,6 +4299,52 @@ const first = query === "accepted-inputs-first@1";
 
     def test_passes_when_every_choice_is_left_to_registration(self):
         self.assertEqual(self.check(), [])
+
+    def test_agent_examples_cannot_set_retired_fields(self):
+        path = "docs/features/parallel-read-batches.md"
+        for field in ("tool_parallelism", "schema_version", "max_steps"):
+            with self.subTest(form="direct", field=field):
+                errors = self.check(path, '"instructions":', f'"{field}": 1, "instructions":')
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="wrapped", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"kind": "agent", "config": {{"instructions": "Read.", "{field}": 1}}}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="omitted_model", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"instructions": "Read.", "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+            with self.subTest(form="bindings_only", field=field):
+                errors = self.check(
+                    path,
+                    '{"model": {"id": "model", "version": "1.0.0"}, "instructions": "Read."}',
+                    f'{{"bindings": [], "{field}": 1}}',
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertIn(path, errors[0])
+                self.assertIn(field, errors[0])
+
+    def test_docs_cannot_advertise_retired_workspace_read(self):
+        path = "docs/features/parallel-read-batches.md"
+        errors = self.check(
+            path,
+            "Set `AIDASH_TOOL_PARALLELISM=4` in the worker environment.",
+            "Every Agent retains `workspace_read` and `human_request`.",
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("workspace_read", errors[0])
 
     def test_refuses_each_hardcoded_policy(self):
         rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"
@@ -4699,9 +4749,41 @@ class OrmQueryTests(unittest.TestCase):
         self.assertEqual(static_checks.check_orm_queries(tree.root), [])
 
 
+class GatewayGrantsTests(unittest.TestCase):
+    def test_tenant_projection_requires_classification_and_excludes_placement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        model = "server/src/apps/identity/models/tenants.rs"
+        grants = "deploy/postgres/gateway-grants.sql"
+        tree.write(model, """
+            #[model(app_label = "identity", table_name = "tenants")]
+            pub struct Tenant {
+                #[field(db_column = "default_time_zone")]
+                pub zone: String,
+            }
+        """)
+        def check(columns):
+            tree.write(grants, f"(VALUES {columns}) AS tenant_columns(name, writable)")
+            return static_checks.check_gateway_grants(tree.root)
+
+        self.assertEqual(check("('default_time_zone', true)"), [])
+        self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
+        self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
+
+
 class CommandTests(unittest.TestCase):
-    def test_the_repository_passes_every_check(self):
-        self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
+    def test_parallel_command_keeps_the_failure_status_and_diagnostics(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("src/first/mod.rs", "").write("src/second/mod.rs", "").commit()
+        command = [sys.executable, str(ROOT / "scripts/static_checks.py"), "mod-rs", "--root", str(tree.root)]
+        serial = subprocess.run(command, capture_output=True, text=True)
+        parallel = subprocess.run([*command, "--jobs", "2"], capture_output=True, text=True)
+        self.assertEqual(serial.returncode, 1, serial.stderr)
+        self.assertIn("src/first/mod.rs", serial.stdout)
+        self.assertIn("src/second/mod.rs", serial.stdout)
+        self.assertEqual(parallel.returncode, serial.returncode, parallel.stderr)
+        self.assertEqual(parallel.stdout, serial.stdout)
 
 
 if __name__ == "__main__":

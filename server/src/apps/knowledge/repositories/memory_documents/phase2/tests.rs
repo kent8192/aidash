@@ -294,6 +294,71 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	tx.commit().await.unwrap();
 }
 
+/// The retired graph stopped after 64 visits. One source now contributes
+/// to more Episodes than even a single maintenance page can list.
+#[rstest]
+#[tokio::test]
+async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuild(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "calibration.md");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let original = source(&mut tx).await.unwrap();
+	let first = episode(&mut tx, &target, [original].into(), "obsolete calibration")
+		.await
+		.unwrap();
+	let (_, inherited) = read_revision(&mut tx, TENANT, "alice", first.id, first.revision, None)
+		.await
+		.unwrap();
+	let mut ids = vec![first.id];
+	for n in 0..129 {
+		let mut refs = inherited.clone();
+		refs.insert(source(&mut tx).await.unwrap());
+		let derived = episode(&mut tx, &target, refs, &format!("derived calibration {n}"))
+			.await
+			.unwrap();
+		ids.push(derived.id);
+	}
+	let kept = source(&mut tx).await.unwrap();
+	episode(&mut tx, &target, [kept].into(), "independent measurement")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let before = active(&mut tx, &target).await.unwrap();
+	assert!(sources(&mut tx, &before).await.unwrap().contains(&original));
+	withdraw(&mut tx, TENANT, original.source_id, Kind::Deletion)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	// No maintenance pass has run since the deletion committed.
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let affected = documents(&mut tx, TENANT, ids).await.unwrap();
+	assert_eq!(affected.len(), 130);
+	assert!(affected.iter().all(|doc| doc.revoked));
+	assert!(matches!(
+		read_revision(&mut tx, TENANT, "alice", before.id, before.revision, None).await,
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		))
+	));
+	tx.commit().await.unwrap();
+
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let rebuilt = active(&mut tx, &target).await.unwrap();
+	assert!(rebuilt.body.contains("independent measurement"));
+	assert!(!rebuilt.body.contains("derived calibration"));
+	assert_eq!(sources(&mut tx, &rebuilt).await.unwrap(), [kept].into());
+	tx.commit().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_closed(

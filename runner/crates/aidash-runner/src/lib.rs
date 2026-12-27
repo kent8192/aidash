@@ -19,10 +19,21 @@ use axum::{
 	routing::{get, post},
 };
 use serde::Serialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+	collections::HashMap,
+	sync::Arc,
+	time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
+fn now() -> f64 {
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_secs_f64()
+}
 
 #[derive(Serialize)]
 pub struct Handshake {
@@ -122,6 +133,8 @@ async fn boundary(
 			let method = req.method().clone();
 			let path = req.uri().path().to_owned();
 			let id = req.headers().get("x-request-id").cloned();
+			use hyper::body::Body as _;
+			let has_body = !req.body().is_end_stream();
 			let access = req.extensions().get::<listener::Access>();
 			let health_probe = matches!(path.as_str(), "/v1/health" | "/v3/health");
 			let mut r = match access {
@@ -143,6 +156,14 @@ async fn boundary(
 				_ => access_refused(StatusCode::FORBIDDEN).into_response(),
 			};
 			r = refusal::code_framework_errors(&method, r);
+			// Authentication and body extractors can reject a request before
+			// consuming it. Never offer that HTTP/1 connection for reuse.
+			if has_body && r.status().is_client_error() {
+				r.headers_mut().insert(
+					axum::http::header::CONNECTION,
+					axum::http::HeaderValue::from_static("close"),
+				);
+			}
 			if let Some(id) = id {
 				r.headers_mut().insert("x-request-id", id);
 			}

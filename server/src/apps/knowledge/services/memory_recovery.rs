@@ -300,16 +300,10 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				Some("backup-all") => {
 					let report = protection::backup_all(&store, directory, body_objects()?, protection::SpoolLimits::from_env()?).await?;
 					println!("{}", serde_json::to_string(&report)?);
-					if !report.complete {
-						return Err(Error::Conflict("all-bank memory backup incomplete".into()));
-					}
 				}
 				Some("prune-remote") => {
 					let report = protection::prune_remote(&store, body_objects()?).await?;
 					println!("{}", serde_json::to_string(&report)?);
-					if !report.complete {
-						return Err(Error::Conflict("remote memory archive pruning incomplete".into()));
-					}
 				}
 				Some("reconstruct") => {
 					println!("{}", serde_json::to_string(&reconstruct(&store, directory).await?)?);

@@ -9,8 +9,8 @@
 //! used.
 
 use crate::{
-	Controller, ExternalAgentControl, Reply, absent, allocation, bad, conflict, journal, refusal,
-	refusal::unwritten, unavailable,
+	Controller, ExternalAgentControl, Reply, absent, allocation, bad, conflict, journal, now,
+	refusal, refusal::unwritten, unavailable,
 };
 use aidash_runner_protocol::{
 	ExecutionPodErrorCode as Code,
@@ -30,7 +30,7 @@ use std::{
 	fs,
 	path::PathBuf,
 	sync::Arc,
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::Duration,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -56,14 +56,6 @@ struct Jobs {
 }
 
 const ACP: &str = "/usr/local/bin/aidash-acp";
-
-fn now() -> f64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default()
-		.as_secs_f64()
-}
-
 fn missing() -> crate::Failure {
 	absent("unknown External Agent job")
 }

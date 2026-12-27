@@ -114,6 +114,42 @@ fn notify(channel: &mut Option<io::PipeWriter>, v: &Value) {
 		let _ = writeln!(f, "{v}");
 	}
 }
+/// A slow stop may publish an interim receipt once. The subreaper must
+/// keep ownership until waitpid proves there are no children left.
+struct Termination {
+	started: Instant,
+	reason: &'static str,
+	reported: bool,
+}
+
+impl Termination {
+	fn poll(&mut self, reaped: bool, signalled: bool) -> Option<&'static str> {
+		if reaped {
+			Some(self.reason)
+		} else if !self.reported && (!signalled || self.started.elapsed() >= Duration::from_secs(5))
+		{
+			self.reported = true;
+			Some("termination_unconfirmed")
+		} else {
+			None
+		}
+	}
+}
+
+#[test]
+fn a_slow_stop_is_confirmed_only_after_reaping() {
+	for (reason, signalled) in [("timed_out", true), ("stopped", false)] {
+		let mut stop = Termination {
+			started: Instant::now() - Duration::from_secs(if signalled { 6 } else { 0 }),
+			reason,
+			reported: false,
+		};
+		assert_eq!(stop.poll(false, signalled), Some("termination_unconfirmed"));
+		assert_eq!(stop.poll(false, true), None);
+		assert_eq!(stop.poll(true, true), Some(reason));
+	}
+}
+
 fn reap() -> bool {
 	loop {
 		let n = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
@@ -333,31 +369,44 @@ impl Request<'_> {
 			// Both end with the command: what it leaves running has no limit.
 			command_only &= !(self.adopt() && exited.is_some());
 			if termination.is_none() && (stopped || command_only) {
-				termination = Some((Instant::now(), if stopped { "stopped" } else { reason }));
+				termination = Some(Termination {
+					started: Instant::now(),
+					reason: if stopped { "stopped" } else { reason },
+					reported: false,
+				});
 				if exited.is_none() {
 					unsafe {
 						libc::kill(-(child.id() as i32), libc::SIGKILL);
 					}
 				}
 			}
-			if let Some((at, _)) = termination {
-				if at.elapsed() >= Duration::from_secs(5) {
-					break json!({"status":"termination_unconfirmed"});
-				}
+			if let Some(stop) = &mut termination {
 				#[cfg(target_os = "linux")]
-				if kill_children().is_err() {
-					break json!({"status":"termination_unconfirmed"});
+				let signalled = kill_children().is_ok();
+				#[cfg(not(target_os = "linux"))]
+				let signalled = true;
+				let reaped = exited.is_some() && reap();
+				if let Some(status) = stop.poll(reaped, signalled) {
+					if reaped {
+						break json!({"status":status,"exit_code":code});
+					}
+					// Losing the interim receipt must not abandon live children.
+					let _ = self.persist(id, &mut json!({"status":status}));
 				}
+				if stop.reported || !busy {
+					sleep(if stop.reported {
+						REQUEST_POLL
+					} else {
+						Duration::from_millis(10)
+					});
+				}
+				continue;
 			}
 			if let Some(at) = exited {
 				if reap() {
-					break json!({"status":termination.map_or("completed",|(_,s)|s),"exit_code":code});
+					break json!({"status":"completed","exit_code":code});
 				}
-				if self.adopt()
-					&& termination.is_none()
-					&& id == self.id
-					&& at.elapsed() >= Duration::from_secs(2)
-				{
+				if self.adopt() && id == self.id && at.elapsed() >= Duration::from_secs(2) {
 					let left = format!("{}.left", self.id);
 					ensure!(claim(&left, None)?, "adopted operation already exists");
 					for stream in ["stdout", "stderr"] {

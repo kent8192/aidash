@@ -140,6 +140,10 @@ async fn native_http_server_initializes_routes_authentication_and_persistence(
 					&& text
 						.lines()
 						.any(|line| line == "aidash_sse_backpressure_timeout_seconds 7")
+					&& text.lines().any(|line| {
+						line.starts_with("aidash_db_pool_max_connections{")
+							&& line.contains("pool=\"work\"")
+					})
 			},
 			std::time::Duration::from_secs(20),
 		)

@@ -28,7 +28,6 @@ struct Leases {
 	trace: Journal,
 	run: Uuid,
 	renewals: Mutex<VecDeque<Result<bool>>>,
-	controls: Mutex<VecDeque<Result<RunControl>>>,
 	times: Mutex<Vec<Instant>>,
 	blocked_renewal: Option<Arc<tokio::sync::Notify>>,
 	/// Told about every renewal from the renewal's own task.
@@ -37,6 +36,7 @@ struct Leases {
 	/// and hands out that task's hold, which stands for its rollback.
 	rollback: Mutex<Option<tokio::sync::oneshot::Sender<DisposalHold>>>,
 	panics: bool,
+	sqlstate: Mutex<Option<String>>,
 	run_drains: Arc<aidash_application::task_group::RunDrains>,
 }
 #[fixture]
@@ -45,12 +45,12 @@ fn leases() -> Leases {
 		trace: Arc::new(Mutex::new(vec![])),
 		run: Uuid::new_v4(),
 		renewals: Mutex::new(VecDeque::new()),
-		controls: Mutex::new(VecDeque::new()),
 		times: Mutex::new(vec![]),
 		blocked_renewal: None,
 		renewed: None,
 		rollback: Mutex::new(None),
 		panics: false,
+		sqlstate: Mutex::new(None),
 		run_drains: Arc::new(aidash_application::task_group::RunDrains::new()),
 	}
 }
@@ -105,14 +105,8 @@ impl WorkerLeases for Leases {
 			Error::TransactionPending | Error::TemporaryDatabase(_)
 		)
 	}
-	async fn control(&self, run: Uuid) -> Result<RunControl> {
-		assert_eq!(run, self.run);
-		self.trace.lock().unwrap().push("control");
-		self.controls
-			.lock()
-			.unwrap()
-			.pop_front()
-			.unwrap_or(Ok(RunControl::Active))
+	fn database_sqlstate(&self, _: &Error) -> Option<String> {
+		self.sqlstate.lock().unwrap().clone()
 	}
 	async fn try_claim_run(
 		&self,
@@ -135,11 +129,6 @@ impl WorkerLeases for Leases {
 		slot: usize,
 	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
 		self.run_drains.worker_slot_for(slot)
-	}
-	fn worker_drain(
-		&self,
-	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.run_drains.worker_slot()
 	}
 }
 
@@ -604,24 +593,6 @@ async fn failed_visibility_resume_prevents_recovery(leases: Leases) {
 	assert_eq!(
 		*trace.lock().unwrap(),
 		["cancel", "admit", "invoke", "finish", "resume", "drop"]
-	);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn committed_control_read_errors_do_not_cancel_inference(leases: Leases) {
-	*leases.controls.lock().unwrap() = VecDeque::from([
-		Err(Error::Unavailable("database offline".into())),
-		Ok(RunControl::Active),
-		Ok(RunControl::Paused),
-		Ok(RunControl::Cancelled),
-	]);
-	let started = Instant::now();
-	wait_for_cancellation(&leases, leases.run).await.unwrap();
-	assert_eq!(started.elapsed(), Duration::from_millis(750));
-	assert_eq!(
-		*leases.trace.lock().unwrap(),
-		["control", "control", "control", "control"]
 	);
 }
 
@@ -1495,6 +1466,9 @@ impl aidash_application::ports::execution::terminal::FailureScope for Failure {
 	async fn remote_grant(&mut self) -> Result<bool> {
 		panic!("an active Run is not a revoked cancellation")
 	}
+	async fn finish_cancelled_declaration(&mut self) -> Result<bool> {
+		panic!("an active Run is not a cancelled declaration")
+	}
 	async fn admit(&mut self) -> Result<()> {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
@@ -1606,5 +1580,180 @@ async fn terminal_delivery_joins_its_heartbeat_before_settling(mut leases: Lease
 			"finish",
 			"drop"
 		]
+	);
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for LogCapture {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(buf);
+		Ok(buf.len())
+	}
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+	type Writer = Self;
+	fn make_writer(&'a self) -> Self::Writer {
+		self.clone()
+	}
+}
+
+#[rstest]
+#[case::sqlstate_renewal_refused_takeover(
+	true,
+	false,
+	Some("40P01"),
+	false,
+	"40P01",
+	false,
+	"refused",
+	true,
+	true,
+	false
+)]
+#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
+	true,
+	false,
+	Some("40001"),
+	false,
+	"40001",
+	false,
+	"refused",
+	true,
+	true,
+	false
+)]
+#[case::sqlstate_renewal_kept(
+	true,
+	false,
+	Some("55P03"),
+	true,
+	"55P03",
+	false,
+	"renewed",
+	false,
+	true,
+	true
+)]
+#[case::fence_conflict_renewal_refused(
+	false,
+	true,
+	None,
+	false,
+	"unavailable",
+	true,
+	"refused",
+	true,
+	true,
+	false
+)]
+#[case::fence_conflict_renewal_kept(
+	false,
+	true,
+	None,
+	true,
+	"unavailable",
+	true,
+	"renewed",
+	false,
+	true,
+	true
+)]
+#[case::non_transient_error_skips_renewal(
+	false,
+	false,
+	None,
+	false,
+	"unavailable",
+	false,
+	"not_attempted",
+	false,
+	false,
+	true
+)]
+#[tokio::test(start_paused = true)]
+async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
+	leases: Leases,
+	#[case] outage: bool,
+	#[case] fence_conflict: bool,
+	#[case] sqlstate: Option<&'static str>,
+	#[case] renew_ok: bool,
+	#[case] expected_sqlstate: &str,
+	#[case] expected_fence: bool,
+	#[case] expected_renewal: &str,
+	#[case] expected_lost: bool,
+	#[case] expected_renew_call: bool,
+	#[case] expected_save: bool,
+) {
+	use tracing::instrument::WithSubscriber;
+
+	*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
+	if expected_renew_call {
+		leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
+	}
+	let mut scope = Scope::new(&leases);
+	scope.outage = outage;
+	scope.lease_lost = fence_conflict;
+	let leases = Arc::new(leases);
+	let capture = LogCapture::default();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::INFO)
+		.with_writer(capture.clone())
+		.finish();
+
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
+	))
+	.with_subscriber(subscriber)
+	.await
+	.unwrap();
+
+	let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+	assert!(
+		logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
+			|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
+		"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
+	);
+	assert!(
+		logs.contains(&format!("fence_conflict={expected_fence}")),
+		"missing fence_conflict={expected_fence} in logs:\n{logs}"
+	);
+	assert!(
+		logs.contains(&format!("lease_renewal=\"{expected_renewal}\""))
+			|| logs.contains(&format!("lease_renewal={expected_renewal}")),
+		"missing lease_renewal={expected_renewal} in logs:\n{logs}"
+	);
+	assert!(
+		logs.contains(&format!("lease_lost={expected_lost}")),
+		"missing lease_lost={expected_lost} in logs:\n{logs}"
+	);
+	assert!(
+		!logs.contains("owner_changed")
+			&& !logs.contains("another worker")
+			&& !logs.contains("lease_renewed=true"),
+		"unexpected inferred ownership or unconditional renewal in logs:\n{logs}"
+	);
+	if expected_lost {
+		assert!(
+			logs.contains("lease_loss_reason=\"unknown\"")
+				|| logs.contains("lease_loss_reason=unknown"),
+			"missing lease_loss_reason=unknown in logs:\n{logs}"
+		);
+	}
+	let trace = leases.trace.lock().unwrap();
+	assert_eq!(
+		trace.contains(&"renew"),
+		expected_renew_call,
+		"unexpected renew call trace: {trace:?}"
+	);
+	assert_eq!(
+		trace.contains(&"recover"),
+		expected_save,
+		"unexpected recovery trace: {trace:?}"
 	);
 }

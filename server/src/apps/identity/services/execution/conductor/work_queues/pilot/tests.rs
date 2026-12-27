@@ -83,53 +83,6 @@ fn on_deep_stack<F>(
 	}
 }
 
-fn test_federation(store: Store) -> Federation {
-	let deployment = aidash_domain::nodes::DeploymentId::parse("aidash://topology-test").unwrap();
-	let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
-	let config = crate::config::Config {
-		smtp: None,
-		scratch_policy: Default::default(),
-		egress_prices: Default::default(),
-		credential_max_seconds: 90 * 24 * 60 * 60,
-		deployment,
-		endpoint: "http://localhost:8080".into(),
-		database_url: "postgres://localhost/test".into(),
-		database_auth_mode: aidash_domain::workload::DatabaseAuthMode::Local,
-		expected_database_role: None,
-		nats_url: "nats://localhost:4222".into(),
-		web_dir: "web/dist".into(),
-		lease_seconds: 30,
-		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
-			aidash_domain::offering::Offering::SelfHosted,
-		),
-		demo_data: false,
-		oidc: None,
-		sign_in: None,
-		marketplace: crate::config::marketplace::MarketplaceSettings {
-			endpoint: None,
-			connections: Vec::new(),
-			poll_seconds: 60,
-		},
-		common_auth: None,
-		common_issuers: None,
-		federation: true,
-		deployment_key: None,
-		tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
-		preview: None,
-		dashboard_origin: "http://localhost:3000".into(),
-		transaction_seed_key: [7; 32],
-		upload_expiry_seconds: 86_400,
-	};
-	Federation {
-		sandbox: Default::default(),
-		store,
-		registry,
-		config,
-		client: reqwest::Client::new(),
-		notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-	}
-}
-
 fn queue_doc_json(items: usize) -> serde_json::Value {
 	let specs: Vec<_> = (1..=items)
 		.map(|i| {
@@ -250,7 +203,7 @@ impl PilotCard {
 		let mut tx = env.begin().await;
 		let (thread, conductor) = env.seed_conducted_card(&mut tx, "Pilot Gate").await;
 		apply_topology(&env, &mut tx, thread, conductor.id).await;
-		let collector_task = task(&env, &mut tx, thread, Some(conductor.task_id), "Collect").await;
+		let collector_task = task(&env, &mut tx, thread, conductor.task_id, "Collect").await;
 		let collector = env
 			.seed_agent_run(&mut tx, thread, collector_task, "research")
 			.await;
@@ -279,7 +232,7 @@ impl PilotCard {
 		}
 		tx.commit().await.unwrap();
 		Self {
-			federation: test_federation(env.store.clone()),
+			federation: Federation::fixture(env.store.clone()),
 			env,
 			blobs,
 			_root: root,
@@ -371,7 +324,14 @@ impl PilotCard {
 		let mut access = Access::begin(&self.env.store, &self.env.alice).await?;
 		let result = async {
 			assert!(teams::lock_open_root(&mut access, self.thread).await?);
-			let created = task(&self.env, access.tx.native_mut(), self.thread, None, "Item").await;
+			let created = task(
+				&self.env,
+				access.tx.native_mut(),
+				self.thread,
+				self.root_task,
+				"Item",
+			)
+			.await;
 			work_queue_signals::mark_work_queue_item(
 				access.tx.native_mut(),
 				&self.env.tenant,
@@ -460,10 +420,33 @@ impl PilotCard {
 	async fn rebind_collector(&self, run: Option<Uuid>) {
 		let mut tx = self.env.begin().await;
 		let mut state = read(&mut tx, self.thread).await;
-		state.runtime.members.get_mut("collector").unwrap().run = run;
-		persist_state_in_tx(tx.as_mut(), self.thread, &mut state)
-			.await
-			.unwrap();
+		let member = &state.runtime.members["collector"];
+		let previous = member.run.unwrap();
+		let ended = Change::RunEnded {
+			run: previous,
+			task: member.task,
+			phase: aidash_domain::RunPhase::Completed,
+		};
+		let change = match run {
+			Some(run) => Change::RunBound {
+				participant: "collector".into(),
+				run,
+			},
+			None => Change::ParticipantLeft {
+				participant: "collector".into(),
+			},
+		};
+		for (key, change) in [("end", ended), ("replace", change)] {
+			state
+				.change_in(
+					&self.env.store,
+					tx.as_mut(),
+					change,
+					format!("{key}:{previous}"),
+				)
+				.await
+				.unwrap();
+		}
 		tx.commit().await.unwrap();
 	}
 
@@ -663,11 +646,12 @@ async fn read(tx: &mut native::Transaction, thread: Uuid) -> Saved {
 		.unwrap()
 }
 
+/// Each conducted Thread already owns its sole Root Task (ADR 0173).
 async fn task(
 	env: &FixtureEnv,
 	tx: &mut native::Transaction,
 	thread: Uuid,
-	parent_id: Option<Uuid>,
+	parent_id: Uuid,
 	title: &str,
 ) -> Uuid {
 	let new = NewTask {
@@ -677,7 +661,7 @@ async fn task(
 		goal: Some("Complete".into()),
 		requirements: json!({}),
 		dependencies: vec![],
-		parent_id,
+		parent_id: Some(parent_id),
 	};
 	env.store
 		.create_task_in(tx, thread, &new, "alice", None)
@@ -1123,7 +1107,19 @@ fn two_hosts_that_read_together_conclude_once(
 			..scripted(answer)
 		};
 		let now = Utc::now();
-		tokio::join!(card.step(now, &reader), card.step(now, &reader));
+		// Each host owns its transaction scope, even on this single-thread runtime.
+		let card = Arc::new(card);
+		let reader = Arc::new(reader);
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let peer = card.clone();
+				let other = reader.clone();
+				let second =
+					tokio::task::spawn_local(async move { peer.step(now, other.as_ref()).await });
+				card.step(now, reader.as_ref()).await;
+				second.await.unwrap();
+			})
+			.await;
 		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
 		let events = card.gate_events().await;
 		let failed = events
@@ -1185,7 +1181,14 @@ fn a_waiver_needs_the_gate_state_the_person_saw(#[from(database)] database: Data
 		assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
 		assert!(!card.admitted(2).await);
 		// Of two persons who saw the same gate, one decides.
-		let (first, second) = tokio::join!(waive(&card, epoch), waive(&card, epoch));
+		let card = Arc::new(card);
+		let (first, second) = tokio::task::LocalSet::new()
+			.run_until(async {
+				let peer = card.clone();
+				let second = tokio::task::spawn_local(async move { waive(&peer, epoch).await });
+				(waive(&card, epoch).await, second.await.unwrap())
+			})
+			.await;
 		assert_eq!(
 			usize::from(first.is_ok()) + usize::from(second.is_ok()),
 			1,
@@ -1598,7 +1601,7 @@ fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
 		let own = card.drive_file("out/b.txt", b"page b", b"page b").await;
 		let mut tx = card.env.begin().await;
 		let space_id = space_base(&card, &mut tx, &"a".repeat(64)).await;
-		let earlier = task(&card.env, &mut tx, card.thread, None, "Earlier").await;
+		let earlier = task(&card.env, &mut tx, card.thread, card.root_task, "Earlier").await;
 		work_queue_signals::mark_work_queue_item(&mut tx, &card.env.tenant, earlier)
 			.await
 			.unwrap();
@@ -1750,7 +1753,14 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 		// Others publish Y and then X. The version is the one that was read again.
 		let mut tx = card.env.begin().await;
 		for content in [&b"page b"[..], b"page a"] {
-			let worked = task(&card.env, &mut tx, card.thread, None, "Another Fold").await;
+			let worked = task(
+				&card.env,
+				&mut tx,
+				card.thread,
+				card.root_task,
+				"Another Fold",
+			)
+			.await;
 			let folded = Output {
 				place: Place::SpaceBase {
 					space_id,
@@ -1759,9 +1769,20 @@ fn a_moved_space_base_is_read_again(#[from(database)] database: DatabaseFuture) 
 				},
 				..output(space_id, 1, "out/a.txt", content)
 			};
-			lineage::outputs::record_in(tx.as_mut(), &card.env.tenant, worked, None, &[folded])
-				.await
-				.unwrap();
+			let producer = card
+				.env
+				.seed_agent_run(&mut tx, card.thread, worked, "research")
+				.await;
+			let recorded = lineage::outputs::record_in(
+				tx.as_mut(),
+				&card.env.tenant,
+				worked,
+				Some(producer.id),
+				&[folded],
+			)
+			.await
+			.unwrap();
+			assert_eq!(recorded.len(), 1);
 		}
 		let now = base_read(&card, &mut tx, space_id, read.version.as_str()).await;
 		assert!(now.position > read.position);
@@ -2012,8 +2033,10 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 				.unwrap();
 			let answer = super::super::super::resume_queue(
 				&mut access,
+				&card.federation,
 				&conductor,
 				&json!({"queue": QUEUE}),
+				&Default::default(),
 				"resume",
 			)
 			.await;
@@ -2060,7 +2083,7 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 
 		// The other team ends normally. Nothing stops it, but it has no work to resume.
 		let mut tx = card.env.begin().await;
-		let worked = task(&card.env, &mut tx, other, None, "Item").await;
+		let worked = task(&card.env, &mut tx, other, conductor.task_id, "Item").await;
 		work_queue_signals::mark_work_queue_item(&mut tx, &card.env.tenant, worked)
 			.await
 			.unwrap();
@@ -2218,16 +2241,23 @@ async fn conducted_hub_near_budget_stores_reference_only_idempotently_and_maps_r
 	let near_limit = ref_tokens;
 
 	// First delivery falls back to reference_only without creating any Thread Attachment spillover.
-	RunInput::team_message(
+	let (result, statements) = crate::egress_tests::statements::recorded(RunInput::team_message(
 		tx.as_mut(),
 		env.node.as_str(),
 		hub_run.id,
 		&message,
 		"team:spoke-note-1",
 		near_limit,
-	)
-	.await
-	.unwrap();
+	))
+	.await;
+	result.unwrap();
+	let writes = statements.iter().filter(|sql| {
+		sql.contains("run_inputs") && (sql.contains("INSERT INTO") || sql.contains("UPDATE "))
+	});
+	assert_eq!(writes.count(), 1, "a fresh input needs only one write");
+	// Check before redelivery, which can repair a missing message ID.
+	let first = RunInput::for_run(tx.as_mut(), hub_run.id).await.unwrap();
+	assert_eq!(first[0].message_id, Some(message.id));
 
 	// Idempotent redelivery succeeds without duplicating rows.
 	RunInput::team_message(

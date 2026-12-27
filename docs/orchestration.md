@@ -211,10 +211,16 @@ The page remains available while an atomic transaction blocks ordinary reads.
 
 Atomic-manifest recovery has a separate acceptance profile: `scripts/test-cluster.sh kubernetes transactions`. It uses independent Node databases, real Pod replacement at durable cuts, worker scaling and same-version rolling replacement, retaining case traces and durable diagnostics in `private/transaction-acceptance/`. The platform, transaction and remote-memory profiles are available for manual execution outside CI. See the [transaction evidence register](operations/transaction-acceptance.md); these functional fixtures do not establish mixed-version compatibility, availability or restore targets.
 
-The remote-memory profile is `scripts/test-cluster.sh kubernetes remote-memory`
-which provisions two HTTP Nodes with
-separate PostgreSQL databases with pgvector/PGroonga and deterministic providers. It
-kills the ordinary executor during inference, then generates a Home ancestor that
+The remote-memory profile, `scripts/test-cluster.sh kubernetes remote-memory`,
+provisions two HTTP Nodes, separate PostgreSQL databases with pgvector/PGroonga,
+and deterministic providers. Each Node approves a Workspace Retrieval source
+for its research Agent. The Home Tenant Administrator selects the embedding
+model before the driver creates a Thread index. The driver indexes four Thread
+messages and requires Home retrieval on the remote Grant. The provider checks
+the Native receipt for the shared message and, only for the exact executor,
+the message scoped to its Node, Agent and version.
+
+The profile kills the ordinary executor during inference, then generates a Home ancestor that
 creates a real child Task and prepares the child Agent at B. After approval it
 kills Home during a reserved embedding request, holds the outage until a durable
 retry, restarts both servers/worker and PostgreSQL, and verifies lineage, receipts,
@@ -280,9 +286,12 @@ python3 scripts/cluster_acceptance.py --kubeconfig /path/to/private.kubeconfig \
 ```
 
 The runner requires an explicit kubeconfig and creates a unique namespace. It
-provisions two Nodes and executes the research golden path on Node A using local
-OpenRouter-compatible protocol fixtures. A Tenant subject registers and approves
-the research definitions, submits the goal and answers Tool call approvals.
+provisions two Deployments and executes the research golden path on the default
+Node of a Tenant on Deployment A using a local OpenAI-compatible model fixture.
+A Tenant subject registers and approves the model, HTTP Tool and two Agents,
+discovers the researcher, opens a Thread on that Node and claims its root Task
+for the coordinator. The coordinator delegates to the researcher's discovered
+Node address. The Tenant subject answers Tool call approvals.
 The disposable fixtures provision core execution storage and a Provider Credential
 Store with temporary keys so the Agents' default bindings can be admitted.
 The runner kills Node A's worker after an effect, scales server/worker replicas, rolls

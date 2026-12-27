@@ -4,15 +4,15 @@
 //! `duty_events::caller_access`), delegates authorization and persistence to
 //! `collections::service`, and answers a refusal with a receipt that names it.
 use super::repository::{
-	AggregateParams, BatchOp, CollectionRef, CollectionRuleSpec, CollectionsError,
-	CollectionsErrorCode, RecordQueryParams,
+	AggregateParams, CollectionRef, CollectionRuleSpec, CollectionsError, CollectionsErrorCode,
+	RecordQueryParams,
 };
 use super::service::{self, CallContext};
 use crate::authorization::identity::SubjectIdentity;
 use crate::federation::Federation;
 use aidash_application::collections::{
 	CollectionCreateInput, CollectionRuleSetInput, RecordQueryInput, RecordWriteInput,
-	RecordWriteOp, RuleKindInput, RuleSetAction,
+	RuleKindInput, RuleSetAction,
 };
 use aidash_application::ports::authorization::ExecutionGrantRepository;
 use aidash_domain::collections::refusal::{CollectionArguments, CollectionRefusal};
@@ -126,8 +126,7 @@ async fn resolve_caller_identity(
 		))?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
-			.await
-			.map_err(aidash_application::Error::from)?
+			.await?
 			.map(|owner| owner.subject)
 			.ok_or(Stop::Refused(CollectionRefusal::NoPerson))?;
 	Ok(SubjectIdentity {
@@ -182,36 +181,6 @@ async fn resolve_collection_id_for_admin(
 	.await
 	.map(|col| col.id)
 	.map_err(map_tool_error)
-}
-
-fn convert_batch_ops(operations: Vec<RecordWriteOp>) -> Vec<BatchOp> {
-	operations
-		.into_iter()
-		.map(|op| match op {
-			RecordWriteOp::Insert { id, data, evidence } => BatchOp::Insert { id, data, evidence },
-			RecordWriteOp::Update {
-				id,
-				expected_version,
-				patch,
-				evidence,
-			} => BatchOp::Update {
-				id,
-				expected_version,
-				patch,
-				evidence,
-			},
-			RecordWriteOp::Delete {
-				id,
-				expected_version,
-				evidence,
-			} => BatchOp::Delete {
-				id,
-				expected_version,
-				evidence,
-			},
-			RecordWriteOp::Restore { id, evidence } => BatchOp::Restore { id, evidence },
-		})
-		.collect()
 }
 
 pub(crate) async fn execute(
@@ -508,9 +477,14 @@ async fn dispatch(
 				} => {
 					let col_id =
 						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
-					let ops = convert_batch_ops(operations);
 					let outcomes = service::batch_write(
-						f, &identity, &node, col_id, &ops, evidence, &call_ctx,
+						f,
+						&identity,
+						&node,
+						col_id,
+						&operations,
+						evidence,
+						&call_ctx,
 					)
 					.await
 					.map_err(map_tool_error)?;

@@ -74,6 +74,18 @@ fn settle_wait_is_event_only_and_cancelled_control_is_immediate() {
 	let cancelled = meta(RunPhase::Waiting, RunControl::Cancelled, t);
 	assert_eq!(
 		wake_schedule(&cancelled, &json!({"corrupt": true}), &json!({})),
+		WakeSchedule::REPAIR
+	);
+	let ordinary_cancelled = encode(
+		&RunState::Waiting(Box::new(WaitingState::Timer {
+			wake_at: t + Duration::minutes(10),
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&RecoveryState::default(),
+	)
+	.unwrap();
+	assert_eq!(
+		wake_schedule(&cancelled, &ordinary_cancelled, &json!({})),
 		WakeSchedule::IMMEDIATE
 	);
 }
@@ -353,6 +365,132 @@ fn an_unread_page_of_wait_events_continues_at_once() {
 				&context
 			),
 			WakeSchedule::IMMEDIATE
+		);
+	}
+}
+
+#[test]
+fn cancelled_failure_delivery_scheduling_and_wake_agree_across_backoff_and_edges() {
+	use crate::run_state::{SchedulingContract, contracts::derive_scheduling};
+
+	let t = now();
+	let future = t + Duration::minutes(10);
+	let past = t - Duration::seconds(5);
+	let recovery = RecoveryState::default();
+
+	// 1. Immediate first cancellation (no saved delivery error) ignores future wake_at.
+	let first_stop = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: future,
+		last_delivery_error: None,
+	}));
+	assert_eq!(
+		derive_scheduling(&first_stop, &recovery, RunControl::Cancelled),
+		SchedulingContract::WorkerNow
+	);
+	assert_eq!(
+		wake_schedule(
+			&meta(RunPhase::Waiting, RunControl::Cancelled, t),
+			&encode(&first_stop, &recovery).unwrap(),
+			&json!({}),
+		),
+		WakeSchedule::IMMEDIATE
+	);
+
+	// 2. Stopped retry with a future deadline obeys wake_at backoff.
+	let future_retry = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: future,
+		last_delivery_error: Some("Home refused authority".into()),
+	}));
+	assert_eq!(
+		derive_scheduling(&future_retry, &recovery, RunControl::Cancelled),
+		SchedulingContract::Deadline { wake_at: future }
+	);
+	assert_eq!(
+		wake_schedule(
+			&meta(RunPhase::Waiting, RunControl::Cancelled, t),
+			&encode(&future_retry, &recovery).unwrap(),
+			&json!({}),
+		),
+		WakeSchedule::timed(future)
+	);
+
+	// 3. Due retry (past deadline) remains timed at wake_at (<= now).
+	let due_retry = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: past,
+		last_delivery_error: Some("Home unavailable".into()),
+	}));
+	assert_eq!(
+		derive_scheduling(&due_retry, &recovery, RunControl::Cancelled),
+		SchedulingContract::Deadline { wake_at: past }
+	);
+	assert_eq!(
+		wake_schedule(
+			&meta(RunPhase::Waiting, RunControl::Cancelled, t),
+			&encode(&due_retry, &recovery).unwrap(),
+			&json!({}),
+		),
+		WakeSchedule::timed(past)
+	);
+
+	// 4. Ordinary cancelled Run (Timer wait or Ready with retry floor) stays immediate.
+	let ordinary_wait = RunState::Waiting(Box::new(WaitingState::Timer {
+		wake_at: future,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	let retry_floor = RecoveryState {
+		retry: Some(RetryState {
+			count: 1,
+			at: future,
+			waits: 0,
+		}),
+		..Default::default()
+	};
+	assert_eq!(
+		derive_scheduling(&ordinary_wait, &retry_floor, RunControl::Cancelled),
+		SchedulingContract::WorkerNow
+	);
+	assert_eq!(
+		wake_schedule(
+			&meta(RunPhase::Waiting, RunControl::Cancelled, t),
+			&encode(&ordinary_wait, &retry_floor).unwrap(),
+			&json!({}),
+		),
+		WakeSchedule::IMMEDIATE
+	);
+
+	// 5. Malformed cancelled FailureDelivery requires repair (never stranded behind failure_delivery filter).
+	let mut broken = encode(&future_retry, &recovery).unwrap();
+	broken["data"]["last_delivery_error"] = json!(5);
+	assert_eq!(
+		wake_schedule(
+			&meta(RunPhase::Waiting, RunControl::Cancelled, t),
+			&broken,
+			&json!({}),
+		),
+		WakeSchedule::REPAIR
+	);
+
+	// 6. Settle wait belongs to Card Writer even when cancelled.
+	let request_id = Uuid::from_u128(55);
+	let settle = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(ReadyState {}),
+	}));
+	for control in [RunControl::Active, RunControl::Cancelled] {
+		assert_eq!(
+			derive_scheduling(&settle, &recovery, control),
+			SchedulingContract::CardWriter { request_id }
+		);
+		assert_eq!(
+			wake_schedule(
+				&meta(RunPhase::Waiting, control, t),
+				&encode(&settle, &recovery).unwrap(),
+				&json!({}),
+			),
+			WakeSchedule::EVENT_ONLY
 		);
 	}
 }

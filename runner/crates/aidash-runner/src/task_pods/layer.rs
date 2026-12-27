@@ -244,7 +244,7 @@ impl Controller {
 		lease: i64,
 	) -> Reply<(bool, Option<String>)> {
 		let _lock = self.execution_lock.lock().await;
-		still_granted(lease)?;
+		still_granted(p, lease)?;
 		// A later generation may have started while this request waited.
 		self.refuse_replaced(p).await?;
 		let pod = self.kube.get(pod_name).await.map_err(|_| unavailable())?;
@@ -290,7 +290,12 @@ impl Controller {
 		else {
 			return Ok((deleted_pod, None));
 		};
-		let uid = claim.metadata.uid.clone().ok_or_else(unavailable)?;
+		let uid = claim
+			.metadata
+			.uid
+			.clone()
+			.filter(|uid| !uid.is_empty())
+			.ok_or_else(unavailable)?;
 		if named.is_some_and(|named| named != uid) {
 			return Ok((deleted_pod, None));
 		}
@@ -323,7 +328,10 @@ impl Controller {
 			));
 		}
 		if claim.metadata.deletion_timestamp.is_none() {
-			still_granted(lease)?;
+			// Removing the reader can outlast the lease.
+			still_granted(p, lease)?;
+			// `execution_lock` is held, so an API that does not answer must not
+			// keep every other Pod waiting.
 			tokio::time::timeout(CLAIM_WAIT, self.kube.delete_claim(claim_name, &uid))
 				.await
 				.map_err(|_| deletion_pending())?
@@ -344,7 +352,8 @@ impl Controller {
 			_ => return Err(bad()),
 		};
 		let _lock = self.execution_lock.lock().await;
-		still_granted(request.lease_expires_at)?;
+		still_granted(&p, request.lease_expires_at)?;
+		// A later generation may have started while this request waited.
 		self.refuse_replaced(&p).await?;
 		let (pod, claim) = self.held(&p).await?;
 		let pod = pod

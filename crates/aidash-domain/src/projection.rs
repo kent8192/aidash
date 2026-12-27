@@ -116,6 +116,20 @@ pub enum PromptCache {
 	Explicit,
 }
 
+/// Explicit prompt-cache TTL preference on an Agent definition (ADR 0267).
+/// Omitted means `auto`, which selects `1h` for Stint roles with cross-Stint
+/// waits on routes that support it, and `5m` elsewhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PromptCacheTtl {
+	#[default]
+	#[serde(rename = "auto")]
+	Auto,
+	#[serde(rename = "5m")]
+	FiveMinutes,
+	#[serde(rename = "1h")]
+	OneHour,
+}
+
 /// The Cache Scope of one request: the Tenant whose keyed salt starts
 /// `system`, and the Cache Salt Key version that derives it. The salt itself
 /// is computed only by the transport adapter and never enters the request

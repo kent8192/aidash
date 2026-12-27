@@ -25,6 +25,9 @@ impl Failure {
 	pub fn code(&self) -> &Code {
 		&self.body.code
 	}
+	pub fn message(&self) -> &str {
+		&self.body.message
+	}
 }
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {

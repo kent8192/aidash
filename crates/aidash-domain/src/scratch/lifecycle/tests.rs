@@ -952,7 +952,20 @@ fn idle_stop_requests_idle_stop_only_when_pod_is_live() {
 		),
 		Some(Ignored::Stale)
 	);
-	let ignored = next(&script.slot, &Event::IdleStop, at(4)).unwrap();
+	let generation = script.slot.pod.as_ref().unwrap().generation;
+	for time in [34, 64, 94, 334] {
+		script.run(Event::Tick, time);
+		let pod = script.slot.pod.as_ref().unwrap();
+		assert_eq!(pod.state, PodState::Stopped);
+		assert_eq!(pod.generation, generation);
+		assert!(
+			!script
+				.commands
+				.iter()
+				.any(|c| matches!(c, Command::EnsurePod { .. }))
+		);
+	}
+	let ignored = next(&script.slot, &Event::IdleStop, at(335)).unwrap();
 	assert!(ignored.commands.is_empty());
 	assert_eq!(ignored.ignored, Some(Ignored::Unexpected));
 }

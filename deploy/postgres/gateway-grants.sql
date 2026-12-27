@@ -14,13 +14,22 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO aidash_server', g.rel);
   END LOOP;
   IF to_regclass('public.tenants') IS NOT NULL THEN
-    -- UPDATE on a non-placement column permits worker row locks.
-    GRANT UPDATE (label) ON public.tenants TO aidash_worker;
-    FOR g IN SELECT attname FROM pg_attribute WHERE attrelid = 'public.tenants'::regclass
-      AND attname IN ('name','label','personal','created_at','created_by_kind','created_by_identity',
-                      'credential_max_seconds','conductor_model','goal_judge_model')
+    -- Classify the Tenant projection once. Historical schemas can lack newer
+    -- settings. Placement (home_cell) is never part of this allowlist.
+    FOR g IN
+      SELECT attname, writable FROM pg_attribute
+      JOIN (VALUES
+        ('name', false), ('personal', false), ('created_at', false),
+        ('created_by_kind', false), ('created_by_identity', false),
+        ('label', true), ('credential_max_seconds', true), ('conductor_model', true),
+        ('goal_judge_model', true), ('default_time_zone', true)
+      ) AS tenant_columns(col, writable) ON attname = col
+      WHERE attrelid = 'public.tenants'::regclass AND NOT attisdropped
     LOOP
       EXECUTE format('GRANT SELECT (%I) ON TABLE public.tenants TO aidash_worker, aidash_preview', g.attname);
+      IF g.writable THEN
+        EXECUTE format('GRANT UPDATE (%I) ON TABLE public.tenants TO aidash_worker', g.attname);
+      END IF;
     END LOOP;
   END IF;
   IF to_regclass('public.node_names') IS NOT NULL THEN

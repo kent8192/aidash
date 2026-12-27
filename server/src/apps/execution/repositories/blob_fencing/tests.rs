@@ -1410,6 +1410,51 @@ async fn tenants_never_share_a_marker_or_a_generation_key(#[future] database: Da
 
 #[rstest::rstest]
 #[tokio::test]
+async fn upload_quota_reuses_the_locked_counters(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let runtime = &rig.store.capabilities;
+	rig.set_retained_limit("acme", 9).await;
+	let mut tx = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	for (column, bytes) in [("used_bytes", 6), ("reserved_bytes", 3)] {
+		runtime
+			.adjust_quota_tx(&mut tx, "acme", bytes, column, false, 0)
+			.await
+			.unwrap();
+	}
+
+	// Converting the reservation fits exactly, but credit cannot exceed it.
+	let (result, statements) = crate::egress_tests::statements::recorded(
+		runtime.check_upload_quota(&mut tx, "acme", 3, true, 3),
+	)
+	.await;
+	result.unwrap();
+	assert_eq!(
+		statements
+			.iter()
+			.filter(|sql| sql.contains("core_quotas"))
+			.count(),
+		2,
+		"only initialize and lock the quota row: {statements:?}"
+	);
+	assert!(matches!(
+		runtime.check_upload_quota(&mut tx, "acme", 3, true, 4).await,
+		Err(crate::Error::Conflict(reason)) if reason == "TRANSFER_RESERVATION_CHANGED"
+	));
+	tx.commit().await.unwrap();
+
+	// Even the zero-byte update is refused when the limit falls below usage.
+	rig.set_retained_limit("acme", 5).await;
+	let mut tx = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	assert!(matches!(
+		runtime.check_upload_quota(&mut tx, "acme", 0, false, 0).await,
+		Err(crate::Error::Conflict(reason)) if reason == aidash_domain::capacity::storage_quota(9, 5)
+	));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn concurrent_promotes_near_the_limit_leave_one_recoverable_refusal(
 	#[future] database: DatabaseFixture,
 ) {

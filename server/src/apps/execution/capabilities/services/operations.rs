@@ -39,24 +39,22 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		let references_stopping = stopping.clone();
 		let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
 		loops.extend([
-			Box::pin(async move {
-				let repository =
-					crate::bootstrap::operation_processing_repository(&execution_store);
-				let runner = crate::bootstrap::runner_transport(&execution_store);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
+			Box::pin(crate::database::provider_io::run_service(
+				"capabilities.execution",
+				move |outside| {
+					let (store, stopping) = (execution_store.clone(), execution_stopping.clone());
+					Box::pin(async move {
 						aidash_runtime::capabilities::execution_loop(
 							outside,
-							&repository,
-							&runner,
-							execution_stopping,
+							&crate::bootstrap::operation_processing_repository(&store),
+							&crate::bootstrap::runner_transport(&store),
+							stopping,
 						)
 						.await
 						.map_err(crate::Error::from)
-					},
-				))
-				.await
-			}) as IsolatedLoop,
+					})
+				},
+			)) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
 				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
@@ -281,13 +279,6 @@ pub(crate) async fn task_layer_checkpoints(
 	Ok(())
 }
 
-#[cfg(test)]
-fn has_input_path_collision(files: &[FileEntry]) -> bool {
-	aidash_domain::capabilities::operations::has_input_path_collision(
-		&files.iter().cloned().map(Into::into).collect::<Vec<_>>(),
-	)
-}
-
 /// Admit a command or Python cell for the Execution Pod of the Run's Scratch
 /// Space (#745). The capability worker dispatches it.
 pub(crate) async fn prepare_pod(
@@ -414,9 +405,6 @@ pub(crate) async fn remote(
 #[cfg(test)]
 #[path = "../tests/services_operations_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-use aidash_domain::capabilities::operations::runner::rounded_working_bytes;
 
 pub(crate) use crate::apps::execution::repositories::operations::{
 	Operation, get, persist, set_area,

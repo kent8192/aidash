@@ -153,6 +153,13 @@ async fn a_missing_volume_the_server_expects_is_never_created_again() {
 	}
 	assert!(rig.cluster.claim(&claim).is_none());
 	assert_eq!(rig.cluster.pod(&pod), running);
+	// After losing both the Pod and the Runner journal, only the server's
+	// persisted claim identity can prevent recreation.
+	rig.cluster.evict(&pod);
+	let root = tempfile::tempdir().unwrap();
+	let restarted = Server::start(&rig.cluster, root.path()).await;
+	refused(&restarted, &ensure(Some(&uid), None, false), "layer_gone").await;
+	assert!(rig.cluster.claim(&claim).is_none());
 }
 
 /// The outbox names no claim until a Pod reported one, and no sandbox wrote to a
@@ -479,6 +486,14 @@ async fn a_release_deletes_only_the_claim_it_names() {
 	lingering.metadata.deletion_timestamp = None;
 	rig.cluster.put_claim(lingering);
 
+	// An incomplete read does not identify a replacement.
+	let held = rig.cluster.claim(&claim).unwrap();
+	let mut partial = held.clone();
+	partial.metadata.uid = Some(String::new());
+	rig.cluster.put_claim(partial);
+	assert_eq!(send(&rig.server, &release).await.0, 503);
+	rig.cluster.put_claim(held);
+
 	// The claim it means is gone already; the one in its place stays.
 	let other = rig.release("00000000-0000-0000-0000-0000000000aa");
 	assert_eq!(accepted(&rig.server, &other).await, gone);
@@ -508,6 +523,29 @@ async fn a_release_deletes_only_the_claim_it_names() {
 }
 
 #[tokio::test]
+async fn a_deleting_claim_without_a_uid_does_not_confirm_release() {
+	let rig = Rig::new().await;
+	let (_, claim) = rig.running().await;
+	let release = rig.release(&rig.claim_uid(&claim));
+	accepted(&rig.server, &request("pod_stop")).await;
+	rig.cluster
+		.keep_deleted_claims
+		.store(true, Ordering::SeqCst);
+	rig.cluster
+		.omit_deleting_claim_uid
+		.store(true, Ordering::SeqCst);
+	refused(&rig.server, &release, "purge_unconfirmed").await;
+	assert!(
+		rig.cluster
+			.claim(&claim)
+			.unwrap()
+			.metadata
+			.deletion_timestamp
+			.is_some()
+	);
+}
+
+#[tokio::test]
 async fn a_released_layer_is_gone() {
 	let rig = Rig::new().await;
 	let (pod, claim) = rig.running().await;
@@ -527,6 +565,14 @@ async fn a_released_layer_is_gone() {
 /// arrive after the Task moved on.
 #[tokio::test]
 async fn a_late_command_never_reaches_a_newer_incarnation() {
+	let logs = Logs::default();
+	let captured = logs.clone();
+	let _subscriber = tracing::subscriber::set_default(
+		tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_writer(move || captured.clone())
+			.finish(),
+	);
 	let rig = Rig::new().await;
 	let (_, claim) = rig.running().await;
 	let uid = rig.claim_uid(&claim);
@@ -557,6 +603,16 @@ async fn a_late_command_never_reaches_a_newer_incarnation() {
 		refused(&rig.server, &late, "stale_generation").await;
 	}
 	assert_eq!((rig.cluster.pod(pod), rig.cluster.claim(&claim2)), before);
+
+	let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+	assert!(
+		log.lines()
+			.any(|line| line.contains("stale_generation refused")
+				&& line.contains("reason=newer_journal")
+				&& line.contains("pod_generation=1")
+				&& line.contains(current["body"]["placement"]["pod_id"].as_str().unwrap())),
+		"{log}"
+	);
 
 	// The claim was replaced: a command for the old one does not find it.
 	accepted(&rig.server, &at(request("pod_stop"), 2, 2)).await;
