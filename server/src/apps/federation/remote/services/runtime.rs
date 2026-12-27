@@ -34,6 +34,44 @@ struct AttachmentPart {
 	next_offset: Option<u64>,
 }
 
+/// One direct delegate's request. Metadata checks and byte transfers use
+/// the same subject, grant and admission on the same Home.
+struct AttachmentFetch<'a> {
+	federation: &'a Federation,
+	sender: Sender,
+	home_node: String,
+	grant: Uuid,
+	admission: Uuid,
+	attachment: Uuid,
+	message: Uuid,
+}
+
+impl AttachmentFetch<'_> {
+	async fn part(&self, offset: u64) -> Result<Option<AttachmentPart>> {
+		let response: Value = match crate::authorization::peer::authority_request(
+			self.federation,
+			&self.sender,
+			&self.home_node,
+			"/thread-attachment/1/fetch",
+			&json!({
+				"grant_id": self.grant,
+				"admission_id": self.admission,
+				"attachment_id": self.attachment,
+				"offset": offset,
+			}),
+		)
+		.await
+		{
+			Ok(value) => value,
+			Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
+				return Ok(None);
+			}
+			Err(error) => return Err(error),
+		};
+		decode_attachment_part(response, self.message, offset).map(Some)
+	}
+}
+
 fn decode_attachment_part(
 	response: Value,
 	message_id: Uuid,
@@ -68,7 +106,9 @@ fn decode_attachment_part(
 		Value::Null => None,
 		value => Some(value.as_u64().ok_or_else(invalid)?),
 	};
-	let end = offset.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
+	let end = offset
+		.checked_add(bytes.len() as u64)
+		.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	if response["message_id"] != json!(message_id)
 		|| response["offset"].as_u64() != Some(offset)
 		|| end > size
@@ -806,6 +846,92 @@ impl Home {
 				.transpose()?,
 		))
 	}
+	async fn attachment_fetch(
+		&self,
+		id: Uuid,
+		message_id: Uuid,
+	) -> Result<Option<AttachmentFetch<'_>>> {
+		use crate::authorization::peer::admission::run_grant;
+		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
+		let parent_run;
+		let run = if self.local() {
+			let Some(parent) = self.confirmed_input_home("attachment", id).await? else {
+				return Ok(None);
+			};
+			parent_run = parent.run;
+			&parent_run
+		} else {
+			&self.run
+		};
+		let grant = match run_grant(&self.federation.store, run).await {
+			Ok(Some(grant)) => grant,
+			Ok(None)
+			| Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
+				return Ok(None);
+			}
+			Err(error) => return Err(error),
+		};
+		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
+			.record(run.id)
+			.await?
+		else {
+			return Ok(None);
+		};
+		if record.grant_id != grant || record.source_node != run.home_node {
+			return Ok(None);
+		}
+		let sender = Sender {
+			tenant: aidash_domain::tenancy::TenantName::new(&record.tenant)?,
+			node: Some(record.node),
+			subject: Some(
+				record
+					.subject_chain
+					.first()
+					.cloned()
+					.ok_or(Error::Internal(
+						"an admission record has no subject chain".into(),
+					))?,
+			),
+		};
+		Ok(Some(AttachmentFetch {
+			federation: &self.federation,
+			sender,
+			home_node: run.home_node.clone(),
+			grant,
+			admission: run.id,
+			attachment: id,
+			message: message_id,
+		}))
+	}
+
+	/// A Thread record can be visible under the grant even when the Home has
+	/// no Peer Mapping for the attachment fetch. Request the empty range at
+	/// EOF to check that authority before building the model request. The
+	/// opener still fetches every byte under fresh authority (ADR 0108, 0246).
+	pub(crate) async fn thread_attachment_available(
+		&self,
+		selection: &aidash_domain::media::ThreadAttachmentSelection,
+		media_type: &str,
+		size: u64,
+	) -> Result<bool> {
+		let Some(fetch) = self
+			.attachment_fetch(selection.attachment_id, selection.message_id)
+			.await?
+		else {
+			return Ok(false);
+		};
+		let Some(part) = fetch.part(size).await? else {
+			return Ok(false);
+		};
+		if part.size != size
+			|| part.media_type != media_type
+			|| part.sha256 != selection.expected_digest
+		{
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(true)
+	}
+
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
 		&self,
@@ -827,62 +953,9 @@ impl Home {
 		media: Option<(&str, u64)>,
 		writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
 	) -> Result<Option<(String, String)>> {
-		if self.local() {
-			let Some(parent) = self.confirmed_input_home("attachment", id).await? else {
-				return Ok(None);
-			};
-			return parent
-				.fetch_home_attachment(id, message_id, expected_digest, media, writer)
-				.await;
-		}
-		self.fetch_home_attachment(id, message_id, expected_digest, media, writer)
-			.await
-	}
-
-	async fn fetch_home_attachment(
-		&self,
-		id: Uuid,
-		message_id: Uuid,
-		expected_digest: &str,
-		media: Option<(&str, u64)>,
-		writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
-	) -> Result<Option<(String, String)>> {
-		use aidash_application::ports::authorization::peer::PeerAdmissionRecords as _;
 		use tokio::io::AsyncWriteExt as _;
-		let grant = match crate::authorization::peer::admission::run_grant(
-			&self.federation.store,
-			&self.run,
-		)
-		.await
-		{
-			Ok(Some(grant)) => grant,
-			Ok(None)
-			| Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
-				return Ok(None);
-			}
-			Err(error) => return Err(error),
-		};
-		let Some(record) = crate::bootstrap::peer_admission_records(&self.federation.store)
-			.record(self.run.id)
-			.await?
-		else {
+		let Some(fetch) = self.attachment_fetch(id, message_id).await? else {
 			return Ok(None);
-		};
-		if record.grant_id != grant || record.source_node != self.run.home_node {
-			return Ok(None);
-		}
-		let sender = Sender {
-			tenant: aidash_domain::tenancy::TenantName::new(&record.tenant)?,
-			node: Some(record.node),
-			subject: Some(
-				record
-					.subject_chain
-					.first()
-					.cloned()
-					.ok_or(Error::Internal(
-						"an admission record has no subject chain".into(),
-					))?,
-			),
 		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
 		// part must agree with the first about the whole and continue where the
@@ -890,22 +963,9 @@ impl Home {
 		let mut check = AttachmentCheck::default();
 		let mut offset = Some(0_u64);
 		while let Some(at) = offset {
-			let response: Value = match crate::authorization::peer::authority_request(
-				&self.federation,
-				&sender,
-				&self.run.home_node,
-				"/thread-attachment/1/fetch",
-				&json!({"grant_id":grant,"admission_id":self.run.id,"attachment_id":id,"offset":at}),
-			)
-			.await
-			{
-				Ok(value) => value,
-				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
-					return Ok(None);
-				}
-				Err(error) => return Err(error),
+			let Some(part) = fetch.part(at).await? else {
+				return Ok(None);
 			};
-			let part = decode_attachment_part(response, message_id, at)?;
 			offset = part.next_offset;
 			let bytes = check.accept(part, expected_digest, media)?;
 			writer
