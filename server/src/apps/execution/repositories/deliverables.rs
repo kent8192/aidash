@@ -24,6 +24,7 @@ fn read_notes(row: &native::Row) -> Result<Notes> {
 
 /// Records `input` for the Run, once per `key`.
 pub(crate) async fn record(
+	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: &Run,
 	key: &str,
@@ -32,7 +33,7 @@ pub(crate) async fn record(
 	input.validate()?;
 	let mut rows_query = Query::select();
 	rows_query
-		.columns(["id", "outside_versions"].map(Alias::new))
+		.columns(["id", "tenant", "outside_versions"].map(Alias::new))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
 		.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
@@ -61,7 +62,7 @@ pub(crate) async fn record(
 					Err(Error::Conflict("Outside Version key reused".into()))
 				};
 			}
-			current = Some(notes);
+			current = Some((row.try_get::<String>("tenant")?, notes));
 		}
 	}
 	if total >= MAX_OUTSIDE_VERSIONS {
@@ -69,9 +70,22 @@ pub(crate) async fn record(
 			"A Task can record at most 64 Outside Versions".into(),
 		));
 	}
-	let mut notes = current.ok_or(Error::ForbiddenBecause(
+	let (tenant, mut notes) = current.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotVisible,
 	))?;
+	// Bind the note to its producing attempt in the same transaction.
+	// A receiver cannot author the lineage of a different Home.
+	if run.is_local(store.deployment.as_str()) {
+		use crate::apps::workspaces::repositories::lineage::outputs;
+		outputs::record_in(
+			&mut *tx,
+			&tenant,
+			run.task_id,
+			Some(run.id),
+			&[outputs::Output::outside(input)],
+		)
+		.await?;
+	}
 	notes.insert(key.to_owned(), input.clone());
 	let value = serde_json::to_value(notes)?;
 	crate::database::lock_order::execute_update_for_mode(
@@ -103,7 +117,7 @@ impl Store {
 	) -> Result<()> {
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
-				record(&mut **tx, run, key, input).await
+				record(self, &mut **tx, run, key, input).await
 			})
 			.await
 	}

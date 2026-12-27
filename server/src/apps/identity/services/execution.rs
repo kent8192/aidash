@@ -315,6 +315,7 @@ pub async fn note_outside_version(
 		Box::pin(async move {
 			invoke_run_tool(access, run, "deliverable_note").await?;
 			crate::apps::execution::repositories::deliverables::record(
+				store,
 				&mut **access.tx,
 				run,
 				key,
@@ -1432,6 +1433,15 @@ impl WorkerAuthority {
 			access,
 			remote: None,
 		}
+	}
+
+	pub(crate) async fn judgment_target(
+		&self,
+		task: Uuid,
+	) -> Result<(Option<String>, aidash_domain::goal::scope::GoalRevision)> {
+		let mut slot = self.access.write().await;
+		let access = slot.active_mut()?;
+		crate::apps::workspaces::repositories::goals::judgment_target(&mut **access.tx, task).await
 	}
 
 	pub(crate) async fn conductor_context(

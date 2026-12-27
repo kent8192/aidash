@@ -11,6 +11,20 @@ pub struct Metadata {
 	pub digest: String,
 	pub request_key: String,
 }
+/// Keep the wire identity stable across lost acknowledgments and worker restarts.
+pub fn goal_verdict(
+	run_id: Uuid,
+	verdict: &crate::goal::VerdictRecord,
+	revision: crate::goal::scope::GoalRevision,
+) -> Value {
+	json!({
+	"run_id": run_id,
+	"key": format!("{}:goal-verdict:{}:{}:{}", run_id, verdict.response_epoch, revision.get(), registry::rules::digest(&json!(verdict.goal))),
+	"goal_revision": revision,
+	"verdict": verdict
+	})
+}
+
 pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 	if matches!(
 		operation,
@@ -61,12 +75,17 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			"settlement": data["settlement"],
 		}))
 	} else if operation == "goal_verdict" {
-		registry::rules::digest(&json!({
-		 "operation": operation,
-		 "run_id": data["run_id"],
-		 "response_epoch": data["verdict"]["response_epoch"],
-		 "goal": data["verdict"]["goal"],
-		}))
+		let mut identity = json!({
+			"operation": operation,
+			"run_id": data["run_id"],
+			"response_epoch": data["verdict"]["response_epoch"],
+			"goal": data["verdict"]["goal"],
+		});
+		// Preserve the digest of journal entries from peers predating revisions.
+		if let Some(revision) = data.get("goal_revision") {
+			identity["goal_revision"] = revision.clone();
+		}
+		registry::rules::digest(&identity)
 	} else {
 		registry::rules::digest(&json!({"operation":operation,"data":data}))
 	};
