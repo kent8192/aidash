@@ -2175,6 +2175,31 @@ impl<'a> Executor<'a> {
 		run.context.plugin_tools = Some(pinned);
 		self.environment.store().pin_plugin_tools(run, token).await
 	}
+	/// A receiving Conductor can lose the Home receipt before its private
+	/// Card commits. Only the frozen command can recover that receipt and
+	/// authorize the private publication. Keep it pending if replay fails.
+	async fn reconcile_receiving_card(home: &dyn ExecutionHome, run: &mut Run) -> Result<()> {
+		if !home.local()
+			&& conductor_gate::is_conductor(run)
+			&& run.context.final_settlement.is_some()
+			&& let Some(tool) = run.state.ending_tool()
+			&& tool.finalizing
+			&& let Some(completion) = run.context.final_completion.as_deref()
+		{
+			let abandon = tool
+				.abandoning
+				.iter()
+				.map(|task| task.id)
+				.collect::<Vec<_>>();
+			let receipt = home
+				.complete(&run.completion_key(), completion, &abandon)
+				.await?;
+			run.context.final_completion = Some(Box::new(receipt));
+			run.context.goal_transcript = None;
+		}
+		Ok(())
+	}
+
 	async fn advance_step(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -2190,6 +2215,9 @@ impl<'a> Executor<'a> {
 		// already reached a terminal state. Drain them before terminal recovery.
 		self.environment.deliver_run_messages(run).await?;
 		let task = home.task().await?;
+		if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed) {
+			Box::pin(Self::reconcile_receiving_card(home.as_ref(), run)).await?;
+		}
 		if task.status.is_terminal() {
 			// Home can commit before the worker saves the Run. Recover the
 			// fenced response before the terminal state replaces it.

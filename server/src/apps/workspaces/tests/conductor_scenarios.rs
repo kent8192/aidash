@@ -1881,27 +1881,97 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 	scenario.until(RunPhase::Completed).await;
 }
 
+// Pause the first completion at the Home boundary, then lose the first
+// successful response. Both requests go through the real authenticated route.
+#[derive(Default)]
+struct CompletionFault {
+	entered: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+	lost: std::sync::atomic::AtomicBool,
+	sends: Mutex<Vec<Value>>,
+}
+
+#[derive(Clone)]
+struct CompletionMiddleware(Arc<CompletionFault>);
+
+#[async_trait::async_trait]
+impl reinhardt::http::Middleware for CompletionMiddleware {
+	async fn process(
+		&self,
+		request: reinhardt::Request,
+		next: Arc<dyn reinhardt::http::Handler>,
+	) -> reinhardt::http::ViewResult<reinhardt::Response> {
+		if !request.uri.path().ends_with("/scoped/execution/commands") {
+			return next.handle(request).await;
+		}
+		let input: Value = request.json().unwrap();
+		if input["operation"] != "run_message_complete" {
+			return next.handle(request).await;
+		}
+		let attempt = {
+			let mut sends = self.0.sends.lock().unwrap();
+			sends.push(input["data"].clone());
+			sends.len()
+		};
+		if attempt == 1 {
+			self.0.entered.notify_one();
+			self.0.resume.notified().await;
+		}
+		let response = next.handle(request).await?;
+		if attempt == 2 && response.status.is_success() {
+			self.0
+				.lost
+				.store(true, std::sync::atomic::Ordering::Release);
+			return Ok(
+				reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
+					.with_json(&json!({"error":"fixture lost the Home receipt"}))
+					.unwrap(),
+			);
+		}
+		Ok(response)
+	}
+}
+
+#[rstest::fixture]
+fn completion_fault() -> Arc<CompletionFault> {
+	Arc::default()
+}
+
+fn completion_transform(enabled: bool, fault: Arc<CompletionFault>) -> common::RouterTransform {
+	Arc::new(move |router| {
+		if enabled {
+			router.with_middleware(CompletionMiddleware(fault.clone()))
+		} else {
+			router
+		}
+	})
+}
+
 #[rstest::rstest]
-#[case::conductor(false, false, false, false, false)]
-#[case::team_member(true, false, false, false, false)]
-#[case::planned_node(false, true, false, false, false)]
-#[case::planned_node_with_input(false, true, true, false, false)]
-#[case::host_return_to_node(false, true, false, true, false)]
-#[case::queue_to_node(false, false, false, false, true)]
+#[case::conductor(false, false, false, false, false, false)]
+#[case::team_member(true, false, false, false, false, false)]
+#[case::hidden_home_child(true, false, false, false, false, true)]
+#[case::planned_node(false, true, false, false, false, false)]
+#[case::planned_node_with_input(false, true, true, false, false, false)]
+#[case::host_return_to_node(false, true, false, true, false, false)]
+#[case::queue_to_node(false, false, false, false, true, false)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
-	#[future]
-	#[from(common::native_peer)]
-	home: common::PeerFixture,
-	#[future]
-	#[from(common::native_peer)]
-	#[with("aidash://receiving-node")]
-	receiver: common::PeerFixture,
 	#[case] by_member: bool,
 	#[case] planned: bool,
 	#[case] with_input: bool,
 	#[case] host_return: bool,
 	#[case] via_queue: bool,
+	#[case] hidden_home_child: bool,
+	completion_fault: Arc<CompletionFault>,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://execution-test", completion_transform(hidden_home_child, completion_fault.clone()))]
+	home: common::PeerFixture,
+	#[future]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
 ) {
 	use aidash_domain::tool::conductor;
 	// Two concurrent pairs of Nodes can exhaust the peer request deadline
@@ -2716,10 +2786,241 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			assert_eq!(delivered.id, request);
 			assert_eq!(delivered.response.as_ref(), Some(&expected));
 		}
+		// A person can add a child on the original Home without delivering it
+		// as a Run Input to the private receiving Card (ADRs 0119 and 0221).
 		receiver_responses.lock().unwrap().extend([
 			say("All twelve receipts use yen."),
 			say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
 		]);
+		if hidden_home_child {
+			let create = async {
+				completion_fault.entered.notified().await;
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				let (status, created) = common::post(
+					&aa,
+					&scenario.token,
+					&format!("/api/threads/{}/tasks", parent.thread_id),
+					json!({
+						"parent_id": child,
+						"title": "private-home-child-canary",
+						"description": "Human review"
+					}),
+				)
+				.await;
+				assert_eq!(status, 200, "{created}");
+				let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+
+				completion_fault.resume.notify_one();
+				id
+			};
+			let advance = async {
+				for _ in 0..35 {
+					tick(&worker).await;
+					if !completion_fault.sends.lock().unwrap().is_empty() {
+						return;
+					}
+				}
+				panic!("the receiving worker did not submit its answer");
+			};
+			let (hidden, ()) = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+				tokio::join!(create, advance)
+			})
+			.await
+			.unwrap();
+
+			let receiving_thread: Uuid = thread.parse().unwrap();
+			let mut held = None;
+			for _ in 0..35 {
+				let running = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				// The original Home's child is still unresolved. Neither side
+				// may publish a completed result or close its root prematurely.
+				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				assert!(!parent.status.is_terminal(), "{parent:?}");
+				let home = a
+					.store
+					.snapshot(&TEST_FIXTURE, parent.thread_id)
+					.await
+					.unwrap();
+				assert!(home.messages.iter().all(|message| {
+					message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != child)
+				}));
+				assert_eq!(
+					a.store.task(&TEST_FIXTURE, hidden).await.unwrap().status,
+					aidash_domain::TaskStatus::Open,
+				);
+				let private = b
+					.store
+					.snapshot(&TEST_FIXTURE, receiving_thread)
+					.await
+					.unwrap();
+				let root = private
+					.tasks
+					.iter()
+					.find(|task| task.parent_id.is_none())
+					.expect("receiving Card root");
+				assert!(
+					!root.status.is_terminal(),
+					"receiver settled before Home: {root:?}"
+				);
+				assert!(
+					private.messages.iter().all(|message| message
+						.completion
+						.as_ref()
+						.is_none_or(|completion| completion.task_id != root.id)),
+					"receiver published a completion before Home accepted it",
+				);
+				assert!(!running.phase().is_terminal(), "{:?}", running.causes);
+				if let aidash_domain::RunState::Waiting(wait) = &running.state
+					&& let aidash_domain::run_state::WaitingState::Human {
+						request_id,
+						answer_by: None,
+						..
+					} = wait.as_ref()
+					&& *request_id != request
+				{
+					held = Some(*request_id);
+					break;
+				}
+				tokio::time::timeout(std::time::Duration::from_secs(300), tick(&worker))
+					.await
+					.expect("the receiving worker must finish its federated step");
+			}
+			let intervention = held.expect("unresolved Home child must yield an intervention");
+			let task = a.store.task(&TEST_FIXTURE, hidden).await.unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{hidden}/abandon"),
+				json!({"revision":task.revision,"reason":"Reviewed separately"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			let grant = note["question"]["grant"].as_str().unwrap();
+			let (status, result) = common::post(
+				&aa,
+				&scenario.token,
+				&format!("/api/tasks/{child}/remote-grants/{grant}/human-requests/answer"),
+				json!({"id":intervention,"response":{"answer":"Continue"}}),
+			)
+			.await;
+			assert_eq!(status, 200, "{result}");
+			let before = receiver_requests.lock().unwrap().len();
+			receiver_responses.lock().unwrap().extend([
+				say("All twelve receipts use yen."),
+				say(r#"{"verdict":"met","reason":"All twelve receipts were checked."}"#),
+			]);
+			let mut observed_pending = false;
+			for _ in 0..35 {
+				let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				if !observed_pending
+					&& completion_fault
+						.lost
+						.load(std::sync::atomic::Ordering::Acquire)
+				{
+					// A terminal Home is not evidence that its private counterpart committed.
+					assert_eq!(
+						a.store.task(&TEST_FIXTURE, child).await.unwrap().status,
+						aidash_domain::TaskStatus::Completed
+					);
+					assert!(!run.phase().is_terminal());
+					assert!(run.state.ending_tool().unwrap().finalizing);
+					assert!(run.context.final_settlement.is_some());
+					let private = b
+						.store
+						.snapshot(&TEST_FIXTURE, receiving_thread)
+						.await
+						.unwrap();
+					let root = private
+						.tasks
+						.iter()
+						.find(|task| task.parent_id.is_none())
+						.unwrap();
+					assert!(!root.status.is_terminal());
+					assert!(private.messages.iter().all(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_none_or(|end| end.task_id != root.id)
+					}));
+					observed_pending = true;
+				}
+				if run.phase().is_terminal() {
+					break;
+				}
+				if run.control == aidash_domain::RunControl::Paused {
+					let (status, result) = common::post(
+						&aa,
+						&scenario.token,
+						&format!("/api/tasks/{child}/remote-grants/{grant}/control"),
+						json!({"action":"resume"}),
+					)
+					.await;
+					assert_eq!(status, 200, "{result}");
+				}
+				tick(&worker).await;
+			}
+			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
+			assert!(observed_pending, "the committed Home reply was not lost");
+			let key = run.completion_key();
+			{
+				let sends = completion_fault.sends.lock().unwrap();
+				assert!(
+					sends.len() >= 3,
+					"the committed Home receipt must be replayed"
+				);
+				assert_ne!(sends[0]["key"], sends[1]["key"]);
+				assert_eq!(sends[1]["key"], json!(key));
+				assert!(sends[2..].iter().all(|retry| retry == &sends[1]));
+			}
+			assert!(
+				receiver_requests.lock().unwrap().len() <= before + 2,
+				"lost reply repeated inference"
+			);
+			assert!(receiver_requests.lock().unwrap().iter().all(|body| {
+				let text = body.to_string();
+				!text.contains("private-home-child-canary") && !text.contains(&hidden.to_string())
+			}));
+			let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+			let home = a
+				.store
+				.snapshot(&TEST_FIXTURE, parent.thread_id)
+				.await
+				.unwrap();
+			let private = b
+				.store
+				.snapshot(&TEST_FIXTURE, receiving_thread)
+				.await
+				.unwrap();
+			let root = private
+				.tasks
+				.iter()
+				.find(|task| task.parent_id.is_none())
+				.unwrap();
+			let scoped = format!("scoped:{grant}:run_message_complete:{key}");
+			for (task, snapshot, expected_key) in [
+				(&parent, &home, scoped.as_str()),
+				(root, &private, key.as_str()),
+			] {
+				assert_eq!(task.status, aidash_domain::TaskStatus::Completed);
+				let messages: Vec<_> = snapshot
+					.messages
+					.iter()
+					.filter(|message| {
+						message
+							.completion
+							.as_ref()
+							.is_some_and(|end| end.task_id == task.id)
+					})
+					.collect();
+				assert_eq!(messages.len(), 1);
+				assert_eq!(messages[0].idempotency_key.as_deref(), Some(expected_key));
+				assert!(messages[0].content.contains("All twelve receipts use yen."));
+			}
+		}
 		let mut returned = false;
 		for _ in 0..35 {
 			let inbox = a.store.run_inputs(&TEST_FIXTURE, asker_id).await.unwrap();

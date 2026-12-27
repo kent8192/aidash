@@ -1798,22 +1798,11 @@ impl Home {
 			}
 			Ok(message)
 		} else {
-			let abandon = if self.run.agent_id == aidash_domain::tool::conductor::ID {
-				self.receiver
-					.as_ref()
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?
-					.complete_receiving_card(&self.federation, &self.run, key, completion, abandon)
-					.await?;
-				&[][..]
-			} else {
-				abandon
-			};
+			let receiving = self.run.agent_id == aidash_domain::tool::conductor::ID;
 			let through_seq = self.included_input_seq;
 			let mut data = json!({"run_id":self.run.id,"through_seq":through_seq,"key":key,"completion":completion});
 			// Absent when empty, so an ordinary completion keeps its shape.
-			if !abandon.is_empty() {
+			if !receiving && !abandon.is_empty() {
 				data["abandon"] = json!(abandon);
 			}
 			let phase = if completion.failed() {
@@ -1825,7 +1814,25 @@ impl Home {
 			// A completion names its version even when the Home settles alone.
 			data["settlement_version"] = json!(frozen.version);
 			frozen.attach(&mut data)?;
-			self.command("run_message_complete", data).await
+			let deliver = self.command("run_message_complete", data);
+			if receiving {
+				self.receiver
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?
+					.complete_receiving_card(
+						&self.federation,
+						&self.run,
+						key,
+						completion,
+						abandon,
+						deliver,
+					)
+					.await
+			} else {
+				deliver.await
+			}
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
