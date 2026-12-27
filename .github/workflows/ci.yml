@@ -54,6 +54,7 @@ jobs:
       run_collaboration_ui: ${{ steps.scope.outputs.run_collaboration_ui || 'false' }}
       run_runner_rust: ${{ steps.scope.outputs.run_runner_rust || 'false' }}
       run_isolated_runner: ${{ steps.scope.outputs.run_isolated_runner || 'false' }}
+      run_build_test_postgres: ${{ steps.scope.outputs.run_build_test_postgres || 'false' }}
       run_build_rust_tests: ${{ steps.scope.outputs.run_build_rust_tests || 'false' }}
       run_rust_tests: ${{ steps.scope.outputs.run_rust_tests || 'false' }}
       run_rust_coverage: ${{ steps.scope.outputs.run_rust_coverage || 'false' }}
@@ -61,6 +62,7 @@ jobs:
       run_licensing: ${{ steps.scope.outputs.run_licensing || 'false' }}
       run_enterprise: ${{ steps.scope.outputs.run_enterprise || 'false' }}
       run_enterprise_web: ${{ steps.scope.outputs.run_enterprise_web || 'false' }}
+      run_standalone_pages: ${{ steps.scope.outputs.run_standalone_pages || 'false' }}
       run_marketplace_web: ${{ steps.scope.outputs.run_marketplace_web || 'false' }}
       run_authentication_web: ${{ steps.scope.outputs.run_authentication_web || 'false' }}
       run_standalone_services: ${{ steps.scope.outputs.run_standalone_services || 'false' }}
@@ -118,6 +120,9 @@ jobs:
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'
         run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
+      - name: Check the remote-memory provider fixture
+        if: steps.release_check.outputs.is_release == 'false'
+        run: python3 -m unittest discover -s scripts -p test_memory_provider_fixtures.py
       - name: Check the transaction trial decisions and Work Queue fixture
         if: steps.release_check.outputs.is_release == 'false'
         run: |
@@ -125,7 +130,7 @@ jobs:
           python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
       - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.release_check.outputs.is_release == 'false'
-        run: python3 scripts/static_checks.py all
+        run: python3 scripts/static_checks.py all --jobs 4
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
@@ -249,11 +254,12 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: server-release
+          key: ${{ github.event_name == 'pull_request' && 'pr' || 'shipping' }}
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
         run: |
-          scripts/measure-server-rustc.py cargo build --locked --release -p aidash-server --bin aidash --bin manage
+          scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
           mkdir -p ci-server-release
           cp "$release/aidash" "$release/manage" ci-server-release/
@@ -402,6 +408,39 @@ jobs:
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
+  build-test-postgres:
+    name: Build shared Rust test database image
+    needs: scope
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_test_postgres == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
+      - name: Export the disposable PostgreSQL image
+        env:
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
+        run: scripts/build-test-postgres.sh --export "$RUNNER_TEMP/test-postgres"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-test-postgres
+          path: ${{ runner.temp }}/test-postgres/
+          compression-level: 0
+          retention-days: 5
+          overwrite: true
+          if-no-files-found: error
   build-rust-tests:
     name: Build shared Rust test archives
     needs: scope
@@ -667,8 +706,14 @@ jobs:
         if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
         run: rm -rf ci-partition-knowledge-marketplace
   rust-tests:
-    needs: [scope, build-rust-tests]
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_rust_tests == 'true'
+    needs: [scope, build-rust-tests, build-test-postgres]
+    # Only a foundation-only matrix can run without a database image.
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.build-rust-tests.result == 'success' &&
+      (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') &&
+      needs.scope.outputs.run_rust_tests == 'true' &&
+      (needs.build-test-postgres.result == 'success' ||
+       (needs.build-test-postgres.result == 'skipped' && needs.scope.outputs.rust_partitions_csv == ',foundation,'))
     strategy:
       fail-fast: false
       matrix:
@@ -822,9 +867,55 @@ jobs:
           name: enterprise-web-browser-evidence
           path: enterprise/web/test-results/
           if-no-files-found: ignore
+  standalone-pages:
+    name: Build shared standalone Pages assets
+    needs: scope
+    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/setup-ci-swap.sh
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: standalone-pages-wasm
+          workspaces: "enterprise -> target"
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Install native framework build prerequisites
+        run: scripts/install-ci-protoc.sh
+      - name: Install Rust Pages build tools
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-pack --version 0.15.0 --locked
+      # Both products share the enterprise target directory and wasm-pack install.
+      - name: Build Marketplace Pages
+        working-directory: enterprise/marketplace
+        run: bash scripts/wasm-build-release.sh
+      - name: Build Authentication Pages
+        working-directory: enterprise/auth
+        run: bash scripts/wasm-build-release.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: marketplace-pages-build
+          path: enterprise/marketplace/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: authentication-pages-build
+          path: enterprise/auth/dist/
+          if-no-files-found: error
   marketplace-web:
     name: Standalone marketplace Pages contracts
-    needs: scope
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_marketplace_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -850,12 +941,11 @@ jobs:
         run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
-      - name: Build this product's WASM and static assets without Node.js
-        run: bash scripts/wasm-build-release.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: marketplace-pages-build
+          path: enterprise/marketplace/dist/
       - name: Lint native and WASM targets including browser fixtures
         run: |
           cargo clippy --locked -p aidash-marketplace-server --features browser-e2e --all-targets -- -D warnings
@@ -870,14 +960,9 @@ jobs:
           name: marketplace-pages-browser-evidence
           path: notes/standalone-webdriver.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: marketplace-pages-build
-          path: enterprise/marketplace/dist/
-          if-no-files-found: error
   authentication-web:
     name: Standalone auth Pages contracts
-    needs: [scope, marketplace-web]
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_authentication_web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -903,12 +988,12 @@ jobs:
         run: ../../scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: ../../scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
-      - name: Build this product's WASM and static assets without Node.js
-        run: bash scripts/wasm-build-release.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: authentication-pages-build
+          path: enterprise/auth/dist/
+      # Auth exercises the Marketplace BFF login against both bundles.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: marketplace-pages-build
@@ -927,14 +1012,9 @@ jobs:
           name: auth-pages-browser-evidence
           path: notes/standalone-webdriver.log
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: authentication-pages-build
-          path: enterprise/auth/dist/
-          if-no-files-found: error
   standalone-services:
     name: Standalone native service acceptance
-    needs: [scope, authentication-web, marketplace-web]
+    needs: [scope, standalone-pages]
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_standalone_services == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -1261,6 +1341,7 @@ jobs:
         collaboration-ui,
         runner-rust,
         isolated-runner,
+        build-test-postgres,
         build-rust-tests,
         rust-tests,
         rust-coverage,
@@ -1268,6 +1349,7 @@ jobs:
         licensing,
         enterprise,
         enterprise-web,
+        standalone-pages,
         marketplace-web,
         authentication-web,
         standalone-services,

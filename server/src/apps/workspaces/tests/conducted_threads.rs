@@ -4,6 +4,7 @@ use crate::endpoint::{
 	EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token,
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use aidash_server::database::scope::begin_fixture_deployment;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 
@@ -1100,11 +1101,7 @@ async fn a_closed_card_in_a_named_space_is_listed_as_ended_with_its_duty(
 	let space: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let duty = uuid::Uuid::new_v4();
 	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = begin_fixture_deployment(pool).await.unwrap();
 	sqlx::query(
 		"INSERT INTO duties (id, tenant, thread_id, requester, credential_id, title, mission, procedure, max_lateness_seconds, pause_after_failures, anchor, created_at, updated_at) VALUES ($1, 'acme', $2, 'alice', $3, 'Daily report', 'Report the metrics.', 'Collect and summarize.', 3600, 3, NOW(), NOW(), NOW())",
 	)
@@ -1564,11 +1561,7 @@ async fn fail_and_idle(app: &EndpointFixture, thread: uuid::Uuid, days: i32) {
 /// that names no participant: nobody can resume the Run to answer it.
 async fn orphaned_question(app: &EndpointFixture, thread: uuid::Uuid, run: uuid::Uuid) {
 	let pool = app.runtime.store.pool.fixture_driver();
-	let mut tx = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = begin_fixture_deployment(pool).await.unwrap();
 	sqlx::query(
 		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key)
          SELECT $1, tenant, id, $2, 'QUESTION', 'Which edition?', $3 FROM threads WHERE id = $4",
@@ -2259,9 +2252,7 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		.await
 		.unwrap();
 	set_closed_days_ago(&app, shortened.id, 32).await;
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query(

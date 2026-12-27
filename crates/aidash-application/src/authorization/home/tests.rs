@@ -57,7 +57,10 @@ struct State {
 	binding_changed: bool,
 	grants: usize,
 	semantic: bool,
+	task_model: Option<aidash_domain::TaskModel>,
 	delegation_task_model: Option<aidash_domain::TaskModel>,
+	prepared_models: Vec<(bool, Option<aidash_domain::TaskModel>)>,
+	concurrent_task_model_on_first_prepare: Option<aidash_domain::TaskModel>,
 	delay_status: bool,
 	delay_recheck: bool,
 	close_error: bool,
@@ -301,8 +304,25 @@ impl HomeRepository for Repository {
 		};
 		serde_json::from_value(value).map_err(Into::into)
 	}
-	async fn prepare(&self, _: Uuid, _: PrepareInput) -> Result<Prepared> {
+	async fn prepare(&self, _: Uuid, input: PrepareInput) -> Result<Prepared> {
 		self.call("prepare");
+		self.state
+			.lock()
+			.unwrap()
+			.prepared_models
+			.push((false, input.task_model));
+		Ok(grant(false).prepared()?)
+	}
+	async fn prepare_inherited(&self, _: Uuid, input: PrepareInput) -> Result<Prepared> {
+		self.call("prepare_inherited");
+		let mut state = self.state.lock().unwrap();
+		state.prepared_models.push((true, input.task_model));
+		if let Some(committed) = state.concurrent_task_model_on_first_prepare.take() {
+			state.task_model = Some(committed);
+			return Err(Error::Conflict(
+				"task changed during grant preparation".into(),
+			));
+		}
 		Ok(grant(false).prepared()?)
 	}
 	async fn semantic_status(
@@ -380,8 +400,12 @@ impl HomeScope for Scope {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let mut read = task();
-		if let Some(status) = self.repository.state.lock().unwrap().task_status {
-			read.status = status;
+		{
+			let state = self.repository.state.lock().unwrap();
+			if let Some(status) = state.task_status {
+				read.status = status;
+			}
+			read.task_model = state.task_model.clone();
 		}
 		Ok(read)
 	}
@@ -697,6 +721,71 @@ async fn changed_initial_task_binding_blocks_receiver_activation() {
 const ACTIVATE: &str = "/activate";
 
 #[rstest]
+#[tokio::test]
+async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_management_keeps_error()
+{
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let tool_result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(&tool_result, Err(error) if matches!(refusal(error), TaskRefusal::AdmissionUnanswered { task } if *task == task_id)),
+		"{tool_result:?}"
+	);
+
+	let mgmt = Repository::default();
+	mgmt.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let mgmt_result = activate(&mgmt, task_id, Uuid::from_u128(4)).await;
+	assert!(
+		matches!(mgmt_result, Err(Error::Upstream(_))),
+		"{mgmt_result:?}"
+	);
+}
+
+#[rstest]
+#[case::before_effect(false)]
+#[case::after_effect(true)]
+#[tokio::test]
+async fn node_unreachable_during_admission_stays_an_outage_wait_for_reconciliation(
+	#[case] after_effect: bool,
+) {
+	let task_id = task().id;
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		"/scoped/execution/admissions",
+		Error::NodeUnreachable {
+			node: "aidash://target/node".into(),
+			after_effect,
+		},
+	));
+	let result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(Error::NodeUnreachable {
+				node,
+				after_effect: observed,
+			}) if node == "aidash://target/node" && *observed == after_effect
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
 #[case::not_found(Error::NotFound("the target Node did not find it".into()))]
 #[case::denied(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))]
 #[case::unauthorized(Error::Unauthorized)]
@@ -753,7 +842,44 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	));
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { words, .. } if words.contains("no Catalog Approval"))),
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words.contains("did not activate it")
+							&& words.contains("no Catalog Approval")
+				)
+		),
+		"{result:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn activation_reply_loss_never_claims_the_target_did_not_activate() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().rpc_error = Some((
+		ACTIVATE,
+		Error::upstream(
+			crate::upstream::Service::Federation,
+			"call receiver",
+			"remote execution authority unavailable",
+		),
+	));
+	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	assert!(
+		matches!(
+			&result,
+			Err(error)
+				if matches!(
+					refusal(error),
+					TaskRefusal::DelegationUnrecorded { words, .. }
+						if words == "the target Node admitted the task, and this Node could not confirm whether it activated it"
+							&& !words.contains("did not activate it")
+				)
+		),
 		"{result:?}"
 	);
 }
@@ -917,6 +1043,97 @@ async fn delegation_reuses_the_attested_task_model_of_a_fixed_model_agent(
 			.count(),
 		usize::from(prepares_new_grant),
 		"a matching prepared grant must retain its RequiredHome context; a changed selection needs new admission"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn inherited_selection_yields_to_tasks_own_model_and_retries_concurrent_update() {
+	use crate::ports::authorization::commands::effects::TaskModelSelection;
+	let chosen = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "chosen-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let inherited = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "parent-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let explicit = aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "explicit-model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	};
+	let agent = EntityRef {
+		id: "flexible".into(),
+		version: "1.0.0".into(),
+	};
+
+	// Case 1: task already has a person's chosen model before onward preparation.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_model = Some(chosen.clone());
+	delegate_with_selection(
+		&repository,
+		task().id,
+		"aidash://receiver",
+		&agent,
+		true,
+		Some(&TaskModelSelection::Inherited(inherited.clone())),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(true, None)],
+		"inherited selection must not override an existing Task model"
+	);
+
+	// Case 2: concurrent person commits chosen model between task_read and locked_task.
+	let repository = Repository::default();
+	repository
+		.state
+		.lock()
+		.unwrap()
+		.concurrent_task_model_on_first_prepare = Some(chosen.clone());
+	delegate_with_selection(
+		&repository,
+		task().id,
+		"aidash://receiver",
+		&agent,
+		true,
+		Some(&TaskModelSelection::Inherited(inherited.clone())),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(true, Some(inherited)), (true, None)],
+		"retry after concurrent model commit must prepare without overriding chosen model"
+	);
+
+	// Case 3: explicit selection still overrides an existing Task model.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_model = Some(chosen);
+	delegate_with_selection(
+		&repository,
+		task().id,
+		"aidash://receiver",
+		&agent,
+		true,
+		Some(&TaskModelSelection::Explicit(explicit.clone())),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.state.lock().unwrap().prepared_models,
+		vec![(false, Some(explicit))]
 	);
 }
 

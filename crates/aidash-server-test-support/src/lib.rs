@@ -6,7 +6,8 @@
 #![allow(clippy::disallowed_methods, dead_code, unused_imports)]
 
 pub use aidash_test_infra::{
-	default_scratch, environment, migrations, nats, pki, postgres, process_authority, workload_pki,
+	default_scratch, environment, isolated, migrations, nats, pki, postgres, process_authority,
+	workload_pki,
 };
 
 pub mod administrator;
@@ -20,7 +21,6 @@ pub mod federation;
 pub mod federation_clock;
 pub mod fixtures;
 pub mod framework_serializers;
-pub mod isolated;
 pub mod late_subnode;
 pub mod mcp;
 pub mod native_database;

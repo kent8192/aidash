@@ -18,6 +18,7 @@ pub async fn run(
 		passes
 			.run(references::sweep(outside, repository, &mut cursor))
 			.await;
+		outside.require_disposed("the next pass")?;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

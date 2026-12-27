@@ -9,6 +9,21 @@ fn check(manifest: &Manifest) -> crate::Result<()> {
 	manifest.validate()
 }
 #[rstest]
+fn documented_thread_rename_is_a_valid_manifest_mutation(mut manifest: Manifest) {
+	let guide = include_str!("../../../../docs/transactions.md");
+	let (_, section) = guide
+		.split_once("### Rename a Thread")
+		.expect("the Thread rename section linked from the authorization guide");
+	let (_, example) = section
+		.split_once("```json")
+		.expect("the transaction guide includes a Thread rename example");
+	let (json, _) = example.split_once("```").unwrap();
+	let mutation: Mutation = serde_json::from_str(json).unwrap();
+	assert!(matches!(mutation, Mutation::ThreadTitle { .. }));
+	manifest.participants[0].mutations = vec![mutation];
+	check(&manifest).unwrap();
+}
+#[rstest]
 fn manifest_encoding_and_digest_preserve_the_original_wire_bytes(manifest: Manifest) {
 	check(&manifest).unwrap();
 	assert_eq!(serde_json::to_string(&manifest).unwrap(), GOLDEN);

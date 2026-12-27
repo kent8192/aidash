@@ -32,6 +32,8 @@ struct Pod {
 	calls: Mutex<Vec<String>>,
 	starts: Mutex<Vec<BrowserStartRequest>>,
 	forwarded: Mutex<Vec<BrowserCallRequest>>,
+	withdrawn: Mutex<bool>,
+	withdraw_on_send: Mutex<bool>,
 	answers: Mutex<VecDeque<PodResult<BrowserCallResult>>>,
 	/// What the browser holds now: read by `browser_state` and returned by `browser_stop`.
 	state: Mutex<Option<Value>>,
@@ -93,6 +95,9 @@ impl ExecutionPodRuntime for Pod {
 	) -> PodResult<BrowserCallResult> {
 		self.call("browser_call");
 		self.forwarded.lock().unwrap().push(request.clone());
+		if *self.withdraw_on_send.lock().unwrap() {
+			*self.withdrawn.lock().unwrap() = true;
+		}
 		self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
 			Ok(BrowserCallResult {
 				content: vec![json!({"type": "text", "text": "ok"})],
@@ -355,6 +360,14 @@ impl BrowserHost for Host {
 	}
 	async fn admit_call(&self, tool: &str) -> Result<()> {
 		self.admitted.lock().unwrap().push(tool.into());
+		self.recheck_call(tool).await
+	}
+	async fn recheck_call(&self, _: &str) -> Result<()> {
+		if *self.pod.withdrawn.lock().unwrap() {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
 		Ok(())
 	}
 	async fn acting_person(&self) -> Result<Option<ActingPerson>> {
@@ -458,6 +471,35 @@ async fn the_first_call_starts_the_browser_with_the_person_sign_in_and_later_cal
 		*host.admitted.lock().unwrap(),
 		["browser_navigate", "browser_snapshot"]
 	);
+}
+
+#[tokio::test]
+async fn a_warm_browser_checks_authority_after_the_queue_and_before_returning_content() {
+	let (pod, _, host, sessions) = setup();
+	call(&sessions, &host, "browser_snapshot", json!({}))
+		.await
+		.unwrap();
+	let session = sessions.runs.lock().unwrap()[&run()].clone();
+	let held = session.lock().await;
+	let queued = call(&sessions, &host, "browser_click", json!({"target":"e1"}));
+	tokio::pin!(queued);
+	tokio::select! {
+		biased;
+		_ = &mut queued => panic!("call bypassed the session lock"),
+		_ = tokio::task::yield_now() => {}
+	}
+	assert_eq!(host.admitted.lock().unwrap().len(), 2);
+	*pod.withdrawn.lock().unwrap() = true;
+	drop(held);
+	assert!(matches!(queued.await, Err(Error::ForbiddenBecause(_))));
+	assert_eq!(pod.forwarded.lock().unwrap().len(), 1);
+
+	*pod.withdrawn.lock().unwrap() = false;
+	*pod.withdraw_on_send.lock().unwrap() = true;
+	let sent = call(&sessions, &host, "browser_click", json!({"target":"e2"})).await;
+	assert!(matches!(sent, Err(Error::Upstream(_))));
+	assert_eq!(pod.forwarded.lock().unwrap().len(), 2);
+	assert_eq!(pod.starts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

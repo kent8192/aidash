@@ -1,4 +1,5 @@
 //! Audit queries preserve inspection, draft sharing and catalog policy on one native transaction.
+use crate::ports::ScopeValue;
 use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
@@ -13,7 +14,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
-use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait AuditScope: Send {
@@ -62,22 +62,15 @@ pub async fn with_audit<'o, T: Send + 'static>(
 	+ Send
 	+ 'o,
 ) -> Result<T> {
-	let slot = Arc::new(Mutex::new(None::<T>));
-	let slot_for_work = Arc::clone(&slot);
+	let result = ScopeValue::new("audit scope slot", "audit scope lost its value");
+	let slot = result.clone();
 	repository
 		.with_scope(
 			outside,
 			Box::new(move |scope, within| {
-				Box::pin(async move {
-					let value = work(scope, within).await?;
-					*slot_for_work.lock().expect("audit scope slot") = Some(value);
-					Ok(())
-				})
+				Box::pin(async move { slot.store(work(scope, within).await) })
 			}),
 		)
 		.await?;
-	slot.lock()
-		.expect("audit scope slot")
-		.take()
-		.ok_or_else(|| crate::Error::Internal("audit scope lost its value".into()))
+	result.take()
 }

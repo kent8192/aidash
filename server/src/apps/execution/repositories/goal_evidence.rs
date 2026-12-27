@@ -3,10 +3,7 @@
 use crate::{
 	Error, Result,
 	apps::drives,
-	authorization::{
-		access::Access,
-		execution::{WorkerAuthority, required_access_for_run},
-	},
+	authorization::{access::Access, execution::required_access_for_run},
 	database::native::Decode,
 	store::Store,
 };
@@ -16,7 +13,8 @@ use aidash_domain::{
 	deliverable::OutsideVersion,
 	drive::Authority as DriveAuthority,
 	goal::evidence::{
-		self, Attachment, CommandResult, Evidence, PublishAttempt, PublishFailure, PublishedFile,
+		self, Attachment, AttachmentDigest, CommandResult, Evidence, PublishAttempt,
+		PublishFailure, PublishedFile, VerifiedPublicationDigest,
 	},
 	identity::tenant_administration::{NODE_ADMINISTER, NODE_USE},
 	nodes::NodeName,
@@ -32,15 +30,13 @@ use uuid::Uuid;
 
 use super::operations::Operation;
 
-pub(super) async fn collect(
+async fn publication_evidence(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
-	authority: Option<WorkerAuthority>,
 	run: &Run,
 	goal: Option<&str>,
-	attachments: &[String],
-) -> aidash_application::Result<Evidence> {
+) -> Result<Evidence> {
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
 		..Default::default()
@@ -49,7 +45,7 @@ pub(super) async fn collect(
 		let tenant = scope
 			.tenant_name()
 			.ok_or(Error::Internal("a local Run has no Tenant scope".into()))?;
-		let (publishes, files) = store
+		let (publishes, (files, verified_publications)) = store
 			.pool
 			.scoped_with(outside, scope, async |tx| {
 				let publishes =
@@ -59,7 +55,7 @@ pub(super) async fn collect(
 					drives::repository::published_files(&mut **tx, tenant.as_str(), run.task_id)
 						.await?
 				} else {
-					Vec::new()
+					(Vec::new(), Vec::new())
 				};
 				Ok((publishes, files))
 			})
@@ -67,15 +63,29 @@ pub(super) async fn collect(
 		evidence.publishes.extend(publishes);
 		if goal.is_some() {
 			evidence.files = files;
+			evidence.verified_publications = verified_publications;
 		}
 	}
+	Ok(evidence)
+}
+
+/// Read the evidence that needs its own transactions while the step lease is
+/// released. The caller collects Pod attachments only after rejoining the lease.
+pub(super) async fn collect_without_attachments(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	scope: &TenancyScope,
+	run: &Run,
+	goal: Option<&str>,
+) -> aidash_application::Result<Evidence> {
+	let mut evidence = publication_evidence(outside, store, scope, run, goal).await?;
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	let Some(goal) = goal else {
 		return Ok(evidence);
 	};
-	evidence.outside_versions = store.outside_versions(scope, run.task_id).await?;
+	evidence.outside_versions = store.outside_versions(scope, run).await?;
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
@@ -91,14 +101,6 @@ pub(super) async fn collect(
 		}
 		.await;
 		access.finish(result).await?;
-	}
-	if !attachments.is_empty() && evidence.veto().is_none() {
-		evidence.attachments = authority
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?
-			.goal_attachments(outside, store, run, attachments)
-			.await?;
 	}
 	Ok(evidence)
 }
@@ -129,13 +131,19 @@ pub(crate) async fn item_record(
 	};
 	if run.is_local(store.deployment.as_str()) {
 		collect_run_publishes(access, tenant.as_str(), run, &mut evidence.publishes).await?;
-		evidence.files = collect_run_published_files(access, tenant.as_str(), run).await?;
+		let (files, verified_publications) =
+			collect_run_published_files(access, tenant.as_str(), run).await?;
+		evidence.files = files;
+		evidence.verified_publications = verified_publications;
 	}
 	evidence
 		.publishes
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	evidence.outside_versions = collect_run_outside_versions(access, tenant.as_str(), run).await?;
-	evidence.attachments = collect_run_attachments(store, access, tenant.as_str(), run).await?;
+	let (attachments, digests) =
+		collect_run_attachments(store, access, tenant.as_str(), run).await?;
+	evidence.attachments = attachments;
+	evidence.attachment_digests = digests;
 
 	let mut positions = Vec::with_capacity(commands.len());
 	if commands.iter().any(Option::is_some) {
@@ -330,7 +338,7 @@ async fn collect_run_published_files(
 	access: &mut Access,
 	tenant: &str,
 	run: &Run,
-) -> Result<Vec<PublishedFile>> {
+) -> Result<(Vec<PublishedFile>, Vec<VerifiedPublicationDigest>)> {
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
 	let mut query = Query::select();
@@ -369,6 +377,7 @@ async fn collect_run_published_files(
 		.fetch_all(&mut **access.tx)
 		.await?;
 	let mut files = Vec::with_capacity(rows.len());
+	let mut publications = Vec::with_capacity(rows.len());
 	for row in rows {
 		let entry_id: Uuid = row.try_get("id")?;
 		if !drives::repository::source_visible(access, entry_id).await? {
@@ -382,6 +391,10 @@ async fn collect_run_published_files(
 		let added_in_version: i64 = row.try_get("added_in_version")?;
 		let bytes = u64::try_from(size)
 			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
+		publications.push(VerifiedPublicationDigest {
+			destination: path.clone(),
+			content_digest: digest.clone(),
+		});
 		files.push(PublishedFile {
 			path,
 			bytes,
@@ -389,7 +402,7 @@ async fn collect_run_published_files(
 			digest: digest.chars().take(12).collect(),
 		});
 	}
-	Ok(files)
+	Ok((files, publications))
 }
 
 async fn collect_run_outside_versions(
@@ -403,6 +416,7 @@ async fn collect_run_outside_versions(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -411,21 +425,7 @@ async fn collect_run_outside_versions(
 	let Some(row) = row else {
 		return Ok(Vec::new());
 	};
-	let notes: BTreeMap<String, OutsideVersion> = row
-		.try_get::<Option<Value>>("outside_versions")?
-		.map(serde_json::from_value)
-		.transpose()?
-		.unwrap_or_default();
-	let mut notes: Vec<_> = notes.into_iter().collect();
-	// Invocation keys begin with run ID, response epoch and call cursor.
-	notes.sort_by_key(|(key, _)| {
-		let mut parts = key.split(':').skip(1);
-		(
-			parts.next().and_then(|epoch| epoch.parse::<i64>().ok()),
-			parts.next().and_then(|cursor| cursor.parse::<u64>().ok()),
-		)
-	});
-	let mut versions: Vec<_> = notes.into_iter().map(|(_, version)| version).collect();
+	let mut versions = super::deliverables::ordered_versions(&row)?;
 	versions.reverse();
 	Ok(versions)
 }
@@ -461,7 +461,7 @@ async fn collect_run_attachments(
 	access: &mut Access,
 	tenant: &str,
 	run: &Run,
-) -> Result<Vec<Attachment>> {
+) -> Result<(Vec<Attachment>, Vec<AttachmentDigest>)> {
 	let ca = Alias::new("channel_attachments");
 	let m = Alias::new("messages");
 	let mut query = Query::select();
@@ -606,6 +606,7 @@ async fn collect_run_attachments(
 	}
 
 	let mut attachments = Vec::with_capacity(collected.len());
+	let mut digests = Vec::with_capacity(collected.len());
 	for entry in collected {
 		let bytes = u64::try_from(entry.size_bytes)
 			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
@@ -621,7 +622,11 @@ async fn collect_run_attachments(
 			.columns(&["digest", "size"])
 			.fetch_optional(&mut **access.tx)
 			.await?;
-			if verified != Some((entry.sha256, entry.size_bytes)) {
+			if verified
+				.as_ref()
+				.map(|(digest, size)| (digest.as_str(), *size))
+				!= Some((entry.sha256.as_str(), entry.size_bytes))
+			{
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::NotVisible,
 				));
@@ -632,11 +637,16 @@ async fn collect_run_attachments(
 			));
 		}
 		attachments.push(Attachment {
-			name: entry.filename,
+			name: entry.filename.clone(),
 			bytes,
 		});
+		digests.push(AttachmentDigest {
+			name: entry.filename,
+			bytes,
+			content_digest: entry.sha256,
+		});
 	}
-	Ok(attachments)
+	Ok((attachments, digests))
 }
 
 async fn ensure_operation_output_object(

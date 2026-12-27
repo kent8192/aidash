@@ -209,9 +209,7 @@ async fn open_gated_queue(
 // ---- database access -------------------------------------------------------
 
 async fn exec(s: &Scenario, sql: &str) {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	sqlx::query(sql).execute(&mut *tx).await.unwrap();
@@ -251,9 +249,7 @@ async fn pod_capacity_wait(s: &Scenario, task: Uuid, kind: &str) {
 }
 
 async fn count(s: &Scenario, sql: &str) -> i64 {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let count = sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap();
@@ -262,9 +258,7 @@ async fn count(s: &Scenario, sql: &str) -> i64 {
 }
 
 async fn text(s: &Scenario, sql: &str) -> Option<String> {
-	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
+	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let found = sqlx::query_scalar(sql)
@@ -2203,6 +2197,8 @@ async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
 	assert_eq!(committed_changes(&s, &streams).await.len(), events.len());
 }
 
+// Boards cannot cross a queue boundary. Each reader has its own incoming
+// link, while the three-way review stays entirely inside the item.
 fn two_reader_document() -> Value {
 	json!({
 		"participants":[
@@ -2213,8 +2209,9 @@ fn two_reader_document() -> Value {
 			{"id":"collector","agent":"research@1.0.0","why":"Collect the reviewed pages"}
 		],
 		"threads":[
-			{"id":"feed","participants":["feeder","left","right"],"writers":["feeder"],"pass":[["feeder","left"],["feeder","right"]],"ask":[],"why":"Both readers need the original"},
-			{"id":"review","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
+			{"id":"feed-left","participants":["feeder","left"],"writers":["feeder"],"pass":[["feeder","left"]],"ask":[],"why":"Give the original to the left reader"},
+			{"id":"feed-right","participants":["feeder","right"],"writers":["feeder"],"pass":[["feeder","right"]],"ask":[],"why":"Give the original to the right reader"},
+			{"id":"review","wake":"named","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
 			{"id":"result","participants":["merger","collector"],"writers":["merger","collector"],"pass":[["merger","collector"]],"ask":[],"why":"Send the result"}
 		],
 		"load_balancing":[{"queue":QUEUE,"members":["left","right","merger"],"completion_criteria":"Merge both readings.","why":"Isolate review per page"}],

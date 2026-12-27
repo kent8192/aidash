@@ -296,13 +296,11 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 }
 
 fn attachment_unavailable(error: &crate::Error) -> bool {
-	matches!(
-		error,
-		crate::Error::NotFound(_)
-			| crate::Error::ForbiddenBecause(_)
-			| crate::Error::Unauthorized
-			| crate::Error::AuthorityRefused(_)
-	)
+	crate::apps::identity::repositories::visibility::records::hides_record(error)
+		|| matches!(
+			error,
+			crate::Error::Unauthorized | crate::Error::AuthorityRefused(_)
+		)
 }
 
 /// Validate untrusted remote bytes before forwarding or decoding them.
@@ -661,10 +659,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						}
 						Err(error) => return Err(error.into()),
 					};
-					if metadata["message_id"] != serde_json::json!(att_sel.message_id) {
-						return Ok(HandleResolution::Unavailable);
-					}
-					if metadata["sha256"] != att_sel.expected_digest {
+					if metadata["message_id"] != serde_json::json!(att_sel.message_id)
+						|| metadata["sha256"] != att_sel.expected_digest
+					{
 						return Err(aidash_application::Error::Conflict(
 							"OBJECT_INTEGRITY".into(),
 						));
@@ -689,6 +686,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					)?;
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
+					}
+					if !home
+						.thread_attachment_available(att_sel, media_type, size)
+						.await?
+					{
+						return Ok(HandleResolution::Unavailable);
 					}
 					return Ok(HandleResolution::handle(
 						format!("Selected Thread Attachment: {filename}"),
@@ -1043,6 +1046,9 @@ mod tests {
 		assert!(attachment_unavailable(&crate::Error::NotFound(
 			"missing".into()
 		)));
+		assert!(attachment_unavailable(
+			&crate::apps::identity::repositories::visibility::records::creator_thread_boundary()
+		));
 		assert!(!attachment_unavailable(&crate::Error::Conflict(
 			"OBJECT_INTEGRITY".into()
 		)));

@@ -1270,6 +1270,7 @@ async fn tokens_are_refused_for_another_destination_secret_kind_audience_or_issu
 		output_limit: Some(aidash_capability::OutputLimit::Capped(10)),
 		max_output_tokens: None,
 		cache_breakpoints: false,
+		extended_cache_ttl: false,
 		hosts: vec![],
 	};
 	let provider_token = mint(&provider, h.signer.as_ref()).await.unwrap();

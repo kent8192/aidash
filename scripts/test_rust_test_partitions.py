@@ -20,6 +20,56 @@ SPEC.loader.exec_module(PARTITIONS)
 
 
 class RustPartitionCoverageTests(unittest.TestCase):
+    def test_local_server_filter_uses_the_ci_profile_and_propagates_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            runner = scripts / "test-rust.sh"
+            shutil.copy(ROOT / "scripts" / runner.name, runner)
+            postgres = scripts / "build-test-postgres.sh"
+            postgres.write_text("#!/bin/sh\nexit 0\n")
+            postgres.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+profile = Path(os.environ["AIDASH_CAPABILITY_PROFILE"])
+print(json.dumps([sys.argv[1:], str(profile), json.loads(profile.read_text()),
+                  os.environ["RUST_MIN_STACK"], os.environ["RUST_TEST_THREADS"],
+                  os.environ["AIDASH_WORKER_SPOOL_DIR"]]))
+sys.exit(101)
+""")
+            cargo.chmod(0o755)
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": temporary}
+            command = [runner, "--partition", "server-unit", "--filter", "contention::"]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            args, path, profile, stack, threads, spool = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(args, ["test", "--locked", "-p", "aidash-server", "--lib", "--", "contention::"])
+            self.assertTrue(profile["admission"])
+            self.assertEqual(Path(profile["storage"]).parent, Path(path).parent)
+            self.assertEqual((stack, threads), ("33554432", "4"))
+            self.assertFalse(Path(path).exists())
+            self.assertFalse(Path(spool).exists())
+
+            # A caller-supplied profile and spool remain the caller's property.
+            custom = root / "custom.json"
+            custom.write_text('{"admission": false}')
+            env.update(AIDASH_CAPABILITY_PROFILE=str(custom), AIDASH_WORKER_SPOOL_DIR=temporary,
+                       RUST_MIN_STACK="67108864", RUST_TEST_THREADS="1")
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 101, result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])[1:],
+                             [str(custom), {"admission": False}, "67108864", "1", temporary])
+            self.assertTrue(custom.exists())
+
+            for flags in (["--coverage"], ["--build-archive"], ["--shard", "1"],
+                          ["--partition", "identity"], ["--filter", "--ignored"]):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([*command, *flags], env=env, capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+
     def test_workspace_inventory_maps_consolidated_targets_without_server_bins(self):
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
@@ -367,6 +417,28 @@ class RustPartitionCoverageTests(unittest.TestCase):
                 docker_log.read_text().splitlines(),
                 ["image inspect aidash-orm-test-postgres:17-pg-jsonschema-0.3.4"],
             )
+
+            # Verified archive path must precede any prebuilt shortcut.
+            docker_log.unlink()
+            bad_archive = temp / "bad-archive"
+            bad_archive.mkdir()
+            (bad_archive / "BUILD_SHA").write_text("0" * 40 + "\n")
+            (bad_archive / "image.tar.gz").write_bytes(b"corrupt")
+            (bad_archive / "SHA256SUMS").write_text(f"{'f' * 64}  image.tar.gz\n")
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            archive_precedence = subprocess.run(
+                [str(script)],
+                env={
+                    **base_env,
+                    "GITHUB_SHA": head,
+                    "AIDASH_TEST_POSTGRES_ARCHIVE": str(bad_archive),
+                    "AIDASH_TEST_POSTGRES_PREBUILT": "1",
+                    "STUB_IMAGE_PRESENT": "1",
+                },
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(archive_precedence.returncode, 0)
+            self.assertFalse(docker_log.exists(), "corrupt archive must fail before touching Docker")
 
     def test_server_partitions_and_capability_runtime_raise_min_stack_budget(self):
         with tempfile.TemporaryDirectory() as temporary:

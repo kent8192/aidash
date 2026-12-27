@@ -568,9 +568,14 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 				.flatten()
 				.find(|tool| tool["type"] == "openrouter:shell")
 				.and_then(|tool| tool["parameters"]["environment"]["container_id"].as_str());
-			policy::responses_input(&value, claims.cache_breakpoints, container)?;
+			policy::responses_input(
+				&value,
+				claims.cache_breakpoints,
+				claims.extended_cache_ttl,
+				container,
+			)?;
 		} else {
-			policy::chat_input(&value, claims.cache_breakpoints)?;
+			policy::chat_input(&value, claims.cache_breakpoints, claims.extended_cache_ttl)?;
 		}
 	}
 	if op == Operation::Decision {

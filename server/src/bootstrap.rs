@@ -241,6 +241,7 @@ async fn initialize_as(
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
 		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
+		.with_image_hold_recovery(settings.deployment.image_hold_recovery_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
@@ -473,9 +474,9 @@ impl RuntimeTasks {
 			);
 		}
 		tasks.spawn_worker("sandbox", federation.sandbox.clone().run(receiver.clone()));
-		tasks.spawn_service(
-			"metrics",
-			runtime_task(crate::apps::execution::services::metrics::run(
+		spawn_metrics(
+			&mut tasks,
+			crate::apps::execution::services::metrics::run(
 				Some(federation.store.pool.clone()),
 				operation_runner(&federation.store).ok(),
 				coordinator.clone(),
@@ -491,7 +492,7 @@ impl RuntimeTasks {
 				.into_iter()
 				.flatten()
 				.collect(),
-			)),
+			),
 		);
 		if let Some(service) = event_streams.clone() {
 			let url = federation.config.nats_url.clone();
@@ -715,22 +716,24 @@ impl RuntimeTasks {
 			use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
 			let store = operations.store;
 			let (jobs, stopping) = (store.clone(), receiver.clone());
-			tasks.spawn_service("capabilities.execution", async move {
-				let repository = operation_processing_repository(&jobs);
-				let runner = runner_transport(&jobs);
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async move |outside| {
-						aidash_runtime::capabilities::execution_loop(
-							outside,
-							&repository,
-							&runner,
-							stopping,
-						)
-						.await
+			tasks.spawn_service(
+				"capabilities.execution",
+				crate::database::provider_io::run_service(
+					"capabilities.execution",
+					move |outside| {
+						let (jobs, stopping) = (jobs.clone(), stopping.clone());
+						Box::pin(async move {
+							aidash_runtime::capabilities::execution_loop(
+								outside,
+								&operation_processing_repository(&jobs),
+								&runner_transport(&jobs),
+								stopping,
+							)
+							.await
+						})
 					},
-				))
-				.await
-			});
+				),
+			);
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
 				let repository = operation_processing_repository(&jobs);
@@ -1380,6 +1383,20 @@ pub(crate) async fn await_runtime_drains(
 	run_drains.drain_all().await;
 }
 
+// A service that returns before shutdown stops the whole supervisor, so
+// decide whether to register the sampler before spawning it.
+fn spawn_metrics(
+	tasks: &mut aidash_runtime::Supervisor,
+	work: impl Future<Output = Result<()>> + Send + 'static,
+) {
+	if crate::telemetry::should_sample_metrics() {
+		tasks.spawn_service("metrics", runtime_task(work));
+	}
+}
+
+#[cfg(test)]
+mod metrics_tests;
+
 async fn runtime_task(
 	work: impl std::future::Future<Output = Result<()>>,
 ) -> aidash_application::Result<()> {
@@ -1963,7 +1980,7 @@ pub(crate) fn marketplace_provenance_scope<'a>(
 pub(crate) fn catalog_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::catalog::NativeCatalog<'_> {
-	crate::apps::identity::repositories::catalog::NativeCatalog(access)
+	crate::apps::identity::repositories::catalog::NativeCatalog::new(access)
 }
 
 pub(crate) fn catalog_mutation_scope<'a>(
@@ -2375,13 +2392,17 @@ pub(crate) fn run_visibility_scope(
 ) -> crate::apps::identity::repositories::visibility::Reads<'_> {
 	crate::apps::identity::repositories::visibility::Reads {
 		access,
+		pins: Default::default(),
 		tool_thread: None,
 	}
 }
 pub(crate) fn native_run_visibility_scope(
 	access: &mut crate::authorization::access::NativeAccess,
 ) -> crate::apps::identity::repositories::visibility::NativeReads<'_> {
-	crate::apps::identity::repositories::visibility::NativeReads { access }
+	crate::apps::identity::repositories::visibility::NativeReads {
+		access,
+		pins: Default::default(),
+	}
 }
 
 pub(crate) fn native_generation_visibility_scope(
@@ -2413,8 +2434,9 @@ pub(crate) fn registry_verification_scope<'a>(
 
 pub(crate) fn stream_authority_store(
 	threads: &crate::apps::identity::services::thread::Threads,
+	check: crate::apps::identity::services::thread::StreamCheck,
 ) -> crate::apps::identity::repositories::visibility::stream::Authority<'_> {
-	crate::apps::identity::repositories::visibility::stream::Authority { threads }
+	crate::apps::identity::repositories::visibility::stream::Authority { threads, check }
 }
 
 /// Thread policies and atomic writes share the caller's existing authority transaction.
@@ -2753,12 +2775,7 @@ pub(crate) fn remote_command_scope<'a>(
 	runtime: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::remote_commands::Scope<'a> {
-	crate::apps::identity::repositories::remote_commands::Scope {
-		access,
-		runtime,
-		bindings: None,
-		confirmed_input: None,
-	}
+	crate::apps::identity::repositories::remote_commands::Scope::new(runtime, access)
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
@@ -2890,11 +2907,7 @@ pub(crate) fn reference_scope<'a>(
 	store: Option<&'a Store>,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::repositories::references::Scope<'a> {
-	use crate::apps::execution::repositories::references::{Authority, Scope};
-	Scope {
-		store,
-		authority: Authority::Borrowed(access),
-	}
+	crate::apps::execution::repositories::references::Scope { store, access }
 }
 
 pub(crate) fn approval_scope<'a>(
@@ -2968,9 +2981,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 ) -> crate::apps::knowledge::repositories::remote_journal::Scope<'a> {
 	crate::apps::knowledge::repositories::remote_journal::Scope {
 		store,
-		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
-			tx,
-		),
+		transaction: tx,
 		deadline: None,
 	}
 }

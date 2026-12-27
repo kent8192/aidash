@@ -10,6 +10,8 @@ coverage=false
 archive_mode=
 clean_test_binaries=false
 partition=all
+test_filter=
+spool_test_root=
 shard=
 capability_test_root=
 shard_runner=
@@ -29,6 +31,7 @@ cleanup() {
   fi
   [[ -z "$test_env_profraw" ]] || rm -f "$test_env_profraw"
   [[ -z "$capability_test_root" ]] || rm -rf "$capability_test_root"
+  [[ -z "$spool_test_root" ]] || rm -rf "$spool_test_root"
   [[ -z "$shard_runner" ]] || rm -f "$shard_runner"
   trap - EXIT
   exit "$status"
@@ -40,13 +43,24 @@ while (($#)); do
     --clean-test-binaries) clean_test_binaries=true; shift ;;
     --coverage) coverage=true; shift ;;
     --partition) partition="${2:?a partition name is required}"; shift 2 ;;
+    --filter)
+      if [[ -n "$test_filter" || -z "${2:-}" || "$2" == -* ]]; then
+        echo "Expected a single test name substring after --filter" >&2
+        exit 2
+      fi
+      test_filter=$2
+      shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2] [--filter NAME]' >&2; exit 2 ;;
   esac
 done
 # Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0269).
 if "$coverage"; then
   export RUSTC_WRAPPER=
+fi
+if [[ -n "$test_filter" ]] && { [[ "$partition" != server-unit || -n "$archive_mode" || -n "$shard" ]] || "$coverage" || "$clean_test_binaries"; }; then
+  echo "--filter requires a local, unsharded server-unit run without coverage or archives" >&2
+  exit 2
 fi
 if [[ -n "$archive_mode" ]]; then
   if [[ "$partition" == all ]] ||
@@ -108,7 +122,9 @@ SHARD_RUNNER
   export "$runner_key=$shard_runner"
 fi
 test_args=(--workspace --all-targets)
-if [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
+if [[ -n "$test_filter" ]]; then
+  test_args=(-p aidash-server --lib -- "$test_filter")
+elif [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
   test_args=()
   partition_args=(--partition "$partition")
   "$coverage" && [[ -z "$archive_mode" ]] && partition_args+=(--coverage)
@@ -144,8 +160,8 @@ PY_PROFILE
   # ADR 0246: media verified before egress is spooled to disk. Without a spool
   # such inference refuses, as it does in production, so tests get a disposable one.
   if [[ -z "${AIDASH_WORKER_SPOOL_DIR:-}" ]]; then
-    AIDASH_WORKER_SPOOL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aidash-rust-spool.XXXXXX")
-    export AIDASH_WORKER_SPOOL_DIR
+    spool_test_root=$(mktemp -d "${TMPDIR:-/tmp}/aidash-rust-spool.XXXXXX")
+    export AIDASH_WORKER_SPOOL_DIR="$spool_test_root"
     export AIDASH_WORKER_SPOOL_MAX_BYTES="${AIDASH_WORKER_SPOOL_MAX_BYTES:-1073741824}"
   fi
   scripts/build-test-postgres.sh

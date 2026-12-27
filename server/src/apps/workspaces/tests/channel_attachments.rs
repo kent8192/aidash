@@ -4,6 +4,7 @@ use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use aidash_server_test_support::statements;
 #[allow(unused_imports)]
 use aidash_server_test_support::tus;
 
@@ -332,8 +333,23 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	let path = format!("/api/threads/{thread}/channel-messages");
 	let key = Uuid::new_v4();
 	let body = json!({"content":"","idempotency_key":key,"attachment_ids":ids});
-	let (status, posted) = request(&app, &token, "POST", &path, body.clone()).await;
+	// Keep the initial post on the recorder's task through the same production router.
+	let client = reinhardt::test::APIClient::from_handler(app.router.clone());
+	client.cleanup().await;
+	let post = client
+		.request(http::Method::POST, &path)
+		.header("Authorization", format!("Bearer {token}"))
+		.json(&body);
+	let (response, sql) = statements::recorded(post.send()).await;
+	let (status, posted) = crate::channel_fixtures::decoded(response.unwrap());
 	assert_eq!(status, 200, "{posted}");
+	assert_eq!(
+		sql.iter()
+			.filter(|s| s.contains("channel_message_context"))
+			.count(),
+		1,
+		"a new post should write its attachment digest without reading it back"
+	);
 	assert_eq!(posted["attachments"][0]["id"], ids[0]);
 	assert_eq!(posted["attachments"][1]["id"], ids[1]);
 	let (status, replay) = request(&app, &token, "POST", &path, body).await;

@@ -594,6 +594,15 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 }
 
 /// A healthy renewal or a confirmed absence clears the Runner's wait.
+pub(super) async fn has_reported(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	Ok(current(tx, task).await?.is_some_and(|wait| {
+		matches!(
+			wait.kind,
+			WaitKind::Unschedulable | WaitKind::ResizeDeferred | WaitKind::Evicted
+		)
+	}))
+}
+
 pub(super) async fn clear_reported(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	clear_kinds(
 		tx,
@@ -872,17 +881,6 @@ fn summarize_holders(
 	(named, hint)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn describe(
-	pods: &[TaskPod],
-	task: Uuid,
-	settings: &ExecutionPodSettings,
-	details: &HashMap<Uuid, Detail>,
-	unsaved: &Discardable,
-) -> String {
-	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
-}
-
 fn describe_with_live(
 	pods: &[TaskPod],
 	task: Uuid,
@@ -1024,7 +1022,7 @@ mod tests {
 			docker_enabled: false,
 			tenant_id: None,
 		};
-		let reason = describe(
+		let reason = describe_with_live(
 			&pods,
 			Uuid::new_v4(),
 			&settings,
@@ -1036,6 +1034,7 @@ mod tests {
 					Some("its volume is missing and its saved copies are being checked".to_owned()),
 				),
 			]),
+			&HashSet::new(),
 		);
 		assert!(
 			reason.contains(&format!(

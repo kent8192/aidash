@@ -183,6 +183,9 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
+	let (started_at, cause) = (*started_at, cause.clone());
+	// The Run's row comes before its Outage in the lock order.
+	save_outage_wait(&mut tx, run).await;
 	let row = aidash_server::database::lock_order::query_one(
 		&mut *tx,
 		aidash_server::database::lock_order::LockResource::DependencyOutages,
@@ -220,8 +223,6 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.await
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
-
-	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 
@@ -1321,6 +1322,20 @@ pub async fn start_agent_on_node(
 	goal: Option<&str>,
 	agent: &str,
 ) -> Uuid {
+	start_agent_version_on_node(app, token, tenant, title, request, goal, (agent, "1.0.0")).await
+}
+
+/// [`start_agent_on_node`] for the version of an Agent that a test registered.
+#[allow(dead_code)]
+pub async fn start_agent_version_on_node(
+	app: &TestApplication,
+	token: &str,
+	tenant: &str,
+	title: &str,
+	request: &str,
+	goal: Option<&str>,
+	(agent, version): (&str, &str),
+) -> Uuid {
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
 	let (status, opened) = post(
 		app,
@@ -1339,7 +1354,7 @@ pub async fn start_agent_on_node(
 		app,
 		token,
 		&format!("/api/tasks/{task_id}/claim"),
-		json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		json!({"revision":task["revision"],"agent":{"id":agent,"version":version}}),
 	)
 	.await;
 	assert_eq!(status, 200, "{claimed}");
@@ -2037,6 +2052,68 @@ pub fn fixture_json_set(
 		"jsonb_set".into_iden(),
 		vec![source, path, Expr::value(value).into()],
 	)
+}
+
+/// Seed a leased Run with a live question, then let the real worker pause
+/// writer overlay it. Only the continuation is fixture data.
+#[allow(dead_code)] // Shared by binaries that do not exercise Run control.
+pub async fn pause_leased_question(
+	federation: &Federation,
+	run: &mut aidash_server::domain::Run,
+	token: Uuid,
+) {
+	use aidash_application::{
+		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
+	};
+	use aidash_domain::run_state::WaitingState;
+	use aidash_server::{
+		apps::execution::repositories::RecoveryRepository,
+		database::lock_order::{self, LockKey, LockMode, LockResource},
+	};
+	use reinhardt::query::{Alias, Expr};
+	let store = &federation.store;
+	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
+	let question = home
+		.human_request(
+			"QUESTION",
+			"Proceed?",
+			&format!("{}:resume-question", run.id),
+		)
+		.await
+		.unwrap();
+	assert_eq!(question.run_id, run.id);
+	run.suspend(|resume| WaitingState::Human {
+		request_id: question.id,
+		answer_by: None,
+		resume,
+	})
+	.unwrap();
+	let pending = run.stored_pending().unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let changed = lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run.id)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), run.phase().as_str())
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(token)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(changed, 1);
+	tx.commit().await.unwrap();
+	RecoveryRepository {
+		store: store.clone(),
+	}
+	.pause(run, token, "authority withdrawn", Pause::Authority, None)
+	.await
+	.unwrap();
 }
 
 #[allow(dead_code)]

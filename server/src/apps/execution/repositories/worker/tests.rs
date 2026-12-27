@@ -34,6 +34,71 @@ fn pinned_failures_fail_and_media_failures_pause_with_their_reasons() {
 	}
 }
 
+/// Root completion can fail outside a tool response. Only the structured
+/// response has a place for the Node's quote (ADR 0258).
+#[test]
+fn root_completion_refusals_stand_alone_without_disclosing_the_quote() {
+	use aidash_domain::coordination::plan::PlanRefusal;
+	use aidash_domain::drive::refusal::DriveRefusal;
+
+	let missing = "Task reader requires result.txt in Node Drive.";
+	let archive = "No retained copy of result.txt; the job state is pending.";
+	for (refusal, code, detail, expected) in [
+		(
+			DriveRefusal::ByproductMissing {
+				detail: missing.into(),
+			}
+			.into(),
+			"drive_byproduct_missing",
+			missing,
+			"A required file in the Root Task's byproducts folder is missing or was not published by a Participant of the Task that requires it.",
+		),
+		(
+			DriveRefusal::ExchangeNotArchived {
+				job: Uuid::nil(),
+				detail: archive.into(),
+			}
+			.into(),
+			"drive_exchange_not_archived",
+			archive,
+			"The file exchange Drive archive 00000000-0000-0000-0000-000000000000 has no retained copy of an exchanged file.",
+		),
+		(
+			PlanRefusal::TaskStillActive {
+				words: "reader".into(),
+			}
+			.refused(),
+			"plan_task_still_active",
+			"reader",
+			"A Task in the committed plan is still active.",
+		),
+		(
+			PlanRefusal::ObservationOwed {
+				words: "reader".into(),
+			}
+			.refused(),
+			"plan_task_owes_observation",
+			"reader",
+			"A planned Task still needs its declared Duty observation.",
+		),
+	] {
+		let result = serde_json::to_value(refusal.nothing_ran()).unwrap();
+		assert_eq!(result["error"]["code"], code);
+		assert_eq!(result["error"]["same_call"], "may_succeed");
+		assert_eq!(result["error"]["quotes"][0]["author"]["kind"], "node");
+		assert_eq!(result["error"]["quotes"][0]["text"], detail);
+
+		let error = NativeError::from(Error::ToolRefused(refusal));
+		assert_eq!(classify_failure(&error).message(), expected);
+		let response = error.http_response();
+		assert_eq!(response.status.as_u16(), 400);
+		let body: Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["code"], code);
+		assert_eq!(body["error"], expected);
+		assert!(!body.to_string().contains(detail));
+	}
+}
+
 /// A worker that only has the classification still settles the boundary (ADR 0253).
 #[test]
 fn placement_and_recipient_limits_keep_their_boundary() {

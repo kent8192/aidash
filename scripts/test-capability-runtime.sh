@@ -46,7 +46,18 @@ if not enterprise:
         if health.get('verified') is not True:
             detail = health.get('error') or 'verification is pending'
             raise SystemExit(f'Task Pod admission failed ({detail})')
-        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'execution', 'core_capabilities::'])
+        # Keep the full capability suite. The live restart case lives in the
+        # consolidated collaboration binary and also needs this admitted cluster (#1384, ADR 0269).
+        tests = ['cargo', 'test', '--locked', '-p', 'aidash-server',
+                 '--features', 'capability-runtime-tests', '--test']
+        core = subprocess.run([*tests, 'execution', 'core_capabilities::'])
+        restart = 'conducted_scenarios::scenarios::a_restarted_worker_continues_in_the_stopped_workers_task_layer'
+        result = subprocess.run([*tests, 'collaboration', '--', '--exact', restart, '--show-output'],
+                                stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end='', flush=True)
+        if result.returncode or '1 passed;' not in result.stdout:
+            raise SystemExit('The live Task Layer restart scenario did not pass.')
+        raise SystemExit(core.returncode)
     extra = sys.argv[1:]
     for command in (
         ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--lib', *extra],

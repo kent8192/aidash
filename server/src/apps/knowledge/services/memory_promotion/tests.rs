@@ -22,7 +22,14 @@ use aidash_domain::{
 	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
 	run_state::{RecoveryState, RunState, TerminalState},
 };
-use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::orm::Model,
+	query::{
+		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SimpleExpr,
+	},
+};
 use rstest::rstest;
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
@@ -192,6 +199,32 @@ async fn setup(db: DatabaseFixture, multi_party_thread: bool) -> Fixture {
 impl Fixture {
 	fn driver(&self) -> &sqlx::PgPool {
 		self.store.pool.fixture_driver()
+	}
+
+	async fn wait_for_blocked_writer(&self, pid: i32) {
+		let waiting = Query::select()
+			.column("pid")
+			.from("pg_stat_activity")
+			.and_where(Expr::value(pid).eq(SimpleExpr::FunctionCall(
+				"ANY".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"pg_blocking_pids".into_iden(),
+					vec![Expr::col("pid").into()],
+				)],
+			)))
+			.to_string(PostgresQueryBuilder);
+		tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			while sqlx::query(&waiting)
+				.fetch_optional(self.driver())
+				.await
+				.unwrap()
+				.is_none()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("a concurrent writer waits on the held transaction");
 	}
 
 	async fn create_run(
@@ -420,6 +453,7 @@ impl Fixture {
 			thread,
 			run,
 			&MemoryScope::Node(self.node_a.clone()),
+			&BTreeSet::new(),
 		)
 		.await
 		.unwrap()
@@ -457,6 +491,143 @@ impl Fixture {
 			.map(|d| d.body)
 			.collect()
 	}
+}
+
+#[rstest]
+#[case::first_promotion(false)]
+#[case::existing_personal_episode(true)]
+#[tokio::test]
+async fn concurrent_promotions_replay_only_the_same_active_episode(
+	#[future] database: DatabaseFixture,
+	#[case] existing: bool,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run_id, _) = f.create_run("alice", alice.credential_id, true).await;
+	let request = || PromoteRequest {
+		source: PromotionSource::Run { run_id },
+		target: PromotionTarget::default(),
+		title: Some("Migration hygiene".into()),
+		markdown: "Always pin migrations in CI.".into(),
+		topic: Some("migrations".into()),
+		expected_source_revision: None,
+		idempotency_key: Some("share-once".into()),
+	};
+	if existing {
+		// The same key in a different target scope grants independently.
+		let mut other = request();
+		other.target = PromotionTarget::Node {
+			node: Some(f.node_b.clone()),
+		};
+		let result = promote(&f.store, f.alice.clone(), thread, other)
+			.await
+			.unwrap();
+		assert!(!result.reused);
+	}
+
+	// Keep the winner uncommitted until PostgreSQL observes a waiting retry.
+	// With no prior Episode the retry first waits at the source insert. With
+	// an existing Episode it reaches the grant race directly.
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let ctx = repo::load_source_context(&mut tx, TENANT, "alice", thread, request().source)
+		.await
+		.unwrap();
+	assert_eq!(ctx.existing_episode.is_some(), existing);
+	let winner = repo::write_promotion(
+		&mut tx,
+		repo::PromotionWrite {
+			tenant: TENANT,
+			actor_subject: "alice",
+			ctx: &ctx,
+			target_scope: &MemoryScope::Node(f.node_a.clone()),
+			title: "Migration hygiene",
+			markdown: "Always pin migrations in CI.",
+			topic_domain: "migrations",
+			inherited_provenance: &Default::default(),
+			idempotency_key: Some("share-once"),
+			expected_source_revision: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!winner.reused);
+	let pid: i32 = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let mut pending = tokio::task::JoinSet::new();
+	let (store, actor, retry) = (f.store.clone(), f.alice.clone(), request());
+	pending.spawn(async move { promote(&store, actor, thread, retry).await });
+	f.wait_for_blocked_writer(pid).await;
+	tx.commit().await.unwrap();
+	let replay = pending.join_next().await.unwrap().unwrap().unwrap();
+	assert!(replay.reused);
+	assert_eq!(replay.grant_id, winner.grant.id);
+	assert_eq!(replay.document_id.unwrap(), winner.document_id.unwrap());
+	assert_eq!(replay.virtual_path, winner.virtual_path);
+	assert_eq!(replay.topic, winner.topic);
+
+	for changed in [
+		PromoteRequest {
+			markdown: "Different text".into(),
+			..request()
+		},
+		PromoteRequest {
+			title: Some("Different title".into()),
+			..request()
+		},
+		PromoteRequest {
+			topic: Some("Different topic".into()),
+			..request()
+		},
+	] {
+		assert!(matches!(
+			promote(&f.store, f.alice.clone(), thread, changed).await,
+			Err(Error::Conflict(_))
+		));
+	}
+	let listed = list_grants(
+		&f.store,
+		f.alice.clone(),
+		ListGrantsQuery {
+			thread_id: Some(thread),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(listed.grants.len(), if existing { 2 } else { 1 });
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	for key in [
+		format!("origin:{}", replay.source_id),
+		format!("promotion:{}", replay.grant_id),
+	] {
+		let versions = MemoryDocumentVersion::objects()
+			.filter(MemoryDocumentVersion::field_tenant().eq(TENANT))
+			.filter(MemoryDocumentVersion::field_idempotency_key().eq(key))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), 1);
+	}
+	tx.commit().await.unwrap();
+	unshare(&f.store, f.alice.clone(), replay.grant_id)
+		.await
+		.unwrap();
+	assert!(matches!(
+		promote(&f.store, f.alice.clone(), thread, request()).await,
+		Err(Error::Conflict(_))
+	));
 }
 
 #[rstest]
@@ -664,19 +835,7 @@ async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
 		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
 		tokio::spawn(async move { unshare(&store, alice, grant).await })
 	};
-	tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
-			.bind(pid)
-			.fetch_optional(f.driver())
-			.await
-			.unwrap()
-			.is_none()
-		{
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("the Unshare waits for the source");
+	f.wait_for_blocked_writer(pid).await;
 	crate::database::lock_order::query_optional(
 		reader.as_mut(),
 		crate::database::lock_order::LockResource::MemorySharingGrants,
@@ -1238,5 +1397,121 @@ async fn promotion_follows_the_producer_of_a_message_and_a_task(
 		f.blocks(thread, reader)
 			.await
 			.contains(&PromotionBlockReason::ExternalCallDependency)
+	);
+}
+
+/// ADR 0242 (#1981): revoking `thread.read` on a Thread referenced by a
+/// restricted Personal source blocks promotion preview and confirm even without
+/// a recorded withdrawal fence, including for pre-retirement `memory_edit` rows
+/// without `restricted_threads`.
+#[rstest]
+#[tokio::test]
+async fn promotion_refuses_personal_memory_source_after_thread_read_revocation(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run, _) = f.create_run("alice", alice.credential_id, true).await;
+	let other_scope = TenancyScope::tenant(TENANT).unwrap();
+	let restricted_thread = f
+		.store
+		.create_thread(&other_scope, "other", "Restricted")
+		.await
+		.unwrap()
+		.id;
+
+	// Seed a pre-retirement `memory_edit` Personal source with no `restricted_threads`
+	// field and a delivered Personal document read by `run`.
+	let source_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,$2,'memory_edit',$3,1,'personal','complete',false,0,$4)",
+	)
+	.bind(source_id)
+	.bind(TENANT)
+	.bind(source_id.to_string())
+	.bind(json!({
+		"run_id": Uuid::new_v4(),
+		"thread_id": thread,
+		"owner_subject": "alice",
+		"publishable": false,
+		"read_threads": [restricted_thread]
+	}))
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	let doc_scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let doc_path = DocumentPath::parse("topics/personal-note.md").unwrap();
+	let doc = Address {
+		tenant: TENANT,
+		scope: &doc_scope,
+		path: &doc_path,
+	}
+	.row(DocumentKind::Topic, "Personal note", "Personal text");
+	{
+		let mut tx = f.store.pool.begin(&other_scope).await.unwrap();
+		MemoryDocument::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let provenance = vec![ProvenanceRef {
+		source_id,
+		source_revision: 1,
+		grant_id: None,
+	}];
+	sqlx::query(
+		"INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,$5)",
+	)
+	.bind(TENANT)
+	.bind(run)
+	.bind(doc.id)
+	.bind(serde_json::to_value(&doc_scope).unwrap())
+	.bind(serde_json::to_value(&provenance).unwrap())
+	.execute(f.driver())
+	.await
+	.unwrap();
+
+	// Alice cannot read `other`'s restricted Thread, so preview & promote refuse
+	// with MemoryDocumentSourceUnavailable even without any withdrawal fence.
+	let blocked = preview(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!blocked.promotable);
+	assert!(
+		blocked
+			.blocked_reasons
+			.contains(&PromotionBlockReason::MemoryDocumentSourceUnavailable),
+		"expected MemoryDocumentSourceUnavailable, got {:?}",
+		blocked.blocked_reasons
+	);
+	assert!(
+		promote(
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromoteRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+				title: Some("Should fail".into()),
+				markdown: "# Should fail\n\nDenied.".into(),
+				topic: Some("denied".into()),
+				expected_source_revision: None,
+				idempotency_key: Some("revoked-thread".into()),
+			},
+		)
+		.await
+		.is_err()
 	);
 }

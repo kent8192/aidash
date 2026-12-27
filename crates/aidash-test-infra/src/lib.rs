@@ -7,6 +7,7 @@
 
 pub mod default_scratch;
 pub mod environment;
+pub mod isolated;
 pub mod migrations;
 pub mod nats;
 pub mod postgres;
