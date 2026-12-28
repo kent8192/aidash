@@ -198,6 +198,36 @@ const RETIRED_TOOLS: [&str; 8] = [
 	"aidash.skill_read",
 ];
 
+/// Remote Grants reconcile an upgraded receiver against these exact entries, so
+/// each declared version of an exposure tool needs its canonical one (#2506).
+#[test]
+fn every_exposure_tool_version_has_its_exact_canonical_entry() {
+	use aidash_domain::registry::bindings::{
+		EXPOSURE_TOOLS, SKILL_ASSET_READ, canonical_exposure_entry,
+	};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut compared = 0;
+	for entry in entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.chain(legacy_exposure_entries(&validation, NODE).unwrap())
+	{
+		let operation = entry.id.trim_start_matches("aidash.");
+		if EXPOSURE_TOOLS.contains(&operation) || operation == SKILL_ASSET_READ {
+			assert_eq!(
+				canonical_exposure_entry(NODE, operation, &entry.version).as_ref(),
+				Some(&entry),
+				"{}@{}",
+				entry.id,
+				entry.version
+			);
+			compared += 1;
+		}
+	}
+	assert_eq!(compared, 10);
+}
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -480,6 +510,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let modular_conductor =
+		conductor::definitions_for_version(NODE, conductor::MODULAR_GUIDE_VERSION).unwrap();
 	let requests_conductor =
 		conductor::definitions_for_version(NODE, conductor::REQUESTS_VERSION).unwrap();
 	let decisions_conductor =
@@ -522,6 +554,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		modular_conductor.as_slice(),
 		requests_conductor.as_slice(),
 		decisions_conductor.as_slice(),
 		breaker_hold_conductor.as_slice(),
@@ -1406,7 +1439,7 @@ async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart
 		("aidash.duty_create", "1.0.0"),
 		("aidash.duty_update", "1.0.0"),
 		("aidash.file_search", "1.0.0"),
-		("aidash.skill_read", "1.0.0"),
+		("aidash.skill_asset_read", "1.0.0"),
 		("aidash.shell", "1.0.0"),
 		("aidash.code_interpreter", "1.0.0"),
 		("aidash.process_list", "1.0.0"),

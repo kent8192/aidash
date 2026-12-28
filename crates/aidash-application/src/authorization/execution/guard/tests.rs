@@ -313,10 +313,21 @@ async fn a_changed_immutable_definition_cannot_replace_the_admitted_one(
 	#[case] dependency: &str,
 ) {
 	scope.changed = Some(dependency.into());
-	assert!(matches!(
-		authorize(&mut scope, &run, true).await,
-		Err(Error::Conflict(_))
-	));
+	let version = scope
+		.snapshot
+		.definitions
+		.iter()
+		.find(|definition| definition.identity.id == dependency)
+		.unwrap()
+		.identity
+		.version
+		.clone();
+	let refusal = authorize(&mut scope, &run, true).await;
+	assert!(
+		matches!(&refusal, Err(Error::Conflict(message))
+			if *message == format!("admitted definition changed: {dependency}@{version}")),
+		"{refusal:?}"
+	);
 }
 /// The Node serves the built-in Memory of its own release under the version an
 /// earlier release used. A Run of that release resumes with the exact bytes it

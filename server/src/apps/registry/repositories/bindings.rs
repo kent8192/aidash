@@ -647,9 +647,10 @@ async fn authorized_mode(
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= definition.digest
 		{
-			return Err(Error::Conflict(
-				"Binding definition changed during admission".into(),
-			));
+			return Err(Error::Conflict(format!(
+				"Binding definition changed during admission: {}@{}",
+				reference.id, reference.version
+			)));
 		}
 	}
 	Ok(snapshot)
