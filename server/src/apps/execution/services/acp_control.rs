@@ -753,10 +753,11 @@ async fn insert_acp_reservation_tx(
 	Ok(())
 }
 
+/// Returns whether the reservation still existed.
 async fn delete_acp_reservation_tx(
 	tx: &mut crate::database::native::Transaction,
 	reservation_id: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
@@ -765,10 +766,10 @@ async fn delete_acp_reservation_tx(
 		.from_table(Alias::new("core_blob_uploads"))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(reservation_id)))
 		.to_string(PostgresQueryBuilder);
-	crate::database::native::query(&drop_res)
+	let dropped = crate::database::native::query(&drop_res)
 		.execute(&mut **tx)
 		.await?;
-	Ok(())
+	Ok(dropped.rows_affected() == 1)
 }
 
 /// Publish a new ACP blob reference inside `tx`, locking sorted `AdvisoryBlob`
@@ -860,7 +861,11 @@ async fn publish_acp_blob_tx(
 				crate::database::native::query(&blob_sql)
 					.execute(&mut **tx)
 					.await?;
-				delete_acp_reservation_tx(tx, reservation_id).await?;
+				// The reaper deletes the object of a reservation whose lease
+				// ran out during the upload, so only a live row may publish it.
+				if !delete_acp_reservation_tx(tx, reservation_id).await? {
+					return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+				}
 				(target_generation, false)
 			}
 			AcpBlobReservation::Reused { .. } => {
@@ -968,6 +973,11 @@ async fn reserve_and_upload_acp_blob(
 	Ok(reservation)
 }
 
+/// Give up a reservation that this caller will not publish. A failed
+/// publication may have committed although its reply was lost, so nothing here
+/// deletes bytes: the expiry reaper does, after proving under the digest lock
+/// that neither the catalogue nor another writer uses the generation. If this
+/// fails too, the lease runs out by itself.
 async fn cleanup_acp_upload(
 	outside: &mut OutsideTx,
 	store: &Store,
@@ -975,29 +985,48 @@ async fn cleanup_acp_upload(
 	digest: Digest,
 	reservation: AcpBlobReservation,
 ) {
-	let delete_remote_ok = match reservation {
-		AcpBlobReservation::Uploaded {
-			target_generation, ..
-		} => {
-			let Ok(blobs) = store.capabilities.blob_store().await else {
-				return;
-			};
-			blobs
-				.delete_generation(outside, tenant, digest, target_generation)
-				.await
-				.is_ok()
-		}
-		// Never delete the catalogued blob bytes for a reuse pin; only drop the pin row.
-		AcpBlobReservation::Reused { .. } => true,
+	use super::super::repositories::blob_fencing::{self, staging};
+	let Ok(scope) = TenancyScope::tenant(tenant) else {
+		return;
 	};
-	if delete_remote_ok && let Ok(scope) = TenancyScope::tenant(tenant) {
-		let reservation_id = reservation.reservation_id();
-		let _ = store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
-				delete_acp_reservation_tx(tx, reservation_id).await
-			})
-			.await;
+	let digest_str = digest.to_string();
+	let released = store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let AcpBlobReservation::Uploaded {
+				target_generation,
+				reservation_id,
+			} = reservation
+			else {
+				// A reuse pin owns no bytes; only its row goes.
+				delete_acp_reservation_tx(tx, reservation.reservation_id()).await?;
+				return Ok(());
+			};
+			// Waits for a publication whose outcome this caller did not learn.
+			blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
+			if staging::expire(tx, tenant, vec![reservation_id]).await? == 0
+				&& blob_fencing::catalogued(tx, tenant, &digest_str)
+					.await?
+					.is_none_or(|(_, generation)| generation != target_generation)
+			{
+				// The reaper released the row while the upload still ran. Record
+				// it again, already expired, so the late object is deleted.
+				insert_acp_reservation_tx(
+					tx,
+					reservation_id,
+					tenant,
+					0,
+					&digest_str,
+					target_generation,
+				)
+				.await?;
+				staging::expire(tx, tenant, vec![reservation_id]).await?;
+			}
+			Ok(())
+		})
+		.await;
+	if let Err(error) = released {
+		tracing::warn!(%error, digest = %digest_str, "ACP upload cleanup waits for its lease to expire");
 	}
 }
 
@@ -3528,6 +3557,7 @@ mod tests {
 		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
 		let owner = profile.scope_key();
 		let op1 = Uuid::new_v4();
+		let op2 = Uuid::new_v4();
 		let now = Utc::now();
 		let payload1 = vec![b'p'; 80];
 		let payload2 = vec![b'q'; 80];
@@ -3547,7 +3577,7 @@ mod tests {
 		// old ciphertext quota atomically instead of charging 192 bytes.
 		let gen2 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op2, 1, 1, false, &payload2, now,
 			)
 			.await
 		})
@@ -3559,7 +3589,7 @@ mod tests {
 		// Retry with another same-sized payload stays idempotent at 96 bytes.
 		let gen3 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op2, 1, 1, false, &payload2, now,
 			)
 			.await
 		})
@@ -4933,5 +4963,108 @@ mod tests {
 		.unwrap();
 		assert!(still_registered);
 		assert_eq!(count_refs().await, 1);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn giving_up_an_upload_never_deletes_a_published_generation(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-lost-publication-reply";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-lost-publication-reply").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut cfg = (*store.capabilities.0).clone();
+		cfg.storage = root.path().to_owned();
+		store.capabilities = Runtime::new(cfg)
+			.unwrap()
+			.with_blob_store(Arc::new(MemoryBlobStore::default()));
+		set_retained_limit(&store, tenant, 1024).await;
+		let scope = TenancyScope::tenant(tenant).unwrap();
+
+		for (bytes, published) in [
+			(b"published".to_vec(), true),
+			(b"abandoned".to_vec(), false),
+		] {
+			let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+			let digest_str = digest.to_string();
+			let size = bytes.len() as u64;
+			let generation = crate::apps::execution::repositories::blob_fencing::fresh_generation();
+			let publish = async |outside: &mut OutsideTx, reservation: AcpBlobReservation| {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						publish_acp_blob_tx(
+							tx,
+							tenant,
+							"acp_output",
+							&format!("job/{digest_str}"),
+							&digest_str,
+							size as i64,
+							reservation,
+							Uuid::new_v4(),
+							&[],
+							&std::collections::BTreeSet::new(),
+						)
+						.await
+					})
+					.await
+			};
+			let (stored, late) = crate::database::test_root(async |outside| {
+				let reservation = reserve_and_upload_acp_blob(
+					outside,
+					&store,
+					tenant,
+					digest,
+					&digest_str,
+					size,
+					size as i64,
+					generation,
+					Uuid::new_v4(),
+					Box::pin(std::io::Cursor::new(bytes.clone())),
+				)
+				.await
+				.unwrap();
+				if published {
+					publish(outside, reservation).await.unwrap();
+				}
+				// The caller saw an error, whether or not the commit happened.
+				cleanup_acp_upload(outside, &store, tenant, digest, reservation).await;
+				store
+					.capabilities
+					.reap_transfers(
+						outside,
+						&store.pool,
+						None,
+						std::time::Duration::from_secs(10),
+					)
+					.await
+					.unwrap();
+				let entry = StoredBlobEntry {
+					digest: digest_str.clone(),
+					size,
+					storage_generation: Some(generation.get()),
+				};
+				let stored = read_blob_optional(outside, &store, tenant, &entry)
+					.await
+					.unwrap();
+				// A reservation the reaper released can no longer publish.
+				let late = (!published).then_some(publish(outside, reservation).await);
+				(stored, late)
+			})
+			.await;
+			assert_eq!(stored, published.then_some(bytes));
+			assert!(late.is_none_or(|outcome| outcome.is_err()));
+		}
 	}
 }
