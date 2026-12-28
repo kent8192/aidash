@@ -211,9 +211,13 @@ jobs:
         run: |
           scripts/free-ci-runner-disk.sh
           scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
+      - name: Install the native gRPC build prerequisite and mold linker
         if: matrix.workspace == 'backend' || matrix.workspace == 'enterprise'
-        run: scripts/install-ci-protoc.sh
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -235,8 +239,10 @@ jobs:
           if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
+            mold -run cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+          else
+            cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
           fi
-          cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
         run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
@@ -257,18 +263,22 @@ jobs:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: server-release
-          key: ${{ github.event_name == 'pull_request' && 'pr' || 'shipping' }}
+          key: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/'))) && 'pr' || 'shipping' }}
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
         run: |
-          scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
+          mold -run scripts/measure-server-rustc.py scripts/build-ci-server-release.sh
           release=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"] + "/release")')
           mkdir -p ci-server-release
           cp "$release/aidash" "$release/manage" ci-server-release/
@@ -333,6 +343,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: runner-rust
+          workspaces: "runner -> target"
       - run: cargo test --manifest-path runner/Cargo.toml --locked
       - name: Verify Runner and Guard CLI and workload mTLS
         run: |
@@ -391,7 +406,32 @@ jobs:
           fetch-depth: 2
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - run: scripts/install-ci-protoc.sh
+      - name: Install native gRPC prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: isolated-runner
+          workspaces: |
+            . -> target
+            runner -> target
+      - name: Verify swap and disk reserve after cache restore
+        run: scripts/setup-ci-swap.sh --verify
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prebuild disposable PostgreSQL test image with GHA layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/postgres/Dockerfile
+          target: test
+          tags: aidash-orm-test-postgres:17-pg-jsonschema-0.3.4
+          load: true
+          cache-from: type=gha,scope=aidash-test-postgres
+          cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - name: Repeat concurrent file calls during verification
         if: github.event_name == 'pull_request'
         env:
@@ -413,7 +453,9 @@ jobs:
           done
       - name: Run capability tests against an admitted kind Runner
         if: ${{ !cancelled() }}
-        run: scripts/test-capability-cluster.sh --core-capabilities
+        env:
+          AIDASH_TEST_POSTGRES_PREBUILT: "1"
+        run: mold -run scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
@@ -491,9 +533,12 @@ jobs:
         run: scripts/setup-ci-swap.sh --verify
       - name: Install coverage tool when full coverage is enabled
         if: needs.scope.outputs.with_coverage == 'true'
-        run: |
-          command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-          cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: cargo-llvm-cov@0.8.7
+      - name: Stage coverage binary for partition archives
+        if: needs.scope.outputs.with_coverage == 'true'
+        run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
       - name: Verify cross-crate coverage collection
         if: needs.scope.outputs.with_coverage == 'true' && contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
         run: python3 scripts/test_rust_test_partitions.py
@@ -501,6 +546,8 @@ jobs:
       # and test executables while keeping aidash_server's compiled rlib cached.
       - name: Build foundation partition archive
         if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
+        env:
+          CARGO_BUILD_JOBS: "4"
         run: |
           cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
           mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
@@ -794,8 +841,12 @@ jobs:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
@@ -829,7 +880,7 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
+          mold -run cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
     needs: scope
@@ -846,8 +897,12 @@ jobs:
           persist-credentials: false
       - run: scripts/free-ci-runner-disk.sh
       - run: scripts/setup-ci-swap.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
+      - name: Install the native gRPC build prerequisite and mold linker
+        run: |
+          scripts/install-ci-protoc.sh
+          scripts/configure-ci-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.12.0"
@@ -862,7 +917,7 @@ jobs:
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Export the Enterprise API contract and generate its client
-        run: npm run generate:api --prefix enterprise/web
+        run: mold -run npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
         run: npm run build --prefix enterprise/web -- --sourcemap
       - run: scripts/install-browser.sh
@@ -901,10 +956,12 @@ jobs:
         run: scripts/setup-ci-swap.sh --verify
       - name: Install native framework build prerequisites
         run: scripts/install-ci-protoc.sh
-      - name: Install Rust Pages build tools
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo install wasm-pack --version 0.15.0 --locked
+      - name: Install Rust Pages target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: wasm-pack@0.15.0
       # Both products share the enterprise target directory and wasm-pack install.
       - name: Build Marketplace Pages
         working-directory: enterprise/marketplace
