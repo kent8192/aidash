@@ -175,8 +175,7 @@ fn needs_control(r: &Value, config: &Value) -> bool {
 	}
 	Settings::parse(config)
 		.ok()
-		.and_then(|settings| settings.control_endpoint())
-		.is_some()
+		.is_some_and(|settings| settings.control_endpoint().is_some())
 }
 
 /// Check what the types of a job request leave open.

@@ -19,6 +19,14 @@ variables {
 }
 
 override_resource {
+  target = google_service_account.migration
+  values = {
+    name  = "projects/aidash-fixture/serviceAccounts/fixture-migration@aidash-fixture.iam.gserviceaccount.com"
+    email = "fixture-migration@aidash-fixture.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
   target = google_service_account.egress
   values = {
     name  = "projects/aidash-fixture/serviceAccounts/fixture-egress@aidash-fixture.iam.gserviceaccount.com"

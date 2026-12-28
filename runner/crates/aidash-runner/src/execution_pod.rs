@@ -2189,7 +2189,13 @@ impl Controller {
 			// Use `stop` (not `stop-command`) so background processes started by
 			// the command are halted as well while retaining the Pod.
 			if let Err(err) = self.helper(pod_name, &["stop", id, pod_uid]).await {
-				tracing::warn!(%err, pod = pod_name, operation = id, "helper stop before final checkpoint failed");
+				tracing::warn!(
+					code = ?err.code(),
+					message = err.message(),
+					pod = pod_name,
+					operation = id,
+					"helper stop before final checkpoint failed"
+				);
 			}
 		}
 		if active_ids.is_empty() {
@@ -2202,7 +2208,7 @@ impl Controller {
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
-				return Err(refusal(
+				return Err(crate::refusal(
 					StatusCode::CONFLICT,
 					aidash_runner_protocol::ExecutionPodErrorCode::CommandConflict,
 					"Task Layer still has active writers; refusing racing final checkpoint",

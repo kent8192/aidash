@@ -1061,7 +1061,8 @@ impl Controller {
 		if intent_pending {
 			return Ok(true);
 		}
-		let state = self.index()?.state.lock().map_err(|_| unavailable())?;
+		let index = self.index()?;
+		let state = index.state.lock().map_err(|_| unavailable())?;
 		Ok(match operation {
 			Some(op) => state
 				.unconfirmed
