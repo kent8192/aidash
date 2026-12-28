@@ -482,7 +482,8 @@ async fn a_worker_renews_its_own_expired_lease_until_another_takes_the_run(
 }
 
 /// A recovery used to allocate a sequence outside the shared lock. A reader
-/// resuming from that event could miss the lock holder's earlier insert.
+/// resuming from that event could miss the lock holder's earlier insert. A busy
+/// Run is passed over (ADR 0257), so the pass finds nothing and leaves no trace.
 #[rstest]
 #[tokio::test]
 async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
@@ -516,14 +517,17 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	.unwrap();
 
 	let token = Uuid::new_v4();
-	let error = tokio::time::timeout(
+	let passed = tokio::time::timeout(
 		std::time::Duration::from_secs(3),
 		store.lease_run(token, 30),
 	)
 	.await
 	.expect("the claimant must yield while the writer still holds the key")
-	.expect_err("an unordered recovery must not commit");
-	assert!(error.has_database_code("55P03"), "{error:?}");
+	.unwrap();
+	assert!(
+		passed.is_none(),
+		"an unordered recovery must not commit: {passed:?}"
+	);
 	let saved = Run::objects()
 		.filter(Run::field_id().eq(run.id))
 		.get_with_db(&mut db)

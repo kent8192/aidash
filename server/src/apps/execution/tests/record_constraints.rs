@@ -1096,7 +1096,8 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	let mut agent = good.clone();
 	agent["id"] = json!("agent");
 	agent["kind"] = json!("agent");
-	agent["config"] = json!({"bindings":[],"remove_default":[],"instructions":"Work"});
+	agent["config"] = json!({"bindings":[],"remove_default":[],"instructions":"Work",
+		"exposure":{"version":"deferred@1"}});
 	insert_entry(f.store.pool.fixture_driver(), &good)
 		.await
 		.unwrap();

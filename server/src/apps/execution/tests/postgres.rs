@@ -2585,7 +2585,7 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		.unwrap();
 	agent.id = "unsafe-agent".into();
 	agent.binding_normalization = None;
-	agent.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"unsafe-http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}]);
+	agent.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"unsafe-http","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}]);
 	crate::common::register_entry(
 		&f.registry,
 		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -2719,7 +2719,7 @@ async fn agent_tools_attach_children_and_clusters_are_no_longer_registered(
 		.registry, &acme, entry(
 				"agent",
 				"delegating",
-				json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"delegate-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}),
+				json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"delegate-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{},"exposure":"eager"}],"remove_default":[]}),
 			)).await;
 	common::approve_agent(&f, "acme", &agent).await;
 	let thread = store

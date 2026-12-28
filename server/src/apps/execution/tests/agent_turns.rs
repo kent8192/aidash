@@ -30,6 +30,22 @@ fn is_judge(call: &reinhardt_test::msw::RecordedRequest) -> bool {
 	})
 }
 
+/// The captured shell results that a judge request quotes, at any depth.
+fn shell_results(value: &Value) -> Vec<Value> {
+	match value {
+		Value::Object(fields) => match fields.get("aidash_captured_shell_results") {
+			Some(Value::Array(results)) => results.clone(),
+			_ => fields.values().flat_map(shell_results).collect(),
+		},
+		Value::Array(items) => items.iter().flat_map(shell_results).collect(),
+		Value::String(text) => match serde_json::from_str(text) {
+			Ok(inner @ (Value::Object(_) | Value::Array(_))) => shell_results(&inner),
+			_ => Vec::new(),
+		},
+		_ => Vec::new(),
+	}
+}
+
 /// A completed Chat Completions answer whose message holds `text`.
 fn answer(text: &str) -> MockResponse {
 	MockResponse::json(json!({
@@ -362,9 +378,11 @@ async fn a_met_goal_completes_the_task_and_an_absent_goal_needs_no_judge(
 	s.cleanup().await;
 }
 
+/// ADR 0274: a command that the Goal names has no mechanical verdict. The judge
+/// decides, and it sees both the failed command and the later one that quotes it.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_failure(
+async fn a_failed_command_reaches_the_goal_judge_beside_a_later_one_that_quotes_it(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
@@ -430,23 +448,34 @@ async fn a_later_shell_call_that_quotes_the_required_command_cannot_clear_its_fa
 			.unwrap();
 	}
 
-	let waiting = s.drive().await;
-	let record = waiting
-		.context
-		.goal_judging
-		.last
-		.as_ref()
-		.expect("system Goal verdict");
-	assert_eq!(record.judgment.verdict, Verdict::NotYet);
+	let run = s.drive().await;
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+	let record = run.context.goal_judging.last.as_ref().unwrap();
+	assert_eq!(record.judgment.verdict, Verdict::Met);
 	assert!(
-		record
-			.judgment
-			.reason
-			.contains("`cargo test` exited with code 1")
+		record.model.is_some(),
+		"a model gave the verdict: {record:?}"
 	);
-	assert_eq!(s.judge_calls(), 0);
-	assert!(matches!(&waiting.state, RunState::Waiting(wait)
-		if matches!(wait.as_ref(), WaitingState::Human { .. })));
+	assert_eq!(s.judge_calls(), 1);
+	let judged = s
+		.provider
+		.calls_to("/v1/chat/completions")
+		.all()
+		.into_iter()
+		.find(is_judge)
+		.expect("the judge was asked");
+	let results = shell_results(&judged.body_json().unwrap());
+	let seen: Vec<_> = results
+		.iter()
+		.map(|result| {
+			(
+				result["command"].as_str().unwrap(),
+				result["exit_code"].as_i64(),
+			)
+		})
+		.collect();
+	assert!(seen.contains(&("cargo test", Some(1))), "{seen:?}");
+	assert!(seen.contains(&("echo 'cargo test'", Some(0))), "{seen:?}");
 	s.cleanup().await;
 }
 

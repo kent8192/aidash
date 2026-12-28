@@ -388,6 +388,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0343_app_previews_state"),
 	("execution", "0344_explicit_run_control_provenance"),
 	("execution", "0345_declared_model_state"),
+	("execution", "0346_card_effects_card_relation"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each

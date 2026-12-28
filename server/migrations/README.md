@@ -1994,3 +1994,6 @@ Rollback restores the implicit revision increment and system attribution of 0076
 models. They are state-only: PostgreSQL keeps every index, foreign key and check
 that the models leave undeclared, and gets no new check for the typed state
 columns.
+
+`execution/0346` records the foreign key `card_effects_threads_fkey` of 0316 in
+the ORM state. It is state-only and changes nothing in PostgreSQL.
