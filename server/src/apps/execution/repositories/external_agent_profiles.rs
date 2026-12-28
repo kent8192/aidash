@@ -368,6 +368,10 @@ pub(crate) struct DirectControlJobState {
 	pub sign_in_callback_delivered: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub completion: Option<Value>,
+	/// Exchange ID of the prior `/session` archive referenced by `manifest`,
+	/// pinning it against eviction while this job has no `completion` (ADR 0279).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub prior_session_exchange: Option<Uuid>,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -2505,17 +2509,25 @@ pub(crate) async fn save_session_archive_with(
 		.get(&operation_id)
 		.map(|entry| entry.bundle.digest.clone());
 	let mut evicted = Vec::new();
+	let pinned: std::collections::BTreeSet<Uuid> = locked
+		.state
+		.direct_control_jobs
+		.values()
+		.filter(|job| job.completion.is_none())
+		.filter_map(|job| job.prior_session_exchange)
+		.collect();
 	let mut probe_times: Vec<(Uuid, DateTime<Utc>)> = locked
 		.state
 		.session_archives
 		.iter()
-		.filter(|(id, _)| **id != operation_id)
+		.filter(|(id, _)| **id != operation_id && !pinned.contains(*id))
 		.map(|(id, entry)| (*id, entry.bundle.updated_at))
 		.collect();
 	probe_times.sort_by_key(|(_, at)| *at);
-	let total_after = probe_times.len() + 1;
+	let total_after = locked.state.session_archives.len()
+		+ usize::from(!locked.state.session_archives.contains_key(&operation_id));
 	if total_after > max_archives {
-		let drop_count = total_after - max_archives;
+		let drop_count = (total_after - max_archives).min(probe_times.len());
 		for (old_id, _) in probe_times.into_iter().take(drop_count) {
 			if let Some(removed) = locked.state.session_archives.remove(&old_id) {
 				evicted.push((removed.owner, removed.bundle.digest));

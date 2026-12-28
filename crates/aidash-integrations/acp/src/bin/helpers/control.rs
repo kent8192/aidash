@@ -351,6 +351,19 @@ impl ControlClient {
 		}
 	}
 
+	async fn fetch_advertised_bundle(
+		&self,
+		suffix: &str,
+		max_bytes: u64,
+		deadline: Instant,
+	) -> Result<Vec<u8>, Box<dyn Error>> {
+		self.download_optional(suffix, max_bytes, deadline)
+			.await?
+			.ok_or_else(|| {
+				format!("manifest advertised {suffix}, but server returned no content").into()
+			})
+	}
+
 	async fn download_input_to_workspace(
 		&self,
 		suffix: &str,
@@ -837,18 +850,16 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let manifest = control.fetch_manifest(manifest_deadline).await?;
 	let startup_deadline =
 		Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(180));
-	if manifest.has_profile
-		&& let Some(bytes) = control
-			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES, startup_deadline)
-			.await?
-	{
+	if manifest.has_profile {
+		let bytes = control
+			.fetch_advertised_bundle("/profile", PROFILE_ARCHIVE_MAX_BYTES, startup_deadline)
+			.await?;
 		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
 	}
-	if manifest.has_session
-		&& let Some(bytes) = control
-			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES, startup_deadline)
-			.await?
-	{
+	if manifest.has_session {
+		let bytes = control
+			.fetch_advertised_bundle("/session", SESSION_ARCHIVE_MAX_BYTES, startup_deadline)
+			.await?;
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
 		restore_home_sessions(manifest.job.harness, &session, &profile)?;
 	}
@@ -1559,5 +1570,33 @@ mod tests {
 		assert!(res.is_err());
 		assert!(started.elapsed() < Duration::from_secs(2));
 		assert!(hits_drop.load(Ordering::Acquire) >= 1);
+	}
+
+	#[tokio::test]
+	async fn advertised_session_or_profile_missing_fails_explicitly() {
+		for (suffix, status) in [
+			("/session", "204 No Content"),
+			("/profile", "404 Not Found"),
+		] {
+			let (base, hits) = serve_steps(vec![Some((status, Vec::new()))]).await;
+			let client = ControlClient {
+				client: Client::new(),
+				base_url: base,
+				token: "test-token".into(),
+			};
+			let err = client
+				.fetch_advertised_bundle(
+					suffix,
+					SESSION_ARCHIVE_MAX_BYTES,
+					Instant::now() + Duration::from_secs(5),
+				)
+				.await
+				.expect_err("missing advertised bundle must fail");
+			assert!(
+				err.to_string().contains(suffix),
+				"unexpected error for {suffix}: {err}"
+			);
+			assert_eq!(hits.load(Ordering::Acquire), 1);
+		}
 	}
 }

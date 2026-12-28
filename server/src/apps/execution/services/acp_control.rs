@@ -1266,6 +1266,14 @@ pub(crate) async fn prepare_job(
 		})
 		.await?;
 
+	let (prior_session, expected_prior_session) = match (prior_exchange, prior_session) {
+		(Some(exchange_id), Some(archive)) => {
+			let digest = archive.bundle.digest.clone();
+			(Some(archive), Some((exchange_id, digest)))
+		}
+		_ => (None, None),
+	};
+
 	let manifest = StoredJobManifest {
 		job,
 		files,
@@ -1289,10 +1297,64 @@ pub(crate) async fn prepare_job(
 	)
 	.await?;
 
-	store
+	register_direct_control_job(
+		outside,
+		store,
+		profile,
+		job_id,
+		manifest_ref,
+		input_blobs,
+		expected_prior_session
+			.as_ref()
+			.map(|(id, digest)| (*id, digest.as_str())),
+		needs_exclusive_lease,
+		now,
+	)
+	.await?;
+
+	let _ = flush_pending_cleanup(outside, store, profile).await;
+
+	let claims = AcpOperationClaims {
+		operation_id: job_id,
+		run_id,
+		tenant: profile.tenant.clone(),
+		requester_subject: profile.requester_subject.clone(),
+		harness: profile.harness.as_str().to_owned(),
+		credential_generation,
+		allow_profile_write,
+		allow_session_write,
+		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
+	};
+	mint_token(seed_key, &claims)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn register_direct_control_job(
+	outside: &mut OutsideTx,
+	store: &Store,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	manifest_ref: EncryptedBundleRef,
+	input_blobs: BTreeMap<Uuid, StoredBlobEntry>,
+	expected_prior_session: Option<(Uuid, &str)>,
+	release_lease_on_error: bool,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let pinned_exchange = expected_prior_session.map(|(id, _)| id);
+	let register_result = store
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
+				if let Some((exchange_id, expected_digest)) = expected_prior_session {
+					let still_present = state
+						.session_archives
+						.get(&exchange_id)
+						.is_some_and(|archive| archive.bundle.digest == expected_digest);
+					if !still_present {
+						return Err(Error::Conflict("ACP_SESSION_ARCHIVE_MISSING".into()));
+					}
+				}
 				// Reap stale direct-control entries older than 24 hours and queue
 				// their blob references for durable cleanup.
 				let cutoff = now - chrono::Duration::hours(24);
@@ -1311,6 +1373,7 @@ pub(crate) async fn prepare_job(
 					.and_modify(|entry| {
 						entry.manifest = manifest_ref.clone();
 						entry.input_blobs = input_blobs.clone();
+						entry.prior_session_exchange = pinned_exchange;
 						entry.updated_at = now;
 					})
 					.or_insert_with(|| DirectControlJobState {
@@ -1323,28 +1386,49 @@ pub(crate) async fn prepare_job(
 						sign_in_callback: None,
 						sign_in_callback_delivered: false,
 						completion: None,
+						prior_session_exchange: pinned_exchange,
 						updated_at: now,
 					});
 				Ok(())
 			})
 			.await
 		})
-		.await?;
-
-	let _ = flush_pending_cleanup(outside, store, profile).await;
-
-	let claims = AcpOperationClaims {
-		operation_id: job_id,
-		run_id,
-		tenant: profile.tenant.clone(),
-		requester_subject: profile.requester_subject.clone(),
-		harness: profile.harness.as_str().to_owned(),
-		credential_generation,
-		allow_profile_write,
-		allow_session_write,
-		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
-	};
-	mint_token(seed_key, &claims)
+		.await;
+	if let Err(err) = register_result {
+		if release_lease_on_error {
+			let _ = store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::mutate_profile_state(
+						tx.as_mut(),
+						profile,
+						now,
+						|state, _| {
+							if state
+								.checkout_lease
+								.as_ref()
+								.is_some_and(|lease| lease.operation_id == job_id)
+							{
+								state.checkout_lease = None;
+							}
+							Ok(())
+						},
+					)
+					.await
+				})
+				.await;
+		}
+		let _ = release_acp_job_refs(
+			outside,
+			store,
+			&profile.tenant,
+			&profile.scope_key(),
+			job_id,
+		)
+		.await;
+		return Err(err);
+	}
+	Ok(())
 }
 
 /// Mint a fresh single-Operation bearer token for an already-registered
@@ -1593,27 +1677,40 @@ pub(crate) async fn get_profile_stream(
 		));
 	}
 	let scope = TenancyScope::tenant(&claims.tenant)?;
-	let loaded = runtime
-		.store
-		.control_pool
-		.scoped_with(outside, &scope, async |tx| {
-			external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
-		})
-		.await?;
-	let Some((_, bundle_ref)) = loaded else {
-		return Ok(None);
-	};
-	open_encrypted_blob_stream(
-		outside,
-		&runtime.store,
-		&runtime.config.transaction_seed_key,
-		&claims.tenant,
-		"profile",
-		&profile.scope_key(),
-		&bundle_ref,
-		BUNDLE_MEMORY_WAIT,
-	)
-	.await
+	let mut last_ref: Option<EncryptedBundleRef> = None;
+	for attempt in 0..2 {
+		let loaded = runtime
+			.store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
+			})
+			.await?;
+		let Some((_, bundle_ref)) = loaded else {
+			return Ok(None);
+		};
+		if attempt > 0 && last_ref.as_ref() == Some(&bundle_ref) {
+			return Ok(None);
+		}
+		if let Some(stream) = open_encrypted_blob_stream(
+			outside,
+			&runtime.store,
+			&runtime.config.transaction_seed_key,
+			&claims.tenant,
+			"profile",
+			&profile.scope_key(),
+			&bundle_ref,
+			BUNDLE_MEMORY_WAIT,
+		)
+		.await?
+		{
+			return Ok(Some(stream));
+		}
+		// Retry once if a concurrent sign-in replaced the profile bundle
+		// between reading the reference and reading BlobStore.
+		last_ref = Some(bundle_ref);
+	}
+	Ok(None)
 }
 
 #[cfg(test)]
@@ -3098,6 +3195,7 @@ mod tests {
 			sign_in_callback: None,
 			sign_in_callback_delivered: false,
 			completion: Some(json!({"reply": {"status": "stopped"}})),
+			prior_session_exchange: Some(Uuid::from_u128(3)),
 			updated_at: now,
 		};
 		let encoded = serde_json::to_value(&state).unwrap();
@@ -4316,6 +4414,7 @@ mod tests {
 			sign_in_callback: None,
 			sign_in_callback_delivered: false,
 			completion: None,
+			prior_session_exchange: None,
 			updated_at: now,
 		};
 		crate::database::test_root(async |outside| {
@@ -4410,5 +4509,370 @@ mod tests {
 		.unwrap();
 		assert_eq!(repeated, committed);
 		assert_eq!(used_bytes(&store, tenant).await, 60);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn pinned_session_archive_survives_eviction_and_evicts_after_completion_or_cleanup(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-session-pin-eviction";
+		let _scope = db.tenant(tenant).await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-session-pin-eviction").unwrap(),
+		)
+		.await
+		.unwrap();
+		let profile = AcpProfileKey::new(tenant, "user-1", Harness::ClaudeCode).unwrap();
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		let base = Utc::now();
+		let make_ref = |ch: char, at: DateTime<Utc>| EncryptedBundleRef {
+			digest: ch.to_string().repeat(64),
+			bytes: 16,
+			nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+			generation: 1,
+			storage_generation: None,
+			saved_by_operation_id: None,
+			updated_at: at,
+		};
+		let ex_pinned = Uuid::new_v4();
+		let ex_unpinned = Uuid::new_v4();
+		let ex_new = Uuid::new_v4();
+		let ex_extra = Uuid::new_v4();
+		let ex_after = Uuid::new_v4();
+		let job1 = Uuid::new_v4();
+		let job2 = Uuid::new_v4();
+		let save = |op: Uuid, b: EncryptedBundleRef, at: DateTime<Utc>| {
+			let store = &store;
+			let profile = &profile;
+			let scope = &scope;
+			async move {
+				crate::database::test_root(async |outside| {
+					store
+						.pool
+						.scoped_with(outside, scope, async |tx| {
+							external_agent_profiles::save_session_archive_with(
+								tx,
+								profile,
+								op,
+								format!("run:{op}"),
+								b,
+								2,
+								at,
+								|_, _, _| Box::pin(async { Ok(None) }),
+							)
+							.await
+						})
+						.await
+				})
+				.await
+				.unwrap()
+			}
+		};
+
+		let digest_a = "a".repeat(64);
+		let digest_c = "c".repeat(64);
+		save(ex_pinned, make_ref('a', base), base).await;
+		save(
+			ex_unpinned,
+			make_ref('b', base + chrono::Duration::seconds(1)),
+			base + chrono::Duration::seconds(1),
+		)
+		.await;
+		// Pin ex_pinned with an active job (no completion yet).
+		crate::database::test_root(async |outside| {
+			register_direct_control_job(
+				outside,
+				&store,
+				&profile,
+				job1,
+				make_ref('m', base),
+				BTreeMap::new(),
+				Some((ex_pinned, digest_a.as_str())),
+				false,
+				base,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+
+		// Saving ex_new must skip the older pinned archive and evict ex_unpinned.
+		save(
+			ex_new,
+			make_ref('c', base + chrono::Duration::seconds(2)),
+			base + chrono::Duration::seconds(2),
+		)
+		.await;
+		let keys: Vec<Uuid> = crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::read_profile_state(
+						tx.as_mut(),
+						&profile,
+						|state, _| Ok(state.session_archives.keys().copied().collect::<Vec<_>>()),
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(keys.contains(&ex_pinned));
+		assert!(keys.contains(&ex_new));
+		assert!(!keys.contains(&ex_unpinned));
+
+		// Pin ex_new too so all existing archives are pinned; cap is temporarily exceeded.
+		crate::database::test_root(async |outside| {
+			register_direct_control_job(
+				outside,
+				&store,
+				&profile,
+				job2,
+				make_ref('n', base),
+				BTreeMap::new(),
+				Some((ex_new, digest_c.as_str())),
+				false,
+				base,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		save(
+			ex_extra,
+			make_ref('d', base + chrono::Duration::seconds(3)),
+			base + chrono::Duration::seconds(3),
+		)
+		.await;
+		let len_pinned = crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::read_profile_state(
+						tx.as_mut(),
+						&profile,
+						|state, _| Ok(state.session_archives.len()),
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(len_pinned, 3);
+
+		// Completing job1 releases ex_pinned; finishing job2 releases ex_new;
+		// the next save brings the archive count back down to max_archives (2).
+		crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::mutate_profile_state(
+						tx.as_mut(),
+						&profile,
+						base,
+						|state, _| {
+							state.direct_control_jobs.get_mut(&job1).unwrap().completion =
+								Some(json!({"reply": {}}));
+							Ok(())
+						},
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		crate::database::test_root(async |outside| {
+			finish_job(outside, &store, &profile, job2).await
+		})
+		.await
+		.unwrap();
+		save(
+			ex_after,
+			make_ref('e', base + chrono::Duration::seconds(4)),
+			base + chrono::Duration::seconds(4),
+		)
+		.await;
+		let remaining: Vec<Uuid> = crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::read_profile_state(
+						tx.as_mut(),
+						&profile,
+						|state, _| Ok(state.session_archives.keys().copied().collect::<Vec<_>>()),
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(remaining.len(), 2);
+		assert!(!remaining.contains(&ex_pinned));
+		assert!(!remaining.contains(&ex_new));
+		assert!(remaining.contains(&ex_extra));
+		assert!(remaining.contains(&ex_after));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn register_direct_control_job_refuses_missing_prior_session_and_cleans_up(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-missing-prior-session";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-missing-prior-session").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut cfg = (*store.capabilities.0).clone();
+		cfg.storage = root.path().to_owned();
+		store.capabilities = Runtime::new(cfg)
+			.unwrap()
+			.with_blob_store(Arc::new(MemoryBlobStore::default()));
+		let profile = AcpProfileKey::new(tenant, "user-1", Harness::ClaudeCode).unwrap();
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		let now = Utc::now();
+		let job_id = Uuid::new_v4();
+		let file_id = Uuid::new_v4();
+		let missing_exchange = Uuid::new_v4();
+		let manifest_owner = format!("{}:{job_id}", profile.scope_key());
+		let manifest_ref = crate::database::test_root(async |outside| {
+			put_encrypted_blob(
+				outside,
+				&store,
+				&[5u8; 32],
+				tenant,
+				"manifest",
+				&manifest_owner,
+				1,
+				b"{}",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let input_entry = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_input",
+				&format!("{job_id}/{file_id}"),
+				b"input".to_vec(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::acquire_profile_checkout_lease(
+						tx.as_mut(),
+						&profile,
+						job_id,
+						300,
+						now,
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap();
+
+		let missing_digest = "f".repeat(64);
+		let err = crate::database::test_root(async |outside| {
+			register_direct_control_job(
+				outside,
+				&store,
+				&profile,
+				job_id,
+				manifest_ref,
+				BTreeMap::from([(file_id, input_entry)]),
+				Some((missing_exchange, missing_digest.as_str())),
+				true,
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap_err();
+		assert!(matches!(err, Error::Conflict(ref code) if code == "ACP_SESSION_ARCHIVE_MISSING"));
+
+		// Job is not registered and checkout lease is released.
+		let (registered, lease_present) = crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::read_profile_state(
+						tx.as_mut(),
+						&profile,
+						|state, _| {
+							Ok((
+								state.direct_control_jobs.contains_key(&job_id),
+								state.checkout_lease.is_some(),
+							))
+						},
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(!registered);
+		assert!(!lease_present);
+
+		// Uploaded manifest and input blob references are cleaned up.
+		let remaining_refs: i64 = crate::database::test_root(async |outside| {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					// orm-query-exception: aggregate count of remaining ACP manifest/input blob references in test.
+					let sql = Query::select()
+						.expr(Func::count(Expr::col(Alias::new("id"))))
+						.from(Alias::new("core_blob_references"))
+						.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+						.and_where(
+							Expr::col(Alias::new("holder_kind"))
+								.is_in(["acp_manifest", "acp_input"]),
+						)
+						.to_string(PostgresQueryBuilder);
+					Ok(crate::database::native::query_scalar(&sql)
+						.fetch_one(&mut **tx)
+						.await?)
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(remaining_refs, 0);
 	}
 }
