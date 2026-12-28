@@ -583,8 +583,9 @@ pub async fn activate<R: PeerAdmissionRepository>(
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		};
-		scope.bind_foreign(&description, id, true).await?;
+		// The Run ranks before the generation request that is bound to it.
 		scope.insert_run(source, id, &description).await?;
+		scope.bind_foreign(&description, id, true).await?;
 		let run = scope
 			.activation_run(id)
 			.await?
