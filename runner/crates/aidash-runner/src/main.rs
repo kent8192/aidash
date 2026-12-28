@@ -92,7 +92,16 @@ async fn run() -> Result<()> {
 				tracing::error!(%err, "aidash-runner exiting after losing leader lease");
 				Err(err)
 			}
-			Ok(Ok(())) | Err(_) => Ok(()),
+			Ok(Ok(())) => {
+				let err = anyhow::anyhow!("Runner monitor task exited unexpectedly while serving");
+				tracing::error!(%err, "aidash-runner exiting");
+				Err(err)
+			}
+			Err(join_err) => {
+				let err = anyhow::anyhow!("Runner monitor task terminated abnormally: {join_err}");
+				tracing::error!(%err, "aidash-runner exiting");
+				Err(err)
+			}
 		},
 	};
 	if let Some(store) = pg_store {
@@ -106,7 +115,10 @@ fn main() -> Result<std::process::ExitCode> {
 		return Ok(cli::run());
 	}
 	telemetry::initialize()?;
-	let result = tokio::runtime::Runtime::new()?.block_on(run());
+	let runtime = tokio::runtime::Runtime::new()?;
+	let result = runtime.block_on(run());
+	// Bound shutdown so wedged spawn_blocking work cannot hang Pod exit forever.
+	runtime.shutdown_timeout(std::time::Duration::from_secs(5));
 	telemetry::shutdown();
 	result.map(|()| std::process::ExitCode::SUCCESS)
 }

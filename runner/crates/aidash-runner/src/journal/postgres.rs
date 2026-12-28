@@ -108,6 +108,9 @@ pub struct LeaseAcquisition {
 struct LeaseState {
 	is_leader: bool,
 	epoch: u64,
+	/// Once serving starts for an epoch, this process may never adopt or write
+	/// under any other epoch (ADR 0278).
+	pinned_epoch: Option<u64>,
 	runner_instance: Option<Uuid>,
 	expires_at: Instant,
 }
@@ -117,6 +120,7 @@ impl Default for LeaseState {
 		Self {
 			is_leader: false,
 			epoch: 0,
+			pinned_epoch: None,
 			runner_instance: None,
 			expires_at: Instant::now(),
 		}
@@ -263,16 +267,45 @@ impl PostgresJournal {
 		}))
 	}
 
+	pub(crate) fn pinned_epoch(&self) -> Option<u64> {
+		self.state.lock().ok()?.pinned_epoch
+	}
+
+	/// Pin this journal to `epoch` when serving begins. Returns `false` if the
+	/// lease is no longer held for `epoch` or if a different epoch was already
+	/// pinned.
+	pub(crate) fn pin_serving_epoch(&self, epoch: u64) -> bool {
+		let Ok(mut state) = self.state.lock() else {
+			return false;
+		};
+		if let Some(existing) = state.pinned_epoch {
+			return existing == epoch;
+		}
+		if state.is_leader && state.epoch == epoch && Instant::now() < state.expires_at {
+			state.pinned_epoch = Some(epoch);
+			true
+		} else {
+			false
+		}
+	}
+
 	pub fn is_leader(&self) -> bool {
 		self.state
 			.lock()
-			.map(|s| s.is_leader && Instant::now() < s.expires_at)
+			.map(|s| {
+				s.is_leader
+					&& Instant::now() < s.expires_at
+					&& s.pinned_epoch.is_none_or(|p| s.epoch == p)
+			})
 			.unwrap_or(false)
 	}
 
 	pub fn fencing_epoch(&self) -> Option<u64> {
 		let state = self.state.lock().ok()?;
-		(state.is_leader && Instant::now() < state.expires_at).then_some(state.epoch)
+		(state.is_leader
+			&& Instant::now() < state.expires_at
+			&& state.pinned_epoch.is_none_or(|p| state.epoch == p))
+		.then_some(state.epoch)
 	}
 
 	pub fn runner_instance(&self) -> Option<Uuid> {
@@ -297,61 +330,77 @@ impl PostgresJournal {
 		let result = reply_rx
 			.recv()
 			.map_err(|_| io::Error::other("runner DB worker dropped reply"))??;
-		let mut state = self
-			.state
-			.lock()
-			.map_err(|_| io::Error::other("lease state poisoned"))?;
-		match result {
-			Some((epoch, runner_instance, ttl)) => {
-				let expires_at = sent_at + ttl;
-				if Instant::now() >= expires_at {
+		let unwanted_epoch = {
+			let mut state = self
+				.state
+				.lock()
+				.map_err(|_| io::Error::other("lease state poisoned"))?;
+			match result {
+				Some((epoch, runner_instance, ttl)) => {
+					if let Some(pinned) = state.pinned_epoch
+						&& epoch != pinned
+					{
+						state.is_leader = false;
+						state.expires_at = Instant::now();
+						Some((epoch, pinned, runner_instance))
+					} else {
+						let expires_at = sent_at + ttl;
+						if Instant::now() >= expires_at {
+							state.is_leader = false;
+							state.expires_at = Instant::now();
+							return Ok(LeaseAcquisition {
+								acquired: false,
+								newly_acquired: false,
+								epoch,
+								runner_instance,
+							});
+						}
+						let newly_acquired = !state.is_leader || state.epoch != epoch;
+						state.is_leader = true;
+						state.epoch = epoch;
+						state.runner_instance = Some(runner_instance);
+						state.expires_at = expires_at;
+						return Ok(LeaseAcquisition {
+							acquired: true,
+							newly_acquired,
+							epoch,
+							runner_instance,
+						});
+					}
+				}
+				None => {
 					state.is_leader = false;
 					state.expires_at = Instant::now();
 					return Ok(LeaseAcquisition {
 						acquired: false,
 						newly_acquired: false,
-						epoch,
-						runner_instance,
+						epoch: state.epoch,
+						runner_instance: state.runner_instance.unwrap_or_else(Uuid::nil),
 					});
 				}
-				let newly_acquired = !state.is_leader || state.epoch != epoch;
-				state.is_leader = true;
-				state.epoch = epoch;
-				state.runner_instance = Some(runner_instance);
-				state.expires_at = expires_at;
-				Ok(LeaseAcquisition {
-					acquired: true,
-					newly_acquired,
-					epoch,
-					runner_instance,
-				})
 			}
-			None => {
-				state.is_leader = false;
-				state.expires_at = Instant::now();
-				Ok(LeaseAcquisition {
-					acquired: false,
-					newly_acquired: false,
-					epoch: state.epoch,
-					runner_instance: state.runner_instance.unwrap_or_else(Uuid::nil),
-				})
-			}
+		};
+		if let Some((epoch, pinned, runner_instance)) = unwanted_epoch {
+			tracing::warn!(
+				acquired_epoch = epoch,
+				pinned_epoch = pinned,
+				"refusing newly acquired leader epoch after serving another epoch; releasing immediately"
+			);
+			self.release_epoch(epoch);
+			return Ok(LeaseAcquisition {
+				acquired: false,
+				newly_acquired: false,
+				epoch: pinned,
+				runner_instance,
+			});
 		}
+		unreachable!("all lease outcomes returned above")
 	}
 
-	pub fn release_lease(&self) {
-		let epoch = match self.state.lock() {
-			Ok(mut s) => {
-				let epoch = s.epoch;
-				s.is_leader = false;
-				s.expires_at = Instant::now();
-				if epoch == 0 {
-					return;
-				}
-				epoch
-			}
-			Err(_) => return,
-		};
+	fn release_epoch(&self, epoch: u64) {
+		if epoch == 0 {
+			return;
+		}
 		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 		if self
 			.tx
@@ -363,6 +412,19 @@ impl PostgresJournal {
 		{
 			let _ = reply_rx.recv_timeout(Duration::from_secs(2));
 		}
+	}
+
+	pub fn release_lease(&self) {
+		let epoch = match self.state.lock() {
+			Ok(mut s) => {
+				let epoch = s.epoch;
+				s.is_leader = false;
+				s.expires_at = Instant::now();
+				epoch
+			}
+			Err(_) => return,
+		};
+		self.release_epoch(epoch);
 	}
 
 	/// Hydrate the Runner's local ephemeral mirror directory from PostgreSQL

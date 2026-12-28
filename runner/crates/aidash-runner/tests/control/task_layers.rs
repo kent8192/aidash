@@ -429,7 +429,7 @@ async fn a_non_final_layer_checkpoint_keeps_commands_running_and_admission_open(
 	let mut second_req = request("command_submit");
 	second_req["body"]["operation_id"] = json!(Uuid::from_u128(100));
 	let second = accepted(&rig.server, &second_req).await;
-	assert_eq!(second["status"], "accepted");
+	assert_eq!(second["status"], "running");
 }
 
 #[tokio::test]

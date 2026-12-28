@@ -53,7 +53,6 @@ pub struct Controller {
 	/// The Task Pod this controller acts for, once `execution_scope` chose one.
 	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
-	serving_epoch: Arc<std::sync::Mutex<Option<u64>>>,
 	verified: Arc<std::sync::Mutex<Option<bool>>>,
 	supervised: Arc<std::sync::Mutex<Option<bool>>>,
 	commands: Arc<std::sync::Mutex<Option<bool>>>,
@@ -94,7 +93,6 @@ impl Controller {
 			pool_retired: Default::default(),
 			placement: None,
 			sessions: Default::default(),
-			serving_epoch: Default::default(),
 			verified: Default::default(),
 			supervised: Default::default(),
 			commands: Default::default(),
@@ -119,26 +117,23 @@ impl Controller {
 	}
 
 	/// Whether this replica may serve non-health requests. With a PostgreSQL
-	/// journal, requires the currently held lease epoch to match the epoch
-	/// whose hydration, index reset, and recovery reset have completed.
+	/// journal, requires the journal to be pinned to the currently held lease
+	/// epoch (single source of truth; set only after hydration, index reset,
+	/// and recovery reset complete).
 	pub fn is_serving_active(&self) -> bool {
 		match &self.postgres_journal {
 			None => true,
 			Some(pg) => {
-				let serving = self.serving_epoch();
-				serving.is_some() && pg.fencing_epoch() == serving
+				let pinned = pg.pinned_epoch();
+				pinned.is_some() && pg.fencing_epoch() == pinned
 			}
 		}
 	}
 
 	fn serving_epoch(&self) -> Option<u64> {
-		self.serving_epoch.lock().ok().and_then(|e| *e)
-	}
-
-	fn set_serving_epoch(&self, epoch: u64) {
-		if let Ok(mut e) = self.serving_epoch.lock() {
-			*e = Some(epoch);
-		}
+		self.postgres_journal
+			.as_ref()
+			.and_then(|pg| pg.pinned_epoch())
 	}
 	pub(crate) fn image_source(&self) -> Reply<&str> {
 		self.resolved_image_source
@@ -506,7 +501,11 @@ impl Controller {
 				{
 					self.set_leader_ready(false);
 					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-					let _ = self.patch_leader_label_now(false).await;
+					let _ = tokio::time::timeout(
+						std::time::Duration::from_secs(2),
+						self.patch_leader_label_now(false),
+					)
+					.await;
 					return Err(lease_lost_error(served_epoch));
 				}
 				let Some(epoch) = current else {
@@ -583,16 +582,19 @@ impl Controller {
 					}
 					self.reset_index();
 					self.reset_recovery_state();
-					// Only mark this epoch servable after hydration completed AND
-					// both the allocation index and recovery state were reset.
-					self.set_serving_epoch(epoch);
+					// Pin the journal to this epoch only after hydration completed
+					// AND both the allocation index and recovery state were reset.
+					// If the lease was already lost, retry in place before serving.
+					if !pg.pin_serving_epoch(epoch) {
+						self.set_leader_ready(false);
+						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+						active_epoch = None;
+						continue;
+					}
 					active_epoch = Some(epoch);
 				}
 				let work = async {
-					if let Err(err) = self.activate_leader().await {
-						tracing::warn!(%err, "runner leader activation failed");
-						return;
-					}
+					self.activate_leader().await?;
 					self.set_leader_ready(true);
 					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 					// Retry incomplete recovery (for example, a transient Kubernetes
@@ -627,16 +629,25 @@ impl Controller {
 						}
 					};
 					tokio::join!(recovery, monitor_loop);
+					Ok::<(), anyhow::Error>(())
 				};
 				tokio::select! {
-					() = work => {
-						// Activation failed while holding `epoch`; wait until the
-						// lease changes (which exits cleanly because serving began).
-						self.set_leader_ready(false);
-						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-						if leader_rx.changed().await.is_err() {
-							break;
+					res = work => {
+						if let Err(err) = res {
+							tracing::warn!(%err, epoch, "runner leader activation failed; releasing lease and exiting");
+							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+							let _ = tokio::time::timeout(
+								std::time::Duration::from_secs(2),
+								self.patch_leader_label_now(false),
+							)
+							.await;
+							pg.release_lease();
+							return Err(err.context(format!(
+								"Runner leader activation failed for epoch {epoch}; exiting so another replica can take over"
+							)));
 						}
+						break;
 					}
 					changed = leader_rx.changed() => {
 						if changed.is_err() {
@@ -648,7 +659,11 @@ impl Controller {
 						if next != Some(epoch) {
 							self.set_leader_ready(false);
 							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-							let _ = self.patch_leader_label_now(false).await;
+							let _ = tokio::time::timeout(
+								std::time::Duration::from_secs(2),
+								self.patch_leader_label_now(false),
+							)
+							.await;
 							return Err(lease_lost_error(epoch));
 						}
 					}
@@ -1215,12 +1230,17 @@ mod tests {
 		assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
 
 		// Simulate stale state left from an earlier served epoch 1 after acquiring epoch 2.
-		controller.set_serving_epoch(1);
+		assert!(pg.pin_serving_epoch(1));
 		controller.admit_for_test();
 		pg.set_lease_for_test(true, 2, instance, Duration::from_secs(30));
-		assert!(controller.is_leader_active());
+		assert!(!controller.is_leader_active());
 		assert!(!controller.is_serving_active());
 		assert!(!controller.admitted());
+		assert!(
+			pg.put_relative("stale.json", &serde_json::json!({"stale": true}))
+				.is_err(),
+			"writes must be refused once the lease epoch diverges from the pinned serving epoch"
+		);
 
 		let app = crate::routes(controller);
 		let req = axum::http::Request::builder()
@@ -1416,5 +1436,61 @@ mod tests {
 		);
 		assert!(controller.is_serving_active());
 		monitor.abort();
+	}
+
+	#[tokio::test]
+	async fn pinned_journal_refuses_new_epoch_writes_and_exits_monitor() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let bumped = Arc::new(AtomicBool::new(false));
+		let acquire_bumped = bumped.clone();
+		let pg = PostgresJournal::mock_for_test(move || {
+			let epoch = if acquire_bumped.load(Ordering::Acquire) {
+				11
+			} else {
+				10
+			};
+			MockLeaseReply::Acquired {
+				epoch,
+				runner_instance: instance,
+				ttl: Duration::from_secs(30),
+			}
+		});
+		let controller = test_controller(&dir, pg.clone());
+		let m_ctrl = controller.clone();
+		let m_pg = pg.clone();
+		let monitor = tokio::spawn(async move {
+			m_ctrl
+				.monitor_with_postgres_interval(&m_pg, Duration::from_millis(15))
+				.await
+		});
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !controller.is_serving_active() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+		assert_eq!(pg.pinned_epoch(), Some(10));
+
+		// Hand out epoch 11 while the process is pinned to epoch 10.
+		bumped.store(true, Ordering::Release);
+		let outcome = tokio::time::timeout(Duration::from_secs(2), monitor)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(
+			outcome.is_err(),
+			"monitor must exit when DB hands out a new epoch after serving"
+		);
+		assert!(!controller.is_serving_active());
+		assert_eq!(pg.pinned_epoch(), Some(10));
+		assert!(
+			pg.put_relative("stale.json", &serde_json::json!({"epoch": 10}))
+				.is_err(),
+			"put_relative must refuse writes once epoch 11 was rejected"
+		);
 	}
 }
