@@ -1245,6 +1245,9 @@ def reconcile_locked(config, store, terraform, managed):
                 continue
             changed = deployment_changed(entry, previous, output)
             needs_deploy = bool(release) and changed
+            if needs_deploy:
+                # A missing setting must not seal a healthy running host.
+                delivery.tls_secret(config, preview=identity == "develop" or identity.startswith("pr-"))
             if previous and previous["running"]:
                 if entry.get("gcip_quiesced") and not (needs_deploy and entry.get("force")):
                     update_entry(store, identity, generation, status="waiting_for_gcip_refresh")

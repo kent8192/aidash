@@ -29,7 +29,10 @@ from policy import IMAGE_KINDS, Refused, transition
 SHA = "a" * 40
 # The trusted commit this controller run reconciles from.
 TRUSTED = "c" * 40
-CONFIG = {"repository": "kent8192/aidash", "project_id": PROJECT, "develop_branch": "develop/0.1.0"}
+CONFIG = {
+    "repository": "kent8192/aidash", "project_id": PROJECT, "develop_branch": "develop/0.1.0",
+    "preview_tls_secret": "preview-tls", "edge_tls_secret": "edge-tls",
+}
 RUNTIME = {
     "AIDASH_OIDC_CLIENT_ID": "client",
     "AIDASH_OIDC_CLIENT_SECRET": "client-secret",
@@ -2337,6 +2340,20 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertNotIn("helm", [call[0] for call in self.calls])
         self.assertEqual(self.writers(), 2)
         self.assertEqual(self.api.requests, [])
+
+    def test_a_missing_tls_setting_refuses_an_update_before_sealing_the_running_host(self):
+        self.running_production()
+        self.calls.clear()
+        for key in ("edge_tls_secret", "preview_tls_secret"):
+            self.config.pop(key, None)
+        self.production_request(UPDATE)
+        with self.assertRaises(RuntimeError):
+            self.reconcile()
+        self.assertEqual(self.entry()["status"], "failed")
+        self.assertNotIn("helm", [call[0] for call in self.calls])
+        self.assertEqual(self.writers(), 2)
+        self.assertEqual(self.api.requests, [])
+        self.assertNotIn("failed_deployment_generation", self.entry())
 
     def test_other_tiers_update_without_a_backup(self):
         self.config = deepcopy(CONFIG)
