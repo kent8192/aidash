@@ -53,6 +53,30 @@ impl Origin {
 			thread,
 			participant: None,
 		};
+		// The Run acts as its Agent too, so the Tenant's policy must know it.
+		let (revision, mut policy): (i64, Value) = sqlx::query_as(
+			"SELECT revision, document FROM authorization_bundles WHERE tenant = $1",
+		)
+		.bind(TENANT)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let agent = aidash_domain::entities::agent_subject(&bank.home, "a", "1.0.0");
+		policy["subjects"][agent] = json!({
+			"kind": "agent",
+			"node": aidash_domain::nodes::NodeName::derived(TENANT).as_str(),
+		});
+		crate::authorization::Authorization {
+			pool: store.pool.clone(),
+		}
+		.replace(
+			TENANT,
+			revision,
+			serde_json::from_value(policy).unwrap(),
+			"fixture",
+		)
+		.await
+		.unwrap();
 		let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
 			Lease::scoped(outside, &store, &actor, thread, async |lease| {
 				bank_id(lease, &bank, true).await
