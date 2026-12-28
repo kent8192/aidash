@@ -19,7 +19,9 @@ export type EventSource =
   | "data_change"
   | "delayed"
   /** What a Task handed to the Conductor reached (#1659). */
-  | "conductor_result";
+  | "conductor_result"
+  /** What a team that names this Duty reached (#1659, ADR 0266). */
+  | "thread_result";
 /** A Router's or Watcher's code (#1011): it runs without a model. */
 export type ScriptLanguage = "python" | "shell" | "typescript";
 export type Script = { language: ScriptLanguage; source: string };
@@ -98,6 +100,7 @@ export type Halt =
   | "agent_version_unusable"
   | "playbook_unusable"
   | "thread_deleted"
+  | "thread_ended"
   | "scratch_space_unusable"
   | "tenant_deleted";
 /** Who carries out a Duty's work: exactly one of the three (#1659). */
@@ -145,7 +148,8 @@ export type Duty = DutyTarget & {
   scratch_space_id?: string | null;
   completion_review?: boolean | null;
   watcher_next_at?: string | null;
-  status: "active" | "paused" | "stopped";
+  /** `ended`: the Thread that created it ended, so it never starts again. */
+  status: "active" | "paused" | "stopped" | "ended";
   halt: Halt | null;
   halted_at: string | null;
   halt_reason: string | null;
@@ -161,6 +165,9 @@ export type Duty = DutyTarget & {
   /** Its own Thread was deleted; its Requester's next edit or resume
    *  opens a new one, without the old Thread's memory (#991). */
   thread_deleted?: boolean;
+  /** Created by a Topology document (a Duty Seat); ends with its Thread and
+   *  cannot be chosen as a standing Duty (#1659, ADR 0266). */
+  document_seat?: boolean;
   /** What the viewer may do: edit, pause or delete, resume, and take over
    *  as the named successor (#991). */
   may_edit: boolean;
@@ -741,6 +748,10 @@ export const haltCopy: Record<Halt, { ja: string; en: string }> = {
   thread_deleted: {
     ja: "職務のスレッドが削除されたため停止しました",
     en: "Stopped: its Thread was deleted",
+  },
+  thread_ended: {
+    ja: "この職務を作ったスレッドが終わったため、終了しました",
+    en: "Ended with the Thread that created it",
   },
   scratch_space_unusable: {
     ja: "職務のスクラッチスペースが使えなくなったため停止しました",

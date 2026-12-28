@@ -5,6 +5,7 @@ use super::access::Lease;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::{
 	duties::{self as repository, Filter, Stop},
+	duty_seats,
 	scratch::{NativeScratchServices, ScratchAdapter},
 };
 use crate::apps::workspaces::serializers::duties::{DetailView, DutyNotice, DutyView, NoticesView};
@@ -736,10 +737,21 @@ async fn views(
 ) -> Result<Vec<DutyView>> {
 	let tenant = tenant(scope.access);
 	let threads: Vec<Uuid> = duties.iter().map(|duty| duty.thread_id).collect();
+	let ids: Vec<Uuid> = duties.iter().map(|duty| duty.id).collect();
 	let deleted = repository::deleted_threads(&mut *scope.access.tx, &tenant, &threads).await?;
+	let seats = crate::apps::workspaces::repositories::duty_seats::created_among(
+		&mut *scope.access.tx,
+		&tenant,
+		&ids,
+	)
+	.await?;
 	Ok(duties
 		.into_iter()
-		.map(|duty| DutyView::new(duty, viewer, administers).with_deleted(&deleted))
+		.map(|duty| {
+			DutyView::new(duty, viewer, administers)
+				.with_deleted(&deleted)
+				.with_document_seats(&seats)
+		})
 		.collect())
 }
 
@@ -752,7 +764,15 @@ pub(crate) async fn view(
 	let tenant = tenant(scope.access);
 	let deleted =
 		repository::deleted_threads(&mut *scope.access.tx, &tenant, &[duty.thread_id]).await?;
-	Ok(DutyView::new(duty, viewer, administers).with_deleted(&deleted))
+	let seats = crate::apps::workspaces::repositories::duty_seats::created_among(
+		&mut *scope.access.tx,
+		&tenant,
+		&[duty.id],
+	)
+	.await?;
+	Ok(DutyView::new(duty, viewer, administers)
+		.with_deleted(&deleted)
+		.with_document_seats(&seats))
 }
 
 async fn one(
@@ -837,6 +857,13 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							&[detail.duty.thread_id],
 						)
 						.await?;
+						let seats =
+							crate::apps::workspaces::repositories::duty_seats::created_among(
+								&mut *scope.access.tx,
+								&tenant,
+								&[detail.duty.id],
+							)
+							.await?;
 						let versions =
 							crate::apps::workspaces::repositories::duty_scripts::versions(
 								&mut *scope.access.tx,
@@ -867,25 +894,14 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							.await?;
 						let mut shown = DetailView::new(detail, &mine, versions, template_update)
 							.with_waiting(waiting);
-						shown.duty = shown.duty.with_deleted(&deleted);
+						shown.duty = shown
+							.duty
+							.with_deleted(&deleted)
+							.with_document_seats(&seats);
 						serde_json::to_value(shown)?
 					}
 					Operation::Update(id, patch) => {
-						let setup = if patch.watcher.is_some() {
-							crate::authorization::execution::conductor::plan::DutySetup::lock(
-								scope.access,
-								id,
-							)
-							.await?
-						} else {
-							None
-						};
 						let duty = app::update(&mut scope, id, patch).await?;
-						if let Some(setup) = setup
-							&& duty.definition.watcher.is_some()
-						{
-							setup.register(scope.access, duty.id, duty.id).await?;
-						}
 						one(&mut scope, duty, &mine, administers).await?
 					}
 					Operation::Pause(id) => {
@@ -1050,6 +1066,11 @@ pub(crate) async fn start_with(
 			"Built-in Memory dispatches this Duty".into(),
 		));
 	}
+	if duty_seats::is_over(lease.tx(), &duty_tenant, duty.id).await? {
+		return Err(Error::Conflict(
+			"the Thread that holds this Duty ended, so the Duty starts nothing more".into(),
+		));
+	}
 	let access = lease.access_mut();
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	let place = Adapter {
@@ -1188,7 +1209,13 @@ pub(crate) async fn start_with(
 			)
 		}
 		Some(reference) => {
-			let (playbook, _) = conductor::pin(access, f, thread, reference).await?;
+			let (playbook, _) = conductor::pin(
+				access,
+				f,
+				thread,
+				aidash_domain::threads::playbooks::ThreadPlaybooks::as_written(reference.clone()),
+			)
+			.await?;
 			let document = playbook.single_topology();
 			let instructions = document
 				.as_ref()
@@ -1549,8 +1576,13 @@ pub async fn pass(
 				}
 			}
 		}
+		// Before anything starts: an ended Thread's Duties start nothing.
+		super::duty_seats::settle_all(outside, f, now).await?;
 		// What Routers decided and Watchers found (#1011).
 		report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
+		if super::duty_events::catch_up_waits(outside, f).await? {
+			f.notify.notify_waiters();
+		}
 		if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
 			f.notify.notify_waiters();
 		}

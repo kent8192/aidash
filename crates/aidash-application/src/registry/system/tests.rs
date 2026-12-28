@@ -148,8 +148,14 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 		"legacy/declarations_before_conductor_requests_digests.json"
 	))
 	.unwrap();
+	// Those added until documents gained Duties (#1659).
+	let later: BTreeMap<String, String> = serde_json::from_str(include_str!(
+		"legacy/declarations_before_duties_digests.json"
+	))
+	.unwrap();
 	let changed: Vec<_> = expected
 		.iter()
+		.chain(&later)
 		.filter(|(reference, digest)| actual.get(*reference) != Some(*digest))
 		.map(|(reference, _)| (reference, actual.get(reference)))
 		.collect();
@@ -615,15 +621,19 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 		("aidash.human_request", &["1.0.0", "1.1.0", "1.2.0"][..]),
 		(
 			"aidash.topology_check",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"][..],
+			&[
+				"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+			][..],
 		),
 		(
 			"aidash.topology_apply",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0"][..],
+			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"][..],
 		),
 		(
 			"aidash.task_plan_apply",
-			&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0"][..],
+			&[
+				"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+			][..],
 		),
 	] {
 		for version in versions {
@@ -700,7 +710,16 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				},
 				true,
 			),
-			(conductor::VERSION, "1.5.0", true),
+			(conductor::MODULAR_GUIDE_VERSION, "1.5.0", true),
+			// A Topology holds Duties (ADR 0266).
+			(
+				conductor::VERSION,
+				match name {
+					"topology_apply" => "1.5.0",
+					_ => "1.6.0",
+				},
+				true,
+			),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
 			let binding = conductor.config["bindings"]
@@ -716,6 +735,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::MODULAR_GUIDE_VERSION
 						| conductor::REQUESTS_VERSION
 						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
@@ -743,7 +763,10 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				if let Some(definition) = schema["$defs"].get(owner) {
 					assert_eq!(
 						definition["properties"].get("fold_verification").is_some(),
-						version == conductor::VERSION,
+						matches!(
+							version,
+							conductor::VERSION | conductor::MODULAR_GUIDE_VERSION
+						),
 						"{id}@{expected} {owner}",
 					);
 				}

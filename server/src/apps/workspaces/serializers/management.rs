@@ -35,6 +35,10 @@ pub(crate) struct ThreadInput {
 	/// `adapted` by default; `as_written` keeps the Playbook's structure.
 	#[serde(default)]
 	pub(crate) playbook_use: aidash_domain::threads::playbooks::PlaybookUse,
+	/// The person's own Duty for each standing Duty a Playbook leaves open, by
+	/// Playbook id and then `task/duty` (#1659).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub(crate) standing_duties: aidash_domain::threads::playbooks::StandingDuties,
 	#[serde(default)]
 	pub(crate) target_kind: Option<aidash_domain::threads::ThreadTargetKind>,
 	/// The Node the Thread belongs to. The Tenant's default Node when absent.
