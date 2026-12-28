@@ -1410,10 +1410,20 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 				Some(bytes) => observe(bytes),
 				None => cluster::invalidate(&rig.store),
 			}
-			let outcome =
-				release_for_capacity(&rig.store, "acme", rig.space, requester.id, true, request)
-					.await
-					.unwrap();
+			let outcome = test_root(async |outside| {
+				release_for_capacity(
+					outside,
+					&rig.store,
+					"acme",
+					rig.space,
+					requester.id,
+					true,
+					request,
+				)
+				.await
+			})
+			.await
+			.unwrap();
 			assert!(
 				!outcome.released_any,
 				"free={free:?}, sized={}",
@@ -1423,14 +1433,18 @@ async fn idle_volume_survives_pod_exit_until_storage_pressure_requests_a_checkpo
 		}
 		observe(needed - 1);
 	}
-	let outcome = super::super::wait_release::release_for_capacity(
-		&rig.store,
-		"acme",
-		rig.space,
-		requester.id,
-		cluster,
-		Some(&settings),
-	)
+	let outcome = test_root(async |outside| {
+		super::super::wait_release::release_for_capacity(
+			outside,
+			&rig.store,
+			"acme",
+			rig.space,
+			requester.id,
+			cluster,
+			Some(&settings),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(outcome.released_any);
@@ -1462,7 +1476,9 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	let expected =
 		Digest::from_bytes(Sha256::digest(tar(&[("work/shared/source.txt", canary)])).into());
 	// The fixture Runner streams its nonempty upper to the real blob store.
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let saved = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
 	let checkpoint = saved.checkpoints.last().unwrap();
@@ -1474,7 +1490,9 @@ async fn verify_terminal_stow(rig: &Rig, placed: &TaskPlacement, requester: Uuid
 	tx.commit().await.unwrap();
 	assert!(rig.place_task(requester).await.is_none());
 
-	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	test_root(async |outside| outbox::run_layer_now(outside, &rig.store, layer).await)
+		.await
+		.unwrap();
 	let stowed = rig.layer(holder).await;
 	assert_eq!(stowed.state, "stowed");
 	assert!(!stowed.has_volume);

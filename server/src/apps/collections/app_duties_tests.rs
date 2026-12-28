@@ -9,6 +9,7 @@ use crate::apps::{
 	execution::test_database::{DatabaseFuture, database},
 	workspaces::repositories::duty_events::test_hooks::{PauseGuard, Point},
 };
+use crate::database::test_root;
 use aidash_domain::tenancy::TenantName;
 use reqwest::Method;
 use rstest::rstest;
@@ -142,22 +143,29 @@ async fn a_duty_from_an_app_hears_every_change_committed_after_it(
 	let placement = placement["id"].as_str().unwrap();
 	let mut collections = Vec::new();
 	for name in ["invoices", "orders"] {
-		let made =
-			service::create_collection(&env.federation, &alice.identity, &node, name, None).await;
+		let made = test_root(async |outside| {
+			service::create_collection(outside, &env.federation, &alice.identity, &node, name, None)
+				.await
+		})
+		.await;
 		collections.push(made.unwrap().id);
 	}
 	let (env, alice, node) = (&env, &alice, node.as_str());
 	let insert = async |collection: Uuid| {
-		service::insert_record(
-			&env.federation,
-			&alice.identity,
-			node,
-			collection,
-			None,
-			&json!({ "paid": true }),
-			Vec::new(),
-			&CallContext::default(),
-		)
+		test_root(async |outside| {
+			service::insert_record(
+				outside,
+				&env.federation,
+				&alice.identity,
+				node,
+				collection,
+				None,
+				&json!({ "paid": true }),
+				Vec::new(),
+				&CallContext::default(),
+			)
+			.await
+		})
 		.await
 		.unwrap()
 	};
@@ -182,17 +190,21 @@ async fn a_duty_from_an_app_hears_every_change_committed_after_it(
 	.await
 	.expect("the Duty waits for the write");
 	assert_eq!(heard(env, duty).await, Vec::<i64>::new());
-	service::update_record(
-		&env.federation,
-		&alice.identity,
-		node,
-		collections[0],
-		record.id,
-		1,
-		&json!({ "paid": false }),
-		Vec::new(),
-		&CallContext::default(),
-	)
+	test_root(async |outside| {
+		service::update_record(
+			outside,
+			&env.federation,
+			&alice.identity,
+			node,
+			collections[0],
+			record.id,
+			1,
+			&json!({ "paid": false }),
+			Vec::new(),
+			&CallContext::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(heard(env, duty).await, [2]);

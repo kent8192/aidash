@@ -380,7 +380,7 @@ mod tests {
 			},
 			workspaces::repositories::topology::test_fixtures::FixtureEnv,
 		},
-		database::visibility::VisibilityEpoch,
+		database::{test_root, visibility::VisibilityEpoch},
 		egress_tests::statements::recorded,
 	};
 	use aidash_application::task_group::{ExpectedVisibilityEpoch, scope_expected_epoch};
@@ -398,7 +398,10 @@ mod tests {
 			identity: env.alice,
 		};
 		let transactions = async |check| {
-			let (result, sql) = recorded(threads.stream_authority(None, check)).await;
+			let (result, sql) = recorded(test_root(async |outside| {
+				threads.stream_authority(outside, None, check).await
+			}))
+			.await;
 			result.unwrap();
 			// Each transaction checks for pending events once before commit.
 			sql.iter()
@@ -426,12 +429,18 @@ mod tests {
 		assert_eq!(open, idle + 1);
 		assert!(!stale);
 		assert_eq!(checked, open);
-		env.authorization
-			.revoke_credential(&env.tenant, threads.identity.credential_id)
-			.await
-			.unwrap();
+		test_root(async |outside| {
+			env.authorization
+				.revoke_credential(outside, &env.tenant, threads.identity.credential_id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert!(matches!(
-			threads.stream_authority(None, StreamCheck::Idle).await,
+			test_root(async |outside| threads
+				.stream_authority(outside, None, StreamCheck::Idle)
+				.await)
+			.await,
 			Err(crate::Error::Unauthorized)
 		));
 	}

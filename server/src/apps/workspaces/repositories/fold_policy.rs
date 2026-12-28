@@ -103,6 +103,7 @@ mod tests {
 		execution::test_database::{DatabaseFixture, database},
 		workspaces::repositories::topology::test_fixtures::FixtureEnv,
 	};
+	use crate::database::test_root;
 	use rstest::rstest;
 
 	#[rstest]
@@ -115,7 +116,9 @@ mod tests {
 		let mut tx = env.begin().await;
 		let (card, root) = env.seed_conducted_card(&mut tx, "Review").await;
 		tx.commit().await.unwrap();
-		let run = env.store.run(&env.tenancy, root.id).await.unwrap();
+		let run = test_root(async |outside| env.store.run(outside, &env.tenancy, root.id).await)
+			.await
+			.unwrap();
 		let mut tx = env.begin().await;
 		let (review, policy, thread) = resolve(&mut tx, &run).await.unwrap();
 		assert!(!review);
