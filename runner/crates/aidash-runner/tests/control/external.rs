@@ -116,14 +116,13 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 
 	// Zero PersistentVolumeClaims created, zero snapshotter Pods, zero kubectl exec calls.
 	assert!(cluster.claim_names().is_empty());
-	let commands = cluster.commands.lock().unwrap();
+	let commands = cluster.commands.lock().unwrap().clone();
 	assert!(
 		!commands
 			.iter()
 			.any(|cmd| cmd[0] == "/usr/local/bin/aidash-acp"),
 		"Runner must not drive aidash-acp over kubectl exec: {commands:?}"
 	);
-	drop(commands);
 
 	// Verify the created ACP Pod spec matches ADR 0279 Decisions 1, 2, 3.
 	let created = cluster.created.lock().unwrap().clone();
@@ -157,7 +156,7 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	assert_eq!(mount_names, ["profile", "session", "temp", "work"]);
 
 	// NetworkPolicy allows vendor proxy + internal ACP control endpoint.
-	let policies = cluster.policies.lock().unwrap();
+	let policies = cluster.policies.lock().unwrap().clone();
 	let egress = policies.last().unwrap()["spec"]["egress"]
 		.as_array()
 		.unwrap();

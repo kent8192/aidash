@@ -304,13 +304,6 @@ impl Cluster {
 		claim.status.get_or_insert_default().phase = Some("Bound".into());
 		claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
 	}
-	/// No Pod has mounted the claim yet.
-	pub fn unbind(&self, name: &str) {
-		let mut claims = self.claims.lock().unwrap();
-		let claim = claims.get_mut(name).unwrap();
-		claim.status.get_or_insert_default().phase = Some("Pending".into());
-		claim.spec.get_or_insert_default().volume_name = None;
-	}
 	pub fn only_stage_started(&self, name: &str, id: Option<String>) {
 		let mut pods = self.pods.lock().unwrap();
 		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();

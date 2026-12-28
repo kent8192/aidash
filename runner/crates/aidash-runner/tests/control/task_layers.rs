@@ -527,10 +527,10 @@ async fn a_deleting_claim_without_a_uid_does_not_confirm_release() {
 	let rig = Rig::new().await;
 	let (_, claim) = rig.running().await;
 	let release = rig.release(&rig.claim_uid(&claim));
-	accepted(&rig.server, &request("pod_stop")).await;
 	rig.cluster
 		.keep_deleted_claims
 		.store(true, Ordering::SeqCst);
+	accepted(&rig.server, &request("pod_stop")).await;
 	rig.cluster
 		.omit_deleting_claim_uid
 		.store(true, Ordering::SeqCst);

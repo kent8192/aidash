@@ -750,16 +750,15 @@ impl Controller {
 			let Ok(Some(id)) = self.register_allocation(&pod).await else {
 				continue;
 			};
-			if pod.metadata.deletion_timestamp.is_some()
+			if (pod.metadata.deletion_timestamp.is_some()
 				|| pod
 					.status
 					.as_ref()
 					.and_then(|s| s.phase.as_deref())
-					.is_some_and(|p| matches!(p, "Failed" | "Succeeded"))
+					.is_some_and(|p| matches!(p, "Failed" | "Succeeded")))
+				&& let Ok(index) = self.index()
 			{
-				if let Ok(index) = self.index() {
-					let _ = self.observe_provider(id, index.instance).await;
-				}
+				let _ = self.observe_provider(id, index.instance).await;
 			}
 		}
 	}

@@ -60,8 +60,8 @@ fn changed(error: &anyhow::Error) -> bool {
 /// The Kubernetes object holding Thread-wipe annotations for a Pod-owned
 /// ephemeral Task Layer volume.
 enum Target {
-	Claim(PersistentVolumeClaim),
-	Pod(Pod),
+	Claim(Box<PersistentVolumeClaim>),
+	Pod(Box<Pod>),
 }
 
 impl Target {
@@ -95,10 +95,10 @@ impl Controller {
 				.map_err(|_| unavailable())?;
 		if let Some(claim) = claim.filter(|c| c.metadata.deletion_timestamp.is_none()) {
 			live::check_claim(p, &claim)?;
-			return Ok(Some(Target::Claim(claim)));
+			return Ok(Some(Target::Claim(Box::new(claim))));
 		}
 		if let Some(pod) = pod.filter(|pod| !live::ended(pod) && live::uses_empty_dir(pod)) {
-			return Ok(Some(Target::Pod(pod)));
+			return Ok(Some(Target::Pod(Box::new(pod))));
 		}
 		Ok(None)
 	}
@@ -142,7 +142,7 @@ impl Controller {
 						unavailable()
 					}
 				})?;
-				Ok(Target::Claim(updated))
+				Ok(Target::Claim(Box::new(updated)))
 			}
 			Target::Pod(pod) => {
 				let meta = &pod.metadata;
@@ -160,7 +160,7 @@ impl Controller {
 						unavailable()
 					}
 				})?;
-				Ok(Target::Pod(updated))
+				Ok(Target::Pod(Box::new(updated)))
 			}
 		}
 	}
