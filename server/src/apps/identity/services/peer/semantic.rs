@@ -304,7 +304,6 @@ pub(crate) async fn verify_operation(
 }
 
 /// What this Node durably holds of `input` and the Run it was admitted for.
-
 pub(crate) async fn evidence(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
