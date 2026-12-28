@@ -329,12 +329,10 @@ async fn purge_and_expire(node: &Node, target: &str) {
 #[case::aborted(true)]
 #[tokio::test]
 async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_and_restart(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 	#[case] abort: bool,
 ) {
-	let Some((mut a, mut b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (mut a, mut b, manifest, wa, wb) = pair.await;
 	let storage_a = tempfile::tempdir().unwrap();
 	let storage_b = tempfile::tempdir().unwrap();
 	for (node, storage) in [(&mut a, &storage_a), (&mut b, &storage_b)] {
@@ -560,7 +558,7 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	})
 	.await
 	.unwrap();
-	assert_eq!(terminal.phase, phase);
+	assert_eq!(terminal.phase.as_str(), phase);
 	retired_admission(&b, &a, &decision_claims, &next_b, &[], after)
 		.await
 		.unwrap();

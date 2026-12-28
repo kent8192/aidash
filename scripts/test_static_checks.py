@@ -81,6 +81,24 @@ class Tree:
         self._dir.cleanup()
 
 
+class Tier2ProtocolTests(unittest.TestCase):
+    def test_storage_and_wire_projections_cannot_reintroduce_string_states(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for path, field in (
+            ("crates/aidash-domain/src/transactions/coordination.rs", "phase"),
+            ("server/src/apps/drives/models.rs", "state"),
+            ("server/src/apps/execution/models/generation_remote_dispatches.rs", "state"),
+            ("server/src/apps/execution/models/generation_remote_usage.rs", "state"),
+            ("server/src/apps/execution/generation/models/generation_history.rs", "status"),
+        ):
+            tree.write(path, f"pub struct Row {{\n pub {field}: Option<String>,\n}}")
+            errors = list(static_checks.check_tier2_protocols(tree.root))
+            self.assertEqual([error.split(":")[0] for error in errors], [path])
+            tree.write(path, f"// pub {field}: String,\n pub {field}: TypedState,")
+            self.assertEqual(list(static_checks.check_tier2_protocols(tree.root)), [])
+
+
 class EventWriterTests(unittest.TestCase):
     def test_only_the_shared_writer_can_insert_or_reserve_public_sequences(self):
         tree = Tree()
@@ -2769,6 +2787,35 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         errors = static_checks.check_work_queue_audiences(tree.root)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("teams.rs:1:", errors[0])
+
+
+class SideEffectStateTests(unittest.TestCase):
+    def test_raw_state_predicates_only_at_targeted_seams(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/execution/repositories/operations.rs", """
+            if op.state == "prepared" {}
+            matches!(operation.state.as_str(), "running" | "submitted");
+            Expr::col(("core_operations", "state")).eq("cancelled");
+            query.from("core_operations").and_where(Expr::col("state")
+                .is_in(["submitted", "cancelling"]));
+        """).write("crates/application/src/approvals.rs", """
+            if record.state != "pending" {}
+            query.from("core_records").and_where(Expr::col("state").eq(Expr::value("approved")));
+            if approval.state == "approved" {}
+            Expr::col(("approvals", "state")).ne("revoked");
+        """).commit()
+        self.assertEqual(len(static_checks.check_side_effect_states(tree.root)), 8)
+        tree.write("server/src/apps/execution/repositories/operations.rs", """
+            if op.state == OperationState::Prepared {}
+            Expr::col(("core_operations", "state")).eq(OperationState::Running.as_str());
+            if pod.state == "running" {}
+            // if op.state == "running" {}
+        """).write("crates/application/src/approvals.rs", """
+            if record.approval_state()? == ApprovalState::Pending {}
+            if task.state == "pending" {}
+        """)
+        self.assertEqual(static_checks.check_side_effect_states(tree.root), [])
 
 
 class LockOrderTests(unittest.TestCase):

@@ -223,7 +223,7 @@ impl ForeignGenerationBinding for NativeForeignBinding<'_> {
 			&self.federation,
 			&mut self.access.tx,
 			job,
-			"ACTIVE",
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::Active,
 			"generation-service",
 			"bound foreign admission activated",
 		)

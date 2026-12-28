@@ -2342,9 +2342,13 @@ async fn dispatch_queue_batch_at(
 			.effective_evidence(spec)
 			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
 
+		// Reopening a failed item moves its Task from child_task_id to retry_of.
+		// Clear the old work before seeding the new attempt, or a single Pass
+		// will forward the result once for each attempt's piece.
+		let replacing_attempt = existing_item_task.is_some() || retry_of.is_some();
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
-			if existing_item_task.is_some() {
+			if replacing_attempt {
 				queue_rt.update_progress(&item_id, |prog| {
 					reset_attempt_progress(prog, corrected);
 				});
@@ -2423,7 +2427,7 @@ async fn dispatch_queue_batch_at(
 		}
 		// The Journal still holds the ended attempt's progress. Replace it before
 		// participants bind, since the readiness of a corrected item reads it.
-		if existing_item_task.is_some() {
+		if replacing_attempt {
 			state.append_item_progress(&mut **access.tx).await?;
 		}
 		let seq = state.state.sequence;
@@ -6930,6 +6934,7 @@ async fn has_pending_external_operation(
 		])
 	};
 	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
+	// orm-query-exception: checks JSON result proof fields alongside typed OperationState
 	let found: Option<i32> = native::query_scalar(
 		&Query::select()
 			.expr(Expr::value(1_i32))
@@ -6937,13 +6942,25 @@ async fn has_pending_external_operation(
 			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
 			.cond_where(
 				Cond::any()
-					.add(Expr::col("state").is_in([
-						"prepared",
-						"submitted",
-						"running",
-						"cancelling",
-					]))
-					.add(Expr::col("state").eq("uncertain").and(stopped.not())),
+					.add(
+						Expr::col("state").is_in(
+							[
+								aidash_domain::capabilities::operations::OperationState::Prepared,
+								aidash_domain::capabilities::operations::OperationState::Submitted,
+								aidash_domain::capabilities::operations::OperationState::Running,
+								aidash_domain::capabilities::operations::OperationState::Cancelling,
+							]
+							.map(aidash_domain::capabilities::operations::OperationState::as_str),
+						),
+					)
+					.add(
+						Expr::col("state")
+							.eq(
+								aidash_domain::capabilities::operations::OperationState::Uncertain
+									.as_str(),
+							)
+							.and(stopped.not()),
+					),
 			)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),

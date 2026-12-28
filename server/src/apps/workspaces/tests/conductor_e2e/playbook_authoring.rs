@@ -1,5 +1,6 @@
 use super::playbooks::{chain_playbook, script_playbook_workers};
 use super::*;
+use common::native_application as fixture;
 
 const TASK_IDS: [&str; 3] = ["a", "b", "c"];
 
@@ -45,9 +46,7 @@ fn draft_text(description: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_work(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
 	let worker = Harness {
@@ -103,9 +102,7 @@ async fn an_ended_conducted_thread_refuses_a_playbook_draft_without_reopening_wo
 #[rstest::rstest]
 #[tokio::test]
 async fn a_legacy_conductor_refuses_a_playbook_draft_without_a_notice(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
 	// The fixture starts the current built-in. Pin the recorded Root Run to
@@ -155,9 +152,7 @@ async fn run_tool(scenario: &Scenario, texts: Value) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
 	let private_name = "私".repeat(80);
@@ -183,15 +178,8 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 	let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
 	assert_eq!(result["version"], "1.0.0");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let entry = aidash_server::database::test_root(async |outside| {
-		scenario
-			.runtime
-			.registry
-			.get(outside, &tenant, id, "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let entry =
+		crate::common::registry_entry(&scenario.runtime.registry, &tenant, id, "1.0.0").await;
 	assert_eq!(entry.name["en"], "First draft name");
 	assert_eq!(entry.kind, "playbook");
 	let tasks = entry.config["tasks"].as_array().unwrap();
@@ -303,9 +291,7 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 #[rstest::rstest]
 #[tokio::test]
 async fn playbook_draft_refuses_copied_thread_text_without_creating_a_definition(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
 	let copied = "This approved report names the quarterly figures and the people who signed off on every one of them.";
@@ -339,9 +325,7 @@ async fn playbook_draft_refuses_copied_thread_text_without_creating_a_definition
 #[rstest::rstest]
 #[tokio::test]
 async fn a_name_copied_after_admission_releases_the_draft_for_a_corrected_save(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = planned(&fixture).await;
 	let name = "x".repeat(80);

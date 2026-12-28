@@ -506,7 +506,11 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		.permit_origin_of(&provider.url)
 		.unwrap();
 	api_ctx.set_singleton(server_f.clone());
-	server_f.registry.seed_system().await.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		server_f.registry.seed_system(outside).await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(api_ctx.clone())
@@ -533,11 +537,14 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 	}))
 	.unwrap();
 	let acme_tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	server_f
-		.registry
-		.register(&acme_tenant, model_entry)
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		server_f
+			.registry
+			.register(outside, &acme_tenant, model_entry)
+			.await
+	})
+	.await
+	.unwrap();
 	let (status, approved) = admin
 		.send(
 			"POST",

@@ -122,6 +122,7 @@ pub enum RunEventKind {
 	MediaRouteBlocked,
 	ServiceUnavailable,
 	PlanAllowanceExhausted,
+	ThrottleExhausted,
 	NodeUnreachable,
 	SemanticBlocked,
 	ContextBlocked,
@@ -221,6 +222,7 @@ impl RunEventKind {
 			Self::MediaRouteBlocked => "execution.media_route_blocked",
 			Self::ServiceUnavailable => "execution.service_unavailable",
 			Self::PlanAllowanceExhausted => "execution.plan_allowance_exhausted",
+			Self::ThrottleExhausted => "execution.throttle_exhausted",
 			Self::NodeUnreachable => "execution.node_unreachable",
 			Self::SemanticBlocked => "execution.semantic_blocked",
 			Self::ContextBlocked => "execution.context_blocked",
@@ -313,6 +315,7 @@ impl RunEventKind {
 				| Self::MediaRouteBlocked
 				| Self::ServiceUnavailable
 				| Self::PlanAllowanceExhausted
+				| Self::ThrottleExhausted
 				| Self::NodeUnreachable
 				| Self::SemanticBlocked
 				| Self::ContextBlocked

@@ -165,11 +165,9 @@ async fn unavailable(node: &Node, thread_id: Uuid) {
 #[rstest]
 #[tokio::test]
 async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lease(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await; // Both votes are prepared, still undecided.
 	let mut transition =
@@ -230,11 +228,9 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 #[rstest]
 #[tokio::test]
 async fn two_node_commit_hides_partial_application_and_releases_only_after_all_apply(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 2).await;
 	unavailable(&a, wa).await;
@@ -310,7 +306,8 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 		assert_eq!(updates(node, thread_id).await, 1);
@@ -320,11 +317,9 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 #[rstest]
 #[tokio::test]
 async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, mut manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, mut manifest, wa, wb) = pair.await;
 	if let Mutation::ThreadTitle {
 		expected_revision, ..
 	} = &mut manifest.participants[1].mutations[0]
@@ -347,7 +342,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 				.await
 			}
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 		let share = share_for(&a.f, &manifest, &node.address).await;
@@ -362,7 +358,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 	}
@@ -371,11 +368,9 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 #[rstest]
 #[tokio::test]
 async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_decision(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((mut a, mut b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (mut a, mut b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
@@ -398,11 +393,9 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 #[rstest]
 #[tokio::test]
 async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, first, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, first, wa, wb) = pair.await;
 	let mut second = first.clone();
 	second.id = Uuid::new_v4();
 	second.coordinator = b.address.clone();
@@ -430,16 +423,14 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 #[case::node_deletion_after_decision(true)]
 #[tokio::test]
 async fn thread_task_execution_and_completion_message_commit_together_once(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 	#[case] delete_after_decision: bool,
 ) {
 	use aidash_server::{
 		domain::{NewTask, qualified_agent},
 		registry::Entry,
 	};
-	let Some((a, b, mut manifest, wa, _wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, mut manifest, wa, _wb) = pair.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","bindings":[],"remove_default":[]}})).unwrap();
 	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
 	test_root(async |outside| {
@@ -724,11 +715,9 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 #[rstest]
 #[tokio::test]
 async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeout(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((mut a, b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (mut a, b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await;
 	a.stop().await;
@@ -761,11 +750,9 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 #[rstest]
 #[tokio::test]
 async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_changes(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, manifest, wa, _wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, manifest, wa, _wb) = pair.await;
 	// reinhardt-web#6661: incremental SSE frames need the fixture-owned raw streaming client.
 	let subject =
 		crate::fixtures::tenant_roots::subject_credential(&a.f.store, "acme", "alice").await;
@@ -801,11 +788,9 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 #[rstest]
 #[tokio::test]
 async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_recovery(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 ) {
-	let Some((a, b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, b, manifest, wa, wb) = pair.await;
 	// `b` refuses atomic transactions with `a`'s Node, then allows them again.
 	assert_eq!(b.set_trust(&a, false, 1).await, 200);
 	a.submit(&manifest).await;
@@ -874,12 +859,8 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 
 #[rstest]
 #[tokio::test]
-async fn every_durable_transition_survives_fresh_pools_and_http_servers(
-	#[future] pair: Option<Pair>,
-) {
-	let Some((mut a, mut b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future] pair: Pair) {
+	let (mut a, mut b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	let mut transitions = 0;
 	loop {
@@ -913,12 +894,8 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(
 
 #[rstest]
 #[tokio::test]
-async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
-	#[future] pair: Option<Pair>,
-) {
-	let Some((a, b, mut manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+async fn undecided_deadline_aborts_without_publishing_prepared_mutations(#[future] pair: Pair) {
+	let (a, b, mut manifest, wa, wb) = pair.await;
 	manifest.deadline = Utc::now() + Duration::seconds(2);
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 4).await;
@@ -937,14 +914,12 @@ async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
 #[rstest]
 #[tokio::test]
 async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
-	#[future] pair: Option<Pair>,
+	#[future] pair: Pair,
 	#[from(reinhardt::test::fixtures::temp_dir)] worker_directory: tempfile::TempDir,
 	#[from(reinhardt::test::fixtures::temp_dir)] restart_a_directory: tempfile::TempDir,
 	#[from(reinhardt::test::fixtures::temp_dir)] restart_b_directory: tempfile::TempDir,
 ) {
-	let Some((a, mut b, manifest, wa, wb)) = Box::pin(pair).await else {
-		return;
-	};
+	let (a, mut b, manifest, wa, wb) = pair.await;
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 5).await;
 	b.stop().await;
@@ -1011,12 +986,8 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 
 #[rstest]
 #[tokio::test]
-async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
-	#[future] pair: Option<Pair>,
-) {
-	let Some((a, mut b, manifest, wa, _wb)) = Box::pin(pair).await else {
-		return;
-	};
+async fn unreachable_aborted_transactions_cannot_starve_later_local_work(#[future] pair: Pair) {
+	let (a, mut b, manifest, wa, _wb) = pair.await;
 	for _ in 0..33 {
 		let mut old = manifest.clone();
 		old.id = Uuid::new_v4();

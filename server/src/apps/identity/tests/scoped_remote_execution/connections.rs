@@ -51,14 +51,7 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 	p.a.store.keyless.permit_origin_of(resource).unwrap();
 	p.b.store.keyless.permit_origin_of(resource).unwrap();
 	let token = common::tenant_token(&p.b.store, "acme").await;
-	let (_, mut agent) = request(
-		&p.ba,
-		&token,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
+	let (_, mut agent) = p.ba.get_as(&token, "/api/registry/research/1.0.0").await;
 	agent
 		.as_object_mut()
 		.unwrap()
@@ -75,36 +68,33 @@ async fn install(p: &mut Pair, resource: &str) -> (Value, Value) {
 	agent["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"tool","target":{"registry_deployment":p.b.config.deployment,"id":"personal-http","version":"1.0.0"},"alias":"personal_http"}));
 	for entry in [tool.clone(), http.clone(), agent] {
 		let id = entry["id"].clone();
-		let (status, result) = request(&p.ba, &token, "POST", "/api/registry", entry).await;
+		let (status, result) = p.ba.post_as(&token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{result}");
-		let (status, result) = request(&p.ba, &token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+		let (status, result) = p.ba.post_as(&token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{result}");
 	}
 	let subject = aidash_domain::agent_subject(&node_of(&p.b), "research-mcp", "1.0.0");
 	for (f, app) in [(&p.a, &p.aa), (&p.b, &p.ba)] {
-		let (_, mut policy) = request(
-			app,
-			&common::administrator_token(&f.store.pool).await,
-			"GET",
-			"/api/authorization/acme",
-			Value::Null,
-		)
-		.await;
+		let (_, mut policy) = app
+			.get_as(
+				&common::administrator_token(&f.store.pool).await,
+				"/api/authorization/acme",
+			)
+			.await;
 		policy["bundle"]["subjects"][&subject] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-		let (status, result) = request(
-			app,
-			&common::administrator_token(&f.store.pool).await,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-		)
-		.await;
+		let (status, result) = app
+			.post_as(
+				&common::administrator_token(&f.store.pool).await,
+				"/api/authorization/acme",
+				json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+			)
+			.await;
 		assert_eq!(status, 200, "{result}");
 	}
-	let (status,result)=request(&p.aa,&p.token,"POST",&format!("/api/tasks/{}/remote-grants",p.task),json!({"id":p.grant,"node_id":node_of(&p.b),"agent":{"id":"research-mcp","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
+	let (status,result)=p.aa.post_as(&p.token, &format!("/api/tasks/{}/remote-grants",p.task), json!({"id":p.grant,"node_id":node_of(&p.b),"agent":{"id":"research-mcp","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 200, "{result}");
-	let (status, result) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
+	let (status, result) = p.aa.post_as(&p.token, &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{result}");
 	p.admission = serde_json::from_value(result["admission_id"].clone()).unwrap();
 	(tool, http)
@@ -548,25 +538,22 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	);
 	// Changing the source root to a service must bypass both personal lookup
 	// and existing replay, while preserving the executor's shared/anonymous option.
-	let (_, mut policy) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"GET",
-		"/api/authorization/acme",
-		Value::Null,
-	)
-	.await;
+	let (_, mut policy) =
+		p.aa.get_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/authorization/acme",
+		)
+		.await;
 	policy["bundle"]["subjects"]["alice"]["kind"] = json!("service");
 	policy["bundle"]["subjects"]["alice"]["node"] =
 		json!(aidash_domain::nodes::NodeName::derived("acme"));
-	let (status, result) = request(
-		&p.aa,
-		&common::administrator_token(&p.a.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
-	)
-	.await;
+	let (status, result) =
+		p.aa.post_as(
+			&common::administrator_token(&p.a.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	let rows = journal(&p).await;
 	let requests = mcp.all_calls().len();

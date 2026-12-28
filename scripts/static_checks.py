@@ -5965,6 +5965,81 @@ def check_transient_retries(root):
     return errors
 
 
+def check_tier2_protocols(root):
+    """Tier 2 protocol projections cross storage and wire boundaries (ADR 0228)."""
+    domains = root / "crates/aidash-domain/src"
+    apps = root / "server/src/apps"
+    paths = [
+        domains / name for name in (
+            "transactions/coordination.rs", "transactions/management.rs",
+            "generation/dispatch.rs", "generation/remote.rs", "generation/requests.rs",
+            "semantic/remote/journal.rs", "semantic/indexing.rs",
+        )
+    ] + [
+        apps / name for name in (
+            "execution/capabilities/models/live_previews.rs",
+            "execution/generation/models/generation_requests.rs",
+            "execution/generation/models/generation_history.rs",
+            "execution/models/generation_remote_dispatches.rs",
+            "execution/models/generation_remote_usage.rs",
+            "drives/models.rs", "knowledge/models/memory_records.rs",
+            "knowledge/models/embedding_attempt.rs", "knowledge/models/semantic_remote_attempts.rs",
+            "knowledge/models/semantic_remote_operations.rs", "knowledge/repositories/receiver_caches.rs",
+        )
+    ]
+    paths.extend((apps / "federation/transactions/models").glob("*.rs"))
+    untyped = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:state|status|phase)\s*:\s*(?:Option\s*<\s*)?String\b")
+    for path in sorted(paths):
+        if not path.is_file():
+            continue
+        for line, source in enumerate(strip_rust_comments(path.read_text()).splitlines(), 1):
+            if untyped.match(source):
+                yield f"{path.relative_to(root)}:{line}: use the typed protocol state (ADR 0228)"
+
+
+def check_side_effect_states(root):
+    """Catch raw predicates at the Operation and Approval persistence seams (#1934)."""
+    errors = []
+    rules = []
+    for table, receiver, variants in [
+        ("core_operations", "op|operation", "prepared|submitted|running|cancelling|completed|failed|cancelled|withdrawn|uncertain"),
+        ("approvals", "approval", "pending|awaiting_home|approved|consumed|denied|revoked|closed|expired|blocked|attempted|active|completed|failed|uncertain"),
+    ]:
+        literal = rf"""["'](?:{variants})["']"""
+        predicate = (
+            r"(?:[!=]=?|,|\.(?:eq|ne|is_in|is_not_in)\s*\(\s*\[?)\s*"
+            rf"(?:(?:\w+::)*Expr::(?:value|val)\(\s*)?{literal}"
+        )
+        field = rf"\b(?:{receiver}|{table})\.state(?:\.as_str\(\))?\s*"
+        column = r'(?:Alias::new\(\s*)?"state"\s*\)*\s*'
+        rules.append((table, re.compile(field + predicate),
+                      re.compile(rf'"{table}"[^;]{{0,1200}}?{column}{predicate}'),
+                      re.compile(rf'(?:\b(?:record|row|self)\.state(?:\.as_str\(\))?\s*|{column}){predicate}')))
+    for rel in tracked(root, "server/src/*.rs", "crates/*/src/*.rs"):
+        if is_test_rs(rel) or "/migrations/" in rel:
+            continue
+        source = (root / rel).read_text()
+        if "state" not in source or not (
+            "core_operations" in source or "approvals" in source
+            or any(name in source for name in ("op.state", "operation.state", "approval.state"))
+            or re.search(r"/(?:operations|approvals)(?:/|\.rs$)", rel)
+        ):
+            continue
+        code = _without_test_module(strip_rust_comments(source))
+        for table, field, query, local in rules:
+            module = table.removeprefix("core_")
+            patterns = [field]
+            if f"/{module}/" in rel or rel.endswith(f"/{module}.rs"):
+                patterns.append(local)
+            else:
+                patterns.append(query)
+            for pattern in patterns:
+                for match in pattern.finditer(code):
+                    line = code.count("\n", 0, match.end()) + 1
+                    errors.append(f"{rel}:{line}: use a typed {table}.state predicate (#1934)")
+    return errors
+
+
 # ADR 0256. Count occurrences, not files. A second identical acquisition in
 # an existing repository is a new lock site. Delete entries as callers migrate.
 CORE_TABLES = (
@@ -8016,6 +8091,8 @@ def check_graphql_serial_resolvers(root):
 
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "tier2-protocols": check_tier2_protocols,
+    "side-effect-states": check_side_effect_states,
     "egress-scope-forwarding": check_egress_scope_forwarding,
     "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,

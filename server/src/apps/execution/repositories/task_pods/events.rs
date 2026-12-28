@@ -4,7 +4,7 @@ use super::*;
 use crate::apps::execution::models::task_pods::LayerStintEnd;
 use crate::database::sweep;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::scratch::lifecycle::WAIT_WARNING;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
@@ -310,7 +310,9 @@ pub(super) async fn stop_at(
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATION_STATES))
+			.and_where(
+				Expr::col(("o", "state")).is_in(OperationState::ACTIVE.map(OperationState::as_str)),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(&mut *tx)

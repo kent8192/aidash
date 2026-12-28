@@ -3232,7 +3232,7 @@ impl WorkerAuthority {
 								Vec::new(),
 								Some(aidash_application::external_agent::view(
 									id,
-									&operation.state,
+									operation.state,
 									&operation.result,
 								)),
 							));
@@ -3774,7 +3774,7 @@ impl WorkerAuthority {
 				aidash_application::external_agent::gateway_key_owner(&operation.result);
 			let mut view = aidash_application::external_agent::view(
 				operation.id,
-				&operation.state,
+				operation.state,
 				&operation.result,
 			);
 			if view["credential_generation"].is_null() {
@@ -3783,7 +3783,7 @@ impl WorkerAuthority {
 			Ok(
 				aidash_application::ports::execution::ExternalAgentSeatJobStatus {
 					operation_id: operation.id,
-					state: operation.state,
+					state: operation.state.as_str().to_owned(),
 					result: view,
 					profile,
 					credential_generation,

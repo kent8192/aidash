@@ -96,6 +96,13 @@ components are retained, with JSON response schemas keyed by their documented
 status. Non-public routes retain reviewed transport metadata without carrying
 forward stale payload schemas.
 
+The ordered `routes` refer to OpenAPI schema names. The `components` table maps
+each name to the SHA-256 digest of a body in `definitions`. The renderer follows
+the same references as the exporter to restore each response's own definitions.
+If the same name denotes different bodies or a response has extra aliases, the
+catalog keeps explicit name maps on each response. The exporter also accepts a
+legacy array as metadata input.
+
 Then generate the ordinary Bruno requests with
 `python3 scripts/bruno_contracts.py`. This renderer writes the request files
 (`contracts/[0-9]*.bru`) and `scenarios.json`; it does not generate the catalog.

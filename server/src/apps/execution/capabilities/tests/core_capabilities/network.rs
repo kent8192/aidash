@@ -21,14 +21,14 @@ async fn network_fixture(
 }
 async fn approve(c: &CoreFixture, run: Uuid, url: &str, reusable: bool) -> (Value, Value) {
 	let input = json!({"idempotency_key":Uuid::new_v4(),"url":url});
-	let (status, pending) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{run}/outbound"),
-		input.clone(),
-	)
-	.await;
+	let (status, pending) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{run}/outbound"),
+			input.clone(),
+		)
+		.await;
 	assert_eq!(status, 200, "{pending}");
 	assert_eq!(pending["status"], "approval_required");
 	let mut decision = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1});
@@ -37,31 +37,31 @@ async fn approve(c: &CoreFixture, run: Uuid, url: &str, reusable: bool) -> (Valu
 		decision["targets"] = pending["targets"].clone();
 		decision["expires_at"] = json!(chrono::Utc::now() + chrono::Duration::minutes(5));
 	}
-	let result = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/capabilities/approvals/{}/decide",
-			pending["approval_id"].as_str().unwrap()
-		),
-		decision,
-	)
-	.await;
+	let result = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/capabilities/approvals/{}/decide",
+				pending["approval_id"].as_str().unwrap()
+			),
+			decision,
+		)
+		.await;
 	assert_eq!(result.0, 200, "{}", result.1);
 	(input, result.1)
 }
 async fn outcome(c: &CoreFixture, run: Uuid, input: &Value, state: &str) -> Value {
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
 	loop {
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{run}/outbound"),
-			input.clone(),
-		)
-		.await;
+		let (status, result) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{run}/outbound"),
+				input.clone(),
+			)
+			.await;
 		assert_eq!(status, 200, "{result}");
 		if result["status"] == state {
 			return result;
@@ -145,15 +145,14 @@ async fn real_https_redirects_stay_inside_the_grant_and_private_dns_is_denied(
 	let blocked = outcome(&c, run.id, &private, "uncertain").await;
 	assert!(blocked["output_file"].is_null());
 	assert_eq!(
-		request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{}/outbound", run.id),
-			json!({"idempotency_key":Uuid::new_v4(),"url":"https://sentinel-secret@httpbingo.org/get"})
-		)
-		.await
-		.0,
+		c.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{}/outbound", run.id),
+				json!({"idempotency_key":Uuid::new_v4(),"url":"https://sentinel-secret@httpbingo.org/get"}),
+			)
+			.await
+			.0,
 		400
 	);
 	stop.send(true).unwrap();
@@ -176,14 +175,14 @@ async fn revocation_withdraws_a_real_pending_https_channel_and_does_not_replay_i
 	));
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 	loop {
-		let (_, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{}/outbound", run.id),
-			input.clone(),
-		)
-		.await;
+		let (_, result) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{}/outbound", run.id),
+				input.clone(),
+			)
+			.await;
 		if result["effects_may_have_occurred"] == true {
 			break;
 		}
@@ -193,17 +192,17 @@ async fn revocation_withdraws_a_real_pending_https_channel_and_does_not_replay_i
 	// Give the real request time to reach the delayed endpoint before revocation.
 	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	let began = tokio::time::Instant::now();
-	let revoked = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/capabilities/grants/{}/revoke",
-			allowed["grant_id"].as_str().unwrap()
-		),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
-	)
-	.await;
+	let revoked = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/capabilities/grants/{}/revoke",
+				allowed["grant_id"].as_str().unwrap()
+			),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1}),
+		)
+		.await;
 	assert_eq!(revoked.0, 200, "{}", revoked.1);
 	let denied = outcome(&c, run.id, &input, "uncertain").await;
 	assert!(
@@ -212,26 +211,26 @@ async fn revocation_withdraws_a_real_pending_https_channel_and_does_not_replay_i
 	);
 	assert_eq!(denied["effects_may_have_occurred"], true);
 	assert!(denied["output_file"].is_null());
-	let retry = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/outbound", run.id),
-		input.clone(),
-	)
-	.await;
+	let retry = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/outbound", run.id),
+			input.clone(),
+		)
+		.await;
 	assert_eq!(
 		retry.1, denied,
 		"uncertain requests never replay automatically"
 	);
-	let (_, next) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/outbound", run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"url":"https://httpbingo.org/get"}),
-	)
-	.await;
+	let (_, next) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/outbound", run.id),
+			json!({"idempotency_key":Uuid::new_v4(),"url":"https://httpbingo.org/get"}),
+		)
+		.await;
 	assert_eq!(next["status"], "approval_required");
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();

@@ -5,12 +5,7 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
-	contracts.response::<_, DeploymentStatus>(
-		document,
-		views::deployment::status,
-		200,
-		"application/json",
-	)?;
+	contracts.json_ok::<_, DeploymentStatus>(document, views::deployment::status)?;
 	contracts.empty(document, views::deployment::status, 503)?;
 	Ok(())
 }

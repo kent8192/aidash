@@ -207,7 +207,7 @@ impl ParticipantOps for Scope<'_> {
 			self.transaction.executor(),
 			id,
 			"participant",
-			"RESERVED",
+			ParticipantPhase::Reserved.into(),
 			"node visibility barrier persisted",
 		)
 		.await

@@ -312,7 +312,7 @@ async fn stopping_a_flow_cancels_its_runs_ends_its_subnodes_and_pauses_its_dutie
 		.to_owned();
 	let path = format!("/api/tenants/acme/flows/{}/stop", c.task);
 	// A Subject Credential, which an Agent's chain holds, never stops a flow.
-	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+	let (status, refused) = c.app.post_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 403, "{refused}");
 	// Act
 	let browser = common::BrowserMapping::new(&c.f, "acme", "alice").await;
@@ -480,15 +480,11 @@ async fn thread_reads_and_streams_use_the_nodes_policy_attributes(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let token = common::subject_credential(&c.f.store, "acme", "bob").await;
 
-	let (read_status, body) = request(
-		&c.app,
-		&token,
-		"GET",
-		&format!("/api/threads/{thread}"),
-		Value::Null,
-	)
-	.await;
-	let (list_status, page) = request(&c.app, &token, "GET", "/api/threads", Value::Null).await;
+	let (read_status, body) = c
+		.app
+		.get_as(&token, &format!("/api/threads/{thread}"))
+		.await;
+	let (list_status, page) = c.app.get_as(&token, "/api/threads").await;
 	assert_eq!(list_status, 200, "{page}");
 	let listed = page["items"]
 		.as_array()
@@ -624,14 +620,13 @@ async fn disabling_the_creating_agent_deletes_its_subnodes(
 	assert_eq!(subnode_end(&c, subnode).await, ("active".into(), None));
 	// Act
 	if withdraw {
-		let (status, bindings) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/authorization/acme/catalog?node={node}"),
-			Value::Null,
-		)
-		.await;
+		let (status, bindings) = c
+			.app
+			.get_as(
+				&c.token,
+				&format!("/api/authorization/acme/catalog?node={node}"),
+			)
+			.await;
 		assert_eq!(status, 200, "{bindings}");
 		let binding = bindings
 			.as_array()
@@ -642,15 +637,15 @@ async fn disabling_the_creating_agent_deletes_its_subnodes(
 			})
 			.cloned()
 			.unwrap_or_else(|| panic!("research@1.1.0 is approved: {bindings}"));
-		let (status, withdrawn) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node": node, "entry": {"id": "research", "version": "1.1.0"},
+		let (status, withdrawn) = c
+			.app
+			.post_as(
+				&c.token,
+				"/api/authorization/acme/catalog",
+				json!({"node": node, "entry": {"id": "research", "version": "1.1.0"},
 				"expected_revision": binding["revision"], "enabled": false, "scope": "node"}),
-		)
-		.await;
+			)
+			.await;
 		assert_eq!(status, 200, "{withdrawn}");
 		assert_eq!(withdrawn["enabled"], false, "{withdrawn}");
 	} else {
@@ -858,7 +853,7 @@ async fn the_org_chart_shows_each_person_what_they_may_see(
 	assert_eq!(bob_home["duties"][0]["flow"], json!(c.task));
 	assert_eq!(bob_home["hidden_duties"], 0);
 	// A Subject Credential reads no org chart.
-	let (status, _) = request(&c.app, &c.token, "GET", path, Value::Null).await;
+	let (status, _) = c.app.get_as(&c.token, path).await;
 	assert_eq!(status, 403);
 	c.close().await;
 }

@@ -3,6 +3,7 @@ use crate::ports::capabilities::reconciliation::{
 	ExternalArtifactWriter, PermissionVerdict, SignInStart, SignInWait,
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase,
 	capabilities::{
@@ -61,7 +62,7 @@ fn repository() -> Repository {
 			subjects: json!(["owner"]),
 			digest: "digest".into(),
 			kind: "shell".into(),
-			state: "submitted".into(),
+			state: OperationState::Submitted,
 			epoch: 5,
 			generation: 6,
 			revision: 7,
@@ -524,13 +525,13 @@ async fn run(repository: &Repository) -> Result<()> {
 async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = "prepared".into();
+		trace.operation.state = OperationState::Prepared;
 		trace.operation.runner_instance = None;
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.saved.len(), 1);
-	assert_eq!(trace.saved[0].state, "failed");
+	assert_eq!(trace.saved[0].state, OperationState::Failed);
 	assert_eq!(trace.saved[0].result["runner_acknowledged"], true);
 	// Only the identity read reaches the Runner; nothing is dispatched.
 	assert!(
@@ -547,7 +548,7 @@ async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 async fn a_prepared_cancelled_operation_never_contacts_the_runner(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = "prepared".into();
+		trace.operation.state = OperationState::Prepared;
 		trace.run.control = RunControl::Cancelled;
 		trace.capabilities.shell = false;
 	}
@@ -565,7 +566,7 @@ async fn a_prepared_cancelled_operation_never_contacts_the_runner(repository: Re
 			"drop"
 		]
 	);
-	assert_eq!(trace.saved[0].state, "cancelled");
+	assert_eq!(trace.saved[0].state.as_str(), "cancelled");
 	assert_eq!(
 		trace.saved[0].result,
 		json!({"termination_confirmed":true,"effects_may_have_occurred":false})
@@ -633,7 +634,7 @@ async fn changed_runner_identity_records_uncertainty_without_resubmitting(reposi
 	repository.0.lock().unwrap().health["instance"] = json!("replacement");
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state, "uncertain");
+	assert_eq!(trace.saved[0].state.as_str(), "uncertain");
 	assert_eq!(
 		trace.saved[0].result,
 		json!({"error":"runner journal identity changed"})
@@ -650,10 +651,10 @@ async fn changed_runner_identity_records_uncertainty_without_resubmitting(reposi
 #[rstest]
 #[tokio::test]
 async fn retired_writer_stays_uncertain_without_a_stop_receipt(repository: Repository) {
-	repository.0.lock().unwrap().operation.state = "running".into();
+	repository.0.lock().unwrap().operation.state = OperationState::Running;
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.saved[0].state, "uncertain");
+	assert_eq!(trace.saved[0].state, OperationState::Uncertain);
 	assert_eq!(trace.saved[0].result["termination_confirmed"], false);
 	assert!(trace.calls.contains(&"area:uncertain".into()));
 	// Only the identity read reaches the Runner; no retired route is asked.
@@ -673,7 +674,7 @@ async fn external_agent_opt_out_prevents_dispatch_of_a_prepared_operation(reposi
 		let mut trace = repository.0.lock().unwrap();
 		assert!(!trace.capabilities.external_agent);
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "prepared".into();
+		trace.operation.state = OperationState::Prepared;
 		trace.operation.runner_instance = None;
 		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"claude_code",
 			"request":{"operation":"prompt","text":"Make an outline"}}});
@@ -776,7 +777,7 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "prepared".into();
+		trace.operation.state = OperationState::Prepared;
 		trace.operation.runner_instance = None;
 		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"claude_code",
 			"request":{"operation":"prompt","text":"Make an outline"}}});
@@ -788,7 +789,7 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 		let mut trace = repository.0.lock().unwrap();
 		assert!(trace.commit && trace.bodies.is_empty());
 		let saved = trace.saved.pop().unwrap();
-		assert_eq!(saved.state, "submitted");
+		assert_eq!(saved.state.as_str(), "submitted");
 		assert_eq!(saved.result["dispatch_pending"], true);
 		trace.operation = saved;
 		trace.observed = json!({"operation_id":id,"status":"accepted"});
@@ -799,9 +800,9 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 		assert_eq!(trace.bodies.len(), 1);
 		assert!(trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
 		let saved = trace.saved.pop().unwrap();
-		assert_eq!(saved.state, "running");
+		assert_eq!(saved.state.as_str(), "running");
 		trace.operation = saved;
-		trace.observed = json!({"operation_id":id,"status":"completed","reply": {
+		trace.observed = json!({"operation_id":id,"status":"completed","dispatch_fact":"received_reply","reply": {
 			"status":"stopped","reason":"end_turn","prompt_queued":true,"session":"delegated",
 			"history_truncated":false,"records":records}});
 	}
@@ -811,7 +812,7 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 	assert_eq!(trace.bodies.len(), 1);
 	assert_eq!(trace.external_history, vec![(run_id, id, records)]);
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "completed");
+	assert_eq!(saved.state.as_str(), "completed");
 	assert_eq!(saved.result["response"], "Slide outline ready");
 	assert_eq!(
 		saved.result["turn_observation"],
@@ -842,14 +843,14 @@ async fn an_external_agent_job_the_runner_does_not_know_stays_uncertain(
 		trace.capabilities.external_agent = true;
 		trace.run.control = control;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
 		trace.observed = observed;
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let settled = trace.saved.last().unwrap();
-	assert_eq!(settled.state, "uncertain");
+	assert_eq!(settled.state, OperationState::Uncertain);
 	assert_eq!(settled.result["effects_may_have_occurred"], true);
 	assert_eq!(settled.result["termination_confirmed"], false);
 	let id = Uuid::from_u128(1);
@@ -913,7 +914,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
 		trace.observed = json!({"operation_id":id,"artifacts_state":"not_collected","exit_code":137,
 			"status": if interrupted { "uncertain" } else { "completed" }, "reply":{
@@ -926,7 +927,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		assert!(trace.bodies.is_empty());
 		assert_eq!(trace.external_history, [(run_id, id, vec![original])]);
 		trace.operation = trace.saved.pop().unwrap();
-		assert_eq!(trace.operation.state, "running");
+		assert_eq!(trace.operation.state.as_str(), "running");
 		assert_eq!(trace.operation.result["history_recovery"], "pending");
 		assert_eq!(trace.operation.result["history_truncated"], interrupted);
 		if interrupted {
@@ -966,7 +967,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation = trace.saved.pop().unwrap();
-		assert_eq!(trace.operation.state, "running");
+		assert_eq!(trace.operation.state.as_str(), "running");
 		assert_eq!(
 			trace.operation.result["recovered_exchange_id"],
 			json!(replay_job)
@@ -990,7 +991,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let settled = trace.saved.last().unwrap();
-	assert_eq!(settled.state, "uncertain");
+	assert_eq!(settled.state.as_str(), "uncertain");
 	assert_eq!(settled.result["effects_may_have_occurred"], true);
 	assert_eq!(settled.result["runner_acknowledged"], true);
 	// The person who settles the turn still sees how it ended.
@@ -1027,7 +1028,7 @@ async fn external_agent_credential_withdrawal_never_replays_a_pending_submission
 			.contains(&format!("request:POST:{JOBS_PATH}/{id}/cancel"))
 	);
 	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
-	assert_eq!(trace.saved[0].state, "cancelled");
+	assert_eq!(trace.saved[0].state.as_str(), "cancelled");
 	assert_eq!(trace.saved[0].result["termination_confirmed"], true);
 }
 
@@ -1045,7 +1046,7 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
 		// A queued prompt asks for reconciliation even when a sign-in is on offer.
 		trace.health["sign_in"] = json!(prompt_queued);
@@ -1058,7 +1059,11 @@ async fn external_agent_reports_authentication_required_whether_the_prompt_was_q
 	let saved = trace.saved.last().unwrap();
 	assert_eq!(
 		saved.state,
-		if prompt_queued { "uncertain" } else { "failed" }
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
 	);
 	assert_eq!(saved.result["status"], "authentication_required");
 	assert_eq!(saved.result["prompt_queued"], prompt_queued);
@@ -1078,7 +1083,7 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_the_prom
 		trace.health["sign_in"] = json!(true);
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
 		trace.observed = json!({"operation_id":parent,"status":"completed","reply":{
 			"status":"failed","reason":"authentication_required","prompt_queued":false,
@@ -1091,7 +1096,7 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_the_prom
 		trace.operation = trace.saved.pop().unwrap();
 		assert_eq!(trace.external_history.len(), 1);
 		assert_eq!(
-			crate::external_agent::view(parent, "running", &trace.operation.result)["status"],
+			crate::external_agent::view(parent, OperationState::Running, &trace.operation.result)["status"],
 			"running"
 		);
 		let job = crate::external_agent::login_job(&trace.operation.result).unwrap();
@@ -1145,7 +1150,7 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_the_prom
 			.contains(&format!("request:POST:{JOBS_PATH}/{job}/ack"))
 	);
 	assert!(trace.calls.contains(&"sign_in_ended:SignedIn".to_owned()));
-	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.state, OperationState::Failed);
 	assert_eq!(saved.result["status"], "authenticated");
 	assert_eq!(saved.result["retry_after_sign_in"], true);
 	assert_eq!(trace.credential_generation, 2);
@@ -1201,7 +1206,7 @@ async fn claude_api_key_gateway_attaches_transiently_without_persisting_in_input
 		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
 		trace.claude_gateway = Some(Ok(Some(gateway.clone())));
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "submitted".into();
+		trace.operation.state = OperationState::Submitted;
 		trace.operation.result = json!({"dispatch_pending":true});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
@@ -1220,11 +1225,11 @@ async fn claude_api_key_gateway_attaches_transiently_without_persisting_in_input
 		"hmac-token-123"
 	);
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "running");
+	assert_eq!(saved.state.as_str(), "running");
 	assert!(saved.input["job"].get("gateway").is_none());
 	assert!(saved.result.get("gateway").is_none());
 	// The owner of the key is saved before the job is sent.
-	assert_eq!(trace.saved[0].state, "submitted");
+	assert_eq!(trace.saved[0].state, OperationState::Submitted);
 	assert_eq!(trace.saved[0].result["gateway_key_owner"], "personal");
 	assert_eq!(saved.result["gateway_key_owner"], "personal");
 	assert!(!format!("{gateway:?}").contains("hmac-token-123"));
@@ -1244,7 +1249,7 @@ async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawn
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		)));
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "submitted".into();
+		trace.operation.state = OperationState::Submitted;
 		trace.operation.result = json!({"dispatch_pending":true});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
@@ -1262,7 +1267,7 @@ async fn claude_api_key_gateway_fails_fast_when_secret_unavailable_without_spawn
 			.any(|c| c == "open_external_agent_sign_in")
 	);
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.state.as_str(), "failed");
 	assert_eq!(saved.result["status"], "anthropic_api_key_required");
 }
 
@@ -1312,7 +1317,7 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 			headers: Default::default(),
 		})));
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "submitted".into();
+		trace.operation.state = OperationState::Submitted;
 		trace.operation.result = json!({"dispatch_pending":true});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
@@ -1329,7 +1334,7 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 	{
 		let mut trace = repository.0.lock().unwrap();
 		assert_eq!(trace.bodies.len(), 1);
-		assert_eq!(trace.operation.state, "submitted");
+		assert_eq!(trace.operation.state, OperationState::Submitted);
 		trace.claude_gateway = Some(Err(Error::Invalid(
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		)));
@@ -1338,7 +1343,7 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.bodies.len(), 1, "the job is never sent again");
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, state);
+	assert_eq!(saved.state.as_str(), state);
 	assert_eq!(saved.result["status"].as_str(), status);
 	let cancel = format!("request:POST:{JOBS_PATH}/{}/cancel", Uuid::from_u128(1));
 	assert_eq!(trace.calls.contains(&cancel), found == "absent");
@@ -1361,7 +1366,7 @@ async fn a_rejected_key_is_named_by_its_owner(
 		trace.capabilities.external_agent = true;
 		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
 		trace.operation.result = json!({"gateway_key_owner":owner});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
@@ -1396,7 +1401,7 @@ async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_requi
 		trace.capabilities.external_agent = true;
 		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
 		trace.operation.result = json!({"gateway_key_owner":key_owner});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
@@ -1408,7 +1413,11 @@ async fn claude_api_key_gateway_never_enters_oauth_login_on_authentication_requi
 	let saved = trace.saved.last().unwrap();
 	assert_eq!(
 		saved.state,
-		if prompt_queued { "uncertain" } else { "failed" }
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
 	);
 	assert_eq!(saved.result["status"], expected_status);
 	assert!(saved.result.get("login").is_none());
@@ -1433,7 +1442,7 @@ async fn claude_subscription_oauth_preserves_sign_in_when_mode_is_subscription_o
 		trace.capabilities.external_agent = true;
 		trace.claude_auth_mode = ClaudeAuthMode::SubscriptionOAuth;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"claude_code"}});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
 			"status":"failed","reason":"authentication_required","prompt_queued":false,
@@ -1442,7 +1451,7 @@ async fn claude_subscription_oauth_preserves_sign_in_when_mode_is_subscription_o
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "running");
+	assert_eq!(saved.state.as_str(), "running");
 	assert!(crate::external_agent::login_job(&saved.result).is_some());
 }
 
@@ -1462,7 +1471,7 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.runner_instance = Some("runner".into());
 		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"codex",
 			"request":{"operation":"prompt","text":"Build it"}}});
@@ -1516,7 +1525,7 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 			body: Option<&Value>,
 		) -> Result<Value> {
 			if path == "/v1/health" {
-				self.0.0.lock().unwrap().operation.state = "cancelling".into();
+				self.0.0.lock().unwrap().operation.state = OperationState::Cancelling;
 			}
 			self.0.request(outside, method, path, body).await
 		}
@@ -1537,7 +1546,7 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 	.await
 	.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.operation.state, "cancelling");
+	assert_eq!(trace.operation.state.as_str(), "cancelling");
 	assert!(
 		!trace
 			.calls
@@ -1566,7 +1575,7 @@ async fn external_agent_negotiates_profile_mode_and_credential_generation_with_c
 		trace.health["capabilities"] = capabilities.clone();
 		trace.health["sign_in"] = json!(true);
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "prepared".into();
+		trace.operation.state = OperationState::Prepared;
 		trace.operation.runner_instance = None;
 		trace.operation.input = json!({
 			"profile_id": "person-hash",
@@ -1580,7 +1589,7 @@ async fn external_agent_negotiates_profile_mode_and_credential_generation_with_c
 		let saved = trace.saved.pop().unwrap();
 		assert_eq!(saved.result["runner_capabilities"], capabilities);
 		assert!(
-			crate::external_agent::view(id, "submitted", &saved.result)
+			crate::external_agent::view(id, OperationState::Submitted, &saved.result)
 				.get("runner_capabilities")
 				.is_none()
 		);
@@ -1637,7 +1646,7 @@ async fn a_continued_session_uses_the_master_profile(repository: Repository) {
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "submitted".into();
+		trace.operation.state = OperationState::Submitted;
 		trace.operation.input = json!({
 			"profile_id": "person-hash",
 			"credential_generation": 1,
@@ -1676,7 +1685,7 @@ async fn external_agent_replay_reads_the_session_from_the_master_profile(reposit
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","credential_generation":9,"job":{"harness":"claude_code"}});
 		trace.operation.result = json!({"runner_capabilities": capabilities});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
@@ -1713,7 +1722,7 @@ async fn external_agent_replay_is_withdrawn_when_its_key_is_gone(repository: Rep
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		)));
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
 		trace.operation.result = json!({"gateway_key_owner":"personal"});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
@@ -1740,7 +1749,7 @@ async fn external_agent_replay_is_withdrawn_when_its_key_is_gone(repository: Rep
 			.calls
 			.contains(&format!("request:GET:{JOBS_PATH}/{job}"))
 	);
-	assert_eq!(trace.operation.state, "uncertain");
+	assert_eq!(trace.operation.state, OperationState::Uncertain);
 	assert_eq!(trace.operation.result["history_recovery"], "unavailable");
 }
 
@@ -1755,7 +1764,7 @@ async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"codex"}});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
 			"status":"failed","reason":"rate_limited","retry_after_secs":30,"prompt_queued":true,
@@ -1765,12 +1774,12 @@ async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
 	{
 		let mut trace = repository.0.lock().unwrap();
 		let saved = trace.saved.pop().unwrap();
-		assert_eq!(saved.state, "uncertain");
+		assert_eq!(saved.state, OperationState::Uncertain);
 		assert_eq!(saved.result["status"], "rate_limited");
 		assert_eq!(saved.result["retry_after_secs"], 30);
 		assert_eq!(saved.result["effects_may_have_occurred"], true);
 		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.result = json!({});
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
 		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
@@ -1780,7 +1789,7 @@ async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.state, OperationState::Failed);
 	assert_eq!(saved.result["status"], "anthropic_api_key_rejected");
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
@@ -1803,7 +1812,7 @@ async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
 		trace.capabilities.external_agent = true;
 		trace.credential_generation = 5;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input =
 			json!({"profile_id":"profile","credential_generation":4,"job":{"harness":"codex"}});
 		trace.observed = json!({"operation_id":id,"status":"completed",
@@ -1814,7 +1823,7 @@ async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, state);
+	assert_eq!(saved.state.as_str(), state);
 	assert_eq!(saved.result["status"], "authentication_required");
 	assert_eq!(saved.result["retry_after_sign_in"], !prompt_queued);
 	assert!(crate::external_agent::login_job(&saved.result).is_none());
@@ -1840,7 +1849,7 @@ async fn one_account_asks_for_one_sign_in(
 		trace.sign_in_start = start;
 		trace.direct_seat = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"},
 			"authorization_basis":aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
 				seat_id: "worker".into(), topology_revision: 1 }});
@@ -1853,7 +1862,11 @@ async fn one_account_asks_for_one_sign_in(
 	let saved = trace.saved.last().unwrap();
 	assert_eq!(
 		saved.state,
-		if prompt_queued { "uncertain" } else { "failed" }
+		if prompt_queued {
+			OperationState::Uncertain
+		} else {
+			OperationState::Failed
+		}
 	);
 	assert!(crate::external_agent::login_job(&saved.result).is_none());
 	for name in ["sign_in_pending", "retry_after_sign_in"] {
@@ -1905,7 +1918,7 @@ async fn a_delegation_waits_for_the_sign_in_of_another_job(
 		trace.capabilities.external_agent = true;
 		trace.sign_in_start = SignInStart::Busy;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"profile","job":{"harness":"codex"}});
 		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"completed","reply":{
 			"status":"failed","reason":"authentication_required","prompt_queued":false,
@@ -1914,7 +1927,7 @@ async fn a_delegation_waits_for_the_sign_in_of_another_job(
 	run(&repository).await.unwrap();
 	let saves = {
 		let mut trace = repository.0.lock().unwrap();
-		assert_eq!(trace.operation.state, "running");
+		assert_eq!(trace.operation.state, OperationState::Running);
 		assert_eq!(trace.operation.result["login"]["waiting"], true);
 		trace.bodies.clear();
 		trace.saved.len()
@@ -1927,12 +1940,12 @@ async fn a_delegation_waits_for_the_sign_in_of_another_job(
 		assert!(trace.bodies.is_empty());
 		trace.sign_in_wait = end;
 		if cancelled {
-			trace.operation.state = "cancelling".into();
+			trace.operation.state = OperationState::Cancelling;
 		}
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.operation.state, state);
+	assert_eq!(trace.operation.state.as_str(), state);
 	assert_eq!(
 		trace
 			.calls
@@ -1965,7 +1978,11 @@ async fn a_sign_in_whose_owner_stops_is_handed_over(
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = if cancelled { "cancelling" } else { "running" }.into();
+		trace.operation.state = if cancelled {
+			OperationState::Cancelling
+		} else {
+			OperationState::Running
+		};
 		if !cancelled {
 			trace.operation.runner_instance = Some("replaced".into());
 		}
@@ -1978,6 +1995,6 @@ async fn a_sign_in_whose_owner_stops_is_handed_over(
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.calls.contains(&"sign_in_ended:Abandoned".to_owned()));
 	let saved = trace.saved.last().unwrap();
-	assert_eq!(saved.state, state);
+	assert_eq!(saved.state.as_str(), state);
 	assert_eq!(saved.result["sign_in_outcome"], "abandoned");
 }

@@ -513,6 +513,40 @@ fn kind_blocks_placement(kind: WaitKind, has_live_pod: bool) -> bool {
 	}
 }
 
+/// A Pending Pod can reach the scheduler before storage capacity is published.
+/// Name reservations in this Space without attributing the node's refusal to
+/// any particular holder or loading each holder's history on every heartbeat.
+pub(super) async fn record_pod_capacity(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	report: super::PodCapacityReport,
+) -> Result<()> {
+	let mut reason = report.reason().to_owned();
+	if matches!(report, super::PodCapacityReport::Unschedulable) {
+		let pods = TaskPod::objects()
+			.filter(TaskPod::field_scratch_space_id().eq(space))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?;
+		let (held, _) = summarize_holders(
+			&pods,
+			task,
+			&HashMap::new(),
+			&HashMap::new(),
+			&HashSet::new(),
+		);
+		if !held.is_empty() {
+			reason.push_str(&format!(
+				" Storage held in this Space by: {}.",
+				held.join(", ")
+			));
+		}
+	}
+	record_reported(tx, tenant, task, report.kind(), &reason).await
+}
+
 /// Record a reason the node itself reported, or the placement backoff
 /// (#1503 decisions 9, 10 and 12). A later, weaker placement attempt keeps it.
 pub(crate) async fn record_reported(
