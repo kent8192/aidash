@@ -459,6 +459,9 @@ impl Controller {
 			const LABEL_LEADER: u8 = 2;
 			let last_label = AtomicU8::new(LABEL_UNKNOWN);
 			let mut active_epoch: Option<u64> = initial;
+			// Held outside `tokio::select!` so leadership loss never drops a
+			// running `spawn_blocking` hydrator before it terminates.
+			let mut in_flight_hydrator: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
 			loop {
 				let current = *leader_rx.borrow_and_update();
 				let Some(epoch) = current else {
@@ -468,6 +471,7 @@ impl Controller {
 					if self.patch_leader_label_now(false).await {
 						last_label.store(LABEL_STANDBY, Ordering::Relaxed);
 					}
+					join_in_flight_hydrator(&mut in_flight_hydrator).await;
 					if tokio::time::timeout(std::time::Duration::from_secs(5), leader_rx.changed())
 						.await
 						.is_ok_and(|res| res.is_err())
@@ -477,32 +481,65 @@ impl Controller {
 					continue;
 				};
 				let need_hydrate = active_epoch != Some(epoch);
+				if need_hydrate {
+					self.set_leader_ready(false);
+					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+					// Wait for any previous epoch's hydrator to exit before touching
+					// `global_root`, resetting the index, or spawning a new hydrator.
+					join_in_flight_hydrator(&mut in_flight_hydrator).await;
+					if *leader_rx.borrow_and_update() != Some(epoch) {
+						active_epoch = None;
+						continue;
+					}
+					let hydrate_pg = pg.clone();
+					let hydrate_root = self.global_root.clone();
+					let hydrated = await_hydrator_for_epoch(
+						&mut in_flight_hydrator,
+						&mut leader_rx,
+						epoch,
+						move || hydrate_pg.hydrate_into(&hydrate_root),
+					)
+					.await;
+					match hydrated {
+						HydrationWait::Completed(Ok(Ok(()))) => {}
+						HydrationWait::Completed(Ok(Err(err))) => {
+							tracing::warn!(%err, "runner journal hydration failed; stepping down");
+							pg.release_lease();
+							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+							active_epoch = None;
+							if leader_rx.changed().await.is_err() {
+								break;
+							}
+							continue;
+						}
+						HydrationWait::Completed(Err(err)) => {
+							tracing::warn!(%err, "runner journal hydration task failed; stepping down");
+							pg.release_lease();
+							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+							active_epoch = None;
+							if leader_rx.changed().await.is_err() {
+								break;
+							}
+							continue;
+						}
+						HydrationWait::EpochChanged => {
+							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+							active_epoch = None;
+							continue;
+						}
+						HydrationWait::ChannelClosed => {
+							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+							join_in_flight_hydrator(&mut in_flight_hydrator).await;
+							break;
+						}
+					}
+				}
 				let work = async {
 					if need_hydrate {
-						self.set_leader_ready(false);
-						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-						// Offload blocking page fetches and fsyncs so the concurrent
-						// renewal loop inside `tokio::join!` keeps heartbeating even
-						// when hydration takes longer than the 15s lease TTL.
-						let hydrate_pg = pg.clone();
-						let hydrate_root = self.global_root.clone();
-						let hydrated = tokio::task::spawn_blocking(move || {
-							hydrate_pg.hydrate_into(&hydrate_root)
-						})
-						.await;
-						match hydrated {
-							Ok(Ok(())) => {}
-							Ok(Err(err)) => {
-								tracing::warn!(%err, "runner journal hydration failed; stepping down");
-								pg.release_lease();
-								return;
-							}
-							Err(err) => {
-								tracing::warn!(%err, "runner journal hydration task failed; stepping down");
-								pg.release_lease();
-								return;
-							}
-						}
 						self.reset_index();
 						self.reset_recovery_state();
 						if let Err(err) = self.activate_leader().await {
@@ -819,6 +856,53 @@ impl ControlPlane for Controller {
 	}
 }
 
+enum HydrationWait {
+	Completed(Result<std::io::Result<()>, tokio::task::JoinError>),
+	EpochChanged,
+	ChannelClosed,
+}
+
+/// Wait for any in-flight `spawn_blocking` hydrator to exit before touching
+/// `global_root` or starting another epoch's hydration.
+async fn join_in_flight_hydrator(slot: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>) {
+	if let Some(handle) = slot.take() {
+		let _ = handle.await;
+	}
+}
+
+/// Spawn blocking hydration into `slot` (after joining any prior handle) and
+/// poll it alongside `leader_rx`. On leadership change the `JoinHandle` stays
+/// stored in `slot` instead of being dropped so the next iteration joins it.
+async fn await_hydrator_for_epoch<F>(
+	slot: &mut Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+	leader_rx: &mut tokio::sync::watch::Receiver<Option<u64>>,
+	epoch: u64,
+	f: F,
+) -> HydrationWait
+where
+	F: FnOnce() -> std::io::Result<()> + Send + 'static,
+{
+	join_in_flight_hydrator(slot).await;
+	*slot = Some(tokio::task::spawn_blocking(f));
+	loop {
+		let handle = slot.as_mut().expect("hydrator handle stored above");
+		tokio::select! {
+			res = handle => {
+				*slot = None;
+				return HydrationWait::Completed(res);
+			}
+			changed = leader_rx.changed() => {
+				if changed.is_err() {
+					return HydrationWait::ChannelClosed;
+				}
+				if *leader_rx.borrow() != Some(epoch) {
+					return HydrationWait::EpochChanged;
+				}
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::sync::{
@@ -898,5 +982,82 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(res2, Err("lease expired"));
+	}
+
+	/// Deterministic (channels/barriers only, no sleeps): when leadership shifts
+	/// while an old `spawn_blocking` hydrator is paused mid-run, the old handle
+	/// is retained and joined to completion before the new epoch's hydrator can
+	/// write to the mirror, and the old hydrator aborts without overwriting the
+	/// new mirror.
+	#[tokio::test]
+	async fn old_hydrator_is_joined_before_new_epoch_hydrates() {
+		let dir = tempfile::tempdir().unwrap();
+		let mirror = dir.path().join("record.json");
+		let current_epoch = Arc::new(std::sync::Mutex::new(Some(1u64)));
+		let (leader_tx, mut leader_rx) = tokio::sync::watch::channel(Some(1u64));
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+		let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+		let mut in_flight = None;
+		let old_epoch = current_epoch.clone();
+		let old_events = events.clone();
+		let old_mirror = mirror.clone();
+		let old_wait = tokio::spawn(async move {
+			let wait = await_hydrator_for_epoch(&mut in_flight, &mut leader_rx, 1, move || {
+				old_events.lock().unwrap().push("old-entered");
+				let _ = entered_tx.send(());
+				release_rx.recv().unwrap();
+				// Simulate the per-row epoch check running against the captured epoch.
+				if *old_epoch.lock().unwrap() != Some(1) {
+					old_events.lock().unwrap().push("old-aborted");
+					return Err(std::io::Error::other("fencing epoch changed"));
+				}
+				std::fs::write(&old_mirror, b"stale-epoch-1")?;
+				Ok(())
+			})
+			.await;
+			(wait, in_flight)
+		});
+
+		entered_rx.await.unwrap();
+		// Leadership leaves epoch 1, enters standby, then reacquires as epoch 2.
+		*current_epoch.lock().unwrap() = None;
+		leader_tx.send(None).unwrap();
+		let (wait, mut in_flight) = old_wait.await.unwrap();
+		assert!(matches!(wait, HydrationWait::EpochChanged));
+		assert!(
+			in_flight.is_some(),
+			"old hydrator JoinHandle must be preserved, not dropped"
+		);
+
+		*current_epoch.lock().unwrap() = Some(2);
+		leader_tx.send(Some(2)).unwrap();
+
+		// Release the old hydrator only after epoch 2 begins awaiting join; epoch 2
+		// must wait until the old hydrator finishes and must never see stale writes.
+		let new_events = events.clone();
+		let new_mirror = mirror.clone();
+		let new_epoch = current_epoch.clone();
+		let new_task = tokio::spawn(async move {
+			let res = await_hydrator_for_epoch(&mut in_flight, &mut leader_rx, 2, move || {
+				new_events.lock().unwrap().push("new-entered");
+				assert_eq!(*new_epoch.lock().unwrap(), Some(2));
+				std::fs::write(&new_mirror, b"fresh-epoch-2")?;
+				Ok(())
+			})
+			.await;
+			(res, in_flight)
+		});
+
+		release_tx.send(()).unwrap();
+		let (new_wait, remaining) = new_task.await.unwrap();
+		assert!(matches!(new_wait, HydrationWait::Completed(Ok(Ok(())))));
+		assert!(remaining.is_none());
+		assert_eq!(std::fs::read(&mirror).unwrap(), b"fresh-epoch-2");
+		assert_eq!(
+			*events.lock().unwrap(),
+			vec!["old-entered", "old-aborted", "new-entered"]
+		);
 	}
 }

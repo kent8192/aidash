@@ -1232,6 +1232,7 @@ where
 	if let Some(instance) = runner_instance {
 		let value = json!(instance);
 		for name in ["instance", "allocation-journal", "allocations/instance"] {
+			check_epoch()?;
 			let target = root.join(name);
 			write_local_only(&target, &value)?;
 			keep.insert(target);
@@ -1245,6 +1246,7 @@ where
 			break;
 		}
 		for (key, value) in page {
+			check_epoch()?;
 			if let Some(target) = safe_join(root, &key) {
 				write_local_only(&target, &value)?;
 				keep.insert(target);
@@ -1260,6 +1262,7 @@ where
 			break;
 		}
 		for (id, value) in page {
+			check_epoch()?;
 			let target = root.join("allocations").join(format!("{id}.json"));
 			write_local_only(&target, &value)?;
 			keep.insert(target);

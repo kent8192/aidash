@@ -176,13 +176,22 @@ configured. The project is never inferred from a developer's `gcloud` default.
    terraform -chdir=enterprise/infra/gcp/bootstrap output -json configuration
    ```
 
-   **Re-apply required for Cloud SQL IAM (ADR 0277):** Before the next GCP
+   **Re-apply required for Cloud SQL IAM and external storage buckets (ADR 0276, ADR 0277):** Before the next GCP
    deployment against an existing bootstrap project, re-apply
-   `enterprise/infra/gcp/bootstrap` so `google_project_iam_member.deploy_node_roles`
-   allows the deploy identity to grant `roles/cloudsql.client` and
-   `roles/cloudsql.instanceUser` at project level (alongside
-   `roles/container.defaultNodeServiceAccount`). Without this update, applying
-   the environment stack fails on `modules/environment/cloudsql.tf`.
+   `enterprise/infra/gcp/bootstrap` so:
+   - `google_project_iam_member.deploy_node_roles` allows the deploy identity to
+     grant `roles/cloudsql.client` and `roles/cloudsql.instanceUser` at project
+     level (alongside `roles/container.defaultNodeServiceAccount`).
+   - `memory_bucket_create` and `external_storage_bucket_configure` apply
+     unconditionally for the mandatory `-capabilities` and `-memory-ledger`
+     buckets even when `memory_recovery_nonproduction_enabled` is false (while
+     `-memory-history` and `-memory-archives` stay behind that flag).
+   - Nonproduction bootstrap also grants `external_storage_bucket_delete`
+     (`storage.buckets.delete`, `storage.objects.list`, `storage.objects.delete`)
+     strictly on `-capabilities` and `-memory-ledger` so `force_destroy` teardown
+     works; production never receives delete access.
+     Without this update, applying the environment stack fails on
+     `modules/environment/cloudsql.tf`.
 
 4. Migrate the initial local bootstrap state into the new private bucket. Copy
    `bootstrap/backend.tf.example` to the ignored `bootstrap/backend.tf`, then:

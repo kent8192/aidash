@@ -213,6 +213,21 @@ impl ControlClient {
 		bytes: Vec<u8>,
 		content_type: &str,
 	) -> Result<(), Box<dyn Error>> {
+		let status = self
+			.upload_bytes_status(suffix, bytes, content_type)
+			.await?;
+		if !status.is_success() {
+			return Err(format!("upload {suffix} failed with {status}").into());
+		}
+		Ok(())
+	}
+
+	async fn upload_bytes_status(
+		&self,
+		suffix: &str,
+		bytes: Vec<u8>,
+		content_type: &str,
+	) -> Result<StatusCode, Box<dyn Error>> {
 		let response = self
 			.client
 			.put(self.url(suffix))
@@ -222,10 +237,7 @@ impl ControlClient {
 			.timeout(Duration::from_secs(180))
 			.send()
 			.await?;
-		if !response.status().is_success() {
-			return Err(format!("upload {suffix} failed with {}", response.status()).into());
-		}
-		Ok(())
+		Ok(response.status())
 	}
 
 	async fn post_json(
@@ -712,9 +724,16 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	{
 		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
-		control
-			.upload_bytes("/profile", packed, "application/gzip")
+		let status = control
+			.upload_bytes_status("/profile", packed, "application/gzip")
 			.await?;
+		if !is_auth && status == StatusCode::CONFLICT {
+			// A newer credential generation superseded this prompt job while it
+			// ran; keep the newer credentials and still commit the job outputs.
+			eprintln!("ignoring stale profile write-back conflict on prompt job");
+		} else if !status.is_success() {
+			return Err(format!("upload /profile failed with {status}").into());
+		}
 	}
 
 	let complete = CompletePayload {

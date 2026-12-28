@@ -300,6 +300,7 @@ async fn put_encrypted_blob(
 		nonce_b64,
 		generation,
 		storage_generation: entry.storage_generation,
+		saved_by_operation_id: None,
 		updated_at: now,
 	})
 }
@@ -1479,6 +1480,7 @@ pub(crate) async fn put_profile(
 		&profile,
 		&bundle_owner,
 		claims.operation_id,
+		claims.credential_generation,
 		target_generation,
 		is_sign_in,
 		&plaintext,
@@ -1501,6 +1503,7 @@ async fn save_profile_bundle_atomically(
 	profile: &AcpProfileKey,
 	owner: &str,
 	operation_id: Uuid,
+	expected_generation: u64,
 	seal_generation: u64,
 	is_sign_in: bool,
 	plaintext: &[u8],
@@ -1542,6 +1545,7 @@ async fn save_profile_bundle_atomically(
 		nonce_b64,
 		generation: seal_generation,
 		storage_generation: Some(target_storage_gen.get()),
+		saved_by_operation_id: Some(operation_id),
 		updated_at: now,
 	};
 	let scope = TenancyScope::tenant(tenant)?;
@@ -1557,6 +1561,7 @@ async fn save_profile_bundle_atomically(
 				profile,
 				operation_id,
 				bundle_ref,
+				expected_generation,
 				is_sign_in,
 				now,
 				move |tx, previous_digest| {
@@ -1587,14 +1592,21 @@ async fn save_profile_bundle_atomically(
 			.await
 		})
 		.await;
-	let generation = match publish_result {
-		Ok(generation) => generation,
+	let (generation, already_saved) = match publish_result {
+		Ok(external_agent_profiles::ProfileBundleSaveResult::Saved(generation)) => {
+			(generation, false)
+		}
+		Ok(external_agent_profiles::ProfileBundleSaveResult::AlreadySaved(generation)) => {
+			(generation, true)
+		}
 		Err(err) => {
 			cleanup_acp_upload(outside, store, tenant, digest, reservation).await;
 			return Err(err);
 		}
 	};
-	if reservation.is_uploaded() && redundant.load(std::sync::atomic::Ordering::Acquire) {
+	if already_saved
+		|| (reservation.is_uploaded() && redundant.load(std::sync::atomic::Ordering::Acquire))
+	{
 		cleanup_acp_upload(outside, store, tenant, digest, reservation).await;
 	}
 	Ok(generation)
@@ -1681,6 +1693,7 @@ pub(crate) async fn put_session(
 		nonce_b64,
 		generation: 1,
 		storage_generation: Some(target_storage_gen.get()),
+		saved_by_operation_id: Some(claims.operation_id),
 		updated_at: now,
 	};
 	let scope = TenancyScope::tenant(&claims.tenant)?;
@@ -2720,6 +2733,7 @@ mod tests {
 				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
 				generation: 1,
 				storage_generation: None,
+				saved_by_operation_id: None,
 				updated_at: now,
 			},
 			input_blobs: BTreeMap::from([(
@@ -3088,7 +3102,7 @@ mod tests {
 
 		let gen1 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 1, true, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op1, 0, 1, true, &payload1, now,
 			)
 			.await
 		})
@@ -3101,7 +3115,7 @@ mod tests {
 		// old ciphertext quota atomically instead of charging 192 bytes.
 		let gen2 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op1, 1, 1, false, &payload2, now,
 			)
 			.await
 		})
@@ -3113,7 +3127,7 @@ mod tests {
 		// Retry with another same-sized payload stays idempotent at 96 bytes.
 		let gen3 = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op1, 1, false, &payload2, now,
+				outside, &store, &seed, &profile, &owner, op1, 1, 1, false, &payload2, now,
 			)
 			.await
 		})
@@ -3146,7 +3160,7 @@ mod tests {
 		.unwrap();
 		let stale_err = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op_stale, 1, false, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op_stale, 1, 1, false, &payload1, now,
 			)
 			.await
 		})
@@ -3191,7 +3205,7 @@ mod tests {
 		.unwrap();
 		let shared_err = crate::database::test_root(async |outside| {
 			save_profile_bundle_atomically(
-				outside, &store, &seed, &profile, &owner, op_owner, 2, true, &payload1, now,
+				outside, &store, &seed, &profile, &owner, op_owner, 1, 2, true, &payload1, now,
 			)
 			.await
 		})
@@ -3481,6 +3495,7 @@ mod tests {
 				&profile,
 				&owner,
 				Uuid::new_v4(),
+				0,
 				1,
 				true,
 				b"oauth-subscription-secret",
@@ -3536,5 +3551,150 @@ mod tests {
 			err,
 			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
 		));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn stale_profile_generation_is_refused_and_sign_in_retry_stays_idempotent(
+		#[future] database: crate::database::fixture::Database,
+	) {
+		let db = database.await;
+		let tenant = "acp-profile-gen-fence";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-profile-gen-fence").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut profile_cfg = (*store.capabilities.0).clone();
+		profile_cfg.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(profile_cfg).unwrap().with_blob_store(blobs);
+		set_retained_limit(&store, tenant, 4096).await;
+
+		let seed = [11u8; 32];
+		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let owner = profile.scope_key();
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		let now = Utc::now();
+		let login_op = Uuid::new_v4();
+
+		// Sign-in bump from 0 -> 1 saves a bundle encrypted with generation 1.
+		let gen1 = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				&owner,
+				login_op,
+				0,
+				1,
+				true,
+				b"login-v1",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(gen1, 1);
+		let used_after_login = used_bytes(&store, tenant).await;
+
+		// Repeating the same sign-in operation_id with expected_generation=0
+		// succeeds idempotently without overwriting or leaking quota.
+		let retried = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				&owner,
+				login_op,
+				0,
+				1,
+				true,
+				b"login-v1",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(retried, 1);
+		assert_eq!(used_bytes(&store, tenant).await, used_after_login);
+
+		// A newer sign-in bumps generation 1 -> 2.
+		let login2_op = Uuid::new_v4();
+		let gen2 = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				&owner,
+				login2_op,
+				1,
+				2,
+				true,
+				b"login-v2",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(gen2, 2);
+		let used_after_login2 = used_bytes(&store, tenant).await;
+
+		// A stale prompt write-back sealed at generation 1 must be refused
+		// with PROFILE_GENERATION_STALE and leave the generation-2 bundle
+		// decryptable and quota unchanged.
+		let stale_err = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				&owner,
+				Uuid::new_v4(),
+				1,
+				1,
+				false,
+				b"stale-prompt-creds",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap_err();
+		assert!(
+			matches!(&stale_err, Error::Conflict(code) if code == "PROFILE_GENERATION_STALE"),
+			"unexpected error: {stale_err:?}"
+		);
+		assert_eq!(used_bytes(&store, tenant).await, used_after_login2);
+
+		let loaded = crate::database::test_root(async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
+				})
+				.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(loaded.0, 2);
+		assert_eq!(loaded.1.generation, 2);
+		let decrypted = crate::database::test_root(async |outside| {
+			get_encrypted_blob(outside, &store, &seed, tenant, "profile", &owner, &loaded.1).await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(decrypted, b"login-v2");
 	}
 }

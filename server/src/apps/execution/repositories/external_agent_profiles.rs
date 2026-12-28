@@ -296,6 +296,8 @@ pub(crate) struct EncryptedBundleRef {
 	pub generation: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub storage_generation: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saved_by_operation_id: Option<Uuid>,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -2389,15 +2391,25 @@ pub(crate) async fn load_profile_bundle(
 		.map(|bundle| (generation, bundle)))
 }
 
+pub(crate) enum ProfileBundleSaveResult {
+	Saved(u64),
+	AlreadySaved(u64),
+}
+
 /// Persist an updated encrypted `/profile` bundle reference atomically with
 /// caller-supplied blob/quota conversion while holding the Profile row lock
 /// (`ExternalAgentProfiles`, rank 2005). Preserves checkout-lease ownership
-/// checks and monotonic `credential_generation` bumps (ADR 0279).
+/// checks, refuses stale `expected_generation` writes before `on_replace`,
+/// keeps `bundle.generation` equal to the generation used to seal the
+/// ciphertext, and treats a repeated sign-in upload for the same
+/// `operation_id` as an idempotent no-op (ADR 0279).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn save_profile_bundle_with(
 	tx: &mut crate::database::native::Transaction,
 	profile: &AcpProfileKey,
 	operation_id: Uuid,
 	mut bundle: EncryptedBundleRef,
+	expected_generation: u64,
 	bump_generation: bool,
 	now: DateTime<Utc>,
 	on_replace: impl for<'a> FnOnce(
@@ -2406,7 +2418,7 @@ pub(crate) async fn save_profile_bundle_with(
 	) -> std::pin::Pin<
 		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
 	>,
-) -> Result<u64> {
+) -> Result<ProfileBundleSaveResult> {
 	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
 	if let Some(existing) = &locked.state.checkout_lease
 		&& existing.operation_id != operation_id
@@ -2414,10 +2426,27 @@ pub(crate) async fn save_profile_bundle_with(
 	{
 		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
 	}
-	let mut generation = credential_generation(&locked.row);
+	let current_generation = credential_generation(&locked.row);
+	if bump_generation
+		&& current_generation == expected_generation.saturating_add(1)
+		&& locked.state.profile_bundle.as_ref().is_some_and(|b| {
+			b.generation == current_generation && b.saved_by_operation_id == Some(operation_id)
+		}) {
+		return Ok(ProfileBundleSaveResult::AlreadySaved(current_generation));
+	}
+	if current_generation != expected_generation {
+		return Err(Error::Conflict("PROFILE_GENERATION_STALE".into()));
+	}
+	let next_generation = if bump_generation {
+		current_generation.saturating_add(1)
+	} else {
+		current_generation
+	};
+	if bundle.generation != next_generation {
+		return Err(Error::Conflict("PROFILE_GENERATION_MISMATCH".into()));
+	}
 	if bump_generation {
-		generation = generation.saturating_add(1);
-		locked.row.credential_generation = stored_generation(generation);
+		locked.row.credential_generation = stored_generation(next_generation);
 	}
 	let previous_digest = locked
 		.state
@@ -2427,7 +2456,7 @@ pub(crate) async fn save_profile_bundle_with(
 	if let Some(storage_generation) = on_replace(tx, previous_digest).await? {
 		bundle.storage_generation = Some(storage_generation);
 	}
-	bundle.generation = generation;
+	bundle.saved_by_operation_id = Some(operation_id);
 	bundle.updated_at = now;
 	locked.state.profile_bundle = Some(bundle);
 	if locked
@@ -2439,7 +2468,7 @@ pub(crate) async fn save_profile_bundle_with(
 		locked.state.checkout_lease = None;
 	}
 	locked.save(tx.as_mut(), now).await?;
-	Ok(generation)
+	Ok(ProfileBundleSaveResult::Saved(next_generation))
 }
 
 /// Persist an updated encrypted `/session` archive reference (evicting oldest
@@ -2650,6 +2679,7 @@ mod tests {
 				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
 				generation: 3,
 				storage_generation: None,
+				saved_by_operation_id: None,
 				updated_at: at(10),
 			}),
 			checkout_lease: Some(ProfileCheckoutLease {
