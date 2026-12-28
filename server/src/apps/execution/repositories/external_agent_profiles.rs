@@ -2420,19 +2420,25 @@ pub(crate) async fn save_profile_bundle_with(
 	>,
 ) -> Result<ProfileBundleSaveResult> {
 	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
+	let current_generation = credential_generation(&locked.row);
+	let expected_after_save = if bump_generation {
+		expected_generation.saturating_add(1)
+	} else {
+		expected_generation
+	};
+	// Check idempotency before the checkout-lease guard so a retry after a lost
+	// response still returns AlreadySaved even if a later job acquired a lease.
+	if current_generation == expected_after_save
+		&& locked.state.profile_bundle.as_ref().is_some_and(|b| {
+			b.generation == current_generation && b.saved_by_operation_id == Some(operation_id)
+		}) {
+		return Ok(ProfileBundleSaveResult::AlreadySaved(current_generation));
+	}
 	if let Some(existing) = &locked.state.checkout_lease
 		&& existing.operation_id != operation_id
 		&& existing.expires_at > now
 	{
 		return Err(Error::Conflict("PROFILE_CHECKOUT_LEASE_HELD".into()));
-	}
-	let current_generation = credential_generation(&locked.row);
-	if bump_generation
-		&& current_generation == expected_generation.saturating_add(1)
-		&& locked.state.profile_bundle.as_ref().is_some_and(|b| {
-			b.generation == current_generation && b.saved_by_operation_id == Some(operation_id)
-		}) {
-		return Ok(ProfileBundleSaveResult::AlreadySaved(current_generation));
 	}
 	if current_generation != expected_generation {
 		return Err(Error::Conflict("PROFILE_GENERATION_STALE".into()));

@@ -44,20 +44,30 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 const TOLERATED_PROMPT_PROFILE_CONFLICTS: &[&str] =
 	&["PROFILE_GENERATION_STALE", "PROFILE_CHECKOUT_LEASE_HELD"];
 const PERMISSION_RESERVE: Duration = Duration::from_secs(30);
-/// Grace window for post-job uploads (session, profile, outputs) inside the
-/// Runner Pod's `activeDeadlineSeconds` (`timeout + 180`) and token/lease
-/// lifetime (`timeout + 300`).
+/// Grace window for post-job uploads (session, profile, outputs) and final
+/// `/complete` commit inside the Runner Pod's `activeDeadlineSeconds`
+/// (`timeout + 180`) and token/lease lifetime (`timeout + 300`).
 const FINISH_UPLOAD_GRACE: Duration = Duration::from_secs(120);
+/// Time reserved inside `finish_deadline` so earlier uploads cannot consume
+/// the whole window and starve the final `/complete` commit.
+const COMPLETE_RESERVE: Duration = Duration::from_secs(30);
 const POD_DEADLINE_MARGIN_SECONDS: u64 = 150;
 
-/// Compute the deadline for post-job uploads without shortening retries when
-/// the agent itself used up `timeout_seconds`, while staying inside the Pod's
-/// `activeDeadlineSeconds` (`timeout + 180`).
+/// Compute the deadline for post-job uploads and `/complete` without shortening
+/// retries when the agent itself used up `timeout_seconds`, while staying
+/// inside the Pod's `activeDeadlineSeconds` (`timeout + 180`).
 fn compute_finish_deadline(now: Instant, started_at: Instant, timeout_seconds: u64) -> Instant {
 	let grace_deadline = now + FINISH_UPLOAD_GRACE;
 	let pod_deadline = started_at
 		+ Duration::from_secs(timeout_seconds.saturating_add(POD_DEADLINE_MARGIN_SECONDS));
 	grace_deadline.min(pod_deadline)
+}
+
+/// Reserve a slice at the end of `finish_deadline` for `/complete`.
+fn upload_deadline_for_finish(finish_deadline: Instant, now: Instant) -> Instant {
+	let remaining = finish_deadline.saturating_duration_since(now);
+	let reserve = COMPLETE_RESERVE.min(remaining / 2);
+	finish_deadline - reserve
 }
 
 /// Extract only allowlisted profile conflict codes returned by `Error::Conflict`
@@ -139,7 +149,24 @@ fn retry_delay(
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
-	status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::TOO_MANY_REQUESTS
+	matches!(
+		status,
+		StatusCode::SERVICE_UNAVAILABLE
+			| StatusCode::TOO_MANY_REQUESTS
+			| StatusCode::BAD_GATEWAY
+			| StatusCode::GATEWAY_TIMEOUT
+	)
+}
+
+fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
+	error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+}
+
+fn per_attempt_timeout(deadline: Instant, cap: Duration) -> Duration {
+	deadline
+		.saturating_duration_since(Instant::now())
+		.min(cap)
+		.max(Duration::from_millis(1))
 }
 
 struct ControlClient {
@@ -196,14 +223,42 @@ impl ControlClient {
 		format!("{}{suffix}", self.base_url)
 	}
 
-	async fn fetch_manifest(&self) -> Result<ControlManifest, Box<dyn Error>> {
-		let response = self
-			.client
-			.get(self.url("/manifest"))
-			.bearer_auth(&self.token)
-			.timeout(Duration::from_secs(30))
-			.send()
-			.await?;
+	async fn fetch_manifest(&self, deadline: Instant) -> Result<ControlManifest, Box<dyn Error>> {
+		let mut attempt: u32 = 0;
+		let response = loop {
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(30));
+			match self
+				.client
+				.get(self.url("/manifest"))
+				.bearer_auth(&self.token)
+				.timeout(timeout)
+				.send()
+				.await
+			{
+				Ok(resp) => {
+					let status = resp.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					break resp;
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
+			}
+		};
 		if !response.status().is_success() {
 			return Err(format!("manifest request failed with {}", response.status()).into());
 		}
@@ -217,45 +272,83 @@ impl ControlClient {
 		deadline: Instant,
 	) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
 		let mut attempt: u32 = 0;
-		let mut response = loop {
-			let resp = self
+		loop {
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(120));
+			let mut response = match self
 				.client
 				.get(self.url(suffix))
 				.bearer_auth(&self.token)
-				.timeout(Duration::from_secs(120))
+				.timeout(timeout)
 				.send()
-				.await?;
-			let status = resp.status();
-			if is_retryable_status(status)
-				&& let Some(delay) =
-					retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+				.await
 			{
-				attempt = attempt.saturating_add(1);
-				tokio::time::sleep(delay).await;
-				continue;
+				Ok(resp) => {
+					let status = resp.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					resp
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
+			};
+			if response.status() == StatusCode::NO_CONTENT
+				|| response.status() == StatusCode::NOT_FOUND
+			{
+				return Ok(None);
 			}
-			break resp;
-		};
-		if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
-		{
-			return Ok(None);
-		}
-		if !response.status().is_success() {
-			return Err(format!("download {suffix} failed with {}", response.status()).into());
-		}
-		let capacity = response
-			.content_length()
-			.filter(|len| *len <= max_bytes)
-			.and_then(|len| usize::try_from(len).ok())
-			.unwrap_or(0);
-		let mut buf = Vec::with_capacity(capacity);
-		while let Some(chunk) = response.chunk().await? {
-			if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-				return Err(format!("download {suffix} exceeded {max_bytes} bytes").into());
+			if !response.status().is_success() {
+				return Err(format!("download {suffix} failed with {}", response.status()).into());
 			}
-			buf.extend_from_slice(&chunk);
+			let capacity = response
+				.content_length()
+				.filter(|len| *len <= max_bytes)
+				.and_then(|len| usize::try_from(len).ok())
+				.unwrap_or(0);
+			let mut buf = Vec::with_capacity(capacity);
+			let mut body_err = None;
+			loop {
+				match response.chunk().await {
+					Ok(Some(chunk)) => {
+						if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+							return Err(
+								format!("download {suffix} exceeded {max_bytes} bytes").into()
+							);
+						}
+						buf.extend_from_slice(&chunk);
+					}
+					Ok(None) => break,
+					Err(err) => {
+						body_err = Some(err);
+						break;
+					}
+				}
+			}
+			if let Some(err) = body_err {
+				if is_retryable_transport_error(&err)
+					&& let Some(delay) = retry_delay(None, attempt, deadline)
+				{
+					attempt = attempt.saturating_add(1);
+					tokio::time::sleep(delay).await;
+					continue;
+				}
+				return Err(err.into());
+			}
+			return Ok(Some(buf));
 		}
-		Ok(Some(buf))
 	}
 
 	async fn download_input_to_workspace(
@@ -263,28 +356,77 @@ impl ControlClient {
 		suffix: &str,
 		work: &Path,
 		input: &Material,
+		deadline: Instant,
 	) -> Result<(), Box<dyn Error>> {
-		let mut response = self
-			.client
-			.get(self.url(suffix))
-			.bearer_auth(&self.token)
-			.timeout(Duration::from_secs(300))
-			.send()
-			.await?;
-		if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
-		{
-			return Err(format!("missing admitted input {}", input.id).into());
+		let mut attempt: u32 = 0;
+		loop {
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(300));
+			let mut response = match self
+				.client
+				.get(self.url(suffix))
+				.bearer_auth(&self.token)
+				.timeout(timeout)
+				.send()
+				.await
+			{
+				Ok(resp) => {
+					let status = resp.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					resp
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
+			};
+			if response.status() == StatusCode::NO_CONTENT
+				|| response.status() == StatusCode::NOT_FOUND
+			{
+				return Err(format!("missing admitted input {}", input.id).into());
+			}
+			if !response.status().is_success() {
+				return Err(format!("download {suffix} failed with {}", response.status()).into());
+			}
+			let mut writer =
+				files::VerifiedInputWriter::open(work, &input.path, input.size, &input.digest)?;
+			let mut body_err = None;
+			loop {
+				match response.chunk().await {
+					Ok(Some(chunk)) => writer.write_chunk(&chunk)?,
+					Ok(None) => break,
+					Err(err) => {
+						body_err = Some(err);
+						break;
+					}
+				}
+			}
+			if let Some(err) = body_err {
+				drop(writer);
+				if is_retryable_transport_error(&err)
+					&& let Some(delay) = retry_delay(None, attempt, deadline)
+				{
+					attempt = attempt.saturating_add(1);
+					tokio::time::sleep(delay).await;
+					continue;
+				}
+				return Err(err.into());
+			}
+			writer.finish()?;
+			return Ok(());
 		}
-		if !response.status().is_success() {
-			return Err(format!("download {suffix} failed with {}", response.status()).into());
-		}
-		let mut writer =
-			files::VerifiedInputWriter::open(work, &input.path, input.size, &input.digest)?;
-		while let Some(chunk) = response.chunk().await? {
-			writer.write_chunk(&chunk)?;
-		}
-		writer.finish()?;
-		Ok(())
 	}
 
 	async fn upload_bytes(
@@ -301,28 +443,43 @@ impl ControlClient {
 			.put(self.url(suffix))
 			.bearer_auth(&self.token)
 			.header("content-type", content_type)
-			.body(bytes)
-			.timeout(Duration::from_secs(180));
+			.body(bytes);
 		let mut attempt: u32 = 0;
 		loop {
-			let response = request
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(180));
+			match request
 				.try_clone()
 				.ok_or("in-memory upload request is not cloneable")?
+				.timeout(timeout)
 				.send()
-				.await?;
-			let status = response.status();
-			if is_retryable_status(status)
-				&& let Some(delay) =
-					retry_delay(response.headers().get("retry-after"), attempt, deadline)
+				.await
 			{
-				attempt = attempt.saturating_add(1);
-				tokio::time::sleep(delay).await;
-				continue;
+				Ok(response) => {
+					let status = response.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(response.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					if !status.is_success() {
+						return Err(format!("upload {suffix} failed with {status}").into());
+					}
+					return Ok(());
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
 			}
-			if !status.is_success() {
-				return Err(format!("upload {suffix} failed with {status}").into());
-			}
-			return Ok(());
 		}
 	}
 
@@ -337,25 +494,40 @@ impl ControlClient {
 			.put(self.url("/profile"))
 			.bearer_auth(&self.token)
 			.header("content-type", "application/gzip")
-			.body(bytes)
-			.timeout(Duration::from_secs(180));
+			.body(bytes);
 		let mut attempt: u32 = 0;
 		let response = loop {
-			let resp = request
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(180));
+			match request
 				.try_clone()
 				.ok_or("in-memory profile request is not cloneable")?
+				.timeout(timeout)
 				.send()
-				.await?;
-			let status = resp.status();
-			if is_retryable_status(status)
-				&& let Some(delay) =
-					retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+				.await
 			{
-				attempt = attempt.saturating_add(1);
-				tokio::time::sleep(delay).await;
-				continue;
+				Ok(resp) => {
+					let status = resp.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					break resp;
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
 			}
-			break resp;
 		};
 		let status = response.status();
 		let body = if read_conflict_body && status == StatusCode::CONFLICT {
@@ -380,6 +552,50 @@ impl ControlClient {
 			.send()
 			.await?;
 		Ok(response.status())
+	}
+
+	async fn post_json_with_retry(
+		&self,
+		suffix: &str,
+		body: &impl Serialize,
+		deadline: Instant,
+	) -> Result<StatusCode, Box<dyn Error>> {
+		let mut attempt: u32 = 0;
+		loop {
+			let timeout = per_attempt_timeout(deadline, Duration::from_secs(30));
+			match self
+				.client
+				.post(self.url(suffix))
+				.bearer_auth(&self.token)
+				.json(body)
+				.timeout(timeout)
+				.send()
+				.await
+			{
+				Ok(response) => {
+					let status = response.status();
+					if is_retryable_status(status)
+						&& let Some(delay) =
+							retry_delay(response.headers().get("retry-after"), attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Ok(status);
+				}
+				Err(err) => {
+					if is_retryable_transport_error(&err)
+						&& let Some(delay) = retry_delay(None, attempt, deadline)
+					{
+						attempt = attempt.saturating_add(1);
+						tokio::time::sleep(delay).await;
+						continue;
+					}
+					return Err(err.into());
+				}
+			}
+		}
 	}
 
 	async fn poll_callback(&self) -> Result<Option<String>, Box<dyn Error>> {
@@ -617,7 +833,8 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	}
 
 	let started_at = Instant::now();
-	let manifest = control.fetch_manifest().await?;
+	let manifest_deadline = started_at + Duration::from_secs(120);
+	let manifest = control.fetch_manifest(manifest_deadline).await?;
 	let startup_deadline =
 		Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(180));
 	if manifest.has_profile
@@ -636,8 +853,15 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		restore_home_sessions(manifest.job.harness, &session, &profile)?;
 	}
 	for input in &manifest.files {
+		let input_deadline =
+			Instant::now() + Duration::from_secs(manifest.job.timeout_seconds.min(300));
 		control
-			.download_input_to_workspace(&format!("/inputs/{}", input.id), &work, input)
+			.download_input_to_workspace(
+				&format!("/inputs/{}", input.id),
+				&work,
+				input,
+				input_deadline,
+			)
 			.await?;
 	}
 
@@ -837,10 +1061,13 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	}
 
 	// Use a dedicated post-job finish deadline so a job that consumed all of
-	// `timeout_seconds` still retries 503 uploads within the Pod grace window.
-	let finish_deadline = compute_finish_deadline(Instant::now(), started_at, timeout_seconds);
+	// `timeout_seconds` still retries uploads and `/complete` within the Pod
+	// grace window, reserving time at the end so uploads never starve `/complete`.
+	let now = Instant::now();
+	let finish_deadline = compute_finish_deadline(now, started_at, timeout_seconds);
+	let upload_deadline = upload_deadline_for_finish(finish_deadline, now);
 	let (artifacts, artifacts_state) = if is_prompt {
-		upload_changed_outputs(&control, &work, &manifest.files, &reply, finish_deadline).await
+		upload_changed_outputs(&control, &work, &manifest.files, &reply, upload_deadline).await
 	} else {
 		(Vec::new(), "absent")
 	};
@@ -849,7 +1076,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		stage_home_sessions(harness, &profile, &session)?;
 		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
 		control
-			.upload_bytes("/session", packed, "application/gzip", finish_deadline)
+			.upload_bytes("/session", packed, "application/gzip", upload_deadline)
 			.await?;
 	}
 	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
@@ -859,7 +1086,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
 		let (status, conflict_body) = control
-			.upload_profile_bytes(packed, !is_auth, finish_deadline)
+			.upload_profile_bytes(packed, !is_auth, upload_deadline)
 			.await?;
 		if !is_auth
 			&& status == StatusCode::CONFLICT
@@ -882,7 +1109,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		artifacts_state,
 		exit_code: 0,
 	};
-	let status = control.post_json("/complete", &complete).await?;
+	let status = control
+		.post_json_with_retry("/complete", &complete, finish_deadline)
+		.await?;
 	if !status.is_success() {
 		return Err(format!("complete commit failed with {status}").into());
 	}
@@ -998,27 +1227,15 @@ async fn upload_changed_outputs(
 			}
 			let commit = json!({ "size": entry.size, "digest": entry.digest });
 			let commit_path = format!("/outputs/{}/commit", entry.id);
-			let mut attempt: u32 = 0;
-			loop {
-				let outcome = control.post_json(&commit_path, &commit).await.ok();
-				match outcome {
-					Some(status) if status.is_success() => break,
-					Some(status)
-						if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS =>
-					{
-						return (Vec::new(), "not_collected");
-					}
-					Some(_) | None => {
-						// Retry on 503/429/transient errors (for example, shared
-						// server spool temporarily busy) instead of discarding outputs.
-						attempt = attempt.saturating_add(1);
-						if attempt >= 12 {
-							return (Vec::new(), "not_collected");
-						}
-						let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt.min(5));
-						tokio::time::sleep(Duration::from_millis(backoff_ms.min(5_000))).await;
-					}
-				}
+			let status = match control
+				.post_json_with_retry(&commit_path, &commit, deadline)
+				.await
+			{
+				Ok(status) => status,
+				Err(_) => return (Vec::new(), "not_collected"),
+			};
+			if !status.is_success() {
+				return (Vec::new(), "not_collected");
 			}
 		}
 		uploaded.push(entry);
@@ -1231,5 +1448,116 @@ mod tests {
 			)
 			.await
 			.unwrap();
+	}
+
+	async fn serve_steps(steps: Vec<Option<(&'static str, Vec<u8>)>>) -> (String, Arc<AtomicU64>) {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let hits = Arc::new(AtomicU64::new(0));
+		let server_hits = hits.clone();
+		tokio::spawn(async move {
+			for step in steps {
+				let Ok((mut stream, _)) = listener.accept().await else {
+					break;
+				};
+				server_hits.fetch_add(1, Ordering::AcqRel);
+				let mut buf = [0u8; 4096];
+				let _ = stream.read(&mut buf).await;
+				let Some((status, body)) = step else {
+					// Drop the connection before sending any HTTP response.
+					drop(stream);
+					continue;
+				};
+				let header = format!(
+					"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					body.len()
+				);
+				let _ = stream.write_all(header.as_bytes()).await;
+				let _ = stream.write_all(&body).await;
+			}
+		});
+		(format!("http://{addr}"), hits)
+	}
+
+	#[test]
+	fn upload_deadline_reserves_slice_for_complete() {
+		let now = Instant::now();
+		let full = now + Duration::from_secs(120);
+		assert_eq!(
+			upload_deadline_for_finish(full, now).duration_since(now),
+			Duration::from_secs(90)
+		);
+		let tight = now + Duration::from_secs(20);
+		assert_eq!(
+			upload_deadline_for_finish(tight, now).duration_since(now),
+			Duration::from_secs(10)
+		);
+	}
+
+	#[tokio::test]
+	async fn complete_retries_503_and_dropped_connection_and_succeeds() {
+		let (base, hits) = serve_steps(vec![
+			Some(("503 Service Unavailable", b"busy".to_vec())),
+			None,
+			Some(("200 OK", br#"{"committed":true}"#.to_vec())),
+		])
+		.await;
+		let client = ControlClient {
+			client: Client::new(),
+			base_url: base,
+			token: "test-token".into(),
+		};
+		let status = client
+			.post_json_with_retry(
+				"/complete",
+				&json!({ "reply": {}, "artifacts_state": "absent", "exit_code": 0 }),
+				Instant::now() + Duration::from_secs(5),
+			)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(hits.load(Ordering::Acquire), 3);
+	}
+
+	#[tokio::test]
+	async fn complete_stops_at_deadline_and_does_not_retry_4xx() {
+		let (base_4xx, hits_4xx) = serve_steps(vec![
+			Some(("400 Bad Request", b"bad".to_vec())),
+			Some(("200 OK", br#"{"committed":true}"#.to_vec())),
+		])
+		.await;
+		let client_4xx = ControlClient {
+			client: Client::new(),
+			base_url: base_4xx,
+			token: "test-token".into(),
+		};
+		let status = client_4xx
+			.post_json_with_retry(
+				"/complete",
+				&json!({ "reply": {}, "artifacts_state": "absent", "exit_code": 0 }),
+				Instant::now() + Duration::from_secs(5),
+			)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+		assert_eq!(hits_4xx.load(Ordering::Acquire), 1);
+
+		let (base_drop, hits_drop) = serve_steps(vec![None; 10]).await;
+		let client_drop = ControlClient {
+			client: Client::new(),
+			base_url: base_drop,
+			token: "test-token".into(),
+		};
+		let started = Instant::now();
+		let res = client_drop
+			.post_json_with_retry(
+				"/complete",
+				&json!({ "reply": {}, "artifacts_state": "absent", "exit_code": 0 }),
+				started + Duration::from_millis(500),
+			)
+			.await;
+		assert!(res.is_err());
+		assert!(started.elapsed() < Duration::from_secs(2));
+		assert!(hits_drop.load(Ordering::Acquire) >= 1);
 	}
 }

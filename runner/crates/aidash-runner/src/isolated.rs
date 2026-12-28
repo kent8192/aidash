@@ -554,6 +554,77 @@ impl Controller {
 		let _ = fs::remove_dir_all(output_dir);
 		let _ = fs::remove_dir_all(journal_dir);
 	}
+	fn isolated_output_entry_op(key: &str) -> Option<(Uuid, &str)> {
+		let rest = key.strip_prefix("isolated/outputs/")?;
+		let (op_str, file_name) = rest.split_once('/')?;
+		if file_name.is_empty() || file_name.contains('/') || !file_name.ends_with(".json") {
+			return None;
+		}
+		Some((Uuid::parse_str(op_str).ok()?, file_name))
+	}
+	fn isolated_output_reclaimable(&self, op: Uuid) -> bool {
+		for prefix in ["document", "query"] {
+			let path = self.isolated_root().join(format!("{prefix}-{op}.json"));
+			match path.try_exists() {
+				Ok(false) => continue,
+				// Fail closed if metadata cannot be read so live outputs are never deleted.
+				Err(_) => return false,
+				Ok(true) => {
+					let Ok(record) = read(&path) else {
+						return false;
+					};
+					let acknowledged = record["acknowledged"] == true;
+					let confirmed_cancelled =
+						record["status"] == "cancelled" && record["termination_confirmed"] == true;
+					if !acknowledged && !confirmed_cancelled {
+						return false;
+					}
+				}
+			}
+		}
+		true
+	}
+	/// Reclaim persisted `isolated/outputs/{op}/*.json` entries whose operation
+	/// is already acknowledged, confirmed-cancelled, or released. Queries
+	/// PostgreSQL directly so retries succeed even after local output
+	/// directories were removed or the Runner was replaced (ADR 0278).
+	pub(crate) async fn gc_isolated_outputs(&self) {
+		let Some(pg) = &self.postgres_journal else {
+			return;
+		};
+		if pg.fencing_epoch().is_none() {
+			return;
+		}
+		let keys = match pg.list_keys_with_prefix("isolated/outputs/") {
+			Ok(keys) => keys,
+			Err(err) => {
+				tracing::warn!(%err, "failed to list persisted isolated output keys for GC");
+				return;
+			}
+		};
+		if keys.is_empty() {
+			return;
+		}
+		let _guard = self.isolated_lock.lock().await;
+		for key in keys {
+			let Some((op, file_name)) = Self::isolated_output_entry_op(&key) else {
+				continue;
+			};
+			if !self.isolated_output_reclaimable(op) {
+				continue;
+			}
+			if let Err(err) = pg.delete_relative(&key) {
+				tracing::warn!(%err, %key, "deferred deletion of acknowledged isolated output");
+				if pg.fencing_epoch().is_none() {
+					return;
+				}
+				continue;
+			}
+			let journal_dir = self.isolated_output_journal_dir(op);
+			let _ = fs::remove_file(journal_dir.join(file_name));
+			let _ = fs::remove_dir(&journal_dir);
+		}
+	}
 	fn check_staging_disk(&self, incoming: u64) -> Reply<()> {
 		if incoming == 0 {
 			return Ok(());
@@ -720,6 +791,7 @@ impl Controller {
 				}
 			}
 		}
+		self.gc_isolated_outputs().await;
 		Ok(())
 	}
 	/// Held while the Pod of an operation is created, and while a stop looks for it.

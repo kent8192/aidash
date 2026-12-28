@@ -674,7 +674,8 @@ impl Controller {
 							tokio::join!(
 								self.monitor_tasks(),
 								self.observe_allocations(),
-								self.sample_storage()
+								self.sample_storage(),
+								self.gc_isolated_outputs()
 							);
 						}
 					};

@@ -168,6 +168,10 @@ enum DbCommand {
 		epoch: u64,
 		reply: mpsc::SyncSender<io::Result<bool>>,
 	},
+	ListKeys {
+		prefix: String,
+		reply: mpsc::SyncSender<io::Result<Vec<String>>>,
+	},
 }
 
 pub struct PostgresJournal {
@@ -228,6 +232,74 @@ impl PostgresJournal {
 					| DbCommand::PutAllocation { reply, .. }
 					| DbCommand::DeleteEntry { reply, .. } => {
 						let _ = reply.send(Ok(true));
+					}
+					DbCommand::ListKeys { reply, .. } => {
+						let _ = reply.send(Ok(Vec::new()));
+					}
+				}
+			}
+		});
+		Arc::new(Self {
+			tx,
+			state: Arc::new(Mutex::new(LeaseState::default())),
+		})
+	}
+
+	/// Stateful in-memory mock used by tests that exercise write/delete failure
+	/// followed by hydration and garbage collection on a replacement Runner.
+	#[cfg(test)]
+	pub(crate) fn mock_with_entries_for_test(
+		entries: Arc<Mutex<std::collections::BTreeMap<String, Value>>>,
+		fail_delete: Arc<std::sync::atomic::AtomicBool>,
+	) -> Arc<Self> {
+		let (tx, rx) = mpsc::channel::<DbCommand>();
+		std::thread::spawn(move || {
+			while let Ok(cmd) = rx.recv() {
+				match cmd {
+					DbCommand::AcquireLease { reply } => {
+						let _ = reply.send(Ok(Some((1, Uuid::nil(), Duration::from_secs(30)))));
+					}
+					DbCommand::ReleaseLease { reply, .. } => {
+						let _ = reply.send(Ok(()));
+					}
+					DbCommand::HydrateEntriesPage { after, reply, .. } => {
+						let map = entries.lock().unwrap();
+						let rows = if after.is_some() {
+							Vec::new()
+						} else {
+							map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+						};
+						let _ = reply.send(Ok(HydratePage::Rows(rows)));
+					}
+					DbCommand::HydrateAllocationsPage { reply, .. } => {
+						let _ = reply.send(Ok(HydratePage::Rows(Vec::new())));
+					}
+					DbCommand::PutEntry {
+						key, value, reply, ..
+					} => {
+						entries.lock().unwrap().insert(key, value);
+						let _ = reply.send(Ok(true));
+					}
+					DbCommand::PutAllocation { reply, .. } => {
+						let _ = reply.send(Ok(true));
+					}
+					DbCommand::DeleteEntry { key, reply, .. } => {
+						if fail_delete.load(std::sync::atomic::Ordering::Acquire) {
+							let _ = reply.send(Err(io::Error::other("injected delete failure")));
+						} else {
+							entries.lock().unwrap().remove(&key);
+							let _ = reply.send(Ok(true));
+						}
+					}
+					DbCommand::ListKeys { prefix, reply } => {
+						let keys = entries
+							.lock()
+							.unwrap()
+							.keys()
+							.filter(|k| k.starts_with(&prefix))
+							.cloned()
+							.collect();
+						let _ = reply.send(Ok(keys));
 					}
 				}
 			}
@@ -568,6 +640,25 @@ impl PostgresJournal {
 		}
 		Ok(())
 	}
+
+	/// List persisted `runner.journal_entries` keys starting with `prefix`
+	/// without loading payload bytes. Used by leader GC so retries never depend
+	/// on local directories that were already removed.
+	pub(crate) fn list_keys_with_prefix(&self, prefix: &str) -> io::Result<Vec<String>> {
+		if self.fencing_epoch().is_none() {
+			return Err(io::Error::other("standby runner cannot list journal keys"));
+		}
+		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+		self.tx
+			.send(DbCommand::ListKeys {
+				prefix: prefix.to_owned(),
+				reply: reply_tx,
+			})
+			.map_err(|_| io::Error::other("runner DB worker unavailable"))?;
+		reply_rx
+			.recv()
+			.map_err(|_| io::Error::other("runner DB worker dropped reply"))?
+	}
 }
 
 fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -670,6 +761,9 @@ fn reply_error(command: DbCommand, err: io::Error) {
 		DbCommand::PutEntry { reply, .. }
 		| DbCommand::PutAllocation { reply, .. }
 		| DbCommand::DeleteEntry { reply, .. } => {
+			let _ = reply.send(Err(err));
+		}
+		DbCommand::ListKeys { reply, .. } => {
 			let _ = reply.send(Err(err));
 		}
 	}
@@ -1060,6 +1154,26 @@ async fn handle_command(
 				},
 				Err(err) => {
 					let _ = client.batch_execute("ROLLBACK").await;
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					closed
+				}
+			}
+		}
+		DbCommand::ListKeys { prefix, reply } => {
+			let sql = "SELECT entry_key FROM runner.journal_entries \
+				WHERE left(entry_key, length($1)) = $1 \
+				ORDER BY entry_key ASC";
+			match client.query(sql, &[&prefix]).await {
+				Ok(rows) => {
+					let keys = rows
+						.into_iter()
+						.map(|row| row.get::<_, String>(0))
+						.collect();
+					let _ = reply.send(Ok(keys));
+					false
+				}
+				Err(err) => {
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					closed
