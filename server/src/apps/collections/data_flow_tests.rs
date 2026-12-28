@@ -28,7 +28,8 @@ const TENANT: &str = "acme";
 const TOOL: &str = "acme.reports.router";
 const TOPIC: &str = "topic:reports.follow.*";
 
-/// Registers `id` at `version` with these flows. Every declared effect is there.
+/// Registers `id` at `version` with these flows and approves it in the default
+/// Node. Every declared effect is there.
 pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows: Value) {
 	let mut effects = vec![
 		"records:read".to_owned(),
@@ -68,6 +69,18 @@ pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows:
 	.bind(id)
 	.bind(version)
 	.bind(serde_json::to_value(&tool).unwrap())
+	.execute(env.driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_catalog \
+		 (tenant, node, entry_id, entry_version, enabled, carry_over, scope, revision) \
+		 VALUES ($1, $2, $3, $4, true, false, 'node', 1)",
+	)
+	.bind(TENANT)
+	.bind(NodeName::derived(TENANT).as_str())
+	.bind(id)
+	.bind(version)
 	.execute(env.driver())
 	.await
 	.unwrap();
