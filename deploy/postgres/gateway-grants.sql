@@ -131,5 +131,11 @@ BEGIN
     GRANT USAGE ON SCHEMA runner TO aidash_runner;
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA runner TO aidash_runner;
   END IF;
+  -- Allow memory-recovery maintenance Jobs to run require_migrated() before
+  -- verifying the Object Storage revocation ledger (ADR 0266).
+  IF to_regclass('public.reinhardt_migrations') IS NOT NULL
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aidash_memory_recovery') THEN
+    GRANT SELECT ON TABLE public.reinhardt_migrations TO aidash_memory_recovery;
+  END IF;
 END
 $grants$;

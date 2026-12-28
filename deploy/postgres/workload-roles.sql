@@ -1,14 +1,35 @@
 -- PostgreSQL role provisioning uses DDL outside Reinhardt's schema operations.
 DO $roles$
-DECLARE r text;
+DECLARE
+  r text;
+  is_super boolean;
+  is_login text;
 BEGIN
+  SELECT rolsuper INTO is_super FROM pg_roles WHERE rolname = current_user;
   FOREACH r IN ARRAY ARRAY['aidash_owner', 'aidash_server', 'aidash_worker', 'aidash_egress', 'aidash_preview', 'aidash_runner', 'aidash_memory_recovery', 'aidash_dml'] LOOP
+    is_login := CASE WHEN r = 'aidash_dml' THEN 'NOLOGIN' ELSE 'LOGIN' END;
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r) THEN
       EXECUTE format('CREATE ROLE %I', r);
     END IF;
-    EXECUTE format('ALTER ROLE %I %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD NULL',
-                   r, CASE WHEN r = 'aidash_dml' THEN 'NOLOGIN' ELSE 'LOGIN' END);
+    IF is_super THEN
+      EXECUTE format('ALTER ROLE %I %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT PASSWORD NULL',
+                     r, is_login);
+    ELSE
+      -- Managed PostgreSQL (e.g. Cloud SQL cloudsqlsuperuser) rejects
+      -- NOSUPERUSER/NOREPLICATION/NOBYPASSRLS in ALTER ROLE even when false.
+      IF EXISTS (
+        SELECT FROM pg_roles
+        WHERE rolname = r AND (rolsuper OR rolreplication OR rolbypassrls)
+      ) THEN
+        RAISE EXCEPTION 'managed role bootstrap refused: existing role % holds forbidden privileged attributes', r;
+      END IF;
+      EXECUTE format('ALTER ROLE %I %s NOCREATEDB NOCREATEROLE INHERIT PASSWORD NULL',
+                     r, is_login);
+    END IF;
   END LOOP;
+  IF NOT is_super AND NOT pg_has_role(current_user, 'aidash_owner', 'MEMBER') THEN
+    EXECUTE format('GRANT aidash_owner TO %I', current_user);
+  END IF;
   -- Each migration commits separately. Worker access begins only after the
   -- post-migration inventory has excluded Directory and credential tables.
   ALTER DEFAULT PRIVILEGES FOR ROLE aidash_owner REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM aidash_dml;

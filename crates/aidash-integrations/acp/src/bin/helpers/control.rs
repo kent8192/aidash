@@ -144,8 +144,12 @@ impl ControlClient {
 		Ok(response.json().await?)
 	}
 
-	async fn download_optional(&self, suffix: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-		let response = self
+	async fn download_optional(
+		&self,
+		suffix: &str,
+		max_bytes: u64,
+	) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+		let mut response = self
 			.client
 			.get(self.url(suffix))
 			.bearer_auth(&self.token)
@@ -159,7 +163,48 @@ impl ControlClient {
 		if !response.status().is_success() {
 			return Err(format!("download {suffix} failed with {}", response.status()).into());
 		}
-		Ok(Some(response.bytes().await?.to_vec()))
+		let capacity = response
+			.content_length()
+			.filter(|len| *len <= max_bytes)
+			.and_then(|len| usize::try_from(len).ok())
+			.unwrap_or(0);
+		let mut buf = Vec::with_capacity(capacity);
+		while let Some(chunk) = response.chunk().await? {
+			if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+				return Err(format!("download {suffix} exceeded {max_bytes} bytes").into());
+			}
+			buf.extend_from_slice(&chunk);
+		}
+		Ok(Some(buf))
+	}
+
+	async fn download_input_to_workspace(
+		&self,
+		suffix: &str,
+		work: &Path,
+		input: &Material,
+	) -> Result<(), Box<dyn Error>> {
+		let mut response = self
+			.client
+			.get(self.url(suffix))
+			.bearer_auth(&self.token)
+			.timeout(Duration::from_secs(300))
+			.send()
+			.await?;
+		if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
+		{
+			return Err(format!("missing admitted input {}", input.id).into());
+		}
+		if !response.status().is_success() {
+			return Err(format!("download {suffix} failed with {}", response.status()).into());
+		}
+		let mut writer =
+			files::VerifiedInputWriter::open(work, &input.path, input.size, &input.digest)?;
+		while let Some(chunk) = response.chunk().await? {
+			writer.write_chunk(&chunk)?;
+		}
+		writer.finish()?;
+		Ok(())
 	}
 
 	async fn upload_bytes(
@@ -419,22 +464,24 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 
 	let manifest = control.fetch_manifest().await?;
 	if manifest.has_profile
-		&& let Some(bytes) = control.download_optional("/profile").await?
+		&& let Some(bytes) = control
+			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES)
+			.await?
 	{
 		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
 	}
 	if manifest.has_session
-		&& let Some(bytes) = control.download_optional("/session").await?
+		&& let Some(bytes) = control
+			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES)
+			.await?
 	{
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
 		restore_home_sessions(manifest.job.harness, &session, &profile)?;
 	}
 	for input in &manifest.files {
-		let bytes = control
-			.download_optional(&format!("/inputs/{}", input.id))
-			.await?
-			.ok_or_else(|| format!("missing admitted input {}", input.id))?;
-		files::write_verified(&work, &input.path, input.size, &input.digest, &bytes)?;
+		control
+			.download_input_to_workspace(&format!("/inputs/{}", input.id), &work, input)
+			.await?;
 	}
 
 	let is_auth = matches!(manifest.job.request, JobRequest::Authenticate);
