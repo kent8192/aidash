@@ -14431,12 +14431,19 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 	})
 	.await
 	.unwrap();
+	let reports = snapshot
+		.messages
+		.iter()
+		.filter_map(|message| message.completion.as_ref())
+		.flat_map(|completion| &completion.report)
+		.collect::<Vec<_>>();
 	assert!(
-		snapshot
-			.messages
-			.iter()
-			.any(|message| message.completion.is_some()
-				&& message.content.contains("Remote subtask"))
+		matches!(
+			reports.as_slice(),
+			[aidash_domain::agent_result::CompletionNotice::Abandoned { titles, .. }]
+				if titles.iter().any(|title| title.contains("Remote subtask"))
+		),
+		"{reports:?}"
 	);
 	p.close().await;
 }

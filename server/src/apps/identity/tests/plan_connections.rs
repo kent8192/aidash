@@ -1990,7 +1990,7 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 /// The Binding snapshot of an Agent whose model is served by Plan Connections.
 async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingSnapshot {
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-agent","version":"1.0.0","kind":"agent","name":{"en":"Plan agent"},"description":{"en":"Plan agent"},"config":{"bindings":[],"model":{"id":"plan-model","version":"1.0.0"},"instructions":"Test admission"}})).unwrap();
+	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-agent","version":"1.0.0","kind":"agent","name":{"en":"Plan agent"},"description":{"en":"Plan agent"},"config":{"bindings":[],"model":{"id":"plan-model","version":"1.0.0"},"instructions":"Test admission","exposure":{"version":"deferred@1"}}})).unwrap();
 	crate::common::register_entry(
 		&f.registry,
 		&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),

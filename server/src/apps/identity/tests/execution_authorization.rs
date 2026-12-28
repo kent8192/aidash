@@ -5825,12 +5825,13 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let deployment = f.config.deployment.to_string();
 	// delegator → agent tool `delegation` → delegate → delegated-model.
-	let definitions = [
+	let mut definitions = [
 		json!({"id":"delegated-model","version":"1.0.0","kind":"model","name":{"en":"Delegated model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
 		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
 		json!({"id":"delegation","version":"1.0.0","kind":"tool","name":{"en":"Delegation"},"description":{"en":"fixture"},"config":{"registry_deployment":deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate_peer","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":deployment,"agent":{"id":"delegate","version":"1.0.0"}}}}),
 		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","exposure":"eager","narrow":{}}],"remove_default":["file_search","file_read"]}}),
 	];
+	common::expose_every_tool(&deployment, &mut definitions[3]["config"]);
 	for definition in definitions {
 		let (status, body) = app.post_as(&alice, "/api/registry", definition).await;
 		assert_eq!(status, 200, "{body}");

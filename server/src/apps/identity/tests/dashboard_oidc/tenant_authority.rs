@@ -2757,10 +2757,13 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 			.unwrap()
 			.last()
 			.map_or(0, |input| input.seq);
-	let stage = async |tool_calls: Vec<Value>,
+	// `epoch` numbers the model response the calls stand for. It is part of the
+	// idempotency key of each call.
+	let stage = async |epoch: i64,
+	                   tool_calls: Vec<Value>,
 	                   exposure: &aidash_domain::exposure::ExposureState| {
 		let pending = common::tool_pending(
-			json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
+			json!({"response":{"tool_calls":tool_calls},"response_epoch":epoch,"included_input_seq":notice}),
 		);
 		let exposure = serde_json::to_value(exposure).unwrap();
 		let mut tx = f
@@ -2797,6 +2800,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	// These two Bindings are deferred: a call needs a Load from an earlier
 	// response, which the next inference would apply.
 	stage(
+		100,
 		vec![
 			json!({"id":"load-catalog","name":"capability_load","arguments":{"alias":"aidash_api_catalog"}}),
 			json!({"id":"load-instructions","name":"capability_load","arguments":{"alias":"tenant_instructions_set"}}),
@@ -2812,7 +2816,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		.clone();
 	exposure.activate();
 	assert_eq!(exposure.loaded.len(), 2, "{exposure:?}");
-	stage(tool_calls, &exposure).await;
+	stage(101, tool_calls, &exposure).await;
 	for (name, _, field, expected) in calls {
 		let current = advance_call(run.id, name).await;
 		let result = current
