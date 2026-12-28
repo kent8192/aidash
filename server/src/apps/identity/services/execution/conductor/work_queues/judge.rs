@@ -3099,7 +3099,8 @@ async fn build_judge_candidate(
 
 /// Migration Row 4 (ADR 0274): reclassify legacy proof-only `JudgmentHold` items
 /// (pre-cutover holds with no typed `HoldCause` and no durable unknown-outcome hold)
-/// back to `ReadyToJudge` without spending a correction round.
+/// back to `ReadyToJudge` without spending a correction round. Such an item takes
+/// a slot again, so it stays held until its queue has a free one.
 async fn release_legacy_proof_holds(
 	access: &mut Access,
 	f: &Federation,
@@ -3136,6 +3137,16 @@ async fn release_legacy_proof_holds(
 		.collect();
 	let mut released = false;
 	for (queue_name, item_id, item_task_id, attempt, generation) in candidates {
+		// The Journal refuses this release, and a refusal would end the pass that
+		// settles the items holding the slots.
+		if state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.is_none_or(|queue| queue.state.stopped || queue.state.window_full())
+		{
+			continue;
+		}
 		let Some(candidate) = build_judge_candidate(
 			&mut **access.tx,
 			state,

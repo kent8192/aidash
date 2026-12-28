@@ -2585,6 +2585,85 @@ async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseF
 	);
 }
 
+/// A hold from before the evidence cutover is judged again once its queue has a
+/// free slot. Until then the pass goes on: it judges the item that has the slot.
+#[rstest::rstest]
+#[case::every_slot_taken(Some(1), "p2", ItemPhase::JudgmentHold)]
+#[case::a_slot_is_free(None, "p1", ItemPhase::ReadyToJudge)]
+#[tokio::test]
+async fn a_hold_from_before_the_cutover_waits_for_a_slot(
+	#[future] database: DatabaseFixture,
+	#[case] limit: Option<u32>,
+	#[case] judged: &str,
+	#[case] first_phase: ItemPhase,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		mut access,
+		mut saved,
+		..
+	} = two_items_ready_for_judgment(&database).await;
+	saved
+		.change_in(
+			&fed.store,
+			&mut **access.tx,
+			JournalChange::JudgmentHold {
+				queue: "pages".into(),
+				item: "p1".into(),
+				task: first,
+				held: true,
+				cause: None,
+			},
+			"park-p1".into(),
+		)
+		.await
+		.unwrap();
+	saved
+		.change(
+			&mut **access.tx,
+			JournalChange::LimitChanged {
+				queue: "pages".into(),
+				limit,
+			},
+			"cap".into(),
+		)
+		.await
+		.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+
+	let mut pass = SettlementPass::default();
+	let next = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&fed,
+			&scope,
+			card,
+			creator,
+			true,
+			&mut pass,
+			Utc::now(),
+		)
+		.await
+	})
+	.await
+	.unwrap()
+	.expect("one of the two items can be judged");
+	assert_eq!(next.item_id, judged);
+	assert_eq!(
+		first_execution(&fed.store, &scope, card).await.phase,
+		first_phase
+	);
+}
+
 /// A provider that cannot be built was never called, and its recorded model
 /// call ends with the judgment instead of expiring as a lost one.
 #[rstest::rstest]
