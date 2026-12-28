@@ -5,7 +5,7 @@
 //! Each refusal leaves the Home's Task unchanged.
 use super::*;
 
-async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
+pub(super) async fn command(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
 	command_as(p, p.grant, p.admission, operation, data).await
 }
 
