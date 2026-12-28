@@ -11758,7 +11758,10 @@ mod scoped_peer_composition {
 		embedding_provider: BoxFuture<'static, EmbeddingProvider>,
 	) -> BoxFuture<'static, ScopedInfrastructure> {
 		async move {
-			let (model, source, receiver) = tokio::join!(scoped_model, source, receiver);
+			let model = scoped_model.await;
+			// Each start opens a root, and a task may hold only one at a time.
+			let source = source.await;
+			let receiver = receiver.await;
 			ScopedInfrastructure {
 				model_state: model.state,
 				model_server: model.server,
