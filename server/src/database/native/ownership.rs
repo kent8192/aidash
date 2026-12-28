@@ -81,18 +81,6 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 	USE.scope(Use::Cell, work).await
 }
 
-/// Open short transactions on the pool of another Cell than the one the caller
-/// has open, and end them before it goes on (ADR 0234).
-pub(crate) async fn opening_in_other_cell<T>(work: impl AsyncFnOnce(Opening) -> T) -> T {
-	in_other_cell(work(Opening::lent())).await
-}
-
-/// Open short transactions under a lease the caller holds, and end them before
-/// it goes on (ADR 0234).
-pub(crate) async fn opening_under_lease<T>(work: impl AsyncFnOnce(Opening) -> T) -> T {
-	USE.scope(Use::Lease, work(Opening::lent())).await
-}
-
 impl Pool {
 	#[track_caller]
 	pub(crate) fn begin_audit<'a>(

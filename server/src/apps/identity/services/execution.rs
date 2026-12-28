@@ -462,11 +462,14 @@ async fn open_under_grant(
 	card: Option<(Uuid, Option<tokio::time::Instant>)>,
 ) -> Result<Access> {
 	let identity = grant.identity();
-	let mut access = if audit == RunAudit::Proof {
-		Access::open_proof(opening, store, &identity).await?
-	} else {
-		Access::open(opening, store, &identity).await?
-	};
+	let mut access = Access::open_checked(
+		opening,
+		store,
+		&identity,
+		Some((run.id, card.map(|(root, _)| root))),
+		audit == RunAudit::Proof,
+	)
+	.await?;
 	access.conductor_requests = store.conductor_requests.clone();
 	if audit == RunAudit::AtEnd {
 		access.defer_audit();
@@ -5709,7 +5712,7 @@ impl WorkerAuthority {
 							)
 							.await?;
 							let creator = child.created_by.clone();
-							crate::apps::workspaces::repositories::goals::change(
+							crate::apps::identity::services::goal_edits::change(
 								&mut **scope.access.tx,
 								&child,
 								&creator,

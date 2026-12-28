@@ -94,6 +94,65 @@ impl Fixture {
 
 #[rstest]
 #[tokio::test]
+async fn reopened_worker_includes_another_subject_only_after_grant_binding(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::authorization::identity::OriginChecks;
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_insert_for_mode};
+	use reinhardt::query::{Alias, IntoValue};
+	let f = fixture(database.await, 0).await;
+	let grant = f
+		.memory_remote_grant(&aidash_domain::nodes::NodeName::derived("acme"))
+		.await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let before = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(!before.iter().any(|s| s == "reader"));
+	execute_insert_for_mode(
+		tx.as_mut(),
+		LockResource::AuthorizationRemoteExecution,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"grant_id",
+						"tenant",
+						"admission_id",
+						"task_id",
+						"task_revision",
+						"initial_task",
+						"human_requests",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(grant),
+					"acme".into(),
+					Uuid::new_v4().into(),
+					f.task.into(),
+					1_i64.into(),
+					IntoValue::into_value(json!({})),
+					IntoValue::into_value(json!([])),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let after = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(after.iter().any(|s| s == "reader"));
+	assert!(after.iter().any(|s| s == "worker"));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_filters_and_reauthorizes_every_page(#[future] database: DatabaseFixture) {
 	let f = fixture(database.await, 0).await;
 	f.document(1, "ops/a", "intro\n東京ＡＢＣ").await;

@@ -3377,6 +3377,13 @@ impl Store {
 		let ending = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
 				let review_id = prepared.as_ref().and_then(|candidate| candidate.review);
+				let checks = match review_id {
+					Some(_) => {
+						crate::apps::drives::jobs::review::preflight(outside, &store, &owned, run)
+							.await?
+					}
+					None => None,
+				};
 				let result =
 					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
 						outside,
@@ -3386,6 +3393,7 @@ impl Store {
 							nonempty(&key, "idempotency key")?;
 							let mut completion = original.clone();
 							if let Some(review) = review_id {
+								tx.origins = checks.clone();
 								let published =
 									Box::pin(crate::apps::drives::jobs::review::publish(
 										tx, &store, run, review,
