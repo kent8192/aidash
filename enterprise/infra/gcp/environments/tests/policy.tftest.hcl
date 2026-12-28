@@ -54,7 +54,7 @@ run "empty_runs_no_node_or_dns" {
       one(google_sql_database_instance.aidash.settings[0].database_flags).name == "cloudsql.iam_authentication" &&
       one(google_sql_database_instance.aidash.settings[0].database_flags).value == "on"
     )
-    error_message = "Nonproduction must share one always-on Private IP Cloud SQL PostgreSQL 17 instance with IAM authentication (ADR 0267)."
+    error_message = "Nonproduction must share one always-on Private IP Cloud SQL PostgreSQL 17 instance with IAM authentication (ADR 0277)."
   }
   assert {
     condition = (
@@ -153,7 +153,7 @@ run "identities_are_separated" {
       endswith(output.environments["test"].storage.capabilities_bucket, "-capabilities") &&
       endswith(output.environments["test"].storage.memory_recovery_bucket, "-memory-ledger")
     )
-    error_message = "Nonproduction uses stateless workloads with zero Stateful HA, per-Environment Cloud SQL DBs, and GCS storage buckets (ADR 0266, ADR 0267)."
+    error_message = "Nonproduction uses stateless workloads with zero Stateful HA, per-Environment Cloud SQL DBs, and GCS storage buckets (ADR 0276, ADR 0277)."
   }
   assert {
     condition     = !contains(google_container_cluster.aidash.node_locations, google_container_cluster.aidash.location)

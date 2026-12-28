@@ -23,7 +23,7 @@ tolerations:
 metadataServerEgress:
   enabled: true
 deploymentId: aidash://default
-# Stateless NATS Memory JetStream (ADR 0266). Production runs replicas: 3 (Raft
+# Stateless NATS Memory JetStream (ADR 0276). Production runs replicas: 3 (Raft
 # cluster without persistent disks); nonproduction runs replicas: 1.
 nats:
   # Must end in @sha256:<digest> (OCI index of nats:2.12.4).
@@ -32,7 +32,7 @@ nats:
   resources:
     requests: { cpu: 100m, memory: 64Mi }
     limits: { cpu: "1", memory: 512Mi }
-# Stateless Caddy edge Deployment terminating TLS from a read-only kubernetes.io/tls Secret (ADR 0266).
+# Stateless Caddy edge Deployment terminating TLS from a read-only kubernetes.io/tls Secret (ADR 0276).
 edge:
   hostname: ""
   backend: aidash-backend

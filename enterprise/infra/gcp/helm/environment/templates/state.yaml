@@ -26,8 +26,8 @@ spec:
     - { name: client, port: 4222, targetPort: client }
     - { name: cluster, port: 6222, targetPort: cluster }
 ---
-# Stateless NATS Memory JetStream Deployment (ADR 0266): zero persistent volume claims.
-# PostgreSQL runs in Cloud SQL over Private IP (ADR 0267), so no in-cluster database renders here.
+# Stateless NATS Memory JetStream Deployment (ADR 0276): zero persistent volume claims.
+# PostgreSQL runs in Cloud SQL over Private IP (ADR 0277), so no in-cluster database renders here.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

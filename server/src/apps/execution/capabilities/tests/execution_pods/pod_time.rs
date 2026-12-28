@@ -49,7 +49,7 @@ enum Receipt {
 #[case::a_valid_receipt_is_acknowledged(Receipt::Valid)]
 #[case::a_tampered_receipt_is_not(Receipt::Tampered)]
 #[case::a_receipt_from_another_journal_is_not(Receipt::OtherJournal)]
-#[case::a_replaced_runner_instance_is_accepted_under_adr_0268(Receipt::RestartedRunner)]
+#[case::a_replaced_runner_instance_is_accepted_under_adr_0278(Receipt::RestartedRunner)]
 #[tokio::test]
 async fn a_pod_time_receipt_is_acknowledged_only_when_it_checks_out(
 	#[case] kind: Receipt,

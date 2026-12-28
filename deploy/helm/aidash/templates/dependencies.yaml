@@ -84,7 +84,7 @@ spec:
     - { name: client, port: 4222 }
     - { name: cluster, port: 6222 }
 ---
-# Stateless Memory JetStream Deployment (ADR 0266): zero persistent volume claims.
+# Stateless Memory JetStream Deployment (ADR 0276): zero persistent volume claims.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

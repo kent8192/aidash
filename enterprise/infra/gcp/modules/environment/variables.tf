@@ -28,7 +28,7 @@ variable "cluster" {
   })
 }
 variable "cloudsql" {
-  description = "Cloud SQL for PostgreSQL 17 instance hosting this environment's logical database and IAM users (ADR 0267)."
+  description = "Cloud SQL for PostgreSQL 17 instance hosting this environment's logical database and IAM users (ADR 0277)."
   type = object({
     instance_name   = string
     connection_name = string

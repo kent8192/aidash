@@ -864,7 +864,7 @@ class DatabaseRoleTests(unittest.TestCase):
 
 
 class EdgeGateTests(unittest.TestCase):
-    """Stateless Caddy edge gates and opens traffic via Deployment scaling (ADR 0266)."""
+    """Stateless Caddy edge gates and opens traffic via Deployment scaling (ADR 0276)."""
 
     def setUp(self):
         self.calls = []

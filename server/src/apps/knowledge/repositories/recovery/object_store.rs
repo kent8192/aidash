@@ -1,4 +1,4 @@
-//! Stateless multi-Pod Built-in Memory revocation ledger backed by Object Storage (ADR 0266).
+//! Stateless multi-Pod Built-in Memory revocation ledger backed by Object Storage (ADR 0276).
 //!
 //! `homes/{sha256(home)}/epoch.cbor` is written once (`ifGenerationMatch=0` / `If-None-Match: *`)
 //! and never overwritten. `homes/{sha256(home)}/ledger.cbor` is updated via conditional

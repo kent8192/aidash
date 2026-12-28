@@ -1,4 +1,4 @@
-//! Trusted ACP Pod lifecycle tests under ADR 0269:
+//! Trusted ACP Pod lifecycle tests under ADR 0279:
 //! - four bounded Pod-local `emptyDir` volumes (`/profile`, `/session`, `/work`, `/tmp`), zero PVCs
 //! - gVisor `runsc`, `automountServiceAccountToken: false`, restricted `NetworkPolicy`
 //! - direct `aidash-acp control` entrypoint with zero `kubectl exec` driving
@@ -119,7 +119,7 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	);
 	drop(commands);
 
-	// Verify the created ACP Pod spec matches ADR 0269 Decisions 1, 2, 3.
+	// Verify the created ACP Pod spec matches ADR 0279 Decisions 1, 2, 3.
 	let created = cluster.created.lock().unwrap().clone();
 	let pod = named(&created, &format!("acp-job-{id}"));
 	let spec = &pod["spec"];

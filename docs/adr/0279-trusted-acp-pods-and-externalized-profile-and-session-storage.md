@@ -2,7 +2,7 @@
 status: proposed
 ---
 
-# 0269. Trusted ACP Pods and externalized profile and session storage
+# 0279. Trusted ACP Pods and externalized profile and session storage
 
 Decided on 2026-12-26. Amends [ADR 0187](0187-aidash-agents-call-external-harnesses-over-acp.md), [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), [ADR 0236](0236-isolate-runner-cargo-workspace-and-retain-python-execution-boundary.md), and [ADR 0252](0252-external-agent-seats-run-directly-over-acp-with-profile-scoped-holds.md).
 
@@ -18,7 +18,7 @@ Because Aidash builds and pins `aidash-acp` and the bundled vendor ACP adapters 
    - Every ACP Pod continues running under the pinned **gVisor (`runsc`)** `RuntimeClass` with `automountServiceAccountToken: false` and restricted `NetworkPolicy` so prompt injection or untrusted repository scripts inside the external harness cannot escape the container or reach cluster internals, other Tenants' data, or PostgreSQL.
    - Instead of Deployment-wide database or bucket credentials, each ACP Pod receives a short-lived, single-Operation bearer token (via Projected Volume or Pod specification) and short-lived pre-signed URLs (or Operation-scoped staging endpoints) restricted to that Run's authorized inputs, session archive, profile bundle, and output prefix.
 2. **Replace `kubectl exec` control streaming with direct internal API communication.**
-   - The Runner's role for External Agent jobs narrows to creating, watching, force-stopping, and recording billing finalizer receipts for ACP Pods ([ADR 0268](0268-ephemeral-task-layer-volumes-and-externalized-runner-journal.md)). The Runner no longer drives ACP turns or sign-in loopback relays over `kubectl exec`.
+   - The Runner's role for External Agent jobs narrows to creating, watching, force-stopping, and recording billing finalizer receipts for ACP Pods ([ADR 0278](0278-ephemeral-task-layer-volumes-and-externalized-runner-journal.md)). The Runner no longer drives ACP turns or sign-in loopback relays over `kubectl exec`.
    - At startup, `aidash-acp` connects directly over HTTPS or mTLS to Aidash's internal ACP control endpoint (allowed by `NetworkPolicy` alongside the approved vendor CONNECT proxy and Egress Gateway) using its single-Operation token. Through this typed HTTP streaming channel, `aidash-acp` fetches the admitted job manifest, streams captured ACP history events durably to the server, awaits bidirectional `session/request_permission` approvals and sign-in loopback callbacks, and commits final turn outcomes and output digests. Local development uses the exact same HTTP contract.
 3. **Eliminate `ReadWriteOncePod` PVCs and separate credentials, ACP sessions, and workspaces onto `emptyDir` plus external stores.**
    - ACP Pods mount no `PersistentVolumeClaim`, CSI `VolumeSnapshot` clone, or snapshotter-copied volume. Every ACP Pod mounts four bounded Pod-local `emptyDir` directories: `/profile`, `/session`, `/work`, and `/tmp`.

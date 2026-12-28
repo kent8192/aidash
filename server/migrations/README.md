@@ -1,6 +1,6 @@
 # Aidash native migration history
 
-For ADR 0268, `execution/0345_runner_journal_schema` (after
+For ADR 0278, `execution/0345_runner_journal_schema` (after
 `execution/0344_explicit_run_control_provenance`) creates the dedicated `runner`
 schema, revokes public schema access, and creates `runner.leader_leases`,
 `runner.journal_entries`, and `runner.allocation_receipts` with partial indexes

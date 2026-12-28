@@ -1,5 +1,5 @@
 //! Real PostgreSQL contract: Active-Standby Runner failover updates the
-//! recorded Deployment runner instance without blocking receipt delivery (ADR 0268).
+//! recorded Deployment runner instance without blocking receipt delivery (ADR 0278).
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 

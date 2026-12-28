@@ -984,7 +984,7 @@ pub(crate) async fn reconcile(
 				let mut body =
 					crate::ports::capabilities::runner::external_job(id, &expected.input);
 				// Carry the actual Tenant identity into Runner allocation billing receipts
-				// instead of reusing the hashed profile key (ADR 0268/0269).
+				// instead of reusing the hashed profile key (ADR 0278/0279).
 				body["tenant"] = json!(snapshot.tenant);
 				// Only the Runner that was asked first may run the job (#2197).
 				body["instance"] = json!(expected.runner_instance);

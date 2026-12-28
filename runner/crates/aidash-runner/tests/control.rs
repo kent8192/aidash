@@ -2691,7 +2691,7 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 	}
 
 	// The end of the Pod is an event that names its UID and generations, and
-	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0268).
+	// Kubernetes garbage-collects its Pod-owned ephemeral claim (ADR 0278).
 	cluster.evict(pod_name);
 	let third = restarted
 		.call(&since(&second["boot"], &second["next"]), None)

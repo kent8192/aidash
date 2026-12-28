@@ -112,7 +112,7 @@ fn layer_report(layer: Uuid, generation: std::num::NonZeroU64, kind: Observation
 }
 
 /// End the Layer's Task and drive the Layer to `Released` through its final
-/// copy, as the Runner's reports would under ADR 0268.
+/// copy, as the Runner's reports would under ADR 0278.
 async fn release_layer(rig: &Rig, layer: Uuid, placed: &TaskPlacement) {
 	let now = lifecycle::clock(Utc::now());
 	let ended = rig

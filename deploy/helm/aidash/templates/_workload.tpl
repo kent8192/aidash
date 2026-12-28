@@ -80,7 +80,7 @@ spooling is off. Takes the role name and its values. */ -}}
 {{- $workerReplicas := include "aidash.workerMaxReplicas" . | int -}}
 {{- $replicas := add .Values.server.replicas $workerReplicas -}}
 {{- /* Every standing server and worker Deployment rolls with maxSurge: 1
-      (ADR 0266) while old Pods still hold their connections. */ -}}
+      (ADR 0276) while old Pods still hold their connections. */ -}}
 {{- range $count := list .Values.server.replicas $workerReplicas -}}
   {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
 {{- end -}}

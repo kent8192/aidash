@@ -206,9 +206,9 @@ pub struct Cluster {
 	pub acp_hangs: Arc<AtomicBool>,
 	/// What the ACP image lists in `/work`.
 	pub acp_files: Arc<Mutex<Option<Value>>>,
-	/// Hold `acp-job-*` Pods in `Running` until `finish_acp` ends them (ADR 0269).
+	/// Hold `acp-job-*` Pods in `Running` until `finish_acp` ends them (ADR 0279).
 	pub hold_acp: Arc<AtomicBool>,
-	/// Optional non-zero exit code for `acp-job-*` Pods (ADR 0269).
+	/// Optional non-zero exit code for `acp-job-*` Pods (ADR 0279).
 	pub acp_exit_code: Arc<Mutex<Option<i32>>>,
 	/// Every applied NetworkPolicy, in order.
 	pub policies: Arc<Mutex<Vec<Value>>>,
@@ -670,7 +670,7 @@ impl KubeTransport for Cluster {
 			pass(&self.pod_created).await;
 		}
 		// Synthesize Kubernetes CSI Generic Ephemeral Volume PVCs (`<pod-name>-<vol>`)
-		// with OwnerReference pointing to the Pod (ADR 0268).
+		// with OwnerReference pointing to the Pod (ADR 0278).
 		let pod_name = p.name_any();
 		let pod_uid = p.metadata.uid.clone().unwrap_or_default();
 		for volume in p.spec.iter().flat_map(|spec| spec.volumes.iter().flatten()) {

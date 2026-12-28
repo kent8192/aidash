@@ -72,7 +72,7 @@ pub struct RunnerProfile {
 	pub external_agent_jobs: bool,
 	/// Cluster-internal base URL of Aidash's direct ACP control API
 	/// (`http://aidash-server:8000` or mTLS origin) injected into trusted ACP
-	/// Pods when direct control is active (ADR 0269).
+	/// Pods when direct control is active (ADR 0279).
 	#[serde(default)]
 	pub acp_control_url: Option<String>,
 	#[serde(default)]

@@ -3,7 +3,7 @@
 This chart is the GCP companion to `deploy/helm/aidash`. The lifecycle
 controller installs it as release `env` in each Environment's `aidash-<id>`
 namespace from the trusted checkout. It renders two stateless Deployments with
-zero persistent volume claims (ADR 0266):
+zero persistent volume claims (ADR 0276):
 
 - **NATS Memory JetStream** (`<release>-environment-nats`): runs with
   `StorageType::Memory` and `DiscardPolicy::New`. Nonproduction runs 1 replica
@@ -16,10 +16,10 @@ zero persistent volume claims (ADR 0266):
   `Content-Security-Policy: frame-ancestors 'none'`, and
   `X-Frame-Options: DENY`.
 
-PostgreSQL runs on Cloud SQL for PostgreSQL 17 over Private IP (ADR 0267), so
+PostgreSQL runs on Cloud SQL for PostgreSQL 17 over Private IP (ADR 0277), so
 this chart renders no database workload. Automatic 60-minute idle shutdown, the
 `activity` CronJob, `aidash-infra-observer`, and the `edge` `admission` sidecar
-are retired (ADR 0266).
+are retired (ADR 0276).
 
 `metadataServerEgress.enabled` (default `true`) renders
 `<release>-environment-metadata-egress`, which denies egress to the GKE

@@ -127,7 +127,7 @@ fn scan(
 }
 
 /// Scan a workspace directory rooted at `root` without following symlinks and
-/// return its validated file manifest (ADR 0269).
+/// return its validated file manifest (ADR 0279).
 pub fn scan_dir(root: &std::path::Path) -> io::Result<Manifest> {
 	let dir = fs::open(root, DIRECTORY, Mode::empty())?;
 	let mut files = Vec::new();

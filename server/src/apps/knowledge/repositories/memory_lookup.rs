@@ -126,7 +126,7 @@ pub(crate) fn escape_ilike_contains(term: &str) -> String {
 }
 
 /// A glossary key is a single query-safe digest token; synonym expansion runs
-/// in Rust into bounded `pg_trgm`-backed `ILIKE` predicates (ADR 0267).
+/// in Rust into bounded `pg_trgm`-backed `ILIKE` predicates (ADR 0277).
 pub(crate) async fn glossary(tx: &mut Tx, tenant: &str, term: &str) -> Result<Vec<String>> {
 	let key = aidash_domain::registry::rules::digest(&json!([tenant, term]))[7..].to_owned();
 	let row = lock_order::late::query_optional(

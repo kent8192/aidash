@@ -1,4 +1,4 @@
--- ADR 0268: Dedicated `runner` schema for externalized Runner journals,
+-- ADR 0278: Dedicated `runner` schema for externalized Runner journals,
 -- billing allocation receipts, and Active-Standby leader leases.
 CREATE SCHEMA IF NOT EXISTS runner;
 REVOKE ALL ON SCHEMA runner FROM PUBLIC;

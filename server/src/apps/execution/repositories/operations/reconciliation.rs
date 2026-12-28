@@ -469,10 +469,16 @@ impl OperationReconciliationRepository for Repository<'_> {
 			let spool_io = |err: std::io::Error| {
 				aidash_application::Error::Internal(format!("ACP input spool I/O failed: {err}"))
 			};
-			let temp = match &spool_dir {
-				Some(dir) => tempfile::tempfile_in(dir).map_err(spool_io)?,
-				None => tempfile::tempfile().map_err(spool_io)?,
-			};
+			let spool_dir = spool_dir.clone();
+			let temp = tokio::task::spawn_blocking(move || match spool_dir {
+				Some(dir) => tempfile::tempfile_in(dir),
+				None => tempfile::tempfile(),
+			})
+			.await
+			.map_err(|err| {
+				aidash_application::Error::Internal(format!("ACP input spool task failed: {err}"))
+			})?
+			.map_err(spool_io)?;
 			let mut temp_file = tokio::fs::File::from_std(temp);
 			let mut hasher = sha2::Sha256::new();
 			let mut offset = 0u64;

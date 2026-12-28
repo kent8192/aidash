@@ -79,7 +79,7 @@ run "isolated_regional_production" {
       !google_sql_database_instance.aidash.settings[0].ip_configuration[0].ipv4_enabled &&
       output.environments.production.cloudsql.database_name == "aidash_production"
     )
-    error_message = "Production uses Regional HA Cloud SQL PostgreSQL 17 over Private IP and stateless multi-zone GKE nodes without Stateful HA (ADR 0266, ADR 0267)."
+    error_message = "Production uses Regional HA Cloud SQL PostgreSQL 17 over Private IP and stateless multi-zone GKE nodes without Stateful HA (ADR 0276, ADR 0277)."
   }
 }
 run "production_broker_uses_production_identity" {

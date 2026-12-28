@@ -251,7 +251,7 @@ enabled = false
 # ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 # token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-# Database authentication mode (ADR 0267):
+# Database authentication mode (ADR 0277):
 # - "workload_certificate" (default): mTLS client certificates signed by issuer_file
 # - "cloud_sql_iam": passwordless Cloud SQL IAM database authentication
 # - "local": standard local PostgreSQL 17 socket or password connections

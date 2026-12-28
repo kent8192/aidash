@@ -428,7 +428,7 @@ impl Rig {
 	}
 }
 
-/// Drive a stow into `Saving`: under ADR 0268, `Event::Wait` holds the live
+/// Drive a stow into `Saving`: under ADR 0278, `Event::Wait` holds the live
 /// Pod in `Draining` and queues the pre-stop final checkpoint in the durable
 /// outbox before stopping the Pod.
 async fn pending_checkpoint(

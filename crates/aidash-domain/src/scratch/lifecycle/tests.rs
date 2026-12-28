@@ -125,7 +125,7 @@ fn an_ended_task_saves_before_its_pod_stops_then_returns_its_reservation() {
 	assert_eq!(script.slot.layer.state, LayerState::Saving);
 	assert!(script.commands.is_empty(), "the Pod keeps running until 5");
 
-	// Pre-stop checkpoint guard (ADR 0268): at stop_at, the Pod enters Draining
+	// Pre-stop checkpoint guard (ADR 0278): at stop_at, the Pod enters Draining
 	// and captures Final while still alive; StopPod is NOT sent yet.
 	script.run(Event::Tick, 5);
 	assert_eq!(script.slot.pod.as_ref().unwrap().state, PodState::Draining);

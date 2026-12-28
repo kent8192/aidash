@@ -917,7 +917,7 @@ async fn run_layer_with_outside(
 			};
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner.quiesce_layer(outside, &placement).await {
-				// Under ADR 0268, quiescing freezes command admission on the idle
+				// Under ADR 0278, quiescing freezes command admission on the idle
 				// live Pod without deleting its ephemeral volume. Transitioning
 				// to Wait drives the pre-stop checkpoint guard (Final snapshot
 				// from the live Pod -> StopPod -> DeleteVolume -> Stowed) so the

@@ -100,7 +100,7 @@ output "server_service_account" { value = google_service_account.workload["serve
 output "worker_service_account" { value = google_service_account.workload["worker"].email }
 
 // The migration Job uses a dedicated IAM principal so the server login stays
-// unprivileged and satisfies require_unprivileged() (ADR 0267).
+// unprivileged and satisfies require_unprivileged() (ADR 0277).
 resource "google_service_account" "migration" {
   account_id   = "ad${substr(sha256(local.name), 0, 20)}-mig"
   display_name = "Aidash ${var.environment_id} migration"

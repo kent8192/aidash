@@ -455,7 +455,7 @@ pub(crate) async fn capture(
 	}
 }
 
-/// Append newly streamed ACP records from a live trusted ACP Pod (ADR 0269).
+/// Append newly streamed ACP records from a live trusted ACP Pod (ADR 0279).
 /// Merges monotonically by `sequence` so repeated retries and cross-replica
 /// deliveries are idempotent and crash-durable.
 pub(crate) async fn append_streamed(

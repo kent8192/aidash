@@ -1,5 +1,5 @@
 //! What a Task Layer holds: the bytes it uses, and the Thread files the server
-//! has deleted from its Pod-owned ephemeral volume (ADR 0268).
+//! has deleted from its Pod-owned ephemeral volume (ADR 0278).
 use super::{
 	task_layers::{Rig, at},
 	task_pods::{accepted, refused, send, successor},
@@ -150,7 +150,7 @@ async fn a_patch_claimed_before_a_thread_wipe_never_reaches_the_guest() {
 	assert_eq!(refreshed["clears"], 1);
 	accepted(&fresh, &patch(&refreshed)).await;
 
-	// A replacement Pod gets a fresh Pod-owned ephemeral volume (ADR 0268).
+	// A replacement Pod gets a fresh Pod-owned ephemeral volume (ADR 0278).
 	accepted(&fresh, &request("pod_stop")).await;
 	let replaced = accepted(&fresh, &successor(&rig.cluster, claim)).await;
 	assert_ne!(replaced["claim_uid"], first["claim_uid"]);
@@ -231,7 +231,7 @@ async fn an_absent_volume_is_reported_absent() {
 	assert_eq!(cleared(&rig.cluster), 0);
 }
 
-/// Under ADR 0268, storage usage is measured from the live Execution Pod.
+/// Under ADR 0278, storage usage is measured from the live Execution Pod.
 /// Once the Pod stops, its Pod-owned ephemeral volume is gone and usage is 0
 /// with no offline reader Pods created.
 #[tokio::test]

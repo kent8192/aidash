@@ -7,7 +7,7 @@
 //! must carry out. The Runner reports [`Observation`]s and decides nothing.
 //!
 //! Four machines live in a slot. Their relations are guards in this file:
-//! - every Task Layer volume is owned by its Execution Pod (ADR 0268), so a
+//! - every Task Layer volume is owned by its Execution Pod (ADR 0278), so a
 //!   live Pod is held in `Draining` during `Saving` and `Unsaved` and is not
 //!   deleted until its final checkpoint is saved in `BlobStore`, or until a
 //!   person discards the Layer;
@@ -342,7 +342,7 @@ impl Slot {
 	}
 
 	/// Whether the live Pod is held in `Draining` with no retiring writers,
-	/// ready to stream its pre-stop final checkpoint (ADR 0268).
+	/// ready to stream its pre-stop final checkpoint (ADR 0278).
 	pub(super) fn ready_for_final_snapshot(&self) -> bool {
 		self.pod
 			.as_ref()
@@ -775,7 +775,7 @@ impl Run {
 
 	/// Hold a live Pod in `Draining` while its pre-stop checkpoint is captured,
 	/// or delete it directly when no sandbox ever claimed a volume or the Layer
-	/// was discarded (ADR 0268).
+	/// was discarded (ADR 0278).
 	fn quiesce_or_drain_for_saving(&mut self) {
 		if self.slot.layer.has_volume
 			&& self.slot.layer.claim_uid.is_some()
@@ -789,7 +789,7 @@ impl Run {
 
 	/// Apply a Pod stop deadline that is due now. An `Active` Layer with a live
 	/// Pod-owned volume stows through `Saving` so uncommitted writes are saved
-	/// before the Pod is replaced (ADR 0268).
+	/// before the Pod is replaced (ADR 0278).
 	fn stop_deadline_due(&mut self) {
 		if self.slot.layer.state == LayerState::Active
 			&& self.slot.layer.has_volume
@@ -861,7 +861,7 @@ impl Run {
 		layer.purpose = None;
 		layer.outcome = None;
 		// Pod-owned ephemeral volumes never outlive their Execution Pod
-		// (ADR 0268): handing over ends the predecessor Pod and its volume,
+		// (ADR 0278): handing over ends the predecessor Pod and its volume,
 		// so the successor resumes from the newest saved Checkpoint Tree.
 		if layer.state != LayerState::Stowed {
 			layer.restore = newest;
@@ -1214,7 +1214,7 @@ impl Run {
 						.push(Command::DeleteVolume { claim_uid: None });
 				}
 			} else if self.slot.ready_for_final_snapshot() {
-				// Pre-stop checkpoint guard (ADR 0268): capture and verify the final
+				// Pre-stop checkpoint guard (ADR 0278): capture and verify the final
 				// checkpoint from the live `Draining` Pod before deleting the Pod.
 				let key = self.slot.final_key();
 				let task_generation = self.slot.layer.task_generation;
@@ -1318,7 +1318,7 @@ impl Run {
 
 	/// Record that an unpreventable Pod loss destroyed its Pod-owned ephemeral
 	/// volume, return the volume reservation, and verify the newest saved
-	/// checkpoint (ADR 0268).
+	/// checkpoint (ADR 0278).
 	fn begin_ephemeral_loss_recovery(&mut self) {
 		self.slot.layer.state = LayerState::Recovering;
 		self.slot.layer.lost = true;

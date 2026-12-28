@@ -123,7 +123,7 @@ impl Controller {
 
 	/// Quiesce an idle live Pod so that its Task Layer holds still for a direct
 	/// live checkpoint without deleting the Pod or its Pod-owned ephemeral
-	/// volume (ADR 0268). Returns `false` while commands are active.
+	/// volume (ADR 0278). Returns `false` while commands are active.
 	pub(crate) async fn quiesce_layer(
 		&self,
 		task: Uuid,

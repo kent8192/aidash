@@ -24,7 +24,7 @@ async fn refused_as_stale(server: &Server, case: &Value) {
 	refused(server, case, "stale_generation").await;
 }
 /// The next Pod of the Task, starting on a fresh Pod-owned ephemeral volume
-/// (restoring from the newest saved Checkpoint Tree under ADR 0268).
+/// (restoring from the newest saved Checkpoint Tree under ADR 0278).
 pub fn successor(_cluster: &Cluster, _claim: &str) -> Value {
 	let mut case = request("pod_ensure_next_generation");
 	case["body"]["claim_uid"] = Value::Null;
@@ -52,7 +52,7 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	assert_eq!(cluster.pod(old_name).unwrap().metadata.uid, uid);
 
 	accepted(&server, &request("pod_stop")).await;
-	// Deleting the Pod deletes its CSI Generic Ephemeral Volume (ADR 0268).
+	// Deleting the Pod deletes its CSI Generic Ephemeral Volume (ADR 0278).
 	assert!(cluster.claim(claim).is_none());
 	let new = accepted(&server, &second).await;
 	let new_name = new["pod"].as_str().unwrap();

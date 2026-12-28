@@ -1,4 +1,4 @@
-//! PostgreSQL-backed Runner journal and Active-Standby leader lease (ADR 0268).
+//! PostgreSQL-backed Runner journal and Active-Standby leader lease (ADR 0278).
 //!
 //! Uses only the dedicated `runner` schema (`runner.leader_leases`,
 //! `runner.journal_entries`, `runner.allocation_receipts`) as the least-privilege
@@ -193,7 +193,7 @@ impl PostgresJournal {
 
 	pub fn acquire_or_renew_lease(&self) -> io::Result<LeaseAcquisition> {
 		// Measure round-trip start so delayed SQL replies never overestimate
-		// the remaining local lease window (ADR 0268).
+		// the remaining local lease window (ADR 0278).
 		let sent_at = Instant::now();
 		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 		self.tx
@@ -271,7 +271,7 @@ impl PostgresJournal {
 	}
 
 	/// Hydrate the Runner's local ephemeral mirror directory from PostgreSQL
-	/// after acquiring the leader lease (ADR 0268), removing stale local records
+	/// after acquiring the leader lease (ADR 0278), removing stale local records
 	/// whose database entries were deleted by an intervening leader.
 	pub fn hydrate_into(&self, root: &Path) -> io::Result<()> {
 		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -1090,7 +1090,7 @@ mod tests {
 	}
 
 	#[test]
-	fn auth_mode_parses_all_adr_0267_modes() {
+	fn auth_mode_parses_all_adr_0277_modes() {
 		assert_eq!(
 			DbAuthMode::parse("cloud_sql_iam").unwrap(),
 			DbAuthMode::CloudSqlIam

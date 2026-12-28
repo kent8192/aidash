@@ -627,7 +627,7 @@ pub(super) async fn stow(
 			Command::TakeSnapshot { checkpoint, .. } => Some(*checkpoint),
 			_ => None,
 		})
-		.expect("the Stow copy is taken from the live Draining Pod (ADR 0268)");
+		.expect("the Stow copy is taken from the live Draining Pod (ADR 0278)");
 	let generation = waited.step.slot.layer.task_generation;
 	let digest = store_archive(rig, bytes).await;
 	let saved = rig

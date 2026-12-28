@@ -2,7 +2,7 @@
 //! at most once per ticket of the server. The receipt is stored as an
 //! annotation on the CSI Generic Ephemeral PVC (`<pod-name>-scratch`) or, on
 //! clusters using the bounded disk `emptyDir` fallback, on the owning Pod
-//! object itself (ADR 0268).
+//! object itself (ADR 0278).
 use super::*;
 use aidash_runner_protocol::task::{
 	ClearStatus, ClearThread, Cleared, ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus,
@@ -28,7 +28,7 @@ pub(crate) fn thread_clears(claim: &PersistentVolumeClaim) -> Reply<u64> {
 	meta_clears(&claim.metadata)
 }
 
-/// The Thread wipes an `emptyDir` Pod's ephemeral volume has had (ADR 0268).
+/// The Thread wipes an `emptyDir` Pod's ephemeral volume has had (ADR 0278).
 pub(crate) fn pod_thread_clears(pod: &Pod) -> Reply<u64> {
 	meta_clears(&pod.metadata)
 }

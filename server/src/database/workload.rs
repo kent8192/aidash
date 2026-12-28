@@ -1,4 +1,4 @@
-//! Workload database connections authenticate through one explicit mode (ADR 0267):
+//! Workload database connections authenticate through one explicit mode (ADR 0277):
 //! Deployment Workload Certificates, Cloud SQL IAM database authentication, or local development.
 use crate::{Error, Result};
 use aidash_domain::workload::{DatabaseAuthMode, resolve_aidash_database_role};
@@ -144,25 +144,30 @@ pub(crate) fn spawn_cloud_sql_token_refresher(
 	if mode != DatabaseAuthMode::CloudSqlIam {
 		return;
 	}
-	tokio::spawn(async move {
-		let mut delay = Duration::from_secs(300);
-		loop {
-			tokio::time::sleep(delay).await;
-			if pool.is_closed() {
-				break;
-			}
-			match fetch_cloud_sql_iam_token(true).await {
-				Ok((token, expires_in)) => {
-					pool.set_connect_options(base_options.clone().password(&token));
-					delay = Duration::from_secs(expires_in.saturating_sub(120).clamp(60, 1800));
+	static TOKEN_REFRESH_DRAINS: std::sync::LazyLock<aidash_application::task_group::RunDrains> =
+		std::sync::LazyLock::new(aidash_application::task_group::RunDrains::new);
+	let _ = super::provider_io::spawn_detached_under(
+		TOKEN_REFRESH_DRAINS.service_slot("cloud_sql_token_refresher"),
+		async move {
+			let mut delay = Duration::from_secs(300);
+			loop {
+				tokio::time::sleep(delay).await;
+				if pool.is_closed() {
+					break;
 				}
-				Err(error) => {
-					tracing::warn!(%error, "Cloud SQL IAM token refresh failed; retrying");
-					delay = Duration::from_secs(15);
+				match fetch_cloud_sql_iam_token(true).await {
+					Ok((token, expires_in)) => {
+						pool.set_connect_options(base_options.clone().password(&token));
+						delay = Duration::from_secs(expires_in.saturating_sub(120).clamp(60, 1800));
+					}
+					Err(error) => {
+						tracing::warn!(%error, "Cloud SQL IAM token refresh failed; retrying");
+						delay = Duration::from_secs(15);
+					}
 				}
 			}
-		}
-	});
+		},
+	);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

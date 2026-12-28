@@ -2,7 +2,7 @@
 
 This provisions nonproduction GCP Environments on one shared GKE Standard
 cluster using Terraform, a trusted GitHub Actions controller, Helm, Cloud SQL
-for PostgreSQL 17, and Google Cloud Storage (ADR 0266, ADR 0267). Application
+for PostgreSQL 17, and Google Cloud Storage (ADR 0276, ADR 0277). Application
 and Runner business logic are unchanged. Nonproduction uses one shared cluster
 and one shared always-on Cloud SQL instance with per-Environment logical
 databases and IAM users; production uses a separately bootstrapped project,
@@ -24,7 +24,7 @@ Production stays running on normal capacity.
 All Environments share the zonal GKE Standard cluster `aidash` in
 `us-central1-a` (Dataplane V2, Workload Identity, private Cluster Nodes with Cloud
 NAT, Kubernetes 1.37 or later). Every standing Kubernetes workload runs as a
-stateless `Deployment` with zero retained PVCs (ADR 0266). Each Environment owns:
+stateless `Deployment` with zero retained PVCs (ADR 0276). Each Environment owns:
 
 - namespaces `aidash-<id>` (app), `aidash-<id>-sandbox` (Execution Pods),
   `aidash-<id>-trusted` (guard, which the Runner may exec into) and
@@ -35,7 +35,7 @@ stateless `Deployment` with zero retained PVCs (ADR 0266). Each Environment owns
   accounts bound through Workload Identity, a Secret Manager runtime secret and,
   when enabled, GCIP tenants;
 - one isolated logical database and per-role `CLOUD_IAM_SERVICE_ACCOUNT` users
-  on the Private IP Cloud SQL for PostgreSQL 17 instance (ADR 0267), plus
+  on the Private IP Cloud SQL for PostgreSQL 17 instance (ADR 0277), plus
   dedicated GCS buckets (`-capabilities` for capability blobs and upload staging,
   and versioned `-memory-ledger` for the independent Home revocation ledger).
 
@@ -373,7 +373,7 @@ generation failed for manual inspection, without replaying unknown work.
 ## Updates, scaling, and failure recovery
 
 Automatic 60-minute idle shutdown, the activity CronJob, `aidash-infra-observer`,
-and the Nginx admission sidecar were retired under ADR 0266. Nonproduction
+and the Nginx admission sidecar were retired under ADR 0276. Nonproduction
 Environments stay running until explicitly stopped (`/preview stop` or
 `action=stop`) or destroyed when their PR closes. Cloud SQL always stays
 `activation_policy = "ALWAYS"` and is never stopped on idle.

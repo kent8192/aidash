@@ -49,7 +49,7 @@ def application_scope(scope):
 
 
 def inspect_membership(membership):
-    """The live selector must cover the stateless production namespace with zero retained PVCs (ADR 0266)."""
+    """The live selector must cover the stateless production namespace with zero retained PVCs (ADR 0276)."""
     if membership is None:
         raise Refused("The live ProtectedApplication membership was not observed")
     application = membership.get("application") or {}

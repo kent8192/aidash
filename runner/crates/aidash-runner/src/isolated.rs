@@ -1575,7 +1575,7 @@ impl Controller {
 			if let Some(pg) = &self.postgres_journal {
 				// Persist output bytes in PostgreSQL before advertising a
 				// durable completion receipt so failover/rollout retains them
-				// without a journal PVC (ADR 0268).
+				// without a journal PVC (ADR 0278).
 				let key = Self::isolated_output_journal_key(op, object);
 				pg.put_relative(&key, &json!({ "data": b64 }))
 					.map_err(unwritten)?;

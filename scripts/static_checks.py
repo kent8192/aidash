@@ -124,7 +124,7 @@ RETIRED_POSTGRES_EXTENSION_TOKEN = re.compile(
 
 
 def check_migration_retired_extensions(root):
-    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0267)."""
+    """Reject retired custom PostgreSQL extensions in migrations and SQL assets (ADR 0277)."""
     errors = []
     migrations = root / "server" / "migrations"
     for path in sorted(migrations.glob("*/*.rs")):
@@ -134,7 +134,7 @@ def check_migration_retired_extensions(root):
             if match:
                 errors.append(
                     f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
-                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0267)"
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
                 )
     for path in sorted(migrations.glob("*/sql/**/*.sql")):
         for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -143,7 +143,7 @@ def check_migration_retired_extensions(root):
             if match:
                 errors.append(
                     f"{path.relative_to(root)}:{number}: retired PostgreSQL extension token "
-                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0267)"
+                    f"`{match.group(0)}` is forbidden on Cloud SQL PostgreSQL 17 (ADR 0277)"
                 )
     return errors
 

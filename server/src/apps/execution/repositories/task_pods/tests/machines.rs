@@ -632,7 +632,7 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 			.await
 			.iter()
 			.any(|c| matches!(c, Command::StopPod { .. })),
-		"pre-stop checkpoint guard holds the live Pod until Final saves (ADR 0268)"
+		"pre-stop checkpoint guard holds the live Pod until Final saves (ADR 0278)"
 	);
 	let key = at
 		.step

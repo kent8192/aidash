@@ -1215,11 +1215,11 @@ _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
 
-**External Agent** (ADRs 0187, 0193, 0252 and 0269):
+**External Agent** (ADRs 0187, 0193, 0252 and 0279):
 An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in a gVisor-isolated ACP Pod that talks to Aidash under Run-scoped authority and uses either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
 _Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
 
-**External Agent Profile** (ADRs 0252 and 0269):
+**External Agent Profile** (ADRs 0252 and 0279):
 The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages, kept separate from per-Run ACP session state. Runs on one profile are serialized until a recorded refresh-token test shows that concurrent runs do not invalidate the stored credentials. How the profile authenticates is fixed by the Deployment Offering and the harness.
 _Avoid_: harness account, ACP session, shared profile
 
@@ -1784,7 +1784,7 @@ _Avoid_: Scratch Space capacity (the budget for the entire Space), Task Pod rese
 The CPU and memory reserved for one Task's Execution Pod, adjusted with use between a floor and its Task Pod capacity. The starting reservation counts toward the Scratch Space's capacity.
 _Avoid_: Task Pod capacity (the ceiling), allocation, request (the Kubernetes field that carries it)
 
-**Task Layer allocation** (#1578, ADR 0268):
+**Task Layer allocation** (#1578, ADR 0278):
 The storage a Task Layer's live Execution Pod holds against its Scratch Space's capacity, including unused room on its ephemeral volume. An increase counts while the Layer waits for confirmation, even before the Task can use the extra space.
 _Avoid_: Task Pod reservation (CPU and memory), storage ceiling (the upper bound), usage (what the files occupy)
 
@@ -1792,11 +1792,11 @@ _Avoid_: Task Pod reservation (CPU and memory), storage ceiling (the upper bound
 A Task's wait for enough resources to start or run its Execution Pod or expand its Task Layer. A Task waiting for more storage after work begins keeps its Layer and conversation.
 _Avoid_: Budget wait (spending), storage ceiling (a limit on one Layer)
 
-**Task Layer** (#1240, ADR 0268):
+**Task Layer** (#1240, ADR 0278):
 The part of a Scratch Space where one Task writes its changes, including installed system packages. It starts from its parent's layer or, for a Root Task, from the Space Base. Only that Task can change it. Anyone who can read the Task's Card can inspect the available files. Only completed Tasks Fold their changes. A replacement Participant can continue the previous Task's work when its final state is known (#1384, #1577). A stored copy of what could not be Folded stays until a Thread participant clears it or the Thread is deleted. An Execution Pod that still holds unsaved changes stays until its checkpoint is saved or a person discards the changes. Only an unexpected Pod or Cluster Node loss drops changes made after the last saved checkpoint. Nothing removes a layer on a timer.
 _Avoid_: sandbox, overlay, working copy, Working Area (removed), scratch directory
 
-**Task Layer storage reservation** (#1577, ADR 0268):
+**Task Layer storage reservation** (#1577, ADR 0278):
 The amount of a Scratch Space's storage budget set aside for a live Execution Pod's Task Layer volume, including while the Pod waits to save its final checkpoint or for a person to discard unsaved changes.
 _Avoid_: Task Pod reservation (CPU and memory), bytes used
 
@@ -1808,11 +1808,11 @@ _Avoid_: Fold, Space Base
 An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
 _Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
 
-**Runner archive** (retired, ADR 0268):
+**Runner archive** (retired, ADR 0278):
 The former Runner-held copy of a Task Layer checkpoint. Checkpoints now stream directly to the Tenant's storage without a Runner-local copy.
 _Avoid_: checkpoint (the Tenant's copy), snapshot
 
-**Missing Task Layer volume** (retired, ADR 0268):
+**Missing Task Layer volume** (retired, ADR 0278):
 The former state of an ended Task's detached volume whose storage claim disappeared. A Task Layer's volume now lives and dies with its Execution Pod.
 _Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
 
@@ -1820,11 +1820,11 @@ _Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a per
 Something the Runner saw happen to an Execution Pod, a Task Layer volume or a Cluster Node and reported, such as a Pod that started, a volume that is gone or a copy that finished uploading. It says what happened, never what state follows; the server decides that. A report about an earlier incarnation is dropped.
 _Avoid_: Runner fact (a fact is Built-in Memory), Runner state, status update
 
-**Stow** (#1731, ADR 0268):
+**Stow** (#1731, ADR 0278):
 To stop a waiting Task's Execution Pod and free its ephemeral Task Layer volume after saving a checkpoint. The Task continues from that checkpoint in a new Execution Pod when it runs again.
 _Avoid_: Release (final, after the Task ends), offload, reclaim
 
-**Release** (#1731, ADR 0268):
+**Release** (#1731, ADR 0278):
 To end an Execution Pod and free its ephemeral Task Layer volume for good after its Task ended, once a final checkpoint is saved or a person discarded the unsaved changes. The saved copy stays until a Thread participant clears it or the Thread is deleted.
 _Avoid_: Stow (while the Task waits), prune, delete (the copy stays)
 

@@ -188,7 +188,7 @@ impl Rig {
 	}
 
 	async fn dispatch(&self) {
-		// Under ADR 0268, an idle rebase runs IdleStop -> TakeSnapshot(Final) ->
+		// Under ADR 0278, an idle rebase runs IdleStop -> TakeSnapshot(Final) ->
 		// StopPod -> DeleteVolume in sequence across outbox passes.
 		for _ in 0..4 {
 			let before = self.layer().await.id;
@@ -424,7 +424,7 @@ async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 			"layer/release"
 		]
 	);
-	// Under ADR 0268, quiesce freezes the live Pod without deleting it, so
+	// Under ADR 0278, quiesce freezes the live Pod without deleting it, so
 	// checkpoint and stop run against the same Pod generation before release.
 	let generation = first.fence.pod_generation.get() as i64;
 	assert_eq!(calls[0].1, generation);
@@ -460,7 +460,7 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	assert_eq!(rig.start(stint).await, [PodNotice::RunnerPin]);
 	assert_eq!(calls.lock().unwrap().len(), attempted);
 
-	// Under ADR 0268, the live Pod stays running after a Runner refusal so the
+	// Under ADR 0278, the live Pod stays running after a Runner refusal so the
 	// next Stint can retry IdleStop -> pre-stop Final snapshot -> Stow -> rebase.
 	assert_eq!(rig.start(Uuid::new_v4()).await, [PodNotice::RunnerPin]);
 	assert_eq!(

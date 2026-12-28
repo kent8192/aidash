@@ -100,7 +100,7 @@ impl Controller {
 	}
 
 	/// Attach the PostgreSQL-backed journal and Active-Standby leader lease
-	/// (ADR 0268).
+	/// (ADR 0278).
 	pub fn with_postgres_journal(
 		mut self,
 		postgres: Arc<crate::journal::postgres::PostgresJournal>,
@@ -244,7 +244,7 @@ impl Controller {
 
 	/// Clear epoch-scoped recovery state so regaining leadership re-runs command,
 	/// isolated-job, and external-agent recovery against the freshly hydrated
-	/// journal (ADR 0268).
+	/// journal (ADR 0278).
 	fn reset_recovery_state(&self) {
 		if let Ok(mut v) = self.verified.lock() {
 			*v = None;
@@ -375,7 +375,7 @@ impl Controller {
 
 	async fn monitor_with_postgres(&self, pg: &Arc<crate::journal::postgres::PostgresJournal>) {
 		// Run leader lease renewal independently of activation and supervision so
-		// long Pod operations cannot starve lease heartbeats (ADR 0268).
+		// long Pod operations cannot starve lease heartbeats (ADR 0278).
 		let initial = pg.fencing_epoch();
 		let (leader_tx, mut leader_rx) = tokio::sync::watch::channel::<Option<u64>>(initial);
 		let renew_pg = pg.clone();

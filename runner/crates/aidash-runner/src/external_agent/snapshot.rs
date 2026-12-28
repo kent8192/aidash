@@ -1,4 +1,4 @@
-//! Profile concurrency and Pod retirement for trusted ACP Pods (ADR 0269).
+//! Profile concurrency and Pod retirement for trusted ACP Pods (ADR 0279).
 //!
 //! ACP Pods mount zero PersistentVolumeClaims, CSI VolumeSnapshot clones, or
 //! snapshotter Pods. Encrypted `/profile` credential bundles and `/session`
@@ -23,11 +23,11 @@ pub(super) type Barrier = Option<tokio::sync::oneshot::Sender<()>>;
 #[derive(Deserialize)]
 pub(super) struct Settings {
 	/// Harnesses proven safe under concurrent OAuth token use (RFC 9700 §4.14,
-	/// ADR 0269). Jobs on these harnesses run concurrently in `EphemeralSnapshot`
+	/// ADR 0279). Jobs on these harnesses run concurrently in `EphemeralSnapshot`
 	/// mode from unpacked read-only `/profile` bundles.
 	#[serde(default, rename = "snapshot_harnesses")]
 	harnesses: Vec<String>,
-	/// Default internal Aidash ACP control endpoint URL (ADR 0269).
+	/// Default internal Aidash ACP control endpoint URL (ADR 0279).
 	#[serde(default, rename = "control_endpoint")]
 	control_endpoint: Option<String>,
 	#[serde(default, rename = "snapshot_strategy")]
@@ -41,7 +41,7 @@ impl Settings {
 			.is_some_and(|v| !v.is_null() && v.as_str().is_some_and(|s| !s.is_empty()))
 		{
 			tracing::error!(
-				"external_agent_jobs.storage_class is retired under ADR 0269; ACP Pods mount emptyDir only"
+				"external_agent_jobs.storage_class is retired under ADR 0279; ACP Pods mount emptyDir only"
 			);
 			return Err(unavailable());
 		}
@@ -50,7 +50,7 @@ impl Settings {
 		{
 			tracing::error!(
 				strategy = raw,
-				"CSI clone and snapshotter Pod strategies are retired under ADR 0269"
+				"CSI clone and snapshotter Pod strategies are retired under ADR 0279"
 			);
 			return Err(unavailable());
 		}
@@ -74,7 +74,7 @@ impl Settings {
 			.filter(|url| !url.trim().is_empty())
 	}
 
-	/// Select the effective profile concurrency mode (ADR 0269 Decision 3):
+	/// Select the effective profile concurrency mode (ADR 0279 Decision 3):
 	/// - Sign-in jobs always serialize (`MasterSerialized`) because they update
 	///   the master OAuth credential bundle.
 	/// - API-key Gateway jobs mount an empty `/profile` `emptyDir` and run with
@@ -175,7 +175,7 @@ mod tests {
 			)),
 			ProfileMode::EphemeralSnapshot
 		);
-		// Cross-Pod session continuation also runs in EphemeralSnapshot mode under ADR 0269.
+		// Cross-Pod session continuation also runs in EphemeralSnapshot mode under ADR 0279.
 		assert_eq!(
 			verified.effective_mode(&request(
 				prompt_follow_up.clone(),

@@ -451,7 +451,7 @@ fn a_hand_over_before_the_reply_never_advertises_an_unsent_request() {
 	let checkpoint = CheckpointKey::Stint(stint_id);
 	let answer_by = Some(NOW + layer::ANSWER_DEADLINE);
 
-	// Under ADR 0268, handing over ends the Pod and its Pod-owned volume,
+	// Under ADR 0278, handing over ends the Pod and its Pod-owned volume,
 	// leaving the pending Stint request stale until its answer deadline.
 	let mut handed = placed(true);
 	apply(&mut handed, Event::StintEnded { stint_id }, NOW);

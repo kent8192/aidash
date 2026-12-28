@@ -225,7 +225,7 @@ jobs:
       fail-fast: false
       matrix:
         # images.py builds app/sandbox from source; control/nats from the
-        # trusted checkout; caddy is a reviewed upstream digest (ADR 0266, 0267).
+        # trusted checkout; caddy is a reviewed upstream digest (ADR 0276, 0277).
         image: [app, sandbox, nats, control, caddy]
     permissions:
       contents: read

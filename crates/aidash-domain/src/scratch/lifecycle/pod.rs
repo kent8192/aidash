@@ -167,7 +167,7 @@ impl Pod {
 	}
 
 	/// Hold a live incarnation in `Draining` so no new commands or Stints start
-	/// while the server captures its pre-stop checkpoint (ADR 0268). Does not
+	/// while the server captures its pre-stop checkpoint (ADR 0278). Does not
 	/// delete the Pod yet, because deleting the Pod deletes its ephemeral volume.
 	pub(super) fn quiesce(&mut self) {
 		if matches!(
@@ -192,7 +192,7 @@ impl Pod {
 	}
 
 	/// Delete any live incarnation, including one already held in `Draining`
-	/// for pre-stop checkpoint capture (ADR 0268).
+	/// for pre-stop checkpoint capture (ADR 0278).
 	pub(super) fn force_drain(&mut self, effects: &mut PodEffects) {
 		if self.state.live() {
 			self.state = PodState::Draining;

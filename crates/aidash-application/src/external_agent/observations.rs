@@ -135,7 +135,7 @@ impl RunnerCapabilities {
 
 	/// Select the `profile_mode` to send for an ACP job request.
 	///
-	/// Under ADR 0269, ACP sessions live in external `BlobStore` archives
+	/// Under ADR 0279, ACP sessions live in external `BlobStore` archives
 	/// separate from `/profile`, so when `direct_control` is active (or
 	/// `snapshot_strategy == "external_storage"`), follow-up prompt turns can
 	/// also run in `EphemeralSnapshot` mode. Legacy Runners keep follow-up
@@ -591,7 +591,7 @@ mod tests {
 			}
 		}
 
-		// Under ADR 0269, direct control + external_storage separates /session
+		// Under ADR 0279, direct control + external_storage separates /session
 		// from /profile in BlobStore, so follow-up prompt turns also run in
 		// EphemeralSnapshot mode for gateway and verified snapshot harnesses.
 		let external = RunnerCapabilities::from_health(&json!({

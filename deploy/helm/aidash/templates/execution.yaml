@@ -216,7 +216,7 @@ spec:
 {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $image) -}}{{ fail "execution.sandboxImage must be digest pinned" }}{{- end }}
 
 {{- $blobStorage := include "aidash.capabilityBlobStorage" . -}}
-{{- if not $blobStorage -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0266)" }}{{- end }}
+{{- if not $blobStorage -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount

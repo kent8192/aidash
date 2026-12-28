@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-// Externalized Object Storage (ADR 0266) and per-Environment Cloud SQL logical
-// database and IAM database users (ADR 0267).
+// Externalized Object Storage (ADR 0276) and per-Environment Cloud SQL logical
+// database and IAM database users (ADR 0277).
 
 locals {
   database_name = "aidash_${replace(var.environment_id, "-", "_")}"
@@ -43,7 +43,7 @@ resource "google_storage_bucket" "memory_ledger" {
   public_access_prevention    = "enforced"
   force_destroy               = var.deployment_tier != "production"
   labels                      = local.labels
-  // Versioned independent revocation ledger (ADR 0083, ADR 0266).
+  // Versioned independent revocation ledger (ADR 0083, ADR 0276).
   versioning { enabled = true }
 }
 
@@ -96,7 +96,7 @@ resource "google_sql_user" "workload" {
   // Only the dedicated migration principal receives Cloud SQL's managed
   // PostgreSQL admin role so `aidash setup-roles` can create aidash_* roles,
   // configure default privileges, transfer database ownership, and install
-  // extensions (ADR 0267); runtime workloads remain unprivileged.
+  // extensions (ADR 0277); runtime workloads remain unprivileged.
   database_roles = each.key == "migration" ? ["cloudsqlsuperuser"] : null
 }
 

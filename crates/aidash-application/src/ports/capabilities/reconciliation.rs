@@ -51,7 +51,7 @@ pub struct ExternalAgentGatewayTarget {
 }
 
 /// Short-lived direct ACP control endpoint and single-Operation bearer token
-/// handed to the Runner for injection into a trusted ACP Pod (ADR 0269).
+/// handed to the Runner for injection into a trusted ACP Pod (ADR 0279).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct DirectAcpControl {
 	pub url: String,
@@ -74,7 +74,7 @@ impl std::fmt::Debug for DirectAcpControl {
 }
 
 /// Pending permission request raised directly by an ACP Pod against Aidash's
-/// internal ACP control API (ADR 0269).
+/// internal ACP control API (ADR 0279).
 #[derive(Debug, Clone)]
 pub struct DirectAcpPermission {
 	pub id: String,
@@ -158,7 +158,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		))
 	}
 	/// Register an in-flight External Agent job for direct ACP control and mint
-	/// its single-Operation bearer token (ADR 0269). Returns `Ok(None)` when
+	/// its single-Operation bearer token (ADR 0279). Returns `Ok(None)` when
 	/// direct control is not configured on this host.
 	#[allow(clippy::too_many_arguments)]
 	async fn prepare_external_agent_direct_control(
@@ -418,7 +418,7 @@ pub trait OperationReconciliationScope: Send {
 		None
 	}
 	/// Durably queue direct-control ACP blob-reference cleanup inside the
-	/// operation-settlement transaction (ADR 0269) so transient post-commit
+	/// operation-settlement transaction (ADR 0279) so transient post-commit
 	/// cleanup failures are retried by the profile coordinator sweep.
 	async fn schedule_direct_control_cleanup(
 		&mut self,

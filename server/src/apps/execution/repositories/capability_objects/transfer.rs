@@ -199,7 +199,7 @@ impl Runtime {
 	}
 
 	/// Staging files have no durable name. The DB reservation replaces local
-	/// intent files and is recoverable even after losing the replica (ADR 0266).
+	/// intent files and is recoverable even after losing the replica (ADR 0276).
 	pub(crate) async fn upload_spool(&self) -> Result<tokio::fs::File> {
 		let path = self.spool_directory().await?;
 		let file = tokio::task::spawn_blocking(move || tempfile::tempfile_in(path))

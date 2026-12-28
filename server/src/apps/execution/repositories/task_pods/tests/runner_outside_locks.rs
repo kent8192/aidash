@@ -238,7 +238,7 @@ async fn second_task_places_and_starts_stint_while_snapshot_stream_and_delete_bl
 			.await
 			.iter()
 			.any(|c| matches!(c, Command::StopPod { .. })),
-		"snapshot completion must enqueue StopPod through lifecycle::next (ADR 0268)"
+		"snapshot completion must enqueue StopPod through lifecycle::next (ADR 0278)"
 	);
 
 	// Stop the Pod before confirming its ephemeral volume is gone.
@@ -416,7 +416,7 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 
 	assert_eq!(after.last_stint_id, Some(stint_id));
 	let commands = rig.commands(layer).await;
-	// Under ADR 0268, Stint rebase queues IdleStop first; once quiesce_layer
+	// Under ADR 0278, Stint rebase queues IdleStop first; once quiesce_layer
 	// freezes the live Pod, Event::Wait schedules the Final snapshot before
 	// StopPod and DeleteVolume.
 	let idle = json!({"IdleStop": {"pod_generation": placed.fence.pod_generation}});
@@ -796,7 +796,7 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 			.iter()
 			.all(|p| p.ends_with("/layer/checkpoint"))
 	);
-	// Under ADR 0268, handover ends the predecessor Pod and its ephemeral
+	// Under ADR 0278, handover ends the predecessor Pod and its ephemeral
 	// volume (state = Stowed, has_volume = false). When the abandoned Stint
 	// checkpoint's retry timer expires, Tick settles it to Missing instead of
 	// requesting another snapshot from a gone volume.

@@ -60,7 +60,7 @@ pub(super) fn claim_name(pod_name: &str) -> String {
 }
 
 /// Whether `pod` mounts its Task Layer on a disk `emptyDir` fallback rather
-/// than a CSI Generic Ephemeral Volume (ADR 0268).
+/// than a CSI Generic Ephemeral Volume (ADR 0278).
 pub(super) fn uses_empty_dir(pod: &Pod) -> bool {
 	pod.spec
 		.as_ref()
@@ -71,7 +71,7 @@ pub(super) fn uses_empty_dir(pod: &Pod) -> bool {
 
 /// The durable volume identifier reported for `pod`: its CSI Generic Ephemeral
 /// PVC UID when provisioned by CSI, or `ephemeral-<pod-uid>` when running on
-/// the size-bounded disk `emptyDir` fallback (ADR 0268).
+/// the size-bounded disk `emptyDir` fallback (ADR 0278).
 pub(super) fn ephemeral_claim_uid(
 	pod: &Pod,
 	claim: Option<&PersistentVolumeClaim>,
@@ -196,7 +196,7 @@ pub(crate) struct Placed {
 
 impl Controller {
 	/// The Pod of one incarnation and its Pod-owned CSI ephemeral claim
-	/// (`<pod-name>-scratch`), when CSI provisioning is active (ADR 0268).
+	/// (`<pod-name>-scratch`), when CSI provisioning is active (ADR 0278).
 	pub(super) async fn held(&self, p: &V) -> Reply<(Option<Pod>, Option<PersistentVolumeClaim>)> {
 		let pod = name(p);
 		let claim = claim_name(&pod);

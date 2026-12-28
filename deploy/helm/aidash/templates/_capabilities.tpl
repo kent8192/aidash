@@ -25,7 +25,7 @@ install limits may not exceed maximum_seconds. */ -}}
 {{- $e := .Values.execution -}}
 {{- $blobJson := include "aidash.capabilityBlobStorage" . -}}
 {{- if $e.runner.enabled -}}
-{{- if not $blobJson -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0266)" }}{{- end -}}
+{{- if not $blobJson -}}{{ fail "execution.runner requires capabilities.storage.type (gcs or s3) and capabilities.storage.bucket: Kubernetes deployments store capability objects in Object Storage (ADR 0276)" }}{{- end -}}
 {{- $maximum := int $e.limits.maximum_seconds -}}
 {{- $runner := dict "endpoint" (printf "https://runner.%s.workload.aidash.internal:8949" .Values.workloadCertificates.cell) "image" $e.sandboxImage "runtime_class" (include "aidash.runtimeClassName" .) "namespace" (include "aidash.sandboxNamespace" .) -}}
 {{- with $e.runner.externalAgentJobs -}}

@@ -1,4 +1,4 @@
-//! Every Task Layer volume is owned by its Execution Pod (ADR 0268): CSI
+//! Every Task Layer volume is owned by its Execution Pod (ADR 0278): CSI
 //! Generic Ephemeral Volumes (with size-bounded disk `emptyDir` fallback) are
 //! created and deleted with their Pod, checkpoints stream directly from the
 //! live Pod with zero offline reader Pods, and the Runner keeps no layer state.
@@ -205,7 +205,7 @@ async fn ending_a_pod_deletes_its_ephemeral_task_layer() {
 		let end = request(call);
 		assert_eq!(accepted(&rig.server, &end).await, json!({ended: true}));
 		assert!(rig.cluster.pod(&pod).is_none());
-		// Deleting the Pod garbage-collects its Pod-owned CSI ephemeral claim (ADR 0268).
+		// Deleting the Pod garbage-collects its Pod-owned CSI ephemeral claim (ADR 0278).
 		assert!(rig.cluster.claim(&claim).is_none());
 		// The server repeats the call until the Pod is confirmed gone.
 		assert_eq!(accepted(&rig.server, &end).await, json!({"gone": true}));
@@ -245,7 +245,7 @@ async fn a_pod_that_is_already_gone_is_reported_gone() {
 	refused(&rig.server, &late, "stale_generation").await;
 }
 
-/// Under ADR 0268, quiescing a busy Pod returns `false`, and quiescing an idle
+/// Under ADR 0278, quiescing a busy Pod returns `false`, and quiescing an idle
 /// live Pod freezes command admission while keeping the live Pod and its
 /// Pod-owned ephemeral volume alive for pre-stop checkpoint capture.
 #[tokio::test]
@@ -278,7 +278,7 @@ async fn a_busy_pod_is_not_quiescent_and_an_idle_pod_stays_live_for_checkpoint()
 
 /// The archive is larger than any request the Runner accepts. Its first bytes
 /// reach the server directly from the live Execution Pod with zero offline
-/// reader Pods, and stopped or crashed Pods refuse with `layer_gone` (ADR 0268).
+/// reader Pods, and stopped or crashed Pods refuse with `layer_gone` (ADR 0278).
 #[tokio::test]
 async fn a_checkpoint_streams_from_live_pod_only_and_leaves_no_copy() {
 	let content: Vec<u8> = (0..20_u32 << 20).map(|i| (i % 251) as u8).collect();
@@ -397,7 +397,7 @@ async fn a_checkpoint_needs_the_layer_and_the_current_generation() {
 }
 
 /// Clusters without a CSI storage class fall back to a size-bounded disk
-/// `emptyDir` volume (`ephemeral-<pod-uid>`) with zero PVC creation (ADR 0268).
+/// `emptyDir` volume (`ephemeral-<pod-uid>`) with zero PVC creation (ADR 0278).
 #[tokio::test]
 async fn an_empty_dir_fallback_runs_without_csi_claims() {
 	let root = tempfile::tempdir().unwrap();
@@ -635,7 +635,7 @@ async fn a_late_command_never_reaches_a_newer_incarnation() {
 }
 
 /// Prune runs directly inside the live Execution Pod; once the Pod stops its
-/// ephemeral volume is gone (ADR 0268).
+/// ephemeral volume is gone (ADR 0278).
 #[tokio::test]
 async fn only_the_last_incarnation_of_a_layer_is_pruned() {
 	let rig = Rig::new().await;

@@ -112,7 +112,7 @@ async fn write_http_response(
 	stream.write_all(body).await.unwrap();
 }
 
-/// End-to-end verification of `aidash-acp control` (ADR 0269):
+/// End-to-end verification of `aidash-acp control` (ADR 0279):
 /// - authenticates with a single-Operation bearer token read from a token file
 /// - unpacks `/profile`, `/session`, and admitted `/work` inputs onto emptyDirs
 /// - streams captured ACP history events to `/history`

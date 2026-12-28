@@ -691,7 +691,7 @@ fn runner_responses() {
 			"layer/quiesce" => assert_eq!(value["quiescent"], true),
 			"layer/release" => assert_eq!(value["released"], true),
 			"layer/prune-chunk" | "layer/prune" => assert_eq!(value, true),
-			// Under ADR 0268, non-destructive quiesce leaves the Pod alive until
+			// Under ADR 0278, non-destructive quiesce leaves the Pod alive until
 			// `pods/stop` ends it (`stopped: true`), after which `pods/delete`
 			// observes it already absent (`gone: true`).
 			"pods/stop" => assert!(value["stopped"] == true || value["gone"] == true),

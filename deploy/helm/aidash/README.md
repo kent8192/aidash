@@ -47,14 +47,14 @@ in `environment.nodeSelector` and `environment.tolerations`; no Pod uses
 still determines recovery time.
 
 Server, worker and Runner run as stateless Deployments using `RollingUpdate`
-with no persistent volume claims (ADR 0266, ADR 0268). Worker Pods scale
+with no persistent volume claims (ADR 0276, ADR 0278). Worker Pods scale
 horizontally across Cluster Nodes under HorizontalPodAutoscaler without Pod
 co-location affinity. Configure `capabilities.storage` (`type: gcs` or `s3` with
 `bucket`) for Tenant-owned blobs and upload staging, and `memoryRecovery`
 (`backend: gcs` or `s3` with `bucket`) for the independently retained Home
 revocation ledger. NATS JetStream runs in `Memory` mode without a persistent
 volume claim, and database authentication selects `workload_certificate`,
-`cloud_sql_iam`, or `local` through `database.authMode` (ADR 0267).
+`cloud_sql_iam`, or `local` through `database.authMode` (ADR 0277).
 
 ## Telemetry (OpenTelemetry)
 
@@ -531,7 +531,7 @@ Cluster Nodes. The guard has no API token.
 
 The Runner runs as a stateless Active-Standby Deployment (`execution.runner.replicas`,
 `RollingUpdate`) with its journal externalized to the PostgreSQL `runner` schema
-and Object Storage (ADR 0268). It requires Kubernetes 1.37 or later, because
+and Object Storage (ADR 0278). It requires Kubernetes 1.37 or later, because
 Execution Pods resize their pod-level requests in place; the chart refuses to
 render it on older clusters. Task Layers mount Pod-owned CSI Generic Ephemeral
 Volumes when `execution.pods.storageClassName` is set and bounded disk `emptyDir`

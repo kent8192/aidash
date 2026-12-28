@@ -95,7 +95,7 @@ def take(plan, generation, sha, cluster):
         state = backup.get("state")
         if state == "SUCCEEDED":
             # A scope that selected nothing also succeeds; that is no backup.
-            # Stateless production runs with zero retained PVCs (ADR 0266, ADR 0267),
+            # Stateless production runs with zero retained PVCs (ADR 0276, ADR 0277),
             # so resourceCount and containsSecrets verify the GKE config backup.
             if not backup.get("resourceCount"):
                 raise Refused("The Pre-update Backup contains no resources")

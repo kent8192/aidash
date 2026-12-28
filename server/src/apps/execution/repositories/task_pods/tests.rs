@@ -1234,7 +1234,7 @@ fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
 	out
 }
 
-/// Stow `layer` as the outbox and the Runner would under ADR 0268: `Wait`
+/// Stow `layer` as the outbox and the Runner would under ADR 0278: `Wait`
 /// holds the live Pod in `Draining` while the final copy of its upper (`files`)
 /// is saved in the blob store, then the Pod stops and its ephemeral volume goes.
 async fn stow(

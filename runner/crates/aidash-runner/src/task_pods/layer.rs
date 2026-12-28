@@ -1,4 +1,4 @@
-//! Reads, prunes and deletes Pod-owned ephemeral Task Layer volumes (ADR 0268).
+//! Reads, prunes and deletes Pod-owned ephemeral Task Layer volumes (ADR 0278).
 //! Checkpoints stream directly from the live Execution Pod into `BlobStore`;
 //! standalone offline reader Pods are retired.
 use super::*;
@@ -83,7 +83,7 @@ impl Controller {
 			// Freeze new command admission and stop any active guest writers
 			// while retaining the owning Pod so the final checkpoint captures a
 			// quiescent filesystem before StopPod deletes the ephemeral volume
-			// (ADR 0268).
+			// (ADR 0278).
 			let slots = self.space_record(&p)?["command_slots"]
 				.as_u64()
 				.unwrap_or(32);
@@ -145,7 +145,7 @@ impl Controller {
 	}
 
 	/// The bytes a Task Layer holds, read from its live Execution Pod.
-	/// Without a live Pod, no Pod-owned ephemeral volume exists (ADR 0268).
+	/// Without a live Pod, no Pod-owned ephemeral volume exists (ADR 0278).
 	pub(crate) async fn used_storage(
 		&self,
 		task: Uuid,
@@ -196,7 +196,7 @@ impl Controller {
 	}
 
 	/// Ensure the Pod-owned ephemeral volume (and any ended Pod holding it) is
-	/// deleted. Returns `false` when already gone (ADR 0268).
+	/// deleted. Returns `false` when already gone (ADR 0278).
 	pub(crate) async fn release_layer(
 		&self,
 		task: Uuid,
@@ -349,7 +349,7 @@ impl Controller {
 
 	/// Confirm whether the Pod-owned ephemeral volume is missing, or prune
 	/// duplicated base files inside the live Execution Pod (no offline reader
-	/// Pods under ADR 0268).
+	/// Pods under ADR 0278).
 	pub(crate) async fn prune_layer(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool> {
 		let p = accept(task, &request)?;
 		self.refuse_retired(&p)?;

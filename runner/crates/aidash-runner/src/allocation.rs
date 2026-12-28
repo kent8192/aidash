@@ -731,7 +731,7 @@ fn quarantine(v: &mut Value, reason: &str) {
 impl Controller {
 	/// Recover Pods carrying `aidash.dev/allocation-receipt` whose finalizer
 	/// kept them alive in Kubernetes across a PostgreSQL or Runner outage
-	/// (ADR 0268). Commits each receipt and removes its finalizer with UID
+	/// (ADR 0278). Commits each receipt and removes its finalizer with UID
 	/// preconditions.
 	pub(crate) async fn recover_finalized_allocations(&self) {
 		let Ok(pods) = self.kube.list("").await else {

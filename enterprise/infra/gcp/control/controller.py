@@ -1268,7 +1268,7 @@ def reconcile_locked(config, store, terraform, managed):
                     sealed = True
                 elif not needs_deploy:
                     # Renewal also reaches quiet, already-running previews.
-                    # Nonproduction Environments do not stop automatically on idle (ADR 0266).
+                    # Nonproduction Environments do not stop automatically on idle (ADR 0276).
                     current_entry(store, identity, generation)
                     if delivery.install_tls(config, cluster, identity, output):
                         public_health(output)

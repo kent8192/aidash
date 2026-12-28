@@ -1198,7 +1198,7 @@ impl Runtime {
 	}
 
 	/// Wait for pre-deletion upload transactions and release abandoned `core_blob_uploads`
-	/// reservations for a deleted Tenant (ADR 0266).
+	/// reservations for a deleted Tenant (ADR 0276).
 	pub(crate) async fn purge_tenant_intents(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1365,7 +1365,7 @@ impl Runtime {
 
 	/// Start an object with no transaction open. The committed reservation
 	/// keeps its bytes from every sweep for as long as the returned value lives
-	/// (ADR 0255 §1c, ADR 0266). Write the blocks, [`PendingObject::seal`] them, and then
+	/// (ADR 0255 §1c, ADR 0276). Write the blocks, [`PendingObject::seal`] them, and then
 	/// [`SealedObject::publish`] the object in the transaction that names it.
 	pub(crate) async fn stage_object(
 		&self,

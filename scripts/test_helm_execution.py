@@ -67,7 +67,7 @@ class ChartsTest(unittest.TestCase):
     aidash = 'deploy/helm/aidash'
     environment = 'enterprise/infra/gcp/helm/environment'
     base = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture'}
-    # The Runner requires Object Storage for capability objects (ADR 0266).
+    # The Runner requires Object Storage for capability objects (ADR 0276).
     with_runner_storage = {**base, 'capabilities': {'storage': {'type': 's3', 'bucket': 'fixture-objects'}}}
     env_base = {'edge': {'hostname': 'fixture.example', 'tlsSecret': 'fixture-edge-tls'}}
 
@@ -113,7 +113,7 @@ class ChartsTest(unittest.TestCase):
             self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=118)))
 
     def test_database_budget_always_reserves_the_rolling_update_surge(self):
-        # All standing Deployments roll with maxSurge: 1 (ADR 0266), so two
+        # All standing Deployments roll with maxSurge: 1 (ADR 0276), so two
         # server, one worker and one surge Pod each share the 565 available
         # connections five ways (113 each).
         values = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
@@ -679,7 +679,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(postgres['replicas'], 1)
         self.assertTrue(postgres['volumeClaimTemplates'])
         self.assertEqual(postgres['template']['spec']['serviceAccountName'], 'fixture-postgres')
-        # NATS runs as a stateless Memory JetStream Deployment with zero PVCs (ADR 0266).
+        # NATS runs as a stateless Memory JetStream Deployment with zero PVCs (ADR 0276).
         nats = select(objects, 'Deployment', '-nats')['spec']
         self.assertEqual(nats['replicas'], 1)
         self.assertFalse([v for v in nats['template']['spec']['volumes'] if 'persistentVolumeClaim' in v])
@@ -921,7 +921,7 @@ class ChartsTest(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, egress_policy['ingress'][0]['from'])
-        # Trusted ACP Pods may reach the release backend Service for direct HTTP control (ADR 0269).
+        # Trusted ACP Pods may reach the release backend Service for direct HTTP control (ADR 0279).
         backend_policy = select(objects, 'NetworkPolicy', '-backend')['spec']
         self.assertIn({
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
@@ -1313,7 +1313,7 @@ class ChartsTest(unittest.TestCase):
                 self.assertIsInstance(value['metadata']['namespace'], str, value['kind'])
             for subject in value.get('subjects', []):
                 self.assertIsInstance(subject['namespace'], str, value['kind'])
-        # Runner rejects retired journal PVC configuration (ADR 0268).
+        # Runner rejects retired journal PVC configuration (ADR 0278).
         with self.assertRaises(subprocess.CalledProcessError):
             render(self.aidash, dict(self.with_runner_storage, environment={'nodeSelector': {'pool': 'execution'}},
                                      execution=dict(execution, runner=dict(execution['runner'], journal={'existingClaim': 'true'}))))

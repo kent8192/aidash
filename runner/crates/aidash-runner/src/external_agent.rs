@@ -1,4 +1,4 @@
-//! Trusted ACP Pod lifecycle management (ADR 0269).
+//! Trusted ACP Pod lifecycle management (ADR 0279).
 //!
 //! The Runner creates, watches, force-stops, and records billing finalizer
 //! receipts for gVisor-isolated ACP Pods. Every ACP Pod mounts four bounded
@@ -62,7 +62,7 @@ fn direct_control_only() -> crate::Failure {
 	refusal(
 		StatusCode::CONFLICT,
 		Code::OperationConflict,
-		"ACP control flows run directly between aidash-acp and Aidash's internal control API (ADR 0269)",
+		"ACP control flows run directly between aidash-acp and Aidash's internal control API (ADR 0279)",
 	)
 }
 
@@ -123,7 +123,7 @@ fn valid_digest(s: &str) -> bool {
 	s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Advertise ADR 0269 capabilities: externalized profile/session storage,
+/// Advertise ADR 0279 capabilities: externalized profile/session storage,
 /// direct internal ACP control API, and unrestricted concurrency for Gateway
 /// and verified snapshot harnesses.
 fn capabilities(
@@ -841,7 +841,7 @@ impl Jobs {
 			env.push(json!({"name": "AIDASH_ACP_CONTROL_TOKEN", "value": ctrl.token}));
 		}
 
-		// Four bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0269).
+		// Four bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0279).
 		let volumes = json!([
 			{"name": "profile", "emptyDir": {"sizeLimit": "256Mi"}},
 			{"name": "session", "emptyDir": {"sizeLimit": "512Mi"}},
@@ -916,7 +916,7 @@ impl Jobs {
 		});
 		let mut pod: Pod = serde_json::from_value(pod_json).map_err(io)?;
 		// Attach the `aidash.dev/allocation-receipt` finalizer and billing origin
-		// annotations from creation so billing receipts survive DB outages (ADR 0268/0269).
+		// annotations from creation so billing receipts survive DB outages (ADR 0278/0279).
 		let billing_tenant = r["tenant"]
 			.as_str()
 			.filter(|s| !s.is_empty())
@@ -1098,7 +1098,7 @@ fn rule(addr: std::net::SocketAddr) -> Value {
 
 /// When the control endpoint is a Kubernetes Service hostname instead of a
 /// literal IP, permit scoped DNS resolution plus TCP egress to the configured
-/// backend Service Pods (ADR 0269). Fails closed if the backend selector cannot
+/// backend Service Pods (ADR 0279). Fails closed if the backend selector cannot
 /// be determined.
 fn control_service_egress_rules(
 	control: Option<&AcpControl>,

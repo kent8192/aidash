@@ -133,12 +133,12 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			.arg(
 				clap::Arg::new("bucket")
 					.long("bucket")
-					.help("GCS bucket for stateless Object Storage revocation ledger (ADR 0266)"),
+					.help("GCS bucket for stateless Object Storage revocation ledger (ADR 0276)"),
 			)
 			.arg(
 				clap::Arg::new("s3-bucket")
 					.long("s3-bucket")
-					.help("S3 bucket for stateless Object Storage revocation ledger (ADR 0266)"),
+					.help("S3 bucket for stateless Object Storage revocation ledger (ADR 0276)"),
 			)
 			.arg(
 				clap::Arg::new("json")
@@ -274,7 +274,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 						}
 					}
 					Some("backup-all") | Some("prune-remote") => {
-						// Under Object Storage ledgers (ADR 0266), there are no
+						// Under Object Storage ledgers (ADR 0276), there are no
 						// local-disk banks to archive or prune; verify the
 						// external revocation ledger and report zero banks
 						// (docs/memory-recovery.md).

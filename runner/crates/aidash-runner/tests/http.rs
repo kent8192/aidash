@@ -733,7 +733,7 @@ async fn task_layer_routes_take_their_own_requests_only() {
 	assert!(refusal.contains("invalid_request"), "{refusal}");
 }
 
-/// Active-Standby Runner gating (ADR 0268): standby replicas continue answering
+/// Active-Standby Runner gating (ADR 0278): standby replicas continue answering
 /// liveness probes (`/v1/health`, `/v3/health`) while rejecting mutating and
 /// control traffic with 503 `runner_unavailable`.
 #[tokio::test]

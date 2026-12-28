@@ -11,7 +11,7 @@ pub struct JobRequest {
 	pub operation_id: Uuid,
 	pub profile_id: String,
 	/// Owning Tenant identity propagated into allocation billing receipts
-	/// (ADR 0268/0269). Distinct from the hashed `profile_id` / `profile` key.
+	/// (ADR 0278/0279). Distinct from the hashed `profile_id` / `profile` key.
 	#[serde(
 		default,
 		deserialize_with = "present",
@@ -46,7 +46,7 @@ pub struct JobRequest {
 	)]
 	pub instance: Option<Uuid>,
 	/// Direct internal Aidash ACP control API endpoint and short-lived single-Operation
-	/// bearer token (ADR 0269). Never persisted to the Runner journal.
+	/// bearer token (ADR 0279). Never persisted to the Runner journal.
 	#[serde(
 		default,
 		deserialize_with = "present",
@@ -56,7 +56,7 @@ pub struct JobRequest {
 }
 
 /// Direct internal Aidash ACP control connection injected into the trusted ACP Pod
-/// (ADR 0269). The token is redacted from debug output and excluded from journals.
+/// (ADR 0279). The token is redacted from debug output and excluded from journals.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcpControl {
@@ -97,7 +97,7 @@ pub enum ProfileMode {
 	MasterSerialized,
 }
 
-/// How the Runner handles externalized profile and session storage (ADR 0269).
+/// How the Runner handles externalized profile and session storage (ADR 0279).
 /// CSI volume clones (`csi_clone`) and snapshotter Pods (`snapshotter_pod`) are
 /// retired; every ACP Pod mounts bounded `emptyDir` volumes and loads encrypted
 /// profile bundles and session archives from external storage.

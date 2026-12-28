@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-// Cloud SQL for PostgreSQL 17 over Private IP (ADR 0267).
+// Cloud SQL for PostgreSQL 17 over Private IP (ADR 0277).
 // Production runs a dedicated Regional HA instance. Nonproduction Environments
 // (develop, test, pr-N) share one always-on Zonal instance with isolated
 // logical databases and IAM database users per Environment.
@@ -31,7 +31,7 @@ resource "google_sql_database_instance" "aidash" {
   settings {
     tier              = var.deployment_tier == "production" ? "db-custom-2-8192" : "db-custom-2-4096"
     availability_type = var.deployment_tier == "production" ? "REGIONAL" : "ZONAL"
-    // Never toggle activation_policy for idle shutdown (ADR 0266, ADR 0267).
+    // Never toggle activation_policy for idle shutdown (ADR 0276, ADR 0277).
     activation_policy = "ALWAYS"
     disk_type         = "PD_SSD"
     disk_autoresize   = true

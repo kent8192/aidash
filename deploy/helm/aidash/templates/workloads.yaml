@@ -318,7 +318,7 @@ spec:
 {{- if .Values.worker.autoscaling.enabled }}
 ---
 {{- /*
-Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, ADR 0266, #1428).
+Opt-in HorizontalPodAutoscaler for worker Pods (ADR 0193, ADR 0276, #1428).
 The Pods metric comes from a Prometheus Adapter reading the OpenTelemetry
 Collector's Prometheus exporter; see worker.autoscaling in values.yaml.
 Because standing workloads mount no shared ReadWriteOnce claims, worker Pods
@@ -365,7 +365,7 @@ spec:
     - { name: attachment, port: 8444, targetPort: 8444 }
 {{- if or .Values.backendIngress.podSelectors $.Values.execution.egress.enabled (and .Values.execution.runner.enabled .Values.execution.runner.externalAgentJobs.enabled) }}
 ---
-# Only the listed same-namespace Pods, this release's frontend, Egress gateway, and trusted ACP Pods (ADR 0269) reach the API.
+# Only the listed same-namespace Pods, this release's frontend, Egress gateway, and trusted ACP Pods (ADR 0279) reach the API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

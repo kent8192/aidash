@@ -1,4 +1,4 @@
-//! Direct internal HTTP/mTLS control mode for trusted ACP Pods (ADR 0269).
+//! Direct internal HTTP/mTLS control mode for trusted ACP Pods (ADR 0279).
 //!
 //! Instead of being driven over `kubectl exec` by the Runner, `aidash-acp control`
 //! connects directly to Aidash's internal ACP control endpoint using its
@@ -361,7 +361,7 @@ fn parse_proxy() -> Result<Option<SocketAddr>, Box<dyn Error>> {
 }
 
 /// Relative directories under `$HOME` where each harness stores session
-/// history separately from OAuth/account credential files (ADR 0269).
+/// history separately from OAuth/account credential files (ADR 0279).
 /// Credentials (`.claude/.credentials.json`, `.claude.json`, `.codex/auth.json`,
 /// `.gemini/oauth_creds.json`) are intentionally excluded.
 fn home_session_dirs(harness: Harness) -> &'static [&'static str] {
@@ -409,7 +409,7 @@ fn copy_tree_no_symlink(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
 
 /// Remove harness session directories from `/profile` before packing the
 /// credential bundle so session history (up to 256 MiB) is persisted only
-/// in `/session` and never bloats `/profile` (128 MiB limit) (ADR 0269).
+/// in `/session` and never bloats `/profile` (128 MiB limit) (ADR 0279).
 fn remove_home_sessions(harness: Harness, profile_dir: &Path) -> Result<(), Box<dyn Error>> {
 	for rel in home_session_dirs(harness) {
 		let target = profile_dir.join(rel);

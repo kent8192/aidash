@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-// ADR 0268: Externalized Runner journal schema and Active-Standby leader leases.
+// ADR 0278: Externalized Runner journal schema and Active-Standby leader leases.
 // Raw SQL handles DDL Reinhardt cannot express: creating the dedicated `runner`
 // schema outside `public` and revoking `PUBLIC` schema access so only
 // `aidash_runner` (granted by `deploy/postgres/gateway-grants.sql`) and the

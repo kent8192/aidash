@@ -1,5 +1,5 @@
 //! Internal HTTP endpoints for trusted ACP Pods authenticated by a
-//! short-lived, single-Operation bearer token (ADR 0269).
+//! short-lived, single-Operation bearer token (ADR 0279).
 
 use aidash_domain::external_agent::sign_in::Challenge;
 use bytes::Bytes;
@@ -164,20 +164,25 @@ pub async fn input_get(
 	let (mut writer, reader) = tokio::io::duplex(128 * 1024);
 	let (status_tx, status_rx) = tokio::sync::oneshot::channel::<crate::Result<u64>>();
 	let stream_runtime = runtime.clone();
-	tokio::spawn(async move {
-		let result = run_outside(async move |outside| {
-			acp_control::stream_blob_entry(
-				outside,
-				&stream_runtime.store,
-				&tenant,
-				&entry,
-				&mut writer,
-			)
-			.await
-		})
-		.await;
-		let _ = status_tx.send(result);
-	});
+	let spawned = crate::database::provider_io::spawn_detached_root_under(
+		runtime.store.run_drains.service_slot("acp_input_stream"),
+		move |outside| {
+			Box::pin(async move {
+				let result = acp_control::stream_blob_entry(
+					outside,
+					&stream_runtime.store,
+					&tenant,
+					&entry,
+					&mut writer,
+				)
+				.await;
+				let _ = status_tx.send(result);
+			})
+		},
+	);
+	if let Err(error) = spawned {
+		return crate::http::json::<Value>(Err(Error::Unavailable(error.to_string())));
+	}
 	let stream = futures_util::stream::try_unfold(
 		(reader, Some(status_rx), false),
 		|(mut reader, mut status_rx, done)| async move {

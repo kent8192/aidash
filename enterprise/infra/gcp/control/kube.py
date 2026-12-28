@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BUSL-1.1
 # See enterprise/LICENSE.
 
-"""Kubernetes/Helm boundary for stateless Environments on GKE (ADR 0266-0269).
+"""Kubernetes/Helm boundary for stateless Environments on GKE (ADR 0276-0279).
 
 Charts come only from this trusted checkout. Secrets reach the cluster through
 kubectl stdin; Helm values files never contain secret material.
@@ -38,7 +38,7 @@ PROTECTED_APPLICATION = "aidash"
 DEMO_STRUCTURE = "/app/deploy/demo-data/structure.json"
 DEMO_PEOPLE_DIR = "/run/aidash/demo-data"
 DEMO_SECRET = "app-demo-data"
-# Every standing Kubernetes workload is a stateless Deployment (ADR 0266).
+# Every standing Kubernetes workload is a stateless Deployment (ADR 0276).
 SERVER = "deployment/app-aidash-server"
 WORKER = "deployment/app-aidash-worker"
 RUNNER = "deployment/app-execution-runner"
@@ -748,7 +748,7 @@ def unseal(cluster, identity):
 
 
 def seal(cluster, identity, force=False):
-    """Close public edge ingress and gracefully drain writers (ADR 0266)."""
+    """Close public edge ingress and gracefully drain writers (ADR 0276)."""
     namespace = namespace_of(identity)
     if cluster.get("namespace", namespace) is None:
         return True

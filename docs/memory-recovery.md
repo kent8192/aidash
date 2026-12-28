@@ -10,7 +10,7 @@ not rewind it.
   Storage (`memoryRecovery.backend`: `gcs` or `s3`, and
   `memoryRecovery.bucket`), serialized with conditional writes
   (`ifGenerationMatch` on GCS or `If-Match` on S3) and per-operation metadata
-  generation checks ([ADR 0266](adr/0266-stateless-workloads-and-externalized-durable-state.md)).
+  generation checks ([ADR 0276](adr/0276-stateless-workloads-and-externalized-durable-state.md)).
   No PersistentVolumeClaim is mounted on `server` or `worker` Pods.
 
 `epoch.cbor` anchors the Home identity and `ledger.cbor` stores its serving

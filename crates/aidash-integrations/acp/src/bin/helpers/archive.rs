@@ -1,6 +1,6 @@
 //! Bounded, symlink-safe gzip-compressed tar archives for `/profile` bundles
 //! and `/session` archives exchanged with Aidash's internal ACP control API
-//! (ADR 0269).
+//! (ADR 0279).
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::{

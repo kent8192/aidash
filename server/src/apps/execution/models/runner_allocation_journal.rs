@@ -1,4 +1,4 @@
-//! Active Runner allocation journal identity per Deployment (ADR 0268).
+//! Active Runner allocation journal identity per Deployment (ADR 0278).
 //! Replacing stateless Runner Pods or failing over between Active-Standby
 //! replicas updates the recorded active `runner_instance` instead of blocking
 //! billing receipt delivery.
@@ -30,7 +30,7 @@ pub struct RunnerAllocationJournal {
 
 /// Record the active Runner instance serving allocation receipts for `deployment`.
 /// Active-Standby failover and Runner Pod replacement advance the recorded
-/// instance without refusing receipt delivery (ADR 0268).
+/// instance without refusing receipt delivery (ADR 0278).
 pub(crate) async fn confirm(
 	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,

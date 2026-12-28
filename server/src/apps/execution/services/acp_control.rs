@@ -1,6 +1,6 @@
 //! Direct internal ACP control API service, single-Operation token verification,
 //! and AES-256-GCM encrypted profile/session/manifest storage backed by
-//! PostgreSQL (`external_agent_profiles.state`) and `BlobStore` (ADR 0269).
+//! PostgreSQL (`external_agent_profiles.state`) and `BlobStore` (ADR 0279).
 //!
 //! All state is stored in PostgreSQL and `BlobStore` so trusted ACP Pods can
 //! talk to any `server` Pod replica while any `worker` Pod reconciles the
@@ -100,7 +100,7 @@ fn drop_local(operation_id: Uuid) {
 	}
 }
 
-/// Verified claims bound to exactly one External Agent Operation (ADR 0269).
+/// Verified claims bound to exactly one External Agent Operation (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AcpOperationClaims {
 	pub operation_id: Uuid,
@@ -367,12 +367,40 @@ pub(crate) async fn put_raw_blob_from_reader(
 	size: u64,
 	reader: aidash_application::ports::blob_store::BlobReader,
 ) -> Result<StoredBlobEntry> {
+	put_raw_blob_from_reader_inner(
+		outside,
+		store,
+		tenant,
+		holder_kind,
+		holder_id,
+		digest,
+		size,
+		reader,
+		None,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_raw_blob_from_reader_inner(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	holder_kind: &str,
+	holder_id: &str,
+	digest: Digest,
+	size: u64,
+	reader: aidash_application::ports::blob_store::BlobReader,
+	chunk_conversion: Option<(&str, &std::collections::BTreeSet<String>)>,
+) -> Result<StoredBlobEntry> {
 	// Register both the object and its live `core_blob_references` row in the
 	// same transaction so `reclamation::unreferenced_blobs_query` and
 	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
-	// inputs, outputs, credentials, and session archives (ADR 0269).
-	// Reuse the existing catalogued storage generation when this digest is
-	// already present so no duplicate `UNFENCED` object is orphaned.
+	// inputs, outputs, credentials, and session archives (ADR 0279).
+	// When `chunk_conversion` is supplied (chunked output assembly), temporary
+	// `acp_output_chunk` references are deleted and unreferenced chunk bytes are
+	// credited inside the same publish transaction so only the net retained
+	// delta is checked against quota.
 	let digest_str = digest.to_string();
 	let size_i64 = i64::try_from(size)
 		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
@@ -380,6 +408,7 @@ pub(crate) async fn put_raw_blob_from_reader(
 	let reservation_id = Uuid::new_v4();
 	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
 	let scope = TenancyScope::tenant(tenant)?;
+	let is_conversion = chunk_conversion.is_some();
 	let existing = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
@@ -393,31 +422,35 @@ pub(crate) async fn put_raw_blob_from_reader(
 				.await?
 			{
 				Some((stored_size, generation)) if stored_size == size_i64 => {
-					// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
-					let ref_sql = Query::insert()
-						.into_table(Alias::new("core_blob_references"))
-						.columns(
-							["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
-						)
-						.values_expr(vec![
-							Expr::value(ref_id).into(),
-							Expr::value(tenant).into(),
-							Expr::value(digest_str.as_str()).into(),
-							Expr::value(holder_kind).into(),
-							Expr::value(holder_id).into(),
-						])
-						.map_err(Error::Invalid)?
-						.on_conflict(
-							OnConflict::columns(
-								["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
+					if !is_conversion {
+						// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
+						let ref_sql = Query::insert()
+							.into_table(Alias::new("core_blob_references"))
+							.columns(
+								["id", "tenant", "digest", "holder_kind", "holder_id"]
+									.map(Alias::new),
 							)
-							.do_nothing()
-							.to_owned(),
-						)
-						.to_string(PostgresQueryBuilder);
-					crate::database::native::query(&ref_sql)
-						.execute(&mut **tx)
-						.await?;
+							.values_expr(vec![
+								Expr::value(ref_id).into(),
+								Expr::value(tenant).into(),
+								Expr::value(digest_str.as_str()).into(),
+								Expr::value(holder_kind).into(),
+								Expr::value(holder_id).into(),
+							])
+							.map_err(Error::Invalid)?
+							.on_conflict(
+								OnConflict::columns(
+									["tenant", "digest", "holder_kind", "holder_id"]
+										.map(Alias::new),
+								)
+								.do_nothing()
+								.to_owned(),
+							)
+							.to_string(PostgresQueryBuilder);
+						crate::database::native::query(&ref_sql)
+							.execute(&mut **tx)
+							.await?;
+					}
 					Ok(Some(generation))
 				}
 				Some(_) => Err(Error::Conflict("OBJECT_INTEGRITY".into())),
@@ -461,13 +494,16 @@ pub(crate) async fn put_raw_blob_from_reader(
 			}
 		})
 		.await?;
-	if let Some(generation) = existing {
+	if let Some(generation) = existing
+		&& !is_conversion
+	{
 		return Ok(StoredBlobEntry {
 			digest: digest_str,
 			size,
 			storage_generation: Some(generation.get()),
 		});
 	}
+	let needs_upload = existing.is_none();
 
 	let blobs = store.capabilities.blob_store().await?;
 	let delete_reservation = async |outside: &mut OutsideTx| {
@@ -489,9 +525,10 @@ pub(crate) async fn put_raw_blob_from_reader(
 			})
 			.await;
 	};
-	if let Err(err) = blobs
-		.put_generation(outside, tenant, digest, size, target_generation, reader)
-		.await
+	if needs_upload
+		&& let Err(err) = blobs
+			.put_generation(outside, tenant, digest, size, target_generation, reader)
+			.await
 	{
 		if blobs
 			.delete_generation(outside, tenant, digest, target_generation)
@@ -505,31 +542,158 @@ pub(crate) async fn put_raw_blob_from_reader(
 	let publish_result = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
+			use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
 				QueryStatementBuilder,
 			};
-			super::super::repositories::blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
+			let mut lock_digests = std::collections::BTreeSet::new();
+			lock_digests.insert(digest_str.clone());
+			if let Some((_, chunk_digests)) = chunk_conversion {
+				lock_digests.extend(chunk_digests.iter().cloned());
+			}
+			for lock_target in &lock_digests {
+				super::super::repositories::blob_fencing::lock_digest(tx, tenant, lock_target)
+					.await?;
+			}
 			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
 				.await?;
+			let mut chunk_credit: i64 = 0;
+			if let Some((chunk_prefix, chunk_digests)) = chunk_conversion
+				&& !chunk_digests.is_empty()
+			{
+				// orm-query-exception: consumes this output's temporary chunk references atomically with quota conversion.
+				let delete_chunks_sql = format!(
+					"{} RETURNING digest",
+					Query::delete()
+						.from_table(Alias::new("core_blob_references"))
+						.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+						.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
+						.and_where(Expr::col(Alias::new("holder_id")).like(chunk_prefix))
+						.and_where(
+							Expr::col(Alias::new("digest"))
+								.is_in(chunk_digests.iter().map(String::as_str)),
+						)
+						.to_string(PostgresQueryBuilder)
+				);
+				let removed_digests: Vec<String> =
+					crate::database::native::query_scalar(&delete_chunks_sql)
+						.scalar_all(&mut **tx)
+						.await?;
+				let unique_removed: std::collections::BTreeSet<String> =
+					removed_digests.into_iter().collect();
+				for chunk_digest in unique_removed {
+					if chunk_digest == digest_str {
+						continue;
+					}
+					if super::super::repositories::blob_fencing::deleting(tx, tenant, &chunk_digest)
+						.await?
+					{
+						continue;
+					}
+					let blob_row = Query::select()
+						.columns([Alias::new("size"), Alias::new("storage_generation")])
+						.from(Alias::new("core_blobs"))
+						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+						.and_where(
+							Expr::col(Alias::new("digest")).eq(Expr::value(chunk_digest.as_str())),
+						)
+						.to_owned();
+					let locked = lock_order::query_optional(
+						tx.as_mut(),
+						LockResource::CoreBlobs,
+						vec![LockKey::Text(format!("{tenant}:{chunk_digest}"))],
+						LockMode::Update,
+						Some(NonBlocking::SkipLocked),
+						blob_row,
+						None,
+					)
+					.await?;
+					let Some(locked) = locked else {
+						continue;
+					};
+					let unowned: Option<String> = crate::database::native::query_scalar(
+						&super::super::repositories::reclamation::unreferenced_blobs_query()
+							.column(Alias::new("digest"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+							.and_where(
+								Expr::col(Alias::new("digest"))
+									.eq(Expr::value(chunk_digest.as_str())),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					if unowned.is_none() {
+						continue;
+					}
+					let chunk_size: i64 = locked.try_get("size")?;
+					let chunk_gen: i64 = locked.try_get("storage_generation")?;
+					let parsed_chunk: Digest = chunk_digest
+						.parse()
+						.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+					// Mark `catalogued = false` because its quota credit is
+					// applied immediately below; background deletion removes
+					// only the physical object bytes.
+					super::super::repositories::blob_fencing::deletion::mark(
+						tx,
+						tenant,
+						parsed_chunk,
+						StorageGeneration::from_column(chunk_gen)?,
+						chunk_size,
+						false,
+					)
+					.await?;
+					// orm-query-exception: removes the unreferenced chunk catalogue row in the same conversion transaction.
+					let drop_blob_sql = Query::delete()
+						.from_table(Alias::new("core_blobs"))
+						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+						.and_where(
+							Expr::col(Alias::new("digest")).eq(Expr::value(chunk_digest.as_str())),
+						)
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&drop_blob_sql)
+						.execute(&mut **tx)
+						.await?;
+					chunk_credit = chunk_credit
+						.checked_add(chunk_size)
+						.ok_or_else(|| Error::Invalid("ACP chunk quota credit overflow".into()))?;
+				}
+			}
 			let (chosen_generation, redundant) =
 				match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
 					.await?
 				{
 					Some((stored_size, generation)) if stored_size == size_i64 => {
+						if chunk_credit > 0 {
+							super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+								tx,
+								tenant,
+								-chunk_credit,
+								"used_bytes",
+								false,
+								0,
+							)
+							.await?;
+						}
 						(generation, true)
 					}
 					Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
 					None => {
-						super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
-						tx,
-						tenant,
-						size_i64,
-						"used_bytes",
-						false,
-						0,
-					)
-					.await?;
+						let net_delta = size_i64.checked_sub(chunk_credit).ok_or_else(|| {
+							Error::Invalid("ACP output quota delta overflow".into())
+						})?;
+						if net_delta != 0 {
+							super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+								tx,
+								tenant,
+								net_delta,
+								"used_bytes",
+								false,
+								0,
+							)
+							.await?;
+						}
 						// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
 						let blob_sql = Query::insert()
 							.into_table(Alias::new("core_blobs"))
@@ -587,17 +751,19 @@ pub(crate) async fn put_raw_blob_from_reader(
 	let (chosen_generation, redundant) = match publish_result {
 		Ok(outcome) => outcome,
 		Err(err) => {
-			if blobs
-				.delete_generation(outside, tenant, digest, target_generation)
-				.await
-				.is_ok()
+			if needs_upload
+				&& blobs
+					.delete_generation(outside, tenant, digest, target_generation)
+					.await
+					.is_ok()
 			{
 				delete_reservation(outside).await;
 			}
 			return Err(err);
 		}
 	};
-	if redundant
+	if needs_upload
+		&& redundant
 		&& blobs
 			.delete_generation(outside, tenant, digest, target_generation)
 			.await
@@ -1431,7 +1597,7 @@ pub(crate) async fn put_output(
 
 /// Stage one bounded chunk of a large ACP output file in `BlobStore` and
 /// record its metadata in PostgreSQL so chunked uploads remain stateless across
-/// server replicas and support the full 1 GiB workspace budget (ADR 0269).
+/// server replicas and support the full 1 GiB workspace budget (ADR 0279).
 pub(crate) async fn put_output_chunk(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
@@ -1521,10 +1687,12 @@ pub(crate) async fn commit_output(
 		.ok_or_else(|| Error::NotFound("no staged chunks for ACP output".into()))?;
 
 	let spool_dir = std::env::var_os("AIDASH_WORKER_SPOOL_DIR").map(std::path::PathBuf::from);
-	let temp = match &spool_dir {
-		Some(dir) => tempfile::tempfile_in(dir)?,
-		None => tempfile::tempfile()?,
-	};
+	let temp = tokio::task::spawn_blocking(move || match spool_dir {
+		Some(dir) => tempfile::tempfile_in(dir),
+		None => tempfile::tempfile(),
+	})
+	.await
+	.map_err(|err| Error::Internal(format!("ACP output spool task failed: {err}")))??;
 	let mut temp_file = tokio::fs::File::from_std(temp);
 	let mut hasher = Sha256::new();
 	let mut cursor = 0u64;
@@ -1552,7 +1720,10 @@ pub(crate) async fn commit_output(
 	}
 	temp_file.seek(std::io::SeekFrom::Start(0)).await?;
 	let holder_id = format!("{}/{file_id}", claims.operation_id);
-	let entry = put_raw_blob_from_reader(
+	let chunk_prefix = format!("{}/{file_id}/%", claims.operation_id);
+	let chunk_digests: std::collections::BTreeSet<String> =
+		chunks.values().map(|c| c.digest.clone()).collect();
+	let entry = put_raw_blob_from_reader_inner(
 		outside,
 		&runtime.store,
 		&claims.tenant,
@@ -1561,6 +1732,7 @@ pub(crate) async fn commit_output(
 		actual_digest,
 		expected_size,
 		Box::pin(temp_file),
+		Some((&chunk_prefix, &chunk_digests)),
 	)
 	.await?;
 	let now = Utc::now();
@@ -1581,27 +1753,6 @@ pub(crate) async fn commit_output(
 				Ok(())
 			})
 			.await
-		})
-		.await?;
-	let chunk_prefix = format!("{}/{file_id}/%", claims.operation_id);
-	runtime
-		.store
-		.pool
-		.atomic_with(outside, &scope, async |tx| {
-			use reinhardt::query::{
-				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-			};
-			// orm-query-exception: Deletes committed ACP output chunk blob references under explicit tenant scope.
-			let sql = Query::delete()
-				.from_table(Alias::new("core_blob_references"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(claims.tenant.as_str()))
-				.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
-				.and_where(Expr::col(Alias::new("holder_id")).like(chunk_prefix.as_str()))
-				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&sql)
-				.execute(&mut **tx)
-				.await?;
-			Ok(())
 		})
 		.await?;
 	Ok(json!({ "stored": true, "digest": digest, "size": size }))
@@ -2088,6 +2239,7 @@ pub(crate) async fn completion(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::apps::execution::test_database::database;
 	use aidash_domain::external_agent::sign_in::SignInFlow;
 
 	fn sample_claims(op: Uuid, exp: i64) -> AcpOperationClaims {
@@ -2271,5 +2423,292 @@ mod tests {
 		let encoded = serde_json::to_value(&state).unwrap();
 		let decoded: DirectControlJobState = serde_json::from_value(encoded).unwrap();
 		assert_eq!(decoded, state);
+	}
+
+	async fn set_retained_limit(store: &Store, tenant: &str, limit: i64) {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					let revision: Option<i64> = crate::database::native::query_scalar(
+						&Query::select()
+							.column(Alias::new("revision"))
+							.from(Alias::new("core_capacity_limits"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					let write = match revision {
+						None => Query::insert()
+							.into_table(Alias::new("core_capacity_limits"))
+							.columns(["tenant", "retained_bytes", "revision"].map(Alias::new))
+							.values_expr(vec![
+								Expr::value(tenant).into(),
+								Expr::value(limit).into(),
+								Expr::value(1_i64).into(),
+							])
+							.unwrap()
+							.to_string(PostgresQueryBuilder),
+						Some(revision) => Query::update()
+							.table(Alias::new("core_capacity_limits"))
+							.value(Alias::new("retained_bytes"), limit)
+							.value(Alias::new("revision"), revision + 1)
+							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+							.to_string(PostgresQueryBuilder),
+					};
+					crate::database::native::query(&write)
+						.execute(&mut **tx)
+						.await?;
+					Ok(())
+				})
+				.await
+		})
+		.await
+		.unwrap();
+	}
+
+	async fn used_bytes(store: &Store, tenant: &str) -> i64 {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					let bytes: i64 = crate::database::native::query_scalar(
+						&Query::select()
+							.column(Alias::new("used_bytes"))
+							.from(Alias::new("core_quotas"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_one(&mut **tx)
+					.await?;
+					Ok(bytes)
+				})
+				.await
+		})
+		.await
+		.unwrap()
+	}
+
+	async fn count_chunk_refs(store: &Store, tenant: &str, chunk_prefix: &str) -> i64 {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					let count: i64 = crate::database::native::query_scalar(
+						&Query::select()
+							.expr(Expr::col(Alias::new("id")).count())
+							.from(Alias::new("core_blob_references"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+							.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
+							.and_where(Expr::col(Alias::new("holder_id")).like(chunk_prefix))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_one(&mut **tx)
+					.await?;
+					Ok(count)
+				})
+				.await
+		})
+		.await
+		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn chunk_assembly_converts_quota_atomically_within_1_5x_remaining_limit(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-quota-tenant";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-quota").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut profile = (*store.capabilities.0).clone();
+		profile.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(profile).unwrap().with_blob_store(blobs);
+		set_retained_limit(&store, tenant, 150).await;
+
+		let op_id = Uuid::new_v4();
+		let file_id = Uuid::new_v4();
+		let chunk1 = vec![b'a'; 60];
+		let chunk2 = vec![b'b'; 40];
+		let mut assembled = Vec::with_capacity(100);
+		assembled.extend_from_slice(&chunk1);
+		assembled.extend_from_slice(&chunk2);
+		let assembled_digest = Digest::from_bytes(Sha256::digest(&assembled).into());
+		let chunk_prefix = format!("{op_id}/{file_id}/%");
+		let holder_id = format!("{op_id}/{file_id}");
+
+		let c1 = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{op_id}/{file_id}/0"),
+				chunk1.clone(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let c2 = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{op_id}/{file_id}/60"),
+				chunk2.clone(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(used_bytes(&store, tenant).await, 100);
+
+		let chunk_digests: std::collections::BTreeSet<String> =
+			[c1.digest.clone(), c2.digest.clone()].into_iter().collect();
+
+		// Assembling a 100-byte output under a 150-byte limit must convert the
+		// 100 bytes already charged for the chunks rather than charging 200.
+		let entry = crate::database::test_root(async |outside| {
+			put_raw_blob_from_reader_inner(
+				outside,
+				&store,
+				tenant,
+				"acp_output",
+				&holder_id,
+				assembled_digest,
+				100,
+				Box::pin(std::io::Cursor::new(assembled.clone())),
+				Some((&chunk_prefix, &chunk_digests)),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(entry.size, 100);
+		assert_eq!(used_bytes(&store, tenant).await, 100);
+		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix).await, 0);
+
+		// Retrying assembly must neither double-charge nor double-credit.
+		let retry = crate::database::test_root(async |outside| {
+			put_raw_blob_from_reader_inner(
+				outside,
+				&store,
+				tenant,
+				"acp_output",
+				&holder_id,
+				assembled_digest,
+				100,
+				Box::pin(std::io::Cursor::new(assembled.clone())),
+				Some((&chunk_prefix, &chunk_digests)),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(retry.digest, entry.digest);
+		assert_eq!(used_bytes(&store, tenant).await, 100);
+
+		// Shared chunks must not be reclaimed or credited; if the net delta
+		// exceeds remaining quota, assembly fails and rolls back cleanly.
+		set_retained_limit(&store, tenant, 160).await;
+		let op2 = Uuid::new_v4();
+		let file2 = Uuid::new_v4();
+		let shared = vec![b'x'; 40];
+		let unique = vec![b'y'; 20];
+		let mut assembled2 = Vec::with_capacity(60);
+		assembled2.extend_from_slice(&shared);
+		assembled2.extend_from_slice(&unique);
+		let assembled2_digest = Digest::from_bytes(Sha256::digest(&assembled2).into());
+		let chunk_prefix2 = format!("{op2}/{file2}/%");
+		let holder_id2 = format!("{op2}/{file2}");
+		let _shared_owner = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_input",
+				"shared-holder",
+				shared.clone(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let s_chunk = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{op2}/{file2}/0"),
+				shared,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let u_chunk = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{op2}/{file2}/40"),
+				unique,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(used_bytes(&store, tenant).await, 160);
+		let chunk_digests2: std::collections::BTreeSet<String> =
+			[s_chunk.digest, u_chunk.digest].into_iter().collect();
+		// Net delta is +40 (60 assembled - 20 unreferenced unique chunk; 40 shared
+		// chunk stays retained), which exceeds remaining quota 0 under limit 160.
+		let failed = crate::database::test_root(async |outside| {
+			put_raw_blob_from_reader_inner(
+				outside,
+				&store,
+				tenant,
+				"acp_output",
+				&holder_id2,
+				assembled2_digest,
+				60,
+				Box::pin(std::io::Cursor::new(assembled2)),
+				Some((&chunk_prefix2, &chunk_digests2)),
+			)
+			.await
+		})
+		.await;
+		assert!(failed.is_err());
+		assert_eq!(used_bytes(&store, tenant).await, 160);
+		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix2).await, 2);
 	}
 }

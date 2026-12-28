@@ -325,7 +325,7 @@ async fn a_time_limited_background_process_reports_its_deadline() {
 }
 
 /// Prune runs only against the live Pod that owns the volume; once the Pod
-/// stops, no offline reader Pod can prune a detached volume (ADR 0268).
+/// stops, no offline reader Pod can prune a detached volume (ADR 0278).
 #[tokio::test]
 async fn a_stopped_pod_volume_is_not_pruned_offline() {
 	let rig = Rig::new().await;

@@ -287,7 +287,7 @@ fn probe_delay(probes: u32) -> Duration {
 }
 
 /// Reference to an AES-256-GCM encrypted `/profile` credential bundle or
-/// `/session` archive stored in `BlobStore` (ADR 0269).
+/// `/session` archive stored in `BlobStore` (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EncryptedBundleRef {
 	pub digest: String,
@@ -300,7 +300,7 @@ pub(crate) struct EncryptedBundleRef {
 }
 
 /// PostgreSQL-backed exclusive checkout lease for unverified OAuth harnesses
-/// whose token rotation is not verified concurrent-safe (ADR 0269).
+/// whose token rotation is not verified concurrent-safe (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProfileCheckoutLease {
 	pub operation_id: Uuid,
@@ -309,7 +309,7 @@ pub(crate) struct ProfileCheckoutLease {
 }
 
 /// Reference to an encrypted `/session` archive stored in `BlobStore` and tied
-/// to one completed ACP exchange (ADR 0269).
+/// to one completed ACP exchange (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredSessionArchive {
 	pub bundle: EncryptedBundleRef,
@@ -317,7 +317,7 @@ pub(crate) struct StoredSessionArchive {
 }
 
 /// Content-addressed blob reference in `BlobStore` for an admitted ACP input or
-/// uploaded ACP output file (ADR 0269).
+/// uploaded ACP output file (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredBlobEntry {
 	pub digest: String,
@@ -343,7 +343,7 @@ pub(crate) struct StoredControlPermission {
 }
 
 /// Cross-replica direct ACP control state persisted inside
-/// `external_agent_profiles.state` for one in-flight ACP job (ADR 0269).
+/// `external_agent_profiles.state` for one in-flight ACP job (ADR 0279).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectControlJobState {
 	/// AES-256-GCM encrypted JSON manifest in `BlobStore` (contains `job`,
@@ -382,24 +382,24 @@ pub(crate) struct ProfileCoordinatorState {
 	/// but cannot be used must not release the hold over and over.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub api_key_tried: Option<EffectiveKey>,
-	/// Latest encrypted `/profile` credential bundle stored in `BlobStore` (ADR 0269).
+	/// Latest encrypted `/profile` credential bundle stored in `BlobStore` (ADR 0279).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub profile_bundle: Option<EncryptedBundleRef>,
-	/// Active exclusive lease for unverified OAuth harnesses or sign-in jobs (ADR 0269).
+	/// Active exclusive lease for unverified OAuth harnesses or sign-in jobs (ADR 0279).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub checkout_lease: Option<ProfileCheckoutLease>,
 	/// Monotonic fencing epoch for `checkout_lease`.
 	#[serde(default)]
 	pub next_checkout_epoch: u64,
-	/// Active direct-control ACP jobs keyed by job Operation ID (ADR 0269).
+	/// Active direct-control ACP jobs keyed by job Operation ID (ADR 0279).
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub direct_control_jobs: std::collections::BTreeMap<Uuid, DirectControlJobState>,
 	/// Direct-control ACP job IDs awaiting durable `core_blob_references`
-	/// cleanup after settlement, cancellation, or stale reaping (ADR 0269).
+	/// cleanup after settlement, cancellation, or stale reaping (ADR 0279).
 	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
 	pub pending_cleanup_jobs: std::collections::BTreeSet<Uuid>,
 	/// Completed encrypted `/session` archives keyed by exchange ID so follow-up
-	/// turns can resume on any Cluster Node (ADR 0269).
+	/// turns can resume on any Cluster Node (ADR 0279).
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub session_archives: std::collections::BTreeMap<Uuid, StoredSessionArchive>,
 	/// Highest generation ever assigned per hold kind so reopening after
@@ -2339,7 +2339,7 @@ pub(crate) async fn mark_waits_delivered(
 }
 
 /// Acquire or renew an exclusive PostgreSQL Profile Coordinator checkout lease
-/// for an unverified OAuth harness or sign-in job (ADR 0269).
+/// for an unverified OAuth harness or sign-in job (ADR 0279).
 ///
 /// Verified `snapshot_harnesses` and API-key Gateway jobs skip this lease and
 /// run concurrently from unpacked read-only `/profile` bundles.
@@ -2374,7 +2374,7 @@ pub(crate) async fn acquire_profile_checkout_lease(
 	Ok(epoch)
 }
 
-/// Read the latest encrypted `/profile` bundle reference for `profile` (ADR 0269).
+/// Read the latest encrypted `/profile` bundle reference for `profile` (ADR 0279).
 pub(crate) async fn load_profile_bundle(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
@@ -2391,7 +2391,7 @@ pub(crate) async fn load_profile_bundle(
 
 /// Persist an updated encrypted `/profile` bundle reference (and optionally
 /// increment `credential_generation` after sign-in), verifying any active
-/// checkout lease belongs to `operation_id` (ADR 0269).
+/// checkout lease belongs to `operation_id` (ADR 0279).
 pub(crate) async fn save_profile_bundle(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,

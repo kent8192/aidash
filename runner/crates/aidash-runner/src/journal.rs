@@ -1,4 +1,4 @@
-//! Durable JSON records behind a storage boundary (ADR 0268):
+//! Durable JSON records behind a storage boundary (ADR 0278):
 //! - local filesystem storage for local development and single-machine tests;
 //! - fenced PostgreSQL storage (`runner` schema) when `DATABASE_URL` is configured.
 pub(crate) mod postgres;

@@ -20,7 +20,7 @@ release:
 # Database and broker URLs are generated from workloadCertificates.
 existingSecret: ""
 # Native memory uses an independently retained Home revocation ledger stored in
-# Object Storage (GCS or S3), separate from PostgreSQL backups (ADR 0266).
+# Object Storage (GCS or S3), separate from PostgreSQL backups (ADR 0276).
 memoryRecovery:
   # Object Storage backend: "" (disabled), "gcs", or "s3".
   backend: ""
@@ -39,7 +39,7 @@ memoryRecovery:
       annotations: {}
 capabilities:
   storage:
-    # Object Storage backend for Tenant-owned blobs and upload staging (ADR 0266):
+    # Object Storage backend for Tenant-owned blobs and upload staging (ADR 0276):
     # type: "" (local default when Runner is disabled), "gcs", or "s3".
     # Required to be "gcs" or "s3" with a bucket when execution.runner.enabled is true.
     type: ""
@@ -145,7 +145,7 @@ worker:
   # metricsPipelineManagedExternally acknowledges a pipeline the Deployment owns that exports the
   # same series with k8s_namespace_name and k8s_pod_name labels. Autoscaled workers export metrics
   # every 15 s (telemetry.metricExportIntervalMs overrides) and scale horizontally across Cluster
-  # Nodes because standing workloads mount no shared ReadWriteOnce claims (ADR 0266).
+  # Nodes because standing workloads mount no shared ReadWriteOnce claims (ADR 0276).
   autoscaling:
     enabled: false
     minReplicas: 1
@@ -194,7 +194,7 @@ database:
   # Longest a server or worker statement may run, lock waits included; 0 turns
   # it off. ADR 0113 lists the statements that are exempt and why.
   statementTimeoutSeconds: 300
-  # Explicit PostgreSQL authentication mode (ADR 0267):
+  # Explicit PostgreSQL authentication mode (ADR 0277):
   # "workload_certificate" (self-hosted K8s mTLS), "cloud_sql_iam" (Cloud SQL IAM), or "local".
   authMode: workload_certificate
   # Optional external PostgreSQL host (for example, Cloud SQL Private IP).
@@ -301,7 +301,7 @@ execution:
     image: aidash-runner:0.1.0
   runner:
     enabled: false
-    # Active-Standby replica count (ADR 0268); production runs 2+ replicas with
+    # Active-Standby replica count (ADR 0278); production runs 2+ replicas with
     # leader election in the PostgreSQL runner schema.
     replicas: 1
     serviceAccount:
@@ -321,7 +321,7 @@ execution:
       # Optional internal ACP control endpoint override; defaults to the release backend Service.
       controlEndpoint: ""
       # Harnesses with a recorded test that a refresh from an unpacked profile
-      # copy does not invalidate the encrypted master profile (ADR 0269).
+      # copy does not invalidate the encrypted master profile (ADR 0279).
       snapshotHarnesses: []
     # Apps run in App Pods of this image (runner/app_pod/Dockerfile). Without it
     # they are listed but do not open. Needs pods.enabled and egress.enabled.

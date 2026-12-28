@@ -1572,7 +1572,7 @@ impl Controller {
 	}
 	/// Start the Pod `b` describes with a Pod-owned CSI Generic Ephemeral Volume
 	/// (or size-bounded disk `emptyDir` fallback when no storage class is
-	/// configured, ADR 0268), or prove the one that already runs.
+	/// configured, ADR 0278), or prove the one that already runs.
 	pub(crate) async fn ensure_pod(
 		&self,
 		b: &Value,
@@ -1915,7 +1915,7 @@ impl Controller {
 	}
 	/// Persist a closed command-admission gate under the same `execution_lock`
 	/// used by `accept_command`, keeping new submissions refused through final
-	/// checkpoint capture (ADR 0268).
+	/// checkpoint capture (ADR 0278).
 	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
 		let _lock = self.execution_lock.lock().await;
 		let path = self.space_file(pod);
@@ -2172,7 +2172,7 @@ impl Controller {
 	/// Stop any active commands (and background children they spawned) on the
 	/// live Pod before capturing a final Task Layer checkpoint so no writer
 	/// races verification or disappears between verification and `StopPod`
-	/// (ADR 0268). Keeps the owning Pod and its ephemeral volume alive.
+	/// (ADR 0278). Keeps the owning Pod and its ephemeral volume alive.
 	pub(crate) async fn quiesce_active_commands(
 		&self,
 		pod_name: &str,
@@ -2213,7 +2213,7 @@ impl Controller {
 	}
 }
 /// What `pods/ensure` answers. The UID of the Pod-owned ephemeral volume and
-/// its Thread wipes identify the volume behind the Pod (#2188, ADR 0268).
+/// its Thread wipes identify the volume behind the Pod (#2188, ADR 0278).
 fn pod_receipt(
 	pod_name: String,
 	claim: &str,
@@ -2308,7 +2308,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		.as_u64()
 		.filter(|&n| n > 0)
 		.ok_or_else(bad)?;
-	// Pod-owned CSI Generic Ephemeral Volume labels (ADR 0268).
+	// Pod-owned CSI Generic Ephemeral Volume labels (ADR 0278).
 	let claim_labels = json!({
 		"aidash.run/task-layer": layer,
 		"aidash.run/scratch-space": space,
@@ -2361,7 +2361,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 		})
 	} else {
 		// Clusters without CSI ephemeral volume support fall back to a
-		// size-bounded disk emptyDir (never memory-backed, ADR 0268).
+		// size-bounded disk emptyDir (never memory-backed, ADR 0278).
 		json!({
 			"name": "scratch",
 			"emptyDir": { "sizeLimit": storage.to_string() }

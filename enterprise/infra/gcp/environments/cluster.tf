@@ -3,7 +3,7 @@
 # See enterprise/LICENSE.
 
 // Nonproduction shares one zonal cluster; production uses a separate regional
-// control plane. All standing workloads are stateless Deployments (ADR 0266),
+// control plane. All standing workloads are stateless Deployments (ADR 0276),
 // so neither GKE Stateful HA nor regional persistent disks are provisioned.
 locals {
   zone             = "us-central1-a"

@@ -468,7 +468,7 @@ impl Harness {
 				self.fail_next.take(),
 			) {
 				(false, _, _) | (_, None, _) => {
-					// Under ADR 0268, checkpoints stream only from a live Pod.
+					// Under ADR 0278, checkpoints stream only from a live Pod.
 					// If the Pod is gone, its Pod-owned ephemeral volume is gone too.
 					if let Some((_, content)) = self.volume.take() {
 						assert!(
@@ -613,7 +613,7 @@ impl Harness {
 					pod.alive = false;
 					let uid = pod.uid.clone();
 					// Deleting the Pod garbage-collects its Pod-owned ephemeral
-					// volume (ADR 0268).
+					// volume (ADR 0278).
 					if !self.pods.iter().any(|other| other.alive)
 						&& let Some((_, content)) = self.volume.take()
 					{
@@ -643,7 +643,7 @@ impl Harness {
 			.is_some_and(|pod| pod.state.live() && pod.lease_expires_at.is_some());
 		self.now += Duration::seconds(seconds);
 		self.server(Event::Tick);
-		// A lease lapse simulates an unpreventable Pod loss under ADR 0268.
+		// A lease lapse simulates an unpreventable Pod loss under ADR 0278.
 		if had_live_pod
 			&& self
 				.slot

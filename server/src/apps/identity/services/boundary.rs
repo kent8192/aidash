@@ -107,7 +107,7 @@ impl AccessBoundary {
 	}
 	/// Internal ACP control endpoint authenticated strictly by a short-lived,
 	/// single-Operation bearer token scoped to the Operation ID in the URL path
-	/// (ADR 0269).
+	/// (ADR 0279).
 	pub fn acp_operation() -> Self {
 		Self {
 			requirement: Requirement::AcpOperation,
