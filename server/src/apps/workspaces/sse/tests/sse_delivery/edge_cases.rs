@@ -304,7 +304,13 @@ async fn notification_during_initial_authority_read_is_retained(
 	let (stop, subscriber) = subscription;
 	let ws = fixture.threads[0];
 	let before = fixture.emit(ws, 1).await;
-	let mut ownership = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut ownership = fixture
+		.f
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	aidash_server::database::lock_order::query_all(
 		ownership.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationThreads,
