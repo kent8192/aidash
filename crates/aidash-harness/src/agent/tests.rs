@@ -8164,8 +8164,12 @@ async fn a_task_wait_bound_under_a_team_tools_name_still_waits(mut fixture: Fixt
 
 #[rstest]
 #[case::return_deadline("work_return", "returned", false, false)]
+#[case::return_correction("work_return", "returned", false, true)]
+#[case::return_correction_with_changes("work_return", "returned", true, true)]
 #[case::pass_before_deadline("pass", "passed", true, false)]
+#[case::pass_correction("pass", "passed", false, true)]
 #[case::ask_before_deadline("ask", "asked", true, false)]
+#[case::ask_correction("ask", "asked", false, true)]
 #[case::queue_deadline("queue_enqueue", "wave", false, false)]
 #[case::queue_early("queue_enqueue", "wave", true, false)]
 #[case::correction("queue_enqueue", "wave", false, true)]
@@ -8301,6 +8305,11 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		}
 	} else {
 		assert_eq!(result["status"], status);
+		if correction {
+			assert_eq!(result.as_object().unwrap().len(), 4);
+			assert_eq!(result["has_more"], false);
+			assert!(!result.to_string().contains("not for replay"));
+		}
 	}
 	for key in ["wait_seconds", "team_wait", "private"] {
 		assert!(result.get(key).is_none());
@@ -13491,4 +13500,310 @@ async fn quiet_conductor_tool_wait_renews_only_while_owned_work_remains(
 		assert_eq!(state.wait_result.as_ref().unwrap()["open_tasks"], 0);
 	}
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// A committed Conductor handoff (`task_plan_apply`, `work_handoff`,
+/// `task_plan_observe`) woken by a `run_input` with empty `changes` keeps its
+/// tool result and `task_plan` payload (including `settlement.failures`) in
+/// context without executing later calls from the stale turn.
+#[rstest]
+#[case::task_plan_apply("task_plan_apply")]
+#[case::work_handoff("work_handoff")]
+#[case::task_plan_observe("task_plan_observe")]
+#[tokio::test]
+async fn committed_conductor_handoff_and_plan_wake_survive_empty_input_wake(
+	mut fixture: Fixture,
+	#[case] tool_name: &str,
+) {
+	use aidash_application::ports::execution::{PlanFailure, PlanSettlement};
+	use aidash_domain::settlement::{
+		BoundaryFailure, DeliverableCounts, RetryClass, RunnerFailureCode, WorkRollupSnapshot,
+	};
+
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let child = Uuid::new_v4();
+	let failed = Uuid::new_v4();
+	let thread = Uuid::new_v4();
+	let tool = Scripted::new(
+		ToolSpec {
+			name: tool_name.into(),
+			description: "Conductor handoff".into(),
+			parameters: json!({"type":"object"}),
+		},
+		tool_name,
+	);
+	let mut receipt = ToolOutcome::Handoff(HandoffOutcome::Team {
+		tasks: vec![child],
+		wait_tasks: None,
+	})
+	.receipt();
+	receipt["revision"] = json!(1);
+	*tool.outputs.lock().unwrap() = [receipt].into();
+
+	let mut wake = plan_activity(vec![], vec!["now"]);
+	wake.settlement = Some(PlanSettlement {
+		rollup: WorkRollupSnapshot {
+			total: 2,
+			failed: 1,
+			..Default::default()
+		},
+		deliverables: DeliverableCounts {
+			produced: 1,
+			tainted: 0,
+		},
+		failures: vec![PlanFailure::new(
+			failed,
+			thread,
+			&BoundaryFailure::Runner(RunnerFailureCode::DiskFull),
+			RetryClass::RequiresHuman,
+		)],
+		failures_omitted: 0,
+	});
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert(tool_name.into(), tool.clone());
+	*state.plan_wake.lock().unwrap() = Some(wake);
+
+	respond(
+		&mut fixture.run,
+		vec![
+			call("plan", tool_name, json!({})),
+			call("stale", "thread_message", json!({"content": "stale"})),
+		],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Waiting(_)));
+
+	fixture
+		.backend
+		.add_input("team-notice: a participant reported work");
+	advance_sources(&mut fixture).await.unwrap();
+	fixture.run = last_write(&fixture).1;
+	let saved = fixture.run.stored_pending().unwrap();
+	(fixture.run.state, fixture.run.recovery) =
+		aidash_domain::run_state::decode(fixture.run.phase(), saved).unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(count(&fixture, "invocation.start"), 1);
+	assert!(
+		!fixture
+			.run
+			.context
+			.events()
+			.any(|event| matches!(event, ContextEvent::Tool { call, .. } if call.id == "stale"))
+	);
+	let result = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result, .. }
+				if call.id == "plan" && call.name == tool_name =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("committed handoff result kept in model context");
+	assert_eq!(result["status"], "done", "{result}");
+	let data = &result["data"];
+	assert_eq!(data["reason"], "input");
+	assert_eq!(data["changes"], json!([]));
+	assert_eq!(data["has_more"], false);
+	assert_eq!(data["task_plan"]["settlement_rollup"]["failed"], 1);
+	assert_eq!(
+		data["task_plan"]["failed_tasks"],
+		json!([{"task_id": failed, "thread_id": thread, "public_code": "runner.disk_full"}])
+	);
+
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	let body = requests[0].input_body();
+	let reply = body["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|m| m["role"] == "tool" && m["tool_call_id"] == "plan")
+		.expect("preserved handoff reply reaches the next model request");
+	let content = reply["content"].as_str().expect("text tool result");
+	assert!(content.contains("runner.disk_full"), "{content}");
+	assert!(!content.contains("stale"), "{content}");
+}
+
+/// A committed `conductor_ask` woken by a new `run_input` with empty `changes`
+/// keeps its tool call together with `conductor_request_status` and
+/// `unassigned_tasks`, while dropping later calls from the stale turn.
+#[rstest]
+#[tokio::test]
+async fn new_input_preserves_conductor_request_status_and_unassigned_tasks_on_wake(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::conductor_request::ConductorRequestId;
+
+	let request = ConductorRequestId::mint(Uuid::new_v4(), "ask-1");
+	let orphan = Uuid::new_v4();
+	respond(
+		&mut fixture.run,
+		vec![
+			call("ask-1", "conductor_ask", json!({"question": "proceed?"})),
+			call("stale", "thread_message", json!({"content": "stale"})),
+		],
+	);
+	let key = super::cursor_invocation_key(fixture.run.id, fixture.run.state.tool().unwrap());
+	let stored = json!({
+		"status": "waiting",
+		"data": ToolOutcome::TeamAction(TeamActionOutcome::ConductorRequestOpened { request }).receipt(),
+	});
+	fixture
+		.backend
+		.0
+		.invocations
+		.lock()
+		.unwrap()
+		.insert(key, ("COMPLETED".into(), Some(stored)));
+	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
+		"reason": "input",
+		"changes": [],
+		"has_more": false,
+		"open_tasks": 1,
+		"conductor_request_status": {"status": "replied"},
+		"unassigned_tasks": [{"id": orphan, "title": "orphan"}],
+	}));
+	fixture.backend.add_input("team-notice: conductor replied");
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	let mut results = fixture
+		.run
+		.context
+		.events()
+		.filter_map(|event| match event {
+			ContextEvent::Tool { call, result, .. } => Some((call, result)),
+			_ => None,
+		});
+	let (kept, result) = results.next().expect("committed conductor_ask kept");
+	assert_eq!(kept.id, "ask-1");
+	assert_eq!(
+		*result,
+		done(json!({
+			"reason": "input",
+			"changes": [],
+			"has_more": false,
+			"conductor_request_status": {"status": "replied"},
+			"unassigned_tasks": [{"id": orphan, "title": "orphan"}],
+		}))
+	);
+	assert!(results.next().is_none());
+}
+
+#[test]
+fn committed_wait_validates_committed_waiting_receipts() {
+	use aidash_domain::conductor_request::ConductorRequestId;
+	use aidash_domain::media::IndependentReadingReceipt;
+
+	let child = Uuid::new_v4();
+	let request = ConductorRequestId::mint(Uuid::new_v4(), "req-1");
+	let waiting = |data: Value| json!({"status": "waiting", "data": data});
+
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::ConductorHandoff,
+			"task_plan_apply",
+			&waiting(
+				ToolOutcome::Handoff(HandoffOutcome::Team {
+					tasks: vec![child],
+					wait_tasks: None,
+				})
+				.receipt(),
+			),
+		),
+		Some(super::CommittedWait {
+			receipt_field: None,
+		})
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::ConductorHandoff,
+			"goal_propose",
+			&waiting(ToolOutcome::Handoff(HandoffOutcome::Single { task_id: child }).receipt()),
+		),
+		Some(super::CommittedWait {
+			receipt_field: None,
+		})
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::ConductorHandoff,
+			"task_plan_apply",
+			&waiting(ToolOutcome::Handoff(HandoffOutcome::Committed).receipt()),
+		),
+		None
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::ConductorHandoff,
+			"task_plan_apply",
+			&json!({"status": "rejected", "error": {"code": "invalid_request", "may_have_run": false}}),
+		),
+		None
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::TeamAction,
+			"conductor_ask",
+			&waiting(
+				ToolOutcome::TeamAction(TeamActionOutcome::ConductorRequestOpened { request })
+					.receipt(),
+			),
+		),
+		Some(super::CommittedWait {
+			receipt_field: None,
+		})
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::TeamAction,
+			"work_return",
+			&json!({
+				"status": "done",
+				"data": ToolOutcome::IndependentReading(IndependentReadingReceipt::WaitingForPeers {
+					wait_seconds: BoundedWaitSeconds::TEAM_CEILING,
+				})
+				.receipt(),
+			}),
+		),
+		Some(super::CommittedWait {
+			receipt_field: None,
+		})
+	);
+	let mut mismatched = ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle).receipt();
+	mismatched["status"] = json!("passed");
+	assert_eq!(
+		super::committed_wait(WaitReceipt::TeamAction, "work_return", &waiting(mismatched)),
+		None
+	);
+	let mut non_final =
+		ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true }).receipt();
+	non_final["queue"] = json!("pages");
+	non_final["wave"] = json!(Uuid::new_v4());
+	non_final["final"] = json!(false);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::TeamAction,
+			"queue_enqueue",
+			&waiting(non_final)
+		),
+		None
+	);
+	assert_eq!(
+		super::committed_wait(
+			WaitReceipt::TaskWait,
+			"workspace_wait",
+			&waiting(json!({"wait_seconds": 60})),
+		),
+		None
+	);
 }
