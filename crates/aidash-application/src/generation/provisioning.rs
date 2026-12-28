@@ -88,7 +88,12 @@ pub async fn activate_in(
 	if !current.spec.enabled {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
-	let spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
+	let mut spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
+	// The pinned revision never changes, so it keeps the exposure tools of its day (#2506).
+	aidash_domain::registry::bindings::repin_exposure_tools(
+		scope.node_id(),
+		&mut spec.template.config,
+	);
 	let _config = policy::validate(validation, &spec, &scope.snapshot().bundle)?;
 
 	let snapshot = scope.bindings(&spec.template).await?;
