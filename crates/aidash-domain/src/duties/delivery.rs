@@ -61,11 +61,17 @@ pub fn transition(from: Outcome, to: Outcome, task: Option<Uuid>) -> Result<Outc
 			to,
 			Started | Delivered | Routing | Skipped | Filtered | Failed | Superseded
 		),
-		Routing => matches!(to, Started | Delivered | Skipped | Failed | Dropped | Acted),
+		Routing => matches!(
+			to,
+			Pending | Started | Delivered | Skipped | Failed | Dropped | Acted
+		),
 		Started => to == Failed && task.is_some(),
 		_ => false,
 	};
-	if !permitted || (matches!(to, Started | Delivered) && task.is_none()) {
+	if !permitted
+		|| (matches!(to, Started | Delivered) && task.is_none())
+		|| (to == Pending && task.is_some())
+	{
 		return Err(Error::Conflict(
 			"Duty delivery no longer owns this event".into(),
 		));
@@ -101,7 +107,11 @@ fn cancellation_or_start_ends_automatic_delivery() {
 		Some((i32::MAX, now + Duration::seconds(300)))
 	);
 	assert!(transition(Pending, Started, None).is_err());
+	assert_eq!(transition(Routing, Pending, None).unwrap(), Pending);
+	assert!(transition(Routing, Pending, task).is_err());
+	assert!(transition(Pending, Pending, None).is_err());
 	let started = transition(Pending, Started, task).unwrap();
+	assert!(transition(started, Pending, None).is_err());
 	for outcome in [
 		started,
 		transition(started, Failed, task).unwrap(),
@@ -116,6 +126,7 @@ fn cancellation_or_start_ends_automatic_delivery() {
 		assert!(missed_start(outcome, 0, now).is_none());
 		if outcome != Routing {
 			assert!(transition(outcome, Started, task).is_err());
+			assert!(transition(outcome, Pending, None).is_err());
 		}
 	}
 }
