@@ -11,6 +11,11 @@ use std::{
 	time::Duration,
 };
 
+/// Ends the session it runs in. The function around it must run as its caller:
+/// under `SECURITY DEFINER` it is the owner, who may not end a session of the
+/// server role.
+const END_SESSION: &str = "PERFORM pg_terminate_backend(pg_backend_pid());";
+
 #[rstest::rstest]
 #[case(false)]
 #[case(true)]
@@ -935,17 +940,17 @@ async fn judge_reservation_survives_creator_load(
 	// Fixture-only DDL. Interrupt or delay the first Run read before any Card lock.
 	let owner = database.owner_connection.clone().into_postgres().unwrap();
 	let interruption = if disconnect {
-		"pg_terminate_backend(pg_backend_pid())"
+		END_SESSION
 	} else {
-		"pg_sleep(0.25)"
+		"PERFORM pg_sleep(0.25);"
 	};
 	sqlx::raw_sql(&format!(
 		r#"
 		CREATE SEQUENCE judge_creator_reads;
-		CREATE FUNCTION slow_creator() RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER AS $$
+		CREATE FUNCTION slow_creator() RETURNS boolean LANGUAGE plpgsql AS $$
 		BEGIN
 			IF nextval('judge_creator_reads') = 1 THEN
-				PERFORM {interruption};
+				{interruption}
 			END IF;
 			RETURN true;
 		END $$;
@@ -1021,13 +1026,13 @@ async fn judge_reservation_survives_repeated_unconfirmed_rollbacks(
 	.await;
 
 	// Fixture-only trigger DDL. Disconnect just the reserving connection twice.
-	sqlx::raw_sql(
+	sqlx::raw_sql(&format!(
 		r#"
 		CREATE SEQUENCE judge_reservations;
-		CREATE FUNCTION disconnect_reservation() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		CREATE FUNCTION disconnect_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF nextval('judge_reservations') <= 2 THEN
-				PERFORM pg_terminate_backend(pg_backend_pid());
+				{END_SESSION}
 			END IF;
 			RETURN NEW;
 		END $$;
@@ -1035,7 +1040,7 @@ async fn judge_reservation_survives_repeated_unconfirmed_rollbacks(
 			FOR EACH ROW WHEN (NEW.dedup_key LIKE 'judge-lease:%:Reserve')
 			EXECUTE FUNCTION disconnect_reservation();
 	"#,
-	)
+	))
 	.execute(&database.owner_connection.clone().into_postgres().unwrap())
 	.await
 	.unwrap();
@@ -1115,7 +1120,7 @@ async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
 	// Fixture-only trigger DDL targets the Journal mirror after the dispatch
 	// receipt commits. Only the failing write's own connection can be lost.
 	let failure = if disconnect {
-		"PERFORM pg_terminate_backend(pg_backend_pid());"
+		END_SESSION
 	} else {
 		"RAISE EXCEPTION 'mirror refused';"
 	};
@@ -1272,11 +1277,11 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 	sqlx::raw_sql(&format!(
 		r#"
 		CREATE SEQUENCE card_writer_disconnect_attempt;
-		CREATE FUNCTION disconnect_card_writer_on_paid_apply() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		CREATE FUNCTION disconnect_card_writer_on_paid_apply() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF NEW.item_task_id = '{first}' AND NEW.applied_at IS NOT NULL THEN
 				IF nextval('card_writer_disconnect_attempt') = 1 THEN
-					PERFORM pg_terminate_backend(pg_backend_pid());
+					{END_SESSION}
 				END IF;
 			END IF;
 			RETURN NEW;
@@ -1655,11 +1660,11 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	sqlx::raw_sql(&format!(
 		r#"
 		CREATE SEQUENCE settle_writer_disconnect_attempt;
-		CREATE FUNCTION disconnect_card_writer_on_settle_forget() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		CREATE FUNCTION disconnect_card_writer_on_settle_forget() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF OLD.run_id = '{}' THEN
 				IF nextval('settle_writer_disconnect_attempt') = 1 THEN
-					PERFORM pg_terminate_backend(pg_backend_pid());
+					{END_SESSION}
 				END IF;
 			END IF;
 			RETURN OLD;
