@@ -1,7 +1,7 @@
 use super::*;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	RunControl, RunPhase,
+	RunPhase,
 	capabilities::{
 		faults::PodFault,
 		operations::{AdmissionLimits, AreaSnapshot, MountedFile},
@@ -222,24 +222,17 @@ fn input() -> ShellRequest {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(2),
 		task_id: Uuid::from_u128(3),
 		thread_id: Uuid::from_u128(4),
 		home_node: "aidash://home".into(),
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
 		step: 3,
 		revision: 5,
 		observed_input_seq: 7,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 struct Scope {

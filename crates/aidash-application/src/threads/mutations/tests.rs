@@ -1,7 +1,7 @@
 use super::*;
 use crate::Error;
 use aidash_domain::ForbiddenReason;
-use aidash_domain::{TaskStatus, policy::Resource};
+use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -41,19 +41,8 @@ fn scope() -> Scope {
 			thread_id: Uuid::from_u128(1),
 			title: "task".into(),
 			description: "task".into(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "primary".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: now,
+			..crate::test_support::open_task("primary".into(), now)
 		},
 		calls: vec![],
 		resources: vec![],
