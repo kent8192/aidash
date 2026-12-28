@@ -553,6 +553,29 @@ async fn send(
 	path: &str,
 	body: Value,
 ) -> TestResponse {
+	send_to(&fixture.app, session, context, method, path, body).await
+}
+/// [`send`] as a `POST` from a task of its own, as a server handles each
+/// connection. A task has one `OutsideTx` root, so requests that are open at the
+/// same time cannot share one.
+fn post_elsewhere(
+	fixture: &Fixture,
+	session: &'static str,
+	context: &str,
+	path: &str,
+	body: Value,
+) -> tokio::task::JoinHandle<TestResponse> {
+	let (app, context, path) = (fixture.app.clone(), context.to_owned(), path.to_owned());
+	tokio::spawn(async move { send_to(&app, session, &context, "POST", &path, body).await })
+}
+async fn send_to(
+	app: &common::TestApplication,
+	session: &str,
+	context: &str,
+	method: &str,
+	path: &str,
+	body: Value,
+) -> TestResponse {
 	let cookie = format!("__Host-aidash-session={session}");
 	let body = if body.is_null() {
 		Vec::new()
@@ -560,7 +583,7 @@ async fn send(
 		body.to_string().into_bytes()
 	};
 	common::http_response(
-		&fixture.app,
+		app,
 		method,
 		path,
 		&[
@@ -820,15 +843,17 @@ async fn loopback_survives_an_earlier_exchange_completing_after_replacement(
 	let gate = Arc::new(ExchangeGate::default());
 	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
 	let (earlier, next) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		tokio::join!(
-			complete(&fixture, "browser-a", &context, &first.callback),
-			async {
-				gate.entered.notified().await;
-				let next = start(&fixture, "browser-a", &context).await;
-				gate.resume.notify_one();
-				next
-			}
-		)
+		let earlier = post_elsewhere(
+			&fixture,
+			"browser-a",
+			&context,
+			&format!("{PLAN}/authorizations/complete"),
+			json!({"callback_url": first.callback}),
+		);
+		gate.entered.notified().await;
+		let next = start(&fixture, "browser-a", &context).await;
+		gate.resume.notify_one();
+		(earlier.await.unwrap(), next)
 	})
 	.await
 	.unwrap();
@@ -874,20 +899,29 @@ async fn loopback_competing_completion_returns_conflict_without_a_second_exchang
 	let proof = visit_callback(&attempt).await;
 	let gate = Arc::new(ExchangeGate::default());
 	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
-	let submit = async |redeem: bool| {
-		if redeem {
-			receive(&fixture, "browser-a", &context, &attempt, Some(&proof)).await
+	let submit = |redeem: bool| {
+		let (action, body) = if redeem {
+			(
+				"received",
+				json!({"attempt_id": attempt.id, "receipt": proof}),
+			)
 		} else {
-			complete(&fixture, "browser-a", &context, &attempt.callback).await
-		}
+			("complete", json!({"callback_url": attempt.callback}))
+		};
+		post_elsewhere(
+			&fixture,
+			"browser-a",
+			&context,
+			&format!("{PLAN}/authorizations/{action}"),
+			body,
+		)
 	};
 	let (winner, loser) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-		tokio::join!(submit(redeem_first), async {
-			gate.entered.notified().await;
-			let loser = submit(!redeem_first).await;
-			gate.resume.notify_one();
-			loser
-		})
+		let winner = submit(redeem_first);
+		gate.entered.notified().await;
+		let loser = submit(!redeem_first).await.unwrap();
+		gate.resume.notify_one();
+		(winner.await.unwrap(), loser)
 	})
 	.await
 	.unwrap();
