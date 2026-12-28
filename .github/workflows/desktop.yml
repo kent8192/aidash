@@ -101,7 +101,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - run: rustup show active-toolchain
       - run: npm ci --prefix web
-      - run: scripts/measure-server-rustc.py npm run build --prefix web
+      # The server crate takes over an hour here, so it is compiled once: cargo builds
+      # `manage` along with the test target, and the API export uses that copy.
+      - name: Build the server for the API export and the browser test
+        run: mold -run scripts/measure-server-rustc.py cargo test --locked --no-run -p aidash-server --test identity
+      - env:
+          AIDASH_MANAGE_BINARY: ${{ github.workspace }}/target/debug/manage
+        run: npm run build --prefix web
       - run: scripts/install-browser.sh
       - run: npm run test:desktop --prefix web
       - env:
