@@ -457,10 +457,24 @@ impl OperationReconciliationRepository for Repository<'_> {
 			snapshot.principal.clone(),
 			harness,
 		)?;
-		let mut input_bytes = std::collections::BTreeMap::new();
+		// Stage one admitted input at a time through the worker spool (falling
+		// back to the default temp directory) so RAM stays bounded to one chunk
+		// instead of buffering the entire batch (up to 1 GiB) in memory.
+		let spool_dir = std::env::var_os("AIDASH_WORKER_SPOOL_DIR").map(std::path::PathBuf::from);
+		let mut input_blobs = std::collections::BTreeMap::new();
 		let mut files = Vec::with_capacity(materials.len());
 		for material in materials {
-			let mut assembled = Vec::with_capacity(material.file.size as usize);
+			use sha2::Digest as _;
+			use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+			let spool_io = |err: std::io::Error| {
+				aidash_application::Error::Internal(format!("ACP input spool I/O failed: {err}"))
+			};
+			let temp = match &spool_dir {
+				Some(dir) => tempfile::tempfile_in(dir).map_err(spool_io)?,
+				None => tempfile::tempfile().map_err(spool_io)?,
+			};
+			let mut temp_file = tokio::fs::File::from_std(temp);
+			let mut hasher = sha2::Sha256::new();
 			let mut offset = 0u64;
 			while offset < material.file.size {
 				let chunk = self
@@ -469,10 +483,29 @@ impl OperationReconciliationRepository for Repository<'_> {
 				if chunk.is_empty() {
 					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
 				}
+				hasher.update(&chunk);
+				temp_file.write_all(&chunk).await.map_err(spool_io)?;
 				offset += chunk.len() as u64;
-				assembled.extend_from_slice(&chunk);
 			}
-			input_bytes.insert(material.file.id, assembled);
+			temp_file
+				.seek(std::io::SeekFrom::Start(0))
+				.await
+				.map_err(spool_io)?;
+			let digest = aidash_domain::capabilities::Digest::from_bytes(hasher.finalize().into());
+			let holder_id = format!("{job_id}/{}", material.file.id);
+			let entry = acp_control::put_raw_blob_from_reader(
+				outside,
+				self.store,
+				&profile.tenant,
+				"acp_input",
+				&holder_id,
+				digest,
+				offset,
+				Box::pin(temp_file),
+			)
+			.await
+			.map_err(aidash_application::Error::from)?;
+			input_blobs.insert(material.file.id, entry);
 			files.push(serde_json::to_value(&material.file)?);
 		}
 		let token = acp_control::prepare_job(
@@ -485,7 +518,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			profile_mode,
 			job.clone(),
 			files,
-			input_bytes,
+			input_blobs,
 			prior_exchange,
 		)
 		.await

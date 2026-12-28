@@ -665,7 +665,7 @@ impl Controller {
 				if name.starts_with("script-") && name.ends_with(".json") {
 					// Its Pod is gone now, and an example test may run again.
 					if read(&path)?["termination_confirmed"] != true {
-						fs::remove_file(&path)?;
+						crate::journal::remove(&path)?;
 					}
 					continue;
 				}
@@ -1907,7 +1907,7 @@ impl IsolatedControl for Controller {
 		let submission_id = record["submission_id"].as_str().map(str::to_owned);
 		self.drop_isolated_files(op);
 		if record["release_on_ack"] == true {
-			let _ = fs::remove_file(&path);
+			let _ = crate::journal::remove(&path);
 		} else {
 			acknowledge(&mut record);
 			persist(&path, &record)?;

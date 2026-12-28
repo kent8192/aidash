@@ -1,0 +1,45 @@
+{
+  "id": "reports.follow",
+  "version": "1.0.0",
+  "name": "Report Follow Duty",
+  "description": "Rings your bell when something you follow in Reports changed, and once a day when a KGI fell behind its pace. It uses no model and starts no Agent Task.",
+  "parameters": {
+    "follow_id": {
+      "type": "text"
+    },
+    "name": {
+      "type": "text"
+    },
+    "trigger_duty_ids": {
+      "type": "uuid_list"
+    }
+  },
+  "duty": {
+    "title": "Report: ${name}",
+    "mission": "Tell its requester, through the bell, what changed in the Report they follow as \"${name}\". What it follows and how long it gathers Duty completions before it tells are kept with the follow in the Reports app.",
+    "router_tool": "${tool:report-router}",
+    "watcher_tool": "${tool:report-clock}",
+    "watcher": {
+      "every_seconds": 86400
+    }
+  },
+  "triggers": [
+    {
+      "for_each": "trigger_duty_ids",
+      "trigger": {
+        "kind": "duty_completed",
+        "source_duty_id": "${item}",
+        "while_busy": "all"
+      }
+    },
+    {
+      "trigger": {
+        "kind": "topic",
+        "node": "${node}",
+        "topic": "reports.follow.${follow_id}",
+        "while_busy": "all",
+        "allow_own_events": true
+      }
+    }
+  ]
+}

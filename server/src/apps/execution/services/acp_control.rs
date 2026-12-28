@@ -334,6 +334,30 @@ async fn put_raw_blob(
 ) -> Result<StoredBlobEntry> {
 	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
 	let size = bytes.len() as u64;
+	put_raw_blob_from_reader(
+		outside,
+		store,
+		tenant,
+		holder_kind,
+		holder_id,
+		digest,
+		size,
+		Box::pin(std::io::Cursor::new(bytes)),
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn put_raw_blob_from_reader(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	holder_kind: &str,
+	holder_id: &str,
+	digest: Digest,
+	size: u64,
+	reader: aidash_application::ports::blob_store::BlobReader,
+) -> Result<StoredBlobEntry> {
 	let blobs = store.capabilities.blob_store().await?;
 	blobs
 		.put_generation(
@@ -342,7 +366,7 @@ async fn put_raw_blob(
 			digest,
 			size,
 			StorageGeneration::UNFENCED,
-			Box::pin(std::io::Cursor::new(bytes)),
+			reader,
 		)
 		.await?;
 	// Register both the object and its live `core_blob_references` row in the
@@ -561,7 +585,7 @@ pub(crate) async fn prepare_job(
 	profile_mode: AcpProfileMode,
 	job: Value,
 	files: Vec<Value>,
-	input_bytes: BTreeMap<Uuid, Vec<u8>>,
+	input_blobs: BTreeMap<Uuid, StoredBlobEntry>,
 	prior_exchange: Option<Uuid>,
 ) -> Result<String> {
 	let now = Utc::now();
@@ -576,22 +600,6 @@ pub(crate) async fn prepare_job(
 		.as_u64()
 		.unwrap_or(600)
 		.clamp(1, 3600);
-
-	// Stage input files into `BlobStore` outside PostgreSQL transactions.
-	let mut input_blobs = BTreeMap::new();
-	for (file_id, bytes) in input_bytes {
-		let holder_id = format!("{job_id}/{file_id}");
-		let entry = put_raw_blob(
-			outside,
-			store,
-			&profile.tenant,
-			"acp_input",
-			&holder_id,
-			bytes,
-		)
-		.await?;
-		input_blobs.insert(file_id, entry);
-	}
 
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	// Inspect existing profile state, verify/acquire checkout lease if needed,

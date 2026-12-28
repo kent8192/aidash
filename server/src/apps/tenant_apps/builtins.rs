@@ -111,7 +111,12 @@ pub fn default_cdn_allowlist() -> Vec<String> {
 /// Computes a deterministic UUID for one `(app_id, version)` built-in package
 /// so its identity stays stable across restarts without extra tables.
 pub fn builtin_version_id(app_id: &str, version: &str) -> Uuid {
-	let digest = Sha256::digest(format!("aidash:builtin:{app_id}@{version}").as_bytes());
+	stable_id(&format!("aidash:builtin:{app_id}@{version}"))
+}
+
+/// A UUID that is always the same for `name`.
+pub(super) fn stable_id(name: &str) -> Uuid {
+	let digest = Sha256::digest(name.as_bytes());
 	let mut bytes = [0_u8; 16];
 	bytes.copy_from_slice(&digest[..16]);
 	// Stamp RFC 4122 version/variant bits on the deterministic hash digest.

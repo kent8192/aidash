@@ -327,33 +327,21 @@ impl Controller {
 	}
 
 	fn patch_leader_label(&self, leader: bool) {
-		let (Some(pod_name), Some(namespace)) = (
-			std::env::var("AIDASH_RUNNER_POD_NAME")
-				.ok()
-				.filter(|v| !v.is_empty()),
-			std::env::var("AIDASH_RUNNER_POD_NAMESPACE")
-				.ok()
-				.filter(|v| !v.is_empty()),
-		) else {
+		let Some((pod_name, namespace)) = leader_label_target() else {
 			return;
 		};
 		let role = if leader { "leader" } else { "standby" };
 		tokio::spawn(async move {
-			let Ok(client) = kube::Client::try_default().await else {
-				return;
-			};
-			let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
-				kube::Api::namespaced(client, &namespace);
-			let patch = kube::api::Patch::Merge(serde_json::json!({
-				"metadata": { "labels": { "aidash.run/runner-role": role } }
-			}));
-			if let Err(err) = pods
-				.patch(&pod_name, &kube::api::PatchParams::default(), &patch)
-				.await
-			{
-				tracing::warn!(%err, pod = %pod_name, role, "failed to update Runner leader label");
-			}
+			let _ = apply_leader_label(&pod_name, &namespace, role).await;
 		});
+	}
+
+	async fn patch_leader_label_now(&self, leader: bool) -> bool {
+		let Some((pod_name, namespace)) = leader_label_target() else {
+			return true;
+		};
+		let role = if leader { "leader" } else { "standby" };
+		apply_leader_label(&pod_name, &namespace, role).await
 	}
 
 	pub async fn initialize(&self) -> anyhow::Result<()> {
@@ -478,13 +466,28 @@ impl Controller {
 			}
 		};
 		let supervise = async move {
+			use std::sync::atomic::{AtomicU8, Ordering};
+			const LABEL_UNKNOWN: u8 = 0;
+			const LABEL_STANDBY: u8 = 1;
+			const LABEL_LEADER: u8 = 2;
+			let last_label = AtomicU8::new(LABEL_UNKNOWN);
 			let mut active_epoch: Option<u64> = initial;
 			loop {
 				let current = *leader_rx.borrow_and_update();
 				let Some(epoch) = current else {
 					self.set_leader_ready(false);
+					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 					active_epoch = None;
-					if leader_rx.changed().await.is_err() {
+					if self.patch_leader_label_now(false).await {
+						last_label.store(LABEL_STANDBY, Ordering::Relaxed);
+					}
+					if tokio::time::timeout(
+						std::time::Duration::from_secs(5),
+						leader_rx.changed(),
+					)
+					.await
+					.is_ok_and(|res| res.is_err())
+					{
 						break;
 					}
 					continue;
@@ -493,6 +496,7 @@ impl Controller {
 				let work = async {
 					if need_hydrate {
 						self.set_leader_ready(false);
+						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 						if let Err(err) = pg.hydrate_into(&self.global_root) {
 							tracing::warn!(%err, "runner journal hydration failed; stepping down");
 							pg.release_lease();
@@ -506,6 +510,7 @@ impl Controller {
 						}
 					}
 					self.set_leader_ready(true);
+					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 					// Retry incomplete recovery (for example, a transient Kubernetes
 					// listing or Pod-stop error during recover_isolated) within the
 					// current leadership epoch while keeping supervision active.
@@ -522,6 +527,14 @@ impl Controller {
 						interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 						loop {
 							interval.tick().await;
+							// Reconcile the Pod's leader label until Kubernetes accepts it so
+							// transient API failures never strand the Runner Service without
+							// a selected leader endpoint.
+							if last_label.load(Ordering::Relaxed) != LABEL_LEADER
+								&& self.patch_leader_label_now(true).await
+							{
+								last_label.store(LABEL_LEADER, Ordering::Relaxed);
+							}
 							tokio::join!(
 								self.monitor_tasks(),
 								self.observe_allocations(),
@@ -535,6 +548,7 @@ impl Controller {
 					() = work => {
 						// Activation/hydration failed for this epoch; wait for a change.
 						self.set_leader_ready(false);
+						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 						active_epoch = None;
 						if leader_rx.changed().await.is_err() {
 							break;
@@ -543,11 +557,13 @@ impl Controller {
 					changed = leader_rx.changed() => {
 						if changed.is_err() {
 							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 							break;
 						}
 						let next = *leader_rx.borrow();
 						if next != Some(epoch) {
 							self.set_leader_ready(false);
+							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 							active_epoch = None;
 						} else {
 							active_epoch = Some(epoch);
@@ -569,6 +585,41 @@ impl Controller {
 				self.observe_allocations(),
 				self.sample_storage()
 			);
+		}
+	}
+}
+
+fn leader_label_target() -> Option<(String, String)> {
+	let pod_name = std::env::var("AIDASH_RUNNER_POD_NAME")
+		.ok()
+		.filter(|v| !v.is_empty())?;
+	let namespace = std::env::var("AIDASH_RUNNER_POD_NAMESPACE")
+		.ok()
+		.filter(|v| !v.is_empty())?;
+	Some((pod_name, namespace))
+}
+
+async fn apply_leader_label(pod_name: &str, namespace: &str, role: &str) -> bool {
+	let client = match kube::Client::try_default().await {
+		Ok(client) => client,
+		Err(err) => {
+			tracing::warn!(%err, pod = %pod_name, role, "failed to create Kubernetes client for Runner leader label");
+			return false;
+		}
+	};
+	let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
+		kube::Api::namespaced(client, namespace);
+	let patch = kube::api::Patch::Merge(serde_json::json!({
+		"metadata": { "labels": { "aidash.run/runner-role": role } }
+	}));
+	match pods
+		.patch(pod_name, &kube::api::PatchParams::default(), &patch)
+		.await
+	{
+		Ok(_) => true,
+		Err(err) => {
+			tracing::warn!(%err, pod = %pod_name, role, "failed to update Runner leader label");
+			false
 		}
 	}
 }

@@ -943,16 +943,11 @@ impl Controller {
 
 	pub(crate) fn clear_isolated_create_intent(&self, operation: Uuid) -> anyhow::Result<()> {
 		let dir = self.isolated_intent_dir();
-		match fs::remove_file(self.isolated_intent_path(operation)) {
-			Ok(()) => {
-				if let Ok(handle) = File::open(&dir) {
-					handle.sync_all()?;
-				}
-				Ok(())
-			}
-			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-			Err(error) => Err(error.into()),
+		crate::journal::remove(&self.isolated_intent_path(operation))?;
+		if let Ok(handle) = File::open(&dir) {
+			handle.sync_all()?;
 		}
+		Ok(())
 	}
 
 	/// Clear a create-intent file only when the registered allocation's
