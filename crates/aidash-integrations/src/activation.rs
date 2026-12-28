@@ -203,10 +203,13 @@ impl Broker {
 					.await
 					.map_err(|_| unavailable())?
 			} else {
-				stream
-					.get_consumer("workers-v1")
-					.await
-					.map_err(|_| unavailable())?
+				match stream.get_consumer("workers-v1").await {
+					Ok(existing) => existing,
+					Err(_) => stream
+						.get_or_create_consumer("workers-v1", config.clone())
+						.await
+						.map_err(|_| unavailable())?,
+				}
 			};
 			let actual = &consumer.cached_info().config;
 			if actual.ack_policy != config.ack_policy

@@ -1472,14 +1472,29 @@ pub(crate) async fn reconcile(
 							operation.result[name] = value;
 						}
 					}
+					if observation.state.settled()
+						&& !matches!(
+							operation.state,
+							OperationState::Running | OperationState::Cancelling
+						) {
+						scope
+							.schedule_direct_control_cleanup(&operation, id)
+							.await?;
+					}
 					persist(scope, &mut operation, before).await
 				})
 			})
 			.await?;
-			if observation.state.settled() {
-				let _ = repository
+			if observation.state.settled()
+				&& let Err(error) = repository
 					.direct_control_finish(outside, snapshot, id)
-					.await;
+					.await
+			{
+				tracing::warn!(
+					operation_id = %id,
+					?error,
+					"ACP direct-control cleanup deferred to durable retry queue"
+				);
 			}
 			Ok(())
 		}

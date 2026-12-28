@@ -394,6 +394,10 @@ pub(crate) struct ProfileCoordinatorState {
 	/// Active direct-control ACP jobs keyed by job Operation ID (ADR 0269).
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub direct_control_jobs: std::collections::BTreeMap<Uuid, DirectControlJobState>,
+	/// Direct-control ACP job IDs awaiting durable `core_blob_references`
+	/// cleanup after settlement, cancellation, or stale reaping (ADR 0269).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	pub pending_cleanup_jobs: std::collections::BTreeSet<Uuid>,
 	/// Completed encrypted `/session` archives keyed by exchange ID so follow-up
 	/// turns can resume on any Cluster Node (ADR 0269).
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -468,12 +472,17 @@ impl ProfileCoordinatorState {
 		(hold, is_new)
 	}
 
-	fn due_at(&self) -> Option<DateTime<Utc>> {
-		KINDS
+	fn due_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+		let holds = KINDS
 			.into_iter()
 			.filter_map(|kind| self.hold(kind))
 			.map(|hold| hold.check_at)
-			.min()
+			.min();
+		if self.pending_cleanup_jobs.is_empty() {
+			holds
+		} else {
+			Some(holds.map_or(now, |at| at.min(now)))
+		}
 	}
 }
 
@@ -705,7 +714,7 @@ impl Locked {
 
 	async fn save(mut self, tx: &mut dyn TransactionExecutor, now: DateTime<Utc>) -> Result<()> {
 		self.row.state = Json(serde_json::to_value(&self.state)?);
-		self.row.due_at = self.state.due_at();
+		self.row.due_at = self.state.due_at(now);
 		self.row.updated_at = now;
 		ExternalAgentProfile::objects()
 			.save_with_executor(tx, &self.row)
@@ -1999,7 +2008,42 @@ pub(crate) async fn tick(
 			.defer_to_sweep();
 	}
 	locked.save(tx.as_mut(), now).await?;
-	tx.commit().await
+	tx.commit().await?;
+	if !seen.pending_cleanup_jobs.is_empty() {
+		crate::apps::execution::services::acp_control::flush_pending_cleanup(
+			outside, store, &profile,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// Remove `job_id` from active direct-control state, release its checkout
+/// lease if still owned, and durably queue its blob-reference cleanup inside
+/// the caller's transaction (respects lock order: Card, Run, profile).
+pub(crate) async fn enqueue_cleanup(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	job_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let Some(mut locked) = Locked::load(tx, profile).await? else {
+		return Ok(());
+	};
+	let removed = locked.state.direct_control_jobs.remove(&job_id).is_some();
+	let released_lease = locked
+		.state
+		.checkout_lease
+		.as_ref()
+		.is_some_and(|lease| lease.operation_id == job_id);
+	if released_lease {
+		locked.state.checkout_lease = None;
+	}
+	if removed || released_lease {
+		locked.state.pending_cleanup_jobs.insert(job_id);
+		locked.save(tx, now).await?;
+	}
+	Ok(())
 }
 
 impl Locked {
@@ -2442,19 +2486,19 @@ mod tests {
 	#[test]
 	fn a_profile_is_due_when_its_earliest_hold_is() {
 		let mut state = ProfileCoordinatorState::default();
-		assert_eq!(state.due_at(), None);
+		assert_eq!(state.due_at(at(0)), None);
 		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "sign in", at(0));
 		assert!(is_new);
 		hold.check_at = at(90);
 		let (hold, _) = state.join(ProfileHoldKind::ApiKey, 1, "key", at(0));
 		hold.check_at = at(30);
-		assert_eq!(state.due_at(), Some(at(30)));
+		assert_eq!(state.due_at(at(0)), Some(at(30)));
 		// A second waiter joins the same hold and has it looked at again.
 		let first = state.sign_in.clone().unwrap();
 		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "again", at(10));
 		assert!(!is_new);
 		assert_eq!(hold.hold_id, first.hold_id);
-		assert_eq!(state.due_at(), Some(at(10)));
+		assert_eq!(state.due_at(at(10)), Some(at(10)));
 	}
 
 	#[test]

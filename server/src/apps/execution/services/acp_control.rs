@@ -822,11 +822,18 @@ pub(crate) async fn prepare_job(
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
-				// Reap stale direct-control entries older than 24 hours.
+				// Reap stale direct-control entries older than 24 hours and queue
+				// their blob references for durable cleanup.
 				let cutoff = now - chrono::Duration::hours(24);
+				let mut reaped = Vec::new();
 				state.direct_control_jobs.retain(|existing_id, entry| {
-					*existing_id == job_id || entry.updated_at >= cutoff
+					let keep = *existing_id == job_id || entry.updated_at >= cutoff;
+					if !keep {
+						reaped.push(*existing_id);
+					}
+					keep
 				});
+				state.pending_cleanup_jobs.extend(reaped);
 				state
 					.direct_control_jobs
 					.entry(job_id)
@@ -852,6 +859,8 @@ pub(crate) async fn prepare_job(
 			.await
 		})
 		.await?;
+
+	let _ = flush_pending_cleanup(outside, store, profile).await;
 
 	let claims = AcpOperationClaims {
 		operation_id: job_id,
@@ -919,6 +928,7 @@ pub(crate) async fn refresh_job_token(
 		.as_u64()
 		.unwrap_or(600)
 		.clamp(1, 3600);
+
 	let claims = AcpOperationClaims {
 		operation_id: job_id,
 		run_id,
@@ -933,8 +943,9 @@ pub(crate) async fn refresh_job_token(
 	mint_token(seed_key, &claims).map(Some)
 }
 
-/// Remove a settled or cancelled direct-control job from PostgreSQL and release
-/// any remaining profile checkout lease it held.
+/// Remove a settled or cancelled direct-control job from PostgreSQL, release
+/// any remaining profile checkout lease it held, and durably queue/drain
+/// `core_blob_references` cleanup so transient failures are retried.
 pub(crate) async fn finish_job(
 	outside: &mut OutsideTx,
 	store: &Store,
@@ -948,6 +959,7 @@ pub(crate) async fn finish_job(
 		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::mutate_profile_state(tx.as_mut(), profile, now, |state, _| {
 				state.direct_control_jobs.remove(&job_id);
+				state.pending_cleanup_jobs.insert(job_id);
 				if state
 					.checkout_lease
 					.as_ref()
@@ -961,14 +973,70 @@ pub(crate) async fn finish_job(
 		})
 		.await?;
 	drop_local(job_id);
-	release_acp_job_refs(
-		outside,
-		store,
-		&profile.tenant,
-		&profile.scope_key(),
-		job_id,
-	)
-	.await?;
+	flush_pending_cleanup(outside, store, profile).await
+}
+
+/// Release `core_blob_references` for every job in `pending_cleanup_jobs`,
+/// removing each ID only after its reference deletion commits.
+pub(crate) async fn flush_pending_cleanup(
+	outside: &mut OutsideTx,
+	store: &Store,
+	profile: &AcpProfileKey,
+) -> Result<()> {
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let pending = store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, _| {
+				Ok(state
+					.pending_cleanup_jobs
+					.iter()
+					.copied()
+					.collect::<Vec<_>>())
+			})
+			.await
+		})
+		.await?
+		.unwrap_or_default();
+	if pending.is_empty() {
+		return Ok(());
+	}
+	let profile_scope = profile.scope_key();
+	let mut released = Vec::with_capacity(pending.len());
+	let mut first_error = None;
+	for job_id in pending {
+		match release_acp_job_refs(outside, store, &profile.tenant, &profile_scope, job_id).await {
+			Ok(()) => released.push(job_id),
+			Err(error) => {
+				if first_error.is_none() {
+					first_error = Some(error);
+				}
+			}
+		}
+	}
+	if !released.is_empty() {
+		let now = Utc::now();
+		store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				external_agent_profiles::mutate_profile_state(
+					tx.as_mut(),
+					profile,
+					now,
+					|state, _| {
+						for job_id in &released {
+							state.pending_cleanup_jobs.remove(job_id);
+						}
+						Ok(())
+					},
+				)
+				.await
+			})
+			.await?;
+	}
+	if let Some(error) = first_error {
+		return Err(error);
+	}
 	Ok(())
 }
 

@@ -407,6 +407,22 @@ fn copy_tree_no_symlink(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
 	Ok(())
 }
 
+/// Remove harness session directories from `/profile` before packing the
+/// credential bundle so session history (up to 256 MiB) is persisted only
+/// in `/session` and never bloats `/profile` (128 MiB limit) (ADR 0269).
+fn remove_home_sessions(harness: Harness, profile_dir: &Path) -> Result<(), Box<dyn Error>> {
+	for rel in home_session_dirs(harness) {
+		let target = profile_dir.join(rel);
+		match fs::symlink_metadata(&target) {
+			Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&target)?,
+			Ok(_) => fs::remove_file(&target)?,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+			Err(err) => return Err(err.into()),
+		}
+	}
+	Ok(())
+}
+
 fn restore_home_sessions(
 	harness: Harness,
 	session_dir: &Path,
@@ -691,6 +707,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	if (manifest.profile_writable || authenticated)
 		&& !matches!(reply.outcome, JobOutcome::Failed { .. })
 	{
+		remove_home_sessions(manifest.job.harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
 		control
 			.upload_bytes("/profile", packed, "application/gzip")

@@ -664,6 +664,23 @@ impl OperationReconciliationScope for Scope<'_> {
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		Some(self.store.capabilities.0.approval_seconds)
 	}
+	async fn schedule_direct_control_cleanup(
+		&mut self,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<()> {
+		let Some(profile) = snapshot_profile(snapshot) else {
+			return Ok(());
+		};
+		external_agent_profiles::enqueue_cleanup(
+			self.access.tx.as_mut(),
+			&profile,
+			job_id,
+			chrono::Utc::now(),
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn external_agent_permission(
 		&mut self,
 		request: ExternalAgentPermission,

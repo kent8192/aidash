@@ -105,9 +105,9 @@ impl Login {
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
 			acknowledge(outside, runner, self.job_id).await?;
-			let _ = repository
+			repository
 				.direct_control_finish(outside, snapshot, self.job_id)
-				.await;
+				.await?;
 			return in_scope(repository, outside, snapshot, move |scope, _| {
 				Box::pin(async move {
 					let Some((loaded, current_cancelling)) =

@@ -417,4 +417,14 @@ pub trait OperationReconciliationScope: Send {
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		None
 	}
+	/// Durably queue direct-control ACP blob-reference cleanup inside the
+	/// operation-settlement transaction (ADR 0269) so transient post-commit
+	/// cleanup failures are retried by the profile coordinator sweep.
+	async fn schedule_direct_control_cleanup(
+		&mut self,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<()> {
+		Ok(())
+	}
 }
