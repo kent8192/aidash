@@ -12027,6 +12027,100 @@ async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent
 	cleanup(f, &url, &schema).await;
 }
 
+/// Every Agent binds the preinstalled memory tools by default, and a Run uses
+/// them without a Catalog Approval. Saving a Generation Policy, carrying an
+/// approval to a new version and the Workbench preview follow the same rule.
+#[rstest::rstest]
+#[tokio::test]
+async fn preinstalled_memory_tools_need_no_approval_outside_a_run(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, body) = app.post_as(
+		&token,
+		"/api/authorization/acme/catalog",
+		json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":true,"expected_revision":1,"carry_over":true,"scope":"node"}),
+	).await;
+	assert_eq!(status, 200, "{body}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
+
+	// Act and assert: a new version keeps the approval.
+	agent.version = "1.0.1".into();
+	let (status, registered) = app.post_as(&token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{registered}");
+	let outcome = registered["carry_results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["node"] == node.as_str())
+		.unwrap();
+	assert_eq!(outcome["unapproved_dependencies"], json!([]), "{outcome}");
+	assert_eq!(outcome["carried"], true, "{outcome}");
+
+	// Act and assert: the Workbench shows the tools as available.
+	let (status, preview) = app
+		.post_as(
+			&token,
+			"/api/workbench/versions/research/1.0.0/permissions",
+			json!({"tenant":"acme","subject":"alice"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{preview}");
+	let memory_tools: Vec<_> = preview["rows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|row| {
+			row["reference"]["id"]
+				.as_str()
+				.is_some_and(|id| id.starts_with("aidash.memory_"))
+		})
+		.collect();
+	assert!(!memory_tools.is_empty(), "{preview}");
+	assert!(
+		memory_tools
+			.iter()
+			.all(|row| row["catalog_enabled"] == true),
+		"{memory_tools:?}"
+	);
+
+	// Act and assert: a Generation Policy takes the Agent as its template, until
+	// the Tenant switches the tools off.
+	let mut template = json!(agent);
+	template["id"] = json!("research-template");
+	template["capabilities"] = json!(["special.research"]);
+	let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":true,"limits":{"max_agents":4,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600}});
+	let (status, saved) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":0,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	sqlx::query(
+		"INSERT INTO tenant_execution_settings (tenant, lease_recovery_limit, disabled_preinstalled_tools, revision, updated_at, updated_by) \
+		 VALUES ('acme', 2, '[\"aidash.memory_lookup\"]', 1, now(), 'test')",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (status, refused) = app
+		.post_as(
+			&token,
+			"/api/generation/acme/policies/switched-off",
+			json!({"expected_revision":0,"spec":spec}),
+		)
+		.await;
+	assert_eq!(status, 400, "{refused}");
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn native_run_inspection_and_the_next_model_request_agree_on_a_persons_answer(
