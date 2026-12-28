@@ -1,3 +1,4 @@
+DROP INDEX memory_documents_body_nfkc_trgm;
 DROP INDEX memory_documents_full_text;
 DROP INDEX memory_document_sources_tuple;
 DROP INDEX memory_documents_active_path;

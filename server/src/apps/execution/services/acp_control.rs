@@ -58,6 +58,12 @@ const MAX_PROFILE_BYTES: usize = 128 << 20;
 const MAX_SESSION_BYTES: usize = 256 << 20;
 const MAX_OUTPUT_BYTES: u64 = 1 << 30;
 const MAX_OUTPUT_CHUNK_BYTES: usize = 16 << 20;
+/// Envelope headroom on `POST /internal/acp/v1/jobs/{id}/complete` beyond the
+/// 4 MiB history report budget for reply metadata and artifact receipts.
+const COMPLETE_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_COMPLETE_BYTES: usize =
+	crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
+		+ COMPLETE_ENVELOPE_BYTES;
 const MAX_SESSION_ARCHIVES_PER_PROFILE: usize = 64;
 const PERMISSION_POLL_SLICE: Duration = Duration::from_secs(15);
 const CALLBACK_POLL_SLICE: Duration = Duration::from_secs(10);

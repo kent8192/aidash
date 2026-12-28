@@ -335,8 +335,10 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 					})
 			}) {
 			16 * 1024 * 1024
-		} else if method == http::Method::POST && matches!(suffix, "history" | "complete") {
+		} else if method == http::Method::POST && suffix == "history" {
 			crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
+		} else if method == http::Method::POST && suffix == "complete" {
+			crate::apps::execution::services::acp_control::MAX_COMPLETE_BYTES
 		} else {
 			BODY_LIMIT
 		}

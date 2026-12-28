@@ -877,6 +877,9 @@ def migrate(cluster, identity, sha, demo_people=None, fork=False, output=None):
             for role_key, iam_user in sorted(cloudsql["iam_users"].items())
             if role_key in supported_role_keys
         )
+        # The migration IAM user holds `cloudsqlsuperuser` via
+        # `modules/environment/cloudsql.tf`, so `setup-roles` can bootstrap
+        # `aidash_*` roles, default privileges, and extensions before `migrate`.
         container["args"] = [
             f"aidash setup-roles --superuser-url \"$DATABASE_URL\" {role_maps} "
             "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"

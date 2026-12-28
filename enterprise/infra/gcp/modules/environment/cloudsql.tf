@@ -93,6 +93,11 @@ resource "google_sql_user" "workload" {
   instance = var.cloudsql.instance_name
   name     = each.value
   type     = "CLOUD_IAM_SERVICE_ACCOUNT"
+  // Only the dedicated migration principal receives Cloud SQL's managed
+  // PostgreSQL admin role so `aidash setup-roles` can create aidash_* roles,
+  // configure default privileges, transfer database ownership, and install
+  // extensions (ADR 0267); runtime workloads remain unprivileged.
+  database_roles = each.key == "migration" ? ["cloudsqlsuperuser"] : null
 }
 
 resource "google_sql_user" "memory_jobs" {
