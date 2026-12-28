@@ -959,9 +959,9 @@ fn validate_claim_tenant(
 			let store = store.clone();
 			let claimed = claimed.clone();
 			tokio::spawn(async move {
-				crate::database::run_owner(crate::database::run_root(async |outside| {
+				crate::database::provider_io::run_root(async |outside| {
 					release_unexecuted_claim(outside, &store, &claimed, dispatch_state).await
-				}))
+				})
 				.await;
 			});
 			Err(error.into())

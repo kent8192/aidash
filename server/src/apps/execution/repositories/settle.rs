@@ -2545,9 +2545,9 @@ pub(super) fn wake_interventions(store: &Store, scope: TenancyScope, card: Uuid)
 	tokio::spawn(async move {
 		let _turn = turn;
 		tokio::time::sleep(FIRST_BACKOFF).await;
-		crate::database::run_owner(crate::database::run_root(async |outside| {
+		crate::database::provider_io::run_root(async |outside| {
 			deliver(outside, &store, &scope, card).await
-		}))
+		})
 		.await;
 	});
 }
