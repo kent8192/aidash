@@ -980,14 +980,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	};
 	let seed_builtins = |node: &str, model: Entry| {
 		let mut entries = BTreeMap::from([("model".into(), model)]);
-		for mut builtin in crate::test_support::builtin_entries(node) {
-			// The receiver still declares the version a pre-0138 pin moves to.
-			if matches!(
-				builtin.id.as_str(),
-				"aidash.capability_describe" | "aidash.capability_load"
-			) {
-				builtin.version = "1.1.0".into();
-			}
+		for builtin in crate::test_support::builtin_entries(node) {
 			entries.entry(builtin.id.clone()).or_insert(builtin);
 		}
 		for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
@@ -1036,7 +1029,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	{
 		assert_eq!(
 			binding["target"],
-			json!({"registry_deployment":"aidash://receiver","id":id,"version":"1.1.0"})
+			json!({"registry_deployment":"aidash://receiver","id":id,"version":"1.2.0"})
 		);
 	}
 	assert!(deps.contains(&r("model")));
@@ -1110,8 +1103,8 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		"aidash://receiver"
 	);
 
-	// 3. Same-deployment frozen pre-0138 package with explicit 1.0.0 describe/load
-	// pins re-pins them to 1.1.0 against the receiving tenant's seeded built-ins.
+	// 3. Same-deployment frozen package with explicit 1.1.0 describe and 1.0.0 load
+	// pins re-pins them to 1.2.0 against the receiving tenant's seeded built-ins.
 	let local_node = "aidash://local";
 	let mut frozen_local = pre_0138_revision_entry;
 	frozen_local.config["bindings"] = json!([
@@ -1122,7 +1115,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		},
 		{
 			"kind": "tool",
-			"target": {"registry_deployment": local_node, "id": "aidash.capability_describe", "version": "1.0.0"},
+			"target": {"registry_deployment": local_node, "id": "aidash.capability_describe", "version": "1.1.0"},
 			"narrow": {}
 		},
 		{
@@ -1179,7 +1172,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		matches!(
 			b["target"]["id"].as_str(),
 			Some("aidash.capability_describe" | "aidash.capability_load")
-		) && b["target"]["version"] == "1.1.0"
+		) && b["target"]["version"] == "1.2.0"
 	}));
 
 	// Caller-supplied retired budget keys in `config` must still be strictly rejected.

@@ -72,6 +72,9 @@ impl Catalog {
 					| "workspace_message"
 					| "subnode_task"
 					| "skill_asset_read"
+					| "capability_search"
+					| "capability_describe"
+					| "capability_load"
 					| "agent_discover"
 					| "task_create" | "task_delegate"
 			) {
