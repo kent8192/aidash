@@ -601,6 +601,7 @@ impl DashboardSession {
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 		identity: Uuid,
+		provider_session: Option<Uuid>,
 		idle_seconds: i64,
 		access_expires_at: Option<DateTime<Utc>>,
 	) -> Result<()> {
@@ -624,6 +625,9 @@ impl DashboardSession {
 				)),
 			)
 			.to_owned();
+		if let Some(sid) = provider_session {
+			current.and_where(Expr::col("provider_sid").eq(Expr::value(sid.to_string())));
+		}
 		if let Some(expires) = access_expires_at {
 			current.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}

@@ -239,7 +239,7 @@ jobs:
           scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
-        run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
+        run: cargo test --locked --no-fail-fast --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
   build-server-release:
     name: Build shared server binaries
     needs: scope
@@ -344,7 +344,7 @@ jobs:
         with:
           persist-credentials: false
       - if: matrix.arch == 'amd64'
-        run: cargo test --manifest-path runner/Cargo.toml --locked
+        run: cargo test --locked --no-fail-fast --manifest-path runner/Cargo.toml
       - name: Verify Runner and Guard CLI and workload mTLS
         if: matrix.arch == 'amd64'
         run: |
@@ -842,7 +842,7 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          scripts/measure-server-rustc.py cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
+          scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
     needs: scope

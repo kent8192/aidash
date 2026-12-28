@@ -1169,10 +1169,9 @@ async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal
 	assert_eq!(slot.pod.unwrap().state, PodState::Running);
 	let commands = rig.commands(layer).await;
 	assert!(
-		!commands.iter().any(|c| matches!(
-			c,
-			Command::ReturnReservation { .. } | Command::StopPod { .. }
-		)),
+		!commands
+			.iter()
+			.any(|c| matches!(c, Command::ReturnReservation | Command::StopPod { .. })),
 		"stale VolumeGone must not queue ReturnReservation or StopPod: {commands:?}"
 	);
 }

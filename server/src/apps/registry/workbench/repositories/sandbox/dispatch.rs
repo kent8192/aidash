@@ -35,8 +35,10 @@ impl RealDispatchRepository for Repository {
 		let capabilities = self.store.capabilities.clone();
 		Box::pin(async move {
 			let tenancy = actor.tenancy()?;
+			let checked = actor.checked_source(outside, pool).await?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
+					tx.checked_actor = checked;
 					let mut scope = Scope {
 						tx,
 						actor,
@@ -62,7 +64,7 @@ impl RealDispatchScope for Scope<'_> {
 		if let Actor::Subject(identity) = &self.actor {
 			let policy = self.tx.pool().dashboard_policy();
 			identity
-				.lock_native(self.tx, false, policy.as_ref())
+				.lock_native(self.tx.checked_actor, self.tx, false, policy.as_ref())
 				.await?;
 		}
 		Ok(())

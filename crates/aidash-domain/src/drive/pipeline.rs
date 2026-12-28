@@ -18,6 +18,9 @@ pub enum PublicationState {
 	Pending,
 	#[serde(rename = "awaiting_review")]
 	AwaitingReview,
+	/// A review asked for changes, so the Run's proposal was withdrawn.
+	#[serde(rename = "superseded")]
+	Superseded,
 	#[serde(rename = "finished")]
 	Finished,
 	#[serde(rename = "failed")]
@@ -28,6 +31,7 @@ impl PublicationState {
 		match self {
 			Self::Pending => "pending",
 			Self::AwaitingReview => "awaiting_review",
+			Self::Superseded => "superseded",
 			Self::Finished => "finished",
 			Self::Failed => "failed",
 		}

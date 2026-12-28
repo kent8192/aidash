@@ -130,6 +130,7 @@ fn data_that_looks_like_an_error_stays_done(#[case] tool: &str, #[case] receipt:
 	task::TaskRefusal::DelegatedUnderOtherAuthority,
 	"delegated_under_other_authority"
 )]
+#[case::remote_goal(task::TaskRefusal::RemoteGoalPinned, "remote_goal_pinned")]
 #[case::unrecorded(
 	task::TaskRefusal::DelegationUnrecorded { task: Some(ID), words: words() },
 	"delegation_unrecorded"
