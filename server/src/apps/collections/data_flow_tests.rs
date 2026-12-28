@@ -644,7 +644,13 @@ async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
 		next.read_everything(1000, 1).await["errors"],
 		unapproved["errors"]
 	);
-	assert_eq!(next.outputs().await, ALL);
+	// It read nothing either, so it may write all but the measurement.
+	assert_eq!(
+		next.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
 }
 
 #[rstest]
@@ -674,7 +680,7 @@ async fn a_duty_from_an_app_reads_no_further_than_its_placement(
 		&world.alice,
 		Method::POST,
 		"/api/app-placements",
-		json!({"app_id": "aidash.collection-view", "scope": "tenant", "name": "Board",
+		json!({"app_id": "aidash.reports", "scope": "tenant", "name": "Board",
 			"allowed_nodes": [world.a, world.b], "settings": {}}),
 	)
 	.await;
