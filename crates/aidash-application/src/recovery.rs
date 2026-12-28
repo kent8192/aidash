@@ -32,6 +32,7 @@ pub enum Pause {
 	/// The bounded retries of a refusal only a person can end are spent.
 	OperatorNeeded,
 	PlanAllowance,
+	ThrottleExhausted,
 	Node,
 }
 
@@ -44,9 +45,11 @@ impl Pause {
 			Self::AccountSuspended(_) => Kind::AccountSuspended,
 			Self::Budget => Kind::BudgetStop,
 			Self::MediaRoute => Kind::MediaRoute,
-			Self::Service | Self::OperatorNeeded | Self::PlanAllowance | Self::Node => {
-				Kind::OutageExhausted
-			}
+			Self::Service
+			| Self::OperatorNeeded
+			| Self::PlanAllowance
+			| Self::ThrottleExhausted
+			| Self::Node => Kind::OutageExhausted,
 		}
 	}
 	pub fn event(self) -> aidash_domain::run_state::RunEventKind {
@@ -59,6 +62,7 @@ impl Pause {
 			Self::MediaRoute => RunEventKind::MediaRouteBlocked,
 			Self::Service | Self::OperatorNeeded => RunEventKind::ServiceUnavailable,
 			Self::PlanAllowance => RunEventKind::PlanAllowanceExhausted,
+			Self::ThrottleExhausted => RunEventKind::ThrottleExhausted,
 			Self::Node => RunEventKind::NodeUnreachable,
 		}
 	}
@@ -128,22 +132,7 @@ pub struct ProviderThrottle {
 	pub reason: String,
 }
 
-/// A real retry is already scheduled for this authorized dependency.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("{service} is waiting for recovery ({reason})")]
-pub struct DependencyWait {
-	pub service: String,
-	pub reason: String,
-	/// The manager or operator the representative asked for help, if any.
-	pub asked: Option<String>,
-	/// The shared dependency outage row (`dependency_outages.id`) when coordinated.
-	pub outage_id: Option<String>,
-	/// `next_try` is this Run's own probe of the shared Outage, so it must wake then.
-	/// Otherwise `next_try` is only a safety net and a wake may already be saved.
-	pub probes: bool,
-	pub started_at: chrono::DateTime<chrono::Utc>,
-	pub next_try: chrono::DateTime<chrono::Utc>,
-}
+pub use aidash_domain::outages::DependencyWait;
 
 /// The shared provider gate parked this attempt before entering the adapter.
 /// A wait returned after an HTTP failure has no such guarantee.
@@ -214,6 +203,7 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	ProjectionRetired(String),
+	ExposureRetired(String),
 	/// A database failure that waiting cannot fix. The Run ends with it as
 	/// its Terminal Cause (#1848).
 	Database(String),
@@ -246,6 +236,29 @@ impl From<ExecutionFailure> for StepFailure {
 }
 
 impl ExecutionFailure {
+	/// Both the background delivery worker and normal execution recover
+	/// through the same typed decision. No diagnostic text is interpreted.
+	pub fn delivery_failure(&self) -> aidash_domain::run_state::machine::DeliveryFailure {
+		use aidash_domain::run_state::machine::DeliveryFailure;
+		if self.retryable()
+			|| matches!(
+				self,
+				Self::DatabaseUnavailable
+					| Self::Deferred
+					| Self::NodeUnreachable { .. }
+					| Self::ServiceOutage(_)
+					| Self::DependencyWait(_)
+					| Self::TaskPodCapacityPending(_)
+					| Self::ToolRetry { .. }
+					| Self::DeciderOutage
+					| Self::Semantic(SemanticFailure::Unavailable | SemanticFailure::Pending)
+			) {
+			DeliveryFailure::Transient(self.message())
+		} else {
+			DeliveryFailure::Refused(self.message())
+		}
+	}
+
 	/// The fixed code a retry after this failure records as the Run's Last
 	/// Transient Error (#1848). None for a failure the Run does not retry.
 	pub fn transient_error(&self) -> Option<aidash_domain::run_state::TransientError> {
@@ -291,6 +304,7 @@ impl ExecutionFailure {
 			| Self::MediaRoute(_)
 			| Self::QueueLimit
 			| Self::ProjectionRetired(_)
+			| Self::ExposureRetired(_)
 			| Self::Boundary { .. }
 			| Self::Other(_) => WaitKind::Person,
 		}
@@ -327,6 +341,7 @@ impl ExecutionFailure {
 			| Self::Boundary { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
+			Self::ExposureRetired(reason) => format!("EXPOSURE_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {
 				format!("Waiting for Task Pod capacity: {}", pending.reason)
 			}

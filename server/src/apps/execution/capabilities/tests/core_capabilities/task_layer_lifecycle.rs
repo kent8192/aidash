@@ -5,6 +5,7 @@ use super::*;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 use aidash_domain::capabilities::Digest;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native::{Pool, query_as};
 use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
 use sha2::{Digest as _, Sha256};
@@ -366,12 +367,18 @@ async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8>
 	bytes
 }
 
-pub(super) async fn verify_volume_release(c: &CoreFixture, task_id: Uuid) {
+/// Decision 15 in #1384 checks the saved contents and volume reclamation.
+/// The lifecycle scenarios below also check the Runner journal (#1731).
+pub(super) async fn verify_volume_release(
+	c: &CoreFixture,
+	task_id: Uuid,
+) -> BTreeMap<String, Vec<u8>> {
 	let cluster = load_cluster_profile();
-	verify_released_layer_and_read_blob(c, &cluster.runner, task_id).await;
+	let bytes = read_released_volume(c, &cluster.runner, task_id).await;
+	extract_tar_files(&bytes)
 }
 
-async fn verify_released_layer_and_read_blob(
+async fn read_released_volume(
 	c: &CoreFixture,
 	runner: &aidash_server::capabilities::RunnerProfile,
 	task_id: Uuid,
@@ -406,8 +413,15 @@ async fn verify_released_layer_and_read_blob(
 		layer.id
 	);
 
-	let bytes = read_saved_copy(c, final_cp).await;
+	read_saved_copy(c, final_cp).await
+}
 
+async fn verify_released_layer_and_read_blob(
+	c: &CoreFixture,
+	runner: &aidash_server::capabilities::RunnerProfile,
+	task_id: Uuid,
+) -> Vec<u8> {
+	let bytes = read_released_volume(c, runner, task_id).await;
 	let journal = runner
 		.journal
 		.as_ref()
@@ -865,14 +879,14 @@ async fn child_task_starts_from_parents_saved_copy(
 	)
 	.await;
 	assert_eq!(status, 200, "{delegated}");
-	let child_run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.task_id == child_task_id)
-			.expect("delegated child Run");
+	let child_run = aidash_server::database::test_root(async |outside| {
+		c.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == child_task_id)
+	.expect("delegated child Run");
 
 	let child_op = shell_once_placed(&c, child_run.id, &json!(1), "cat from-parent.txt").await;
 	let child_done = operation_until(

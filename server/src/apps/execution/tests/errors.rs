@@ -1,17 +1,12 @@
 use super::Error;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::tools::ListFailure;
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use rstest::{fixture, rstest};
 use serde_json::Value;
 
-#[test]
-fn native_error_stays_below_clippy_large_error_threshold() {
-	assert!(
-		std::mem::size_of::<Error>() < 128,
-		"native Error is {} bytes",
-		std::mem::size_of::<Error>()
-	);
-}
+// Keep the native error below Clippy's large-error threshold.
+const _: () = assert!(std::mem::size_of::<Error>() < 128);
 
 #[test]
 fn dependency_wait_keeps_its_recovery_data_and_http_contract_across_ports() {

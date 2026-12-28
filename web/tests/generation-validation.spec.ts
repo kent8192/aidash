@@ -148,11 +148,11 @@ for (const context of [
     await dialog.getByRole("button", { name: "保存", exact: true }).click();
 
     await expect(dialog.getByRole("alert")).toHaveText(
-      "Skillを1つ以上選択するか、追加の指示を入力してください。",
+      "最初から読み込むSkillを1つ以上選択するか、追加の指示を入力してください。",
     );
     expect(savedPolicy).toBeUndefined();
 
-    for (const name of ["skill_list", "skill_load", "skill_read"])
+    for (const name of ["skill_asset_read"])
       await dialog.getByLabel(name, { exact: true }).uncheck();
     await dialog
       .getByLabel("追加するもの")
@@ -160,7 +160,7 @@ for (const context of [
     await dialog
       .getByRole("button", { name: "このエージェントに追加", exact: true })
       .click();
-    for (const name of ["skill_list", "skill_load", "skill_read"]) {
+    for (const name of ["skill_asset_read"]) {
       const checkbox = dialog.getByLabel(name, { exact: true });
       if (context.accepted) {
         await expect(checkbox).toBeChecked();
@@ -183,9 +183,9 @@ for (const context of [
     ).toBeEnabled();
     await dialog.getByLabel("追加の指示（任意）", { exact: true }).fill("");
     await dialog.getByRole("button", { name: "保存", exact: true }).click();
-    if (!context.accepted) {
+    if (context.kind !== "skill") {
       await expect(dialog.getByRole("alert")).toHaveText(
-        "Skillを1つ以上選択するか、追加の指示を入力してください。",
+        "最初から読み込むSkillを1つ以上選択するか、追加の指示を入力してください。",
       );
       expect(savedPolicy).toBeUndefined();
       await dialog
@@ -198,10 +198,8 @@ for (const context of [
       spec: {
         template: {
           config: {
-            instructions: context.accepted ? "" : "Use this context.",
-            remove_default: context.accepted
-              ? []
-              : ["skill_list", "skill_load", "skill_read"],
+            instructions: context.kind === "skill" ? "" : "Use this context.",
+            remove_default: context.accepted ? [] : ["skill_asset_read"],
             bindings: [
               {
                 kind: context.kind,

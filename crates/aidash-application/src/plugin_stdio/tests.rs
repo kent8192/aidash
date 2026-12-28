@@ -457,16 +457,16 @@ impl StdioPluginHost for Host {
 			credential: Some(EgressCredential("run-credential".into())),
 		}))
 	}
-	async fn approved(&self) -> Result<bool> {
+	async fn approved(&self, _: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(*self.approved.lock().unwrap() && !*self.pod.withdrawn.lock().unwrap())
 	}
-	async fn recheck_call(&self) -> Result<()> {
-		if !self.approved().await? {
+	async fn recheck_call(&self, outside: &mut crate::OutsideTx) -> Result<()> {
+		if !self.approved(outside).await? {
 			return Err(OutsideRefusal::StdioNotApproved.error().into());
 		}
-		self.admit_call().await
+		self.admit_call(outside).await
 	}
-	async fn admit_call(&self) -> Result<()> {
+	async fn admit_call(&self, _: &mut crate::OutsideTx) -> Result<()> {
 		if *self.forbidden.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
@@ -475,7 +475,7 @@ impl StdioPluginHost for Host {
 			None => Ok(()),
 		}
 	}
-	async fn plugin_files(&self, _: &str) -> Result<Vec<PluginFile>> {
+	async fn plugin_files(&self, _: &mut crate::OutsideTx, _: &str) -> Result<Vec<PluginFile>> {
 		Ok(vec![
 			PluginFile {
 				path: "bin/server.js".into(),

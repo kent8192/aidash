@@ -19,24 +19,15 @@ fn now() -> DateTime<Utc> {
 fn raw(now: DateTime<Utc>) -> RawRun {
 	RawRun {
 		metadata: RunMetadata {
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::from_u128(1),
 			task_id: Uuid::from_u128(2),
 			thread_id: Uuid::from_u128(3),
 			home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
 			agent_id: "fixture".into(),
 			agent_version: "1.0.0".into(),
-			phase: RunPhase::Ready,
-			control: RunControl::Active,
-			step: 0,
 			revision: 7,
-			observed_input_seq: 0,
 			ledger_worker_ready: false,
-			control_revision: 0,
-			control_source: Default::default(),
-			causes: Default::default(),
-			lease_owner: None,
-			updated_at: now,
+			..crate::test_support::ready_run_metadata(now)
 		},
 		context: serde_json::to_value(Context::default()).unwrap(),
 		pending: aidash_domain::run_state::encode(
@@ -78,10 +69,7 @@ async fn an_operation_wait_wakes_for_input_or_completion_unless_paused(
 		.0
 		.operation_done
 		.store(operation_done, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let due = due(&mut scope, &row, now, repository.node_id())
 		.await
 		.unwrap();
@@ -138,10 +126,7 @@ async fn external_allowance_wait_uses_the_shared_outage_the_provider_reset_or_ne
 	repository.0.input.store(input, Ordering::Release);
 	*repository.0.allowance_released.lock().unwrap() = released;
 	repository.0.operation_done.store(true, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
 			.await
@@ -186,10 +171,7 @@ async fn a_profile_hold_wakes_its_run_only_when_its_subscription_is_resolved(
 		.0
 		.operation_done
 		.store(resolved, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
 			.await
@@ -224,10 +206,7 @@ async fn thread_wait_selects_input_or_a_coalesced_task_event(
 	repository.0.input.store(input, Ordering::Release);
 	*repository.0.thread_event.lock().unwrap() =
 		event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let due = due(&mut scope, &row, now, repository.node_id())
 		.await
 		.unwrap();
@@ -272,10 +251,7 @@ async fn a_team_wait_is_due_only_for_events_that_can_end_it(
 		thread_event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
 	*repository.0.team_event.lock().unwrap() =
 		team_event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let due = due(&mut scope, &row, now, repository.node_id())
 		.await
 		.unwrap();
@@ -300,10 +276,7 @@ async fn a_thread_wait_on_a_remote_home_is_polled_without_waiting_for_the_ceilin
 		&Default::default(),
 	)
 	.unwrap();
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
 			.await
@@ -330,10 +303,7 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 		&Default::default(),
 	)
 	.unwrap();
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let polling = now + chrono::Duration::seconds(2);
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
@@ -374,6 +344,42 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn completion_review_ignores_answered_questions_and_wakes_only_on_decision(
+	now: DateTime<Utc>,
+	repository: Repository,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::CompletionReview {
+			review_id: Uuid::new_v4(),
+			resume: aidash_domain::ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	repository.0.answered.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		None
+	);
+	repository.0.review_decided.store(true, Ordering::Release);
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(now)
+	);
+}
+
 /// An outbound read of a Run executing for another Home waits on the Home's person. Nothing here
 /// decides it, so the Run wakes to ask the Home again at the polling cadence instead of at once,
 /// which re-ran the call in a loop; a pending local approval still waits until it expires and a
@@ -404,13 +410,10 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	)
 	.unwrap();
 	*repository.0.approval.lock().unwrap() = Some(Approval {
-		state: state.into(),
+		state: state.parse().unwrap(),
 		expires_at: Some(now + chrono::Duration::seconds(600)),
 	});
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
 			.await
@@ -445,10 +448,7 @@ async fn a_question_with_an_answer_deadline_is_due_then_and_an_answered_one_at_o
 	)
 	.unwrap();
 	repository.0.answered.store(answered, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 
 	let due = due(&mut scope, &row, now, repository.node_id())
 		.await
@@ -471,6 +471,7 @@ struct State {
 	visibility: AtomicUsize,
 	committed: AtomicBool,
 	newer: AtomicBool,
+	review_decided: AtomicBool,
 	answered: AtomicBool,
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
@@ -506,6 +507,18 @@ impl State {
 }
 #[derive(Clone)]
 struct Repository(Arc<State>);
+impl Repository {
+	fn scope(&self) -> Scope {
+		Scope {
+			state: self.0.clone(),
+			committed: false,
+		}
+	}
+
+	async fn lease_next(&self, scope: &mut Scope) -> Result<Option<Run>> {
+		lease(scope, Uuid::new_v4(), 30, None, self.node_id(), &mut None).await
+	}
+}
 #[fixture]
 fn repository(now: DateTime<Utc>) -> Repository {
 	Repository(Arc::new(State {
@@ -527,6 +540,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		visibility: AtomicUsize::new(0),
 		committed: AtomicBool::new(false),
 		newer: AtomicBool::new(false),
+		review_decided: AtomicBool::new(false),
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
@@ -622,6 +636,9 @@ impl SchedulingScope for Scope {
 				&& row.metadata.revision == candidate.metadata.revision
 		}))
 	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(self.state.review_decided.load(Ordering::Acquire))
+	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
 		Ok(self.state.answered.load(Ordering::Acquire))
@@ -681,7 +698,7 @@ impl SchedulingScope for Scope {
 			.unwrap()
 			.as_ref()
 			.map(|approval| Approval {
-				state: approval.state.clone(),
+				state: approval.state,
 				expires_at: approval.expires_at,
 			}))
 	}
@@ -829,7 +846,10 @@ impl ActivationRepository for Repository {
 	fn lease_seconds(&self) -> i32 {
 		30
 	}
-	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+	async fn visibility(
+		&self,
+		_outside: &mut crate::OutsideTx,
+	) -> Result<Box<dyn VisibilityScope>> {
 		self.0.record("visibility");
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
@@ -840,10 +860,7 @@ impl ActivationRepository for Repository {
 		envelope: &Envelope,
 	) -> Result<Handoff> {
 		self.0.record("scope");
-		let mut scope = Scope {
-			state: self.0.clone(),
-			committed: false,
-		};
+		let mut scope = self.scope();
 		let handoff =
 			claim_with_scope(&mut scope, self.node_id(), self.lease_seconds(), envelope).await?;
 		if !matches!(handoff, Handoff::Invalid) {
@@ -1180,10 +1197,7 @@ async fn ownership_and_control_precede_state_decoding(
 			.unwrap()
 			.insert(row.metadata.id, now + chrono::Duration::seconds(60));
 	}
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	// Act
 	let result = due(&mut scope, &row, now, repository.node_id())
 		.await
@@ -1207,21 +1221,9 @@ async fn malformed_context_requires_a_repair_lease_before_writes(
 	// Arrange
 	repository.0.run.lock().unwrap().as_mut().unwrap().context = serde_json::json!(null);
 	repository.0.repairable.store(repairable, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	// Act
-	let result = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap();
+	let result = repository.lease_next(&mut scope).await.unwrap();
 	// Assert
 	assert!(result.is_none());
 	let events = repository.0.events.lock().unwrap();
@@ -1251,10 +1253,7 @@ async fn blocked_recovery_rows_advance_the_keyset_cursor(
 		.collect();
 	let last = rows.last().unwrap().metadata.id;
 	*repository.0.rows.lock().unwrap() = Some(rows);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let mut cursor = None;
 	// Act
 	let result = lease(
@@ -1292,21 +1291,9 @@ async fn failure_delivery_remains_outside_normal_leasing(
 	)
 	.unwrap();
 	*repository.0.run.lock().unwrap() = Some(row);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	// Act
-	let result = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap();
+	let result = repository.lease_next(&mut scope).await.unwrap();
 	// Assert
 	assert!(result.is_none());
 	assert!(
@@ -1436,20 +1423,8 @@ async fn consecutive_lease_recoveries_are_bounded(
 		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
-	let claimed = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap();
+	let mut scope = repository.scope();
+	let claimed = repository.lease_next(&mut scope).await.unwrap();
 	let events = repository.0.events.lock().unwrap();
 	if fails {
 		assert!(claimed.is_none());
@@ -1486,20 +1461,8 @@ async fn a_tenant_sets_its_own_lease_recovery_limit(
 		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
-	let claimed = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap();
+	let mut scope = repository.scope();
+	let claimed = repository.lease_next(&mut scope).await.unwrap();
 	let events = repository.0.events.lock().unwrap();
 	assert_eq!(claimed.is_none(), fails);
 	assert_eq!(
@@ -1517,21 +1480,8 @@ async fn cancelled_run_bypasses_crash_loop_bound(repository: Repository, now: Da
 	row.metadata.control = RunControl::Cancelled;
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(LEASE_RECOVERY_LIMIT + 1);
 	*repository.0.run.lock().unwrap() = Some(row);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
-	let claimed = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	let mut scope = repository.scope();
+	let claimed = repository.lease_next(&mut scope).await.unwrap().unwrap();
 	assert_eq!(claimed.control, RunControl::Cancelled);
 }
 
@@ -1569,21 +1519,9 @@ async fn an_expired_lease_is_left_to_its_owner_after_an_outage(
 		.0
 		.holds_recoveries
 		.store(holds, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	// Act
-	let claimed = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap();
+	let claimed = repository.lease_next(&mut scope).await.unwrap();
 	// Assert
 	assert_eq!(claimed.is_some(), claims);
 	let events = repository.0.events.lock().unwrap();
@@ -1693,10 +1631,7 @@ async fn outage_wait_due_checks_outage_turn_or_falls_back_to_wake_at(
 	)
 	.unwrap();
 	*repository.0.outage_turn.lock().unwrap() = turn;
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let expected = match expected_seconds {
 		60 => DateTime::from_timestamp(1_791_072_060, 0).unwrap(),
 		seconds => now + chrono::Duration::seconds(seconds),
@@ -1885,23 +1820,10 @@ async fn waiting_runs_are_never_locked_while_checking_due_and_only_due_run_is_lo
 	let mut ready = raw(now);
 	ready.metadata.id = Uuid::from_u128(11);
 	*repository.0.rows.lock().unwrap() = Some(vec![waiting.clone(), ready.clone()]);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 
 	// Act
-	let claimed = lease(
-		&mut scope,
-		Uuid::new_v4(),
-		30,
-		None,
-		repository.node_id(),
-		&mut None,
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	let claimed = repository.lease_next(&mut scope).await.unwrap().unwrap();
 
 	// Assert: only the chosen READY Run is locked; the un-due WAITING Run is not.
 	assert_eq!(claimed.id, ready.metadata.id);
@@ -1940,10 +1862,7 @@ async fn locked_full_page_stops_when_next_scan_returns_only_already_seen_runs(
 		}
 	}
 	*repository.0.rows.lock().unwrap() = Some(rows);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	let mut cursor = None;
 
 	// Act
@@ -1994,6 +1913,9 @@ impl DiscoveryScope for PagedDiscovery {
 	}
 	async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
 		Ok(true)
+	}
+	async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		Ok(false)
@@ -2067,9 +1989,14 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None, rewound.then_some(now))
-		.await
-		.unwrap();
+	let batch = discover(
+		&mut scope,
+		repository.node_id(),
+		None,
+		rewound.then_some(now),
+	)
+	.await
+	.unwrap();
 	assert!(batch.candidates.is_empty());
 	// Bounded lookahead reads at most 1 + DISCOVERY_LOOKAHEAD_PAGES = 2 full nonproductive pages.
 	assert_eq!(scope.calls, 1 + DISCOVERY_LOOKAHEAD_PAGES);
@@ -2091,10 +2018,7 @@ async fn claim_discovered_locks_only_chosen_candidate_and_skips_contended(
 		revision: target.metadata.revision,
 		updated_at: target.metadata.updated_at,
 	};
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 	repository
 		.0
 		.locked_candidates
@@ -2197,6 +2121,9 @@ async fn discover_merges_all_wake_deadline_sources(repository: Repository, now: 
 		}
 		async fn wake_deadlines(&mut self, _: DateTime<Utc>) -> Result<WakeDeadlines> {
 			Ok(self.deadlines)
+		}
+		async fn completion_review_decided(&mut self, _: Uuid) -> Result<bool> {
+			Ok(false)
 		}
 		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 			Ok(false)
@@ -2302,6 +2229,9 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 				.take(RECONCILE_BATCH_SIZE as usize)
 				.cloned()
 				.collect())
+		}
+		async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+			Ok(id == self.answered_req)
 		}
 		async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 			Ok(id == self.answered_req)
@@ -2544,10 +2474,7 @@ async fn due_matches_cancelled_failure_delivery_backoff_and_card_writer_rules(
 ) {
 	let future = now + chrono::Duration::minutes(10);
 	let past = now - chrono::Duration::seconds(5);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
+	let mut scope = repository.scope();
 
 	let make = |phase: RunPhase, control: RunControl, pending: serde_json::Value| {
 		let mut row = raw(now);

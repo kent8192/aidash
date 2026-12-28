@@ -235,157 +235,78 @@ impl MigrationRefusal {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
 
-	#[rstest]
-	#[case::too_large(
-		MigrationRefusal::TooLarge,
-		"migration_too_large",
-		"The migration exceeds 256 KiB."
-	)]
-	#[case::unreadable(
-		MigrationRefusal::Unreadable { words: "w".into() },
-		"migration_unreadable",
-		"The migration does not have its form; the decoder is quoted here."
-	)]
-	#[case::without_topology(
-		MigrationRefusal::WithoutTopology,
-		"migration_needs_topology",
-		"No initial Topology is applied, so there is nothing to migrate."
-	)]
-	#[case::plan_rejected(
-		MigrationRefusal::PlanRejected { words: "w".into() },
-		"migration_plan_rejected",
-		"The team did not accept the migration plan; the reason is quoted here."
-	)]
-	#[case::no_single_successor(
-		MigrationRefusal::NoSingleSuccessor { words: "w".into() },
-		"migration_question_without_successor",
-		"A pending human question of the holder quoted here has more than one successor."
-	)]
-	#[case::needs_confirmation(
-		MigrationRefusal::NeedsConfirmation { words: "w".into() },
-		"migration_needs_confirmation",
-		"This change requires a confirmation of the exact plan in Graph View. The reason is quoted here."
-	)]
-	#[case::select_holder_unresolved(
-		MigrationRefusal::SelectHolderUnresolved,
-		"migration_select_holder_unresolved",
-		"The plan names select_holder where a migration takes work IDs."
-	)]
-	#[case::select_holder_unresolved_in_plan(
-		MigrationRefusal::SelectHolderUnresolvedInPlan,
-		"plan_migration_select_holder_unresolved",
-		"The plan names select_holder where a Task Plan migration takes work IDs."
-	)]
-	#[case::evidence_reused(
-		MigrationRefusal::EvidenceReused,
-		"migration_evidence_reused",
-		"The same reorganization already used the same evidence."
-	)]
-	#[case::no_local_holder(
-		MigrationRefusal::NoLocalHolder { words: "w".into() },
-		"migration_no_local_holder",
-		"The holder quoted here has no local member."
-	)]
-	#[case::holder_not_started(
-		MigrationRefusal::HolderNotStarted { words: "w".into() },
-		"migration_holder_not_started",
-		"The holder quoted here has not started."
-	)]
-	#[case::holder_busy(
-		MigrationRefusal::HolderBusy { words: "w".into() },
-		"migration_holder_busy",
-		"The holder's active operation or stop has not settled; the holder is quoted here."
-	)]
-	#[case::pinned_agent(
-		MigrationRefusal::PinnedAgent { words: "w".into() },
-		"migration_participant_pins_agent",
-		"The participant quoted here pins an explicit agent instead of a Conductor Sub-Card Node."
-	)]
-	#[case::grant_pending(
-		MigrationRefusal::GrantPending { words: "w".into() },
-		"migration_delegated_grant_pending",
-		"The delegated grant of the participant quoted here does not exist yet."
-	)]
-	#[case::node_stop_pending(
-		MigrationRefusal::NodeStopPending { words: "w".into() },
-		"migration_node_stop_pending",
-		"A delegated Node stop has not settled; the participant is quoted here."
-	)]
-	#[case::no_explicit_work(
-		MigrationRefusal::NoExplicitWork,
-		"migration_without_work_ids",
-		"A migration that coordinates delegated work names its work IDs explicitly."
-	)]
-	#[case::stop_not_confirmed(
-		MigrationRefusal::StopNotConfirmed,
-		"migration_stop_not_confirmed",
-		"This exact migration is not confirmed, so delegated work is not stopped."
-	)]
-	#[case::two_delegations_one_node(
-		MigrationRefusal::TwoDelegationsOneNode,
-		"migration_two_delegations_one_node",
-		"One migration can affect only one delegation per remote Node."
-	)]
-	#[case::node_stops_unsettled(
-		MigrationRefusal::NodeStopsUnsettled,
-		"migration_node_stops_unsettled",
-		"Delegated Node stops have not settled."
-	)]
-	#[case::coordination_aborted(
-		MigrationRefusal::CoordinationAborted { words: "w".into() },
-		"migration_coordination_aborted",
-		"The Nodes did not commit the migration; the reason is quoted here."
-	)]
-	#[case::explicit_migration_required(
-		MigrationRefusal::ExplicitMigrationRequired,
-		"migration_required_for_delegated_work",
-		"Delegated work moves only with an explicit migration."
-	)]
-	#[case::local_stop_or_budget(
-		MigrationRefusal::LocalStopOrBudget,
-		"migration_local_stop_or_budget",
-		"A local stop or budget prevents coordination."
-	)]
-	#[case::no_running_team(
-		MigrationRefusal::NoRunningTeam { words: "w".into() },
-		"migration_task_has_no_team",
-		"The Task quoted here has no running team to migrate."
-	)]
-	#[case::task_stopping(
-		MigrationRefusal::TaskStopping { words: "w".into() },
-		"migration_task_stopping",
-		"The Task quoted here is stopping or stopped and cannot migrate work."
-	)]
-	#[case::mappings_not_preserved(
-		MigrationRefusal::MappingsNotPreserved,
-		"migration_mappings_not_preserved",
-		"The person's explicit migration mappings are not the ones the call names."
-	)]
-	#[case::fresh_with_mappings(
-		MigrationRefusal::FreshWithMappings,
-		"migration_fresh_replaces_mappings",
-		"from: fresh would replace the person's explicit migration mappings."
-	)]
-	#[case::plan_invalid(
-		MigrationRefusal::PlanInvalid,
-		"migration_plan_invalid",
-		"The migration plan is not valid."
-	)]
-	#[case::sources_or_holder(
-		MigrationRefusal::SourcesOrHolder,
-		"migration_sources_and_select_holder",
-		"A mapping specifies either sources or select_holder."
-	)]
-	fn a_refusal_has_its_own_code_and_text(
-		#[case] refusal: MigrationRefusal,
-		#[case] code: &str,
-		#[case] message: &str,
-	) {
-		let explanation = refusal.explain();
-
-		assert_eq!(explanation.code().as_str(), code);
-		assert_eq!(explanation.message().as_str(), message);
+	refusal_cases! { a_refusal_has_its_own_code_and_text(MigrationRefusal);
+		too_large: MigrationRefusal::TooLarge =>
+			"migration_too_large", "The migration exceeds 256 KiB.";
+		unreadable: MigrationRefusal::Unreadable { words: "w".into() } =>
+			"migration_unreadable", "The migration does not have its form; the decoder is quoted here.";
+		without_topology: MigrationRefusal::WithoutTopology =>
+			"migration_needs_topology", "No initial Topology is applied, so there is nothing to migrate.";
+		plan_rejected: MigrationRefusal::PlanRejected { words: "w".into() } =>
+			"migration_plan_rejected",
+			"The team did not accept the migration plan; the reason is quoted here.";
+		no_single_successor: MigrationRefusal::NoSingleSuccessor { words: "w".into() } =>
+			"migration_question_without_successor",
+			"A pending human question of the holder quoted here has more than one successor.";
+		needs_confirmation: MigrationRefusal::NeedsConfirmation { words: "w".into() } =>
+			"migration_needs_confirmation",
+			"This change requires a confirmation of the exact plan in Graph View. The reason is quoted here.";
+		select_holder_unresolved: MigrationRefusal::SelectHolderUnresolved =>
+			"migration_select_holder_unresolved",
+			"The plan names select_holder where a migration takes work IDs.";
+		select_holder_unresolved_in_plan: MigrationRefusal::SelectHolderUnresolvedInPlan =>
+			"plan_migration_select_holder_unresolved",
+			"The plan names select_holder where a Task Plan migration takes work IDs.";
+		evidence_reused: MigrationRefusal::EvidenceReused =>
+			"migration_evidence_reused", "The same reorganization already used the same evidence.";
+		no_local_holder: MigrationRefusal::NoLocalHolder { words: "w".into() } =>
+			"migration_no_local_holder", "The holder quoted here has no local member.";
+		holder_not_started: MigrationRefusal::HolderNotStarted { words: "w".into() } =>
+			"migration_holder_not_started", "The holder quoted here has not started.";
+		holder_busy: MigrationRefusal::HolderBusy { words: "w".into() } =>
+			"migration_holder_busy",
+			"The holder's active operation or stop has not settled; the holder is quoted here.";
+		pinned_agent: MigrationRefusal::PinnedAgent { words: "w".into() } =>
+			"migration_participant_pins_agent",
+			"The participant quoted here pins an explicit agent instead of a Conductor Sub-Card Node.";
+		grant_pending: MigrationRefusal::GrantPending { words: "w".into() } =>
+			"migration_delegated_grant_pending",
+			"The delegated grant of the participant quoted here does not exist yet.";
+		node_stop_pending: MigrationRefusal::NodeStopPending { words: "w".into() } =>
+			"migration_node_stop_pending",
+			"A delegated Node stop has not settled; the participant is quoted here.";
+		no_explicit_work: MigrationRefusal::NoExplicitWork =>
+			"migration_without_work_ids",
+			"A migration that coordinates delegated work names its work IDs explicitly.";
+		stop_not_confirmed: MigrationRefusal::StopNotConfirmed =>
+			"migration_stop_not_confirmed",
+			"This exact migration is not confirmed, so delegated work is not stopped.";
+		two_delegations_one_node: MigrationRefusal::TwoDelegationsOneNode =>
+			"migration_two_delegations_one_node",
+			"One migration can affect only one delegation per remote Node.";
+		node_stops_unsettled: MigrationRefusal::NodeStopsUnsettled =>
+			"migration_node_stops_unsettled", "Delegated Node stops have not settled.";
+		coordination_aborted: MigrationRefusal::CoordinationAborted { words: "w".into() } =>
+			"migration_coordination_aborted",
+			"The Nodes did not commit the migration; the reason is quoted here.";
+		explicit_migration_required: MigrationRefusal::ExplicitMigrationRequired =>
+			"migration_required_for_delegated_work", "Delegated work moves only with an explicit migration.";
+		local_stop_or_budget: MigrationRefusal::LocalStopOrBudget =>
+			"migration_local_stop_or_budget", "A local stop or budget prevents coordination.";
+		no_running_team: MigrationRefusal::NoRunningTeam { words: "w".into() } =>
+			"migration_task_has_no_team", "The Task quoted here has no running team to migrate.";
+		task_stopping: MigrationRefusal::TaskStopping { words: "w".into() } =>
+			"migration_task_stopping", "The Task quoted here is stopping or stopped and cannot migrate work.";
+		mappings_not_preserved: MigrationRefusal::MappingsNotPreserved =>
+			"migration_mappings_not_preserved",
+			"The person's explicit migration mappings are not the ones the call names.";
+		fresh_with_mappings: MigrationRefusal::FreshWithMappings =>
+			"migration_fresh_replaces_mappings",
+			"from: fresh would replace the person's explicit migration mappings.";
+		plan_invalid: MigrationRefusal::PlanInvalid =>
+			"migration_plan_invalid", "The migration plan is not valid.";
+		sources_or_holder: MigrationRefusal::SourcesOrHolder =>
+			"migration_sources_and_select_holder", "A mapping specifies either sources or select_holder.";
 	}
 }

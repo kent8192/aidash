@@ -10,6 +10,10 @@ use crate::apps::{
 use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
+	intervention::Kind as InterventionKind,
+	run_state::contracts::{
+		HandoffBlock, HandoffContext, HandoffReadiness, derive_handoff_readiness,
+	},
 	topology::migration::{Mode, PieceRef, Plan, Record},
 };
 use std::collections::BTreeSet;
@@ -263,26 +267,185 @@ impl Handoff {
 	}
 }
 
+/// Evaluates local-only Topology Migration readiness via PR 2's typed
+/// `HandoffReadiness` contract (ADR 0227 §2, §6).
+///
+/// - System-caused pauses meeting lease, wait-state, and external-side-effect
+///   fences may migrate locally.
+/// - Human manual pauses, Safety Stops, and Budget stops remain refused.
+/// - Finished `Completed` / `Failed` holders with no pending external operation
+///   or tenant deletion remain eligible to hand off remaining work.
+fn check_local_handoff_readiness(
+	holder: &str,
+	source: &Run,
+	open_intervention: Option<InterventionKind>,
+	tenant_deletion: Option<Uuid>,
+	external_operation_pending: bool,
+) -> Result<()> {
+	let readiness = derive_handoff_readiness(
+		&source.state,
+		&source.recovery,
+		source.control,
+		source.control_source,
+		tenant_deletion,
+		source.lease_owner,
+		open_intervention,
+		HandoffContext {
+			external_operation_pending,
+			authority_allows: true,
+			human_parent: false,
+		},
+	);
+	match readiness {
+		HandoffReadiness::Ready => {
+			if source.control == RunControl::Active
+				&& !matches!(
+					&source.state,
+					RunState::Waiting(w)
+						if matches!(
+							**w,
+							WaitingState::TaskWait { .. }
+								| WaitingState::Human { .. }
+								| WaitingState::Timer { .. }
+						)
+				) {
+				return Err(Error::ToolRefused(
+					MigrationRefusal::HolderBusy {
+						words: holder.to_owned(),
+					}
+					.refused(),
+				));
+			}
+			Ok(())
+		}
+		HandoffReadiness::Blocked(HandoffBlock::Terminal)
+			if tenant_deletion.is_none()
+				&& source.lease_owner.is_none()
+				&& !external_operation_pending
+				&& matches!(source.state, RunState::Completed(_) | RunState::Failed(_)) =>
+		{
+			Ok(())
+		}
+		HandoffReadiness::Blocked(HandoffBlock::ProtectedStop(_)) => Err(Error::ToolRefused(
+			MigrationRefusal::LocalStopOrBudget.refused(),
+		)),
+		HandoffReadiness::Blocked(_) => Err(Error::ToolRefused(
+			MigrationRefusal::HolderBusy {
+				words: holder.to_owned(),
+			}
+			.refused(),
+		)),
+	}
+}
+
+async fn has_pending_external_operation(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+) -> Result<bool> {
+	use reinhardt::query::{
+		Alias, BinOper, Cond, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, types::PgBinOper,
+	};
+	let proof = |field: &str| {
+		Func::coalesce(vec![
+			Expr::col("result")
+				.binary(
+					BinOper::PgOperator(PgBinOper::JsonGetByIndex),
+					Expr::value(field),
+				)
+				.eq(Expr::value(serde_json::json!(true))),
+			Expr::value(false).into(),
+		])
+	};
+	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
+	// orm-query-exception: checks JSON result proof fields alongside typed OperationState
+	let found: Option<i32> = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.cond_where(
+				Cond::any()
+					.add(
+						Expr::col("state").is_in(
+							[
+								aidash_domain::capabilities::operations::OperationState::Prepared,
+								aidash_domain::capabilities::operations::OperationState::Submitted,
+								aidash_domain::capabilities::operations::OperationState::Running,
+								aidash_domain::capabilities::operations::OperationState::Cancelling,
+							]
+							.map(aidash_domain::capabilities::operations::OperationState::as_str),
+						),
+					)
+					.add(
+						Expr::col("state")
+							.eq(
+								aidash_domain::capabilities::operations::OperationState::Uncertain
+									.as_str(),
+							)
+							.and(stopped.not()),
+					),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if found.is_some() {
+		return Ok(true);
+	}
+	let calls =
+		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, &[run_id]).await?;
+	for call in calls {
+		if call.outcome == crate::apps::execution::models::LostOutcome::Uncertain
+			&& HumanRequest::confirmed_outcome(&mut *tx, &call.key)
+				.await?
+				.is_none()
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+async fn read_tenant_deletion_marker(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run_id: Uuid,
+) -> Result<Option<Uuid>> {
+	let raw: Option<Option<String>> = crate::database::native::query_scalar(
+		&reinhardt::query::Query::select()
+			.expr(reinhardt::query::Expr::cust("pending->>'tenant_deletion'"))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)))
+			.to_string(reinhardt::query::PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(raw
+		.flatten()
+		.and_then(|value| Uuid::parse_str(value.trim()).ok()))
+}
+
+// Preflight reads a snapshot. Preparation checks the same conditions again
+// while holding the source Run lock.
+async fn check_holder(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	holder: &str,
+	source: &Run,
+) -> Result<()> {
+	let open = crate::apps::execution::repositories::interventions::summaries(tx, &[source.id])
+		.await?
+		.remove(&source.id)
+		.map(|summary| summary.kind);
+	let deletion = read_tenant_deletion_marker(tx, source.id).await?;
+	let pending = has_pending_external_operation(tx, source.id).await?;
+	check_local_handoff_readiness(holder, source, open, deletion, pending)
+}
+
 struct ValidatedMigration {
 	plan: Plan,
 	reorganization: String,
 	sources: Vec<PieceRef>,
 	holders: BTreeSet<String>,
-}
-
-fn holder_idle(source: &Run) -> bool {
-	source.control == RunControl::Active
-		&& source.lease_owner.is_none()
-		&& (matches!(
-			&source.state,
-			RunState::Waiting(w)
-				if matches!(
-					**w,
-					WaitingState::TaskWait { .. }
-						| WaitingState::Human { .. }
-						| WaitingState::Timer { .. }
-				)
-		) || matches!(source.state, RunState::Completed(_) | RunState::Failed(_)))
 }
 
 /// Shared read-only migration plan parsing, approval, resolution, and
@@ -392,14 +555,7 @@ pub(super) async fn preflight_replacement(
 				)
 			})?;
 			let source = RunInput::read_run(&mut **access.tx, id).await?;
-			if !holder_idle(&source) {
-				return Err(Error::ToolRefused(
-					MigrationRefusal::HolderBusy {
-						words: holder.clone(),
-					}
-					.refused(),
-				));
-			}
+			check_holder(&mut **access.tx, holder, &source).await?;
 		}
 		projected.migrate(doc, &validated.plan).map_err(|words| {
 			Error::ToolRefused(MigrationRefusal::PlanRejected { words }.refused())
@@ -450,14 +606,7 @@ pub(super) async fn prepare(
 		let source = RunInput::late_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
-		if !holder_idle(&source) {
-			return Err(Error::ToolRefused(
-				MigrationRefusal::HolderBusy {
-					words: holder.clone(),
-				}
-				.refused(),
-			));
-		}
+		check_holder(&mut **access.tx, &holder, &source).await?;
 		runs.insert(holder, source);
 	}
 	nodes::ensure_coordinated_in(access, run, saved, doc, input).await?;
@@ -483,4 +632,209 @@ pub(super) async fn prepare(
 		notices,
 		sources: runs,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::{
+		ControlSource, RecoveryState,
+		run_state::{TerminalState, ThinkingState},
+	};
+
+	fn sample_run(
+		state: RunState,
+		control: RunControl,
+		control_source: ControlSource,
+		lease_owner: Option<Uuid>,
+	) -> Run {
+		Run {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			thread_id: Uuid::new_v4(),
+			node: aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap(),
+			home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
+			agent_id: "worker".into(),
+			agent_version: "1.0.0".into(),
+			state_version: Default::default(),
+			state,
+			recovery: RecoveryState::default(),
+			control,
+			control_revision: 0,
+			control_source,
+			context: aidash_domain::context::Context::default(),
+			step: 1,
+			revision: 1,
+			observed_input_seq: 0,
+			ledger_worker_ready: true,
+			causes: Default::default(),
+			lease_owner,
+			updated_at: chrono::Utc::now(),
+		}
+	}
+
+	#[test]
+	fn local_migration_allows_safe_system_pause_and_refuses_protected_stops() {
+		let paused_thinking = || RunState::Thinking(ThinkingState::default());
+		for kind in [
+			InterventionKind::ContextUnreducible,
+			InterventionKind::RepeatPause,
+			InterventionKind::AuthorityPause,
+			InterventionKind::OutageExhausted,
+			InterventionKind::ExternalAgentAllowance,
+		] {
+			let run = sample_run(
+				paused_thinking(),
+				RunControl::Paused,
+				ControlSource::System,
+				None,
+			);
+			assert!(
+				check_local_handoff_readiness("a", &run, Some(kind), None, false).is_ok(),
+				"expected system pause {kind:?} to migrate locally"
+			);
+		}
+
+		// Lease, pending external op, tenant deletion, and unsupported waits block migration.
+		let leased = sample_run(
+			paused_thinking(),
+			RunControl::Paused,
+			ControlSource::System,
+			Some(Uuid::new_v4()),
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&leased,
+				Some(InterventionKind::ContextUnreducible),
+				None,
+				false
+			)
+			.is_err()
+		);
+		let clean_paused = sample_run(
+			paused_thinking(),
+			RunControl::Paused,
+			ControlSource::System,
+			None,
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&clean_paused,
+				Some(InterventionKind::ContextUnreducible),
+				None,
+				true
+			)
+			.is_err()
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&clean_paused,
+				Some(InterventionKind::ContextUnreducible),
+				Some(Uuid::new_v4()),
+				false
+			)
+			.is_err()
+		);
+		let op_wait = sample_run(
+			RunState::Waiting(Box::new(WaitingState::Operation {
+				operation_id: Uuid::new_v4(),
+				wake_at: chrono::Utc::now(),
+				resume: Default::default(),
+			})),
+			RunControl::Paused,
+			ControlSource::System,
+			None,
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&op_wait,
+				Some(InterventionKind::ContextUnreducible),
+				None,
+				false
+			)
+			.is_err()
+		);
+
+		// Human manual pause, Safety Stop, Budget stop, and unknown system pause stay refused.
+		let manual = sample_run(
+			paused_thinking(),
+			RunControl::Paused,
+			ControlSource::Tenant,
+			None,
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&manual,
+				Some(InterventionKind::ManualPause),
+				None,
+				false
+			)
+			.is_err()
+		);
+		let safety = sample_run(
+			paused_thinking(),
+			RunControl::Paused,
+			ControlSource::DeploymentAdministrator,
+			None,
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&safety,
+				Some(InterventionKind::SafetyStop),
+				None,
+				false
+			)
+			.is_err()
+		);
+		assert!(
+			check_local_handoff_readiness(
+				"a",
+				&clean_paused,
+				Some(InterventionKind::BudgetStop),
+				None,
+				false
+			)
+			.is_err()
+		);
+		assert!(check_local_handoff_readiness("a", &clean_paused, None, None, false).is_err());
+
+		// Active safe waits and terminal Completed/Failed stay allowed; Cancelled/Thinking stay refused.
+		let active_wait = sample_run(
+			RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at: chrono::Utc::now(),
+				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState::default()),
+			})),
+			RunControl::Active,
+			ControlSource::System,
+			None,
+		);
+		assert!(check_local_handoff_readiness("a", &active_wait, None, None, false).is_ok());
+		let active_thinking = sample_run(
+			paused_thinking(),
+			RunControl::Active,
+			ControlSource::System,
+			None,
+		);
+		assert!(check_local_handoff_readiness("a", &active_thinking, None, None, false).is_err());
+		let completed = sample_run(
+			RunState::Completed(TerminalState {}),
+			RunControl::Active,
+			ControlSource::System,
+			None,
+		);
+		assert!(check_local_handoff_readiness("a", &completed, None, None, false).is_ok());
+		let cancelled = sample_run(
+			RunState::Cancelled(TerminalState {}),
+			RunControl::Cancelled,
+			ControlSource::Tenant,
+			None,
+		);
+		assert!(check_local_handoff_readiness("a", &cancelled, None, None, false).is_err());
+	}
 }

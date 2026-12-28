@@ -5,6 +5,8 @@ use aidash_server_test_support::fixtures as common;
 static ACME: std::sync::LazyLock<aidash_application::tenancy::TenancyScope> =
 	std::sync::LazyLock::new(|| aidash_application::tenancy::TenancyScope::tenant("acme").unwrap());
 
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{domain::NewTask, registry::Entry};
 use common::cleanup;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, SimpleExpr};
@@ -25,18 +27,17 @@ async fn seed_executor(f: &aidash_server::federation::Federation) {
 	common::tenant_scope(&f.store, "acme").await;
 	let mut definition = model();
 	definition.config["context_window"] = json!(128000);
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			definition,
-		)
-		.await
-		.unwrap();
-	f.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		definition,
+	)
+	.await;
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({
 		"id":"executor","version":"1.0.0","kind":"agent",
 		"name":{"en":"Executor"},"description":{"en":"Run codec fixture"},
 		"config":{"model":{"id":"test-model","version":"1.0.0"},"instructions":"Test persisted state","bindings":[],"remove_default":[]}
-	})).unwrap()).await.unwrap();
+	})).unwrap()).await;
 }
 
 #[rstest::fixture]
@@ -223,10 +224,15 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
 		// The fixture is a Keyless (`openai_compatible`) model.
 		("provider_max_output_tokens", Value::Null),
+		("model_family", json!("qwen")),
+		("model_family", Value::Null),
 	];
 	let refused = [
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
+		("model_family", json!("Anthropic"), "registry_model_family"),
+		("model_family", json!(""), "registry_model_family"),
+		("model_family", json!(123), "registry_model_family"),
 		(
 			"reasoning_passback",
 			json!("false"),
@@ -287,6 +293,14 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 	check_rejected(
 		insert_entry(pool, &catalog).await,
 		"registry_model_output_spec",
+	);
+	let mut catalog_family = good.clone();
+	catalog_family["version"] = json!("1.4.1");
+	catalog_family["config"]["provider"] = json!("openrouter");
+	catalog_family["config"]["model_family"] = json!("anthropic");
+	check_rejected(
+		insert_entry(pool, &catalog_family).await,
+		"registry_model_family",
 	);
 	// All three together, as an OpenRouter Responses model declares them.
 	let mut combined = good.clone();
@@ -921,14 +935,17 @@ async fn localized_metadata_requires_string_values_for_every_locale(
 	.await
 	.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap(),
+			.await)
+		.await
+		.unwrap(),
 		entry
 	);
 	cleanup(f, &url, &schema).await;
@@ -1009,14 +1026,17 @@ async fn registry_json_shapes_remain_deserializable(
 		.await
 		.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let mut full = good;
@@ -1028,14 +1048,17 @@ async fn registry_json_shapes_remain_deserializable(
 		.await
 		.unwrap();
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.len(),
+			.await)
+		.await
+		.unwrap()
+		.len(),
 		2
 	);
 	cleanup(f, &url, &schema).await;
@@ -1488,10 +1511,16 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			)
 			.await
 			.unwrap();
-			assert!(f.store.run(&ACME, run.id).await.is_err());
 			assert!(
-				f.store
-					.inspect_run(&ACME, run.id)
+				aidash_server::database::test_root(async |outside| f
+					.store
+					.run(outside, &ACME, run.id)
+					.await)
+				.await
+				.is_err()
+			);
+			assert!(
+				test_root(async |outside| f.store.inspect_run(outside, &ACME, run.id).await)
 					.await
 					.unwrap()
 					.state_error
@@ -1621,7 +1650,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	update_run_state(&f.store.pool, run.id, "TOOL_CALL", valid.clone())
 		.await
 		.unwrap();
-	assert!(f.store.run(&ACME, run.id).await.is_ok());
+	assert!(
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &ACME, run.id)
+			.await)
+		.await
+		.is_ok()
+	);
 	for (field, value) in [
 		("cursor", json!(2)),
 		("response_epoch", json!(-1)),
@@ -1632,7 +1668,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		update_run_state(&f.store.pool, run.id, "TOOL_CALL", invalid)
 			.await
 			.unwrap();
-		assert!(f.store.run(&ACME, run.id).await.is_err());
+		assert!(
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &ACME, run.id)
+				.await)
+			.await
+			.is_err()
+		);
 	}
 	update_run_state(
 		&f.store.pool,
@@ -1751,8 +1794,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		.await
 		.unwrap();
 		assert!(
-			f.store
-				.inspect_run(&ACME, run.id)
+			test_root(async |outside| f.store.inspect_run(outside, &ACME, run.id).await)
 				.await
 				.unwrap()
 				.state_error

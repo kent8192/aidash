@@ -120,10 +120,7 @@ async fn bind_source(p: &Pair, source: &Value) -> (EntityRef, EntityRef) {
 async fn receiver_agent(p: &Pair) -> aidash_domain::registry::Entry {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry =
-		p.b.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		crate::common::registry_entry(&p.b.registry, &tenant, "research", "1.0.0").await;
 	entry.id = "receiver-research".into();
 	entry.binding_normalization = None;
 	entry.config["remove_default"] = json!([]);
@@ -364,7 +361,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
+async fn a_remote_run_discovers_and_loads_only_its_bound_skill(
 	#[future(awt)]
 	#[with(false, false, true)]
 	scoped_pair: Pair,
@@ -394,41 +391,31 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	)
 	.await;
 	let mut tools = DEFAULT_TOOLS.to_vec();
-	tools.extend(["skill_list", "skill_load"]);
+	tools.extend(["capability_search", "capability_load"]);
 	set_lists(&p.a, &p.b, &tools, 1).await;
 	set_lists(&p.b, &p.a, &tools, 1).await;
 	let (status, grant) = prepare(&p, &agent).await;
 	assert_eq!(status, 200, "{grant}");
 	activate(&mut p).await;
 	p.model.material_calls.lock().await.extend([
-		("skill_list".into(), json!({})),
-		(
-			"skill_load".into(),
-			json!({"skill_id":skill.skill_id,"expected_digest":skill.digest}),
-		),
-		(
-			"skill_load".into(),
-			json!({"skill_id":unbound.skill_id,"expected_digest":unbound.digest}),
-		),
-	]);
+        ("capability_search".into(),json!({"query":"remote-skill"})),
+        ("capability_load".into(), json!({"alias":aidash_domain::exposure::skill_alias("remote-skill",&aidash_domain::exposure::CapabilityIdentity::DirectSkill {skill_id:skill.skill_id,origin:skill.origin.clone()})})),
+        ("capability_load".into(), json!({"alias":aidash_domain::exposure::skill_alias("unbound-skill",&aidash_domain::exposure::CapabilityIdentity::DirectSkill {skill_id:unbound.skill_id,origin:unbound.origin.clone()})})),
+    ]);
 	let listed = read_result(&p, 1).await;
-	// Every Agent also lists the built-in Skills (#1349 decision 15); of the
-	// Source Skills, only the bound one is listed.
-	let sourced: Vec<&Value> = listed["skills"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|listed| {
-			!listed["origin"]
-				.as_str()
-				.is_some_and(|origin| origin.contains("/tools/aidash."))
-		})
-		.collect();
-	assert_eq!(sourced.len(), 1, "{listed}");
-	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
-	let loaded = read_result(&p, 2).await;
-	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await);
+	assert!(
+		listed["results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|item| item["name"] == "remote-skill")
+	);
+	assert!(!listed.to_string().contains("unbound-skill"));
+	assert_eq!(read_result(&p, 2).await["status"], "loaded");
+	assert_eq!(
+		read_result(&p, 3).await["error"]["code"],
+		"capability_unknown"
+	);
 	p.close().await;
 }
 
@@ -673,12 +660,18 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	}
 	let run = p.run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	let delivered = snapshot
 		.messages
 		.iter()
@@ -757,12 +750,12 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	let home = p.a.store.pool.fixture_driver();
 	let recipient = receiving_card.then(Uuid::new_v4);
 	if let Some(run) = recipient {
-		let thread =
-			p.a.store
-				.task(&TEST_FIXTURE, p.task)
-				.await
-				.unwrap()
-				.thread_id;
+		let thread = aidash_server::database::test_root(async |outside| {
+			p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+		})
+		.await
+		.unwrap()
+		.thread_id;
 		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		aidash_server::database::lock_order::execute_update_for_mode(
 			tx.as_mut(),
@@ -883,7 +876,11 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 			.await
 			.unwrap();
 	assert!(!exists, "reclamation must erase the provisional object");
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let thread = task.thread_id;
 	let (status, history) = common::get(
 		&p.aa,
@@ -1053,7 +1050,11 @@ async fn remote_run_thread_read_normalizes_empty_and_current_selectors_while_ref
 ) {
 	let p = scoped_pair;
 	let run = p.run().await;
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	let unrelated_thread = Uuid::new_v4();
 	{
 		let mut calls = p.model.material_calls.lock().await;

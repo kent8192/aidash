@@ -753,7 +753,7 @@ class OracleTest(unittest.TestCase):
         skill = "fte000000-t07-skill-dunning-policy"
 
         def load(identity, status="loaded"):
-            return {"kind": "tool", "call": {"name": "capability_load", "arguments": {"alias": "a", "digest": "d"}},
+            return {"kind": "tool", "call": {"name": "capability_load", "arguments": {"alias": "a"}},
                     "result": {"status": "done", "data": {"status": status, "identity": {"registry": {
                         "registry_deployment": "aidash://n", "id": identity, "version": "1.0.0"}}}}}
         failed = {"kind": "tool", "call": {"name": "capability_load", "arguments": {}},
@@ -769,8 +769,7 @@ class OracleTest(unittest.TestCase):
                     observed = observation(final_answer=answer,
                                            tool_calls=runner.tool_calls_from({"history": history}))
                     result = evaluation.run_result(value, planned, 1, observed, "live", False)
-                    # A legacy Agent has the Skill resident, so the answer alone is the evidence there.
-                    expected = deferred_passes if arm == "candidate" else True
+                    expected = deferred_passes
                     self.assertEqual(result["outcome"], "success" if expected else "false_completion")
                     self.assertIs(result["tool_selection"]["correct"], expected)
 
@@ -2748,20 +2747,19 @@ class LiveGuardTest(unittest.TestCase):
         for config in agents:
             self.assertEqual(sorted(config["remove_default"]),
                              sorted(evaluation.DEFAULT_TOOLS))
-        legacy_skill = {"bindings": [{"kind": "skill"}]}
-        self.assertEqual(set(evaluation.DEFAULT_TOOLS) - set(runner.minimal_defaults(legacy_skill)),
-                         set(evaluation.SKILL_TOOLS), "bound Skills keep their support tools")
-        deferred_skill = dict(legacy_skill, exposure={"version": "deferred@1"})
+        default_skill = {"bindings": [{"kind": "skill"}]}
+        self.assertEqual(set(evaluation.DEFAULT_TOOLS) - set(runner.minimal_defaults(default_skill)),
+                         {evaluation.SKILL_ASSET_READ}, "bound Skills keep their support tools")
+        deferred_skill = dict(default_skill, exposure={"version": "deferred@1"})
         removed = runner.minimal_defaults(deferred_skill)
         self.assertNotIn(evaluation.SKILL_ASSET_READ, removed)
-        self.assertFalse(set(evaluation.SKILL_TOOLS) & set(removed), "deferred@1 has no legacy Skill defaults")
         self.assertIn(evaluation.SKILL_ASSET_READ, runner.minimal_defaults({"bindings": [],
                                                                         "exposure": {"version": "deferred@1"}}))
         self.assertTrue({"task_create", "task_delegate", "agent_discover"} <= set(removed))
 
     def test_default_tools_match_the_rust_definition(self):
         source = (evaluation.ROOT / "crates/aidash-domain/src/registry/bindings.rs").read_text()
-        for name, value in (("DEFAULT_TOOLS", evaluation.DEFAULT_TOOLS), ("SKILL_TOOLS", evaluation.SKILL_TOOLS),
+        for name, value in (("DEFAULT_TOOLS", evaluation.DEFAULT_TOOLS),
                             ("EXPOSURE_TOOLS", evaluation.EXPOSURE_TOOLS)):
             body = re.search(rf"pub const {name}: &\[&str\] = &\[(.*?)\];", source, re.S).group(1)
             self.assertEqual(tuple(re.findall(r'"([a-z_]+)"', body)), value, name)

@@ -52,8 +52,7 @@ async fn second_run(c: &CoreFixture) -> aidash_server::domain::Run {
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
-	c.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -110,7 +109,11 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	loop {
 		harness.worker_once().await.unwrap();
-		let task = c.f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		let task = aidash_server::database::test_root(async |outside| {
+			c.f.store.task(outside, &TEST_FIXTURE, run.task_id).await
+		})
+		.await
+		.unwrap();
 		if task.status.is_terminal() {
 			break;
 		}
@@ -129,6 +132,53 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 			status == 409 && tokio::time::Instant::now() < deadline,
 			"{status} {abandoned} {:?}",
 			task.status
+		);
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+}
+
+fn assert_preflight_refusal(submitted: &Value, holder: Uuid) {
+	let reason = submitted["error"]["message"].as_str().unwrap_or_default();
+	eprintln!("capacity refusal (CSIStorageCapacity path): {submitted}");
+	assert_eq!(
+		submitted["error"]["code"], "TASK_POD_CAPACITY_PENDING",
+		"{submitted}"
+	);
+	assert_eq!(submitted["error"]["retryable"], true, "{submitted}");
+	assert!(
+		reason.contains("The cluster can provision at most"),
+		"CSIStorageCapacity did not decide the refusal: {submitted}"
+	);
+	assert!(
+		reason.contains(&holder.to_string()[..8]) && reason.contains("30.0 GiB"),
+		"{reason}"
+	);
+}
+
+/// TopoLVM publishes available space asynchronously. Wait for its next
+/// reading after a PVC change, unless the driver publishes no capacity.
+async fn reported_room(c: &CoreFixture, fits: bool) -> bool {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+	loop {
+		let (status, limits) = request(
+			&c.app,
+			&c.token,
+			"GET",
+			&format!("/api/scratch-spaces/limits?node={node}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{limits}");
+		let Some(bytes) = limits["cluster_free_bytes"].as_u64() else {
+			return false;
+		};
+		if (bytes >= LAYER_BYTES) == fits {
+			return true;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"stale cluster capacity: {limits}"
 		);
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
@@ -165,21 +215,7 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 	let started = tokio::time::Instant::now();
 	let (status, submitted) = request(&c.app, &c.token, "POST", &path, command.clone()).await;
 	let retry_revision = if status == 503 {
-		let reason = submitted["error"]["message"].as_str().unwrap_or_default();
-		eprintln!("capacity refusal (CSIStorageCapacity path): {submitted}");
-		assert_eq!(
-			submitted["error"]["code"], "TASK_POD_CAPACITY_PENDING",
-			"{submitted}"
-		);
-		assert_eq!(submitted["error"]["retryable"], true, "{submitted}");
-		assert!(
-			reason.contains("The cluster can provision at most"),
-			"CSIStorageCapacity did not decide the refusal: {submitted}"
-		);
-		assert!(
-			reason.contains(&first.task_id.to_string()[..8]) && reason.contains("30.0 GiB"),
-			"{reason}"
-		);
+		assert_preflight_refusal(&submitted, first.task_id);
 
 		// A pre-placement refusal has no operation to poll. Retry the same
 		// call until the one-minute Deployment limit, while the holder lives.
@@ -243,6 +279,10 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 			tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 		};
 		let reason = reason.expect("the wait never said why");
+		assert!(
+			reason.contains(&first.task_id.to_string()[..8]) && reason.contains("30.0 GiB"),
+			"{reason}"
+		);
 		eprintln!("capacity wait reason (Pending volume path): {reason}");
 		eprintln!("capacity wait end: {exhausted}");
 		assert!(
@@ -251,11 +291,36 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 		);
 		// An unschedulable placement drains asynchronously (ADR 0217).
 		super::task_layer_lifecycle_tests::verify_stowed(&c, second.task_id).await;
+		// A Pending volume can race the driver's first capacity update. A
+		// fresh Task must then be refused before it creates another Layer.
+		if reported_room(&c, false).await {
+			let probe = second_run(&c).await;
+			let (status, refusal) = request(
+				&c.app,
+				&c.token,
+				"POST",
+				&format!("/api/executions/{}/shell", probe.id),
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf probe"}),
+			)
+			.await;
+			assert_eq!(status, 503, "{refusal}");
+			assert_preflight_refusal(&refusal, first.task_id);
+			super::task_layer_lifecycle_tests::verify_no_layer(&c, probe.task_id).await;
+			end_task(&c, &probe).await;
+		}
 		exhausted["revision"].clone()
 	};
 
 	end_task(&c, &first).await;
-	super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
+	let saved = super::task_layer_lifecycle_tests::verify_volume_release(&c, first.task_id).await;
+	let path = format!("work/threads/{}/kept.txt", first.thread_id);
+	assert_eq!(
+		saved.get(&path).map(Vec::as_slice),
+		Some(b"kept".as_slice()),
+		"missing {path} in saved copy: {:?}",
+		saved.keys()
+	);
+	reported_room(&c, true).await;
 	let op = shell(&c, second.id, &retry_revision, "printf second").await;
 	let fitted = operation_until(&c, second.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(fitted["output"], "second");

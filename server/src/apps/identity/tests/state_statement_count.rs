@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! The dashboard read does not add SQL round trips for each Run in its window.
+use aidash_server::database::fixture::PoolFixture as _;
 #[allow(unused_imports)]
 use aidash_server_test_support::fixtures as common;
 #[allow(unused_imports)]

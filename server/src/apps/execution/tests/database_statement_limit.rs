@@ -1,6 +1,7 @@
 //! The statement limit, through real PostgreSQL errors (#728).
 use super::{DatabaseFixture, database};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::{limits::execute_unlimited, native};
 use reinhardt::db::backends::TransactionExecutor;
 use rstest::rstest;

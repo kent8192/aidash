@@ -1144,6 +1144,7 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::AccessFixture as _;
 
 	#[rstest::rstest]
 	#[tokio::test]
@@ -1199,7 +1200,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(first.node, second.node);
-		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut tx = store.pool.begin_elsewhere(&scope).await.unwrap();
 		let early = store
 			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
 			.await
@@ -1224,10 +1225,13 @@ mod tests {
 			assert!(
 				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
 			);
-			let rows = store
-				.events(&scope, cursor.unwrap(), Some(thread), 100)
-				.await
-				.unwrap();
+			let rows = crate::database::test_root(async |outside| {
+				store
+					.events(outside, &scope, cursor.unwrap(), Some(thread), 100)
+					.await
+			})
+			.await
+			.unwrap();
 			let published = rows
 				.iter()
 				.find(|event| {

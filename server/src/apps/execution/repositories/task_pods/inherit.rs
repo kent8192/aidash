@@ -17,7 +17,7 @@ use super::{
 use crate::{
 	Error, Result,
 	apps::execution::{
-		models::task_pods::{LayerCheckpoint, SpaceBaseVersion, TaskLayer},
+		models::task_pods::{LayerCheckpoint, SpaceBaseVersion, TaskLayer, TaskPod},
 		repositories::blob_fencing::staging::Purpose,
 	},
 	database::native::Transaction,
@@ -26,7 +26,7 @@ use crate::{
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::{
 	capabilities::Digest,
-	scratch::lifecycle::{CheckpointState, Event, MaterializationError},
+	scratch::lifecycle::{CheckpointState, Event, MaterializationError, PodState},
 };
 use chrono::Utc;
 use reinhardt::{core::exception::Error as DbError, db::orm::Model};
@@ -78,6 +78,7 @@ impl Attempts {
 	/// released.
 	pub(crate) async fn settle<T>(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		attempt: Result<Attempt<T>>,
 	) -> ControlFlow<Result<T>> {
@@ -87,7 +88,7 @@ impl Attempts {
 					release(stale).await;
 				}
 				self.preparations += 1;
-				match prepare(store, &preparation).await {
+				match prepare(outside, store, &preparation).await {
 					Ok(next) => {
 						self.prepared = Some(next);
 						return ControlFlow::Continue(());
@@ -149,6 +150,10 @@ pub(super) enum Lower {
 	/// A recorded version placement can use as it is.
 	Stored(SpaceBaseVersion),
 }
+
+// Keep the recovered payload out of every placement variant.
+#[cfg(test)]
+const _: () = assert!(std::mem::size_of::<Lower>() < 256);
 
 #[derive(Clone, Debug)]
 pub(super) struct RecoveredLower {
@@ -248,6 +253,17 @@ impl Prepared {
 	}
 }
 
+/// Whether `layer` holds a volume whose Pod is still live before its
+/// `claim_uid` is recorded (from `EnsurePod` or `PodStarted`). Until that
+/// claim arrives — or the Pod ends without one — the volume may already exist
+/// on the Runner, so inheritance waits instead of starting empty.
+fn awaiting_claim(layer: &TaskLayer, pod: Option<&TaskPod>) -> bool {
+	layer.has_volume
+		&& layer.claim_uid.is_none()
+		&& !layer.discarded
+		&& pod.is_some_and(|p| PodState::parse(&p.state).is_some_and(PodState::live))
+}
+
 /// Inherit `layer`'s checkpoint for `waiter`. Runs under the Space lock with
 /// `layer` locked by the caller.
 pub(super) async fn from_layer(
@@ -256,6 +272,7 @@ pub(super) async fn from_layer(
 	space: Uuid,
 	waiter: Uuid,
 	layer: &TaskLayer,
+	pod: Option<&TaskPod>,
 ) -> Result<Inherited> {
 	if layer.discarded {
 		return Ok(Inherited::Unsaved);
@@ -268,6 +285,9 @@ pub(super) async fn from_layer(
 		if layer.has_volume && layer.claim_uid.is_some() {
 			let pinned = request_copy(tx, layer).await?;
 			return Ok(Inherited::Wait(PlacementWait::Checkpoint(pinned)));
+		}
+		if awaiting_claim(layer, pod) {
+			return Ok(Inherited::Wait(PlacementWait::Checkpoint(None)));
 		}
 		return Ok(Inherited::Unsaved);
 	};
@@ -480,14 +500,18 @@ pub(super) async fn recovered(
 /// nothing under `work/`), the patch lies over the tree. A released Layer's
 /// patch and retained archive lie over its base. Completed children lie over
 /// whichever lower results. The new blobs all this adds are staged together.
-pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<Prepared> {
+pub(crate) async fn prepare(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	preparation: &Preparation,
+) -> Result<Prepared> {
 	crate::database::provider_io::require_no_transaction("Task Layer placement preparation");
 	let tenant = preparation.tenant.as_str();
 	let mut draft = Draft::new(store, tenant).await?;
 	let mut pins = BTreeSet::new();
 	let (adoption, lower) = match &preparation.lower {
 		Lower::Empty => {
-			bases::ensure(store, tenant, preparation.space).await?;
+			bases::ensure(outside, store, tenant, preparation.space).await?;
 			return Ok(Prepared {
 				lower: Lower::Empty,
 				adoption: Adoption::Recorded,
@@ -526,7 +550,16 @@ pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<
 			}
 			Adoption::Recorded => (lower.digest.clone(), draft.files(&lower).await?),
 		};
-		Some(stint::prepare_first(&mut draft, digest, files, preparation.children.clone()).await?)
+		Some(
+			stint::prepare_first(
+				outside,
+				&mut draft,
+				digest,
+				files,
+				preparation.children.clone(),
+			)
+			.await?,
+		)
 	};
 	let staged = if draft.is_empty() {
 		None
@@ -667,6 +700,7 @@ pub(super) async fn stowed(tx: &mut Transaction, layer: &TaskLayer) -> Result<St
 /// transaction. A tree paused on a full Tenant is asked for again by
 /// maintenance, not by every read.
 pub(super) async fn request_stowed(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	layer: Uuid,
@@ -676,7 +710,7 @@ pub(super) async fn request_stowed(
 	if wait.unrequested {
 		let mut tx = store
 			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
+			.begin_with(outside, &TenancyScope::tenant(tenant)?)
 			.await?;
 		request(&mut tx, layer, wait.checkpoint).await?;
 		tx.commit().await?;
@@ -717,12 +751,4 @@ pub(super) async fn stowed_work(
 	let lower = draft.files(base).await?;
 	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
 	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
-}
-
-#[cfg(test)]
-mod layout_tests {
-	#[test]
-	fn recovered_lower_does_not_enlarge_all_placement_variants() {
-		assert!(std::mem::size_of::<super::Lower>() < 256);
-	}
 }

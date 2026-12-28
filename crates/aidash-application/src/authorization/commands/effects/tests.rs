@@ -34,21 +34,10 @@ fn scope() -> Scope {
 		task: Task {
 			id: Uuid::from_u128(2),
 			thread_id: Uuid::from_u128(3),
-			title: String::new(),
-			description: String::new(),
 			status: TaskStatus::Claimed,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
 			owner: Some(aidash_domain::agent_subject("aidash://peer", "agent", "1")),
-			created_by: "root".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 8,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task("root".into(), chrono::Utc::now())
 		},
 		additional: HashMap::new(),
 		previous: None,
@@ -236,19 +225,6 @@ impl RemoteCommandEffects for Scope {
 	async fn apply(&mut self, context: WriteContext<'_>, effect: Effect<'_>) -> Result<Applied> {
 		self.call("apply")?;
 		let effect = match effect {
-			Effect::Connection { owner, call, list } => {
-				assert_eq!(owner.subject, "root");
-				self.applied
-					.push(json!({"resource":call.resource,"list":list}));
-				return Ok(Applied {
-					value: match &self.connection_cause {
-						Some(cause) => json!({"outcome":"connection","cause":cause}),
-						None if list => self.connection_result.clone(),
-						None => json!({"outcome":"result","result":self.connection_result}),
-					},
-					output_id: None,
-				});
-			}
 			Effect::HumanRequest { kind, prompt } => {
 				json!({"kind":"human_request","request_kind":kind,"prompt":prompt})
 			}
@@ -379,7 +355,97 @@ fn agent() -> Entry {
 	serde_json::from_value(json!({"id":"agent","version":"1","kind":"agent","name":{"en":"Fixture agent"},"description":{"en":"Fixture description"},"config":{"tools":["saved-tool"]}})).unwrap()
 }
 async fn run(scope: &mut Scope, operation: &str, data: &Value) -> Result<Value> {
-	execute(scope, input(operation, data), &agent()).await
+	if !is_connection(operation) {
+		return execute(scope, input(operation, data), &agent()).await;
+	}
+	match connection(scope, input(operation, data)).await? {
+		ConnectionStep::Answer(result) => Ok(result),
+		ConnectionStep::Call(work) => {
+			let result = scope.connect(&work);
+			settle_connection(scope, input(operation, data), result).await
+		}
+	}
+}
+impl Scope {
+	/// Stand in for the call that the Home makes between the two leases.
+	fn connect(&mut self, work: &ConnectionWork) -> Value {
+		assert_eq!(work.owner.subject, "root");
+		self.applied
+			.push(json!({"resource":work.call.resource,"list":work.list}));
+		match &self.connection_cause {
+			Some(cause) => json!({"outcome":"connection","cause":cause}),
+			None if work.list => self.connection_result.clone(),
+			None => json!({"outcome":"result","result":self.connection_result}),
+		}
+	}
+}
+#[rstest]
+#[case::ended(None)]
+#[case::finished_meanwhile(Some(json!({"outcome":"result","result":"first"})))]
+#[tokio::test]
+async fn a_connection_result_needs_the_command_to_be_admitted_again(
+	mut scope: Scope,
+	#[case] saved: Option<Value>,
+) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	assert!(scope.journal.is_empty());
+	let result = scope.connect(&work);
+	let digest = commands::prepare("mcp.connection_call", &data)
+		.unwrap()
+		.digest;
+	scope.live = saved.is_some();
+	scope.previous = saved.clone().map(|saved| (digest, saved));
+	let settled = settle_connection(&mut scope, command, result).await;
+	match saved {
+		Some(saved) => assert_eq!(settled.unwrap(), saved),
+		None => assert!(matches!(settled, Err(Error::ForbiddenBecause(_)))),
+	}
+}
+#[rstest]
+#[tokio::test]
+async fn a_connection_result_refuses_disclosure_after_target_revocation(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	let result = scope.connect(&work);
+	// A target policy change can withdraw tool.invoke even while the grant stays live.
+	scope.failure = Some("connection_target".into());
+	let settled = settle_connection(&mut scope, command, result).await;
+	assert!(settled.is_err());
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_connection_recheck_refuses_revoked_grant_or_changed_owner(mut scope: Scope) {
+	let data = connection_data();
+	let command = input("mcp.connection_call", &data);
+	let ConnectionStep::Call(work) = connection(&mut scope, command).await.unwrap() else {
+		panic!("a personal connection is called")
+	};
+	assert!(
+		recheck_connection(&mut scope, command, &work.owner)
+			.await
+			.is_ok()
+	);
+	scope.live = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(
+			ForbiddenReason::CrossNodeGrantRevoked
+		))
+	));
+	scope.live = true;
+	scope.person = false;
+	assert!(matches!(
+		recheck_connection(&mut scope, command, &work.owner).await,
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
+	));
 }
 #[rstest]
 #[tokio::test]
@@ -932,6 +998,7 @@ impl HandOnRepository for Handing {
 	}
 	fn delegate<'o>(
 		&'o self,
+		_outside: &'o mut crate::OutsideTx,
 		chain: Vec<String>,
 		onward: &'o Onward,
 	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {
@@ -979,21 +1046,9 @@ impl HandOnScope for HandingScope {
 		Ok(Task {
 			id,
 			thread_id: Uuid::from_u128(3),
-			title: String::new(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: self.chain[1].clone(),
-			dependencies: vec![],
 			parent_id: Some(Uuid::from_u128(2)),
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task(self.chain[1].clone(), chrono::Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {

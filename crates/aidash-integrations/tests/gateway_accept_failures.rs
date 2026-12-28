@@ -69,6 +69,7 @@ fn scope_settings() -> ScopeSettings {
 		},
 		operator_allows_all: false,
 		tunnel_limits: Default::default(),
+		services: None,
 	}
 }
 

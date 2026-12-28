@@ -4,6 +4,8 @@
 //! The creator here starts from a conversation, and agents hold what a Tenant's
 //! members hold, not the fixture's `*`.
 use super::*;
+use aidash_server::database::test_root;
+use common::native_application as fixture;
 
 const MEMBERS: [&str; 3] = ["subnode-leader", "subnode-second", "delegate-target"];
 
@@ -83,7 +85,11 @@ impl SubnodeRig {
 			federation: self.f.clone(),
 		};
 		for _ in 0..4 {
-			let current = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+			let current = aidash_server::database::test_root(async |outside| {
+				self.f.store.run(outside, &TEST_FIXTURE, run).await
+			})
+			.await
+			.unwrap();
 			if current.control == aidash_domain::RunControl::Paused
 				|| self.result_of(run, call_id).await.is_some()
 			{
@@ -94,7 +100,11 @@ impl SubnodeRig {
 		match self.result_of(run, call_id).await {
 			Some(result) => result,
 			None => {
-				let stopped = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
+				let stopped = aidash_server::database::test_root(async |outside| {
+					self.f.store.run(outside, &TEST_FIXTURE, run).await
+				})
+				.await
+				.unwrap();
 				panic!(
 					"{call_id} has no result: control {:?}, error {:?}",
 					stopped.control, stopped.causes
@@ -106,7 +116,12 @@ impl SubnodeRig {
 	/// Read the Run's own Task, as a Run started from a conversation does before
 	/// it does anything else. This records a read in its own Thread.
 	async fn read_own_task(&self, run: Uuid) {
-		let task = self.f.store.run(&TEST_FIXTURE, run).await.unwrap().task_id;
+		let task = aidash_server::database::test_root(async |outside| {
+			self.f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap()
+		.task_id;
 		self.call(
 			run,
 			"thread_read",
@@ -155,15 +170,15 @@ impl SubnodeRig {
 	}
 
 	pub(super) async fn run_of_task(&self, task: Uuid) -> Uuid {
-		self.f
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task)
-			.expect("the Task's Run was admitted")
-			.id
+		aidash_server::database::test_root(async |outside| {
+			self.f.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.expect("the Task's Run was admitted")
+		.id
 	}
 
 	pub(super) async fn create_task(&self, run: Uuid, title: &str, dependencies: &[Uuid]) -> Uuid {
@@ -220,9 +235,7 @@ async fn set_policy(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_task_persists_journal_handover_and_records_creator_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -288,9 +301,7 @@ async fn subnode_task_persists_journal_handover_and_records_creator_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_member_can_export_only_the_handed_creator_range(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::ports::journal_export::JournalSource;
 	let (f, url, schema) = fixture.runtime.parts();
@@ -334,11 +345,19 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	}));
 	set_policy(&f, &fixture.application, &policy).await;
 	let seq = seq as u64;
-	let lines = f
-		.store
-		.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq)))
-		.await
-		.unwrap();
+	let lines = test_root(async |outside| {
+		f.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				rig.creator_run,
+				Some((seq, seq)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(lines.len(), 1);
 	assert_eq!(lines[0].seq, seq);
 	let from_tool = rig
@@ -400,46 +419,76 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	assert_eq!(line["seq"], seq);
 	let child_task = rig.create_task(member, "handed-child", &[]).await;
 	let child = rig.delegate(member, child_task, "subnode-second").await;
-	let child_lines = f
-		.store
-		.export(&TEST_FIXTURE, child, rig.creator_run, Some((seq, seq)))
-		.await
-		.unwrap();
+	let child_lines = aidash_server::database::test_root(async |outside| {
+		f.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				child,
+				rig.creator_run,
+				Some((seq, seq)),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(child_lines[0].seq, seq);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, rig.creator_run, None)
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, rig.creator_run, None)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq + 1)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				rig.creator_run,
+				Some((seq, seq + 1))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		JournalSource::snapshot(
+		aidash_server::database::test_root(async |outside| JournalSource::snapshot(
 			&f.store,
+			outside,
 			&TEST_FIXTURE,
 			member,
 			rig.creator_run,
 			Some((seq, seq + 1))
 		)
+		.await)
 		.await
 		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, Uuid::new_v4(), Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				member,
+				Uuid::new_v4(),
+				Some((seq, seq))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, member, None)
-			.await
-			.is_ok()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, member, None)
+			.await)
+		.await
+		.is_ok()
 	);
 	let no_range = rig
 		.call(
@@ -454,16 +503,26 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 	let other_task: Uuid = no_range["task_id"].as_str().unwrap().parse().unwrap();
 	let other = rig.run_of_task(other_task).await;
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, other, rig.creator_run, Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(
+				outside,
+				&TEST_FIXTURE,
+				other,
+				rig.creator_run,
+				Some((seq, seq))
+			)
+			.await)
+		.await
+		.is_err()
 	);
 	assert!(
-		f.store
-			.export(&TEST_FIXTURE, member, other, Some((seq, seq)))
-			.await
-			.is_err()
+		test_root(async |outside| f
+			.store
+			.export(outside, &TEST_FIXTURE, member, other, Some((seq, seq)))
+			.await)
+		.await
+		.is_err()
 	);
 	let uploads_before = requests
 		.lock()
@@ -513,7 +572,12 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.await
 	);
 	let result = rig.result_of(member, "outside-query").await;
-	let paused = f.store.run(&TEST_FIXTURE, member).await.unwrap().control
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap()
+	.control
 		== aidash_domain::RunControl::Paused;
 	assert!(
 		paused
@@ -544,9 +608,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_giving_its_subnode_a_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -565,9 +627,7 @@ async fn creator_delegates_after_giving_its_subnode_a_task(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -654,7 +714,11 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 			break;
 		}
 	}
-	let stopped = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap();
 	for call in ["give", "hand"] {
 		let result = rig
 			.result_of(rig.creator_run, call)
@@ -674,9 +738,7 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_its_subnode_ended(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -700,9 +762,7 @@ async fn creator_delegates_after_its_subnode_ended(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subnode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -740,7 +800,11 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 		"{result}"
 	);
 
-	let run = f.store.run(&TEST_FIXTURE, helper).await.unwrap();
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, helper).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(run.control, aidash_domain::RunControl::Active);
 	assert!(run.recovery.paused_call.is_none());
 	cleanup(f, &url, &schema).await;
@@ -751,9 +815,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 #[rstest::rstest]
 #[tokio::test]
 async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_thread(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -769,9 +831,7 @@ async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_th
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_runs_cannot_delegate_to_a_federation_peer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -809,7 +869,11 @@ async fn subnode_runs_cannot_delegate_to_a_federation_peer(
 				"delegate-to-peer",
 			)
 			.await;
-		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let saved = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run).await
+		})
+		.await
+		.unwrap();
 		let reasons: Vec<String> = sqlx::query_scalar(
 			"SELECT decision->>'reason' FROM authorization_decisions
 			 WHERE run_id = $1 AND action = 'federation.execute' AND resource_id = $2
@@ -847,20 +911,18 @@ async fn subnode_runs_cannot_delegate_to_a_federation_peer(
 #[rstest::rstest]
 #[tokio::test]
 async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnodes_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
 	rig.read_own_task(rig.creator_run).await;
 	let (_, _, root, _) = rig.subnode_with_task().await;
-	let creator_task = f
-		.store
-		.run(&TEST_FIXTURE, rig.creator_run)
-		.await
-		.unwrap()
-		.task_id;
+	let creator_task = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, rig.creator_run).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	let mut policy = rig.policy.clone();
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	policy["policies"].as_array_mut().unwrap().push(json!({
@@ -946,9 +1008,7 @@ async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
 #[rstest::rstest]
 #[tokio::test]
 async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -962,7 +1022,11 @@ async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
 	)
 	.await;
 	assert_eq!(status, 200, "dissolve: {body}");
-	let stopped = f.store.run(&TEST_FIXTURE, member).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stopped.control, aidash_domain::RunControl::Cancelled);
 	cleanup(f, &url, &schema).await;
 }
@@ -972,9 +1036,7 @@ async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_the_creator_stops_members_that_outlived_its_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -988,7 +1050,11 @@ async fn cancelling_the_creator_stops_members_that_outlived_its_read(
 	)
 	.await;
 	assert_eq!(status, 200, "cancel: {body}");
-	let stopped = f.store.run(&TEST_FIXTURE, member).await.unwrap();
+	let stopped = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, member).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stopped.control, aidash_domain::RunControl::Cancelled);
 	cleanup(f, &url, &schema).await;
 }
@@ -1025,9 +1091,7 @@ async fn creator_reads_a_members_output_and_then_delegates(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_reads_the_output_of_a_member_that_discovered_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	creator_reads_a_members_output_and_then_delegates(f.clone(), &fixture.application, false).await;
@@ -1038,9 +1102,7 @@ async fn creator_reads_the_output_of_a_member_that_discovered_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_reads_the_output_of_a_member_that_discovered_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	creator_reads_a_members_output_and_then_delegates(f.clone(), &fixture.application, true).await;
@@ -1052,9 +1114,7 @@ async fn creator_reads_the_output_of_a_member_that_discovered_other_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn parent_delegates_after_reading_a_child_that_discovered_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1084,9 +1144,7 @@ async fn parent_delegates_after_reading_a_child_that_discovered_other_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn parent_depends_on_a_task_its_child_created_after_discovering_other_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1119,13 +1177,12 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 		"member-messages-creator",
 	)
 	.await;
-	let home = rig
-		.f
-		.store
-		.run(&TEST_FIXTURE, creator)
-		.await
-		.unwrap()
-		.thread_id;
+	let home = aidash_server::database::test_root(async |outside| {
+		rig.f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut policy = rig.policy.clone();
 	policy["subjects"]["carol"] = json!({"kind":"user"});
 	set_policy(&rig.f, &rig.app, &policy).await;
@@ -1160,13 +1217,12 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 	// The creating Run received the message, so it is bound to what the member read.
 	rig.set_run_control(leader, "PAUSED").await;
 	rig.set_run_control(creator, "ACTIVE").await;
-	let task = rig
-		.f
-		.store
-		.run(&TEST_FIXTURE, creator)
-		.await
-		.unwrap()
-		.task_id;
+	let task = aidash_server::database::test_root(async |outside| {
+		rig.f.store.run(outside, &TEST_FIXTURE, creator).await
+	})
+	.await
+	.unwrap()
+	.task_id;
 	rig.script(
 		creator,
 		"thread_read",
@@ -1184,9 +1240,7 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 #[rstest::rstest]
 #[tokio::test]
 async fn member_message_stays_visible_while_what_the_member_read_stays_readable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1200,9 +1254,7 @@ async fn member_message_stays_visible_while_what_the_member_read_stays_readable(
 #[rstest::rstest]
 #[tokio::test]
 async fn withdrawing_what_a_member_read_hides_its_message_and_stops_the_creating_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
@@ -1219,9 +1271,7 @@ async fn withdrawing_what_a_member_read_hides_its_message_and_stops_the_creating
 #[rstest::rstest]
 #[tokio::test]
 async fn member_journal_query_rechecks_the_creator_journal_it_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut rig = SubnodeRig::from_conversation(&f, &fixture.application).await;

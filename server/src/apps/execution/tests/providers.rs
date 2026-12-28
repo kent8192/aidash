@@ -43,6 +43,7 @@ fn config(
 		cache_mode: None,
 		provider_route: None,
 		reasoning_passback: None,
+		model_family: None,
 	}
 }
 

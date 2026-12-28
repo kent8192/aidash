@@ -1,5 +1,6 @@
 //! Exercise the control routes from a durable pause without running a provider.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -14,7 +15,11 @@ pub(super) async fn pause_for_summary_exhaustion(
 	scope: &str,
 	control_source: &str,
 ) {
-	let mut paused = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+	let mut paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run).await
+	})
+	.await
+	.unwrap();
 	paused.recovery.context_reason =
 		Some(aidash_domain::context::recovery::Failure::SummaryAllowanceExhausted);
 	paused.recovery.summary_exhaustion = Some(
@@ -66,14 +71,17 @@ pub(super) async fn pause_for_summary_exhaustion(
 }
 
 pub(super) async fn manual_recompaction_events(f: &Federation, run: Uuid) -> Vec<Value> {
-	f.store
-		.events(&TEST_FIXTURE, 0, None, 10_000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.kind == "execution.manual_recompaction" && event.data["run_id"] == json!(run)
-		})
-		.map(|event| event.data)
-		.collect()
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.events(outside, &TEST_FIXTURE, 0, None, 10_000)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.kind == "execution.manual_recompaction" && event.data["run_id"] == json!(run)
+	})
+	.map(|event| event.data)
+	.collect()
 }

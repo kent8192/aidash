@@ -15,6 +15,7 @@ use super::super::super::{
 	view,
 };
 use super::*;
+use crate::database::fixture::AccessFixture as _;
 use crate::{
 	apps::execution::{
 		models::task_pods::TaskLayer,
@@ -233,7 +234,9 @@ async fn a_slow_archive_of_stored_members_locks_nothing_and_uploads_only_what_is
 		held,
 		async move {
 			let (_stop, stopping) = watch::channel(false);
-			once(&store, FAST, &stopping).await.unwrap()
+			crate::database::test_root(async |outside| once(outside, &store, FAST, &stopping).await)
+				.await
+				.unwrap()
 		},
 		async {
 			assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
@@ -583,7 +586,9 @@ async fn a_paused_tree_is_waited_on_without_asking_again(#[future] database: Dat
 	}
 
 	set_retained_limit(&rig, None).await;
-	maintain(&rig.store, FAST).await.unwrap();
+	crate::database::test_root(async |outside| maintain(outside, &rig.store, FAST).await)
+		.await
+		.unwrap();
 	drain(&rig).await;
 	let tree = ready(&rig, id).await;
 	assert!(
@@ -975,4 +980,126 @@ async fn an_unrepresentable_member_refuses_the_child_outside_a_transaction(
 		"the layout is read outside a transaction"
 	);
 	assert_eq!(blobs.writes(), 0);
+}
+
+/// A Work Queue item whose source Layer has a live Pod before its `claim_uid`
+/// is recorded waits instead of materializing an empty logical Item Layer.
+/// Once `EnsurePod` records the volume's claim, placement requests and pins a
+/// copy and adopts the source's real Checkpoint Tree.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_work_queue_item_waits_while_its_sources_live_pod_lacks_a_claim_uid(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let settings = roomy(&rig);
+	let feeder = rig.task().await;
+	let (feeder_layer, feeder_placed) = rig.place(feeder).await;
+	assert!(rig.rows(feeder_layer).await.layer.claim_uid.is_none());
+
+	let item = rig.task().await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	record_layer_source(&mut tx, "acme", item, feeder)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let reader = rig.child(item).await;
+
+	assert_eq!(
+		waits_on(place(&rig.store, &rig, reader, &settings).await.unwrap()),
+		None,
+		"placement must wait instead of adopting an empty base before claim_uid is recorded"
+	);
+	assert!(
+		layer_row(&rig, item).await.is_none(),
+		"no empty logical Item Layer may be materialized while the source awaits its claim"
+	);
+	assert!(layer_row(&rig, reader).await.is_none());
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let recorded = lifecycle::record_ensured_with_claim(
+		&mut tx,
+		feeder_layer,
+		feeder_placed.fence.pod_generation,
+		Some(feeder_placed.fence.task_generation),
+		Some("claim-feeder"),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert!(recorded);
+	assert_eq!(
+		rig.rows(feeder_layer).await.layer.claim_uid.as_deref(),
+		Some("claim-feeder")
+	);
+
+	let pinned = waits_on(place(&rig.store, &rig, reader, &settings).await.unwrap())
+		.expect("once the claim is recorded, placement requests and pins a copy");
+	record_wait(&rig, reader, Some(pinned)).await;
+	upload_copy(&rig, feeder_layer, pinned, &archive(b"feeder-input"), true).await;
+	drain(&rig).await;
+	let tree = ready(&rig, pinned).await;
+	let source = rig.rows(feeder_layer).await.layer;
+
+	assert!(
+		place(&rig.store, &rig, reader, &settings)
+			.await
+			.unwrap()
+			.is_ok()
+	);
+	for task in [item, reader] {
+		assert_adopted(
+			&rig,
+			task,
+			&source,
+			tree.effective_work.id,
+			tree.inherited_layout.id,
+		)
+		.await;
+	}
+}
+
+/// If a source Pod ends without ever observing a claim, a waiting child stops
+/// waiting and proceeds rather than deadlocking on `claim_uid`.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_child_stops_waiting_if_its_parents_unclaimed_pod_ends_without_starting(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let settings = roomy(&rig);
+	let parent = rig.task().await;
+	let (parent_layer, parent_placed) = rig.place(parent).await;
+	let child = rig.child(parent).await;
+
+	assert_eq!(
+		waits_on(place(&rig.store, &rig, child, &settings).await.unwrap()),
+		None
+	);
+	assert!(layer_row(&rig, child).await.is_none());
+
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		parent_layer,
+		observed(
+			&parent_placed,
+			ObservationKind::PodGone {
+				uid: "uid-1".into(),
+				reason: PodEndReason::Lost,
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+
+	assert!(
+		place(&rig.store, &rig, child, &settings)
+			.await
+			.unwrap()
+			.is_ok()
+	);
 }

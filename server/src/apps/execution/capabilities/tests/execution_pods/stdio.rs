@@ -5,6 +5,7 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt_test::msw::MockResponse;
 
 const PLUGIN: &str = "pod-tools";
@@ -59,10 +60,7 @@ async fn attach_plugin(p: &mut Pod) {
 	common::replace_policy(&p.f.store, "acme", p.policy.clone()).await;
 
 	let mut entry =
-		p.f.registry
-			.get(&tenant, "research", "1.1.0")
-			.await
-			.unwrap();
+		crate::common::registry_entry(&p.f.registry, &tenant, "research", "1.1.0").await;
 	entry.version = VERSION.into();
 	entry.binding_normalization = None;
 	entry.config["agent_plugins"] = json!([AgentPluginRef::of(&loaded, SOURCE)]);

@@ -59,11 +59,10 @@ COMPARISON_AGENT_FIELDS = ("projection_version", "prompt_cache", "exposure", "ha
 # need, and the deferred@1 exposure builtins (crates/aidash-domain/src/registry/bindings.rs,
 # exposure.rs `default_tools` and `skill_support_tools`). test_fixed_task_evaluation.py checks
 # them against the Rust lists.
-DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "skill_list", "skill_load", "skill_read", "file_search",
+DEFAULT_TOOLS = ("connection_request", "thread_observe", "thread_search", "task_wait", "file_search",
                  "drive_search", "drive_copy", "file_read", "task_create", "task_delegate", "agent_discover", "deliverable_note",
                  "thread_message", "attachment_copy",
-                 "duty_create", "duty_list", "duty_update", "duty_delete")
-SKILL_TOOLS = ("skill_list", "skill_load", "skill_read")
+                 "duty_create", "duty_list", "duty_update", "duty_delete", "skill_asset_read")
 # `Failure::label` (crates/aidash-domain/src/context/recovery.rs): why a Run's context pause was recorded.
 CONTEXT_REASONS = ("source_selection_unavailable", "source_selection_forbidden", "source_selection_unapproved",
                    "source_selection_calls_exhausted", "context_unreducible", "decider_unapproved",
@@ -1682,7 +1681,7 @@ def summarize_usage(records):
 
 
 def deferred_exposure(agent_fields):
-    exposure = agent_fields.get("exposure")
+    exposure = agent_fields.get("exposure", {"version": "deferred@1"})
     return isinstance(exposure, dict) and exposure.get("version") == "deferred@1"
 
 
@@ -1790,7 +1789,7 @@ def record_run_result(corpus, planned, repeat, observation, tier, oracle):
         selection = {"expected": task.get("skills", []), "domain_calls": [],
                      "capability_calls": [label for name, label in calls
                                           if name.startswith(("capability_", "skill_"))],
-                     "load_calls": sum(name in ("capability_load", "skill_load") for name, _ in calls),
+                     "load_calls": sum(name == "capability_load" for name, _ in calls),
                      "correct": oracle["passed"] if oracle["passed"] is not None else False}
     retention = None
     if task["oracle"]["kind"] in ("constraint-retention", "compaction-retention"):

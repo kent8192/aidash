@@ -14,8 +14,8 @@ mod manage;
 use aidash_server_test_support::native_database;
 #[path = "offering.rs"]
 mod offering;
-#[allow(unused_imports)]
-use aidash_server_test_support::otlp;
+#[path = "otlp.rs"]
+mod otlp;
 #[path = "row_level_security.rs"]
 mod row_level_security;
 #[path = "tenancy.rs"]

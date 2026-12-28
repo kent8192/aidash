@@ -439,6 +439,12 @@ The alias stays stable across versions. Run admission saves the complete depende
 
 MCP and Agent integrations use `integration.mcp@1` and `integration.agent@1` with their configuration under `transport`. An Agent integration creates and delegates a child of the invoking task. HTTP tools propagate `Idempotency-Key`, but HTTP/MCP behavior remains `Unsafe` without a verified provider contract: an uncertain effect pauses for reconciliation and is never automatically repeated. Transport replay labels do not weaken that rule. Native echo and native HTTP fetching are unsupported for ordinary new registrations.
 
+### Blocked failure delivery
+
+A Run in `failure_delivery` has already saved its outcome. Transport failures leave delivery on a timer. After three refusals of that outcome, the Run opens a Repeat Pause. Check the Home Task and the current team assignment, then Resume the Run. Delivery rechecks the Home and accepts a terminal result already recorded there. It does not rerun the model or the failed tool.
+
+A blocked Participant keeps its Task binding. The Work Queue can reuse the slot once no other Participant on the item can still work. A cancelled Run cannot resume, so it checks for settlement hourly after repeated refusals.
+
 ## History compaction
 
 Context recovery keeps the original history in the Run's Context Journal and works on a model-visible Context Projection. It does not invoke a compaction Decider. Reported input tokens guide proactive compaction. A local estimate never blocks inference. Only a provider rejection of the minimum request can pause the Run with `context_unreducible`. See the [context recovery contract](docs/protocol.md#context-compaction).

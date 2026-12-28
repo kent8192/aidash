@@ -262,6 +262,7 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 				consumed_deliverables: vec![],
 			})
 			.collect(),
+		fold_verification: None,
 	}
 }
 

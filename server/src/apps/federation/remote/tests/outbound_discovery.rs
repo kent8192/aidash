@@ -15,6 +15,7 @@ mod discovery_fixtures;
 mod provider_fixtures;
 
 use aidash_server::apps::identity::models::AuthorizationCredential;
+use aidash_server::database::test_root;
 use discovery_fixtures::{DiscoveryPair, MockDiscovery, discovery_pair, mock_discovery};
 use endpoint::{EndpointFixture, assert_json};
 use reinhardt::db::orm::Model;
@@ -211,17 +212,21 @@ async fn task_model_picker_and_grant_acceptance_recheck_receiver_authority(
 	assert_eq!(status, 201, "{peer}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let node = aidash_domain::nodes::NodeName::parse(peer["name"].as_str().unwrap()).unwrap();
-	let mut agent = app
-		.runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
 	agent.config["model"] = Value::Null;
 	agent.config["bindings"] = json!([]);
-	app.runtime.registry.register(&tenant, agent).await.unwrap();
+	test_root(async |outside| app.runtime.registry.register(outside, &tenant, agent).await)
+		.await
+		.unwrap();
 	let target = aidash_domain::registry::EntityRef {
 		id: "research".into(),
 		version: "1.1.0".into(),
@@ -340,12 +345,14 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 	)
 	.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = pair
-		.destination_runtime
-		.registry
-		.get(&tenant, "research", "1.0.0")
-		.await
-		.unwrap();
+	let mut agent = aidash_server::database::test_root(async |outside| {
+		pair.destination_runtime
+			.registry
+			.get(outside, &tenant, "research", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
 	agent.version = "1.1.0".into();
 	agent.config["model"] = Value::Null;
 	agent.config["bindings"] = json!([]);
@@ -354,11 +361,14 @@ async fn task_model_options_obey_the_sending_deployments_remote_agent_visibility
 		id: agent.id.clone(),
 		version: agent.version.clone(),
 	};
-	pair.destination_runtime
-		.registry
-		.register(&tenant, agent)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		pair.destination_runtime
+			.registry
+			.register(outside, &tenant, agent)
+			.await
+	})
+	.await
+	.unwrap();
 	let mut receiver_policy = pair.destination.policy.clone();
 	let qualified = aidash_server::domain::qualified_agent(&receiver, &target.id, &target.version);
 	receiver_policy["subjects"][&qualified] = json!({"kind":"agent","node":receiver.node});
@@ -566,12 +576,14 @@ async fn delegating_to_a_sibling_executes_on_that_receiving_node(
 	);
 	// Assert
 	assert_eq!(delegated["node_id"], address);
-	let runs = app
-		.runtime
-		.store
-		.runs(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap();
+	let runs = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.runs(outside, &aidash_application::tenancy::TEST_FIXTURE)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(runs.len(), 1);
 	assert_eq!(runs[0].node, name);
 	assert_eq!(
@@ -1010,15 +1022,18 @@ async fn registry_verification_uses_the_receiving_nodes_policy_resource(
 		}),
 	)
 	.await;
-	let entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"research",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
+	let entry = aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+				"research",
+				"1.0.0",
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let input = json!({"references":[{"entry":{"id":"research","version":"1.0.0"},"digest":aidash_server::registry::digest(&serde_json::to_value(entry).unwrap())}]});
 	let mut policy = fixture.policy.clone();
 	policy["policies"] = json!([
@@ -1086,11 +1101,14 @@ async fn sibling_node_use_distinguishes_ancestor_deny_from_missing_allow(
 	)
 	.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let result = fixture
-		.app
-		.runtime
-		.subject_may_use(&tenant, &node.node, "alice")
-		.await;
+	let result = test_root(async |outside| {
+		fixture
+			.app
+			.runtime
+			.subject_may_use(outside, &tenant, &node.node, "alice")
+			.await
+	})
+	.await;
 	let expected = if explicit_deny {
 		Refusal::NodeUseDenied
 	} else {

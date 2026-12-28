@@ -1,5 +1,6 @@
 //! Database-owned execution responsibility is independent of transport delivery.
 use crate::{OutsideTx, Result, TaskGroup, ports::activation::*};
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunMetadata, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
@@ -82,6 +83,9 @@ impl DiscoveryScope for ReadAdapter<'_> {
 		now: DateTime<Utc>,
 	) -> Result<bool> {
 		self.0.placement_turn(run, space, now).await
+	}
+	async fn completion_review_decided(&mut self, id: Uuid) -> Result<bool> {
+		self.0.completion_review_decided(id).await
 	}
 	async fn human_answered(&mut self, id: Uuid) -> Result<bool> {
 		self.0.human_answered(id).await
@@ -353,6 +357,10 @@ pub async fn due_read_only(
 				OutageTurn::At { due, .. } => due.min(started_at + OUTAGE_BOUND),
 				OutageTurn::Wait { .. } => wake_at,
 			}),
+			aidash_domain::run_state::ActivationTrigger::CompletionReview { review_id } => scope
+				.completion_review_decided(review_id)
+				.await?
+				.then_some(now),
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,
 				answer_by,
@@ -391,12 +399,14 @@ pub async fn due_read_only(
 				approval_id: Some(approval_id),
 				..
 			} => match scope.approval(approval_id).await? {
-				Some(Approval { state, expires_at }) if state == "pending" => expires_at,
-				Some(Approval { state, .. })
-					if state == crate::capabilities::approvals::AWAITING_HOME =>
-				{
-					Some(m.updated_at + slot.recovery.home_poll.delay())
-				}
+				Some(Approval {
+					state: ApprovalState::Pending,
+					expires_at,
+				}) => expires_at,
+				Some(Approval {
+					state: ApprovalState::AwaitingHome,
+					..
+				}) => Some(m.updated_at + slot.recovery.home_poll.delay()),
 				_ => Some(now),
 			},
 			aidash_domain::run_state::ActivationTrigger::Approval { .. } => Some(now),
@@ -1187,7 +1197,7 @@ pub async fn publish(
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
-	let visibility = repository.visibility().await?;
+	let visibility = repository.visibility(outside).await?;
 	let token = Uuid::new_v4();
 	let rows = repository.publish_batch(outside, token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
@@ -1270,7 +1280,7 @@ pub async fn receive(
 		}
 	};
 	let disposition = async {
-		let visibility = repository.visibility().await?;
+		let visibility = repository.visibility(outside).await?;
 		let handoff = claim(outside, repository, &envelope).await?;
 		Result::Ok((visibility, handoff))
 	}

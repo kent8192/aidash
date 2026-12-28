@@ -39,13 +39,13 @@ impl InferenceReservation {
 				.settle(outside, response)
 				.await
 				.map_err(Into::into),
-			Self::Remote(reservation) => reservation.settle(response).await,
+			Self::Remote(reservation) => reservation.settle(outside, response).await,
 		}
 	}
-	pub(crate) async fn abort(self) -> Result<()> {
+	pub(crate) async fn abort(self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		match self {
 			Self::Local(_) => Ok(()),
-			Self::Remote(reservation) => reservation.abort().await,
+			Self::Remote(reservation) => reservation.abort(outside).await,
 		}
 	}
 }

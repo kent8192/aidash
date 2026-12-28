@@ -41,12 +41,12 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut tools = aidash_domain::federation::tool_lists::DEFAULT_TOOLS.to_vec();
 	tools.push("attachment_copy");
 	receiver_material::set_lists(&p.a, &p.b, &tools, 1).await;
@@ -106,12 +106,12 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	// A Task uses a logical participant only through an observed, open Task revision.
 	let (status, participant) = request(
 		&p.aa,
@@ -311,11 +311,8 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	let agent = json!({"id":"memory-reader","version":"1.0.0"});
 	let narrowed = json!({"id":"memory-reader","version":"2.0.0"});
 	for (runtime, reference) in [(&p.a, &agent), (&p.b, &agent), (&p.a, &narrowed)] {
-		let mut entry = runtime
-			.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		let mut entry =
+			crate::common::registry_entry(&runtime.registry, &tenant, "research", "1.0.0").await;
 		entry.binding_normalization = None;
 		entry.id = reference["id"].as_str().unwrap().into();
 		entry.version = reference["version"].as_str().unwrap().into();
@@ -328,11 +325,7 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 				"narrow":{"scope":{"scope":["node"]}}
 			}));
 		}
-		runtime
-			.registry
-			.register(&tenant, entry.clone())
-			.await
-			.unwrap();
+		crate::common::register_entry(&runtime.registry, &tenant, entry.clone()).await;
 		common::approve_agent(runtime, "acme", &entry).await;
 	}
 	let participants = format!("/api/threads/{thread}/memory/participants");

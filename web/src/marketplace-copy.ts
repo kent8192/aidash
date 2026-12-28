@@ -55,6 +55,11 @@ export const marketplaceCopy = {
     dependencies:
       "Prepare dependencies before installation. Nothing is fetched automatically.",
     reviewInstall: "Review and install",
+    installApp: "Add to this Tenant's apps",
+    appInstallHelp:
+      "The app is added under its own id and waits for approval. Review what it may do in the approval.",
+    appInstalled:
+      "The app was added. It can be put into service once it is approved.",
     installHelp:
       "Check the exact digest and requested permissions. The installation stays pending until a member with Catalog Approval approves it.",
     cancel: "Cancel",
@@ -92,10 +97,13 @@ export const marketplaceCopy = {
     recallConfirm:
       "This stops every new Thread and every new Duty Task that would use this version, in every Tenant. Running Threads continue untouched. It cannot be undone.",
     recallDone: "Version recalled",
-    recallPackages: "Playbook packages",
+    recallAppConfirm:
+      "This withdraws the version in every Tenant and stops it within 60 seconds, including where it is in service. Data is kept. It cannot be undone.",
+    recallPackages: "Playbooks and apps",
     recallPackagesHelp:
-      "Read one published Playbook, then recall its exact version for every Tenant.",
-    recallAdminOnly: "A Deployment Administrator recalls a Playbook version.",
+      "Read one published Playbook or app, then recall its exact version for every Tenant.",
+    recallAdminOnly:
+      "A Deployment Administrator recalls a Playbook or app version.",
     recommendedAgents: "Recommended Agents",
     recommendedAgentsHelp:
       "Marketplace resolves package dependencies when you publish this Playbook.",
@@ -158,6 +166,10 @@ export const marketplaceCopy = {
     installed: "導入を準備しました",
     dependencies: "依存関係は導入前に準備してください。自動取得は行いません。",
     reviewInstall: "確認して導入",
+    installApp: "このテナントのアプリに追加",
+    appInstallHelp:
+      "アプリは元の識別子のまま追加され、承認を待ちます。アプリに許す操作は承認の画面で確認できます。",
+    appInstalled: "アプリを追加しました。承認されると配信できます。",
     installHelp:
       "ダイジェストと要求される権限を確認してください。カタログ承認の権限を持つメンバーが承認するまで、導入は承認待ちのままです。",
     cancel: "キャンセル",
@@ -195,11 +207,13 @@ export const marketplaceCopy = {
     recallConfirm:
       "すべての Tenant で、このバージョンを使う新しい Thread と新しい Duty の Task を停止します。実行中の Thread はそのまま続きます。元に戻せません。",
     recallDone: "バージョンを回収しました",
-    recallPackages: "プレイブックのパッケージ",
+    recallAppConfirm:
+      "すべての Tenant でこのバージョンを取り下げ、配信中でも 60 秒以内に止めます。データは残ります。元に戻せません。",
+    recallPackages: "プレイブックとアプリ",
     recallPackagesHelp:
-      "公開済みのプレイブックを読み、その正確なバージョンをすべての Tenant で回収します。",
+      "公開済みのプレイブックやアプリを読み、その正確なバージョンをすべての Tenant で回収します。",
     recallAdminOnly:
-      "プレイブックのバージョンを回収できるのは Deployment Administrator です。",
+      "プレイブックとアプリのバージョンを回収できるのは Deployment Administrator です。",
     recommendedAgents: "推奨エージェント",
     recommendedAgentsHelp:
       "公開時に Marketplace がプレイブックの依存関係を解決します。",

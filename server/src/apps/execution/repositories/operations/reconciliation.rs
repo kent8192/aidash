@@ -2,7 +2,7 @@
 use super::{Operation, external_agent_observations as observations};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
-	services::{operations, service, sessions},
+	services::{service, sessions},
 };
 use crate::apps::execution::repositories::{external_agent_profiles, work_queue_signals};
 use crate::{
@@ -14,7 +14,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
-		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
+		ExternalAgentPermission, ExternalArtifactWriter, Loaded, OperationReconciliationRepository,
 		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart, SignInWait,
 	},
 };
@@ -23,7 +23,7 @@ use aidash_domain::{
 	capabilities::{
 		CoreCapabilities,
 		operations::{
-			MountedFile,
+			OperationState,
 			reconciliation::{Area, Limits, Snapshot},
 		},
 	},
@@ -43,11 +43,25 @@ struct Scope<'a> {
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
-	external_agent_state: Option<String>,
+	external_agent_state: Option<OperationState>,
 	external_agent_transition: &'a mut Option<observations::Transition>,
 	external_agent_wakes: external_agent_profiles::CardWakes,
 }
 impl Scope<'_> {
+	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
+		self.run
+			.as_ref()?
+			.context
+			.binding_snapshot
+			.as_ref()?
+			.operation(kind)
+			.ok()?
+			.narrow
+			.limits
+			.get("timeout_seconds")
+			.copied()
+	}
+
 	/// The account this Operation's person uses for `harness`.
 	fn external_agent_profile(
 		&self,
@@ -72,7 +86,7 @@ fn domain(operation: &Operation) -> Snapshot {
 		subjects: operation.subjects.clone(),
 		digest: operation.digest.clone(),
 		kind: operation.kind.clone(),
-		state: operation.state.clone(),
+		state: operation.state,
 		epoch: operation.epoch,
 		generation: operation.generation,
 		revision: operation.revision,
@@ -93,7 +107,7 @@ fn native(operation: &Snapshot) -> Operation {
 		subjects: operation.subjects.clone(),
 		digest: operation.digest.clone(),
 		kind: operation.kind.clone(),
-		state: operation.state.clone(),
+		state: operation.state,
 		epoch: operation.epoch,
 		generation: operation.generation,
 		revision: operation.revision,
@@ -105,7 +119,11 @@ fn native(operation: &Snapshot) -> Operation {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository<'_> {
-	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
+	async fn snapshot(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<Snapshot> {
 		let result: NativeResult<Snapshot> = async {
 			let snapshot: Operation = {
 				let query_bind_1 = id;
@@ -121,9 +139,10 @@ impl OperationReconciliationRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_one(self.store.pool.in_scope(&TenancyScope::Deployment(
-					DeploymentScopeReason::CapabilityMaintenance,
-				)))
+				.fetch_one(self.store.pool.in_scope_with(
+					outside,
+					&TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance),
+				))
 				.await?
 			};
 			Ok(domain(&snapshot))
@@ -295,6 +314,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 		Ok(())
 	}
+	async fn try_acquire_external_artifact_writer(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		job: Uuid,
+	) -> Result<Option<ExternalArtifactWriter>> {
+		outside.assert_current_task("try_acquire_external_artifact_writer");
+		let writer = self
+			.store
+			.pool
+			.in_flight()
+			.try_acquire_artifact_writer(job)
+			.await?;
+		Ok(writer.map(|guard| Box::new(guard) as ExternalArtifactWriter))
+	}
 	async fn retain_external_artifacts(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -326,7 +359,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// While storage is held, neither a Pod is asked for nor, if the hold
 		// began during the wait for one, anything written to it.
 		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		let pod = loop {
 			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
@@ -357,7 +390,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			}
 		}?
 		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
-		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;
@@ -432,19 +465,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			ToolCallApproval::Refused(_) => PermissionVerdict::Reject,
 		})
 	}
-	fn timeout_ceiling(&self, kind: &str) -> Option<u64> {
-		self.run
-			.as_ref()?
-			.context
-			.binding_snapshot
-			.as_ref()?
-			.operation(kind)
-			.ok()?
-			.narrow
-			.limits
-			.get("timeout_seconds")
-			.copied()
-	}
 	fn limits(&self) -> Limits {
 		let profile = &self.store.capabilities.0;
 		Limits {
@@ -487,7 +507,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		};
 		if result.operation.kind == aidash_domain::external_agent::TOOL {
 			self.external_agent_phase = Some(observations::phase(&result.operation));
-			self.external_agent_state = Some(result.operation.state.clone());
+			self.external_agent_state = Some(result.operation.state);
 		}
 		self.run = Some(run);
 		self.area = Some(area);
@@ -571,14 +591,14 @@ impl OperationReconciliationScope for Scope<'_> {
 				*self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
-			let was_settled = matches!(
-				self.external_agent_state.as_deref(),
-				Some("completed" | "failed" | "uncertain" | "cancelled")
-			);
+			let was_settled = self
+				.external_agent_state
+				.is_some_and(|state| !state.active());
 			if !was_settled
-				&& let Some(kind) =
-					work_queue_signals::AcpSignalKind::of(&operation.state, &operation.result)
-			{
+				&& let Some(kind) = work_queue_signals::AcpSignalKind::of(
+					operation.state.as_str(),
+					&operation.result,
+				) {
 				let tenant = self.access.identity.tenant.clone();
 				work_queue_signals::record_acp_signal(
 					self.access.tx.as_mut(),
@@ -593,7 +613,7 @@ impl OperationReconciliationScope for Scope<'_> {
 				.await?;
 			}
 			if !was_settled
-				&& operation.state == "completed"
+				&& operation.state == OperationState::Completed
 				&& let Ok(harness) =
 					serde_json::from_value(operation.input["job"]["harness"].clone())
 			{
@@ -607,24 +627,10 @@ impl OperationReconciliationScope for Scope<'_> {
 				.await?;
 				self.external_agent_wakes.extend(wakes);
 			}
-			self.external_agent_state = Some(operation.state.clone());
+			self.external_agent_state = Some(operation.state);
 			self.external_agent_phase = Some(current);
 		}
 		Ok(())
-	}
-	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(self.access, run)
-			.await
-			.map(|files| files.into_iter().map(Into::into).collect())
-			.map_err(Into::into)
-	}
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
-		self.store
-			.capabilities
-			.read_chunk(self.access, &file.clone().into(), offset)
-			.await
-			.map_err(Into::into)
 	}
 	async fn record_external_agent_history(
 		&mut self,

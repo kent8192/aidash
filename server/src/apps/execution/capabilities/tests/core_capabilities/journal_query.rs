@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::ports::execution::ExecutionStore as _;
 use aidash_domain::context::ContextEvent;
+use aidash_server::database::fixture::PoolFixture as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::{
 	Mutex,
@@ -1273,15 +1274,13 @@ async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_sett
 	});
 	publish_policy(&c.app, &driver, &admin, allowed_policy.clone()).await;
 
-	let mut entry =
-		c.f.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-			.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	entry.version = "1.2.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"]

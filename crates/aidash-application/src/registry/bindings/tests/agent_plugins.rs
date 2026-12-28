@@ -25,7 +25,6 @@ fn origin(snapshot: &BindingSnapshot, operation: &str) -> BindingOrigin {
 }
 
 #[rstest]
-#[case::legacy("legacy@1", &["skill_list", "skill_load", "skill_read"])]
 #[case::deferred("deferred@1", &["skill_asset_read"])]
 #[tokio::test]
 async fn plugin_skills_are_pinned_and_bring_the_skill_support_tools(
@@ -85,7 +84,7 @@ async fn an_agent_without_plugins_pins_none() {
 }
 
 #[tokio::test]
-async fn plugin_skills_stand_in_for_instructions() {
+async fn plugin_skills_do_not_stand_in_for_instructions() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
 	config.instructions.clear();
@@ -96,14 +95,14 @@ async fn plugin_skills_stand_in_for_instructions() {
 		stored_plugin("acme-tools", &[("lint", "Lint it.")]),
 	);
 
-	assert!(snapshot(&mut catalog, &config, false).await.is_ok());
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
 }
 
 #[tokio::test]
 async fn plugin_skills_need_every_skill_support_tool() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
-	config.remove_default.push("skill_read".into());
+	config.remove_default.push("skill_asset_read".into());
 	assert!(snapshot(&mut catalog, &config, false).await.is_ok());
 	take_in(
 		&mut catalog,
@@ -126,7 +125,10 @@ async fn a_plugin_without_skills_pins_an_empty_list_and_adds_no_support() {
 
 	assert_eq!(snapshot.agent_plugins.len(), 1);
 	assert!(snapshot.agent_plugins[0].skills.is_empty());
-	assert_eq!(origin(&snapshot, "skill_read"), BindingOrigin::Default);
+	assert_eq!(
+		origin(&snapshot, "skill_asset_read"),
+		BindingOrigin::Default
+	);
 }
 
 #[tokio::test]

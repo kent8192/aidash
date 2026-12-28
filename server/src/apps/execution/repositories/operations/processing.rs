@@ -8,6 +8,7 @@ use aidash_application::{
 		pod_usage::PodUsageRepository, processing::OperationProcessingRepository,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::processing::Receipt;
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -46,37 +47,50 @@ impl OperationProcessingRepository for Repository<'_> {
 		self.store.capabilities.0.runner.is_some().then_some(pods)
 	}
 
-	async fn active_operations(&self) -> Result<Vec<Uuid>> {
+	async fn active_operations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
+			// orm-query-exception: filters with custom JSONB `non_pod()` predicate on `PoolScope`
 			let ids: Vec<Uuid> = crate::database::native::query_scalar(
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("core_operations"))
-					.and_where(Expr::col(Alias::new("state")).is_in(aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES))
+					.and_where(
+						Expr::col(Alias::new("state"))
+							.is_in(OperationState::ACTIVE.map(OperationState::as_str)),
+					)
 					// Pod operations have their own sweep and never reach `/v1` (#745).
 					.and_where(non_pod())
 					.order_by(Alias::new("updated_at"), Order::Asc)
 					.limit(16)
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_all(self.store.pool.in_scope(&MAINTENANCE))
+			.scalar_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 			.await?;
 			Ok(ids)
 		}
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>> {
-		let result: NativeResult<Vec<(Uuid, String, Option<String>, String, String)>> = async {
-			let rows: Vec<(Uuid, String, Option<String>, String, String)> = {
-				let query_bind_1 = after;
-				let acknowledged = Expr::col("result").binary(
-					reinhardt::query::BinOper::PgOperator(
-						reinhardt::query::types::PgBinOper::JsonGetByIndex,
-					),
-					Expr::value("runner_acknowledged"),
-				);
-				crate::database::native::query_as(
+	async fn receipts(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Uuid,
+	) -> Result<Vec<Receipt>> {
+		let result: NativeResult<Vec<(Uuid, String, Option<String>, OperationState, String)>> =
+			async {
+				let rows: Vec<(Uuid, String, Option<String>, OperationState, String)> = {
+					let query_bind_1 = after;
+					let acknowledged = Expr::col("result").binary(
+						reinhardt::query::BinOper::PgOperator(
+							reinhardt::query::types::PgBinOper::JsonGetByIndex,
+						),
+						Expr::value("runner_acknowledged"),
+					);
+					// orm-query-exception: filters with `PgBinOper::JsonGetByIndex` and custom `non_pod()` predicate
+					crate::database::native::query_as(
 					&Query::select()
 						.columns(["id", "digest", "runner_instance", "state", "kind"].map(Alias::new))
 						.from(Alias::new("core_operations"))
@@ -84,7 +98,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
 						.and_where(
 							acknowledged.clone().eq(Expr::value(serde_json::json!(false)))
-								.or(Expr::col("state").eq("uncertain").and(acknowledged.is_null())),
+								.or(Expr::col("state").eq(OperationState::Uncertain.as_str()).and(acknowledged.is_null())),
 						)
 						.and_where(
 							Expr::col(Alias::new("runner_instance"))
@@ -100,9 +114,9 @@ impl OperationProcessingRepository for Repository<'_> {
 						)
 						.and_where(
 							Expr::col("state")
-								.is_in(["completed", "cancelled", "failed", "withdrawn"])
+								.is_in(OperationState::SETTLED.map(OperationState::as_str))
 								.or(Expr::col("state")
-									.eq("uncertain")
+									.eq(OperationState::Uncertain.as_str())
 									.and(Expr::col("runner_instance").is_not_null())
 									.and(Expr::col("result")
 										.binary(
@@ -121,12 +135,12 @@ impl OperationProcessingRepository for Repository<'_> {
 						.to_string(PostgresQueryBuilder),
 				)
 				.columns(&["id", "digest", "runner_instance", "state", "kind"])
-				.fetch_all(self.store.pool.in_scope(&MAINTENANCE))
+				.fetch_all(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
-			};
-			Ok(rows)
-		}
-		.await;
+				};
+				Ok(rows)
+			}
+			.await;
 		result
 			.map(|rows| {
 				rows.into_iter()
@@ -134,14 +148,18 @@ impl OperationProcessingRepository for Repository<'_> {
 						id,
 						digest,
 						runner_instance,
-						uncertain: state == "uncertain",
+						uncertain: state == OperationState::Uncertain,
 						external_agent: kind == aidash_domain::external_agent::TOOL,
 					})
 					.collect()
 			})
 			.map_err(Into::into)
 	}
-	async fn mark_acknowledged(&self, id: Uuid) -> Result<()> {
+	async fn mark_acknowledged(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -162,7 +180,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())
@@ -170,7 +188,12 @@ impl OperationProcessingRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn storage_blocked(&self, id: Uuid, detail: Value) -> Result<()> {
+	async fn storage_blocked(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		id: Uuid,
+		detail: Value,
+	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			{
 				let query_bind_1 = id;
@@ -189,10 +212,13 @@ impl OperationProcessingRepository for Repository<'_> {
 						.and_where(
 							Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())),
 						)
-						.and_where(Expr::col(Alias::new("state")).is_in(aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES))
+						.and_where(
+							Expr::col(Alias::new("state"))
+								.is_in(OperationState::ACTIVE.map(OperationState::as_str)),
+						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(self.store.pool.in_scope(&MAINTENANCE))
+				.execute(self.store.pool.in_scope_with(outside, &MAINTENANCE))
 				.await?
 			};
 			Ok(())

@@ -86,12 +86,12 @@ fn tools() -> Tools {
 	);
 	add(
 		"list",
-		"skill_list",
+		"file_search",
 		Some(vec![ResourceClaim::shared(Resource::PinnedSkills)]),
 	);
 	add(
 		"load",
-		"skill_load",
+		"capability_load",
 		Some(vec![
 			ResourceClaim::exclusive(Resource::WorkingArea),
 			ResourceClaim::exclusive(Resource::PinnedSkills),

@@ -117,9 +117,6 @@ pub enum CapabilityResult {
 	Read(ReadResult),
 	Runtime(RuntimeResult),
 	Patch(PatchResult),
-	Skills(SkillListResult),
-	SkillLoad(SkillLoadOutcome),
-	Skill(SkillReadResult),
 	Outbound(OutboundResult),
 	/// Scratch Space reads and searches, saves, copies and Background
 	/// processes (#745). Last, so it only takes what no other result shape fits.
@@ -179,6 +176,9 @@ pub struct RuntimeResult {
 	pub output: String,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub output_unchanged: bool,
+	/// Actual starting byte when an input offset was clamped or split a UTF-8 scalar.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub corrected_offset: Option<usize>,
 	pub next_offset: Option<usize>,
 	/// When a running command will be stopped. Absent before it starts and after it ends.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +197,9 @@ pub struct RuntimeResult {
 	pub left_running: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stop_reason: Option<String>,
+	/// Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub waiting_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
@@ -205,11 +208,6 @@ pub struct PatchResult {
 	pub preimages: Vec<Uuid>,
 	pub digest: String,
 }
-
-pub use aidash_domain::capabilities::skills::{
-	PublicSkillFileEntry as SkillInventoryEntry, SkillListOutcome as SkillListResult,
-	SkillLoadOutcome, SkillReadOutcome as SkillReadResult,
-};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct OutboundResult {

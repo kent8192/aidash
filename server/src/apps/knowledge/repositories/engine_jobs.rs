@@ -326,7 +326,7 @@ pub(crate) async fn sweep(
 ) -> Result<usize> {
 	use reinhardt::query::{BinOper, Func, types::PgBinOper};
 	managed::schedule(outside, store).await?;
-	super::closing_prefixes::prune(store).await?;
+	super::closing_prefixes::prune(outside, store).await?;
 	let rows = native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -349,7 +349,7 @@ pub(crate) async fn sweep(
 			.limit(32)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(store.pool.in_scope(&MAINTENANCE))
+	.fetch_all(store.pool.in_scope_with(outside, &MAINTENANCE))
 	.await?;
 	let ids = rows
 		.iter()
@@ -366,7 +366,7 @@ pub(crate) async fn sweep(
 		},
 	)
 	.await;
-	super::memory_documents::phase2::sweep(&store.pool).await?;
+	super::memory_documents::phase2::sweep(outside, &store.pool).await?;
 	let reconciled =
 		crate::apps::knowledge::services::memory_reconciliation::sweep(outside, store).await;
 	match reconciled {

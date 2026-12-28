@@ -23,41 +23,39 @@ mod registry_fixtures {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await
 	}
 }
 
@@ -88,7 +86,7 @@ pub(crate) mod taint;
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
 pub(crate) mod work_queues;
-use super::{Access, AuthoritySlot, WorkerAuthority};
+use super::{Access, WorkerAuthority};
 use crate::{
 	Error, Result,
 	apps::{
@@ -1121,10 +1119,10 @@ impl WorkerAuthority {
 	/// `task_plan_read`.
 	pub(crate) async fn plan_wake(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		thread: Uuid,
 	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
-		let lease = self.access.write().await;
-		let mut access = Access::under_lease(lease.active_ref()?).await?;
+		let mut access = self.under_lease(outside).await?;
 		let result = plan::wake_for_conductor(&mut access, thread).await;
 		match access.finish(result).await {
 			Err(Error::ReadTimeout(message)) => {
@@ -1135,17 +1133,28 @@ impl WorkerAuthority {
 		}
 	}
 
-	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
-		let mut slot = self.access.write().await;
-		Ok(plan::playbooks(slot.active_mut()?, thread, true)
+	pub(crate) async fn pending_playbook_omissions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+	) -> Result<Vec<String>> {
+		let mut phase = self.phase(outside).await?;
+		let playbooks = plan::playbooks(&mut phase, thread, true).await;
+		Ok(phase
+			.finish(playbooks)
 			.await?
 			.map(plan::omission_keys)
 			.unwrap_or_default())
 	}
 
-	pub(crate) async fn receiving_card(&self, admission: Uuid) -> Result<aidash_domain::Task> {
-		let mut slot = self.access.write().await;
-		Self::visible_receiving_root(slot.active_mut()?, admission).await
+	pub(crate) async fn receiving_card(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		admission: Uuid,
+	) -> Result<aidash_domain::Task> {
+		let mut phase = self.phase(outside).await?;
+		let root = Self::visible_receiving_root(&mut phase, admission).await;
+		phase.finish(root).await
 	}
 
 	async fn visible_receiving_root(
@@ -1163,28 +1172,35 @@ impl WorkerAuthority {
 	}
 
 	pub(crate) async fn complete_receiving_card(
+		outside: &mut aidash_application::OutsideTx,
 		step: Option<&Self>,
 		f: &Federation,
 		run: &aidash_domain::RunMetadata,
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-		deliver: impl std::future::Future<Output = Result<aidash_domain::deliverable::Completion>>
-		+ Send,
+		deliver: impl Future<Output = Result<aidash_domain::deliverable::Completion>>,
 	) -> Result<aidash_domain::deliverable::Completion> {
-		// A recovery slot is local to this delivery. Never return an expired
+		// A recovery lease is local to this delivery. Never return an expired
 		// grant's authority to a step or refresh it through Home describe.
 		let replay;
-		let mut slot = if let Some(step) = step {
-			step.access.write().await
+		let mut call = if let Some(step) = step {
+			step.call(outside).await?
 		} else {
-			let access = crate::authorization::peer::admission::card_replay_lease(f, run).await?;
-			replay = tokio::sync::RwLock::new(AuthoritySlot::active(access));
-			replay.write().await
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
+			replay = Self::new(
+				f.store.clone(),
+				run.clone(),
+				Some(f.clone()),
+				super::ToolBatchLease::of_calls(access),
+			);
+			replay.call(outside).await?
 		};
 		use crate::apps::execution::models::subnode_journal::batch;
-		batch::retry!(async {
-			let access = slot.active_mut()?;
+		let completed = batch::retry!(async {
+			let access = call.access_mut()?;
 			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
 			// own Completion Message.
@@ -1212,21 +1228,18 @@ impl WorkerAuthority {
 				.await;
 			let result = batch::finish(&mut **tx, result).await;
 			if result.as_ref().is_err_and(batch::conflicted) {
-				if let Some(old) = slot.take().await {
+				if let Some(old) = call.take().await {
 					old.rollback_attempt().await?;
 				}
-				if step.is_none() {
-					slot.install(
-						crate::authorization::peer::admission::card_replay_lease(f, run).await?,
+				if let Some(step) = step {
+					step.retake(outside, &mut call).await?;
+				} else {
+					call.install(
+						crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+							.await?
+							.detach(),
 					);
-					return result.map(|_| ());
 				}
-				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
-					.await?
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?;
-				slot.install(fresh);
 				return result.map(|_| ());
 			}
 			if result.as_ref().is_err_and(Error::is_transient_database) {
@@ -1244,7 +1257,7 @@ impl WorkerAuthority {
 		// Detach the staged Card transaction before awaiting the Home so even
 		// cancellation cannot leave a result for the step finisher to commit.
 		// Only a successful Home receipt authorizes the private publication.
-		let staged = slot.take().await.ok_or(Error::TransactionPending)?;
+		let staged = call.take().await.ok_or(Error::TransactionPending)?;
 		let result = match deliver.await {
 			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
 				// The Home committed. Never treat a local commit failure as a
@@ -1254,21 +1267,18 @@ impl WorkerAuthority {
 			}),
 			Err(error) => staged.finish(Err(error)).await,
 		};
-		if step.is_none() {
+		let Some(step) = step else {
 			return result;
-		}
-		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
+		};
+		step.retake(outside, &mut call)
 			.await
-			.map_err(super::authority_gone_after_effect)?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotGranted,
-			))?;
-		slot.install(fresh);
+			.map_err(super::authority_gone_after_effect)?;
 		result
 	}
 
 	pub(crate) async fn handoff_answer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &aidash_domain::RunMetadata,
 		id: Uuid,
 	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
@@ -1277,22 +1287,26 @@ impl WorkerAuthority {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
-		let mut slot = self.access.write().await;
-		let access = slot.active_mut()?;
-		let task = goals::task(&mut **access.tx, id, false).await?;
-		let origin: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("source_run_id"))
-				.from(Alias::new("authorization_task_origins"))
-				.and_where(Expr::col("task_id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **access.tx)
-		.await?;
-		if origin != Some(run.id) || !access.task_visible(&task).await? {
-			return Ok(None);
+		let mut phase = self.phase(outside).await?;
+		let result = async {
+			let access: &mut Access = &mut phase;
+			let task = goals::task(&mut **access.tx, id, false).await?;
+			let origin: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("source_run_id"))
+					.from(Alias::new("authorization_task_origins"))
+					.and_where(Expr::col("task_id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if origin != Some(run.id) || !access.task_visible(&task).await? {
+				return Ok(None);
+			}
+			crate::apps::workspaces::repositories::topology::visible_return(access, &task).await
 		}
-		crate::apps::workspaces::repositories::topology::visible_return(access, &task).await
+		.await;
+		phase.finish(result).await
 	}
 	pub(crate) async fn conduct(
 		&self,
@@ -1310,17 +1324,16 @@ impl WorkerAuthority {
 	/// What the record of the call `key` says after its outcome was lost (ADR 0258).
 	pub(crate) async fn call_record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		op: &str,
 		input: &Value,
 		key: &str,
 	) -> Result<CallRecord> {
-		let mut slot = self.access.write().await;
-		let lease = slot.active_mut()?;
-		lease.set_node(run.node.clone());
-		let mut access = Access::under_lease(slot.active_ref()?).await?;
-		let found = call_receipt(&mut access, run, op, input, key).await;
-		Ok(match access.finish(found).await? {
+		let mut phase = self.phase(outside).await?;
+		phase.set_node(run.node.clone());
+		let found = call_receipt(&mut phase, run, op, input, key).await;
+		Ok(match phase.finish(found).await? {
 			Some(_) => CallRecord::Committed,
 			// A migration stops and prepares its Nodes before the transaction that
 			// records the call, so an absent record says nothing about them.
@@ -1405,17 +1418,15 @@ impl WorkerAuthority {
 		}
 		// Coordinating Nodes commits steps of its own and waits for other Nodes.
 		let coordination = if op == "topology_apply" && !input["migration"].is_null() {
-			self.with_lease_released(
-				&f.store,
-				run,
-				migration::nodes::coordinate_for_topology(outside, f, run, op, &input),
-			)
-			.await?
+			self.outside_transaction(outside, async |outside| {
+				migration::nodes::coordinate_for_topology(outside, f, run, op, &input).await
+			})
+			.await??
 		} else {
 			None
 		};
 		// Image-hold recovery checks exact submitted files and read-backs against
-		// saved trees / live Pods outside any database transaction or lease.
+		// saved trees / live Pods outside any transaction or lease.
 		let recovery_files = if !participant
 			&& f.store.image_hold_recovery_enabled()
 			&& matches!(
@@ -1424,25 +1435,22 @@ impl WorkerAuthority {
 					| "topology_apply"
 					| "task_plan_apply"
 			) {
-			self.with_lease_released(
-				&f.store,
-				run,
-				Box::pin(work_queues::migrate::prefetch_recovery_files(
-					outside, f, run, op, &input, key,
-				)),
-			)
-			.await?
+			self.outside_transaction(outside, async |outside| {
+				work_queues::migrate::prefetch_recovery_files(outside, f, run, op, &input, key)
+					.await
+			})
+			.await??
 		} else {
 			work_queues::judge::storage::FetchedFiles::default()
 		};
-		let mut slot = self.access.write().await;
-		let lease = slot.active_mut()?;
+		let mut call = self.call(outside).await?;
+		let lease = call.access_mut()?;
 		lease.set_node(run.node.clone());
 		// The nested transaction admits each Participant under its own restrictions.
 		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = Box::pin(batch::retry!(async {
-			let mut access = Access::under_lease(slot.active_ref()?).await?;
+			let mut access = Access::under_lease(call.access()?).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
 			let local = if run.is_local(f.config.deployment.as_str()) {
@@ -1536,10 +1544,10 @@ impl WorkerAuthority {
 				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
 			);
 		if let Some(coordination) = coordination {
-			drop(slot);
+			call.end(Ok(())).await?;
 			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
-			slot = self.access.write().await;
-			slot.active_mut()?.set_node(run.node.clone());
+			call = self.call(outside).await?;
+			call.access_mut()?.set_node(run.node.clone());
 		}
 		let mut output = match result {
 			Err(error) if batch::conflicted(&error) => {
@@ -1560,9 +1568,9 @@ impl WorkerAuthority {
 						crate::registry::digest(&json!([run.id, op, input])),
 					)
 				};
-				let tenant = slot.active_ref()?.identity.tenant.clone();
+				let tenant = call.identity().tenant.clone();
 				crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
-					&mut **slot.active_mut()?.tx,
+					&mut **call.access_mut()?.tx,
 					&tenant,
 					run.id,
 					&receipt_key,
@@ -1598,29 +1606,33 @@ impl WorkerAuthority {
 				.unwrap_or_else(nodes::executor);
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
-				let tenant = slot.tenancy()?;
-				drop(slot);
+				let tenant = call.identity().tenancy()?;
+				call.end(Ok(())).await?;
 				let delegated = if let Some(conductor) = dispatch.get("playbook_conductor") {
 					// This child belongs to the Root Conductor. The Participant
 					// confirmed a result in a different Thread.
 					let conductor = f
 						.store
-						.run(&tenant, serde_json::from_value(conductor.clone())?)
+						.run(outside, &tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
-					let access =
-						super::required_access_for_run(&f.store, &conductor.metadata(), true)
-							.await?;
-					let authority = WorkerAuthority {
-						access: std::sync::Arc::new(tokio::sync::RwLock::new(
-							AuthoritySlot::active(access),
-						)),
-						remote: None,
-					};
-					authority
-						.delegate_selected(f, &conductor, child, node, &agent, model.as_ref())
-						.await
+					// Its own authority proves it, so this Run's lease waits.
+					self.outside_transaction(outside, async |outside| {
+						WorkerAuthority::of_run(outside, &f.store, &conductor.metadata())
+							.await?
+							.delegate_selected(
+								outside,
+								f,
+								&conductor,
+								child,
+								node,
+								&agent,
+								model.as_ref(),
+							)
+							.await
+					})
+					.await?
 				} else {
-					self.delegate_selected(f, run, child, node, &agent, model.as_ref())
+					self.delegate_selected(outside, f, run, child, node, &agent, model.as_ref())
 						.await
 				};
 				match delegated {
@@ -1642,10 +1654,10 @@ impl WorkerAuthority {
 						other?;
 					}
 				}
-				slot = self.access.write().await;
+				call = self.call(outside).await?;
 			} else {
 				let (actor, chain) = {
-					let lease = slot.active_ref()?;
+					let lease = call.access()?;
 					(
 						crate::authorization::identity::Actor::Subject(lease.identity.clone()),
 						lease.subjects.clone(),
@@ -1657,8 +1669,9 @@ impl WorkerAuthority {
 					worker: None,
 					chain: Some(chain),
 				};
-				slot.release().await?;
+				call.release().await?;
 				let result = aidash_application::authorization::home::delegate_with_model(
+					outside,
 					&repository,
 					child,
 					node,
@@ -1667,14 +1680,9 @@ impl WorkerAuthority {
 					model.as_ref(),
 				)
 				.await;
-				let (fresh, _) =
-					crate::authorization::peer::admission::worker_lease(f, &run.metadata())
-						.await
-						.map_err(super::authority_gone_after_effect)?
-						.ok_or(Error::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotGranted,
-						))?;
-				slot.install(fresh);
+				self.retake(outside, &mut call)
+					.await
+					.map_err(super::authority_gone_after_effect)?;
 				result?;
 			}
 			if let Some(join) = dispatch.get("queue_join")
@@ -1683,7 +1691,7 @@ impl WorkerAuthority {
 					.any(|failed| failed["task_id"] == dispatch["task_id"])
 			{
 				let (card, key): (Uuid, String) = serde_json::from_value(join.clone())?;
-				work_queues::deliveries::acknowledge_join(slot.active_ref()?, card, &key, child)
+				work_queues::deliveries::acknowledge_join(call.access()?, card, &key, child)
 					.await?;
 			}
 		}
@@ -1704,11 +1712,11 @@ impl WorkerAuthority {
 			// transaction before settling the queue, which may call the Goal
 			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
-			let scope = slot.tenancy()?;
-			drop(slot);
+			let scope = call.identity().tenancy()?;
+			call.end(Ok(())).await?;
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
-			self.outside_transaction(&f.store, Some(run), async {
+			self.outside_transaction(outside, async |outside| {
 				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
 					outside, f, &scope, thread_id,
 				))
@@ -1718,8 +1726,9 @@ impl WorkerAuthority {
 				}
 			})
 			.await?;
+			return Ok(output);
 		}
-		Ok(output)
+		call.end(Ok(output)).await
 	}
 }
 
@@ -2063,8 +2072,32 @@ async fn invoke_with_recovery_files(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
-		.await
+	let output =
+		team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+			.await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call

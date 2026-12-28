@@ -281,7 +281,11 @@ async fn amend(f: &Federation, change: impl FnOnce(&mut Value)) {
 	let authorization = Policies {
 		pool: f.store.pool.clone(),
 	};
-	let current = authorization.snapshot(TENANT).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		authorization.snapshot(outside, TENANT).await
+	})
+	.await
+	.unwrap();
 	let mut bundle = serde_json::to_value(&current.bundle).unwrap();
 	change(&mut bundle);
 	authorization

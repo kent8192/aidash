@@ -1,4 +1,5 @@
 //! Unit-test (`--lib`) database fixture delegating container and template cloning to `aidash-test-infra` (ADR 0269).
+use crate::database::fixture::PoolFixture as _;
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
@@ -9,7 +10,6 @@ use reinhardt::test::fixtures::temp_dir;
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]
@@ -30,7 +30,6 @@ impl Drop for DropDatabaseGuard {
 		postgres::schedule_database_drop(self.admin_url.clone(), self.database.clone());
 	}
 }
-
 /// Give a fixture Thread a valid Scratch Space on the same Tenant and Node.
 #[allow(dead_code)]
 pub async fn fixture_scratch_space(
@@ -68,7 +67,7 @@ pub struct DatabaseFixture {
 	_drop_guard: Option<Arc<DropDatabaseGuard>>,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // Integration binaries use different transaction helpers.
 impl DatabaseFixture {
 	pub fn workload_directory(&self) -> PathBuf {
 		let url = reqwest::Url::parse(&self.url).unwrap();
@@ -197,7 +196,6 @@ impl DatabaseFixture {
 	fn server_pool(&self) -> crate::database::native::Pool {
 		crate::database::native::Pool::from(self.connection.clone().into_postgres().unwrap())
 	}
-
 	pub async fn kill_and_restart(&self, store: &crate::store::Store) -> crate::store::Store {
 		let container = self
 			._container
