@@ -638,7 +638,10 @@ async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
 	let rows = rig.rows(layer).await;
 	assert_eq!(rows.layer.claim_uid.as_deref(), Some("new-pvc"));
 	// The worker still holds its original placement from before PodStarted.
-	let (_, claim) = current_deadline(&rig.store, &placed, false).await.unwrap();
+	let (_, claim) =
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap();
 	assert_eq!(claim.as_deref(), Some("new-pvc"));
 	assert_eq!(rows.pod.unwrap().storage_bytes, charged);
 }
@@ -1044,7 +1047,9 @@ async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
 	let deadline = now + LEASE_DURATION;
 	assert!(before.pod.unwrap().lease_expires_at.unwrap() < deadline);
 	assert_eq!(
-		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
 		(deadline.timestamp(), Some("claim".into()))
 	);
 	owner.commit().await.unwrap();
@@ -1138,7 +1143,9 @@ async fn stale_volume_gone_revalidates_locked_heartbeat_after_concurrent_renewal
 	.unwrap();
 	tx2.commit().await.unwrap();
 	assert_eq!(
-		current_deadline(&rig.store, &placed, false).await.unwrap(),
+		test_root(async |outside| current_deadline(outside, &rig.store, &placed, false).await)
+			.await
+			.unwrap(),
 		(
 			(renewed_at + LEASE_DURATION).timestamp(),
 			Some("claim-vg".into())

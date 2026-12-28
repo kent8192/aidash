@@ -10,6 +10,7 @@ use reinhardt::test::fixtures::temp_dir;
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[allow(unused_imports)]

@@ -11,7 +11,7 @@ use crate::apps::execution::test_database::{DatabaseFuture, database};
 use crate::apps::registry::repositories::data_flows as approvals;
 use crate::apps::registry::repositories::script_tools::{NewInvocation, start_invocation};
 use crate::authorization::Authorization;
-use crate::database::fixture::PoolFixture as _;
+use crate::database::{fixture::PoolFixture as _, test_root};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::flows::{FlowSource, FlowTarget};
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims};
@@ -262,9 +262,19 @@ impl World {
 		}
 		let mut made = Vec::new();
 		for name in ["follow", "measurement"] {
-			let view = service::create_collection(&env.federation, &alice.identity, &a, name, None)
+			let view = test_root(async |outside| {
+				service::create_collection(
+					outside,
+					&env.federation,
+					&alice.identity,
+					&a,
+					name,
+					None,
+				)
 				.await
-				.unwrap();
+			})
+			.await
+			.unwrap();
 			made.push(view.id);
 		}
 		for node in [&b, &c] {
@@ -725,12 +735,16 @@ async fn the_screen_says_what_is_asked_for_and_who_would_read_it(
 		assert_eq!(status, expected, "{source} {to}: {answer}");
 	}
 	// Another Collection of the same name is another destination.
-	service::delete_collection(
-		&world.env.federation,
-		&world.alice.identity,
-		&world.a,
-		world.follow,
-	)
+	test_root(async |outside| {
+		service::delete_collection(
+			outside,
+			&world.env.federation,
+			&world.alice.identity,
+			&world.a,
+			world.follow,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	let (_, shown) = call(&world.env, &world.alice, Method::GET, &path, json!({})).await;
