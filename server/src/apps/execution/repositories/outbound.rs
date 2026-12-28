@@ -104,7 +104,7 @@ impl OutboundRepository for Repository {
 	}
 	async fn check_withdrawn(&self, outside: &mut OutsideTx, record: &Record) -> Result<()> {
 		let identity = identity_for(record)?;
-		Access::scoped(outside, &self.store, &identity, async |access| {
+		Access::scoped_saved(outside, &self.store, &identity, async |access| {
 			let current = domain(records::get(access, record.id, "outbound").await?);
 			approvals::authorize(&self.store, access, &native(&current)).await?;
 			Ok(())
@@ -120,7 +120,7 @@ impl OutboundRepository for Repository {
 		deadline: DateTime<Utc>,
 	) -> Result<Option<Record>> {
 		let identity = identity_for(snapshot)?;
-		Access::scoped(outside, &self.store, &identity, async |access| {
+		Access::scoped_saved(outside, &self.store, &identity, async |access| {
 			let mut record = domain(records::get(access, snapshot.id, "outbound").await?);
 			if record.approval_state()? != ApprovalState::Approved {
 				return Ok(None);
@@ -162,7 +162,7 @@ impl OutboundRepository for Repository {
 			)
 			.await?;
 		let area = record.area_id;
-		Access::scoped(outside, &self.store, &identity, async |access| {
+		Access::scoped_saved(outside, &self.store, &identity, async |access| {
 			let mut record = domain(records::get(access, record.id, "outbound").await?);
 			let run = approvals::authorize(&self.store, access, &native(&record)).await?;
 			if record.area_id != area {

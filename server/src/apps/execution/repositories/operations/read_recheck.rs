@@ -37,7 +37,7 @@ async fn check_run(
 	subjects: Vec<String>,
 	kind: &str,
 ) -> NativeResult<()> {
-	Access::scoped(outside, store, identity, async |access| {
+	Access::scoped_saved(outside, store, identity, async |access| {
 		access.subjects = subjects;
 		let mut check = access.rechecking(run_id);
 		let run = check.recheck_run_reads(run_id).await?;

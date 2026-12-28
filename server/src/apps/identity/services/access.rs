@@ -680,6 +680,9 @@ impl Drop for Rechecking<'_> {
 pub(crate) enum Proof {
 	/// Lock the policy, the credential and the session as it opens.
 	Now { exclusive: bool },
+	/// The same locks for an authority taken again, whose identity may hold no
+	/// credential ([`SubjectIdentity::lock_saved`]).
+	Saved,
 	/// Leave every lock to [`Access::refresh_execution`], which follows at once.
 	AtRefresh(Uuid),
 }
@@ -838,6 +841,49 @@ impl Access {
 		)
 		.await
 		.map(|value| value.expect("ordinary Access::scoped always opens"))
+	}
+
+	/// [`Self::scoped`] for the saved identity of a Run, which holds no
+	/// credential when another Node of the same Tenant handed the Run over
+	/// (#2744). `work` must check the Run: the identity alone proves only that
+	/// its subject is still live.
+	pub(crate) async fn scoped_saved<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async |opening| Ok(Some(Self::open_saved(&opening, store, identity).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("saved Access::scoped always opens"))
+	}
+
+	/// Boxed `Send` counterpart of [`Self::scoped_saved`].
+	pub(crate) fn scoped_boxed_saved<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let store = store.clone();
+		let identity = identity.clone();
+		let setup = move |opening: Opening| -> BoxFuture<'o, _> {
+			Box::pin(async move {
+				Self::open_saved(&opening, &store, &identity)
+					.await
+					.map(Some)
+			})
+		};
+		let scoped = Self::scoped_boxed(outside, setup, work);
+		Box::pin(async move {
+			scoped
+				.await
+				.map(|value| value.expect("saved Access::scoped_boxed always opens"))
+		})
 	}
 
 	/// Open an ordinary or exclusive `Access` transaction under `outside` (ADR 0234).
@@ -1394,6 +1440,22 @@ impl Access {
 	) -> Result<Self> {
 		Self::open_with_lock(opening, store, identity, false).await
 	}
+	/// [`Self::open`] for [`Self::scoped_saved`] and a step of such a Run.
+	pub(in crate::apps::identity) async fn open_saved(
+		opening: &Opening,
+		store: &Store,
+		identity: &SubjectIdentity,
+	) -> Result<Self> {
+		Self::open_on(
+			opening,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, false)),
+			identity,
+			Proof::Saved,
+		)
+		.await
+	}
 	/// Revalidate saved authority for recovery without auditing or retiring live identities.
 	/// The same policy, credential and session locks still delimit the proof.
 	pub(crate) async fn open_proof(
@@ -1611,7 +1673,7 @@ impl Access {
 			let scope = identity.tenancy()?;
 			let subject = &identity.subject;
 			let checks = match proof {
-				Proof::Now { .. } => {
+				Proof::Now { .. } | Proof::Saved => {
 					identity.check_binding_opening(opening, pool).await?;
 					super::identity::OriginChecks::prepare(opening, pool, &scope, subject).await?
 				}
@@ -1628,6 +1690,10 @@ impl Access {
 			let snapshot = match proof {
 				Proof::Now { exclusive } => match identity.lock_with_mode(&mut tx, exclusive).await
 				{
+					Ok(snapshot) => snapshot,
+					Err(error) => return Err(tx.abandon(error).await),
+				},
+				Proof::Saved => match identity.lock_saved(&mut tx).await {
 					Ok(snapshot) => snapshot,
 					Err(error) => return Err(tx.abandon(error).await),
 				},

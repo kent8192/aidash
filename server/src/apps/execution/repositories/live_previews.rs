@@ -550,7 +550,7 @@ pub(crate) async fn read_recheck(
 			(identity, Some(subjects), true)
 		}
 	};
-	Access::scoped(outside, store, &identity, async |access| {
+	Access::scoped_saved(outside, store, &identity, async |access| {
 		if let Some(subjects) = subjects {
 			access.subjects = subjects;
 		}
