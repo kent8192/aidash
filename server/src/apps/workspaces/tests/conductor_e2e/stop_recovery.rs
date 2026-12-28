@@ -536,7 +536,7 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		}
 	};
 	let wake = format!("duty_event:{}", delivered["event_id"].as_str().unwrap());
-	assert_eq!(wakes(root.id).await, [wake.clone()]);
+	assert_eq!(wakes(root.id).await, std::slice::from_ref(&wake));
 	assert!(wakes(worker.id).await.is_empty());
 	// The booking is spent: the same event sent again reaches neither.
 	let (status, again) = deliver().await;

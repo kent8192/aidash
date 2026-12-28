@@ -4393,6 +4393,7 @@ mod tests {
 			format!("{body}{}", teams::exchange_summary(&copies, |file| file.id))
 		);
 		assert_ne!(message.content, notice.content);
+		access.finish(Ok(())).await.unwrap();
 		let inputs = crate::database::test_root(async |outside| {
 			fx.store.run_inputs(outside, &fx.scope, replacement).await
 		})
@@ -4400,7 +4401,6 @@ mod tests {
 		.unwrap();
 		assert_eq!(inputs.len(), 1);
 		assert_eq!(inputs[0].content, message.content);
-		access.finish(Ok(())).await.unwrap();
 		assert!(!reconcile_once(&fx, &mut saved).await);
 
 		// The same Run lost only the message ID of its input. The files are complete first,

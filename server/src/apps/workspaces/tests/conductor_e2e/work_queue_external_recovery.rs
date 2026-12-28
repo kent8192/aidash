@@ -1731,18 +1731,19 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 		1,
 		"p3_ok must deliver exactly once across restart"
 	);
-	let guard = state.lock().unwrap();
-	assert_eq!(guard.item_judge_calls.get("p1").copied().unwrap_or(0), 0);
-	assert_eq!(guard.item_judge_calls.get("p2").copied().unwrap_or(0), 0);
-	assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
-	for item_id in ["p1", "p2"] {
-		assert_eq!(
-			guard.seen_item_prompts[&("reader".into(), item_id.into())].len(),
-			1,
-			"{item_id} must never receive a synthesized reply"
-		);
+	{
+		let guard = state.lock().unwrap();
+		assert_eq!(guard.item_judge_calls.get("p1").copied().unwrap_or(0), 0);
+		assert_eq!(guard.item_judge_calls.get("p2").copied().unwrap_or(0), 0);
+		assert_eq!(guard.item_judge_calls.get("p3_ok").copied(), Some(1));
+		for item_id in ["p1", "p2"] {
+			assert_eq!(
+				guard.seen_item_prompts[&("reader".into(), item_id.into())].len(),
+				1,
+				"{item_id} must never receive a synthesized reply"
+			);
+		}
 	}
-	drop(guard);
 	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 

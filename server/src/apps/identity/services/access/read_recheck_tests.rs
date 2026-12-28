@@ -2441,9 +2441,19 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 async fn sign_in_under_lease(mut fixture: Fixture) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
 	use aidash_domain::identity::dashboard::SignIn;
+	use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 	let identity = bind_common_account(&mut fixture, false).await;
-	let mut access = fixture.access().await;
+	// A step of the Run holds its lease on a task of its own, so this one is free
+	// to sign in. The trace still reports the lease's lock.
+	let (store, reader) = (fixture.store.clone(), fixture.identity.clone());
+	let mut access = tokio::spawn(
+		async move { Access::begin(&store, &reader).await.unwrap() }
+			.in_current_span()
+			.with_current_subscriber(),
+	)
+	.await
+	.unwrap();
 	let run: Uuid = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
