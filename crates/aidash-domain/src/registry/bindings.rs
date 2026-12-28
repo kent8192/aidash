@@ -2001,6 +2001,11 @@ impl BindingSnapshot {
 						&& binding.identity.registry_deployment == identity.registry_deployment
 						&& binding.identity.id == identity.id
 						&& matches!(binding.identity.version.as_str(), "1.0.0" | "1.1.0"))
+						|| (*name == "capability_search"
+							&& binding.identity.registry_deployment
+								== identity.registry_deployment
+							&& binding.identity.id == identity.id
+							&& binding.identity.version == "1.0.0")
 						|| (*name == "human_request"
 							&& binding.identity
 								== QualifiedRef {

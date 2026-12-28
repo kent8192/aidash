@@ -70,7 +70,11 @@ impl RunnerHttp {
 		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = request_timeout(path, body);
+		let json_body = match &body {
+			Some(Body::Json(value)) => Some(*value),
+			_ => None,
+		};
+		let timeout = request_timeout(path, json_body);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client

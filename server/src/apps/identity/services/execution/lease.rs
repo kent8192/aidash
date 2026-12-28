@@ -345,7 +345,7 @@ impl WorkerAuthority {
 	/// Lend the lease to children that work under it. The lease itself is what a
 	/// child keeps alive, so a cancelled step does not end it while a child's
 	/// transaction is still rolling back.
-	pub(super) async fn lend(&self) -> aidash_application::task_group::LentLease {
+	pub(crate) async fn lend(&self) -> aidash_application::task_group::LentLease {
 		use aidash_application::task_group::{LentLease, SharedLease};
 		let lease = self.lease.read().await;
 		LentLease::new(
@@ -541,10 +541,7 @@ impl WorkerAuthority {
 
 	/// Children under a lease may use only definitions the lease itself read. The
 	/// Run's own Agent is always one.
-	pub(in crate::apps::identity::services::execution) async fn remember_agent(
-		access: &mut Access,
-		run: &RunMetadata,
-	) -> Result<()> {
+	pub(super) async fn remember_agent(access: &mut Access, run: &RunMetadata) -> Result<()> {
 		catalog::entry(
 			access,
 			&aidash_domain::registry::EntityRef {
@@ -691,6 +688,16 @@ impl WorkerAuthority {
 		} else {
 			lease.finish(result).await
 		}
+	}
+
+	pub(crate) async fn independent_page_origins(
+		&self,
+		f: &Federation,
+		run: &crate::domain::Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		let mut slot = self.lease.write().await;
+		super::conductor::work_queues::judge::independent_page_origins(slot.access_mut()?, f, run)
+			.await
 	}
 
 	/// Run `work`, which may call a model or embedding provider, with no

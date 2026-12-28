@@ -1076,6 +1076,7 @@ pub async fn list_app_preview_labels(
 /// Resolves a random subdomain label to its Tenant App Placement preview row under
 /// Deployment Scope. Returns `Ok(None)` for unknown or non-app hosts.
 pub async fn resolve_app_preview_by_label(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	label: &PreviewLabel,
 ) -> Result<Option<AppPreviewRecord>> {
@@ -1094,7 +1095,7 @@ pub async fn resolve_app_preview_by_label(
 		.to_string(PostgresQueryBuilder);
 	let row: Option<PreviewAppRow> = crate::database::native::query_as(&query)
 		.columns(&["id", "tenant", "placement_id", "label"])
-		.fetch_optional(pool.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)))
+		.fetch_optional(pool.in_scope_with(outside, &TenancyScope::Deployment(PREVIEW_SCOPE)))
 		.await?;
 	let Some(row) = row else {
 		return Ok(None);
@@ -1166,6 +1167,7 @@ pub async fn insert_app_preview_ticket(
 
 /// Looks up an active, unexpired viewing session cookie for a Tenant App origin.
 pub async fn get_active_app_preview_session(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	tenant: &str,
 	preview_id: Uuid,
@@ -1187,7 +1189,7 @@ pub async fn get_active_app_preview_session(
 		.to_string(PostgresQueryBuilder);
 	let row: Option<PreviewSessionRaw> = crate::database::native::query_as(&query)
 		.columns(&["id", "subject", "credential_id", "origin", "expires_at"])
-		.fetch_optional(pool.in_scope(&TenancyScope::tenant(tenant)?))
+		.fetch_optional(pool.in_scope_with(outside, &TenancyScope::tenant(tenant)?))
 		.await?;
 	Ok(row.map(|raw| AppPreviewSession {
 		id: raw.id,

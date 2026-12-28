@@ -973,7 +973,7 @@ pub(crate) async fn compute_layer_diff(
 		BTreeMap::new()
 	} else {
 		let keys: Vec<String> = needed_digests.into_iter().collect();
-		blob_sizes_in_scope(&store.control_pool, &plan.tenant, &keys).await?
+		blob_sizes_in_scope(outside, &store.control_pool, &plan.tenant, &keys).await?
 	};
 	Ok(LayerDiff {
 		paths: finalize_layer_diff(pending, &sizes),
@@ -1149,6 +1149,7 @@ async fn blob_sizes(
 }
 
 async fn blob_sizes_in_scope(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	tenant: &str,
 	keys: &[String],
@@ -1157,7 +1158,7 @@ async fn blob_sizes_in_scope(
 	let mut sizes: BTreeMap<String, i64> = BTreeMap::new();
 	for batch in keys.chunks(512) {
 		let rows = crate::database::native::query(&blob_sizes_query(tenant, batch))
-			.fetch_all(pool.in_scope(&scope))
+			.fetch_all(pool.in_scope_with(outside, &scope))
 			.await?;
 		for row in rows {
 			sizes.insert(row.try_get("digest")?, row.try_get("size")?);

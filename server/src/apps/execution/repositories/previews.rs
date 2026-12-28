@@ -1027,7 +1027,7 @@ impl Gateway {
 			peer_subject: source,
 			peer_run_id: run_id,
 			..
-		} = self.checked_session(&resolved, cookie).await?;
+		} = self.checked_session(outside, &resolved, cookie).await?;
 		let live = match self
 			.with_viewer_access(
 				outside,
@@ -1162,7 +1162,7 @@ impl Gateway {
 			peer_subject: source,
 			peer_run_id: run_id,
 			..
-		} = self.checked_session(&resolved, cookie).await?;
+		} = self.checked_session(outside, &resolved, cookie).await?;
 		let screen_token = self
 			.with_viewer_access(
 				outside,

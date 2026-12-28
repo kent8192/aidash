@@ -2639,7 +2639,9 @@ async fn advance_head_event(
 				Delivery::Duplicate => return Ok(HeadStep::Continue),
 				Delivery::Dispatch { hold_when_blocked } => hold_when_blocked,
 			};
-		let (kind, while_busy) = trigger.ok_or(Error::Forbidden)?;
+		let (kind, while_busy) = trigger.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 		// Section C: enforce latest_per_key under the Duty's lock when an
 		// event reaches head and before the Router sees it.
 		if while_busy == WhileBusy::LatestPerKey

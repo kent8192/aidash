@@ -46,13 +46,13 @@ impl WorkerAuthority {
 		store: &Store,
 		run: &Run,
 	) -> Result<(CallLease, VisibilityEpoch)> {
-		if self.remote.is_some() || !run.is_local(store.deployment.as_str()) {
+		if self.remote().is_some() || !run.is_local(store.deployment.as_str()) {
 			return Err(Error::Invalid(
 				"a Script tool runs only on the Deployment that owns its Run".into(),
 			));
 		}
 		let visibility = VisibilityEpoch::begin_for(outside, store, "tool").await?;
-		let mut call = self.call().await?;
+		let mut call = self.call(outside).await?;
 		if let Err(error) = Self::remember_file_catalog(call.access_mut()?, run, None).await {
 			return call.end(Err(error)).await;
 		}
@@ -95,7 +95,7 @@ impl WorkerAuthority {
 			aidash_application::usage::Work::SandboxedTool,
 		)
 		.await?;
-		pods::require_app_writable_storage(store, &record.tenant, run.task_id).await?;
+		pods::require_app_writable_storage(outside, store, &record.tenant, run.task_id).await?;
 		let (mut lease, _visibility) = self.hold_for_script(outside, store, run).await?;
 		let result = async {
 			// A refused call places no Pod.
