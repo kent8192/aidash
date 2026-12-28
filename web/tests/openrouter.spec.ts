@@ -287,6 +287,23 @@ test("the favorite toggle of the active row is one Tab stop from the search box"
   ).toBe('["vendor/fixture-model"]');
 });
 
+test("manual model names survive model and effort changes", async ({
+  page,
+}) => {
+  const dialog = page.getByRole("dialog");
+  const name = dialog.getByLabel("名前", { exact: true });
+  await name.fill("My research model");
+  const search = await pickModel(page, "fixture", /Fixture Chat/);
+  await effortGroup(page).getByRole("radio", { name: "High" }).click();
+  await search.press("Escape");
+  await expect(name).toHaveValue("My research model");
+  await name.fill("");
+  await expect(name).toHaveValue("vendor-fixture-model-high");
+  await openPicker(page);
+  await effortGroup(page).getByRole("radio", { name: "既定" }).click();
+  await expect(name).toHaveValue("vendor-fixture-model-low");
+});
+
 test("provider-first selection discovers personal plan models and submits an explicit Plan source", async ({
   page,
 }) => {

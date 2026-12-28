@@ -374,6 +374,8 @@ mod tests {
 		let recorded = RecordedVerdict {
 			attempt_index: 0,
 			judgment: Judgment {
+				unmet_criterion: None,
+				correction: None,
 				verdict: Verdict::Met,
 				reason: "verified".into(),
 			},

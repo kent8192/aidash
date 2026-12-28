@@ -139,6 +139,10 @@ class KindScratchVolumesTest(unittest.TestCase):
         self.assertEqual(volumes.main(['restore']), 0)
         self.assertEqual(self.admitted_devices(), ['/dev/loop0', '/dev/loop1'])
 
+    def test_create_refuses_a_node_that_already_has_a_record(self):
+        with self.assertRaises(SystemExit):
+            volumes.main(['create', 'another', str(self.root / 'another.img'), '1024'])
+
     def test_release_detaches_only_its_own_devices(self):
         self.kernel.foreign_loop(str(self.first), ('pv-other', 'other_group', 'vg-other'))
         self.assertEqual(volumes.main(['release']), 0)

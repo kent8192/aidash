@@ -739,7 +739,10 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 			"remote execution authority unavailable",
 		),
 	));
-	let tool_result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	let tool_result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task_id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(&tool_result, Err(error) if matches!(refusal(error), TaskRefusal::AdmissionUnanswered { task } if *task == task_id)),
 		"{tool_result:?}"
@@ -754,7 +757,10 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 			"remote execution authority unavailable",
 		),
 	));
-	let mgmt_result = activate(&mgmt, task_id, Uuid::from_u128(4)).await;
+	let mgmt_result = crate::OutsideTx::test_root(async |outside| {
+		activate(outside, &mgmt, task_id, Uuid::from_u128(4)).await
+	})
+	.await;
 	assert!(
 		matches!(mgmt_result, Err(Error::Upstream(_))),
 		"{mgmt_result:?}"

@@ -177,7 +177,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		] {
 			let item = spec("p1", vec![req]);
 			assert!(
-				lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+				lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 					.is_err(),
 				"{unsafe_path:?}"
 			);
@@ -199,7 +199,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 			}],
 		);
 		assert!(
-			lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+			lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 				.is_err(),
 			"{bad_cmd:?}"
 		);
@@ -214,7 +214,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		}],
 	);
 	assert!(
-		lb.validate_item_evidence(&doc, &zero_page, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &zero_page, ValidationMode::Replay)
 			.is_err()
 	);
 
@@ -227,7 +227,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		}],
 	);
 	assert!(
-		lb.validate_item_evidence(&doc, &dup_readers, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &dup_readers, ValidationMode::Replay)
 			.is_err()
 	);
 
@@ -240,7 +240,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		}],
 	);
 	assert!(
-		lb.validate_item_evidence(&doc, &one_reader, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &one_reader, ValidationMode::Replay)
 			.is_err()
 	);
 
@@ -255,7 +255,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 	authored_doc.load_balancing[0].source = Some(QueueSource::Items {
 		items: vec![QueueItemInput::Structured(spec("p1", too_many.clone()))],
 	});
-	let errs = validate(&authored_doc, &ALL_PARTICIPANTS);
+	let errs = validate_for_replay(&authored_doc, &ALL_PARTICIPANTS);
 	has(
 		&errs,
 		Rule::WorkQueues,
@@ -263,7 +263,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 		"/load_balancing/0/source/items/0/evidence_requirements",
 	);
 	assert!(
-		lb.validate_item_evidence(&doc, &spec("p1", too_many), ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &spec("p1", too_many), ValidationMode::Replay)
 			.is_err()
 	);
 }
@@ -304,7 +304,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 		why: "Notify human.".into(),
 	});
 	doc.load_balancing[0].members.push("specialist".into());
-	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(validate_for_replay(&doc, &ALL_PARTICIPANTS).is_empty());
 	let lb = &doc.load_balancing[0];
 
 	// Valid ask, direct work_return, forwarded work_return, incoming pass, and outgoing pass.
@@ -339,7 +339,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			lb.validate_item_evidence(
 				&doc,
 				&spec("p1", vec![handoff.clone()]),
-				ValidationMode::Admission
+				ValidationMode::Replay
 			)
 			.is_ok(),
 			"expected valid handoff: {handoff:?}"
@@ -387,12 +387,8 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 		},
 	] {
 		assert!(
-			lb.validate_item_evidence(
-				&doc,
-				&spec("p1", vec![bad.clone()]),
-				ValidationMode::Admission
-			)
-			.is_err(),
+			lb.validate_item_evidence(&doc, &spec("p1", vec![bad.clone()]), ValidationMode::Replay)
+				.is_err(),
 			"expected rejection for {bad:?}"
 		);
 	}
@@ -439,7 +435,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			why: "Review.".into(),
 		},
 	];
-	assert!(validate(&loop_doc, &ALL_PARTICIPANTS).is_empty());
+	assert!(validate_for_replay(&loop_doc, &ALL_PARTICIPANTS).is_empty());
 	assert!(
 		loop_doc.load_balancing[1]
 			.validate_item_evidence(
@@ -452,7 +448,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 						operation: HandoffOperation::BackPass,
 					}],
 				),
-				ValidationMode::Admission
+				ValidationMode::Replay
 			)
 			.is_ok()
 	);
@@ -468,13 +464,13 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 
 	// 1. Parallel entry reaches both readers.
 	let parallel = ocr_parallel_doc();
-	assert!(validate(&parallel, &ALL_PARTICIPANTS).is_empty());
+	assert!(validate_for_replay(&parallel, &ALL_PARTICIPANTS).is_empty());
 	assert!(
 		parallel.load_balancing[0]
 			.validate_item_evidence(
 				&parallel,
 				&spec("p1", vec![independent.clone()]),
-				ValidationMode::Admission
+				ValidationMode::Replay
 			)
 			.is_ok()
 	);
@@ -509,9 +505,9 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 	}];
 	chained.entry_points.push("reader_a".into());
 	assert!(
-		validate(&chained, &ALL_PARTICIPANTS).is_empty(),
+		validate_for_replay(&chained, &ALL_PARTICIPANTS).is_empty(),
 		"{:?}",
-		validate(&chained, &ALL_PARTICIPANTS)
+		validate_for_replay(&chained, &ALL_PARTICIPANTS)
 	);
 
 	// 3. Optional Ask-only route to reviewer is rejected in both Topology validation and dynamic item validation.
@@ -522,7 +518,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		participants: vec!["reader".into(), "reviewer".into()],
 	};
 	ask_only.load_balancing[0].evidence_requirements = vec![ask_req.clone()];
-	let errs = validate(&ask_only, &ALL_PARTICIPANTS);
+	let errs = validate_for_replay(&ask_only, &ALL_PARTICIPANTS);
 	has(
 		&errs,
 		Rule::WorkQueues,
@@ -534,7 +530,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 			.validate_item_evidence(
 				&ocr_ask_doc(),
 				&spec("p1", vec![ask_req]),
-				ValidationMode::Admission
+				ValidationMode::Replay
 			)
 			.is_err()
 	);
@@ -563,7 +559,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		fold_verification: None,
 		why: "Split origins.".into(),
 	}];
-	let errs = validate(&split_origin, &ALL_PARTICIPANTS);
+	let errs = validate_for_replay(&split_origin, &ALL_PARTICIPANTS);
 	has(
 		&errs,
 		Rule::WorkQueues,
@@ -575,7 +571,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 			.validate_item_evidence(
 				&split_origin,
 				&spec("p1", vec![independent.clone()]),
-				ValidationMode::Admission
+				ValidationMode::Replay
 			)
 			.is_err()
 	);
@@ -609,7 +605,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 		fold_verification: None,
 		why: "Back pass only.".into(),
 	}];
-	let errs = validate(&back_only, &ALL_PARTICIPANTS);
+	let errs = validate_for_replay(&back_only, &ALL_PARTICIPANTS);
 	has(
 		&errs,
 		Rule::WorkQueues,
@@ -632,11 +628,11 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 	let mut item = spec("p3", vec![]);
 	item.inputs = vec![QueueItemInputValue::Text("books/book.pdf".into())];
 	assert!(
-		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 			.is_err()
 	);
 	item.inputs = vec![QueueItemInputValue::Media(book())];
-	lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+	lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 		.unwrap();
 	let mut duplicate = lb.evidence_requirements.last().unwrap().clone();
 	if let EvidenceRequirement::IndependentReading { source, .. } = &mut duplicate {
@@ -654,7 +650,7 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 				participant: None,
 			}),
 		);
-	lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+	lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 		.unwrap();
 	assert_eq!(
 		lb.effective_evidence(&item).unwrap().len(),
@@ -662,12 +658,12 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 	);
 	item.inputs.push(QueueItemInputValue::Media(book()));
 	assert!(
-		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 			.is_err()
 	);
 	item.inputs.clear();
 	assert!(
-		lb.validate_item_evidence(&doc, &item, ValidationMode::Admission)
+		lb.validate_item_evidence(&doc, &item, ValidationMode::Replay)
 			.is_err()
 	);
 }

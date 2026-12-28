@@ -652,6 +652,31 @@ async fn incomplete_images_do_not_block_text_retrieval_or_use_text_source_quota(
 	assert_eq!(result.matches.len(), 1);
 }
 
+#[tokio::test]
+async fn a_database_outage_does_not_degrade_optional_thread_context() {
+	let (_, mut scope, mut vector) = fixture();
+	vector.presence = || {
+		Err(Error::TemporaryDatabase(Box::new(std::io::Error::other(
+			"database unavailable",
+		))))
+	};
+	let result = run_thread_context(
+		&mut scope,
+		&vector,
+		&run(),
+		"query",
+		1024,
+		&controls(true, true),
+		true,
+	)
+	.await;
+	assert!(
+		matches!(result, Err(Error::TemporaryDatabase(_))),
+		"{result:?}"
+	);
+	assert_eq!(scope.embedded, None);
+}
+
 #[rstest]
 #[tokio::test]
 async fn authorized_search_uses_current_source_bytes_and_same_scope_for_embedding() {

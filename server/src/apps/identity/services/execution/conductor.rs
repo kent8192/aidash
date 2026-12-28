@@ -152,6 +152,14 @@ impl Saved {
 		self.state.is_stop_settled() && !self.pending_stop_effects
 	}
 
+	/// Producer participant name if `task_id` is a Delivery Follow-up Task (ADR 0274).
+	pub(crate) fn follow_up_producer_for_task(&self, task_id: Uuid) -> Option<&str> {
+		self.state
+			.follow_ups
+			.find_by_task(task_id)
+			.map(|req| req.producer.participant.as_str())
+	}
+
 	/// The number of the last event in this team's journal.
 	#[cfg(test)]
 	pub(crate) fn sequence(&self) -> u64 {
@@ -1190,6 +1198,7 @@ impl WorkerAuthority {
 		Ok(root)
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn complete_receiving_card(
 		outside: &mut aidash_application::OutsideTx,
 		step: Option<&Self>,
@@ -1220,7 +1229,7 @@ impl WorkerAuthority {
 			replay.call(outside).await?
 		};
 		use crate::apps::execution::models::subnode_journal::batch;
-		let _completed = batch::retry!(async {
+		batch::retry!(async {
 			let access = call.access_mut()?;
 			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its

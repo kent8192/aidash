@@ -538,14 +538,43 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 	.unwrap();
 	// Assert
 	assert!(!retry);
+	{
+		let mut state = repository.run.lock().unwrap();
+		let run = state.as_mut().unwrap();
+		assert!(
+			matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, last_delivery_error: Some(error), .. } if error == "home unavailable"))
+		);
+		assert!(
+			!run.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.unwrap()
+				.stopped
+		);
+		run.revision += 42;
+	}
+	// Passing the absolute deadline stops automatic retries regardless of row revision bumps.
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("home unavailable".into()),
+			now + chrono::Duration::minutes(15),
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let run = repository.run.lock().unwrap();
 	let run = run.as_ref().unwrap();
+	assert_eq!(run.control, RunControl::Paused);
 	assert!(
-		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, wake_at, last_delivery_error: Some(error) } if *wake_at == now + chrono::Duration::seconds(5) && error == "home unavailable"))
-	);
-	assert_eq!(
-		*repository.writes.lock().unwrap(),
-		[Write::Save("execution.failure_pending".into())]
+		run.recovery
+			.failure_delivery_budget
+			.as_ref()
+			.unwrap()
+			.stopped
 	);
 }
 /// The boundary an adapter named survives into the Run's cause, where its
@@ -820,6 +849,170 @@ async fn a_decider_outage_retries_as_new_decisions_then_waits(
 
 #[rstest]
 #[tokio::test]
+async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	for _ in 0..6 {
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+	}
+	{
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let RunState::Waiting(wait) = run.state.clone() else {
+			panic!("expected outage wait")
+		};
+		let WaitingState::Outage {
+			started_at,
+			wake_at,
+			resume,
+			..
+		} = *wait
+		else {
+			panic!("expected outage")
+		};
+		assert_eq!(started_at, now);
+		assert_eq!(wake_at, now + chrono::Duration::minutes(5));
+		run.state = resume.into_state();
+	}
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now + chrono::Duration::minutes(5),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	{
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let RunState::Waiting(wait) = run.state.clone() else {
+			panic!("expected another wait")
+		};
+		let WaitingState::Outage {
+			started_at,
+			wake_at,
+			resume,
+			..
+		} = *wait
+		else {
+			panic!("expected outage")
+		};
+		assert_eq!(started_at, now);
+		assert_eq!(wake_at, now + chrono::Duration::minutes(10));
+		run.state = resume.into_state();
+	}
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now + chrono::Duration::hours(24),
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.writes.lock().unwrap().last(),
+		Some(&Write::Context(ContextFailure::DeciderUnavailable))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_node_that_did_not_answer_is_retried_then_waits_naming_it(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::NodeUnreachable {
+		node: "aidash://other/sibling".into(),
+		retry: true,
+	};
+	for retries in 1..=5_u32 {
+		let retry = aidash_application::OutsideTx::test_root(async |outside| {
+			recover(outside, &repository, repository.token, failure(), now).await
+		})
+		.await
+		.unwrap();
+		assert!(!retry);
+		let run = repository.run.lock().unwrap();
+		let run = run.as_ref().unwrap();
+		assert_eq!(run.recovery.node_retry, retries);
+		assert_eq!(
+			run.recovery.retry.as_ref().unwrap().at,
+			now + chrono::Duration::seconds(2_i64.pow(retries))
+		);
+	}
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(outside, &repository, repository.token, failure(), now).await
+	})
+	.await
+	.unwrap();
+	let writes = repository.writes.lock().unwrap();
+	assert_eq!(writes.len(), 6);
+	assert!(
+		writes[..5]
+			.iter()
+			.all(|write| *write == Write::Save("execution.node_retrying".into()))
+	);
+	// Not answering is not a refusal: the Run waits and names the Node (ADR 0129).
+	assert_eq!(writes[5], Write::Save("execution.outage_waiting".into()));
+	let run = repository.run.lock().unwrap();
+	assert!(matches!(
+		&run.as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { service, wake_at, .. }
+			if service == "Node aidash://other/sibling" && *wake_at == now + chrono::Duration::minutes(5))
+	));
+	assert!(!failure().retryable());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_node_that_did_not_answer_after_a_tools_effect_is_retried_like_any_other(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::NodeUnreachable {
+				node: "aidash://other/sibling".into(),
+				retry: false,
+			},
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	// Taking the step up again reconciles the STARTED call; it does not repeat it.
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.node_retrying".into())]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_node_outage_pauses_once_its_wait_reaches_the_bound(
 	repository: Repository,
 	now: DateTime<Utc>,
@@ -1065,6 +1258,55 @@ async fn a_budget_at_its_hard_limit_stops_or_sleeps_without_spending_an_attempt(
 }
 
 #[rstest]
+#[tokio::test]
+async fn closed_native_memory_is_retried_then_waited_out(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::ServiceOutage("Native memory".into());
+	for _ in 0..5 {
+		assert!(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				failure(),
+				now
+			)
+			.await)
+			.await
+			.unwrap()
+		);
+	}
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| recover(
+			outside,
+			&repository,
+			repository.token,
+			failure(),
+			now
+		)
+		.await)
+		.await
+		.unwrap()
+	);
+	let writes = repository.writes.lock().unwrap();
+	assert!(
+		writes[..5]
+			.iter()
+			.all(|write| *write == Write::Save("execution.retrying".into()))
+	);
+	assert_eq!(writes[5], Write::Save("execution.outage_waiting".into()));
+	let run = repository.run.lock().unwrap();
+	assert!(matches!(
+		&run.as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { service, .. }
+			if service == "Native memory")
+	));
+	assert!(run.as_ref().unwrap().recovery.retry.is_none());
+}
+
+#[rstest]
 #[case::service("Native memory", ExecutionFailure::ServiceOutage("Native memory".into()))]
 #[case::semantic(
 	SEMANTIC_CONTEXT_OUTAGE,
@@ -1110,6 +1352,34 @@ async fn an_outage_after_its_wake_waits_again_without_more_short_retries(
 		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { started_at, wake_at, .. }
 			if *started_at == now - chrono::Duration::minutes(5) && *wake_at == later + chrono::Duration::minutes(5))
 	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_decider_or_node_wait_keeps_no_generic_retry_count(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	for _ in 0..6 {
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::DeciderOutage,
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+	}
+	// Its own count carries it; a generic count restored at the wake-up would
+	// cut the retries of an unrelated failure on the woken step.
+	let run = repository.run.lock().unwrap();
+	let recovery = &run.as_ref().unwrap().recovery;
+	assert_eq!(recovery.decider_retry, OUTAGE_RETRIES + 1);
+	assert!(recovery.retry.is_none(), "{recovery:?}");
 }
 
 /// A check at worker entry (the Run-visibility check) runs before a woken wait
@@ -1266,6 +1536,36 @@ async fn an_outage_found_as_another_wait_wakes_keeps_that_wait(
 		run.recovery.outage.as_ref().map(|outage| outage.started_at),
 		Some(now)
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn transport_failures_still_retry(repository: Repository, now: DateTime<Utc>) {
+	let retry = aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Inference {
+				transport: true,
+				status: None,
+				message: "connection reset".into(),
+			},
+			now,
+		)
+		.await
+	})
+	.await
+	.unwrap();
+	assert!(retry);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.retrying".into())]
+	);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	assert_eq!(run.recovery.retry.as_ref().unwrap().count, 1);
+	assert_eq!(run.recovery.context_reason, None);
 }
 
 #[rstest]

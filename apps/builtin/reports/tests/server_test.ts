@@ -310,8 +310,8 @@ Deno.test(
         aggregation: "sum",
         deadline: "2027-12-31T00:00:00.000Z",
       },
-      undefined,
-      "2024-01-01T00:00:00.000Z",
+      viaReports("alice"),
+      "2024-12-01T00:00:00.000Z",
     );
     const older = addMeasurement(
       api,
@@ -413,8 +413,8 @@ Deno.test(
         period: "quarter",
         aggregation: "sum",
       },
-      undefined,
-      "2026-09-01T00:00:00.000Z",
+      viaReports("alice"),
+      "2024-12-01T00:00:00.000Z",
     );
     const oct = addMeasurement(
       api,

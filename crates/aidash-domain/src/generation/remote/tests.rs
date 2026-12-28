@@ -96,6 +96,23 @@ fn approvals_reject_overallocated_provider_calls(
 }
 
 #[rstest]
+fn approvals_retain_default_omission_and_the_inference_frontier(provider: Provider) {
+	let empty = Approvals::default();
+	assert_eq!(serde_json::to_value(&empty).unwrap(), serde_json::json!({}));
+	empty.validate().unwrap();
+	let mut approvals = Approvals {
+		inference: vec![provider; 32],
+		..Default::default()
+	};
+	approvals.validate().unwrap();
+	approvals.inference.push(approvals.inference[0].clone());
+	assert!(matches!(
+		approvals.validate(),
+		Err(crate::Error::Invalid(_))
+	));
+}
+
+#[rstest]
 #[case("node_id", serde_json::json!("edge"))]
 #[case("digest", serde_json::json!("sha256:short"))]
 #[case("configuration_digest", serde_json::json!("sha256:short"))]

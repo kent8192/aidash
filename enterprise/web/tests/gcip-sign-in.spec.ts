@@ -628,3 +628,15 @@ test("the SDK adapter enrolls a new factor after the challenge when settings ask
   );
   expect(paths).toContain("mfaEnrollment:finalize");
 });
+
+test("the SDK adapter signs a tenant without a mandatory requirement straight in", async ({
+  page,
+}) => {
+  const { requests, exchanges } = await realSdk(page, {});
+  await signInWithPassword(page);
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(exchanges).toEqual(["browser-bound-state"]);
+  expect(requests.map(({ path }) => path)).not.toContainEqual(
+    expect.stringContaining("mfa"),
+  );
+});

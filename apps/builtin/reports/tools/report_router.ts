@@ -4025,11 +4025,9 @@ function parseRouterState(value: unknown): RouterState | null {
 
 /** `data` as its Record holds it; what others may not learn is sealed. */
 export async function storedFollow(
-  follow: FollowData,
+  { kgiIds, nodeIds, dutyIds, router, ...open }: FollowData,
   seal: Seal,
 ): Promise<Record<string, unknown>> {
-  const { kgiIds, nodeIds, dutyIds, router, ...rest } = follow;
-  const open: Record<string, unknown> = { ...rest };
   delete open.unreadable;
   return {
     ...open,
@@ -6287,7 +6285,7 @@ async function routeOnce(
   const quiet = lines.length === 0;
   // Save the updated baseline even when nothing is announced (for example,
   // when a cleared Duty halt disappears) so a recurring condition notifies.
-  const seenChanged = !before || !sameSeen(before.seen, compared.seen);
+  const seenChanged = before == null || !sameSeen(before.seen, compared.seen);
   if (
     quiet &&
     before &&

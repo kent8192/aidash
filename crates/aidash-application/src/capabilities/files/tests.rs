@@ -1318,6 +1318,25 @@ async fn a_text_only_model_gets_page_text_without_an_image_selection() {
 }
 
 #[tokio::test]
+async fn a_reference_document_is_never_model_input() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("chart.pdf", "text");
+	scope.documents = vec![document.clone()];
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"model_input","expected_digest":document.digest}),
+		"request",
+	)
+	.await;
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::ReferenceDocumentAsModelInput)),
+		"{result:?}"
+	);
+}
+
+#[tokio::test]
 async fn reference_documents_are_searched_and_listed_by_name() {
 	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
 	let document = reference_document("Strategy.pdf", "intro\nthe needle is here\n");
@@ -1463,6 +1482,29 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 			result,
 			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 		),
+		"{result:?}"
+	);
+}
+
+#[rstest::rstest]
+#[case::with_another_selector(
+	json!({"file_id":Uuid::new_v4(),"representation":"page_image","page":1}),
+	PodFault::AttachmentSelectorNotAlone
+)]
+#[case::as_text(
+	json!({"representation":"text"}),
+	PodFault::AttachmentNeedsPageImage
+)]
+#[tokio::test]
+async fn an_attachment_is_opened_only_as_one_page_image(
+	#[case] mut input: Value,
+	#[case] refusal: PodFault,
+) {
+	let (mut scope, run) = attachment_fixture(json!({}));
+	input["attachment_id"] = json!(Uuid::new_v4());
+	let result = invoke(&mut scope, &run, "file_read", input, "request").await;
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&refusal)),
 		"{result:?}"
 	);
 }

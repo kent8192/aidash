@@ -299,6 +299,156 @@ async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: Database
 
 #[rstest::rstest]
 #[tokio::test]
+async fn an_allow_at_a_new_generation_requires_fresh_measurements(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let mut policy = crate::database::test_root(async |outside| {
+		upload.authorization.snapshot(outside, "acme").await
+	})
+	.await
+	.unwrap();
+	policy.bundle.policies[0].id = "replacement".into();
+	let paused = upload.pause().await;
+	let changed = tokio::time::timeout(
+		WAIT,
+		upload.authorization.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(changed.revision, policy.revision + 1);
+	let result = paused.resume().await;
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason == "attachment authority changed"),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	let fresh = upload.attach().await.unwrap();
+	upload.assert_published(&db, fresh.id).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_different_blob_of_the_same_length_invalidates_the_decode(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut replacement = BROKEN.to_vec();
+	replacement.resize(PNG.len(), 0);
+	let digest = crate::capabilities::objects::digest(&replacement);
+	let upload = Box::pin(Upload::prepare(&db, PNG, Some(&replacement))).await;
+	let paused = upload.pause().await;
+	let mut tx = db.begin_fixture().await;
+	// Inject a new assembled version without changing the owner, filename,
+	// media type, length, upload id, policy or Thread.
+	let update = Query::update()
+		.table(Alias::new("core_tus_uploads"))
+		.value(Alias::new("digest"), digest.clone())
+		.value(Alias::new("sha256"), digest)
+		.and_where(Expr::col("id").eq(Expr::value(upload.id)))
+		.to_string(PostgresQueryBuilder);
+	let written = tokio::time::timeout(WAIT, native::query(&update).execute(&mut *tx))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(written.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	let result = paused.resume().await;
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason == "attachment upload changed"),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	assert!(
+		matches!(upload.attach().await, Err(Error::Invalid(reason)) if reason == "MEDIA_UNDECODABLE")
+	);
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_upload_cannot_supply_a_version_check(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let paused = upload.pause().await;
+	let mut tx = db.begin_fixture().await;
+	crate::database::lock_order::query_one(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreTusUploads,
+		vec![crate::database::lock_order::LockKey::Uuid(upload.id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("core_tus_uploads"))
+			.and_where(Expr::col("id").eq(Expr::value(upload.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let result = tokio::time::timeout(WAIT, paused.resume()).await.unwrap();
+	tx.rollback().await.unwrap();
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason.starts_with("UPLOAD_BUSY")),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	let fresh = upload.attach().await.unwrap();
+	upload.assert_published(&db, fresh.id).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelled_request_cannot_publish_from_the_blocking_worker(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Paused {
+		request,
+		resume,
+		done,
+	} = upload.pause().await;
+	drop(request);
+	resume.send(()).unwrap();
+	tokio::time::timeout(WAIT, done).await.unwrap().unwrap();
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_already_finished_decode_cannot_outlive_its_deadline(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Paused {
+		request,
+		resume,
+		done,
+	} = upload.pause().await;
+	resume.send(()).unwrap();
+	done.await.unwrap();
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_secs(21)).await;
+	let result = request.await;
+	tokio::time::resume();
+	assert!(
+		matches!(result, Err(Error::MediaDecodeTimeout)),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn concurrent_claim_replays_the_committed_attachment_once(
 	#[future] database: DatabaseFixture,
 ) {

@@ -2,7 +2,7 @@
 use super::contracts::{Area, FileEntry};
 pub use crate::apps::execution::capabilities::serializers::skills::SkillAttachment;
 use crate::apps::execution::repositories::files::Scope;
-use crate::capabilities::service::{Drawn, Outside as StoredFiles};
+use crate::capabilities::service::{Drawn, Outside};
 use crate::{
 	Result,
 	authorization::{access::Access, execution::WorkerAuthority},
@@ -65,7 +65,7 @@ async fn answered<T>(
 			Attempt::Done(value) => return Ok(value),
 			Attempt::Read(query) => query,
 		};
-		let read = StoredFiles::Stored { tenant, query };
+		let read = Outside::Stored { tenant, query };
 		let drawn = authority
 			.outside_transaction(outside, async |outside| read.execute(store, outside).await)
 			.await??;

@@ -199,14 +199,16 @@ fn attachment_selection_requires_the_current_admitted_tool_and_arguments() {
 
 #[test]
 fn a_definition_without_plugins_keeps_its_bytes_and_its_digest() {
-	let definition = agent();
+	let mut definition = agent();
+	// Preserve the historical bytes from before Agents required an exposure pin.
+	definition.exposure = None;
 
 	let stored = serde_json::to_value(&definition).unwrap();
 
 	assert!(stored.get("agent_plugins").is_none());
 	assert_eq!(
 		crate::registry::rules::digest(&stored),
-		"sha256:3c517fd3ca2c83b10f2b1e7196dbe994870deeae2e6641e483a8ab28b9f91723"
+		"sha256:8e44d01307a3a511115c10a83aa3e77b74e111485145aad449517dd06791471c"
 	);
 	let config = AgentConfig::from_definition(serde_json::from_value(stored.clone()).unwrap());
 	assert_eq!(serde_json::to_value(&config).unwrap(), stored);

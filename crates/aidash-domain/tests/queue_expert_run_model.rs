@@ -814,7 +814,7 @@ fn journal_outer_edges_rollout_gate_refuses_phase_two_writes_until_enabled() {
 					"unexpected: {reason:?}"
 				);
 			}
-			other => panic!("phase-1 writer must refuse new outer-edge shape: {other:?}"),
+			_ => panic!("phase-1 writer must refuse new outer-edge shape"),
 		}
 	}
 

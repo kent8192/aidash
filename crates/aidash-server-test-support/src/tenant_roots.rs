@@ -7,7 +7,7 @@ use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use aidash_server::registry::{Entry, Registry};
 
-use crate::default_scratch;
+use aidash_test_infra::default_scratch;
 
 /// The default Node name fixtures give `tenant`. It is derived from the Tenant
 /// name so a test can name the Node's address before the Tenant exists.

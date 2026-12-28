@@ -51,6 +51,17 @@ fn a_watcher_runs_at_clock_times(#[case] cron: Option<(&str, &str)>, #[case] nex
 }
 
 #[rstest]
+fn a_watcher_refuses_latest_per_key() {
+	let watcher = Watcher {
+		script: Some(script(Language::Shell, "echo '[]'")),
+		every_seconds: 60,
+		cron: None,
+		while_busy: super::super::events::WhileBusy::LatestPerKey,
+	};
+	assert!(watcher.validate().is_err());
+}
+
+#[rstest]
 #[case("")]
 #[case("drop")]
 #[case(r#"{"action":"merge"}"#)]

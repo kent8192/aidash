@@ -403,6 +403,24 @@ async fn full_legacy_snapshot_fails_closed_without_losing_corrections(scope: Sco
 
 #[rstest]
 #[tokio::test]
+async fn nonadvancing_legacy_snapshot_is_rejected(scope: Scope) {
+	*scope.history.lock().unwrap() = VecDeque::from([None]);
+	let page = || SnapshotPage {
+		items: vec![],
+		next: Some(Uuid::from_u128(2)),
+	};
+	*scope.snapshots.lock().unwrap() = VecDeque::from([page(), page()]);
+	assert!(
+		matches!(crate::OutsideTx::test_root(async |outside| history(outside, &scope).await).await, Err(Error::Upstream(failure)) if failure.to_string() == "peer snapshot cursor did not advance")
+	);
+	assert_eq!(
+		*scope.trace.lock().unwrap(),
+		["history:0", "snapshot", "snapshot"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn local_delivery_never_contacts_remote_protocol_ports(mut scope: Scope) {
 	scope.run.home_node = format!("{}/{}", scope.node(), scope.run.node);
 	crate::OutsideTx::test_root(async |outside| {

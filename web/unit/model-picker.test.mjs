@@ -88,6 +88,17 @@ test("search spans every vendor and matches every word in name or slug", () => {
   assert.deepEqual(searchModels(models, "pro sonnet"), []);
 });
 
+test("efforts follow the canonical order and only what the catalog supports", () => {
+  assert.deepEqual(
+    effortOptions({
+      supported_efforts: ["max", "low", "unknown", "none", "xhigh", "minimal"],
+      mandatory: false,
+      default_effort: "low",
+    }),
+    ["none", "minimal", "low", "xhigh", "max"],
+  );
+});
+
 test("malformed favorites storage reads as an empty or cleaned list", () => {
   assert.deepEqual(parseFavorites(null), []);
   assert.deepEqual(parseFavorites("not json"), []);

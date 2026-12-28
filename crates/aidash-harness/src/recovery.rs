@@ -162,6 +162,12 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(outside, token).await? else {
 		return Ok(false);
 	};
+	// A delivery already owes Home one specific outcome. Classify it before
+	// generic outage, capacity or worker retries can replace that obligation.
+	if current.state.failure_delivery() {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+		return Ok(false);
+	}
 	// Cancellation stops new work. A transient publication failure after
 	// the completion fence must retry only that saved delivery.
 	let retry_completion = current.context.final_completion.is_some()
@@ -174,20 +180,16 @@ pub async fn recover(
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).
-		if current.state.failure_delivery() {
-			retry_failure_delivery(store, &mut current, token, &failure, now).await?;
-		} else {
-			enter_failure_delivery(
-				store,
-				&mut current,
-				token,
-				FailureTarget::Cancelled,
-				&failure,
-				boundary,
-				now,
-			)
-			.await?;
-		}
+		enter_failure_delivery(
+			store,
+			&mut current,
+			token,
+			FailureTarget::Cancelled,
+			&failure,
+			boundary,
+			now,
+		)
+		.await?;
 		return Ok(false);
 	}
 	if !matches!(failure, ExecutionFailure::Throttle { .. }) {
@@ -914,6 +916,11 @@ async fn retry_failure_delivery(
 	failure: &ExecutionFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
+	});
 	let transition = machine::next(
 		RunSlot::from_run(run),
 		RunEvent::FinishFailureDelivery(Err(failure.delivery_failure())),
@@ -932,6 +939,11 @@ async fn enter_failure_delivery(
 	boundary: BoundaryFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
+	});
 	// A could_not the Agent declared before this failure stays the cause, even
 	// if the save that would have recorded it is what failed.
 	let declared_cause = TerminalCause::declared(run.context.task_outcome.as_ref());

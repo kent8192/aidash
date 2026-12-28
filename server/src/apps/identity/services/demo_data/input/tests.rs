@@ -60,6 +60,33 @@ fn a_bad_tenant_key_is_refused(#[case] key: &str) {
 	assert!(refusal(parse(&document, None)).contains("tenant key"));
 }
 
+#[test]
+fn duplicate_subjects_entries_and_approvals_are_refused() {
+	let mut document = structure();
+	let subject = document["tenants"][0]["subjects"][0].clone();
+	document["tenants"][0]["subjects"]
+		.as_array_mut()
+		.unwrap()
+		.push(subject);
+	assert!(refusal(parse(&document, None)).contains("subject \"dana\" appears twice"));
+
+	let mut document = structure();
+	let entry = document["tenants"][0]["registry"][0].clone();
+	document["tenants"][0]["registry"]
+		.as_array_mut()
+		.unwrap()
+		.push(entry);
+	assert!(refusal(parse(&document, None)).contains("registry entry helper@1.0.0"));
+
+	let mut document = structure();
+	let approval = document["tenants"][0]["approvals"][0].clone();
+	document["tenants"][0]["approvals"]
+		.as_array_mut()
+		.unwrap()
+		.push(approval);
+	assert!(refusal(parse(&document, None)).contains("approval of helper@1.0.0"));
+}
+
 #[rstest]
 #[case::no_at("alex.example.com")]
 #[case::two_ats("a@b@example.com")]

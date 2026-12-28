@@ -156,6 +156,12 @@ fn committed_wait(contract: WaitReceipt, operation: &str, stored: &Value) -> Opt
 		) => Some(CommittedWait {
 			receipt_field: None,
 		}),
+		(
+			WaitReceipt::TeamAction,
+			ToolContinuation::AwaitTeam(TeamWaitCause::DeliveryFollowUp { .. }),
+		) if operation == "queue_delivery_ask" => Some(CommittedWait {
+			receipt_field: Some(("request_id", receipt.get("request_id")?.clone())),
+		}),
 		(WaitReceipt::TeamAction, ToolContinuation::AwaitTeam(TeamWaitCause::Participant)) => {
 			let receipt_field = match operation {
 				"queue_enqueue" => Some(("wave", json!(final_queue_wave(receipt)?))),
@@ -2407,6 +2413,23 @@ impl<'a> Executor<'a> {
 		if let RunState::Waiting(wait) = &run.state
 			&& let WaitingState::FailureDelivery { target, .. } = wait.as_ref()
 		{
+			if run.control == RunControl::Active
+				&& let Some(budget) = &run.recovery.failure_delivery_budget
+			{
+				let attempt = aidash_domain::settlement::AttemptId::for_run(
+					run.id,
+					run.context.completion_attempt,
+				);
+				if budget.stopped
+					|| chrono::Utc::now() >= budget.deadline
+					|| budget.unit
+						!= (aidash_domain::run_state::host_retry::Unit::FailureDelivery { attempt })
+				{
+					return Err(Error::Conflict(
+						"Failure delivery needs an operator decision".into(),
+					));
+				}
+			}
 			let delivered = self
 				.environment
 				.transition_terminal_run_messages(outside, run, target.task_status())
@@ -3714,7 +3737,7 @@ impl<'a> Executor<'a> {
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
 									&& !context.recovery.permits(&planning.shape)
-									&& !(deferred && !run.context.exposure.loaded.is_empty()) =>
+									&& (!deferred || run.context.exposure.loaded.is_empty()) =>
 							{
 								return Err( Error::Context(
 									context::recovery::Failure::SummaryInvalid,
@@ -6878,12 +6901,12 @@ fn clear_completion_draft(context: &mut Context) {
 /// feedback count across turns.
 fn discard_completion(context: &mut Context) {
 	clear_completion_draft(context);
-	if context
-		.goal_judging
-		.last
-		.as_deref()
-		.is_some_and(|record| record.judgment.verdict != aidash_domain::goal::Verdict::NotYet)
-	{
+	if context.goal_judging.last.as_deref().is_some_and(|record| {
+		matches!(
+			record.judgment.verdict,
+			aidash_domain::goal::Verdict::Met | aidash_domain::goal::Verdict::Impossible
+		)
+	}) {
 		context.goal_judging.last = None;
 	}
 }
@@ -7773,6 +7796,7 @@ async fn skill_blocks(
 /// The Exposure Entry for the updates a step applied: the definitions of
 /// newly visible tools and the bodies of newly loaded Skills, as the head
 /// would have carried them.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn exposure_entry(
 	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,

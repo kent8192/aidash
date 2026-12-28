@@ -120,12 +120,12 @@ class CollectionViewManifestTest(unittest.TestCase):
         cls.manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         cls.schema = cls.manifest["settings_schema"]
 
-    def test_static_shell_loads_gateway_assets_and_sse(self) -> None:
+    def test_static_shell_loads_gateway_assets_and_bridge_events(self) -> None:
         html = INDEX_HTML_PATH.read_text(encoding="utf-8")
         self.assertIn('href="/_aidash/theme.css"', html)
         self.assertIn('src="/_aidash/bridge.js"', html)
         self.assertIn('href="/styles.css"', html)
-        self.assertIn('/_aidash/bridge.js', html)
+        self.assertNotIn('sse-connect=', html)
         self.assertIn('hx-trigger="load, aidash:data_change from:body', html)
 
         field_path_pattern = self.schema["$defs"]["fieldPath"]["pattern"]

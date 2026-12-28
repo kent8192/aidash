@@ -759,6 +759,28 @@ async fn evidence_is_journaled_whole_and_only_offloaded_after_delivery(mut fixtu
 	assert!(original.content.as_str().unwrap().len() > 300);
 }
 
+#[rstest]
+#[tokio::test]
+async fn structured_usage_records_carry_the_pinned_contract_version(mut canonical: Fixture) {
+	// Arrange
+	structured(
+		&mut canonical,
+		aidash_domain::harness_contract::HarnessContract::Structured3,
+	);
+	// Act
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// Assert
+	let usage = canonical.backend.0.usage.lock().unwrap();
+	let [(dispatch, _)] = usage.as_slice() else {
+		panic!("one Usage Record per attempt")
+	};
+	assert_eq!(dispatch.projection_version, 3);
+	assert_eq!(
+		dispatch.harness_contract,
+		aidash_domain::harness_contract::HarnessContract::Structured3.number()
+	);
+}
+
 fn structured(fixture: &mut Fixture, contract: aidash_domain::harness_contract::HarnessContract) {
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()

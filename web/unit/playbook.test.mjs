@@ -3,15 +3,23 @@ import assert from "node:assert/strict";
 import {
   DESCRIPTION_MAX,
   GOAL_EXAMPLE_MAX,
+  INPUTS_MAX,
   INSTRUCTION_MAX,
+  TASKS_MAX,
   TEXT_MAX,
+  chars,
   editablePlaybook,
+  emptyPlaybook,
   openDuties,
   openSeats,
   playbookTopology,
   playbookViolations,
+  agentMissingRows,
+  recommendedAgents,
   readPlaybookUpload,
   reviewDocument,
+  violationText,
+  violationsFromError,
 } from "../src/topology/playbook.ts";
 
 const team = () => ({
@@ -342,6 +350,7 @@ test("a Playbook keeps its Duties and names the standing ones to choose", () => 
     ],
   };
   const playbook = editablePlaybook(source);
+  assert.ok(playbook);
   assert.deepEqual(playbook.tasks[0].topology.duties, duties);
   assert.deepEqual(playbookTopology(playbook.tasks[0]).duties, duties);
   assert.deepEqual(
@@ -371,3 +380,4 @@ test("a Playbook keeps its Duties and names the standing ones to choose", () => 
   });
   assert.deepEqual(keys, [["a~1b/c"], ["a/b~1c"], ["a~01b/c"]]);
 });
+

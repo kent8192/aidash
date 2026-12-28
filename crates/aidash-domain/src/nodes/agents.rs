@@ -136,4 +136,19 @@ mod tests {
 		// Assert
 		assert_eq!(decision.is_ok(), allowed);
 	}
+
+	#[test]
+	fn an_agent_creator_without_its_task_is_refused() {
+		// Act
+		let creator = NodeCreator::from_columns("agent", None, Some("alice".into()), None, None);
+		// Assert
+		assert!(creator.is_err());
+	}
+
+	#[test]
+	fn creation_keys_longer_than_the_bound_are_refused() {
+		let key = "k".repeat(MAX_CREATION_KEY_BYTES + 1);
+		assert!(creation_key(&key).is_err());
+		assert!(creation_key(&key[..MAX_CREATION_KEY_BYTES]).is_ok());
+	}
 }

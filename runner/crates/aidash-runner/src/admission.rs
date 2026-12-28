@@ -407,7 +407,7 @@ impl Controller {
 			}
 			let attempt_id = if has_origin {
 				let attempt = self.record_isolated_create_intent(id).await?;
-				if let Some(slot) = attempt_slot.as_mut() {
+				if let Some(slot) = attempt_slot.as_deref_mut() {
 					slot.attempt_id = Some(attempt);
 				}
 				pod.metadata
@@ -451,7 +451,7 @@ impl Controller {
 					return Err(error);
 				}
 			};
-			if let Some(slot) = attempt_slot.as_mut() {
+			if let Some(slot) = attempt_slot {
 				slot.pod_uid = created.metadata.uid.clone();
 			}
 			self.register_allocation(&created).await?;

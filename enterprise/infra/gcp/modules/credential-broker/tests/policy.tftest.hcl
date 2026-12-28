@@ -89,6 +89,18 @@ run "production" {
     error_message = "Media buffering requires bounded per-instance concurrency and explicit memory."
   }
 }
+
+run "fractional_spool_forbidden" {
+  command = plan
+  variables { h2c_inference_spool_gib = 1.5 }
+  expect_failures = [var.h2c_inference_spool_gib]
+}
+
+run "oversized_spool_forbidden" {
+  command = plan
+  variables { h2c_inference_spool_gib = 101 }
+  expect_failures = [var.h2c_inference_spool_gib]
+}
 run "enabled_pr_forbidden" {
   command = plan
   variables {
@@ -116,6 +128,12 @@ run "cross_project_broker_sa_forbidden" {
     broker_service_account_email = "aidash-production-broker@aidash-byok-fixture.iam.gserviceaccount.com"
   }
   expect_failures = [var.broker_service_account_email]
+}
+
+run "insufficient_media_burst_two_forbidden" {
+  command = plan
+  variables { burst = 2 }
+  expect_failures = [var.burst]
 }
 run "cross_environment_signing_key_forbidden" {
   command = plan

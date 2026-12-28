@@ -1257,6 +1257,23 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
             self.assertEqual(self.cloud.plans, [])
             self.assertFalse(self.stopped("develop"))
 
+    def test_pending_build_broker_settings_reload_failure_keeps_admission_gated(self):
+        self.config["develop_branch"] = "develop/0.1.0"
+        self.config["credential_brokers"] = {"develop": {"enabled": True, "image": "initial"}}
+        self.request("develop", source_ref="develop/0.1.0")
+        self.reconcile()
+        self.request("develop", action="update", sha="b" * 40, source_ref="develop/0.1.0")["release"] = None
+        self.config["credential_brokers"] = {}
+        self.calls.clear()
+        with self.managed_outputs(lambda identity: descriptor(identity, False)), self.fail_reload("develop"), self.assertRaisesRegex(RuntimeError, "Reconciliation incomplete"):
+            self.reconcile()
+        self.assertEqual(self.calls[-1:], [("admission", "develop", "close")])
+        self.assertNotIn(("admission", "develop", "open"), self.calls)
+        self.assertFalse(self.cloud.managed["develop"]["published"])
+        entry = self.store.state["environments"]["develop"]
+        self.assertEqual(entry["failed_deployment_generation"], entry["generation"])
+        self.assertFalse(self.stopped("develop"))
+
     def test_broker_change_does_not_unseal_a_deliberately_failed_release(self):
         self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
         self.request()
@@ -1343,6 +1360,16 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
         self.request(action="resume")
         self.reconcile()
         self.assertEqual(self.store.state["environments"]["test"]["status"], "ready")
+
+    def test_broker_change_does_not_reopen_busy_failed_host(self):
+        self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
+        self.fail_deployment()
+        self.config["credential_brokers"]["test"]["image"] = "rotated"
+        self.busy = True
+        with patch.object(controller.time, "time", return_value=13600):
+            self.reconcile()
+        self.assertFalse(self.cloud.managed["test"]["running"])
+        self.assertNotIn(("admission", "test", "open"), self.calls)
 
     def test_broker_change_does_not_reopen_interrupted_forced_stop(self):
         self.config["credential_brokers"] = {"test": {"enabled": True, "image": "initial"}}
@@ -1798,6 +1825,22 @@ class PreUpdateBackupTests(ReconcileFixture, unittest.TestCase):
         self.assertFalse(backup.restorable(entry))
         self.assertEqual(self.entry()["status"], "ready")
         self.assertEqual(self.writers(), 1)
+
+    def test_a_resumed_update_keeps_its_seal_through_a_shared_apply(self):
+        self.running_production()
+        self.production_request(UPDATE)
+        # A previous run recorded the backup and stopped before deploying.
+        self.entry()["pre_update_backup"] = "recorded"
+        with self.shared_change():
+            self.reconcile()
+        self.assertEqual(self.entry()["pre_update_backup"], "recorded")
+        self.assertNotIn("backup_create", [call[0] for call in self.calls])
+        helms = [index for index, call in enumerate(self.calls) if call == ("helm", "production", "app")]
+        self.assertEqual(len(helms), 1)
+        self.assertNotIn(("admission", "production", "open"), self.calls[:helms[0]])
+        actions = [call for call in self.calls[:helms[0]] if call[0] == "admission" and call[1] == "production"]
+        self.assertEqual(actions[-1], ("admission", "production", "close"))
+        self.assertEqual(self.entry()["status"], "ready")
 
     def test_a_provider_credential_change_does_not_reload_before_a_pending_update(self):
         self.running_production()

@@ -1838,6 +1838,52 @@ async fn unreadable_tokens_ask_for_reconnection() {
 	);
 }
 
+#[tokio::test]
+async fn model_lists_use_the_owners_own_connection() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	assert!(matches!(
+		crate::OutsideTx::test_root(async |outside| fixture
+			.service
+			.models(outside, &owner())
+			.await)
+		.await,
+		Err(Error::Plan(Failure::NotConnected))
+	));
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let models = crate::OutsideTx::test_root(async |outside| {
+		fixture.service.models(outside, &owner()).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(models[0].slug, "gpt-fixture");
+}
+
+/// RFC 6749 §5.1: a token response may omit `scope` when it equals the
+/// requested one, which includes plan usage.
+#[tokio::test]
+async fn an_omitted_scope_inherits_the_requested_plan_usage() {
+	let fixture = fixture(
+		1,
+		FakeAuthorization {
+			scope: None,
+			..FakeAuthorization::default()
+		},
+	);
+	assert_eq!(
+		connect(&fixture, None, Some("oaiapp_1")).await.unwrap(),
+		Outcome::Connected
+	);
+	assert!(
+		fixture
+			.authorization
+			.calls
+			.lock()
+			.unwrap()
+			.revoked
+			.is_empty()
+	);
+}
+
 /// A reconnection must authenticate the account the connection was issued
 /// for; another account's grant is revoked and nothing changes.
 #[tokio::test]
@@ -1858,6 +1904,24 @@ async fn reconnecting_another_chatgpt_account_is_refused() {
 		fixture.authorization.calls.lock().unwrap().revoked,
 		vec!["refresh-1"]
 	);
+}
+
+/// The registration and the grant are committed although neither commit is
+/// answered: the pinned version must not be destroyed as a refused one.
+#[tokio::test]
+async fn an_unanswered_commit_keeps_the_version_it_pinned() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	fixture.repo.0.lock().await.unanswered_commits = 2;
+	assert_eq!(
+		connect(&fixture, None, Some("oaiapp_1")).await.unwrap(),
+		Outcome::Connected
+	);
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::Active);
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	crate::OutsideTx::test_root(async |outside| fixture.service.bearer(outside, row.pin()).await)
+		.await
+		.unwrap();
 }
 
 /// Neither the commit nor the read after it is answered: the row may name the

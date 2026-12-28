@@ -900,6 +900,27 @@ fn saved_task_outcome() -> Entry {
 }
 
 #[tokio::test]
+async fn seeding_preserves_the_pinned_task_outcome_declaration() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let saved = saved_task_outcome();
+	let mut writer = Writer::default();
+	writer.insert_definition(&saved).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	assert_eq!(
+		writer.definition(&saved.id, &saved.version).await.unwrap(),
+		saved
+	);
+	let reference = EntityRef {
+		id: saved.id.clone(),
+		version: saved.version.clone(),
+	};
+	assert_eq!(
+		pinned_declaration(&validation, NODE, &reference).unwrap(),
+		Some(saved)
+	);
+}
+
+#[tokio::test]
 async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let current = entries(&validation, NODE)
@@ -923,6 +944,37 @@ async fn seeding_overwrites_a_system_declaration_whose_bytes_differ() {
 			.unwrap(),
 		current
 	);
+}
+
+#[tokio::test]
+async fn seeding_installs_and_repairs_legacy_agent_discovery() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let reference = EntityRef {
+		id: "aidash.agent_discover".into(),
+		version: "1.1.0".into(),
+	};
+	let expected = pinned_declaration(&validation, NODE, &reference)
+		.unwrap()
+		.unwrap();
+	let mut writer = Writer::default();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	assert_eq!(
+		writer
+			.definition(&reference.id, &reference.version)
+			.await
+			.unwrap(),
+		expected
+	);
+
+	let mut old = expected.clone();
+	old.description.insert("en".into(), "Another build".into());
+	writer.insert_definition(&old).await.unwrap();
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+	let saved = writer
+		.definition(&reference.id, &reference.version)
+		.await
+		.unwrap();
+	assert_eq!(saved, expected);
 }
 
 #[tokio::test]
@@ -964,6 +1016,60 @@ async fn upgraded_conductor_pins_resolve_without_installing_historical_agents_on
 	}
 }
 
+#[tokio::test]
+async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart() {
+	let validation = DefinitionValidation::new(Arc::new(PackageContracts("core.")));
+	let pins: Vec<_> = pinned_declarations(&validation, NODE).unwrap().collect();
+	let mut writer = Writer::default();
+	let mut expected = Vec::new();
+	for (id, version) in [
+		("aidash.file_read", "1.2.0"),
+		("aidash.topology_check", "1.0.0"),
+		("aidash.duty_create", "1.0.0"),
+		("aidash.duty_update", "1.0.0"),
+		("aidash.file_search", "1.0.0"),
+		("aidash.skill_read", "1.0.0"),
+		("aidash.shell", "1.0.0"),
+		("aidash.code_interpreter", "1.0.0"),
+		("aidash.process_list", "1.0.0"),
+	] {
+		let pin = pins
+			.iter()
+			.find(|entry| entry.id == id && entry.version == version)
+			.unwrap_or_else(|| panic!("missing {id}@{version}"));
+		let mut stale = pin.clone();
+		stale
+			.description
+			.insert("en".into(), "Earlier deployment".into());
+		match id {
+			"aidash.file_read" => {
+				stale.schema["properties"]["pin_snapshot"] = json!({"type":"string"})
+			}
+			"aidash.topology_check" => {
+				stale.schema["properties"]["migration"] = json!({"type":"object"})
+			}
+			"aidash.duty_create" | "aidash.duty_update" => {
+				stale.schema["properties"]["saved_topology"] = json!({"type":"string"})
+			}
+			_ => {}
+		}
+		writer.insert_definition(&stale).await.unwrap();
+		expected.push(pin);
+	}
+	for _ in 0..2 {
+		seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+		for &pin in &expected {
+			assert_eq!(
+				&writer.definition(&pin.id, &pin.version).await.unwrap(),
+				pin,
+				"{}@{}",
+				pin.id,
+				pin.version
+			);
+		}
+	}
+}
+
 /// Keeps the port's default `replace_system_definition`, as Tenant registration does.
 struct ImmutableWriter(Writer);
 #[async_trait::async_trait]
@@ -976,6 +1082,61 @@ impl DefinitionLookup for ImmutableWriter {
 impl DefinitionWriter for ImmutableWriter {
 	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
 		self.0.insert_definition(entry).await
+	}
+}
+
+#[rstest::rstest]
+#[case::topology_release(false)]
+#[case::playbook_checkpoint(true)]
+#[tokio::test]
+async fn seeding_restores_the_pinned_playbook_related_tool_declarations(#[case] checkpoint: bool) {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut writer = Writer::default();
+	let original = entries(&validation, NODE).unwrap();
+	let mut search = original
+		.iter()
+		.find(|entry| entry.id == "aidash.topology_search")
+		.unwrap()
+		.clone();
+	if !checkpoint {
+		search.description.insert(
+			"en".into(),
+			"Find approved saved Topologies by the requests their reasons describe.".into(),
+		);
+	}
+	writer.insert_definition(&search).await.unwrap();
+	let mut duty_tools = Vec::new();
+	for operation in ["aidash.duty_create", "aidash.duty_update"] {
+		let mut saved = original
+			.iter()
+			.find(|entry| entry.id == operation)
+			.unwrap()
+			.clone();
+		saved.version = "1.2.0".into();
+		if !checkpoint {
+			let properties = saved.schema["properties"].as_object_mut().unwrap();
+			let property = properties.remove("playbook").unwrap();
+			properties.insert("saved_topology".into(), property);
+		}
+		writer.insert_definition(&saved).await.unwrap();
+		duty_tools.push(saved);
+	}
+	seed(&mut writer, &validation, NODE, &[]).await.unwrap();
+
+	assert_eq!(
+		writer
+			.definition(&search.id, &search.version)
+			.await
+			.unwrap(),
+		*original.iter().find(|e| e.id == search.id).unwrap()
+	);
+	for entry in duty_tools {
+		let pinned = writer.definition(&entry.id, "1.2.0").await.unwrap();
+		assert!(pinned.schema["properties"]["saved_topology"].is_object());
+		assert!(pinned.schema["properties"].get("playbook").is_none());
+		let latest = writer.definition(&entry.id, "1.3.0").await.unwrap();
+		assert!(latest.schema["properties"]["playbook"].is_object());
+		assert!(latest.schema["properties"].get("saved_topology").is_none());
 	}
 }
 

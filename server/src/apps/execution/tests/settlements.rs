@@ -1570,6 +1570,8 @@ async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
 		judgment: Judgment {
 			verdict: Verdict::Met,
 			reason: "Reviewed".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: Some(aidash_domain::registry::EntityRef {
 			id: "judge".into(),
@@ -1642,6 +1644,8 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 		judgment: Judgment {
 			verdict: Verdict::Impossible,
 			reason: "The original request cannot be met".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: None,
 		cost_nanocredits: None,

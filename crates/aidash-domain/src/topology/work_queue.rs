@@ -3,6 +3,7 @@
 //! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+pub mod follow_up;
 mod pilot;
 pub mod resolver;
 
@@ -810,6 +811,8 @@ pub struct QueueEvent {
 pub struct ManifestEntry {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub deliveries: Vec<delivery::DeliveryView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub follow_ups: Vec<follow_up::FollowUpSummary>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wave_name: Option<String>,
 	#[serde(default)]
@@ -888,6 +891,9 @@ pub struct WorkQueueSummary {
 	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub profile_holds: Vec<ProfileHoldRecord>,
+	/// True once mandatory evidence gates were retired for this Card (ADR 0274).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub evidence_gates_retired: bool,
 	pub items: Vec<ManifestEntry>,
 }
 
@@ -1187,7 +1193,12 @@ impl WorkQueueState {
 		for event in events {
 			gate.apply(event)?;
 		}
-		if events.contains(&PilotGateEvent::RetryGranted) {
+		if events.iter().any(|event| {
+			matches!(
+				event,
+				PilotGateEvent::RetryGranted | PilotGateEvent::RetryDecided { .. }
+			)
+		}) {
 			self.reopen_unsettled();
 		}
 		self.pilot_gate = Some(gate);
@@ -2387,6 +2398,7 @@ impl WorkQueueState {
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
 			profile_holds: self.profile_holds.clone(),
+			evidence_gates_retired: false,
 			items,
 		}
 	}
@@ -2414,6 +2426,7 @@ impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
 			deliveries: Vec::new(),
+			follow_ups: Vec::new(),
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
 			wait_reason: if self.judgment_hold && !self.status.is_terminal() {
@@ -3676,6 +3689,8 @@ mod tests {
 			t(2),
 		);
 		let places = crate::settlement::ReadPlaces {
+			expected: Default::default(),
+			observed: Default::default(),
 			files: Sha256Digest::parse(&"4".repeat(64)).unwrap(),
 			space_base: Some(crate::settlement::SpaceBaseRead {
 				version: Sha256Digest::parse(&"5".repeat(64)).unwrap(),
@@ -3713,7 +3728,7 @@ mod tests {
 			Some("item-0002")
 		);
 
-		let mut delivery = delivery::Delivery::new("collector".into(), None);
+		let mut delivery = delivery::Delivery::legacy("collector".into(), None);
 		assert!(
 			delivery
 				.bind_consumer_receipt("bulk-ocr", "item-0001", (*receipt).clone())

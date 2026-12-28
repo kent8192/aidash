@@ -3402,6 +3402,7 @@ async fn insert_notification_once(
 
 /// Sends a notification strictly to the acting person (`notify`, no recipient param; #1866 d13).
 /// A repeat with the same key sends nothing, whatever it says now.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 pub async fn send_notification(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

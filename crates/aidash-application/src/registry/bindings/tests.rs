@@ -552,6 +552,36 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 	assert!(local.validate().is_err());
 }
 #[tokio::test]
+async fn installed_exact_revisions_and_current_provider_availability_are_required() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let get = catalog.core("outbound_get");
+	catalog.entries.get_mut(&get).unwrap().installation =
+		Some(aidash_domain::registry::Projection {
+			contract: 1,
+			tenant: "tenant".into(),
+			installation: "install".into(),
+			revision: 2,
+		});
+	config.bindings.push(Binding::tool(get));
+	catalog.reject_installations = true;
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	catalog.reject_installations = false;
+	assert!(
+		resolve(
+			&mut catalog,
+			&Providers {
+				unavailable: Some("outbound_get".into())
+			},
+			reference("agent"),
+			&agent_entry(&config),
+			false
+		)
+		.await
+		.is_err()
+	);
+}
+#[tokio::test]
 async fn bundle_selections_reject_undeclared_ids_with_complete_defaults() {
 	for nested in [false, true] {
 		let mut catalog = Catalog::new();
@@ -682,6 +712,27 @@ async fn complete_snapshot_retains_delegation_dependencies_and_rejects_wrong_kin
 }
 
 #[tokio::test]
+async fn context_recovery_uses_the_agents_pinned_model() {
+	let mut catalog = Catalog::new();
+	let config = agent_config();
+	let graph = snapshot(&mut catalog, &config, false).await.unwrap();
+	graph.validate().unwrap();
+	assert!(
+		graph
+			.definitions
+			.iter()
+			.any(|item| item.identity.id == config.model.as_ref().unwrap().id
+				&& item.definition.kind == "model")
+	);
+	assert!(
+		!graph
+			.definitions
+			.iter()
+			.any(|item| item.identity.id == "summarizer")
+	);
+}
+
+#[tokio::test]
 async fn root_installation_and_unselected_recursive_bundle_members_are_checked() {
 	let mut catalog = Catalog::new();
 	let config = agent_config();
@@ -712,6 +763,135 @@ async fn root_installation_and_unselected_recursive_bundle_members_are_checked()
 		exposure: None,
 	});
 	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+}
+
+#[tokio::test]
+async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
+	let mut catalog = Catalog::new();
+	catalog.insert(entry(
+		"memory",
+		"memory",
+		json!({"schema_version":1,"source":{"adapter":"conversation_memory"}}),
+	));
+	let mut config = agent_config();
+	let initial = snapshot(&mut catalog, &config, false).await.unwrap();
+	assert!(
+		initial
+			.bindings
+			.iter()
+			.any(|b| b.identity.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID)
+	);
+	assert!(
+		initial
+			.bindings
+			.iter()
+			.all(|b| b.identity != reference("memory"))
+	);
+	let automatic = aidash_domain::registry::AgentConfig::automatic_context(&initial).unwrap();
+	assert_eq!(
+		automatic.memory.as_ref().unwrap().id,
+		aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+	);
+	assert!(!automatic.semantic_memory && !automatic.conversation_memory);
+	config.bindings.push(Binding {
+		kind: BindingKind::Memory,
+		target: reference("memory"),
+		alias: None,
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	assert!(
+		snapshot(&mut catalog, &config, false)
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("built in")
+	);
+	config.bindings.clear();
+	catalog.insert(entry(
+		"skills-root",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
+	));
+	config.bindings.push(Binding {
+		kind: BindingKind::Source,
+		target: reference("skills-root"),
+		alias: None,
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	for remote in [false, true] {
+		let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
+		assert_eq!(
+			sources.operation(SKILL_ASSET_READ).unwrap().origin,
+			BindingOrigin::SkillSupport,
+		);
+	}
+	config.remove_default.push(SKILL_ASSET_READ.into());
+	for remote in [false, true] {
+		assert!(snapshot(&mut catalog, &config, remote).await.is_err());
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
+	#[values(false, true)] remote: bool,
+) {
+	let mut catalog = Catalog::new();
+	catalog.insert(entry(
+		"skills-root",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"skill_roots","roots":[".agents/skills"]}}),
+	));
+	let mut config = agent_config();
+	config.exposure = Some(aidash_domain::exposure::ExposurePin::Active(
+		aidash_domain::exposure::ExposurePolicy::Deferred,
+	));
+	config.bindings.push(Binding {
+		kind: BindingKind::Source,
+		target: reference("skills-root"),
+		alias: None,
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
+	sources.validate().unwrap();
+	let origin = |operation: &str| {
+		sources
+			.bindings
+			.iter()
+			.find(|b| b.identity == QualifiedRef::builtin(NODE, operation))
+			.map(|b| (b.origin, b.alias.clone()))
+	};
+	for operation in EXPOSURE_TOOLS {
+		assert_eq!(
+			origin(operation),
+			Some((BindingOrigin::Required, Some(operation.to_string())))
+		);
+	}
+	assert_eq!(
+		origin(SKILL_ASSET_READ),
+		Some((BindingOrigin::SkillSupport, Some(SKILL_ASSET_READ.into())))
+	);
+	for operation in SKILL_TOOLS {
+		assert_eq!(origin(operation), None);
+	}
+	let mut renamed = config.clone();
+	renamed.bindings.push(Binding {
+		kind: BindingKind::Tool,
+		target: QualifiedRef::builtin(NODE, SKILL_ASSET_READ),
+		alias: Some("read_asset".into()),
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	assert!(snapshot(&mut catalog, &renamed, remote).await.is_err());
+	config.remove_default.push(SKILL_ASSET_READ.into());
+	assert!(snapshot(&mut catalog, &config, remote).await.is_err());
 }
 
 #[rstest::rstest]
@@ -783,6 +963,43 @@ async fn skill_sources_require_canonical_support_aliases_at_admission_and_recove
 	};
 	let error = result.expect_err("renamed Skill support must be rejected");
 	assert!(error.contains("canonical"), "{boundary}: {error}");
+}
+
+#[tokio::test]
+async fn full_host_bundles_share_explicit_and_generated_poll_cancel_members() {
+	let mut catalog = Catalog::new();
+	let operations = [
+		"shell",
+		"shell_poll",
+		"shell_cancel",
+		"code_interpreter",
+		"python_poll",
+		"python_cancel",
+	];
+	let members = operations
+		.into_iter()
+		.map(|operation| catalog.core(operation))
+		.collect();
+	let bundle = catalog.bundle("host", members);
+	let mut config = agent_config();
+	config.bindings.push(Binding {
+		kind: BindingKind::Bundle,
+		target: bundle,
+		alias: None,
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
+	for operation in operations {
+		let bindings = saved
+			.bindings
+			.iter()
+			.filter(|binding| binding.identity == QualifiedRef::builtin(NODE, operation))
+			.collect::<Vec<_>>();
+		assert_eq!(bindings.len(), 1);
+		assert_eq!(bindings[0].origin, BindingOrigin::Explicit);
+	}
 }
 
 #[tokio::test]
@@ -1364,6 +1581,56 @@ async fn recovered_snapshots_must_match_the_agent_binding_closure_before_run_adm
 }
 
 #[tokio::test]
+async fn bundle_selection_rejects_same_id_on_different_nodes_or_versions() {
+	for (node, version) in [(NODE, "2.0.0"), ("aidash://node-b", "1.0.0")] {
+		let mut catalog = Catalog::new();
+		let member = catalog.core("outbound_get");
+		let mut other = member.clone();
+		other.registry_deployment = node.into();
+		other.version = version.into();
+		let bundle = catalog.bundle("ambiguous", vec![member.clone(), other]);
+		let mut config = agent_config();
+		config.bindings.push(Binding {
+			kind: BindingKind::Bundle,
+			target: bundle,
+			alias: None,
+			narrow: Default::default(),
+			members: vec![member.id],
+			exposure: None,
+		});
+		assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	}
+}
+
+#[tokio::test]
+async fn remote_registry_skill_asset_reader_does_not_require_a_native_working_area() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	catalog.insert(entry(
+		"thread-retrieval",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	));
+	config.bindings.push(Binding {
+		kind: BindingKind::Source,
+		target: reference("thread-retrieval"),
+		alias: None,
+		narrow: Default::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let admitted = snapshot(&mut catalog, &config, true).await.unwrap();
+	assert!(admitted.operation("skill_asset_read").is_ok());
+	let settings = aidash_domain::registry::AgentConfig::from_snapshot(&admitted).unwrap();
+	assert!(settings.thread_context);
+	// File tools are candidates for a remote Run now; the receiver gives it a
+	// Working Area of its own (ADR 0139), so they need area authority there.
+	assert!(settings.needs_context_authority());
+	assert!(settings.core_capabilities.files);
+	assert!(!settings.core_capabilities.skills);
+}
+
+#[tokio::test]
 async fn standalone_host_operations_derive_only_their_resource_authority() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
@@ -1382,6 +1649,54 @@ async fn standalone_host_operations_derive_only_their_resource_authority() {
 	assert!(!settings.core_capabilities.python);
 	assert!(admitted.operation("shell").is_err());
 	assert!(admitted.operation("task_delegate").is_err());
+}
+
+#[tokio::test]
+async fn aggregate_reference_mounts_require_files_and_unique_identities() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	let reference_id = uuid::Uuid::new_v4();
+	for name in ["first", "second"] {
+		catalog.insert(entry(name, "source", json!({"schema_version":1,"source":{"adapter":"reference_attachments","references":[{"reference_id":reference_id,"digest":"a".repeat(64),"path":"shared.md"}]}})));
+		config.bindings.push(Binding {
+			kind: BindingKind::Source,
+			target: reference(name),
+			alias: None,
+			narrow: Default::default(),
+			members: vec![],
+			exposure: None,
+		});
+	}
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	config.bindings.pop();
+	assert!(snapshot(&mut catalog, &config, false).await.is_ok());
+	config
+		.remove_default
+		.extend(["file_search".into(), "file_read".into()]);
+	assert!(snapshot(&mut catalog, &config, false).await.is_err());
+	config.bindings.clear();
+	assert!(snapshot(&mut catalog, &config, false).await.is_ok());
+}
+
+#[test]
+fn builtin_memory_respects_removed_read_operations() {
+	let mut root = crate::test_support::agent("memory-read-disabled");
+	root.config["remove_default"] = json!(["memory_list", "memory_grep", "memory_read"]);
+	let admitted = crate::test_support::resolve(
+		NODE,
+		&root,
+		true,
+		crate::test_support::builtin_entries(NODE),
+	);
+	let settings = aidash_domain::registry::AgentConfig::from_snapshot(&admitted).unwrap();
+	assert_eq!(
+		settings.memory.as_ref().unwrap().id,
+		aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+	);
+	assert!(!aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(&settings));
+	assert!(admitted.operation("memory_list").is_err());
+	assert!(admitted.operation("memory_grep").is_err());
+	assert!(admitted.operation("memory_read").is_err());
 }
 
 // Tool Batch concurrency is pinned with the Run: a Run admitted before its

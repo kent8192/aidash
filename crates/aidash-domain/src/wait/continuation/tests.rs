@@ -178,3 +178,20 @@ fn conductor_handoff_receipts_install_their_wake_tasks() {
 		.is_err()
 	);
 }
+
+#[test]
+fn a_replayed_delivery_follow_up_waits_only_for_the_remaining_time() {
+	let contract = WaitReceipt::for_call(false, "queue_delivery_ask");
+	for remaining in [Some(BoundedWaitSeconds::try_new(37).unwrap()), None] {
+		let mut receipt =
+			json!({"status":"admitted", "delivery_ref":Uuid::new_v4(), "request_id":"r1"});
+		ToolOutcome::TeamAction(TeamActionOutcome::DeliveryFollowUp { remaining })
+			.write_receipt(&mut receipt);
+		let decoded = ToolContinuation::decode_wait_receipt(contract, &receipt).unwrap();
+		assert_eq!(decoded.wake_after(), remaining);
+		let mut recovery = RecoveryState::default();
+		decoded.install(&mut recovery);
+		assert_eq!(recovery.team_wait, remaining.is_some());
+		assert_eq!(receipt["request_id"], "r1");
+	}
+}

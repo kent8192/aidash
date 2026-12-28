@@ -2170,6 +2170,13 @@ class DeadlineTest(unittest.TestCase):
         self.assertIsNone(observed["infrastructure_error"])
         self.assertEqual(observed["phase"], "CANCELLED")
 
+    def test_database_passwords_never_reach_error_messages(self):
+        text = ("Command '['docker', 'exec', '-e', 'PGPASSWORD=s3cr3t-value', 'pg']' failed; "
+                "postgres://aidash:s3cr3t-value@127.0.0.1:5432/db; connection string: host=x password=s3cr3t-value")
+        redacted = evaluation.redact_secrets(text, "s3cr3t-value")
+        self.assertNotIn("s3cr3t-value", redacted)
+        self.assertIn("PGPASSWORD=[redacted]", redacted)
+
 
 
 class RedactionTest(unittest.TestCase):
@@ -2183,6 +2190,23 @@ class RedactionTest(unittest.TestCase):
                 read("00000000-0000-0000-0000-000000000000")
         self.assertNotIn("pw-12345", str(raised.exception))
         self.assertIn("exit 2", str(raised.exception))
+
+    def test_a_stalled_database_read_times_out_without_the_password(self):
+        calls = []
+
+        def stalled(command, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        with mock.patch.object(cli.subprocess, "run", side_effect=stalled):
+            read = cli.usage_reader_for("pg", "db", "select 1")
+            with self.assertRaisesRegex(RuntimeError, "timed out") as raised:
+                read("00000000-0000-0000-0000-000000000000")
+        self.assertEqual(calls, [cli.USAGE_READ_TIMEOUT])
+        self.assertNotIn("pw-12345", str(raised.exception))
+        with mock.patch.object(cli.subprocess, "run", side_effect=stalled), \
+                self.assertRaises(subprocess.TimeoutExpired) as raised:
+            cli.checked(["docker", "exec", "-e", "PGPASSWORD=pw-12345"], timeout=1)
+        self.assertNotIn("pw-12345", str(raised.exception))
 
 
 if __name__ == "__main__":

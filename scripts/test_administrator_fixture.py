@@ -8,6 +8,14 @@ from administrator_fixture import fixture_migration, verify_fixture
 
 class FixtureMigration(unittest.TestCase):
 
+    @patch("administrator_fixture.subprocess.run")
+    def test_incomplete_manage_rejected_even_with_migration_directory_support(self, run):
+        root = Path(__file__).resolve().parents[1]
+        run.side_effect = lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 0, "--identity --migrations-dir")
+        with self.assertRaisesRegex(RuntimeError, "--plan"):
+            fixture_migration("manage", root)
+
     @patch("migration_inventory.migration_identities", return_value={("app", "001")})
     @patch("administrator_fixture.subprocess.run")
     def test_repeated_setup_requires_the_same_protected_defaults(self, run, inventory):

@@ -91,6 +91,22 @@ fn command(action: Action, revision: i64, operation: u128) -> Command {
 
 #[rstest]
 #[tokio::test]
+async fn an_unknown_run_is_not_found_before_anything_is_recorded() {
+	let mut ledger = Fake::with(RunControl::Active, 0);
+	ledger.control = None;
+	let error = execute(
+		&mut ledger,
+		Actor::SharedBearer,
+		&command(Action::Pause, 0, 7),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)));
+	assert!(ledger.receipts.is_empty() && ledger.applied.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_identical_retry_replays_the_receipt_without_a_second_effect() {
 	let mut ledger = Fake::with(RunControl::Active, 0);
 	let first = execute(

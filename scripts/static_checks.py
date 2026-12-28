@@ -6090,8 +6090,8 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
     # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
     "server/src/apps/collections/aidash_data_tests.rs v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing UPDATEtasks": 1,
-    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
-    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
+    "server/src/database/contention/tests.rs - FORUPDATE": 1,
+    "server/src/database/contention/tests.rs - FORSHARE": 1,
     "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
     "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
     # Deliberate mid-check Share -> Update upgrade simulation in test.
@@ -6101,8 +6101,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/execution/tests/settlements.rs a_resume_reads_every_live_fact_in_its_own_transaction UPDATEthreads": 1,
     "server/src/apps/execution/tests/settlements.rs the_executing_node_checks_a_resume_again_before_it_restarts UPDATEtask_executions": 1,
     # A stand-in table of a migration test, which has only the migrated column.
-    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored INSERTINTOpublic.task_executions": 1,
-    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored DELETEFROMpublic.task_executions": 1,
     # Fixture statements that change one row and commit alone, or wait for nothing else in their transaction.
     "server/src/apps/execution/tests/settle_writer.rs a_deleted_cards_broken_stop_effect_is_given_up UPDATEthreads": 1,
     "server/src/apps/execution/tests/settle_writer.rs a_delegated_allowance_wait_shares_the_outage_of_its_account UPDATEtask_executions": 1,
@@ -6110,8 +6108,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs defer_inputs UPDATEtask_executions": 2,
     "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs show_assigned_pages UPDATEtask_executions": 1,
     "server/src/apps/execution/repositories/task_pods/materialize/tests.rs a_checkpoint_wait_progresses_only_while_its_tree_is_pending UPDATEtask_executions": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEthreads": 1,
-    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEtasks": 1,
     "server/src/apps/execution/repositories/task_pods/tests/machines.rs leased INSERTINTOtask_executions": 1,
     "server/src/apps/execution/repositories/task_pods/tests/machines.rs take_over UPDATEtask_executions": 1,
     "server/src/apps/execution/repositories/task_pods/tests/machines.rs a_run_without_authority_is_neither_placed_nor_mounted UPDATEtask_executions": 2,
@@ -6127,7 +6123,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOthreads": 2,
     "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOtasks": 2,
     # Locks on the file of the recovery ledger, not on a row.
-    "server/src/apps/knowledge/repositories/memory_documents/phase2/tests.rs readers_of_the_withdrawal_ledger_do_not_exclude_each_other .lock_shared(": 1,
     "server/src/apps/knowledge/repositories/recovery.rs read_lock .lock_shared(": 1,
     # Observers of a disposal test: one lock in a transaction of their own, to see whether the abandoned one is gone.
     "server/src/apps/execution/capabilities/services/reclamation.rs drop .lock_exclusive(": 1,
@@ -6155,7 +6150,6 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/apps/identity/tests/execution_authorization.rs pause_at_child_approval public.aidash_lock_catalog_approval": 3,
     # String assertions / pg_stat_activity LIKE patterns in tests.
     "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation aidash_lock_catalog_approval": 1,
-    "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/execution_authorization.rs a_call_after_the_end_is_refused FORSHARE": 1,
     "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_credential": 1,
@@ -8140,7 +8134,7 @@ def check_graphql_serial_resolvers(root):
     """App API GraphQL resolvers must not open concurrent DB transactions on one task (#1853).
 
     QueryRoot must use `#[Object(serial)]` so multi-alias queries execute sequentially,
-    and every async method inside a `#[ComplexObject]` impl must acquire `db_serial.lock()`
+    and every async method inside a `#[ComplexObject]` impl must hold the request mutex directly or through GraphqlContext.turn
     so list-element fan-out cannot overlap database transactions on the same Tokio task.
     """
     rel_path = "server/src/apps/collections/graphql.rs"
@@ -8157,7 +8151,11 @@ def check_graphql_serial_resolvers(root):
     has_serial_turn = False
     for ctx_match in re.finditer(r"\bimpl\s+GraphqlContext\s*\{", lexed):
         ctx_body = _brace_block(lexed, ctx_match.end() - 1)
-        if ctx_body and re.search(r"\basync\s+fn\s+turn\b[^{]*\{[^}]*\bself\s*\.\s*turn\s*\.\s*lock\s*\(\s*\)", ctx_body):
+        if ctx_body and re.search(
+            r"\basync\s+fn\s+turn\b[^{]*\{\s*let\s+(?!_\b)\w+\s*=\s*"
+            r"self\s*\.\s*turn\s*\.\s*lock\s*\(\s*\)\s*\.\s*await\s*;",
+            ctx_body,
+        ):
             has_serial_turn = True
             break
     for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
@@ -8172,12 +8170,16 @@ def check_graphql_serial_resolvers(root):
             fn_body = _brace_block(body, brace)
             if fn_body is None:
                 continue
-            uses_serial_lock = bool(re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body))
-            uses_serial_turn = has_serial_turn and bool(re.search(r"\.\s*turn\s*\(", fn_body))
+            uses_serial_lock = re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)\s*\.\s*await", fn_body)
+            uses_serial_turn = has_serial_turn and re.match(
+                r"\s*ctx\s*\.\s*data\s*::\s*<\s*GraphqlContext\s*>\s*\(\s*\)\s*\?"
+                r"\s*\.\s*turn\s*\(\s*async\s*\|",
+                fn_body,
+            )
             if not (uses_serial_lock or uses_serial_turn):
                 errors.append(
-                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
-                    "`gql.db_serial.lock().await` before database I/O (#1853)"
+                    f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must serialize "
+                    "database I/O with the request lock or GraphqlContext.turn (#1853)"
                 )
     return errors
 

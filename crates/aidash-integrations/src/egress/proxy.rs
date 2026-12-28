@@ -2967,6 +2967,45 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn oversized_host_is_rejected_without_an_audit_row() {
+		let scopes = Arc::new(MemoryScopes::new("token".into(), test_settings()));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let task = tokio::spawn(super::super::serve_with_scopes(
+			listener,
+			scopes.clone(),
+			Default::default(),
+			receiver,
+		));
+		let host = [
+			"a".repeat(63),
+			"b".repeat(63),
+			"c".repeat(63),
+			"d".repeat(63),
+		]
+		.join(".");
+		for attempt in 0..3 {
+			let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+			client.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Authorization: Bearer token\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+			let mut response = String::new();
+			client.read_to_string(&mut response).await.unwrap();
+			assert!(response.contains("invalid_proxy_target"), "{attempt}");
+		}
+
+		stop.send(true).unwrap();
+		task.await.unwrap().unwrap();
+		assert!(scopes.records().is_empty());
+		let tallies = scopes.refusals();
+		assert_eq!(tallies.len(), 1);
+		assert_eq!(
+			(tallies[0].host.as_str(), tallies[0].count),
+			("", 3),
+			"an oversized host is not kept"
+		);
+	}
+
+	#[tokio::test]
 	async fn audit_insert_is_retried_before_a_connection_is_admitted() {
 		let mut settings = test_settings();
 		settings.allowed_hosts.hosts = vec!["127.0.0.1".into()];
@@ -3001,6 +3040,65 @@ mod tests {
 			memory.records()[0].error.as_deref(),
 			Some("egress_destination_forbidden")
 		);
+	}
+
+	#[tokio::test]
+	async fn invalid_ports_are_tallied_before_shutdown_finishes() {
+		let scopes = Arc::new(MemoryScopes::new("token".into(), test_settings()));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let task = tokio::spawn(super::super::serve_with_scopes(
+			listener,
+			scopes.clone(),
+			Default::default(),
+			receiver,
+		));
+		for port in [22, 0] {
+			let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+			client.write_all(format!("CONNECT registry.npmjs.org:{port} HTTP/1.1\r\nHost: registry.npmjs.org:{port}\r\nProxy-Authorization: Bearer token\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+			let mut response = String::new();
+			client.read_to_string(&mut response).await.unwrap();
+			assert!(response.contains("invalid_proxy_target"));
+		}
+
+		stop.send(true).unwrap();
+		task.await.unwrap().unwrap();
+		assert!(scopes.records().is_empty(), "no row before a permit");
+		let tallies = scopes.refusals();
+		assert_eq!(tallies.len(), 1);
+		assert_eq!(
+			(
+				tallies[0].host.as_str(),
+				tallies[0].reason.as_str(),
+				tallies[0].count
+			),
+			("registry.npmjs.org", "invalid_proxy_target", 2)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_refused_proxied_upload_reaches_a_client_that_sends_everything_first() {
+		let scopes = Arc::new(MemoryScopes::new("token".into(), test_settings()));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		let server = tokio::spawn(super::super::serve_with_scopes(
+			listener,
+			scopes,
+			Default::default(),
+			receiver,
+		));
+		let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+		let length = 64 * 64 * 1024;
+		client.write_all(format!("POST http://denied.example/upload HTTP/1.1\r\nHost: denied.example\r\nProxy-Authorization: Bearer token\r\nContent-Length: {length}\r\n\r\n").as_bytes()).await.unwrap();
+		client.write_all(&vec![1; length]).await.unwrap();
+		let mut response = String::new();
+		client.read_to_string(&mut response).await.unwrap();
+		assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+		assert!(response.contains("egress_host_forbidden"), "{response}");
+		stop.send(true).unwrap();
+		server.await.unwrap().unwrap();
 	}
 
 	#[rstest::rstest]
@@ -3220,6 +3318,11 @@ mod tests {
 	async fn interrupted_close_delimited_http_response_does_not_end_cleanly() {
 		exercise_close_delimited_response(true).await;
 	}
+
+	#[tokio::test]
+	async fn complete_close_delimited_http_response_ends_cleanly() {
+		exercise_close_delimited_response(false).await;
+	}
 	async fn exercise_close_delimited_response(interrupt: bool) {
 		use hyper::service::service_fn;
 		use std::convert::Infallible;
@@ -3334,6 +3437,11 @@ mod tests {
 	#[tokio::test]
 	async fn shutdown_drains_upgraded_tunnel_and_persists_usage_and_record() {
 		exercise_tunnel_termination(false).await;
+	}
+
+	#[tokio::test]
+	async fn aborted_tunnel_records_live_counters_and_interruption() {
+		exercise_tunnel_termination(true).await;
 	}
 	async fn exercise_tunnel_termination(abort: bool) {
 		use hyper::service::service_fn;
@@ -3563,6 +3671,27 @@ mod tests {
 		assert_eq!(records[0].sent_bytes, 5);
 		assert_eq!(records[0].received_bytes, 5);
 		assert_eq!(records[0].outcome, "completed");
+	}
+
+	#[tokio::test]
+	async fn a_failed_name_lookup_leaves_its_cause_without_the_host() {
+		let observed = super::super::tests::Observed::start();
+		let mut settings = test_settings();
+		settings.allowed_hosts.hosts = vec![HOST.into()];
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), settings));
+		let response = proxy_response(
+			scopes.clone(),
+			format!(
+				"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert!(response.contains("egress_dns_failed"), "{response}");
+		assert_eq!(scopes.records()[0].outcome, "dns_error");
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "WARN", "dns").len(), 1, "{logs}");
+		assert_private(&logs);
+		assert_eq!(observed.count(&failures("dns")), 1);
 	}
 
 	/// A store that fails the chosen calls, repeating what it was given in the
@@ -3933,6 +4062,53 @@ mod tests {
 		assert_eq!(observed.count(&failures("dns")), 3);
 		assert_eq!(scopes.records().len(), 3);
 		assert!(scopes.records().iter().all(|r| r.outcome == "dns_error"));
+	}
+
+	#[tokio::test]
+	async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_credential() {
+		let observed = super::super::tests::Observed::start();
+		let mut scopes = FaultyScopes::new(&test_settings());
+		scopes.resolve_fails = true;
+		let response = proxy_response(
+			Arc::new(scopes),
+			format!(
+				"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer {CREDENTIAL}\r\nConnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert!(response.contains("egress_unavailable"), "{response}");
+		let logs = observed.logs();
+		assert_eq!(lines_at(&logs, "ERROR", "admission").len(), 1, "{logs}");
+		assert!(logs.contains("pool timed out"), "{logs}");
+		assert_private(&logs);
+		assert_eq!(
+			observed.count(r#"aidash_egress_refused_total{reason="egress_unavailable"}"#),
+			1
+		);
+	}
+
+	#[tokio::test]
+	async fn refusals_before_a_record_exists_are_counted_by_reason() {
+		let observed = super::super::tests::Observed::start();
+		let scopes = Arc::new(MemoryScopes::new(CREDENTIAL.into(), test_settings()));
+		proxy_response(
+			scopes.clone(),
+			format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nConnection: close\r\n\r\n"),
+		)
+		.await;
+		proxy_response(
+			scopes.clone(),
+			format!(
+				"CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\nProxy-Authorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert_eq!(
+			observed.count(r#"aidash_egress_refused_total{reason="proxy_auth_required"}"#),
+			2
+		);
+		assert!(!observed.logs().contains("ERROR"), "{}", observed.logs());
+		assert!(scopes.records().is_empty());
 	}
 
 	#[tokio::test]

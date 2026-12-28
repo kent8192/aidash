@@ -244,6 +244,20 @@ class AcceptanceTests(unittest.TestCase):
         row["records"][2] = dict(second, cache_diagnostic=dict(previous=prior, cause="new_input"))
         self.assertEqual(report()["targets"]["previous_input"], "insufficient")
 
+    def test_initial_requests_have_no_prior_output_but_a_gap_remains_unknown(self):
+        arm = self.rows[0]["job"]["arm"]
+        def prior_output():
+            return self.score()["arms"][arm]["uncertainty_output_tokens"]
+
+        self.assertEqual(prior_output(), 0)
+        diagnostic = self.rows[0]["records"][0]["cache_diagnostic"]
+        diagnostic["cause"] = "new_input"
+        self.assertIsNone(prior_output())
+        diagnostic["uncertain_output_tokens"] = 33
+        self.assertEqual(prior_output(), 33)
+        self.rows[0]["records"][0]["cache_diagnostic"] = None
+        self.assertIsNone(prior_output())
+
     def test_memory_shared_by_descendants_counts_once_without_a_synthetic_run(self):
         row = self.rows[0]
         row["runs"]["child"] = "assistant"
@@ -330,6 +344,15 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual((group["provider_ms"], group["median_ms"], group["p95_ms"]), (670, 100, None))
         self.assertEqual(report["deepseek"]["by_workload"]["short_coding"]["charges"]["actual"], 40)
         self.assertEqual(sum(r["charges"]["actual"] for r in report.values()), 40 * 8 * 2 + 24)
+
+    def test_first_observation_is_not_assumed_cold(self):
+        row = self.rows[0]
+        row["records"][0]["observation"] = "cross_run"
+        with self.assertRaises(ValueError):
+            self.score()
+        row["records"][0]["cross_run_tokens"] = 7
+        report = self.score()
+        self.assertEqual(report["arms"][row["job"]["arm"]]["observed_cross_run_tokens"], 7)
 
     def test_ocr_scoring_requires_actual_retrieval_and_ordered_pages(self):
         reference = [{"page": "a", "text": "東京の空"}, {"page": "b", "text": "abc"}]

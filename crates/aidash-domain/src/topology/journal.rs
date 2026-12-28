@@ -265,6 +265,27 @@ pub enum Stop {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+	/// Its immutable event sequence is the effective sequence (ADR 0274).
+	EvidenceGatesRetired,
+	DeliveryFollowUp(follow_up::Event),
+	AcceptanceWaitStarted {
+		queue: String,
+		item: String,
+		deadline: DateTime<Utc>,
+		budget: u32,
+	},
+	AcceptanceWaitSpent {
+		queue: String,
+		item: String,
+	},
+	/// The writer identifies work independently of the newly chosen item ID.
+	Reenqueued {
+		queue: String,
+		waiter: Option<String>,
+		wave: Option<String>,
+		items: Vec<QueueItemSpec>,
+		predecessors: BTreeMap<String, String>,
+	},
 	/// A host transaction can advance several items together (fan-out, cancellation,
 	/// or transfer between queues). All affected rows share one sequence.
 	ItemsAdvanced(Box<ItemProgress>),
@@ -372,6 +393,7 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		held: bool,
+		/// Legacy holds and releases have no cause. New holds name the safety condition.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		cause: Option<crate::goal::machine::HoldCause>,
 	},
@@ -1170,6 +1192,10 @@ impl DeferredStops {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub evidence_cutover: Option<u64>,
+	#[serde(default, skip_serializing_if = "follow_up::Ledger::is_empty")]
+	pub follow_ups: follow_up::Ledger,
 	#[serde(default, skip_serializing_if = "DeferredStops::is_empty")]
 	pub deferred_stops: DeferredStops,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1267,6 +1293,7 @@ pub struct Command {
 	pub change: Change,
 }
 
+#[derive(Debug)]
 pub enum Decision {
 	Accepted {
 		state: Box<State>,
@@ -1355,7 +1382,23 @@ pub fn decide_with(
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
 	let admitted = conductor_requests::admit(&mut event.change, policy).and_then(|()| {
-		if !policy.image_hold_recovery {
+		let admitted_items = match &event.change {
+			Change::Enqueued { items, .. } | Change::Reenqueued { items, .. } => items.as_slice(),
+			Change::QueuePassEnqueued { item, .. } | Change::QueuePassAdmitted { item, .. } => {
+				std::slice::from_ref(item)
+			}
+			_ => &[],
+		};
+		if let Some(i) = admitted_items
+			.iter()
+			.position(|item| !item.evidence_requirements.is_empty())
+		{
+			return Err(Refusal::Invalid(format!(
+				"evidence_requirements_retired at /items/{i}/evidence_requirements. {}",
+				super::evidence::RETIRED
+			)));
+		}
+		if !policy.image_hold_recovery || state.evidence_cutover.is_some() {
 			let is_image_hold_write = match &event.change {
 				Change::ItemsAdvanced(progress) => {
 					progress.queues.iter().any(|(q_name, q_prog)| {
@@ -1384,7 +1427,7 @@ pub fn decide_with(
 					item,
 					task,
 					held: true,
-					..
+					cause: None,
 				} => state.is_image_hold_entry(queue, item, *task),
 				Change::ItemMigrated { queue, item, .. } => {
 					state.is_image_hold_recovery(queue, item)
@@ -1856,6 +1899,98 @@ impl State {
 		use Change::*;
 		self.lifecycle_records |= change.requires_lifecycle_writer();
 		match change {
+			EvidenceGatesRetired => {
+				if self.evidence_cutover.is_some() {
+					return Err(Refusal::StaleHolder);
+				}
+				self.evidence_cutover =
+					Some(self.sequence.checked_add(1).ok_or(Refusal::StaleHolder)?);
+				for queue in self.queues.values_mut() {
+					for (id, exec) in &mut queue.executions {
+						exec.retire_evidence_gates();
+						if let Some(row) = queue.state.items.get_mut(id)
+							&& !row.status.is_terminal()
+							&& row.judgment_hold && exec.held_image_reader.take().is_some()
+						{
+							row.judgment_hold = false;
+							row.status = QueueItemStatus::Running;
+							exec.phase = execution::ItemPhase::ReadyToJudge;
+						}
+					}
+					queue.sync_slots();
+				}
+			}
+			DeliveryFollowUp(event) => {
+				if self.evidence_cutover.is_none() {
+					return Err(Refusal::StaleHolder);
+				}
+				if let follow_up::Event::Admitted(r) = event {
+					let exec = self
+						.queues
+						.get(&r.queue)
+						.and_then(|q| q.executions.get(&r.item))
+						.ok_or(Refusal::UnknownItem)?;
+					let delivery = exec
+						.deliveries
+						.get(&r.question.delivery_ref)
+						.ok_or(Refusal::Unlinked)?;
+					if self.stopped.is_some()
+						|| self.parent_cancelled
+						|| exec.phase != execution::ItemPhase::Completed
+						|| !delivery.delivered()
+						|| delivery.lost_message.is_some()
+						|| matches!(delivery.destination, delivery::Destination::Node { .. })
+						|| matches!(delivery.destination, delivery::Destination::Member {task,..} if task!=r.question.origin.task_id)
+						|| delivery.recipient != r.question.origin.participant
+						|| delivery.producer.as_ref() != Some(&r.producer)
+						|| self.used_tasks.contains(&r.task_id)
+					{
+						return Err(Refusal::StaleHolder);
+					}
+				}
+				self.follow_ups
+					.apply(event, now)
+					.map_err(|_| Refusal::StaleHolder)?;
+				if let follow_up::Event::Admitted(r) = event {
+					self.used_tasks.insert(r.task_id);
+				}
+			}
+			AcceptanceWaitStarted {
+				queue,
+				item,
+				deadline,
+				budget,
+			} => {
+				let exec = self
+					.queues
+					.get_mut(queue)
+					.and_then(|q| q.executions.get_mut(item))
+					.ok_or(Refusal::UnknownItem)?;
+				if exec.phase != execution::ItemPhase::Completed
+					|| exec.acceptance_met(queue)
+					|| exec.acceptance_wait.is_some()
+					|| *deadline <= now
+					|| *budget == 0
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				exec.acceptance_wait = Some(execution::AcceptanceWait {
+					deadline: *deadline,
+					remaining: *budget,
+				});
+			}
+			AcceptanceWaitSpent { queue, item } => {
+				let wait = self
+					.queues
+					.get_mut(queue)
+					.and_then(|q| q.executions.get_mut(item))
+					.and_then(|e| e.acceptance_wait.as_mut())
+					.ok_or(Refusal::StaleHolder)?;
+				// Allow exhausting the remaining wait budget once the deadline
+				// has passed so Conductor referral completes cleanly instead of
+				// aborting reconciliation on every subsequent pass.
+				wait.remaining = wait.remaining.checked_sub(1).ok_or(Refusal::StaleHolder)?;
+			}
 			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => {
 				return Ok((vec![], vec![]));
 			}

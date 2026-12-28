@@ -59,6 +59,19 @@ fn cancellation_never_marks_a_dispatched_or_unknown_writer_as_safely_terminated(
 		);
 	}
 }
+
+#[rstest]
+fn oversized_shell_command_names_the_argv_limit(mut input: ShellRequest, limits: AdmissionLimits) {
+	input.command = "x".repeat(COMMAND_BYTES);
+	assert!(input.seconds(limits).is_ok());
+	input.command.push('x');
+	assert_eq!(
+		fault(input.seconds(limits).unwrap_err()),
+		PodFault::ShellCommandTooLong {
+			maximum_bytes: 65_536
+		}
+	);
+}
 #[fixture]
 fn input() -> ShellRequest {
 	ShellRequest {

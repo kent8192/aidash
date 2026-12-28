@@ -2682,7 +2682,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			authority.rejoin(outside).await?;
 		}
 		let mut evidence = collected?;
-		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+		if goal.is_some() && !attachments.is_empty() {
 			(evidence.attachments, evidence.attachment_digests) = self
 				.authority
 				.as_ref()

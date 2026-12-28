@@ -1020,6 +1020,14 @@ class MigrationTests(unittest.TestCase):
                     f"{path}: .state_only(true) migration must not contain Operation::RunSQL (ADR 0265)"
                 ])
 
+    def test_migration_sql_rejects_double_slash_comments(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/sql/forward/0001_a.sql", "-- valid comment\nSELECT 1;\n")
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+        tree.write("server/migrations/execution/sql/backward/0001_a.sql", "  // invalid comment\nSELECT 1;\n")
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("PostgreSQL rejects '//' comments in SQL" in error for error in errors), errors)
+
 
 def manifest(name, *dependencies, dev=(), renamed=None):
     lines = ["[package]", f'name = "{name}"', "", "[dependencies]"]
@@ -1182,6 +1190,12 @@ class ProvenanceTests(unittest.TestCase):
         self.assertIn("metadata", error)
         tree.write(static_checks.PROVENANCE, "source_run_metadata(access, id, thread).await")
         self.assertEqual(static_checks.check_provenance_projection(tree.root), [])
+
+    def test_other_external_names_pass(self):
+        tree = self.tree().write(
+            "src/lib.rs", "enum Kind { External(Service), ExternalService(String) }\nlet e = External(String::new());\n"
+        ).commit()
+        self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
 
 
 
@@ -2370,6 +2384,18 @@ class ServiceLoopTests(unittest.TestCase):
             "server/src/apps/identity/repositories/provider_credentials.rs:1",
         ])
 
+    def test_rejects_qualified_option_and_generic_suspend(self):
+        for option in ("std::option::Option", "::core::option::Option"):
+            tree = Tree()
+            tree.write(
+                "server/src/apps/identity/services/access.rs",
+                f"pub struct AccessTransaction {{ transaction: {option}<Transaction> }}\n"
+                "impl Access { fn suspend<'a>(&'a mut self) {} }\n",
+            )
+            joined = "\n".join(static_checks.check_no_access_suspend(tree.root))
+            self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+            self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
+
 
 
 class TxOwnerTests(unittest.TestCase):
@@ -2841,6 +2867,21 @@ class WaitResolverTests(unittest.TestCase):
         self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
+    def test_other_impls_and_named_cases_may_match_freely(self):
+        self.assertEqual(
+            self.errors(
+                """\
+                impl fmt::Display for Lost {
+                    fn fmt(&self) { match self { Self::Gone => a(), _ => b() } }
+                }
+                impl Explain for Lost {
+                    fn explain(&self) { match (self, flag) { (Self::Gone, true) => a(), (_, false) => b() } }
+                }
+                """
+            ),
+            [],
+        )
+
 
 
 class TerminalWriteTests(unittest.TestCase):
@@ -2997,6 +3038,9 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
+
+    def test_accepts_actual_guard_and_strip_delegate(self):
+        self.assertEqual(self.check(), [])
 
 
 class ScriptDescriptorTests(unittest.TestCase):
@@ -3519,6 +3563,36 @@ class GraphqlSerialResolversTests(unittest.TestCase):
             """,
         )
         self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
+
+    def test_request_turn_must_hold_the_mutex_across_the_resolver(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        gql = "server/src/apps/collections/graphql.rs"
+        source = """
+            #[Object(serial)]
+            impl QueryRoot {}
+            impl GraphqlContext {
+                async fn turn<T>(&self, work: impl AsyncFnOnce() -> T) -> T {
+                    let _turn = self.turn.lock().await;
+                    work().await
+                }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self, ctx: &Context<'_>) -> Result<()> {
+                    ctx.data::<GraphqlContext>()?.turn(async |outside| {
+                        load(outside).await
+                    }).await
+                }
+            }
+        """
+        tree.write(gql, source)
+        self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
+        for change in ("", "self.turn.lock().await;", "let _turn = self.turn.lock();"):
+            with self.subTest(change=change):
+                tree.write(gql, source.replace("let _turn = self.turn.lock().await;", change))
+                errors = static_checks.check_graphql_serial_resolvers(tree.root)
+                self.assertTrue(any("CollectionObject::rules" in e for e in errors))
 
 
 

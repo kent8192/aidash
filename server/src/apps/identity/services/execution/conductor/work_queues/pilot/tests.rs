@@ -406,7 +406,22 @@ impl PilotCard {
 				&item(n),
 				|| super::super::ItemExecution::new(item(n), BTreeSet::from(["worker".into()])),
 				|progress| {
-					let mut delivery = Delivery::new("collector".into(), None);
+					let deliverable_id = ids.first().copied().unwrap_or_else(DeliverableId::new);
+					let mut delivery = Delivery::new(
+						"collector".into(),
+						None,
+						aidash_domain::topology::work_queue::delivery::DeliveryProducer {
+							participant: "worker".into(),
+							task_id: worked,
+							run_id: Uuid::new_v4(),
+							attempt_id: AttemptId::for_queue_item(worked),
+							agent_binding: aidash_domain::registry::EntityRef::parse_short(
+								"worker@1.0.0",
+							)
+							.unwrap(),
+							deliverable_id,
+						},
+					);
 					delivery.destination = Destination::Member {
 						task: self.collector_task,
 						message: Uuid::new_v4(),
@@ -1256,7 +1271,7 @@ fn a_busy_space_ends_the_proof_and_starts_the_deadline(#[from(database)] databas
 		assert!(matches!(
 			card.step(Utc::now(), &reader).await,
 			PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::PublicationInProgress,
 				deadline_at: Some(_),
 				intervention: None,
 			}
@@ -1297,7 +1312,7 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 		assert!(matches!(
 			card.step(Utc::now(), &reader).await,
 			PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::ConsumerAbsent,
 				..
 			}
 		));
@@ -1408,6 +1423,79 @@ fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: Databas
 			Standing::Changed
 		);
 		tx.commit().await.unwrap();
+	});
+}
+
+/// An item may hand over a file that another Task made. The consumer reads that
+/// one too, although the item made a file of its own.
+#[rstest]
+fn a_file_of_another_task_belongs_to_the_result_that_hands_it_over(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-reused", 15).await;
+		let own = card.drive_file("out/b.txt", b"page b", b"page b").await;
+		let mut tx = card.env.begin().await;
+		let space_id = space_base(&card, &mut tx, &"a".repeat(64)).await;
+		let earlier = task(&card.env, &mut tx, card.thread, card.root_task, "Earlier").await;
+		work_queue_signals::mark_work_queue_item(&mut tx, &card.env.tenant, earlier)
+			.await
+			.unwrap();
+		let base = Output {
+			place: Place::SpaceBase {
+				space_id,
+				path: "out/a.txt".into(),
+				unchanged_in: None,
+			},
+			..output(space_id, 1, "out/a.txt", b"page a")
+		};
+		let theirs = lineage::outputs::record_in(
+			tx.as_mut(),
+			&card.env.tenant,
+			earlier,
+			None,
+			std::slice::from_ref(&base),
+		)
+		.await
+		.unwrap();
+		let seq = lineage::outputs::last_space_file_in(tx.as_mut(), &card.env.tenant, space_id)
+			.await
+			.unwrap()
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let unchanged = Output {
+			place: Place::Sandbox {
+				path: "out/a.txt".into(),
+				attached: None,
+				unchanged_in: Some(lineage::outputs::SpaceBaseAt { space_id, seq }),
+			},
+			..base
+		};
+		let ids = card.finish(1, &[unchanged, own]).await;
+		assert_eq!(ids[0], theirs[0]);
+		let host = Host::Subject(&card.env.alice);
+		let sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&card.reader(),
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
+		let handed: BTreeSet<_> = sample
+			.result
+			.unwrap()
+			.files
+			.iter()
+			.map(|file| file.deliverable)
+			.collect();
+		assert_eq!(handed, BTreeSet::from([ids[0], ids[1]]));
 	});
 }
 
@@ -1624,6 +1712,182 @@ async fn space_base(card: &PilotCard, tx: &mut native::Transaction, digest: &str
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await.unwrap();
 	space_id
+}
+
+/// The Base moves between the lookups of two files. Both still come from the
+/// version the pass began with, so its proof names the version it really read
+/// and the move voids it.
+#[rstest]
+fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-space-moves", 15).await;
+		let (before, after) = ("a".repeat(64), "b".repeat(64));
+		let mut tx = card.env.begin().await;
+		let space_id = space_base(&card, &mut tx, &before).await;
+		tx.commit().await.unwrap();
+		let files = ["out/a.txt", "out/b.txt"].map(|path| Output {
+			place: Place::SpaceBase {
+				space_id,
+				path: path.into(),
+				unchanged_in: None,
+			},
+			..output(space_id, 1, path, path.as_bytes())
+		});
+		card.finish(1, &files).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let files = &sample.result.as_ref().unwrap().files;
+		assert_eq!(files.len(), 2);
+
+		let tenant = card.env.tenant.as_str();
+		let mut access = Access::begin(&card.federation.store, &card.env.alice)
+			.await
+			.unwrap();
+		let space = reader::ThreadSpace::of(&mut access, tenant, card.thread, files)
+			.await
+			.unwrap();
+		for (n, file) in files.iter().enumerate() {
+			if n == 1 {
+				// The Fold of another Run commits between the two files.
+				let mut tx = card.env.begin().await;
+				space_base(&card, &mut tx, &after).await;
+				tx.commit().await.unwrap();
+			}
+			let DeliverableBinding::SpaceFile { path, .. } = &file.places[0] else {
+				panic!("both files lie in the Space Base");
+			};
+			assert_eq!(
+				reader::look_up(&mut access, tenant, space.as_ref(), file)
+					.await
+					.unwrap(),
+				(reader::Lookup::InSpace(path.clone()), Some(&file.places[0]))
+			);
+		}
+		access.finish(Ok(())).await.unwrap();
+		let read = space.unwrap().seen().unwrap().unwrap();
+		assert_eq!(read.version.as_str(), before.as_str());
+
+		let mut tx = card.env.begin().await;
+		let after = base_read(&card, &mut tx, space_id, &after).await;
+		for (base, standing) in [(read, Standing::Busy), (after, Standing::Unchanged)] {
+			let proof =
+				reader::read_places(files.iter().map(|file| file.places.first()), Some(&base))
+					.unwrap();
+			assert_eq!(
+				reader
+					.standing_in(&mut tx, &sample, run, Some(&proof))
+					.await
+					.unwrap(),
+				standing
+			);
+		}
+		tx.commit().await.unwrap();
+	});
+}
+
+/// A file with other content is tainted even when another one is gone, in
+/// whichever order the consumer meets them.
+#[rstest]
+fn a_missing_file_does_not_hide_a_changed_one(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-both", 15).await;
+		let changed = card.drive_file("out/a.txt", b"page b", b"page a").await;
+		let Place::Drive {
+			drive_id, version, ..
+		} = changed.place
+		else {
+			unreachable!()
+		};
+		let absent = output(drive_id, version, "out/absent.txt", b"page");
+		card.finish(1, &[changed, absent]).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let mut sample = crate::database::test_root(async |outside| {
+			advance(
+				outside,
+				&card.federation,
+				host,
+				&card.at(Utc::now()),
+				&reader,
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		for _ in 0..2 {
+			let PilotReadOutcome::Read {
+				observed,
+				mismatched,
+				..
+			} = crate::database::test_root(async |outside| reader.read(outside, &sample, run).await)
+				.await
+			else {
+				panic!("the changed file is a finding of its own");
+			};
+			let result = sample.result.as_mut().unwrap();
+			assert_ne!(observed, result.digest);
+			assert_eq!(mismatched.len(), 1);
+			result.files.reverse();
+		}
+	});
+}
+
+/// A Drive file stays readable, but nothing starts on a result that a confirmed
+/// taint reached.
+#[rstest]
+fn a_taint_of_the_sample_ends_the_proof_before_the_bulk_starts(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-tainted", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		let ids = card.finish(1, std::slice::from_ref(&file)).await;
+		assert!(matches!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		assert!(card.admitted(3).await);
+		let mut tx = card.env.begin().await;
+		lineage::record_digest_mismatch_taint_in(
+			tx.as_mut(),
+			&card.env.tenant,
+			card.root_task,
+			Uuid::new_v4(),
+			ids[0],
+			Sha256Digest::parse(file.digest.as_deref().unwrap()).unwrap(),
+			Sha256Digest::parse(&"c".repeat(64)).unwrap(),
+			&NonEmptyReason::parse("The file changed").unwrap(),
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		card.recheck(&card.reader()).await;
+		assert!(!card.admitted(3).await);
+		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
+	});
 }
 
 /// Two teams of a Card may each have a queue of this name. The Conductor's resume

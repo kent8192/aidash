@@ -195,6 +195,35 @@ async fn receipt_absence_alone_cannot_produce_safe_to_release() {
 	}
 }
 
+#[test]
+fn crash_without_outcome_inquiry_escalates_to_intervention() {
+	for state in [
+		AttemptState::DispatchAuthorized,
+		AttemptState::DispatchedOutcomeUnknown,
+		AttemptState::ResponseObtainedReceiptPending,
+	] {
+		assert_eq!(
+			evaluate_crash_recovery(state, OutcomeInquirySupport::Supported),
+			Escalation::ReconcileViaInquiry
+		);
+		assert_eq!(
+			evaluate_crash_recovery(state, OutcomeInquirySupport::Unsupported),
+			Escalation::Intervention(RetentionReason::OutcomeUnknownAfterCrash)
+		);
+	}
+	for state in [
+		AttemptState::ReservedNeverDispatched,
+		AttemptState::ReceiptCommitted,
+		AttemptState::HandoffCommitted,
+		AttemptState::AppliedOrObsolete,
+	] {
+		assert_eq!(
+			evaluate_crash_recovery(state, OutcomeInquirySupport::Unsupported),
+			Escalation::None
+		);
+	}
+}
+
 #[rstest]
 #[case::transaction(DatabaseErrorKind::Transaction)]
 #[case::timeout(DatabaseErrorKind::Timeout)]

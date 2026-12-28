@@ -298,6 +298,27 @@ async fn required_home_binding_pins_the_exact_index_document_and_provider_metada
 	assert_eq!(scope.reads, vec!["index", "entry", "lineage"]);
 }
 
+#[rstest]
+#[tokio::test]
+async fn builtin_memory_does_not_require_a_remote_semantic_index() {
+	let mut scope = BindingScope::new();
+	let mut inspection = remote_inspection();
+	inspection.binding_snapshot = crate::test_support::snapshot("aidash://receiver", "agent");
+	let requirements = use_case::requirements(&inspection).unwrap();
+	assert!(!requirements.native_required);
+	let result = use_case::binding(
+		&mut scope,
+		&task(),
+		"aidash://receiver",
+		&inspection,
+		&Request::Disabled {},
+	)
+	.await
+	.unwrap();
+	assert!(matches!(result, Binding::Disabled {}));
+	assert!(scope.reads.is_empty());
+}
+
 #[tokio::test]
 async fn receiver_only_executor_is_excluded_from_semantic_authority() {
 	let mut scope = BindingScope::new();

@@ -100,6 +100,17 @@ class LifecycleTests(unittest.TestCase):
         # Releases recorded before the trusted revision was tracked are rebuilt too.
         self.assertTrue(build_needed(dict(entry, release={"source_sha": "a" * 40, "images": images}), TRUSTED))
 
+    def test_preserve_manual_normal_override_on_update_and_resume(self):
+        request = self.request(identity="pr-12", mode="normal")
+        request["source_ref"] = "pr/12"
+        state = self.apply({}, request)
+        state = self.apply(
+            state, dict(request, action="update", sequence=2, sha="b" * 40, mode="")
+        )
+        state = self.apply(state, dict(request, action="stop", sequence=3, mode=""))
+        state = self.apply(state, dict(request, action="resume", sequence=4, mode=""))
+        self.assertFalse(state["environments"]["pr-12"]["spot"])
+
     def test_fork_approval_cannot_follow_head(self):
         request = self.request(identity="pr-1", fork=True, approved_sha="a" * 40)
         request["source_ref"] = "pr/1"

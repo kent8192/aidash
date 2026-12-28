@@ -1348,6 +1348,28 @@ test("an inaccessible explicit channel is not silently replaced with another cha
   ).toBeVisible();
 });
 
+test("mobile conversation and channel switching do not require horizontal scrolling", async ({
+  page,
+}) => {
+  const { errors } = await setup(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Channels", exact: true }).click();
+  await page.getByRole("link", { name: "# Planning", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "# Planning", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("a Thread's messages persist flat and its draft survives switching its tabs", async ({
   page,
 }) => {
@@ -3281,6 +3303,73 @@ test("Setting Request shows destination hosts and sends a secret only to its ans
   });
 });
 
+test("Setting Request uses Rust regex and can be deferred after a validation error", async ({
+  page,
+}) => {
+  const { submissions } = await setup(page, {
+    subject: true,
+    setting: {
+      kind: "text",
+      fields: [
+        {
+          name: "greek",
+          label: "Greek letters",
+          constraint: {
+            type: "regex",
+            pattern: "(?i)^\\p{Greek}+$",
+            message: "Use Greek letters.",
+          },
+        },
+      ],
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button").filter({ hasText: "Greek letters" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Greek letters").fill("abc");
+  await dialog.getByRole("button", { name: "Submit", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Use Greek letters.");
+  await dialog.getByRole("button", { name: "Later", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(
+    submissions.find(
+      (item) => item.path === "/api/setting-requests/question-one/answer",
+    )?.body,
+  ).toEqual({ action: "decline", language: "en" });
+});
+
+test("Setting Request completes on the matching provider authorization return", async ({
+  page,
+}) => {
+  const { submissions } = await setup(page, {
+    subject: true,
+    setting: {
+      kind: "oauth",
+      label: "OpenRouter",
+      target: { type: "provider", provider: "openrouter" },
+    },
+  });
+  await page.route("**/provider-authorizations/openrouter", (route) => {
+    const back = new URL(
+      route.request().postDataJSON().return_to,
+      route.request().url(),
+    );
+    back.searchParams.set("provider_authorization", "connected");
+    return route.fulfill({ json: { authorization_url: back.href } });
+  });
+  await page.goto("/");
+  await page.getByRole("button").filter({ hasText: "OpenRouter" }).click();
+  await page.getByRole("button", { name: "Connect to OpenRouter" }).click();
+  await expect
+    .poll(
+      () =>
+        submissions.find(
+          (item) => item.path === "/api/setting-requests/question-one/answer",
+        )?.body,
+    )
+    .toEqual({ action: "done" });
+});
+
 test("Setting Request connects a configured OAuth provider for the displayed Scratch Space", async ({
   page,
 }) => {
@@ -3870,6 +3959,165 @@ test("local default summary exhaustion shows diagnostics, disables bulk resume, 
         body: { action: "resume", manual_recompaction: pauseId },
       },
     ]);
+  expect(errors).toEqual([]);
+});
+
+test("local explicit summary exhaustion offers no manual recompaction and keeps ordinary resume disabled (#1634)", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+    contextPause: {
+      reason: "summary_allowance_exhausted",
+      exhaustion: {
+        pause_id: "9f7c1f1a-44c0-4a91-8a5c-100000000002",
+        scope: "run",
+        used: 4,
+        limit: 4,
+        last_reduction_tokens: null,
+        needed_tokens: 2100,
+      },
+    },
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Run lifetime (explicit)");
+  await expect(dialog).toContainText("No previous summary");
+  await expect(dialog).toContainText("2,100 tokens");
+  await expect(
+    dialog.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Resume", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Cancel", exact: true }),
+  ).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("local legacy summary_unavailable preserves ordinary Resume with no manual recompaction grant (#1634)", async ({
+  page,
+}) => {
+  const { submissions, errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+    contextPause: { reason: "summary_unavailable" },
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", {
+      name: "Resume runs in this channel",
+      exact: true,
+    }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Summary Stage is unavailable");
+  await expect(
+    dialog.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+  const resume = dialog.getByRole("button", { name: "Resume", exact: true });
+  await expect(resume).toBeEnabled();
+  await resume.click();
+  await expect
+    .poll(() =>
+      submissions.filter(
+        (item) => item.path === "/api/executions/run-0/control",
+      ),
+    )
+    .toEqual([
+      {
+        path: "/api/executions/run-0/control",
+        body: { action: "resume" },
+      },
+    ]);
+  expect(errors).toEqual([]);
+});
+
+test("management for a hidden Run shows diagnostics only to a controller (#1634)", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, {
+    subject: true,
+    locale: "en-US",
+  });
+  const pauseId = "9f7c1f1a-44c0-4a91-8a5c-100000000003";
+  let mayControl = false;
+  let scope: "until_accepted" | "run" = "until_accepted";
+  await page.route("**/api/executions/run-0**", (route) => {
+    if (!new URL(route.request().url()).pathname.endsWith("/management")) {
+      return route.fulfill({ status: 403, json: { error: "forbidden" } });
+    }
+    return route.fulfill({
+      json: {
+        id: "run-0",
+        phase: "THINKING",
+        control: "PAUSED",
+        control_source: "tenant",
+        may_control: mayControl,
+        semantic_reason: null,
+        context_reason: "summary_allowance_exhausted",
+        summary_exhaustion: {
+          pause_id: pauseId,
+          scope,
+          used: 8,
+          limit: 8,
+          last_reduction_tokens: 3400,
+          needed_tokens: 1200,
+        },
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page
+    .getByRole("button", { name: "Execution history", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Researcher" })
+    .click();
+  const panel = page.getByRole("region", { name: "Execution management" });
+  await expect(panel).toBeVisible();
+  await expect(panel).not.toContainText("3,400 tokens");
+  await expect(
+    panel.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+
+  mayControl = true;
+  await expect(panel).toContainText("3,400 tokens", { timeout: 6000 });
+  await expect(panel).toContainText("1,200 tokens");
+  await expect(panel).toContainText("Resume from the original Home node");
+  await expect(
+    panel.getByRole("button", { name: "Request manual recompaction" }),
+  ).toHaveCount(0);
+
+  scope = "run";
+  await expect(panel).toContainText("Run lifetime (explicit)", {
+    timeout: 6000,
+  });
+  await expect(panel).not.toContainText("Resume from the original Home node");
   expect(errors).toEqual([]);
 });
 
@@ -4624,6 +4872,63 @@ test.describe("Task Pod placement #1746", () => {
       expect(
         submissions.filter((item) => item.path.endsWith("/control")),
       ).toEqual([]);
+      expect(errors).toEqual([]);
+    });
+
+    test(`Cancelling the reader Run after a fourth collision clears placement in Graph View and Run details in ${locale}`, async ({
+      page,
+    }) => {
+      const { errors, panel, row, expand, reader, show } = await openQueue(
+        page,
+        "parked",
+      );
+      const api = await installRun(page, 4);
+      const actions: unknown[] = [];
+      await page.route("**/api/executions/run-0/control", (route) => {
+        const request = route.request();
+        if (request.method() !== "POST") return route.fallback();
+        const action = request.postDataJSON();
+        actions.push(action);
+        if (action.action !== "cancel") {
+          return route.fulfill({
+            status: 400,
+            json: { error: "Unexpected action" },
+          });
+        }
+        api.cancel();
+        show("cancelled");
+        return route.fulfill({ json: api.run() });
+      });
+
+      await expand.click();
+      await expect(reader).toContainText(readerRun.task_id);
+      await expect(reader.getByText(waiting, { exact: true })).toBeVisible();
+      await expectNoDiagnostics(panel, 4);
+      const dialog = await inspectReader(page);
+      await expectRun(dialog, 4);
+      page.once("dialog", (confirmation) => confirmation.accept());
+      await dialog
+        .getByRole("button", {
+          name: ja ? "キャンセル" : "Cancel",
+          exact: true,
+        })
+        .click();
+      await expect(dialog).toHaveCount(0);
+      expect(actions).toEqual([{ action: "cancel" }]);
+      await expect(reader).toContainText(ja ? "キャンセル" : "Cancelled");
+      await expect(row).toContainText(itemTask);
+      await expect(panel).toContainText(`${concurrency} 0/1`);
+      await expect(panel).not.toContainText(reason);
+      await expectNoDiagnostics(panel, 4);
+
+      // The cancellation is visible before the worker finishes the Tool
+      // phase. Pending still contains the fourth collision at this point.
+      const cancelled = await inspectReader(page);
+      await expect(
+        cancelled.getByText(ja ? "取消済み" : "Cancelled", { exact: true }),
+      ).toBeVisible();
+      await expect(cancelled).not.toContainText(reason);
+      await expectNoDiagnostics(cancelled, 4);
       expect(errors).toEqual([]);
     });
 

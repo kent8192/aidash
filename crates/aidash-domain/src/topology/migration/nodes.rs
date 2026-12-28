@@ -914,6 +914,73 @@ mod tests {
 	}
 
 	#[test]
+	fn reject_forces_abort_and_blocks_later_commit() {
+		let t = now();
+		let mut coord = CoordinatorRecord::new(three_node_start(), t).unwrap();
+		coord
+			.record_readiness(
+				&node("n1"),
+				"digest-1",
+				NodeReadiness::Ready {
+					prepared_digest: "digest-1".into(),
+					prepared_at: t,
+				},
+			)
+			.unwrap();
+		let req = PrepareRequest {
+			migration_id: "mig-1".into(),
+			coordinator: node("coord"),
+			participant: node("n2"),
+			plan_digest: "digest-1".into(),
+			subnode: None,
+			grant_id: None,
+			task_id: None,
+			share: NodeShare {
+				requires_confirmation: true,
+				..share("p2")
+			},
+		};
+		let (part, readiness) = ParticipantRecord::prepare(
+			None,
+			&node("coord"),
+			&req,
+			LocalGovernance {
+				confirmed: false,
+				..allowed()
+			},
+			t,
+		)
+		.unwrap();
+		assert!(matches!(part.phase, ParticipantPhase::Refused { .. }));
+		assert!(!part.is_piece_paused("p2"));
+
+		coord
+			.record_readiness(&node("n2"), "digest-1", readiness)
+			.unwrap();
+		assert!(matches!(
+			coord.decision,
+			CoordinatorDecision::Aborted { .. }
+		));
+		assert!(
+			coord
+				.record_readiness(
+					&node("n3"),
+					"digest-1",
+					NodeReadiness::Ready {
+						prepared_digest: "digest-1".into(),
+						prepared_at: t,
+					},
+				)
+				.is_err()
+		);
+		assert!(coord.commit(true, t).is_err());
+		assert!(matches!(
+			coord.reread(&node("n1"), "digest-1").unwrap(),
+			Outcome::Aborted { .. }
+		));
+	}
+
+	#[test]
 	fn restart_preserves_prepared_pause_and_recovers_via_reread() {
 		let t = now();
 		let mut coord_state = State::default();

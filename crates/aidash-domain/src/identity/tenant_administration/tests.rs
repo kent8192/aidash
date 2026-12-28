@@ -83,6 +83,28 @@ fn membership_changes_retain_groups_outside_the_assignable_boundary(mut bundle: 
 }
 
 #[test]
+fn schedule_administration_is_a_tenant_administrator_action() {
+	assert!(ACTIONS.contains(&SCHEDULE_ADMINISTER));
+	assert!(!ADMINISTRATION_ACTIONS.contains(&SCHEDULE_ADMINISTER));
+	assert_eq!(resource_kind(SCHEDULE_ADMINISTER), "tenant");
+	assert!(!crate::identity::tenancy::MEMBER_ACTIONS.contains(&SCHEDULE_ADMINISTER));
+	assert!(crate::identity::tenancy::MEMBER_ACTIONS.contains(&crate::duties::CREATE));
+}
+
+#[test]
+fn instructions_and_node_administration_are_administrator_actions() {
+	assert!(ACTIONS.contains(&TENANT_INSTRUCTIONS_UPDATE));
+	assert!(ACTIONS.contains(&NODE_ADMINISTER));
+	assert!(!ADMINISTRATION_ACTIONS.contains(&TENANT_INSTRUCTIONS_UPDATE));
+	assert!(!ADMINISTRATION_ACTIONS.contains(&NODE_ADMINISTER));
+	assert_eq!(resource_kind(TENANT_INSTRUCTIONS_UPDATE), "tenant");
+	assert_eq!(resource_kind(NODE_ADMINISTER), "node");
+	assert!(!crate::identity::tenancy::MEMBER_ACTIONS.contains(&TENANT_INSTRUCTIONS_UPDATE));
+	assert!(!crate::identity::tenancy::MEMBER_ACTIONS.contains(&NODE_ADMINISTER));
+	assert!(!crate::policy::EXPLICIT_ACTIONS.contains(&NODE_ADMINISTER));
+}
+
+#[test]
 fn duties_never_run_on_the_tenant_configurator() {
 	// The Configurator must name the dedicated Agent instead of defaulting to itself.
 	assert!(duty_agent_refusal(CONFIGURATOR_ID, None).is_some());

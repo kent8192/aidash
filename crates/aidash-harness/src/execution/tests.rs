@@ -1396,159 +1396,165 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
 	}
 }
 
-#[rstest]
-#[case::sqlstate_renewal_refused_takeover(
-	true,
-	false,
-	Some("40P01"),
-	false,
-	"40P01",
-	false,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
-	true,
-	false,
-	Some("40001"),
-	false,
-	"40001",
-	false,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::sqlstate_renewal_kept(
-	true,
-	false,
-	Some("55P03"),
-	true,
-	"55P03",
-	false,
-	"renewed",
-	false,
-	true,
-	true
-)]
-#[case::fence_conflict_renewal_refused(
-	false,
-	true,
-	None,
-	false,
-	"unavailable",
-	true,
-	"refused",
-	true,
-	true,
-	false
-)]
-#[case::fence_conflict_renewal_kept(
-	false,
-	true,
-	None,
-	true,
-	"unavailable",
-	true,
-	"renewed",
-	false,
-	true,
-	true
-)]
-#[case::non_transient_error_skips_renewal(
-	false,
-	false,
-	None,
-	false,
-	"unavailable",
-	false,
-	"not_attempted",
-	false,
-	false,
-	true
-)]
-#[tokio::test(start_paused = true)]
-async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
-	leases: Leases,
-	#[case] outage: bool,
-	#[case] fence_conflict: bool,
-	#[case] sqlstate: Option<&'static str>,
-	#[case] renew_ok: bool,
-	#[case] expected_sqlstate: &str,
-	#[case] expected_fence: bool,
-	#[case] expected_renewal: &str,
-	#[case] expected_lost: bool,
-	#[case] expected_renew_call: bool,
-	#[case] expected_save: bool,
-) {
-	use tracing::instrument::WithSubscriber;
+mod worker_step_log_cases {
+	// rstest 0.26.1 drops function-level allows from tests with cases.
+	#![allow(clippy::too_many_arguments)]
+	use super::*;
 
-	*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
-	if expected_renew_call {
-		leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
-	}
-	let mut scope = Scope::new(&leases);
-	scope.outage = outage;
-	scope.lease_lost = fence_conflict;
-	let leases = Arc::new(leases);
-	let capture = LogCapture::default();
-	let subscriber = tracing_subscriber::fmt()
-		.with_ansi(false)
-		.with_max_level(tracing::Level::INFO)
-		.with_writer(capture.clone())
-		.finish();
+	#[rstest]
+	#[case::sqlstate_renewal_refused_takeover(
+		true,
+		false,
+		Some("40P01"),
+		false,
+		"40P01",
+		false,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::sqlstate_renewal_refused_closed_run_or_retired_node(
+		true,
+		false,
+		Some("40001"),
+		false,
+		"40001",
+		false,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::sqlstate_renewal_kept(
+		true,
+		false,
+		Some("55P03"),
+		true,
+		"55P03",
+		false,
+		"renewed",
+		false,
+		true,
+		true
+	)]
+	#[case::fence_conflict_renewal_refused(
+		false,
+		true,
+		None,
+		false,
+		"unavailable",
+		true,
+		"refused",
+		true,
+		true,
+		false
+	)]
+	#[case::fence_conflict_renewal_kept(
+		false,
+		true,
+		None,
+		true,
+		"unavailable",
+		true,
+		"renewed",
+		false,
+		true,
+		true
+	)]
+	#[case::non_transient_error_skips_renewal(
+		false,
+		false,
+		None,
+		false,
+		"unavailable",
+		false,
+		"not_attempted",
+		false,
+		false,
+		true
+	)]
+	#[tokio::test(start_paused = true)]
+	async fn worker_step_logs_sqlstate_and_lease_renewal_outcome_without_inferring_owner_change(
+		leases: Leases,
+		#[case] outage: bool,
+		#[case] fence_conflict: bool,
+		#[case] sqlstate: Option<&'static str>,
+		#[case] renew_ok: bool,
+		#[case] expected_sqlstate: &str,
+		#[case] expected_fence: bool,
+		#[case] expected_renewal: &str,
+		#[case] expected_lost: bool,
+		#[case] expected_renew_call: bool,
+		#[case] expected_save: bool,
+	) {
+		use tracing::instrument::WithSubscriber;
 
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
-	))
-	.with_subscriber(subscriber)
-	.await
-	.unwrap();
+		*leases.sqlstate.lock().unwrap() = sqlstate.map(str::to_owned);
+		if expected_renew_call {
+			leases.renewals.lock().unwrap().push_back(Ok(renew_ok));
+		}
+		let mut scope = Scope::new(&leases);
+		scope.outage = outage;
+		scope.lease_lost = fence_conflict;
+		let leases = Arc::new(leases);
+		let capture = LogCapture::default();
+		let subscriber = tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_max_level(tracing::Level::INFO)
+			.with_writer(capture.clone())
+			.finish();
 
-	let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-	assert!(
-		logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
-			|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
-		"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("fence_conflict={expected_fence}")),
-		"missing fence_conflict={expected_fence} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("lease_renewal=\"{expected_renewal}\""))
-			|| logs.contains(&format!("lease_renewal={expected_renewal}")),
-		"missing lease_renewal={expected_renewal} in logs:\n{logs}"
-	);
-	assert!(
-		logs.contains(&format!("lease_lost={expected_lost}")),
-		"missing lease_lost={expected_lost} in logs:\n{logs}"
-	);
-	assert!(
-		!logs.contains("owner_changed")
-			&& !logs.contains("another worker")
-			&& !logs.contains("lease_renewed=true"),
-		"unexpected inferred ownership or unconditional renewal in logs:\n{logs}"
-	);
-	if expected_lost {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| advance(outside, Box::new(scope), leases.clone(), Uuid::nil(), 3).await,
+		))
+		.with_subscriber(subscriber)
+		.await
+		.unwrap();
+
+		let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
 		assert!(
-			logs.contains("lease_loss_reason=\"unknown\"")
-				|| logs.contains("lease_loss_reason=unknown"),
-			"missing lease_loss_reason=unknown in logs:\n{logs}"
+			logs.contains(&format!("sqlstate=\"{expected_sqlstate}\""))
+				|| logs.contains(&format!("sqlstate={expected_sqlstate}")),
+			"missing sqlstate={expected_sqlstate} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("fence_conflict={expected_fence}")),
+			"missing fence_conflict={expected_fence} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("lease_renewal=\"{expected_renewal}\""))
+				|| logs.contains(&format!("lease_renewal={expected_renewal}")),
+			"missing lease_renewal={expected_renewal} in logs:\n{logs}"
+		);
+		assert!(
+			logs.contains(&format!("lease_lost={expected_lost}")),
+			"missing lease_lost={expected_lost} in logs:\n{logs}"
+		);
+		assert!(
+			!logs.contains("owner_changed")
+				&& !logs.contains("another worker")
+				&& !logs.contains("lease_renewed=true"),
+			"unexpected inferred ownership or unconditional renewal in logs:\n{logs}"
+		);
+		if expected_lost {
+			assert!(
+				logs.contains("lease_loss_reason=\"unknown\"")
+					|| logs.contains("lease_loss_reason=unknown"),
+				"missing lease_loss_reason=unknown in logs:\n{logs}"
+			);
+		}
+		let trace = leases.trace.lock().unwrap();
+		assert_eq!(
+			trace.contains(&"renew"),
+			expected_renew_call,
+			"unexpected renew call trace: {trace:?}"
+		);
+		assert_eq!(
+			trace.contains(&"recover"),
+			expected_save,
+			"unexpected recovery trace: {trace:?}"
 		);
 	}
-	let trace = leases.trace.lock().unwrap();
-	assert_eq!(
-		trace.contains(&"renew"),
-		expected_renew_call,
-		"unexpected renew call trace: {trace:?}"
-	);
-	assert_eq!(
-		trace.contains(&"recover"),
-		expected_save,
-		"unexpected recovery trace: {trace:?}"
-	);
 }

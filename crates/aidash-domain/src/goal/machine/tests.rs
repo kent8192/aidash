@@ -63,6 +63,8 @@ fn recorded(
 	RecordedVerdict {
 		attempt_index,
 		judgment: Judgment {
+			unmet_criterion: None,
+			correction: None,
 			verdict,
 			reason: reason.into(),
 		},
@@ -213,7 +215,7 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 }
 
 #[test]
-fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
+fn operation_recovery_and_hold_preserve_the_physical_retry_index() {
 	let key = standalone_key(Uuid::from_u128(8), 1, 1, "v1");
 	let mut budget = NotYetBudget::standalone(GoalRevision(1));
 	let mut state = GoalJudgmentMachine::start(key.clone());
@@ -255,7 +257,7 @@ fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
 				generation: 1
 			})
 		)),
-		JudgmentDecision::WaitForPrerequisite { .. }
+		JudgmentDecision::RecoverOperation { .. }
 	));
 	assert_eq!(
 		step(JudgmentEvent::SettlementObserved(
@@ -286,7 +288,7 @@ fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
 	assert_eq!(step(malformed(0)), JudgmentDecision::NoOp);
 	assert!(matches!(
 		step(JudgmentEvent::EvidenceObserved(
-			EvidenceObservation::Unverifiable(UnverifiableCause::LayerUnsaved)
+			EvidenceObservation::Unverifiable(UnverifiableCause::ContextOverflow)
 		)),
 		JudgmentDecision::EnterHold { .. }
 	));
@@ -537,20 +539,15 @@ fn inv04_evidence_change_authority_revocation_or_cancellation_retains_cost_and_c
 			UnverifiableCause::AuthorityRevoked,
 		)),
 	);
-	assert_eq!(
-		revoked.decision,
-		JudgmentDecision::EnterHold {
-			cause: HoldCause::AuthorityRevoked,
-			owner: RecoveryOwner::RunIntervention { run_id },
-		}
-	);
 	assert!(matches!(
-		revoked.state,
-		JudgmentState::Hold {
-			preserved_verdict: None,
+		revoked.decision,
+		JudgmentDecision::InvalidateVerdict {
+			retain_cost: true,
+			consume_round: false,
 			..
 		}
 	));
+	assert!(matches!(revoked.state, JudgmentState::Invalidated { .. }));
 	assert_eq!(budget.total(), 0);
 
 	// 3. Cancellation during post-verdict wait.
@@ -628,14 +625,14 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 	);
 	assert_eq!(
 		waiting.decision,
-		JudgmentDecision::WaitForPrerequisite {
+		JudgmentDecision::RecoverOperation {
 			prerequisite: teardown.clone(),
 			post_verdict: true,
 		}
 	);
 	assert!(matches!(
 		&waiting.state,
-		JudgmentState::PostVerdictEvidenceWait { verdict, .. } if verdict == &receipt
+		JudgmentState::VerdictReady { verdict, .. } if verdict == &receipt
 	));
 
 	// Waking asks for current evidence, even with a durable receipt.
@@ -676,19 +673,13 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 	);
 	assert!(matches!(
 		revoked.decision,
-		JudgmentDecision::EnterHold {
-			cause: HoldCause::AuthorityRevoked,
+		JudgmentDecision::InvalidateVerdict {
+			retain_cost: true,
+			consume_round: false,
 			..
 		}
 	));
 	assert_eq!(budget.total(), 0);
-	assert!(matches!(
-		&revoked.state,
-		JudgmentState::Hold {
-			preserved_verdict: None,
-			..
-		}
-	));
 	let restored = GoalJudgmentMachine::transition(
 		policy,
 		&revoked.state,
@@ -722,7 +713,7 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 		},
 	);
 	assert_eq!(resumed.state, GoalJudgmentMachine::start(fresh));
-	// Also verify that a receipt arriving during a pre-verdict EvidenceWait is preserved immediately.
+	// Also verify that a receipt arriving during a operation recovery is preserved immediately.
 	let pre_wait = GoalJudgmentMachine::transition(
 		policy,
 		&GoalJudgmentMachine::start(key),
@@ -743,8 +734,7 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 	);
 	assert!(matches!(
 		&promoted.state,
-		JudgmentState::PostVerdictEvidenceWait { verdict, prerequisite, .. }
-			if verdict == &receipt && prerequisite == &teardown
+		JudgmentState::VerdictReady { verdict, .. } if verdict == &receipt
 	));
 }
 
@@ -760,7 +750,7 @@ fn inv06_checkpoint_completion_before_wait_registration_is_rediscovered_by_evalu
 		target_path: Some("part.md".into()),
 	};
 
-	// Checkpoint completes before EvidenceWait is registered; wakeup notification is lost.
+	// Checkpoint completes during operation recovery; wakeup notification is lost.
 	let checkpoint_live_state = LayerState::Stowed;
 	let wait = GoalJudgmentMachine::transition(
 		policy,
@@ -770,7 +760,7 @@ fn inv06_checkpoint_completion_before_wait_registration_is_rediscovered_by_evalu
 			checkpoint_ref,
 		)),
 	);
-	assert!(matches!(wait.state, JudgmentState::EvidenceWait { .. }));
+	assert!(matches!(wait.state, JudgmentState::PendingEvidence { .. }));
 
 	// Evaluator sweep rediscovers that the checkpoint prerequisite is already settled.
 	let layer = layer_with(checkpoint_live_state, None);
@@ -799,7 +789,7 @@ fn inv06_checkpoint_completion_before_wait_registration_is_rediscovered_by_evalu
 }
 
 #[test]
-fn inv07_finalized_manifest_gap_returns_not_yet_and_missing_checkpoint_search_avoids_premature_hold()
+fn inv07_finalized_manifest_gap_never_forces_not_yet_and_missing_checkpoint_search_avoids_premature_hold()
  {
 	// While recovering and searching alternate copies under CheckpointState::Missing, do not Hold.
 	let recovering = layer_with(LayerState::Recovering, None);
@@ -865,17 +855,8 @@ fn inv07_finalized_manifest_gap_returns_not_yet_and_missing_checkpoint_search_av
 			targets: targets.clone(),
 		}),
 	);
-	assert!(matches!(
-		gap1.decision,
-		JudgmentDecision::Settle {
-			outcome: TerminalJudgment::Reopen { .. },
-			..
-		}
-	));
-	assert_eq!(budget.stalled(), 1);
-	assert_eq!(budget.total(), 1);
-
-	// Rephrasing the reason for the same missing target must still count as stalled.
+	assert_eq!(gap1.decision, JudgmentDecision::NoOp);
+	assert_eq!(budget.total(), 0);
 	let k2 = standalone_key(Uuid::from_u128(70), 2, 1, "v1");
 	let _gap2 = GoalJudgmentMachine::transition(
 		policy,
@@ -886,8 +867,8 @@ fn inv07_finalized_manifest_gap_returns_not_yet_and_missing_checkpoint_search_av
 			targets,
 		}),
 	);
-	assert_eq!(budget.stalled(), 2);
-	assert_eq!(budget.total(), 2);
+	assert_eq!(budget.stalled(), 0);
+	assert_eq!(budget.total(), 0);
 }
 
 #[test]
@@ -907,7 +888,7 @@ fn inv08_judgment_hold_at_concurrency_one_releases_slot_without_double_admission
 		&GoalJudgmentMachine::start(key_a1),
 		&mut budget_a,
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-			UnverifiableCause::LayerUnsaved,
+			UnverifiableCause::ContextOverflow,
 		)),
 	);
 	assert!(matches!(
@@ -1397,6 +1378,8 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 		response_epoch: 1,
 		goal: "Ship report".into(),
 		judgment: Judgment {
+			unmet_criterion: None,
+			correction: None,
 			verdict: Verdict::Met,
 			reason: "legacy met".into(),
 		},
@@ -1669,7 +1652,7 @@ proptest! {
 							| SettlementObservation::VerdictRecorded(_),
 					),
 				) | (
-					JudgmentState::EvidenceWait { .. },
+					JudgmentState::PendingEvidence { .. },
 					JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(_)),
 				)
 			);
@@ -1704,7 +1687,7 @@ proptest! {
 			// Invalidation and waits never consume a correction round.
 			if matches!(
 				tr.decision,
-				JudgmentDecision::WaitForPrerequisite { .. }
+				JudgmentDecision::RecoverOperation { .. }
 					| JudgmentDecision::InvalidateVerdict { .. }
 					| JudgmentDecision::EnterHold { .. }
 			) {
@@ -1851,7 +1834,7 @@ fn hold_recovery_and_finalized_post_verdict_evidence() {
 		&ready,
 		&mut budget,
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-			UnverifiableCause::LayerUnsaved,
+			UnverifiableCause::ContextOverflow,
 		)),
 	);
 	let recovered = GoalJudgmentMachine::transition(
@@ -1883,13 +1866,7 @@ fn hold_recovery_and_finalized_post_verdict_evidence() {
 				reason: "removed".into(),
 			}),
 		);
-		assert!(matches!(
-			missing.state,
-			JudgmentState::Settled {
-				outcome: TerminalJudgment::Impossible { .. },
-				..
-			}
-		));
+		assert_eq!(missing.state, *state);
 	}
 	let gap = GoalJudgmentMachine::transition(
 		policy,
@@ -1900,14 +1877,8 @@ fn hold_recovery_and_finalized_post_verdict_evidence() {
 			targets: BTreeSet::new(),
 		}),
 	);
-	assert!(matches!(
-		gap.state,
-		JudgmentState::Settled {
-			outcome: TerminalJudgment::Reopen { .. },
-			..
-		}
-	));
-	assert_eq!(budget.total(), 1);
+	assert_eq!(gap.state, ready);
+	assert_eq!(budget.total(), 0);
 }
 
 #[test]
@@ -1953,13 +1924,13 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 			&rechecking.state,
 			&mut budget,
 			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-				UnverifiableCause::LayerUnsaved,
+				UnverifiableCause::ContextOverflow,
 			)),
 		);
 		assert!(matches!(
 			held.state,
 			JudgmentState::Hold {
-				cause: HoldCause::LayerUnsaved,
+				cause: HoldCause::ContextOverflow,
 				preserved_verdict: Some(_),
 				..
 			}
@@ -1973,14 +1944,7 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 				UnverifiableCause::AuthorityRevoked,
 			)),
 		);
-		assert!(matches!(
-			revoked.state,
-			JudgmentState::Hold {
-				cause: HoldCause::AuthorityRevoked,
-				preserved_verdict: None,
-				..
-			}
-		));
+		assert!(matches!(revoked.state, JudgmentState::Invalidated { .. }));
 		// Even if identical evidence returns and the same key is reevaluated,
 		// the pre-revocation receipt must be invalidated, never rechecked or adopted.
 		let reevaluated = GoalJudgmentMachine::transition(
@@ -2170,4 +2134,92 @@ fn provider_outage_does_not_exhaust_malformed_response_parse_retry_budget() {
 			..
 		}
 	));
+}
+
+#[test]
+fn observation_only_refers_the_paid_decision_once_without_a_correction() {
+	for (policy, key, mut budget, expected) in [
+		(
+			JudgmentPolicy::standalone(),
+			standalone_key(Uuid::new_v4(), 1, 1, "v"),
+			NotYetBudget::standalone(GoalRevision(1)),
+			Referral::Requester,
+		),
+		(
+			JudgmentPolicy::work_queue_item(),
+			queue_key(Uuid::new_v4(), 1, 1, 1, 1, "v"),
+			NotYetBudget::work_queue_item(GoalRevision(1)),
+			Referral::Conductor,
+		),
+	] {
+		let state = JudgmentState::VerdictReady {
+			verdict: recorded(
+				Verdict::ObservationGap,
+				"Read coverage unavailable",
+				&key,
+				0,
+			),
+			key,
+		};
+		let step =
+			GoalJudgmentMachine::transition(policy, &state, &mut budget, ready_evidence("v", "p"));
+		assert!(
+			matches!(step.decision,JudgmentDecision::Settle { receipt:Some(_), outcome:TerminalJudgment::ObservationGap {refer_to,..} } if refer_to==expected)
+		);
+		assert_eq!(
+			GoalJudgmentMachine::transition(
+				policy,
+				&step.state,
+				&mut budget,
+				ready_evidence("v", "p")
+			)
+			.decision,
+			JudgmentDecision::NoOp
+		);
+		assert_eq!(budget.total(), 0);
+	}
+}
+
+#[test]
+fn historical_holds_recheck_the_target_and_retain_the_paid_attempt() {
+	use serde_json::{from_value, json};
+	let key = standalone_key(Uuid::new_v4(), 1, 1, "original");
+	let verdict = recorded(Verdict::Met, "complete", &key, 2);
+	for cause in [
+		"layer_unsaved",
+		"layer_outcome_lost",
+		"missing_recovery_owner",
+		"capability_mismatch",
+		"authority_revoked",
+	] {
+		assert!(from_value::<HoldCause>(json!(cause)).is_err());
+		let wire = json!({"state":"hold","key":key,"cause":cause,"owner":{"owner":"item_journal_hold","cause":cause},"preserved_verdict":verdict});
+		let state = from_value::<JudgmentState>(wire).unwrap();
+		if cause == "authority_revoked" {
+			assert!(matches!(
+				state,
+				JudgmentState::Invalidated {
+					retain_cost: true,
+					..
+				}
+			));
+		} else {
+			assert_eq!(
+				state,
+				JudgmentState::VerdictReady {
+					key: key.clone(),
+					verdict: verdict.clone()
+				}
+			);
+		}
+	}
+	for cause in [
+		HoldCause::ContextOverflow,
+		HoldCause::JudgeFailureLimitReached,
+		HoldCause::SettlementAmbiguous { attempt_index: 2 },
+		HoldCause::SettlementAmbiguousRevoked { attempt_index: 2 },
+	] {
+		let state = enter_hold(key.clone(), cause, None, Some(2)).state;
+		assert_eq!(from_value::<JudgmentState>(json!(state)).unwrap(), state);
+	}
 }

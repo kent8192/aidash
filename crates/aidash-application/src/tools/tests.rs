@@ -1796,6 +1796,43 @@ async fn non_oauth_mcp_endpoint_uses_existing_transport(
 
 #[rstest]
 #[tokio::test]
+async fn a_non_oauth_mcp_endpoint_sends_its_personal_secret_call_home(mut fixture: Fixture) {
+	let result = json!({"content":[{"type":"text","text":"home result"}]});
+	fixture.operations.proxy = Some(result.clone());
+	let endpoint = "https://api.example.com/mcp?tenant=one";
+	let tool = plugin(
+		ToolConfig::Mcp {
+			endpoint: endpoint.into(),
+			tool_name: "lookup".into(),
+			replay: "idempotent".into(),
+			idempotency_argument: None,
+			secret: Some("personal".into()),
+			scopes: None,
+			secret_owner: aidash_domain::tool::SecretOwner::Personal,
+		},
+		json!({"type":"object"}),
+	);
+	assert_eq!(
+		invoke_tool(
+			&tool,
+			&fixture.context(),
+			&fixture.operations,
+			json!({}),
+			"logical-key"
+		)
+		.await
+		.unwrap(),
+		result
+	);
+	let saved = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(saved[0].1["kind"], "personal_secret");
+	assert_eq!(saved[0].1["resource"], endpoint);
+	assert_eq!(saved[0].1["secret_name"], "personal");
+	assert_eq!(saved[0].1["tool_name"], "lookup");
+}
+
+#[rstest]
+#[tokio::test]
 async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixture: Fixture) {
 	let builtin = builtins().remove("setting_request").unwrap();
 	let form = json!({"kind":"secret","label":"Key","name":"key","hosts":["api.example.com"]});
@@ -2430,4 +2467,51 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 		));
 	}
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unanswered_delegation_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::AdmissionUnanswered { task }.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+}
+
+#[rstest]
+#[tokio::test]
+async fn queue_delivery_ask_preserves_the_operation_and_is_only_for_a_recipient(
+	mut fixture: Fixture,
+) {
+	let tool = builtins().remove("queue_delivery_ask").unwrap();
+	let input = json!({"delivery_ref":"11111111-1111-4111-8111-111111111111","question":"Add the missing March file"});
+	let worker = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	invoke_builtin(&tool, &worker, input.clone(), "ask-key")
+		.await
+		.unwrap();
+	{
+		let inputs = fixture.operations.inputs.lock().unwrap();
+		assert_eq!(inputs[0].0, "ask-key");
+		assert_eq!(inputs[0].1["operation"], "queue_delivery_ask");
+		assert_eq!(inputs[0].1["input"], input);
+	}
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let conductor = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(
+		invoke_builtin(&tool, &conductor, input, "second-key")
+			.await
+			.is_err()
+	);
+	assert_eq!(fixture.operations.inputs.lock().unwrap().len(), 1);
 }

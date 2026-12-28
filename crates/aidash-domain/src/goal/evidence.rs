@@ -149,21 +149,6 @@ impl ProgressEvidenceFingerprint {
 		feed_progress_evidence(&mut hasher, input);
 		Self(finalize_hex(hasher))
 	}
-
-	pub(crate) fn for_confirmed_output_gap(targets: &BTreeSet<String>) -> Self {
-		let mut hasher = Sha256::new();
-		feed_bytes(&mut hasher, b"aidash-confirmed-output-gap-v1");
-		if targets.is_empty() {
-			hasher.update([0]);
-		} else {
-			hasher.update([1]);
-			feed_u64(&mut hasher, targets.len() as u64);
-			for target in targets {
-				feed_str(&mut hasher, target);
-			}
-		}
-		Self(finalize_hex(hasher))
-	}
 }
 
 impl TryFrom<String> for ProgressEvidenceFingerprint {
@@ -227,7 +212,7 @@ pub enum EvidencePrerequisiteRef {
 	},
 }
 
-/// Typed causes that force a Judgment Hold because evidence cannot be verified.
+/// Recovery conditions. Only context overflow is a judge execution hold.
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -241,7 +226,7 @@ pub enum UnverifiableCause {
 	ContextOverflow,
 }
 
-/// Six-state evidence decision matrix (ADR 0238).
+/// Output status reported by the operation owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "observation", rename_all = "snake_case")]
 pub enum EvidenceObservation {
@@ -331,6 +316,96 @@ pub struct CommandResult {
 	pub runner_output_incomplete: bool,
 }
 
+/// Half-open byte offsets in a single immutable UTF-8 Drive version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ByteRange {
+	pub start: u64,
+	pub end: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DriveTextCoverage {
+	pub node: String,
+	pub path: String,
+	pub version: i64,
+	pub bytes: u64,
+	pub covered: Vec<ByteRange>,
+	pub gaps: Vec<ByteRange>,
+}
+
+impl DriveTextCoverage {
+	/// The caller groups authorized reads by pin. Omit ambiguous or oversized
+	/// observations instead of presenting a truncated range as complete.
+	pub fn from_reads(
+		node: String,
+		path: String,
+		version: i64,
+		bytes: u64,
+		mut reads: Vec<ByteRange>,
+	) -> Option<Self> {
+		if node.trim().is_empty() || path.trim().is_empty() || reads.is_empty() {
+			return None;
+		}
+		reads.sort_unstable_by_key(|r| r.start);
+		let mut covered: Vec<ByteRange> = Vec::new();
+		let mut gaps = Vec::new();
+		let mut cursor = 0;
+		for r in reads {
+			if r.start >= r.end || r.end > bytes {
+				return None;
+			}
+			if r.start > cursor {
+				gaps.push(ByteRange {
+					start: cursor,
+					end: r.start,
+				});
+			}
+			if let Some(last) = covered.last_mut()
+				&& r.start <= cursor
+			{
+				last.end = last.end.max(r.end);
+			} else {
+				covered.push(r);
+				if covered.len() > LIST_LIMIT {
+					return None;
+				}
+			}
+			cursor = cursor.max(r.end);
+		}
+		if cursor < bytes {
+			gaps.push(ByteRange {
+				start: cursor,
+				end: bytes,
+			});
+		}
+		Some(Self {
+			node,
+			path,
+			version,
+			bytes,
+			covered,
+			gaps,
+		})
+	}
+}
+
+/// A recipient's advisory view, built only from observations the recipient
+/// may currently read. Command output and Drive source bytes never cross it.
+#[derive(Debug, Serialize, Default)]
+pub struct ItemEvidence<'a> {
+	pub drive_text_coverage: Vec<&'a DriveTextCoverage>,
+	pub publications: Vec<&'a PublishAttempt>,
+	pub commands: Vec<CommandExit<'a>>,
+	pub ask_replies: Vec<&'a crate::topology::work_queue::delivery::Reply>,
+	pub omitted: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommandExit<'a> {
+	pub command: &'a str,
+	pub exit_code: Option<i64>,
+}
+
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -357,6 +432,7 @@ pub struct ChangedPath {
 
 #[derive(Default)]
 pub struct Evidence {
+	pub drive_text_coverage: Vec<DriveTextCoverage>,
 	pub files: Vec<PublishedFile>,
 	pub publishes: Vec<PublishAttempt>,
 	pub attachments: Vec<Attachment>,
@@ -364,7 +440,7 @@ pub struct Evidence {
 	pub verified_reads: Vec<VerifiedReadDigest>,
 	pub verified_publications: Vec<VerifiedPublicationDigest>,
 	pub outside_versions: Vec<OutsideVersion>,
-	/// Results aligned with the Goal's named commands, including missing calls.
+	/// Advisory shell observations. Missing calls have no verdict semantics.
 	pub commands: Vec<(String, Option<CommandResult>)>,
 	pub changed_paths: Vec<ChangedPath>,
 	pub omitted_changed_paths: usize,
@@ -375,6 +451,62 @@ pub struct Evidence {
 }
 
 impl Evidence {
+	pub fn item_evidence<'a>(
+		&'a self,
+		asks: &'a crate::topology::work_queue::delivery::Evidence,
+	) -> ItemEvidence<'a> {
+		let mut view = ItemEvidence {
+			omitted: self.drive_text_coverage.len()
+				+ self.publishes.len()
+				+ self.commands.iter().filter(|(_, c)| c.is_some()).count()
+				+ asks.replies.len(),
+			..Default::default()
+		};
+		// Count the exact encoded entries, including a comma. The empty view
+		// reserves space for the largest possible omission count.
+		let mut left =
+			BLOCK_BYTES.saturating_sub(serde_json::to_vec(&view).map_or(BLOCK_BYTES, |v| v.len()));
+		fn bounded<T: Serialize>(
+			left: &mut usize,
+			omitted: &mut usize,
+			entries: impl Iterator<Item = T>,
+		) -> Vec<T> {
+			entries
+				.take(LIST_LIMIT)
+				.filter(|entry| {
+					let Ok(bytes) = serde_json::to_vec(entry) else {
+						return false;
+					};
+					let Some(remaining) = left.checked_sub(bytes.len() + 1) else {
+						return false;
+					};
+					*left = remaining;
+					*omitted -= 1;
+					true
+				})
+				.collect()
+		}
+		view.publications = bounded(&mut left, &mut view.omitted, self.publishes.iter());
+		view.commands = bounded(
+			&mut left,
+			&mut view.omitted,
+			self.commands
+				.iter()
+				.filter_map(|(_, c)| c.as_ref())
+				.map(|c| CommandExit {
+					command: &c.command,
+					exit_code: c.exit_code,
+				}),
+		);
+		view.ask_replies = bounded(&mut left, &mut view.omitted, asks.replies.iter());
+		view.drive_text_coverage = bounded(
+			&mut left,
+			&mut view.omitted,
+			self.drive_text_coverage.iter(),
+		);
+		view
+	}
+
 	pub fn unresolved_publish(&self) -> Option<String> {
 		let mut seen = BTreeSet::new();
 		self.publishes.iter().find_map(|attempt| {
@@ -388,29 +520,6 @@ impl Evidence {
 				)
 			})
 		})
-	}
-
-	pub fn veto(&self) -> Option<String> {
-		self.unresolved_publish()
-			.or_else(|| {
-				self.commands
-					.iter()
-					.find_map(|(span, result)| match result {
-						None => Some(format!(
-							"Required shell command `{span}` did not run. Run it and check its output."
-						)),
-						Some(result) => match result.exit_code {
-							Some(0) => None,
-							Some(code) => Some(format!(
-								"The newest run of `{span}` exited with code {code}. Fix the failure and rerun it."
-							)),
-							None => Some(format!(
-								"The newest run of `{span}` has no confirmed exit code. Wait for it or rerun it."
-							)),
-						},
-					})
-			})
-			.map(|reason| reason.chars().take(super::MAX_REASON_CHARACTERS).collect())
 	}
 
 	pub fn command_block(&self) -> Vec<&CommandResult> {
@@ -438,6 +547,7 @@ impl Evidence {
 			("failed_publishes", failures),
 			("completion_attachments", serialize(&self.attachments)?),
 			("outside_versions", serialize(&self.outside_versions)?),
+			("drive_text_coverage", serialize(&self.drive_text_coverage)?),
 			("changed_paths", serialize(&self.changed_paths)?),
 		];
 		let total: usize = lists
@@ -583,6 +693,19 @@ fn feed_evidence_full(
 		}
 	}
 	feed_commands(hasher, &evidence.commands);
+	for pin in &evidence.drive_text_coverage {
+		feed_str(hasher, &pin.node);
+		feed_str(hasher, &pin.path);
+		feed_i64(hasher, pin.version);
+		feed_u64(hasher, pin.bytes);
+		for ranges in [&pin.covered, &pin.gaps] {
+			feed_u64(hasher, ranges.len() as u64);
+			for range in ranges {
+				feed_u64(hasher, range.start);
+				feed_u64(hasher, range.end);
+			}
+		}
+	}
 	feed_changed_paths(
 		hasher,
 		&evidence.changed_paths,
@@ -607,6 +730,19 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 			feed_str(hasher, &file.digest);
 		}
 		feed_commands(hasher, &evidence.commands);
+		for pin in &evidence.drive_text_coverage {
+			feed_str(hasher, &pin.node);
+			feed_str(hasher, &pin.path);
+			feed_i64(hasher, pin.version);
+			feed_u64(hasher, pin.bytes);
+			for ranges in [&pin.covered, &pin.gaps] {
+				feed_u64(hasher, ranges.len() as u64);
+				for range in ranges {
+					feed_u64(hasher, range.start);
+					feed_u64(hasher, range.end);
+				}
+			}
+		}
 		feed_changed_paths(
 			hasher,
 			&evidence.changed_paths,
@@ -821,7 +957,8 @@ fn feed_changed_paths(
 	}
 }
 
-/// Collect distinct Markdown inline code spans in their order in the Goal.
+/// Collect distinct Markdown inline code spans in their order in the Goal
+/// for advisory command-result observation (never as a mechanical veto).
 pub fn named_commands(goal: &str) -> Vec<String> {
 	use pulldown_cmark::{Event, Parser};
 	let mut seen = BTreeSet::new();
@@ -833,7 +970,6 @@ pub fn named_commands(goal: &str) -> Vec<String> {
 		.filter(|command| seen.insert(command.clone()))
 		.collect()
 }
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -886,9 +1022,9 @@ mod tests {
 			publishes: vec![attempt("other", false), attempt("reports", true)],
 			..Default::default()
 		};
-		assert!(evidence.veto().unwrap().contains("reports"));
+		assert!(evidence.unresolved_publish().unwrap().contains("reports"));
 		evidence.publishes.insert(0, attempt("reports", false));
-		assert!(evidence.veto().is_none());
+		assert!(evidence.unresolved_publish().is_none());
 	}
 
 	#[test]
@@ -981,4 +1117,75 @@ mod tests {
 		});
 		assert_ne!(val1, val2);
 	}
+}
+
+#[test]
+fn pinned_drive_reads_coalesce_adjacent_utf8_offsets_and_report_gaps() {
+	let range = |start, end| ByteRange { start, end };
+	let pin = |reads| DriveTextCoverage::from_reads("node".into(), "book".into(), 7, 552864, reads);
+	let full = pin(vec![range(6, 552864), range(0, 6), range(3, 9)]).unwrap();
+	assert_eq!(full.covered, [range(0, 552864)]);
+	assert!(full.gaps.is_empty());
+	let partial = pin(vec![range(3, 6), range(9, 12)]).unwrap();
+	assert_eq!(partial.gaps, [range(0, 3), range(6, 9), range(12, 552864)]);
+	assert!(pin(vec![range(0, 552865)]).is_none());
+	let evidence = Evidence {
+		drive_text_coverage: vec![full],
+		..Default::default()
+	};
+	assert_eq!(
+		evidence.deliverable_block().unwrap()["drive_text_coverage"][0]["version"],
+		7
+	);
+}
+
+#[test]
+fn item_observations_keep_real_outcomes_and_omit_oversized_records_and_source_text() {
+	use crate::topology::work_queue::delivery;
+	let asks = delivery::Evidence {
+		status: delivery::EvidenceStatus::Verified,
+		replies: vec![delivery::Reply {
+			ask: 8,
+			responder: "analyst".into(),
+			method: "work_return".into(),
+		}],
+	};
+	let mut e = Evidence::default();
+	e.commands.push((
+		"check".into(),
+		Some(CommandResult::new("check".into(), Some(2), "private bytes")),
+	));
+	e.publishes.push(PublishAttempt {
+		destination: "report".into(),
+		at: Utc::now(),
+		failure: Some(PublishFailure {
+			code: "conflict".into(),
+			message: "version changed".into(),
+		}),
+	});
+	let mut pin = DriveTextCoverage::from_reads(
+		"home".into(),
+		"report".into(),
+		7,
+		4,
+		vec![ByteRange { start: 0, end: 3 }],
+	)
+	.unwrap();
+	e.drive_text_coverage.push(pin.clone());
+	pin.path = "x".repeat(BLOCK_BYTES);
+	e.drive_text_coverage.push(pin);
+	let result = e.item_evidence(&asks);
+	let wire = serde_json::to_string(&result).unwrap();
+	assert!(wire.len() <= BLOCK_BYTES && !wire.contains("private bytes"));
+	assert_eq!(result.commands[0].exit_code, Some(2));
+	assert_eq!(
+		result.publications[0].failure.as_ref().unwrap().code,
+		"conflict"
+	);
+	assert_eq!(result.ask_replies[0].ask, 8);
+	assert_eq!(
+		result.drive_text_coverage[0].gaps,
+		[ByteRange { start: 3, end: 4 }]
+	);
+	assert_eq!(result.omitted, 1);
 }

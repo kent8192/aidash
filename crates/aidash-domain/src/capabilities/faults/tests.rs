@@ -1202,3 +1202,25 @@ fn a_patch_that_did_not_succeed_after_it_was_sent_leaves_files_in_doubt(
 ) {
 	assert_eq!(files_may_differ(&stored), in_doubt);
 }
+
+#[rstest]
+#[case("shell", true)]
+#[case("shell_poll", true)]
+#[case("shell_cancel", true)]
+#[case("code_interpreter", true)]
+#[case("python_poll", true)]
+#[case("python_cancel", true)]
+#[case("process_list", true)]
+#[case("process_log", true)]
+#[case("process_stop", true)]
+#[case("file_read", true)]
+#[case("file_search", true)]
+#[case("apply_patch", true)]
+#[case("live_preview_start", true)]
+#[case("live_preview_stop", true)]
+#[case("browser_navigate", true)]
+#[case("memory_search", false)]
+#[case("team_send", false)]
+fn only_receipts_of_this_family_are_read_here(#[case] name: &str, #[case] covered: bool) {
+	assert_eq!(covers(name), covered);
+}

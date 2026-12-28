@@ -175,6 +175,15 @@ run "backup_requires_existing_enabled_agent" {
   expect_failures = [google_gke_backup_backup_plan.production[0], google_gke_backup_backup_plan.pre_update[0]]
 }
 
+run "pre_update_delete_lock_cannot_outlive_retention" {
+  command = plan
+  variables {
+    production_pre_update_backup_retain_days      = 2
+    production_pre_update_backup_delete_lock_days = 3
+  }
+  expect_failures = [var.production_pre_update_backup_delete_lock_days]
+}
+
 run "production_agent_preparation_precedes_cluster_and_backup_plan" {
   command = plan
   variables {

@@ -222,6 +222,7 @@ async fn add_question(store: &Store, id: Uuid, thread: Uuid, run: Uuid) {
 	.unwrap();
 }
 
+#[allow(clippy::too_many_arguments)] // Test fixture writing one row column by column.
 async fn insert_run(
 	store: &Store,
 	thread: Uuid,

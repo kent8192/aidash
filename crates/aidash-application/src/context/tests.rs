@@ -433,6 +433,24 @@ async fn invalid_summaries_are_rejected_and_reductions_can_continue() {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_request_without_candidates_proceeds_to_inference() {
+	let policy = policy::Effective::of(None);
+	let context = Context::default();
+	let budget = Scenario::budget(256);
+	let pinned = json!({"task":"x".repeat(10_000)});
+	let fitting = Fitting {
+		budget: &budget,
+		pinned: &pinned,
+		policy: &policy,
+	};
+	assert!(matches!(
+		super::compact(&context, &fitting, fitting.budget.window, 0),
+		Ok(Compaction::Fits)
+	));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn revoked_summary_restores_original_journal_events() {
 	let scenario = Scenario::new();
 	let policy = recovery_policy(true);

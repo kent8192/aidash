@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Clone)]
 pub(crate) struct Providers {
 	pub federation: Federation,
 	pub home: Home,

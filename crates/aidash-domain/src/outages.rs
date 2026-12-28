@@ -180,7 +180,7 @@ impl Probe<'_> {
 		state: &mut State,
 		timeout: Duration,
 		nonce: Uuid,
-	) -> Result<Ticket, DependencyWait> {
+	) -> Result<Ticket, Box<DependencyWait>> {
 		let now = self.now;
 		if let Some(open) = &mut state.open {
 			let since =
@@ -202,12 +202,12 @@ impl Probe<'_> {
 				due + Duration::seconds(2)
 			};
 			if now < eligible {
-				return Err(self.wait(
+				return Err(Box::new(self.wait(
 					&open.reason,
 					since,
 					eligible.min(now + Duration::seconds(30)),
 					open.asked.as_deref(),
-				));
+				)));
 			}
 			let lease = nonce;
 			let span = if self.kind == "Provider" {
@@ -252,7 +252,12 @@ impl Probe<'_> {
 				});
 			}
 			// Wake on the next group change, or after ten seconds.
-			return Err(self.wait("resuming", release.since, now + Duration::seconds(10), None));
+			return Err(Box::new(self.wait(
+				"resuming",
+				release.since,
+				now + Duration::seconds(10),
+				None,
+			)));
 		}
 		Ok(Ticket {
 			generation: state.generation,

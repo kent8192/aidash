@@ -206,3 +206,29 @@ async fn active_semantic_read_rechecks_its_saved_underlying_source(
 		vec!["thread", "semantic_policy", "message", "message_visible"]
 	);
 }
+
+#[rstest]
+#[case::deployment_administrator("deployment_administrator", false)]
+#[tokio::test]
+async fn source_adapter_failures_stop_at_the_original_boundary(
+	mut scope: Scope,
+	#[case] fail: &'static str,
+	#[case] scoped: bool,
+) {
+	scope.fail = Some(fail);
+	scope.scoped = scoped;
+	let Error::Port(error) = source(
+		&mut scope,
+		Uuid::from_u128(2),
+		&Source::Message {
+			id: Uuid::from_u128(8),
+		},
+	)
+	.await
+	.unwrap_err() else {
+		panic!("expected opaque adapter error");
+	};
+	assert!(error.is::<std::io::Error>());
+	assert_eq!(error.to_string(), fail);
+	assert_eq!(scope.calls.last(), Some(&fail));
+}

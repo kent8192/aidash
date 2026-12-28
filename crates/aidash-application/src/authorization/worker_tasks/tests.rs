@@ -443,6 +443,37 @@ async fn child_task_creation_and_returned_record_are_both_authorized(
 	assert!(scope.outputs.is_empty());
 	assert!(scope.origin_writes.is_empty());
 }
+
+#[rstest]
+#[case::thread("thread")]
+#[case::creation_policy("task.create")]
+#[case::related("related")]
+#[case::insert("create")]
+#[case::resource("task_resource")]
+#[case::disclosure_policy("task.read")]
+#[case::output("output.task")]
+#[case::origin_write("insert_origin")]
+#[case::origin_read("origin")]
+#[tokio::test]
+async fn child_task_faults_keep_their_identity_and_stop_before_disclosure(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = create_task(&mut scope, &run, "key", &input())
+		.await
+		.err()
+		.unwrap()
+	else {
+		panic!("expected adapter fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		fail
+	);
+	assert_eq!(scope.calls.last(), Some(&fail));
+}
 #[rstest]
 #[tokio::test]
 async fn worker_delegation_remains_local_and_denies_foreign_nodes_before_task_io(
@@ -510,6 +541,34 @@ async fn an_existing_grant_cannot_hide_changed_delegation_authority(
 	assert_eq!(*refusal(&error), TaskRefusal::DelegatedUnderOtherAuthority);
 	assert_eq!(scope.calls.last(), Some(&"grant"));
 	assert!(!scope.calls.contains(&"delegate"));
+}
+
+#[rstest]
+#[case::thread("task_thread")]
+#[case::task("task_read")]
+#[case::resource("task_resource")]
+#[case::policy("task.delegate")]
+#[case::grant("grant")]
+#[case::admission("delegate")]
+#[tokio::test]
+async fn delegation_faults_do_not_become_successful_retry_replies(
+	mut scope: Scope,
+	run: RunMetadata,
+	#[case] fail: &'static str,
+) {
+	scope.fail = Some(fail);
+	let Error::Port(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent())
+		.await
+		.err()
+		.unwrap()
+	else {
+		panic!("expected adapter fault")
+	};
+	assert_eq!(
+		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+		fail
+	);
+	assert_eq!(scope.calls.last(), Some(&fail));
 }
 
 #[rstest]

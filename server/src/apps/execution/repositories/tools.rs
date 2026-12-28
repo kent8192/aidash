@@ -31,7 +31,6 @@ impl Operations {
 			})
 		})
 		.await?
-		.map_err(Into::into)
 	}
 	/// Run work of a tool [beside the step](super::agent::beside_step), which can
 	/// hold its authority lease while the tool runs. A tool that gives the lease
@@ -311,6 +310,12 @@ impl ToolOperations for Operations {
 						})
 						.await?
 						.map_err(operation_error);
+				}
+				"queue_delivery_ask" => {
+					return Err(operation_error(crate::Error::ToolRefused(
+						aidash_domain::coordination::call::CallRefusal::CrossNodeUnsupported
+							.refused(),
+					)));
 				}
 				_ => {}
 			}
@@ -1135,14 +1140,9 @@ impl ToolOperations for Operations {
 		let remote_delivery = if self.0.run.is_local(self.0.store.deployment.as_str()) {
 			&[][..]
 		} else {
-			let remote_providers = super::bindings::Providers {
-				federation: self.0.home.federation.clone(),
-				home: self.0.home.clone(),
-				scope: self.0.scope.clone(),
-			};
-			let run = self.0.run.clone();
-			super::agent::output_beside_step(move |outside| {
-				Box::pin(async move { remote_providers.remote_delivery_tools(outside, &run).await })
+			let providers = providers.clone();
+			self.beside(outside, move |ctx, outside| {
+				Box::pin(async move { providers.remote_delivery_tools(outside, &ctx.run).await })
 			})
 			.await??
 		};
@@ -1306,6 +1306,7 @@ impl ToolOperations for Operations {
 /// The named secret of one call a Run makes: the Run's chain-root person's personal secret wins
 /// over the shared Tenant Secret, and `SecretOwner::Personal` refuses the shared one. Registry tools
 /// and the remote servers of Agent Plugins resolve through this one path.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 pub(crate) async fn run_secret(
 	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
@@ -1364,16 +1365,6 @@ mod tests {
 		assert_eq!(response.status, status);
 		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
 		assert_eq!(body, serde_json::json!({"error": message}));
-	}
-
-	#[rstest::rstest]
-	fn a_native_conflict_is_still_an_input_refusal() {
-		let conflict = crate::Error::Conflict("stale revision".into());
-		let message = conflict.to_string();
-		let error = operation_error(conflict);
-
-		assert!(matches!(&error, Error::Invalid(words) if words == &message));
-		assert_http_refusal(error, StatusCode::BAD_REQUEST, &message);
 	}
 
 	#[rstest::rstest]

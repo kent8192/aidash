@@ -132,6 +132,16 @@ pub enum CallRefusal {
 	SourceListsTooManyFiles {
 		limit: u64,
 	},
+	AuthorityRevoked,
+	ParticipantReplaced,
+	SubnodeEnded,
+	ProducerUnidentifiable,
+	CrossNodeUnsupported,
+	FollowUpBudgetExhausted,
+	FollowUpDeadlineExceeded,
+	FollowUpNestedForbidden,
+	FollowUpDuplicateRefusal,
+	FollowUpCapacityWait,
 	DeliveryRefMissing,
 	DecisionVersionMissing,
 	DeliveryDecisionInvalid,
@@ -614,6 +624,56 @@ impl Explain for CallRefusal {
 					limit = *limit
 				),
 				FailsAgain,
+			),
+			Self::AuthorityRevoked => plain(
+				agent_code!("authority_revoked"),
+				statement!("The caller lacks current authority for this operation."),
+				FailsAgain,
+			),
+			Self::ParticipantReplaced => plain(
+				agent_code!("participant_replaced"),
+				statement!("The delivering Participant binding has changed."),
+				FailsAgain,
+			),
+			Self::SubnodeEnded => plain(
+				agent_code!("subnode_ended"),
+				statement!("The Subnode has ended."),
+				FailsAgain,
+			),
+			Self::ProducerUnidentifiable => plain(
+				agent_code!("producer_unidentifiable"),
+				statement!("The delivering Exit and binding cannot be identified uniquely."),
+				FailsAgain,
+			),
+			Self::CrossNodeUnsupported => plain(
+				agent_code!("cross_node_unsupported"),
+				statement!("Delivery questions must remain on the same Node."),
+				FailsAgain,
+			),
+			Self::FollowUpBudgetExhausted => plain(
+				agent_code!("follow_up_budget_exhausted"),
+				statement!("This result lineage has used both questions."),
+				FailsAgain,
+			),
+			Self::FollowUpDeadlineExceeded => plain(
+				agent_code!("follow_up_deadline_exceeded"),
+				statement!("The deadline for this result lineage has passed."),
+				FailsAgain,
+			),
+			Self::FollowUpNestedForbidden => plain(
+				agent_code!("follow_up_nested_forbidden"),
+				statement!("A Delivery Follow-up Task cannot start another one."),
+				FailsAgain,
+			),
+			Self::FollowUpDuplicateRefusal => plain(
+				agent_code!("follow_up_duplicate_refusal"),
+				statement!("The condition preventing this request is unchanged."),
+				FailsAgain,
+			),
+			Self::FollowUpCapacityWait => plain(
+				agent_code!("follow_up_capacity_wait"),
+				statement!("The queue or Deliverable has no available follow-up capacity."),
+				SameCall::MaySucceed,
 			),
 			Self::DeliveryRefMissing => plain(
 				agent_code!("delivery_ref_missing"),

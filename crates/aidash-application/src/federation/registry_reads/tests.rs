@@ -507,6 +507,25 @@ async fn a_same_tenant_node_is_decided_by_policy_alone_and_nobody_is_asked(mut s
 		("node", "aidash://sibling")
 	);
 }
+
+#[rstest]
+#[case::registry("registry.read", vec!["dependencies", "registry.read", "remember:false"])]
+#[case::discover("federation.discover", vec!["dependencies", "registry.read", "federation.discover", "remember:false"])]
+#[tokio::test]
+async fn a_same_tenant_node_still_needs_both_policies(
+	mut scope: Scope,
+	#[case] denied: &'static str,
+	#[case] calls: Vec<&str>,
+) {
+	scope.rows = vec![tenant_row("aidash://sibling", "agent")];
+	scope.denied = Some(denied);
+	assert!(
+		!reads_visible(&mut scope, &Transport::default(), Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.calls, calls);
+}
 #[rstest]
 #[tokio::test]
 async fn a_same_tenant_agent_is_named_as_the_tenant_names_it(mut scope: Scope) {

@@ -264,6 +264,46 @@ fn a_peer_that_could_not_reach_another_node_is_a_typed_unreachable_error(
 }
 
 #[rstest]
+fn an_envelope_without_a_node_or_another_code_is_not_unreachable() {
+	assert!(Unreachable::of(&json!({"code": "node_unreachable"})).is_none());
+	assert!(Unreachable::of(&json!({"code": "other", "node": "aidash://x/y"})).is_none());
+	// Without the flag the call is assumed to have taken effect.
+	assert!(
+		Unreachable::of(&json!({"code": "node_unreachable", "node": "aidash://x/y"}))
+			.unwrap()
+			.after_effect
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_home_command_outlasts_one_leaf_authority_call() {
+	struct HomePeer;
+	#[async_trait]
+	impl Peers for HomePeer {
+		async fn route(
+			&self,
+			node: &str,
+			_: &crate::federation::inbound::RequestDigest<'_>,
+		) -> Result<Route> {
+			Ok(crate::test_support::foreign_route(node))
+		}
+	}
+	struct SlowWire;
+	#[async_trait]
+	impl Transport for SlowWire {
+		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
+			tokio::time::sleep(HOME_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+			Ok(reply(200))
+		}
+	}
+	let result = Client::new(Arc::new(HomePeer), Arc::new(SlowWire))
+		.request::<Value>("aidash://home", "/scoped/execution/commands", &json!({}))
+		.await;
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_home_command_that_never_answers_ends_at_the_command_budget() {
 	struct HomePeer;
@@ -402,6 +442,20 @@ fn only_an_explicit_home_completion_conflict_can_hold_a_parent(
 	response.body = Ok(br#"{"code":"unresolved_children","error":"private detail"}"#.to_vec());
 	let result = classify_request(path, &json!({"operation": operation}), response);
 	assert_eq!(matches!(result, Err(Error::UnresolvedChildren)), refused);
+}
+
+#[rstest]
+#[case::generic(br#"{"error":"task has unresolved children"}"#)]
+#[case::other_code(br#"{"code":"authority_changed"}"#)]
+#[case::unreadable(b"unknown")]
+fn a_generic_home_conflict_does_not_mean_unresolved_children(#[case] body: &[u8]) {
+	let mut response = reply(409);
+	response.body = Ok(body.to_vec());
+	let request = json!({"operation":"run_message_complete"});
+	assert!(matches!(
+		classify_request("/scoped/execution/commands", &request, response),
+		Err(Error::Conflict(_))
+	));
 }
 
 #[test]

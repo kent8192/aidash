@@ -787,114 +787,120 @@ async fn terminal_replay_lease_admits_ended_activated_grant_without_peer_inspect
 	assert_eq!(inspections(&repository), 0);
 }
 
-#[rstest]
-#[case::revoked(
-	true,
-	TaskStatus::Completed,
-	false,
-	Uuid::from_u128(5),
-	None,
-	false,
-	None,
-	ForbiddenReason::CrossNodeGrantRevoked
-)]
-#[case::non_terminal(
-	false,
-	TaskStatus::Running,
-	false,
-	Uuid::from_u128(5),
-	None,
-	false,
-	None,
-	ForbiddenReason::CrossNodeGrantRevoked
-)]
-#[case::unadmitted(
-	false,
-	TaskStatus::Completed,
-	true,
-	Uuid::from_u128(5),
-	None,
-	false,
-	None,
-	ForbiddenReason::CrossNodeGrantRevoked
-)]
-#[case::wrong_admission(
-	false,
-	TaskStatus::Completed,
-	false,
-	Uuid::from_u128(99),
-	None,
-	false,
-	None,
-	ForbiddenReason::WrongScope
-)]
-#[case::other_owner(
-	false,
-	TaskStatus::Completed,
-	false,
-	Uuid::from_u128(5),
-	Some("other/agents/agent@1.0.0"),
-	false,
-	None,
-	ForbiddenReason::WrongScope
-)]
-#[case::hidden_reads(
-	false,
-	TaskStatus::Completed,
-	false,
-	Uuid::from_u128(5),
-	None,
-	true,
-	None,
-	ForbiddenReason::ReadRecheckFailed
-)]
-#[case::policy_denied(
-	false,
-	TaskStatus::Completed,
-	false,
-	Uuid::from_u128(5),
-	None,
-	false,
-	Some("task.execute"),
-	ForbiddenReason::PolicyDenied
-)]
-#[tokio::test]
-async fn terminal_replay_lease_refuses_revoked_non_terminal_wrong_scope_or_unauthorized_grants(
-	#[case] revoked: bool,
-	#[case] status: TaskStatus,
-	#[case] unadmitted: bool,
-	#[case] admission_id: Uuid,
-	#[case] other_owner: Option<&str>,
-	#[case] hidden_reads: bool,
-	#[case] denied_action: Option<&'static str>,
-	#[case] expected: ForbiddenReason,
-) {
-	let mut repository = SourceRepository::new();
-	repository.live = false;
-	repository.current.as_mut().unwrap().revoked = revoked;
-	repository.task.status = status;
-	repository.unadmitted = unadmitted;
-	repository.hidden_reads = hidden_reads;
-	repository.task.owner = Some(
-		other_owner
-			.map(str::to_owned)
-			.unwrap_or_else(|| aidash_domain::agent_subject(&receiver(), "agent", "1.0.0")),
-	);
-	repository.repository.state.lock().unwrap().denied = denied_action;
-	let result = crate::OutsideTx::test_root(async |outside| {
-		use_case::terminal_replay_lease(
-			outside,
-			&repository,
-			&receiver(),
-			Uuid::from_u128(4),
-			admission_id,
-		)
-		.await
-	})
-	.await;
-	assert!(
-		matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
-		"expected {expected:?}, got {:?}",
-		result.err()
-	);
+mod terminal_replay_lease_cases {
+	// rstest 0.26.1 drops function-level allows from tests with cases.
+	#![allow(clippy::too_many_arguments)]
+	use super::*;
+
+	#[rstest]
+	#[case::revoked(
+		true,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::non_terminal(
+		false,
+		TaskStatus::Running,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::unadmitted(
+		false,
+		TaskStatus::Completed,
+		true,
+		Uuid::from_u128(5),
+		None,
+		false,
+		None,
+		ForbiddenReason::CrossNodeGrantRevoked
+	)]
+	#[case::wrong_admission(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(99),
+		None,
+		false,
+		None,
+		ForbiddenReason::WrongScope
+	)]
+	#[case::other_owner(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		Some("other/agents/agent@1.0.0"),
+		false,
+		None,
+		ForbiddenReason::WrongScope
+	)]
+	#[case::hidden_reads(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		true,
+		None,
+		ForbiddenReason::ReadRecheckFailed
+	)]
+	#[case::policy_denied(
+		false,
+		TaskStatus::Completed,
+		false,
+		Uuid::from_u128(5),
+		None,
+		false,
+		Some("task.execute"),
+		ForbiddenReason::PolicyDenied
+	)]
+	#[tokio::test]
+	async fn terminal_replay_lease_refuses_revoked_non_terminal_wrong_scope_or_unauthorized_grants(
+		#[case] revoked: bool,
+		#[case] status: TaskStatus,
+		#[case] unadmitted: bool,
+		#[case] admission_id: Uuid,
+		#[case] other_owner: Option<&str>,
+		#[case] hidden_reads: bool,
+		#[case] denied_action: Option<&'static str>,
+		#[case] expected: ForbiddenReason,
+	) {
+		let mut repository = SourceRepository::new();
+		repository.live = false;
+		repository.current.as_mut().unwrap().revoked = revoked;
+		repository.task.status = status;
+		repository.unadmitted = unadmitted;
+		repository.hidden_reads = hidden_reads;
+		repository.task.owner = Some(
+			other_owner
+				.map(str::to_owned)
+				.unwrap_or_else(|| aidash_domain::agent_subject(&receiver(), "agent", "1.0.0")),
+		);
+		repository.repository.state.lock().unwrap().denied = denied_action;
+		let result = crate::OutsideTx::test_root(async |outside| {
+			use_case::terminal_replay_lease(
+				outside,
+				&repository,
+				&receiver(),
+				Uuid::from_u128(4),
+				admission_id,
+			)
+			.await
+		})
+		.await;
+		assert!(
+			matches!(result, Err(Error::ForbiddenBecause(reason)) if reason == expected),
+			"expected {expected:?}, got {:?}",
+			result.err()
+		);
+	}
 }

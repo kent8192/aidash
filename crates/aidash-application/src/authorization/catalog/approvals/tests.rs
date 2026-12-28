@@ -241,6 +241,31 @@ async fn approving_again_never_changes_an_existing_agent_subject() {
 	assert_eq!(fixture.saved, 1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn withdrawing_a_dependency_is_not_blocked() {
+	// Arrange
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	// Act
+	let result = approve(&mut fixture, &[approval("model", false)]).await;
+	// Assert
+	assert!(result.is_ok(), "{result:?}");
+	assert_eq!(fixture.writes[0], "approve:model:false");
+}
+
+#[rstest]
+#[tokio::test]
+async fn context_recovery_needs_no_separate_model_approval() {
+	let mut fixture = Fixture::new(vec![agent("model", &[]), model()]);
+	fixture.approved.insert(("model".into(), "1.0.0".into()));
+	assert!(
+		approve(&mut fixture, &[approval("agent", true)])
+			.await
+			.is_ok()
+	);
+}
+
 fn node() -> aidash_domain::nodes::NodeAddress {
 	NODE.parse().unwrap()
 }

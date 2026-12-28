@@ -1442,6 +1442,64 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn empty_media_observation_consumes_a_step(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Media observation retry", "Inspect").await;
+	assert!(
+		Harness {
+			federation: f.clone()
+		}
+		.worker_once()
+		.await
+		.unwrap()
+	);
+	let worker = Uuid::new_v4();
+	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
+	// Runs have no step limit any more (#1009); the observation still counts
+	// as one step.
+	leased.step = 3;
+
+	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(json!({
+		"included_input_seq":0,
+		"response":{"text":"", "tool_calls":[], "input_tokens":1, "output_tokens":1, "usage_complete":true},
+		"cursor":0,
+		"deferred_human_media":true,
+		"media_inferred_seq_before_response":0,
+		"observed_input_seq_before_response":0
+	}))));
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
+		.await
+		.unwrap();
+	assert!(
+		Harness {
+			federation: f.clone()
+		}
+		.worker_once()
+		.await
+		.unwrap()
+	);
+	let retried = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
+	assert_eq!(retried.phase().as_str(), "THINKING");
+	assert_eq!(retried.step, 4);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn reference_only_inputs_suppress_uninformed_tool_calls(
 	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
@@ -1758,6 +1816,51 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 		.collect();
 	assert_eq!(published.len(), 1);
 	assert_eq!(published[0].run_id, Some(run.id));
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn run_message_limit_rejects_oversized_input_before_recording_it(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Run message budget", "Respond").await;
+	let path = format!("/api/executions/{}/message", run.id);
+	let large = "x".repeat(32_768);
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&path,
+		json!({"content":large,"idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		test_root(async |outside| f.store.run_inputs(outside, &TEST_FIXTURE, run.id).await)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert!(
+		!aidash_server::database::test_root(async |outside| f
+			.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await)
+		.await
+		.unwrap()
+		.messages
+		.iter()
+		.any(|message| message.content == large)
+	);
+	assert_eq!(
+		common::post(&app, &token, &path, json!({"content":"short correction"}))
+			.await
+			.0,
+		200
+	);
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2393,6 +2496,151 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	assert!(past_worker.is_ok(), "{past_worker:?}");
 	let error = past_sender.expect_err("ending waits for the inbox sender");
 	assert!(error.has_database_code("55P03"), "{error:?}");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+
+	let provider = MockServiceWorker::new();
+	let effect_calls = Arc::new(AtomicUsize::new(0));
+	let model_turns = Arc::new(AtomicUsize::new(0));
+	{
+		let effect_calls = effect_calls.clone();
+		provider.handle(rest::post("/effect").respond_with(move |_| {
+			let n = effect_calls.fetch_add(1, Ordering::SeqCst) + 1;
+			MockResponse::json(json!({"status": "ok", "invoked": n}))
+		}));
+	}
+	{
+		let model_turns = model_turns.clone();
+		provider.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+			let turn = model_turns.fetch_add(1, Ordering::SeqCst);
+			let message = if turn == 0 {
+				json!({
+					"role": "assistant",
+					"content": "Calling the approved tool while publishing interim text.",
+					"tool_calls": [{
+						"id": "call-mixed-1",
+						"type": "function",
+						"function": {
+							"name": "plugin_0",
+							"arguments": json!({"step": 1}).to_string()
+						}
+					}]
+				})
+			} else {
+				json!({
+						"role": "assistant",
+						"content": "Final answer after tool adoption."
+				})
+			};
+			let finish = if message.get("tool_calls").is_some() {
+				"tool_calls"
+			} else {
+				"stop"
+			};
+			MockResponse::json(json!({
+				"choices": [{"index": 0, "finish_reason": finish, "message": message}],
+				"usage": {"prompt_tokens": 2, "completion_tokens": 2}
+			}))
+		}));
+	}
+	provider.start().await;
+
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let app = fixture.application;
+	app.context.set_singleton(f.clone());
+	let (_, token) = bootstrap_subject(&f, &app, &provider.url()).await;
+
+	let leaf = root_run(
+		&f,
+		&app,
+		&token,
+		"Mixed text and tool",
+		"Run tool and explain",
+	)
+	.await;
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	let mut mixed_epoch = None;
+	for _ in 0..8 {
+		worker.worker_once().await.unwrap();
+		let current = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+		if let Ok(call) = current.state.tool() {
+			mixed_epoch.get_or_insert(call.response_epoch);
+		}
+		if current.phase().is_terminal() {
+			break;
+		}
+	}
+	let finished_leaf = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+	assert_eq!(
+		finished_leaf.phase(),
+		aidash_server::domain::RunPhase::Completed,
+		"{:?}",
+		finished_leaf.causes
+	);
+	assert_eq!(
+		effect_calls.load(Ordering::SeqCst),
+		1,
+		"tool call must be adopted under the same step lease after interim text publication"
+	);
+	let expected_key = format!(
+		"{}:{}:output",
+		leaf.id,
+		mixed_epoch.expect("mixed response")
+	);
+	let leaf_messages: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+		"SELECT id, idempotency_key, run_id, content FROM messages \
+		 WHERE thread_id = $1 AND content = 'Calling the approved tool while publishing interim text.'",
+	)
+	.bind(leaf.thread_id)
+	.fetch_all(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(leaf_messages.len(), 1, "{leaf_messages:?}");
+	let (msg_id, msg_key, msg_run, _) = &leaf_messages[0];
+	assert_eq!(msg_key.as_deref(), Some(expected_key.as_str()));
+	assert_eq!(*msg_run, Some(leaf.id));
+	let (pub_scope, pub_audience, pub_producer): (String, Uuid, Option<Uuid>) = sqlx::query_as(
+		"SELECT audience_scope, audience_id, producer_run_id \
+		 FROM authorization_publications WHERE resource_kind = 'message' AND resource_id = $1",
+	)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(pub_scope, "thread");
+	assert_eq!(pub_audience, leaf.thread_id);
+	assert_eq!(pub_producer, Some(leaf.id));
+	let output_edges: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_run_outputs \
+		 WHERE run_id = $1 AND resource_kind = 'message' AND resource_id = $2",
+	)
+	.bind(leaf.id)
+	.bind(msg_id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(output_edges, 1);
+	let adopted_invocations: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM invocations WHERE run_id = $1 AND status = 'COMPLETED'",
+	)
+	.bind(leaf.id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(adopted_invocations, 1);
+
 	cleanup(f, &url, &schema).await;
 }
 

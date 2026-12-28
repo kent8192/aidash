@@ -652,6 +652,33 @@ async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
 	assert!(w.row().await.is_none());
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	w.pause(true).await;
+	let (status, sent) = common::request(
+		&w.app,
+		&alice,
+		"POST",
+		&format!("/api/executions/{}/message", w.run),
+		json!({"content": "Use the shared notes instead.", "idempotency_key": Uuid::new_v4().to_string()}),
+	)
+	.await;
+	assert_eq!(status, 200, "{sent}");
+	let (status, declined) = w.decline(&alice, &w.key()).await;
+	assert_eq!(status, 200, "{declined}");
+	let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM run_inputs WHERE run_id = $1")
+		.bind(w.run)
+		.fetch_one(w.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(messages, 1);
+}
+
 impl World {
 	async fn edit_policy(&self, edit: impl FnOnce(&mut Value)) {
 		let current = aidash_server::database::test_root(async |outside| {

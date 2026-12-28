@@ -456,6 +456,28 @@ async fn idempotent_replay_rejects_different_request_bytes_without_projection(
 
 #[rstest]
 #[tokio::test]
+async fn stale_revision_returns_a_recovery_hint(
+	mut scope: Scope,
+	run: RunMetadata,
+	input: ShellRequest,
+) {
+	scope.area.revision = 8;
+	let error = prepare(&mut scope, &run, input, "shell", json!({}), Ok(()))
+		.await
+		.unwrap_err();
+	let response =
+		aidash_domain::capabilities::errors::CapabilityError::message(409, &error.to_string());
+	let value = serde_json::to_value(response).unwrap();
+	assert_eq!(value["code"], "AREA_REVISION_CHANGED");
+	assert_eq!(value["details"]["current_revision"], 8);
+	assert_eq!(
+		value["message"],
+		"AREA_REVISION_CHANGED: the working area is at revision 8; retry with expected_revision 8"
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn duty_shell_admission_persists_thread_hint_and_serializes_command_request(
 	mut scope: Scope,
 	run: RunMetadata,

@@ -574,4 +574,26 @@ mod reference_tests {
 			wav: false,
 		})
 	}
+
+	/// An unavailable Thread Attachment resolves to its omission text only and
+	/// takes no image capacity; a resolved image still does.
+	#[test]
+	fn an_omission_only_selection_is_unavailable_but_an_image_is_not() {
+		let omitted = reference(
+			attachment(),
+			&[ContentPart::Text("Attachment unavailable".into())],
+		);
+		assert!(omitted.unavailable && !omitted.audio);
+		let image = reference(
+			attachment(),
+			&[
+				ContentPart::Text("Attachment: plot.png".into()),
+				ContentPart::Image {
+					media_type: "image/png".into(),
+					bytes: vec![0; 4],
+				},
+			],
+		);
+		assert!(!image.unavailable && !image.audio);
+	}
 }

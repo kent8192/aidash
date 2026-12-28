@@ -147,6 +147,7 @@ builtin_tools! {
 		ConductorAsk = "conductor_ask",
 		QueueEnqueue = "queue_enqueue",
 		QueueDeliveryRead = "queue_delivery_read",
+		QueueDeliveryAsk = "queue_delivery_ask",
 		QueueDeliveryDecide = "queue_delivery_decide",
 		QueueWaveRead = "queue_wave_read",
 		ReportInvalidInput = "report_invalid_input",
@@ -293,6 +294,7 @@ impl BuiltinTool {
 			| Self::TopologyRequest
 			| Self::ConductorAsk
 			| Self::QueueEnqueue
+			| Self::QueueDeliveryAsk
 			| Self::QueueDeliveryDecide
 			| Self::ReportInvalidInput
 			| Self::WorkHandoff

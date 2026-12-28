@@ -169,18 +169,11 @@ impl Model for RunCardWriterModel {
 			observed_input_seq: 0,
 			lease_owner: None,
 		};
-		let make_req_slot = || {
-			SettleRequestSlot::from_persisted(
-				Self::run_id(),
-				Self::req_id(),
-				Self::card_id(),
-				1,
-				0,
-				w.settle_failures,
-				None,
-				None,
-			)
-		};
+		let make_req_slot =
+			|| {
+				SettleRequestSlot::new(Self::run_id(), Self::req_id(), Self::card_id(), 1)
+					.with_history(0, w.settle_failures, None, None)
+			};
 		match action {
 			Action::InterventionFailAndYield => {
 				let mut sched = CardDispatchScheduler::new(4, 10_000);

@@ -978,6 +978,18 @@ async fn an_image_that_keeps_changing_stays_due() {
 	}
 }
 
+#[rstest]
+#[case::planning("image")]
+#[case::reading("read_image")]
+#[tokio::test]
+async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep(#[case] step: &str) {
+	let fixture = image_fixture();
+	fixture.fault(step);
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
+	assert!(fixture.has("failed"));
+	assert!(!fixture.has("embed_image"));
+}
+
 #[tokio::test]
 async fn exhausted_indexing_commits_the_failure_without_another_automatic_retry() {
 	let f = Fixture::default();

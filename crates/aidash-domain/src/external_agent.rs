@@ -804,6 +804,17 @@ mod tests {
 		AcpProfileKey::new("brave-otter-123", "alice", Harness::ClaudeCode).unwrap()
 	}
 
+	#[rstest]
+	#[case(Offering::SelfHosted, ClaudeAuthMode::SubscriptionOAuth)]
+	#[case(Offering::Cloud, ClaudeAuthMode::ApiKeyGateway)]
+	#[case(Offering::Dedicated, ClaudeAuthMode::ApiKeyGateway)]
+	fn claude_auth_mode_follows_offering_policy(
+		#[case] offering: Offering,
+		#[case] expected: ClaudeAuthMode,
+	) {
+		assert_eq!(ClaudeAuthMode::for_offering(offering), expected);
+	}
+
 	#[test]
 	fn an_agent_can_neither_select_nor_see_the_sources_of_the_host() {
 		let id = Uuid::from_u128(1);

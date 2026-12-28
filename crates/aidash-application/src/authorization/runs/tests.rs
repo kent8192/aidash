@@ -385,6 +385,18 @@ async fn an_invalidated_run_is_refused_with_its_cause_to_the_person_who_could_re
 	assert!(!state.calls.contains(&"control".into()));
 	assert!(!state.calls.contains(&"notify".into()));
 }
+
+#[rstest]
+#[tokio::test]
+async fn another_semantic_pause_is_still_resumed_through_the_read_walk(repository: Repository) {
+	repository.0.lock().unwrap().raw.as_mut().unwrap().pending["recovery"]["semantic_reason"] =
+		json!("retries_exhausted");
+	let run = test_root(async |outside| resume(&repository, outside, id(1)).await)
+		.await
+		.unwrap();
+	assert_eq!(run.control, RunControl::Active);
+	assert_eq!(repository.0.lock().unwrap().calls, expected());
+}
 #[rstest]
 #[case::completed(RunPhase::Completed, RunControl::Active)]
 #[case::failed(RunPhase::Failed, RunControl::Active)]

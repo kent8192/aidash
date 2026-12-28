@@ -139,7 +139,9 @@ async fn handle_once(
 		};
 		if matches!(
 			input.operation.as_str(),
-			super::queue_deliveries::READ_OPERATION | super::queue_deliveries::DECIDE_OPERATION
+			super::queue_deliveries::READ_OPERATION
+				| super::queue_deliveries::ASK_OPERATION
+				| super::queue_deliveries::DECIDE_OPERATION
 		) {
 			let result = super::queue_deliveries::handle(
 				&mut access,

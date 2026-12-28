@@ -4,6 +4,8 @@ status: accepted
 
 # Goal judges share working context and can investigate evidence
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Evidence Requirements, Evidence Wait and proof-only Judgment Holds end. Missing observations or unprovable facts escalate to the Conductor or requester instead of looping or blocking on mandatory proof checks.
+
 [Issue #2607](https://github.com/kent8192/aidash/issues/2607) tracks adoption.
 This decision amends ADRs 0161 and 0211 for newly started work.
 

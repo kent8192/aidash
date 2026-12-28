@@ -688,6 +688,7 @@ impl Service {
 
 	/// The form has validated its single-line, 8 KiB UTF-8 value. Ordinary
 	/// Tenant Secret management retains its printable ASCII input contract.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the setting and its request.
 	pub async fn put_setting(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -724,6 +725,7 @@ impl Service {
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the validated input and its request.
 	async fn put_validated(
 		&self,
 		outside: &mut crate::OutsideTx,

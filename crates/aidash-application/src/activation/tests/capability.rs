@@ -81,6 +81,30 @@ async fn an_old_worker_leaves_a_gated_run_untouched_until_a_capable_one_claims_i
 	assert!(claimed.lease_owner.is_some());
 }
 
+#[rstest]
+#[case::old_worker(OLD_WORKER)]
+#[case::new_worker(NEW_WORKER)]
+#[tokio::test]
+async fn a_run_in_the_legacy_format_is_claimable_by_every_worker(
+	repository: Repository,
+	#[case] worker: &'static [PersistedCapability],
+) {
+	// Arrange: nothing in the persisted state needs a capability.
+	assert!(
+		encode(&RunState::Ready(ReadyState {}), &Default::default())
+			.unwrap()
+			.get("requires")
+			.is_none()
+	);
+	deploy(&repository, worker);
+
+	// Act
+	let claimed = lease_as(&repository).await;
+
+	// Assert
+	assert_eq!(claimed.unwrap().revision, 8);
+}
+
 /// Every capability a worker built before #2014 advertises: it renders Skill
 /// source envelopes with their integrity pins.
 const PINNED_SKILL_WORKER: &[PersistedCapability] = &[

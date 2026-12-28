@@ -105,6 +105,7 @@ impl PlanConnections {
 	/// names its loopback listener's port. Otherwise the server listens on a
 	/// free loopback port itself; when it cannot, the owner pastes the
 	/// callback URL from a port nothing listens on.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn start(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

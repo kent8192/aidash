@@ -827,6 +827,7 @@ impl Executor<'_> {
 	}
 
 	/// Fix and save the turn after `last`. The next step admits its job.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	async fn start_turn(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -876,6 +877,7 @@ impl Executor<'_> {
 		.await
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	async fn prepare_turn(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

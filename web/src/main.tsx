@@ -1,7 +1,15 @@
 import { finishSettingAuthorization } from "./collaboration/setting-authorization";
 import { ConnectionOutcomeBanner } from "./connections/install";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { DisplayProvider } from "./record-view";
@@ -1078,7 +1086,7 @@ function Dashboard({
     }
   };
   const data = nodes.pending ? undefined : nodeState;
-  useEffect(() => {
+  const openFocusedRun = useEffectEvent(() => {
     if (
       !connected ||
       administratorContext ||
@@ -1102,20 +1110,14 @@ function Dashboard({
     if (ownerThread?.node && ownerThread.node !== remembered.selected?.name) {
       nodes.select(ownerThread.node);
     }
+    go("collaboration", { channel: targetRun.thread_id, focus: "" });
+    open({ kind: "run", run: targetRun, node: runNode });
+  });
+  useEffect(() => {
+    if (!connected || !route.focus || !data) return;
     let cancelled = false;
     queueMicrotask(() => {
-      if (cancelled) return;
-      void navigate({
-        to: "/$section",
-        params: { section: "collaboration" },
-        search: {
-          channel: targetRun.thread_id,
-          focus: "",
-          view: undefined,
-        },
-      });
-      setError("");
-      setSelection({ kind: "run", run: targetRun, node: runNode });
+      if (!cancelled) openFocusedRun();
     });
     return () => {
       cancelled = true;
@@ -1130,7 +1132,6 @@ function Dashboard({
     everything,
     nodes,
     remembered.selected?.name,
-    navigate,
   ]);
   if (!connected)
     return (

@@ -159,3 +159,16 @@ async fn preview_peer_denial_reaches_the_viewer_as_forbidden(
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 }
+
+#[rstest]
+#[tokio::test]
+async fn missing_remote_preview_resource_is_not_an_internal_failure(
+	repository: Repository,
+	mut transport: Transport,
+) {
+	transport.status = 404;
+	let result = federation(Arc::new(repository), Arc::new(transport))
+		.request::<Value>("aidash://remote", "POST", "/scoped/previews/tickets", None)
+		.await;
+	assert!(matches!(result, Err(Error::NotFound(_))));
+}

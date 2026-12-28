@@ -1922,6 +1922,32 @@ mod openrouter {
 	}
 
 	#[tokio::test]
+	async fn context_overflow_and_provider_rejections_are_mapped_like_chat() {
+		let app = Router::new().route(
+			"/v1/responses",
+			post(|| async {
+				(
+					StatusCode::BAD_REQUEST,
+					Json(json!({"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens"}})),
+				)
+			}),
+		);
+		let calls = Arc::new(AtomicUsize::new(0));
+		let (provider, _server) =
+			openrouter_provider(app, config("http://unused", true), calls).await;
+		assert!(matches!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(outside, request(), &Recorder::default())
+					.await
+			))
+			.await,
+			Err(Error::ContextOverflow)
+		));
+	}
+
+	#[tokio::test]
 	async fn openrouter_responses_requires_a_provider_credential() {
 		let mut config = config("http://unused", true);
 		config.provider_credential = None;

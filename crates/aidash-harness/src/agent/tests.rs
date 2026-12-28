@@ -2262,7 +2262,7 @@ impl ExecutionEnvironment for Backend {
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
-		goal: Option<&str>,
+		_goal: Option<&str>,
 		_attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
 		let attachment_digests = self
@@ -2307,12 +2307,6 @@ impl ExecutionEnvironment for Backend {
 			verified_reads,
 			verified_publications,
 			outside_versions,
-			commands: goal
-				.map(aidash_domain::goal::evidence::named_commands)
-				.unwrap_or_default()
-				.into_iter()
-				.map(|command| (command, None))
-				.collect(),
 			..Default::default()
 		})
 	}
@@ -4828,6 +4822,40 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 
 #[rstest]
 #[tokio::test]
+async fn truncated_native_summary_retries_with_whole_model_turns(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	*state.summary_truncations.lock().unwrap() = 1;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	for i in 0..20 {
+		let id = format!("call-{i}");
+		fixture.run.context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: i,
+			text: "working".into(),
+			calls: vec![id.clone()],
+			reasoning: None,
+		});
+		fixture.run.context.push(ContextEvent::tool(
+			call(&id, "read", json!({})),
+			json!("data"),
+		));
+	}
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	fixture.run.context.offload_reads.summary_pending = true;
+	advance_sources(&mut fixture).await.unwrap();
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 2);
+	let first = attempts[0].0.source_through_seq;
+	let second = attempts[1].0.source_through_seq;
+	assert_eq!(second * 2, first);
+	assert_eq!(second % 2, 0, "a call and its result must stay together");
+	assert_eq!(attempts[1].1, Some(Outcome::Adopted));
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_offloaded_original_larger_than_the_summarizer_window_stays_a_marker(
 	mut fixture: Fixture,
 ) {
@@ -5284,6 +5312,33 @@ async fn flooding_progress_stays_bounded_and_counts_drops(fixture: Fixture) {
 			.all(|item| serde_json::to_vec(item).unwrap().len() <= MAX_PROGRESS_ITEM_BYTES)
 	);
 	drop(progress);
+	assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Accepted]]);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn failed_progress_append_stops_display_but_not_inference(fixture: Fixture) {
+	// Arrange
+	let mut fixture = thinking(fixture);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().fail_append = true;
+	fixture.backend.script(vec![
+		text("Completed "),
+		Step::Sleep(FLUSH_INTERVAL * 2),
+		text("task"),
+		Step::Sleep(FLUSH_INTERVAL * 2),
+	]);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	let calls = fixture.backend.calls();
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "inference.append")
+			.count(),
+		1
+	);
+	assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
 	assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Accepted]]);
 }
 
@@ -10753,170 +10808,176 @@ async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_r
 	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 }
 
-#[rstest]
-#[case::conductor_auto(
-	"aidash.conductor",
-	None,
-	None,
-	false,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::conductor_override_5m(
-	"aidash.conductor",
-	Some(PromptCacheTtl::FiveMinutes),
-	None,
-	false,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
-)]
-#[case::board_participant(
-	"agent",
-	None,
-	None,
-	true,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::moderator_participant(
-	"agent",
-	None,
-	None,
-	false,
-	true,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::asking_participant_role(
-	"agent",
-	None,
-	None,
-	false,
-	false,
-	true,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::asking_participant_tool(
-	"agent",
-	None,
-	None,
-	false,
-	false,
-	false,
-	true,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::single_stint_worker(
-	"agent",
-	None,
-	None,
-	false,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
-)]
-#[case::worker_override_1h(
-	"agent",
-	Some(PromptCacheTtl::OneHour),
-	None,
-	false,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
-)]
-#[case::openai_gpt6_clamps_conductor_1h_to_5m(
-	"aidash.conductor",
-	Some(PromptCacheTtl::OneHour),
-	Some("openai/gpt-6.1-terra"),
-	false,
-	false,
-	false,
-	false,
-	aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
-)]
-#[tokio::test]
-async fn role_aware_prompt_cache_ttl_resolves_across_roles_and_routes(
-	mut canonical: Fixture,
-	#[case] agent_id: &str,
-	#[case] ttl: Option<PromptCacheTtl>,
-	#[case] model_id: Option<&'static str>,
-	#[case] board: bool,
-	#[case] moderator: bool,
-	#[case] asks: bool,
-	#[case] ask_tool: bool,
-	#[case] expected: aidash_domain::provider::cache::ResolvedCacheTtl,
-) {
-	use aidash_domain::provider::cache::ResolvedCacheTtl;
-	use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
+mod role_aware_prompt_cache_ttl_cases {
+	// rstest 0.26.1 drops function-level allows from tests with cases.
+	#![allow(clippy::too_many_arguments)]
+	use super::*;
 
-	explicit_cache(&mut canonical);
-	canonical.run.agent_id = agent_id.into();
-	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
-	state.prompt_cache_ttl = ttl;
-	state.explicit_cache_model_id = model_id;
-	if ask_tool {
-		state.tools.push("ask");
-	}
-	if board || moderator || asks {
-		canonical.run.context.role_prompt = Some(Pinned::new(
-			Requester::PersonThroughConductor,
-			Position::Participant(Participant {
-				board,
-				moderator,
-				asks,
-				..Default::default()
-			}),
-		));
-	} else if agent_id != aidash_domain::tool::conductor::ID {
-		canonical.run.context.role_prompt = Some(Pinned::new(
-			Requester::PersonThroughConductor,
-			Position::Participant(Participant {
-				entry: true,
-				exit: true,
-				..Default::default()
-			}),
-		));
-	}
+	#[rstest]
+	#[case::conductor_auto(
+		"aidash.conductor",
+		None,
+		None,
+		false,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::conductor_override_5m(
+		"aidash.conductor",
+		Some(PromptCacheTtl::FiveMinutes),
+		None,
+		false,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+	)]
+	#[case::board_participant(
+		"agent",
+		None,
+		None,
+		true,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::moderator_participant(
+		"agent",
+		None,
+		None,
+		false,
+		true,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::asking_participant_role(
+		"agent",
+		None,
+		None,
+		false,
+		false,
+		true,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::asking_participant_tool(
+		"agent",
+		None,
+		None,
+		false,
+		false,
+		false,
+		true,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::single_stint_worker(
+		"agent",
+		None,
+		None,
+		false,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+	)]
+	#[case::worker_override_1h(
+		"agent",
+		Some(PromptCacheTtl::OneHour),
+		None,
+		false,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::OneHour
+	)]
+	#[case::openai_gpt6_clamps_conductor_1h_to_5m(
+		"aidash.conductor",
+		Some(PromptCacheTtl::OneHour),
+		Some("openai/gpt-6.1-terra"),
+		false,
+		false,
+		false,
+		false,
+		aidash_domain::provider::cache::ResolvedCacheTtl::FiveMinutes
+	)]
+	#[tokio::test]
+	async fn role_aware_prompt_cache_ttl_resolves_across_roles_and_routes(
+		mut canonical: Fixture,
+		#[case] agent_id: &str,
+		#[case] ttl: Option<PromptCacheTtl>,
+		#[case] model_id: Option<&'static str>,
+		#[case] board: bool,
+		#[case] moderator: bool,
+		#[case] asks: bool,
+		#[case] ask_tool: bool,
+		#[case] expected: aidash_domain::provider::cache::ResolvedCacheTtl,
+	) {
+		use aidash_domain::provider::cache::ResolvedCacheTtl;
+		use aidash_domain::role_prompts::{Participant, Pinned, Position, Requester};
 
-	let _ = advance_sources(&mut canonical).await;
-
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert_eq!(requests.len(), 1);
-	assert!(requests[0].cache_breakpoints);
-	assert_eq!(requests[0].cache_ttl, Some(expected));
-	let body = requests[0].input_body();
-	match expected {
-		ResolvedCacheTtl::OneHour => {
-			assert_eq!(
-				body["messages"][0]["content"][0]["cache_control"],
-				json!({"type":"ephemeral","ttl":"1h"})
-			);
+		explicit_cache(&mut canonical);
+		canonical.run.agent_id = agent_id.into();
+		let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+		state.prompt_cache_ttl = ttl;
+		state.explicit_cache_model_id = model_id;
+		if ask_tool {
+			state.tools.push("ask");
 		}
-		ResolvedCacheTtl::FiveMinutes => {
-			assert_eq!(
-				body["messages"][0]["content"][0]["cache_control"],
-				json!({"type":"ephemeral"})
-			);
+		if board || moderator || asks {
+			canonical.run.context.role_prompt = Some(Pinned::new(
+				Requester::PersonThroughConductor,
+				Position::Participant(Participant {
+					board,
+					moderator,
+					asks,
+					..Default::default()
+				}),
+			));
+		} else if agent_id != aidash_domain::tool::conductor::ID {
+			canonical.run.context.role_prompt = Some(Pinned::new(
+				Requester::PersonThroughConductor,
+				Position::Participant(Participant {
+					entry: true,
+					exit: true,
+					..Default::default()
+				}),
+			));
 		}
+
+		let _ = advance_sources(&mut canonical).await;
+
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 1);
+		assert!(requests[0].cache_breakpoints);
+		assert_eq!(requests[0].cache_ttl, Some(expected));
+		let body = requests[0].input_body();
+		match expected {
+			ResolvedCacheTtl::OneHour => {
+				assert_eq!(
+					body["messages"][0]["content"][0]["cache_control"],
+					json!({"type":"ephemeral","ttl":"1h"})
+				);
+			}
+			ResolvedCacheTtl::FiveMinutes => {
+				assert_eq!(
+					body["messages"][0]["content"][0]["cache_control"],
+					json!({"type":"ephemeral"})
+				);
+			}
+		}
+		assert_eq!(
+			*canonical.backend.0.cache_decisions.lock().unwrap(),
+			[CacheDecision {
+				resolution: CacheResolution::Markers,
+				breakpoints: true,
+				cache_ttl: Some(expected),
+			}]
+		);
 	}
-	assert_eq!(
-		*canonical.backend.0.cache_decisions.lock().unwrap(),
-		[CacheDecision {
-			resolution: CacheResolution::Markers,
-			breakpoints: true,
-			cache_ttl: Some(expected),
-		}]
-	);
 }
 
 #[rstest]

@@ -281,6 +281,10 @@ class PreviewTlsTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
                 self.assertEqual(self.cluster.get("persistentvolume", "aidash-preview-tls")["spec"]["claimRef"]["namespace"], "aidash-pr-1")
 
+    def test_preview_volume_must_reference_the_managed_disk(self):
+        with self.assertRaises(Refused):
+            kube.bind_preview_tls(self.cluster, "pr-2", HANDLE.replace("aidash-preview-tls", "other"))
+
 
 class WildcardTlsTests(unittest.TestCase):
     @classmethod
@@ -322,6 +326,15 @@ class WildcardTlsTests(unittest.TestCase):
                 kube.install_preview_tls(cluster, identity, cert, private)
         self.assertEqual(cluster.secret("aidash-pr-2", "aidash-preview-tls")["tls.key"], key)
 
+    def test_environment_without_live_pods_is_already_sealed(self):
+        # A stop whose node pool apply failed leaves every workload at zero; there is
+        # no edge to exec into and no producer, so sealing never restores writers.
+        self.workloads(edge=0, writers=0, dependencies=0)
+        self.assertTrue(kube.seal(self.cluster, "test"))
+        self.assertTrue(kube.seal(self.cluster, "pr-9"))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
+
 
 class SealAndMigrationTests(unittest.TestCase):
     def setUp(self):
@@ -360,6 +373,16 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
         self.assertIsNotNone(self.cluster.get("persistentvolumeclaim", kube.JOURNAL_CLAIM, "aidash-test"))
 
+    def test_leftover_issuer_pod_cannot_block_a_seal_or_count_as_a_writer(self):
+        issuer = {"metadata": {"labels": {"app.kubernetes.io/component": "bootstrap-issuer"}},
+                  "status": {"phase": "Running", "containerStatuses": [{"state": {"running": {}}}]}}
+        def items(kind, namespace, selector=None):
+            return [issuer] if kind == "pods" and selector is None else []
+        with patch.object(self.cluster, "items", items):
+            self.assertFalse(kube.running_producers(self.cluster, "aidash-test"))
+            self.assertTrue(kube.seal(self.cluster, "test"))
+        self.assertEqual(self.calls, [])
+
     def test_a_started_runner_still_requires_an_idle_observation(self):
         # Crashing writers alone do not prove the Environment idle: the Runner may hold a Run.
         self.workloads(edge=1, writers=1, dependencies=1)
@@ -368,6 +391,30 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertFalse(kube.seal(self.cluster, "test"))
         self.assertIn(("observe", "test"), self.calls)
         self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 1)
+
+    def test_missing_sandbox_namespace_cannot_skip_observation(self):
+        self.workloads(edge=1, writers=1, dependencies=1)
+        self.cluster.workload("deployment", "aidash-test", "app-execution-runner", 0)
+        self.cluster.crashing |= {"app-aidash-server", "app-aidash-worker"}
+        del self.cluster.objects[self.cluster.key("namespace", "aidash-test-sandbox")]
+        self.cluster.script = ["error"]
+        self.assertFalse(kube.seal(self.cluster, "test"))
+
+    def test_unavailable_runner_with_sandbox_pod_cannot_skip_observation(self):
+        self.workloads(edge=1, writers=1, dependencies=1)
+        self.cluster.workload("deployment", "aidash-test", "app-execution-runner", 0)
+        self.cluster.crashing |= {"app-aidash-server", "app-aidash-worker"}
+        self.cluster.workload("deployment", "aidash-test-sandbox", "surviving-execution", 1)
+        self.cluster.script = ["error"]
+        self.assertFalse(kube.seal(self.cluster, "test"))
+        self.assertIn(("observe", "test"), self.calls)
+
+    def test_crash_looping_runner_cannot_skip_observation(self):
+        self.workloads(edge=1, writers=1, dependencies=1)
+        self.cluster.crashing |= {"app-aidash-server", "app-aidash-worker", "app-execution-runner"}
+        self.cluster.script = ["error"]
+        self.assertFalse(kube.seal(self.cluster, "test"))
+        self.assertIn(("observe", "test"), self.calls)
 
     def test_migration_pod_satisfies_the_copied_co_location_term(self):
         # As rendered by the app chart when server and worker share the RWO claims.
@@ -588,6 +635,17 @@ class SealAndMigrationTests(unittest.TestCase):
         patched.assert_not_called()
         self.assertEqual(before, (self.cluster.get("protectedapplication", "aidash", "aidash-production"), self.cluster.get("persistentvolumeclaim", "memory-recovery", "aidash-production")))
 
+    def test_protect_labels_a_claim_that_predates_the_label(self):
+        namespace = "aidash-production"
+        self.cluster.dynamic_claim(namespace, "memory-recovery")
+        self.assertNotIn("labels", self.cluster.get("persistentvolumeclaim", "memory-recovery", namespace)["metadata"])
+        kube.protect(self.cluster, "production")
+        self.assertEqual(self.cluster.get("persistentvolumeclaim", "memory-recovery", namespace)["metadata"]["labels"], {"aidash.run/backup": "exclude"})
+
+    def test_only_the_ledger_claim_is_created_with_the_exclusion_label(self):
+        labelled = {name for name, size in kube.CLAIMS.items() if "labels" in kube.claim("aidash-production", name, size)["metadata"]}
+        self.assertEqual(labelled, {"memory-recovery"})
+
     def test_production_is_never_created_on_zonal_disks(self):
         # Class parameters are immutable; a zonal class would keep the zone a
         # single point of failure, so production refuses to start on it.
@@ -627,6 +685,17 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertEqual(applied, [])
         self.assertIsNone(self.cluster.get("secret", kube.DEMO_SECRET, "aidash-production"))
 
+    def test_other_environments_load_the_structure_without_people(self):
+        spec, applied = self.migration_job("test")
+        (container,) = spec["containers"]
+        self.assertTrue(container["args"][0].endswith(" && aidash demo-data --from /app/deploy/demo-data/structure.json"))
+        # The Job inherits the server's app-runtime envFrom, which
+        # `materialize` gives the enabled flag to on non-production.
+        self.assertEqual(container["envFrom"], [{"secretRef": {"name": "app-runtime"}}])
+        self.assertNotIn("volumes", spec)
+        self.assertEqual(container["volumeMounts"], [])
+        self.assertEqual(applied, [])
+
     def test_people_reach_only_the_migration_job_and_are_removed_afterwards(self):
         people = '{"people": [{"email": "alex@example.test"}]}'
         spec, applied = self.migration_job("test", people=people)
@@ -645,6 +714,31 @@ class SealAndMigrationTests(unittest.TestCase):
         # The server and worker templates are untouched, and the people do not stay behind.
         server = self.cluster.get("deployment", "app-aidash-server", "aidash-test")["spec"]["template"]["spec"]
         self.assertNotIn("volumes", server)
+        self.assertIsNone(self.cluster.get("secret", "app-demo-data", "aidash-test"))
+
+    def test_fork_never_receives_people_and_loses_a_stale_secret(self):
+        self.cluster.put(kube.secret("aidash-test", "app-demo-data", {"people.json": "{}"}, environment=False))
+        spec, applied = self.migration_job("test", people='{"people": []}', fork=True)
+        (container,) = spec["containers"]
+        self.assertNotIn("--people", container["args"][0])
+        self.assertIn("aidash demo-data --from", container["args"][0])
+        self.assertNotIn("volumes", spec)
+        self.assertEqual(applied, [])
+        self.assertIsNone(self.cluster.get("secret", "app-demo-data", "aidash-test"))
+
+    def test_unconfigured_environment_loses_a_stale_secret(self):
+        self.cluster.put(kube.secret("aidash-test", "app-demo-data", {"people.json": "{}"}, environment=False))
+        spec, _ = self.migration_job("test")
+        self.assertNotIn("volumes", spec)
+        self.assertIsNone(self.cluster.get("secret", "app-demo-data", "aidash-test"))
+
+    def test_failed_migration_still_removes_the_people(self):
+        self.cluster.put({
+            "kind": "Deployment", "metadata": {"name": "app-aidash-server", "namespace": "aidash-test"},
+            "spec": {"replicas": 0, "template": {"metadata": {"labels": {}}, "spec": {"containers": [{"name": "aidash"}]}}},
+        })
+        with patch.object(kube, "wait_job", return_value=False), self.assertRaises(RuntimeError):
+            kube.migrate(self.cluster, "test", "a" * 40, '{"people": []}')
         self.assertIsNone(self.cluster.get("secret", "app-demo-data", "aidash-test"))
 
 

@@ -892,6 +892,23 @@ async fn redirects_are_returned_unchanged_and_not_followed() {
 }
 
 #[tokio::test]
+async fn attach_header_replaces_the_inbound_value_and_bearer_stays_sensitive() {
+	let f = SecretFixture::new().await;
+	let mut header = f.claims();
+	header.attach = Attach::Header {
+		name: "x-api-key".into(),
+	};
+	let response = f
+		.request(&header, "GET", "/v1/forward/echo", Body::empty())
+		.await;
+	assert_eq!(response.status(), 200);
+	json_body(response).await;
+	let seen = f.upstream.seen.lock().unwrap();
+	assert_eq!(seen[0].headers["x-api-key"], SECRET_CANARY);
+	assert!(!seen[0].headers.contains_key(header::AUTHORIZATION));
+}
+
+#[tokio::test]
 async fn max_response_bytes_cuts_the_stream() {
 	let f = SecretFixture::new().await;
 	let mut claims = f.claims();

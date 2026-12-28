@@ -93,6 +93,17 @@ fn invalid_names_refuse_the_plugin(#[case] name: &str) {
 }
 
 #[rstest]
+#[case::single("a")]
+#[case::digits("0")]
+#[case::hyphenated("my-plugin")]
+#[case::dotted("my.plugin")]
+#[case::dot_then_hyphen("a.-b")]
+#[case::longest(&"a".repeat(64))]
+fn valid_names_load(#[case] name: &str) {
+	assert_eq!(loaded(&[manifest_file(name)]).manifest.name.as_str(), name);
+}
+
+#[rstest]
 #[case::version("version", json!(1), "version")]
 #[case::description("description", json!(["x"]), "description")]
 #[case::homepage("homepage", json!(true), "homepage")]

@@ -83,6 +83,21 @@ class CostGateTest(unittest.TestCase):
         self.assertLess(result["bounds"]["upper"], .9)
         self.assertLess(result["bounds"]["baseline_mean_cost_lower"], 1)
 
+    def test_unknown_unbounded_unenforced_or_nonfinite_cost_never_passes(self):
+        for value in [None, "unknown", math.nan, math.inf, True, -1]:
+            invalid = strata(250)
+            invalid[0]["pairs"][0]["candidate_cost"] = value
+            with self.subTest(value=value):
+                result = stats.cost_ratio_bound(invalid)
+                self.assertEqual(result["status"], "inconclusive")
+                json.dumps(result, allow_nan=False)
+        for key, value in [("baseline_cost_bound", None),
+                           ("candidate_cost_bound", 0.5),
+                           ("cost_bounds_enforced", False)]:
+            invalid = strata(250)
+            invalid[0][key] = value
+            self.assertEqual(stats.cost_ratio_bound(invalid)["status"], "inconclusive")
+
     def test_failed_work_cost_is_included_in_the_cost_per_success(self):
         # One half of candidate attempts fail but still incur twice the
         # baseline cost. Omitting their cost would incorrectly hide regression.
@@ -94,6 +109,12 @@ class CostGateTest(unittest.TestCase):
         self.assertEqual(result["status"], "fail")
         self.assertAlmostEqual(result["estimates"]["candidate_cost_per_success"], .8)
         self.assertAlmostEqual(result["estimates"]["baseline_cost_per_success"], .2)
+
+    def test_no_candidate_successes_has_no_finite_cost_ratio(self):
+        result = stats.cost_ratio_bound(strata(250, candidate=False))
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIsNone(result["bounds"]["upper"])
+        self.assertIsNone(result["estimates"]["candidate_cost_per_success"])
 
 
 class PlanningTest(unittest.TestCase):

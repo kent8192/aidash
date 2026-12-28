@@ -288,6 +288,19 @@ async fn the_agents_choices_narrow_the_pin() {
 	assert_eq!(aliases(&pinned), ["acme__docs__read"]);
 }
 
+#[tokio::test]
+async fn an_agent_without_plugins_lists_nothing() {
+	let snapshot = plugin_snapshot(vec![], serde_json::Value::Null);
+	let sessions = Arc::new(FakeSessions::default());
+
+	let pinned = pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
+		.await
+		.unwrap();
+
+	assert_eq!(pinned, PluginTools::default());
+	assert!(sessions.listings().is_empty());
+}
+
 #[rstest::rstest]
 #[case::missing(None)]
 #[case::scope(Some("files.write"))]

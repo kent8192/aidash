@@ -205,3 +205,15 @@ run "brokers_opt_in_only" {
     error_message = "No broker identity, Tenant Secret identity or read grant without explicit opt-in."
   }
 }
+
+run "without_provider_store" {
+  command = plan
+  variables {
+    byok_project_id          = ""
+    byok_broker_environments = ["test"]
+  }
+  assert {
+    condition     = length(google_service_account.broker) == 0 && length(google_service_account.tenant_secret_broker) == 0 && length(google_project_iam_member.byok_broker_read) == 0 && length(google_project_iam_member.byok_tenant_secret_broker_read) == 0 && length(google_project_iam_member.byok_oauth_broker) == 0 && length(google_kms_crypto_key_iam_member.deploy_capability_public_key) == 0 && length(google_kms_crypto_key_iam_member.deploy_tenant_secret_public_key) == 0 && output.broker_service_accounts == {} && output.tenant_secret_broker_service_accounts == {} && output.broker_signing_keys == {} && output.tenant_secret_signing_keys == {}
+    error_message = "Disabled BYOK must create no broker identities or payload-access grants even with an environment opt-in."
+  }
+}

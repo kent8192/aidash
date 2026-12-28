@@ -21,6 +21,13 @@ const choices = (allowed, reasons = {}) =>
     reason: reasons[mode] ?? (allowed.includes(mode) ? null : "policy"),
   }));
 
+test("a mode is offered only when the Tenant's policy reports it allowed", () => {
+  const modes = choices(["manual", "dont_ask"]);
+  assert.equal(modeAllowed(modes, "manual"), true);
+  assert.equal(modeAllowed(modes, "bypass"), false);
+  assert.equal(modeAllowed([], "manual"), false);
+});
+
 test("the first choice of Bypass asks for confirmation, later ones do not", () => {
   const first = { bypass_accepted_at: null };
   const accepted = { bypass_accepted_at: "2026-10-19T00:00:00Z" };
@@ -72,6 +79,27 @@ test("a rule names every target of its kind or exactly one", () => {
       },
     },
   );
+});
+
+test("an unknown block reason still reads as a block by Auto", () => {
+  assert.deepEqual(refusedBy({ mode: "auto", reason: "vibes" }), {
+    by: "auto",
+    reason: null,
+  });
+  assert.deepEqual(refusedBy({ mode: "auto" }), { by: "auto", reason: null });
+});
+
+test("a refusal this dashboard has nothing to say about is not read", () => {
+  for (const unknown of [
+    null,
+    undefined,
+    "dont_ask",
+    {},
+    { rule: "" },
+    { policy: "tenant" },
+    { mode: "bypass" },
+  ])
+    assert.equal(refusedBy(unknown), null);
 });
 
 const view = (mode, allowed = ["manual", "auto", "dont_ask", "bypass"]) => ({

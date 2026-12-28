@@ -101,3 +101,21 @@ fn saved_resource_attributes_override_context_defaults_without_mutating_either_i
 	);
 	assert_eq!(context["created_by"], "request-author");
 }
+
+#[rstest]
+#[case::null(Value::Null)]
+#[case::array(json!([1,2]))]
+#[case::text(json!("text"))]
+fn non_object_attributes_retain_their_original_contract(#[case] attributes: Value) {
+	assert_eq!(
+		resource(
+			"tenant",
+			&json!({"owner":"context"}),
+			"kind",
+			"id",
+			attributes.clone()
+		)
+		.attributes,
+		attributes
+	);
+}

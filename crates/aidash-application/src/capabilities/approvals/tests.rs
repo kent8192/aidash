@@ -1127,6 +1127,21 @@ async fn bypass_needs_the_policy_and_the_recorded_acceptance(
 	));
 }
 
+#[tokio::test]
+async fn a_run_no_person_of_the_tenant_started_is_asked_as_before() {
+	// Rules and policy are in place, but the server reports no covering person.
+	let mut scope = empowered();
+	scope.settings = None;
+
+	let ToolCallApproval::Pending { approval_id, .. } =
+		ask(&mut scope, tool_request("run:0:0", json!({}))).await
+	else {
+		panic!("a designated approver must decide first");
+	};
+
+	assert_eq!(scope.records[&approval_id].state, "pending");
+}
+
 fn person_input(seq: i64, sender: &str, content: &str) -> RunInput {
 	RunInput {
 		seq,

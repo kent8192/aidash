@@ -192,6 +192,48 @@ fn unbounded_back_pass_reports_the_tenant_ceiling_and_then_breaks() {
 }
 
 #[test]
+fn a_back_pass_preserves_ask_return_guards() {
+	let mut doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["a"],
+		&[("a", "b")],
+		&[("a", "b"), ("b", "c"), ("c", "a")],
+	);
+	doc.threads[3].back.push(BackPass {
+		pair: ["c".into(), "a".into()],
+		rounds: Some(1),
+		control: None,
+	});
+	assert!(
+		validate(&doc, &ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "ask_passes_to_asker" && v.message.contains("b → c → a"))
+	);
+	let simulated = super::simulator::simulate(&doc);
+	assert!(!simulated.passed_to_asker.is_empty());
+
+	let mut doc = flow(
+		&["a", "b", "c"],
+		&["a"],
+		&["c"],
+		&[("a", "b"), ("b", "c")],
+		&[("a", "c"), ("c", "a")],
+	);
+	doc.threads[3].back.push(BackPass {
+		pair: ["c".into(), "a".into()],
+		rounds: Some(1),
+		control: None,
+	});
+	assert!(
+		validate(&doc, &ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "recursive_round_ask")
+	);
+	assert!(!super::simulator::simulate(&doc).recursive_asks.is_empty());
+}
+
+#[test]
 fn non_writer_cannot_add_an_outgoing_pair_or_publish_by_passing() {
 	let mut old = flow(&["a", "b"], &["a", "b"], &["a", "b"], &[], &[("b", "a")]);
 	old.threads[0].writers = vec!["b".into()];

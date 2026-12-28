@@ -1,4 +1,4 @@
-//! Isolated first-reading enforcement for Work Queue `independent_reading` (ADR 0211).
+//! Honor only isolation already recorded in a legacy Run until authorized release (ADR 0274).
 
 use super::*;
 use aidash_domain::{
@@ -71,6 +71,9 @@ pub(super) fn is_work_return(run: &Run, tool: &dyn ExecutionTool) -> bool {
 /// Narrow `tool`'s specification to what the model is offered while
 /// `independent_pages` is non-empty, or `None` when `tool` is not offered.
 pub(super) fn offered_specification(run: &Run, tool: &dyn ExecutionTool) -> Option<ToolSpec> {
+	if !run.context.is_independent_reading() {
+		return None;
+	}
 	let pages = &run.context.independent_pages;
 	match identify_tool(run, &tool.contract())? {
 		IsolatedTool::FileRead => Some(narrow_file_read_spec(tool.specification(), pages)),

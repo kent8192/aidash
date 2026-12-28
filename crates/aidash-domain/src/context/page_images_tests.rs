@@ -170,6 +170,35 @@ fn accepted_page_images_keep_distinct_versions_in_last_delivery_order() {
 }
 
 #[test]
+fn later_deliveries_and_omissions_do_not_displace_work_queue_evidence() {
+	let mut context = Context::default();
+	let first = page("docs/a.pdf", 1, "v1", "img-v1");
+	let key = push_page_tool(&mut context, "original", first.clone());
+	context.record_accepted_page_images(std::slice::from_ref(&first));
+	context.media_replay.omit_through(key, &Default::default());
+
+	// A single later request exceeds the former 256-image limit on both
+	// per-request extraction and the Run's evidence.
+	let mut request = ModelRequest::default();
+	for n in 1..=257 {
+		let id = format!("later-{n}");
+		let image = page("docs/many.pdf", n, "doc", &id);
+		let key = push_page_tool(&mut context, &id, image);
+		let index = request.content_parts.len();
+		request.content_parts.push(image_part());
+		request.media_anchors.insert(key, index..index + 1);
+	}
+	request.context = ModelContext::Native(native_context(&context, &Value::Null));
+	context.record_accepted_page_images(&delivered_page_images(&request));
+	let restored: Context = serde_json::from_value(json!(context)).unwrap();
+	assert!(!restored.media_replay.retains(key));
+	assert_eq!(restored.accepted_page_images.first(), Some(&first));
+	assert_eq!(restored.accepted_page_images.len(), 258);
+	assert_eq!(restored.accepted_page_images[1].page, 1);
+	assert_eq!(restored.accepted_page_images.last().unwrap().page, 257);
+}
+
+#[test]
 fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_reads() {
 	let mut context = Context::default();
 	let delivered = page("docs/a.pdf", 1, "v1", "img-1");

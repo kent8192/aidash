@@ -185,3 +185,31 @@ async fn every_task_finds_the_root_task_of_its_flow() {
 	}
 	assert_eq!(roots[&lone], lone);
 }
+
+#[tokio::test]
+async fn a_cycle_upward_ends_where_the_walk_meets_itself() {
+	// Arrange
+	let mut graph = Graph::default();
+	let first = graph.task();
+	let second = graph.child(first);
+	graph.parent.insert(first, second);
+	// Act
+	let roots = roots(&mut graph, &[second]).await.unwrap();
+	// Assert: the walk stops instead of looping.
+	assert!([first, second].contains(&roots[&second]));
+}
+
+#[rstest]
+#[case::request(false, true)]
+#[case::created_under_another(true, false)]
+#[tokio::test]
+async fn a_root_task_has_nothing_above_it(#[case] under: bool, #[case] root: bool) {
+	// Arrange
+	let mut graph = Graph::default();
+	let top = graph.task();
+	let task = if under { graph.child(top) } else { top };
+	// Act
+	let decided = is_root(&mut graph, task).await.unwrap();
+	// Assert
+	assert_eq!(decided, root);
+}

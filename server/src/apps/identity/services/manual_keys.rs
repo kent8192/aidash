@@ -30,6 +30,7 @@ pub async fn provide(#[inject] runtime: Federation) -> ManualKeys {
 }
 
 impl ManualKeys {
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn registration(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

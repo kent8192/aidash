@@ -133,6 +133,38 @@ fn commit_requires_every_prepared_vote(manifest: Manifest) {
 	));
 }
 
+#[rstest]
+#[case::reserved("RESERVED", true, false)]
+#[case::prepared("PREPARED", true, true)]
+#[case::applied("APPLIED", false, true)]
+#[case::committed("COMMITTED", false, false)]
+#[case::aborted("ABORTED", true, false)]
+fn participant_phase_preserves_abort_and_commit_preconditions(
+	manifest: Manifest,
+	#[case] phase: &str,
+	#[case] can_abort: bool,
+	#[case] can_commit: bool,
+) {
+	let state = state(&manifest, None, false);
+	let existing = LocalStatus {
+		id: manifest.id,
+		coordinator: manifest.coordinator.clone(),
+		digest: state.digest,
+		manifest: json!(share(&manifest)),
+		phase: serde_json::from_value(json!(phase)).unwrap(),
+		updated_at: state.created_at,
+	};
+	assert_eq!(
+		(abortable(&existing), commit_ready(&existing)),
+		(can_abort, can_commit)
+	);
+	assert!(participant_matches(
+		&share(&manifest),
+		&share(&manifest).digest().unwrap(),
+		&existing
+	));
+}
+
 /// A crash can discard any reply after a participant's durable write. The
 /// coordinator rebuilds its next action from votes, never from a sent request.
 #[rstest]

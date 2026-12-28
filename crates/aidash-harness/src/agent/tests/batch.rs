@@ -2183,6 +2183,17 @@ async fn a_refused_authority_change_binding_keeps_the_lease_and_skips_dispatch()
 }
 
 #[tokio::test]
+async fn an_ordinary_call_keeps_the_runs_leases() {
+	// Arrange: any release would be unexpected.
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
+}
+
+#[tokio::test]
 async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 	let lab = Lab::echo();
 	let (bench, mut run) = bench(&lab, &["file_read"], 2, Some(ToolSlots::new(2)));
@@ -2485,6 +2496,50 @@ async fn reads_loaded_in_this_response_wait_for_the_next_request() {
 	assert_eq!(progress(&run), (2, None));
 }
 
+#[tokio::test]
+async fn unloaded_aliases_end_the_batch_and_record_the_exposure_denial() {
+	// Arrange: file_read is eager; file_search was never loaded.
+	let lab = Lab::echo();
+	let names = ["file_read", "file_read", "file_search", "file_search"];
+	let (bench, mut run) = bench(&lab, &names, 4, Some(ToolSlots::new(4)));
+	deferred(&mut run, &["file_read", "file_search"], &["file_read"]);
+	// Act
+	for _ in 0..3 {
+		advance(&bench, &mut run).await.unwrap();
+	}
+	// Assert: only the exposed reads form a batch.
+	let denial = not_run(&boundary::CallError::NotLoaded("file_search".into()));
+	assert_eq!(bench.admitted(), [keys(&run, 0..2)]);
+	assert!(bench.starts().is_empty());
+	assert_eq!(lab.events("dispatch"), keys(&run, 0..2));
+	assert!(lab.events("invoke").is_empty());
+	assert_eq!(
+		adopted(&run),
+		expected(&[
+			(0, read("p0")),
+			(1, read("p1")),
+			(2, denial.clone()),
+			(3, denial),
+		])
+	);
+	assert_eq!(progress(&run), (4, None));
+}
+
+#[tokio::test]
+async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
+	// Arrange
+	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
+	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "refused_internally", "{result}");
+	assert_eq!(result["error"]["same_call"], "fails_again", "{result}");
+	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
+}
+
 impl Bench {
 	async fn semantic_context(&self, _frame: ContextSourceFrame<'_>) -> SemanticContextRead {
 		unexpected("ExecutionEnvironment.semantic_context")
@@ -2532,6 +2587,20 @@ async fn not_found_is_a_call_error_even_after_a_swallowed_denial() {
 	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	assert!(!result.to_string().contains("file unavailable"), "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
+}
+
+#[tokio::test]
+async fn not_found_from_an_unsafe_tool_says_it_may_have_partly_happened() {
+	let lab = Lab::new(|_, _| async { Err(Error::NotFound("preview unavailable".into())) }.boxed());
+	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
+	advance(&bench, &mut run).await.unwrap();
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "uncertain", "{result}");
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(
+		!result.to_string().contains("preview unavailable"),
+		"{result}"
+	);
 }
 
 /// What the model reads for a call of `tool` that ends with `error`.
@@ -2593,6 +2662,46 @@ async fn the_gate_refuses_an_absent_and_a_hidden_call_with_the_same_bytes(
 	let absent = &adopted(&absent_run)[0].1;
 	assert_eq!(absent["error"]["code"], "not_found", "{absent}");
 	assert_eq!(adopted(&hidden_run)[0].1.to_string(), absent.to_string());
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_reason_and_no_note_tells_the_model_why() {
+	let result = result_of_a_failed_call("file_read", || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::LocalRunOnly)
+	})
+	.await;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "local_run_only", "{result}");
+}
+
+#[tokio::test]
+async fn a_conflict_still_fails_the_run() {
+	let lab = Lab::new(|_, _| {
+		async {
+			Err(Error::Conflict(
+				"admitted Binding definition changed".into(),
+			))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
+	let result = advance(&bench, &mut run).await;
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+}
+
+#[tokio::test]
+async fn a_noted_refusal_pauses_naming_the_check_and_refuses_the_invocation() {
+	let lab = Lab::new(|_, _| async { Err(refused_by_policy("task.delegate")) }.boxed());
+	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
+	let result = advance(&bench, &mut run).await;
+	let Err(Error::AuthorityRefused(refusal)) = result else {
+		panic!("expected a named pause, got {result:?}");
+	};
+	assert_eq!(refusal.tool, "file_read");
+	assert_eq!(refusal.check, aidash_domain::tool::RefusalCheck::Policy);
+	assert_eq!(refusal.action.as_deref(), Some("task.delegate"));
+	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
 }
 
 /// The fields of every event logged since `capture_logs` first ran. The subscriber is global
@@ -2659,6 +2768,56 @@ async fn a_noted_refusal_of_an_unsafe_tool_stays_started() {
 	let result = advance(&bench, &mut run).await;
 	assert!(matches!(result, Err(Error::AuthorityRefused(_))));
 	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+}
+
+#[tokio::test]
+async fn a_run_authority_refusal_after_the_effect_leaves_the_invocation_started() {
+	let lab = Lab::new(|_, _| {
+		async {
+			Err(Error::AuthorityRefused(Box::new(
+				aidash_domain::tool::AuthorityRefusal {
+					tool: "file_read".into(),
+					check: aidash_domain::tool::RefusalCheck::RunAuthority,
+					action: None,
+					subject: None,
+					call: None,
+				},
+			)))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
+	let result = advance(&bench, &mut run).await;
+	assert!(matches!(result, Err(Error::AuthorityRefused(_))));
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+}
+
+#[tokio::test]
+async fn a_refused_error_from_a_batched_call_is_a_call_error() {
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.path == "p1" {
+				Err(Error::Refused(
+					"task t was not found or is not visible to this Run".into(),
+				))
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = two_read_bench(&lab);
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(
+		adopted(&run),
+		expected(&[
+			(0, read("p0")),
+			(
+				1,
+				refused_with("task t was not found or is not visible to this Run")
+			)
+		])
+	);
 }
 
 #[tokio::test]
