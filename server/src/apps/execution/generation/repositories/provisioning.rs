@@ -89,7 +89,9 @@ impl GenerationProvisioning for NativeProvisioning {
 	) -> aidash_application::Result<()> {
 		crate::apps::execution::repositories::node_cancellations::reconcile(outside, &self.runtime)
 			.await?;
-		crate::authorization::execution::conductor::journal::reconcile::reconcile(
+		// The loop behind this port runs every 500 ms. The whole reconciler has
+		// its own service at 30 seconds (ADR 0218).
+		crate::authorization::execution::conductor::journal::reconcile::reconcile_node_stops(
 			outside,
 			&self.runtime,
 		)
