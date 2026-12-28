@@ -368,6 +368,29 @@ impl<'a> SelectedMedia<'a> {
 		}
 	}
 
+	/// Ask the Home with no transaction of the step open (ADR 0224). The step
+	/// may hold its lease from an earlier check, not only from this selection.
+	async fn ask_home<T>(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		ask: impl AsyncFnOnce(
+			&crate::federation::Home,
+			&mut aidash_application::OutsideTx,
+		) -> crate::Result<T>,
+	) -> Result<crate::Result<T>> {
+		self.set_down().await?;
+		let home = self
+			.home
+			.as_ref()
+			.ok_or(aidash_application::Error::Internal(
+				"a Thread attachment was read without a Run Home".into(),
+			))?;
+		self.authority
+			.outside_transaction(outside, async |outside| ask(home, outside).await)
+			.await
+			.map_err(Into::into)
+	}
+
 	/// End the selection with its outcome.
 	pub(crate) async fn end<T>(self, result: Result<T>) -> Result<T> {
 		match self.lease {
@@ -652,12 +675,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			}
 			ModelMedia::ThreadAttachment(att_sel) => {
 				if self.home.is_some() {
-					self.set_down().await?;
-				}
-				if let Some(home) = &self.home {
-					let metadata = match home
-						.read_record(outside, "attachment", &att_sel.attachment_id.to_string())
-						.await
+					let attachment = att_sel.attachment_id.to_string();
+					let metadata = match self
+						.ask_home(outside, async |home, outside| {
+							home.read_record(outside, "attachment", &attachment).await
+						})
+						.await?
 					{
 						Ok(record) => record,
 						Err(error) if attachment_unavailable(&error) => {
@@ -693,9 +716,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
 					}
-					if !home
-						.thread_attachment_available(outside, att_sel, media_type, size)
-						.await?
+					if !self
+						.ask_home(outside, async |home, outside| {
+							home.thread_attachment_available(outside, att_sel, media_type, size)
+								.await
+						})
+						.await??
 					{
 						return Ok(HandleResolution::Unavailable);
 					}
@@ -941,16 +967,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		// Everything this Node stores resolves to a handle.
-		self.set_down().await?;
-		let home = self
-			.home
-			.as_ref()
-			.ok_or(aidash_application::Error::Internal(
-				"a Thread attachment was read for bytes without a Run Home".into(),
-			))?;
-		let metadata = match home
-			.read_record(outside, "attachment", &selection.attachment_id.to_string())
-			.await
+		let attachment = selection.attachment_id.to_string();
+		let metadata = match self
+			.ask_home(outside, async |home, outside| {
+				home.read_record(outside, "attachment", &attachment).await
+			})
+			.await?
 		{
 			Ok(record) => record,
 			Err(error) if attachment_unavailable(&error) => return Ok(None),
@@ -976,14 +998,17 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				"this model cannot read {media_type} through any current route"
 			)));
 		}
-		let Some((filename, media_type, bytes)) = home
-			.thread_attachment(
-				outside,
-				selection.attachment_id,
-				selection.message_id,
-				&selection.expected_digest,
-			)
-			.await?
+		let Some((filename, media_type, bytes)) = self
+			.ask_home(outside, async |home, outside| {
+				home.thread_attachment(
+					outside,
+					selection.attachment_id,
+					selection.message_id,
+					&selection.expected_digest,
+				)
+				.await
+			})
+			.await??
 		else {
 			return Ok(None);
 		};
