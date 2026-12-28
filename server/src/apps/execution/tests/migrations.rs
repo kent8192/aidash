@@ -14933,8 +14933,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				if phase == "WAITING" && control == "ACTIVE" {
 					json!({"state_version":1,"data":{"reason":"failure_delivery","target":"FAILED","wake_at":"2030-01-01T00:00:00Z","last_delivery_error":null},"recovery":{}})
 				} else {json!({})}.into(),
-				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned())),
-						).into(),
+				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned()))),
 			])
 			;
 		},
