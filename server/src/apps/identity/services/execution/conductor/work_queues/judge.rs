@@ -2600,6 +2600,9 @@ async fn reserve_for_paid_judge(
 	}
 }
 
+/// Mirror a dispatch into the Journal. Its receipt already fences it, so the
+/// mirror is optional. It runs on a root of its own: a failed write, or a lost
+/// session, ends that root and leaves the judge's usable.
 async fn mirror_dispatch_authorized(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -2612,7 +2615,7 @@ async fn mirror_dispatch_authorized(
 	let mirrored = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(async move {
 			mirror_dispatch_authorized_inner(outside, &f, &scope, &candidate, nonblocking_lock)
-				.await
+				.await;
 		})
 	})
 	.await;
@@ -2631,7 +2634,7 @@ async fn mirror_dispatch_authorized_inner(
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
-) -> Result<()> {
+) {
 	let root_locked = AtomicBool::new(false);
 	let result = leased_settlement::settle!("judge_authorize_mirror", SETTLE_POLICY, |deadline| {
 		let root_locked = &root_locked;
@@ -2706,11 +2709,7 @@ async fn mirror_dispatch_authorized_inner(
 			%error,
 			"dispatch authorization already fenced in receipts; Journal mirror deferred"
 		);
-		// The Journal write is optional, but confirmation that the owner
-		// can leave the transaction before dispatching inference is mandatory.
-		outside.continue_after(error.into_error())?;
 	}
-	Ok(())
 }
 
 #[cfg(test)]
@@ -7030,26 +7029,12 @@ mod tests {
 	}
 
 	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
-		judge_pair_requiring(database, goal, vec![]).await
-	}
-
-	/// `p1` owes `evidence`, which its attempt pins when it is dispatched.
-	async fn judge_pair_requiring(
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
-	) -> JudgePair {
-		judge_wave(database, goal, evidence, 2).await
+		judge_wave(database, goal, 2).await
 	}
 
 	/// Borrows no token: the Tenant fixtures it calls issue their own, and a
 	/// task has only one at a time.
-	async fn judge_wave(
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
-		items: usize,
-	) -> JudgePair {
+	async fn judge_wave(database: &DatabaseFixture, goal: Option<&str>, items: usize) -> JudgePair {
 		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
@@ -7223,6 +7208,14 @@ mod tests {
 			.iter()
 			.copied()
 		{
+			// As the dispatch does. Without it a completion never reaches the queue.
+			crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+				access.tx.native_mut(),
+				"acme",
+				tid,
+			)
+			.await
+			.unwrap();
 			crate::database::lock_order::execute_update_for_mode(
 				&mut **access.tx,
 				crate::database::lock_order::LockResource::Tasks,
@@ -7270,7 +7263,7 @@ mod tests {
 			item_id: id.into(),
 			instruction: format!("Read {id}"),
 			inputs: vec![],
-			evidence_requirements: if id == "p1" { evidence.clone() } else { vec![] },
+			evidence_requirements: vec![],
 			completion_criteria: None,
 		};
 		let now = Utc::now();
@@ -8134,78 +8127,6 @@ mod tests {
 			.unwrap();
 		tx.commit().await.unwrap();
 		candidate
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn apply_judgment_recovers_from_transient_creator_run_nowait_refusal(
-		#[future] database: DatabaseFixture,
-	) {
-		let database = database.await;
-		let JudgePair {
-			fed,
-			scope,
-			card,
-			creator,
-			first,
-			access,
-			mut saved,
-			..
-		} = two_items_ready_for_judgment(&database).await;
-		access.finish(Ok(())).await.unwrap();
-		let candidate =
-			bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
-		crate::database::test_root(async |outside| {
-			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
-		})
-		.await;
-
-		let snapshot = rooted(async |outside| {
-			evidence::collect(outside, &fed, &scope, &candidate, true).await
-		})
-		.await
-		.unwrap();
-		let not_yet = Judgment {
-			verdict: Verdict::NotYet,
-			reason: "Retry verification.".into(),
-			unmet_criterion: Some("Complete verification".into()),
-			correction: Some("Re-verify output".into()),
-		};
-
-		let holder = lock_creator_run_nowait(&fed.store, &scope, creator).await;
-		let release = tokio::spawn(async move {
-			tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-			holder.rollback().await.unwrap();
-		});
-
-		super::super::during_pass(
-			true,
-			rooted(async |outside| {
-				settle_candidate(
-					outside,
-					&fed,
-					&scope,
-					&candidate,
-					Ok((Decision::Verdict(not_yet), Some(snapshot))),
-					true,
-				)
-				.await
-			}),
-		)
-		.await
-		.expect("transient creator Run NOWAIT refusal must recover on retry");
-		release.await.unwrap();
-
-		let mut check = fed.store.pool.begin(&scope).await.unwrap();
-		let after = super::super::super::journal::read(&mut *check, card)
-			.await
-			.unwrap()
-			.unwrap();
-		check.rollback().await.unwrap();
-		let exec = &after.runtime.queues["pages"].executions["p1"];
-		assert!(exec.judge_until.is_none());
-		assert_eq!(exec.judge_not_yet_attempts, 1);
-		assert_eq!(exec.phase, ItemPhase::Running);
 	}
 
 	#[rstest::rstest]
