@@ -20,7 +20,7 @@ class MeasureTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.proc = pathlib.Path(directory.name)
-        (self.proc / "meminfo").write_text("MemTotal: 16000 kB\nMemAvailable:   900 kB\n")
+        (self.proc / "meminfo").write_text("MemTotal: 16000 kB\nMemAvailable:   900 kB\nSwapFree:  800 kB\n")
         self.process(10, ["/toolchain/bin/rustc", "--crate-name", "aidash_server", "--test"], 7000)
         self.process(11, ["/toolchain/bin/rustc", "--crate-name", "aidash_domain"], 5000)
         self.process(12, ["cargo-llvm-cov", "rustc", "--crate-name", "aidash_server"], 100)
@@ -29,7 +29,7 @@ class MeasureTest(unittest.TestCase):
         entry = self.proc / str(pid)
         entry.mkdir()
         (entry / "cmdline").write_bytes("\0".join([*argv, ""]).encode())
-        (entry / "status").write_text(f"Name:\trustc\nVmHWM:\t    {peak} kB\n")
+        (entry / "status").write_text(f"Name:\trustc\nVmHWM:\t    {peak} kB\nVmSwap:\t    300 kB\n")
 
     def run_command(self, code, proc=None):
         output = io.StringIO()
@@ -40,7 +40,10 @@ class MeasureTest(unittest.TestCase):
     def test_reports_only_the_server_compiler_and_keeps_the_exit_status(self):
         status, output = self.run_command("import time; time.sleep(0.5); raise SystemExit(7)")
         self.assertEqual(status, 7)
-        self.assertIn("aidash_server rustc pid=10 peak_rss_kib=7000 available_kib=900\n", output)
+        self.assertIn(
+            "aidash_server rustc pid=10 peak_rss_kib=7000 swapped_kib=300 available_kib=900 swap_free_kib=800\n",
+            output,
+        )
         self.assertTrue(output.endswith("aidash_server rustc pid=10 highest_peak_rss_kib=7000\n"))
         self.assertNotIn("pid=11", output)
         self.assertNotIn("pid=12", output)
