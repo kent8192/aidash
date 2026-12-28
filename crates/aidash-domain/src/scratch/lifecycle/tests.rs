@@ -1159,3 +1159,31 @@ fn a_saving_pod_dying_after_its_own_final_is_saved_releases_the_volume() {
 		}]
 	);
 }
+
+#[test]
+fn a_pod_that_starts_after_its_task_ended_is_saved_before_it_stops() {
+	let mut script = Script::new();
+	script.run(Event::Place { pod_id: POD }, 0);
+	script.run(Event::TaskEnded { stop_at: at(10) }, 1);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u1".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c1".into(),
+		},
+		2,
+	);
+	assert_eq!(script.slot.layer.claim_uid.as_deref(), Some("c1"));
+	assert!(script.commands.is_empty(), "{:?}", script.commands);
+
+	script.run(Event::Tick, 10);
+	let checkpoint = script.final_key();
+	assert_eq!(
+		script.commands,
+		[Command::TakeSnapshot {
+			checkpoint,
+			task_generation: script.slot.layer.task_generation,
+		}]
+	);
+}

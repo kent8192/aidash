@@ -1035,10 +1035,19 @@ impl Run {
 					pod.observe(observation.pod_generation, &observation.kind, now, effects);
 				});
 				let applied = self.ignored.is_none() && before.is_some();
-				if applied
-					&& self.slot.layer.has_volume
-					&& self.slot.layer.state == LayerState::Active
-				{
+				// A Task can end while its Pod still starts. That Pod runs until its
+				// stop time, so its volume needs the final checkpoint too. A Pod
+				// already told to stop cannot give one.
+				let serves = match self.slot.layer.state {
+					LayerState::Active => true,
+					LayerState::Saving => self
+						.slot
+						.pod
+						.as_ref()
+						.is_some_and(|pod| pod.state == PodState::Running),
+					_ => false,
+				};
+				if applied && self.slot.layer.has_volume && serves {
 					self.slot.layer.claim_uid = Some(claim_uid.clone());
 				}
 				if self.slot.pod.is_none() {
