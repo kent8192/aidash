@@ -222,9 +222,11 @@ async fn a_running_command_keeps_what_its_tools_approval_gives(
 		}],
 	}))
 	.unwrap();
-	let mut tool = aidash_application::apps::bundled_tool_entries(&manifest, &node, |_| {
-		Some("raise SystemExit('node')".into())
-	})
+	let mut tool = aidash_application::apps::bundled_tool_entries(
+		&manifest,
+		env.federation.config.deployment.as_str(),
+		|_| Some("raise SystemExit('node')".into()),
+	)
 	.unwrap()
 	.remove(0);
 	tool.id = format!("{app}.count-rows");
@@ -235,7 +237,12 @@ async fn a_running_command_keeps_what_its_tools_approval_gives(
 		transport["bundled_app"]["id"] = json!(app);
 	}
 	for (id, kind, metadata) in [
-		(app, "app", json!({})),
+		(
+			app,
+			"app",
+			json!({"id": app, "version": "1.0.0", "kind": "app", "name": {"en": "Board"},
+				"description": {"en": "Fixture"}, "config": {}}),
+		),
 		(
 			tool.id.as_str(),
 			"tool",

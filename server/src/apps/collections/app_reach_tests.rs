@@ -610,7 +610,7 @@ async fn an_app_is_used_only_where_and_by_whom_it_is_approved(
 	let id = shown["id"].as_str().unwrap();
 	sqlx::query("UPDATE app_placements SET viewer_restriction = $2 WHERE id = $1::uuid")
 		.bind(id)
-		.bind(json!({ "subjects": ["carol"], "groups": [] }))
+		.bind(json!({ "mode": "restricted", "subjects": ["carol"], "groups": [] }))
 		.execute(env.driver())
 		.await
 		.unwrap();
