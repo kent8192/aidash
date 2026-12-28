@@ -674,12 +674,22 @@ impl Controller {
 							tokio::join!(
 								self.monitor_tasks(),
 								self.observe_allocations(),
-								self.sample_storage(),
-								self.gc_isolated_outputs()
+								self.sample_storage()
 							);
 						}
 					};
-					tokio::join!(recovery, monitor_loop);
+					// The first tick is immediate, so a new leader also reclaims what
+					// its predecessor could not delete.
+					let output_gc = async {
+						let mut interval =
+							tokio::time::interval(std::time::Duration::from_secs(60));
+						interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+						loop {
+							interval.tick().await;
+							self.gc_isolated_outputs().await;
+						}
+					};
+					tokio::join!(recovery, monitor_loop, output_gc);
 					Ok::<(), anyhow::Error>(())
 				};
 				tokio::select! {
@@ -722,8 +732,15 @@ impl Controller {
 			}
 			Ok(())
 		};
+		// A task of its own (aborted on drop): supervision writes the journal
+		// synchronously, and a stalled write must not stop expiry from being seen.
+		let mut renewal_task = tokio::task::JoinSet::<()>::new();
+		renewal_task.spawn(renewal);
 		tokio::select! {
-			() = renewal => Ok(()),
+			ended = renewal_task.join_next() => match ended {
+				Some(Err(err)) => Err(anyhow::anyhow!("Runner lease renewal task failed: {err}")),
+				_ => Ok(()),
+			},
 			res = supervise => res,
 		}
 	}

@@ -1405,3 +1405,39 @@ async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_s
 		"unacknowledged hydrated mirror file must remain"
 	);
 }
+
+#[tokio::test]
+async fn output_gc_yields_while_postgres_stalls() {
+	use crate::journal::postgres::PostgresJournal;
+	use std::collections::BTreeMap;
+
+	let entries = Arc::new(Mutex::new(BTreeMap::new()));
+	let dir = tempfile::tempdir().unwrap();
+	let pg = PostgresJournal::mock_with_entries_for_test(
+		entries.clone(),
+		Arc::new(AtomicBool::new(false)),
+	);
+	pg.set_lease_for_test(true, 1, Uuid::new_v4(), Duration::from_secs(30));
+	let runner = Controller::new(Arc::new(FakeKube::default()), dir.path().into(), json!({}))
+		.with_postgres_journal(pg);
+
+	// Holding the entries keeps the mock database worker from replying.
+	let (held_tx, held_rx) = std::sync::mpsc::channel();
+	let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+	let holder = std::thread::spawn(move || {
+		let _entries = entries.lock().unwrap();
+		held_tx.send(()).unwrap();
+		// Bounded so a blocking GC fails the assertion instead of hanging.
+		let _ = release_rx.recv_timeout(Duration::from_secs(5));
+	});
+	held_rx.recv().unwrap();
+
+	let stalled =
+		tokio::time::timeout(Duration::from_millis(100), runner.gc_isolated_outputs()).await;
+	let _ = release_tx.send(());
+	holder.join().unwrap();
+	assert!(
+		stalled.is_err(),
+		"GC must yield to lease supervision while PostgreSQL does not reply"
+	);
+}
