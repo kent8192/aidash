@@ -1089,9 +1089,7 @@ async fn a_sustained_throttle_pauses_only_its_item_before_another_send(
 	fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::RunControl;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::ExprTrait;
 
 	let mut plan = Plan::default();
 	plan.work
@@ -1133,12 +1131,15 @@ async fn a_sustained_throttle_pauses_only_its_item_before_another_send(
 	tx.commit().await.unwrap();
 	for _ in 0..100 {
 		tick(&w).await;
-		if s.runtime
-			.store
-			.run(&TEST_FIXTURE, waiting.id)
-			.await
-			.unwrap()
-			.control == RunControl::Paused
+		if test_root(async |outside| {
+			s.runtime
+				.store
+				.run(outside, &TEST_FIXTURE, waiting.id)
+				.await
+		})
+		.await
+		.unwrap()
+		.control == RunControl::Paused
 		{
 			break;
 		}
@@ -1152,9 +1153,7 @@ async fn a_sustained_throttle_pauses_only_its_item_before_another_send(
 	);
 	assert_eq!(plan.lock().unwrap().work_calls["i01"], 1);
 	assert!(
-		s.runtime
-			.store
-			.run(&TEST_FIXTURE, s.run)
+		test_root(async |outside| s.runtime.store.run(outside, &TEST_FIXTURE, s.run).await)
 			.await
 			.unwrap()
 			.control != RunControl::Paused
