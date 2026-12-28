@@ -558,6 +558,11 @@ def egress(identity, provider, output):
     return settings
 
 
+def nats_replicas(identity):
+    """NATS servers, and the copies of each stream they keep (ADR 0276)."""
+    return 3 if identity == PRODUCTION else 1
+
+
 def app_values(cluster, identity, output, release, sha, settings):
     namespace, sandbox, trusted, installer = namespaces(identity)
     selector, tolerations = scheduling(identity)
@@ -622,6 +627,7 @@ def app_values(cluster, identity, output, release, sha, settings):
         "capabilities": {"storage": {"type": "gcs", "bucket": capabilities_bucket}},
         "frontend": {"enabled": False},
         "release": {"sourceSha": sha},
+        "activation": {"replicas": nats_replicas(identity)},
         "trustedProxy": {"cidrs": [cluster.pod_cidr]},
         "backendIngress": {"podSelectors": [{"aidash.run/edge": "env"}]},
         "providerCredentials": {"settings": settings["provider"]},
@@ -662,7 +668,7 @@ def env_values(identity, output, release, settings):
         "nodeSelector": selector,
         "tolerations": tolerations,
         "deploymentId": "aidash://" + output["runtime_secret"],
-        "nats": {"image": image(release, "nats"), "replicas": 3 if identity == PRODUCTION else 1},
+        "nats": {"image": image(release, "nats"), "replicas": nats_replicas(identity)},
         "edge": {
             "hostname": output["hostname"],
             "backend": "app-backend",
@@ -818,9 +824,8 @@ def deploy(cluster, identity, output, release, sha, settings, demo_people=None, 
     env_chart_values["edge"]["replicas"] = 0
     cluster.upgrade(namespace, "env", ENV_CHART, env_chart_values)
     start_bootstrap_issuer(cluster, identity)
-    nats_replicas = 3 if identity == PRODUCTION else 1
     runner_replicas = 2 if identity == PRODUCTION else 1
-    cluster.scale(namespace, NATS, nats_replicas)
+    cluster.scale(namespace, NATS, nats_replicas(identity))
     cluster.rollout(namespace, NATS)
     stop_egress(cluster, namespace)
     # Apply migrations (including execution/0346_runner_journal_schema) before

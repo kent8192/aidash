@@ -664,6 +664,8 @@ class SealAndMigrationTests(unittest.TestCase):
         (key,) = [key for key in self.cluster.objects if key[0] == "job"]
         (container,) = self.cluster.objects.pop(key)["spec"]["template"]["spec"]["containers"]
         env_map = {item["name"]: item["value"] for item in container["env"] if "value" in item}
+        # Provisioning and the servers must ask for the same stream copies.
+        self.assertEqual(env_map["AIDASH_ACTIVATION_REPLICAS"], str(env_vals["nats"]["replicas"]))
         self.assertEqual(env_map["AIDASH_DATABASE_AUTH_MODE"], "cloud_sql_iam")
         self.assertEqual(env_map["AIDASH_EXPECTED_DATABASE_ROLE"], "aidash_owner")
         self.assertEqual(

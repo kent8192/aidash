@@ -692,7 +692,15 @@ class ChartsTest(unittest.TestCase):
         self.assertFalse([v for v in nats['template']['spec']['volumes'] if 'persistentVolumeClaim' in v])
         self.assertEqual(nats['template']['spec']['serviceAccountName'], 'fixture-nats')
         # Production runs a 3-Pod NATS Raft cluster without persistent disks.
-        clustered = render(self.aidash, dict(self.base, workloadCertificates={'natsReplicas': 3}))
+        clustered = render(self.aidash, dict(self.base, workloadCertificates={'natsReplicas': 3}, activation={'replicas': 3}))
+        # The Job that provisions the streams asks for the same copies as the servers.
+        provisioning = next(o for o in clustered if o['kind'] == 'Job')
+        for workload in (provisioning, select(clustered, 'Deployment', '-aidash-server')):
+            env = {e['name']: e.get('value') for e in workload['spec']['template']['spec']['containers'][0]['env']}
+            self.assertEqual(env['AIDASH_ACTIVATION_REPLICAS'], '3')
+        for servers, copies in ((3, 1), (1, 3)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, workloadCertificates={'natsReplicas': servers}, activation={'replicas': copies}))
         nats_cluster = select(clustered, 'Deployment', '-nats')['spec']
         self.assertEqual(nats_cluster['replicas'], 3)
         nats_env = {e['name']: e.get('value') for e in nats_cluster['template']['spec']['containers'][0]['env']}
@@ -1154,7 +1162,7 @@ class ChartsTest(unittest.TestCase):
                       memoryRecovery={'backend': 'gcs', 'bucket': 'fixture-ledger'},
                       database={'authMode': 'cloud_sql_iam', 'host': '10.40.0.10',
                                 'iamUsers': {k: f'{k}@proj.iam' for k in ('owner', 'server', 'worker', 'egress', 'preview', 'runner', 'memoryRecovery', 'memoryRecoveryPrune')}},
-                      workloadCertificates={'natsReplicas': 3},
+                      workloadCertificates={'natsReplicas': 3}, activation={'replicas': 3},
                       environment={'nodeSelector': {'pool': 'execution'}})
         objects = render(self.aidash, values)
         self.assertFalse([value for value in objects if value['kind'] in ('StatefulSet', 'HighAvailabilityApplication', 'PersistentVolumeClaim')])

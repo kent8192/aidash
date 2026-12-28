@@ -67,6 +67,10 @@ spec:
 {{- $name := printf "%s-nats" .Release.Name }}
 {{- $replicas := 1 }}
 {{- if and (hasKey $settings "natsReplicas") (not (kindIs "invalid" $settings.natsReplicas)) }}{{- $replicas = int $settings.natsReplicas }}{{- end }}
+{{- $copies := int .Values.activation.replicas }}
+{{- if or (gt $copies $replicas) (and (ge $replicas 3) (eq $copies 1)) }}
+{{- fail (printf "activation.replicas is %d for %d NATS servers: keep 3 stream copies on 3 or more servers, 1 on a single server" $copies $replicas) }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -181,6 +185,7 @@ spec:
             - { name: NATS_URL, value: {{ include "aidash.workloadNatsURL" . | quote }} }
             - { name: AIDASH_DEPLOYMENT_ID, value: {{ .Values.deployment.id | quote }} }
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ .Values.activation.namespace | quote }} }
+            - { name: AIDASH_ACTIVATION_REPLICAS, value: {{ .Values.activation.replicas | int64 | toString | quote }} }
             - { name: AIDASH_WORKLOAD_ISSUER_FILE, value: /run/aidash/issuer/issuer.json }
             {{- with (include "aidash.memoryRecoveryEnv" .) }}
             {{- . | nindent 12 }}
