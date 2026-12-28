@@ -12051,6 +12051,7 @@ async fn preinstalled_memory_tools_need_no_approval_outside_a_run(
 
 	// Act and assert: a new version keeps the approval.
 	agent.version = "1.0.1".into();
+	agent.binding_normalization = None;
 	let (status, registered) = app.post_as(&token, "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{registered}");
 	let outcome = registered["carry_results"]
