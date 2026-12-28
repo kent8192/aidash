@@ -1077,6 +1077,44 @@ function Dashboard({
       setBusy(false);
     }
   };
+  const data = nodes.pending ? undefined : nodeState;
+  useEffect(() => {
+    if (
+      !connected ||
+      administratorContext ||
+      route.section !== "collaboration" ||
+      route.integration === "files" ||
+      !route.focus ||
+      !data
+    ) {
+      return;
+    }
+    const targetRun =
+      everything?.runs.find((entry) => entry.id === route.focus) ??
+      data.runs.find((entry) => entry.id === route.focus);
+    if (!targetRun) return;
+    const ownerThread = everything?.threads.find(
+      (entry) => entry.id === targetRun.thread_id,
+    );
+    const runNode =
+      nodes.nodes.find((entry) => entry.name === ownerThread?.node)?.address ??
+      data.node.id;
+    if (ownerThread?.node && ownerThread.node !== remembered.selected?.name) {
+      nodes.select(ownerThread.node);
+    }
+    go("collaboration", { channel: targetRun.thread_id, focus: "" });
+    open({ kind: "run", run: targetRun, node: runNode });
+  }, [
+    connected,
+    administratorContext,
+    route.section,
+    route.integration,
+    route.focus,
+    data,
+    everything,
+    nodes,
+    remembered.selected?.name,
+  ]);
   if (!connected)
     return (
       <AuthCard title={browserSession ? auth.choose : t("connect")}>
@@ -1221,7 +1259,6 @@ function Dashboard({
         )}
       </AuthCard>
     );
-  const data = nodes.pending ? undefined : nodeState;
   const selectedRef = data
     ? chooseChannel(data.threads, route.channel)
     : undefined;
@@ -1336,41 +1373,6 @@ function Dashboard({
     if (item) open({ kind: "human", request: item.request, node: item.node });
     if (task) open({ kind: "taskDetail", task });
   };
-  useEffect(() => {
-    if (
-      administratorContext ||
-      route.section !== "collaboration" ||
-      route.integration === "files" ||
-      !route.focus ||
-      !data
-    ) {
-      return;
-    }
-    const targetRun =
-      everything?.runs.find((entry) => entry.id === route.focus) ??
-      data.runs.find((entry) => entry.id === route.focus);
-    if (!targetRun) return;
-    const ownerThread = everything?.threads.find(
-      (entry) => entry.id === targetRun.thread_id,
-    );
-    const runNode =
-      nodes.nodes.find((entry) => entry.name === ownerThread?.node)?.address ??
-      data.node.id;
-    if (ownerThread?.node && ownerThread.node !== remembered.selected?.name) {
-      nodes.select(ownerThread.node);
-    }
-    go("collaboration", { channel: targetRun.thread_id, focus: "" });
-    open({ kind: "run", run: targetRun, node: runNode });
-  }, [
-    administratorContext,
-    route.section,
-    route.integration,
-    route.focus,
-    data,
-    everything,
-    nodes,
-    remembered.selected?.name,
-  ]);
   return (
     <DisplayProvider data={data} nodes={nodes}>
       <NotificationProvider
