@@ -175,14 +175,17 @@ async fn an_upload_resumes_at_the_server_offset_and_assembles_once(
 
 	// A consumer takes it once; taking it again answers the same.
 	let take = json!({"upload_id": upload_id, "path": "books/ビジネス書.txt"});
-	let (status, added) = request(&c.app, &c.token, "POST", "/api/references", take.clone()).await;
+	let (status, added) = c
+		.app
+		.post_as(&c.token, "/api/references", take.clone())
+		.await;
 	assert_eq!(status, 200, "{added}");
 	assert_eq!(added["reused"], false);
 	assert_eq!(added["reference"]["state"], "ready");
 	assert_eq!(added["reference"]["name"], "ビジネス書.txt");
 	assert_eq!(added["reference"]["size"], bytes.len());
 	assert_eq!(added["attachment"]["path"], "books/ビジネス書.txt");
-	let (status, again) = request(&c.app, &c.token, "POST", "/api/references", take).await;
+	let (status, again) = c.app.post_as(&c.token, "/api/references", take).await;
 	assert_eq!(status, 200, "{again}");
 	assert_eq!(
 		again["reference"]["reference_id"],
@@ -368,14 +371,10 @@ async fn an_empty_upload_is_assembled_at_once_but_is_no_reference(
 ) {
 	let c = Box::pin(capability_fixture).await;
 	let upload_id = tus_upload(&c.app, &c.token, "empty.txt", "text/plain", b"").await;
-	let (status, refused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/references",
-		json!({"upload_id": upload_id}),
-	)
-	.await;
+	let (status, refused) = c
+		.app
+		.post_as(&c.token, "/api/references", json!({"upload_id": upload_id}))
+		.await;
 	assert_eq!(status, 400, "{refused}");
 	assert_eq!(refused["error"]["code"], "INVALID_REFERENCE_UPLOAD");
 	c.close().await;

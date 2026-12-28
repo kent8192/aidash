@@ -5,11 +5,11 @@
 use aidash_domain::registry::EntityRef;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::native_application as fixture;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 const LISTED: &str = "listed-agent";
 

@@ -1662,6 +1662,23 @@ async fn retained_limit(
 		.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)))
 }
 
+/// Read used and reserved bytes in the caller's transaction. Each caller
+/// decides whether a missing Tenant ledger is valid at this point.
+pub(crate) async fn quota_usage(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+) -> Result<Option<(i64, i64)>> {
+	use crate::apps::execution::capabilities::models::CoreQuotas;
+	use reinhardt::db::orm::Model;
+	Ok(CoreQuotas::objects()
+		.filter(CoreQuotas::field_tenant().eq(tenant.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.map(|row| (row.used_bytes, row.reserved_bytes)))
+}
+
 /// Why a charge was refused, naming the usage it would reach and the limit.
 async fn quota_refusal(
 	tx: &mut crate::database::native::Transaction,
@@ -1674,18 +1691,7 @@ async fn quota_refusal(
 	} else {
 		retained_limit(tx, tenant).await.ok().flatten()
 	};
-	let usage: Option<(i64, i64)> = crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-			.from(Alias::new("core_quotas"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["used_bytes", "reserved_bytes"])
-	.fetch_optional(&mut **tx)
-	.await
-	.ok()
-	.flatten();
+	let usage = quota_usage(&mut **tx, tenant).await.ok().flatten();
 	match (limit, usage) {
 		(Some(limit), Some((used, reserved))) if bytes >= 0 => {
 			Error::Conflict(aidash_domain::capacity::storage_quota(
@@ -1707,17 +1713,7 @@ impl Runtime {
 		let Some(limit) = retained_limit(tx, &tenant).await? else {
 			return Ok(None);
 		};
-		let usage: Option<(i64, i64)> = crate::database::native::query_as(
-			&Query::select()
-				.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-				.from(Alias::new("core_quotas"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["used_bytes", "reserved_bytes"])
-		.fetch_optional(&mut **tx)
-		.await?;
-		let (used, reserved) = usage.unwrap_or_default();
+		let (used, reserved) = quota_usage(&mut **tx, &tenant).await?.unwrap_or_default();
 		Ok(Some(
 			u64::try_from(limit.saturating_sub(used.saturating_add(reserved))).unwrap_or(0),
 		))

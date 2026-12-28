@@ -1,9 +1,9 @@
 //! Native persistence, policy selection, ownership and Store destruction for #554.
 #![allow(clippy::disallowed_methods)] // Shared fixtures provision isolated databases outside a Tenant scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
 use aidash_application::{

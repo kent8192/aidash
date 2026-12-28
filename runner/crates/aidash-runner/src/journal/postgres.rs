@@ -271,7 +271,8 @@ impl PostgresJournal {
 	}
 
 	/// Hydrate the Runner's local ephemeral mirror directory from PostgreSQL
-	/// after acquiring the leader lease (ADR 0268).
+	/// after acquiring the leader lease (ADR 0268), removing stale local records
+	/// whose database entries were deleted by an intervening leader.
 	pub fn hydrate_into(&self, root: &Path) -> io::Result<()> {
 		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
 		self.tx
@@ -281,21 +282,27 @@ impl PostgresJournal {
 			.recv()
 			.map_err(|_| io::Error::other("runner DB worker dropped reply"))??;
 		crate::journal::mkdir(root)?;
+		let mut keep = std::collections::HashSet::new();
 		if let Some(instance) = self.runner_instance() {
 			let value = json!(instance);
 			for name in ["instance", "allocation-journal", "allocations/instance"] {
-				write_local_only(&root.join(name), &value)?;
+				let target = root.join(name);
+				write_local_only(&target, &value)?;
+				keep.insert(target);
 			}
 		}
 		for (key, value) in entries {
 			if let Some(target) = safe_join(root, &key) {
 				write_local_only(&target, &value)?;
+				keep.insert(target);
 			}
 		}
 		for (id, value) in allocations {
 			let target = root.join("allocations").join(format!("{id}.json"));
 			write_local_only(&target, &value)?;
+			keep.insert(target);
 		}
+		prune_stale_mirror(root, root, &keep)?;
 		Ok(())
 	}
 
@@ -374,6 +381,36 @@ fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
 		return None;
 	}
 	Some(root.join(path))
+}
+
+fn prune_stale_mirror(
+	root: &Path,
+	dir: &Path,
+	keep: &std::collections::HashSet<PathBuf>,
+) -> io::Result<()> {
+	let entries = match std::fs::read_dir(dir) {
+		Ok(entries) => entries,
+		Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+		Err(err) => return Err(err),
+	};
+	for entry in entries {
+		let entry = entry?;
+		let path = entry.path();
+		let file_type = entry.file_type()?;
+		if file_type.is_dir() {
+			// Preserve non-journal transfer staging directly beneath the root.
+			if dir == root && entry.file_name() == "staging" {
+				continue;
+			}
+			prune_stale_mirror(root, &path, keep)?;
+			if std::fs::read_dir(&path)?.next().is_none() {
+				let _ = std::fs::remove_dir(&path);
+			}
+		} else if !keep.contains(&path) {
+			std::fs::remove_file(&path)?;
+		}
+	}
+	Ok(())
 }
 
 fn allocation_id_for_key(rel_key: &str) -> Option<Uuid> {

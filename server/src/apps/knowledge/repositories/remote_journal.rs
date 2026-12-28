@@ -19,7 +19,7 @@ use aidash_domain::semantic::{
 	Failure,
 	remote::{
 		Operation, Receipt, SourceRead,
-		journal::{Attempt, Record as State},
+		journal::{Attempt, OperationState, Record as State, RemoteAttempt},
 	},
 };
 use async_trait::async_trait;
@@ -46,7 +46,7 @@ pub(crate) struct Record {
 	pub admission_id: Uuid,
 	pub digest: String,
 	pub binding: Value,
-	pub state: String,
+	pub state: OperationState,
 	pub cycle: i32,
 	pub failures: i32,
 	pub attempt_id: Option<Uuid>,
@@ -236,7 +236,7 @@ impl JournalRepository for Repository<'_> {
 					crate::database::native::query(
 						&Query::update()
 							.table(a("semantic_remote_operations"))
-							.value(a("state"), "PENDING")
+							.value(a("state"), OperationState::Pending.as_str())
 							.value_expr(a("receipt"), Expr::cust("NULL"))
 							.and_where(SimpleExpr::CustomWithExpr(
 								"(id=? AND fence=? AND state='READY')".to_owned(),
@@ -431,12 +431,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value_expr(
-							a("state"),
-							Expr::cust(
-								"CASE WHEN state = 'RESERVING' THEN 'ABORTED' ELSE 'UNCERTAIN' END",
-							),
-						)
+						.value_expr(a("state"), interrupted_attempt())
 						.and_where(SimpleExpr::CustomWithExpr(
 							"(id=? AND state IN ('RESERVING','DISPATCHED'))".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -456,14 +451,14 @@ impl JournalScope for Scope<'_> {
 		id: Uuid,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		let result: NativeResult<()> = async {
 			let tx = self.connection();
 			{
 				let query_bind_1 = id;
-				let query_bind_2 = state;
+				let query_bind_2 = state.as_str();
 				let query_bind_3 = delay.map(|s| s as f64);
 				let query_bind_4 = error;
 				crate::database::native::query(
@@ -521,7 +516,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), "ACTIVE")
+						.value(a("state"), OperationState::Active.as_str())
 						.value(a("fence"), attempt.fence)
 						.value_expr(
 							a("attempt_id"),
@@ -565,7 +560,7 @@ impl JournalScope for Scope<'_> {
 								))
 								.expr(Expr::value(attempt.fence))
 								.expr(Expr::value(record.cycle))
-								.expr(Expr::value("RESERVING"))
+								.expr(Expr::value(RemoteAttempt::Reserving.as_str()))
 								.expr(crate::database::scope::tenant())
 								.to_owned(),
 						)
@@ -629,7 +624,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value(a("state"), "DISPATCHED")
+						.value(a("state"), RemoteAttempt::Dispatched.as_str())
 						.value_expr(
 							a("reservations"),
 							SimpleExpr::CustomWithExpr(
@@ -705,7 +700,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), "READY")
+						.value(a("state"), OperationState::Ready.as_str())
 						.value(a("corpus_digest"), corpus_digest)
 						.value_expr(
 							a("receipt"),
@@ -740,7 +735,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value(a("state"), "COMPLETED")
+						.value(a("state"), RemoteAttempt::Completed.as_str())
 						.value_expr(a("completed_at"), Expr::cust("CLOCK_TIMESTAMP()"))
 						.and_where(reinhardt::query::SimpleExpr::from(Expr::col(a("id"))).eq(
 							SimpleExpr::CustomWithExpr(
@@ -763,7 +758,7 @@ impl JournalScope for Scope<'_> {
 		record: &State,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		let result: NativeResult<()> = async {
@@ -775,7 +770,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_operations"))
-						.value(a("state"), state)
+						.value(a("state"), state.as_str())
 						.value(a("failures"), failures)
 						.value_expr(
 							a("error"),
@@ -817,12 +812,7 @@ impl JournalScope for Scope<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(a("semantic_remote_attempts"))
-						.value_expr(
-							a("state"),
-							Expr::cust(
-								"CASE WHEN state='RESERVING' THEN 'ABORTED' ELSE 'UNCERTAIN' END",
-							),
-						)
+						.value_expr(a("state"), interrupted_attempt())
 						.value_expr(
 							a("error"),
 							SimpleExpr::CustomWithExpr(
@@ -894,7 +884,7 @@ impl JournalScope for Scope<'_> {
 							a("cycle"),
 							Expr::col(a("cycle")).add(reinhardt::query::Expr::value(1)),
 						)
-						.value(a("state"), "PENDING")
+						.value(a("state"), OperationState::Pending.as_str())
 						.value(a("failures"), 0)
 						.value_expr(a("next_attempt"), Expr::cust("NULL"))
 						.value_expr(a("lease_until"), Expr::cust("NULL"))
@@ -922,4 +912,14 @@ impl JournalScope for Scope<'_> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+}
+fn interrupted_attempt() -> reinhardt::query::SimpleExpr {
+	use aidash_domain::semantic::remote::journal::RemoteAttempt::{Dispatched, Reserving};
+	Expr::case()
+		.when(
+			Expr::col(a("state")).eq(Reserving.as_str()),
+			Expr::value(Reserving.interrupted().as_str()),
+		)
+		.else_result(Expr::value(Dispatched.interrupted().as_str()))
+		.into()
 }

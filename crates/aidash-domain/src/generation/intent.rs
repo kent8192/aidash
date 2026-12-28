@@ -43,7 +43,7 @@ pub struct Prepared {
 	pub node_id: String,
 	pub request_id: Uuid,
 	pub agent: EntityRef,
-	pub status: String,
+	pub status: super::lifecycle::GenerationRequestStatus,
 	pub prepared: bool,
 	pub expires_at: DateTime<Utc>,
 }

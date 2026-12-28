@@ -221,14 +221,13 @@ async fn set_policy(
 			.fetch_one(f.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	let (status, body) = request(
-		app,
-		&common::administrator_token(&f.store.pool).await,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":revision,"bundle":policy}),
-	)
-	.await;
+	let (status, body) = app
+		.post_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":revision,"bundle":policy}),
+		)
+		.await;
 	assert_eq!(status, 200, "policy: {body}");
 }
 
@@ -775,14 +774,10 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 	rig.read_own_task(helper).await;
 	let task = rig.create_task(helper, "from-helper", &[]).await;
 	rig.delegate(helper, task, "subnode-second").await;
-	let (status, body) = request(
-		&rig.app,
-		&rig.token,
-		"GET",
-		&format!("/api/tasks/{helper_task}/executions"),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = rig
+		.app
+		.get_as(&rig.token, &format!("/api/tasks/{helper_task}/executions"))
+		.await;
 	assert_eq!(status, 200, "the owner reads the helper's Task: {body}");
 	let result = rig
 		.call_result(
@@ -935,23 +930,15 @@ async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnod
 	set_policy(&f, &rig.app, &policy).await;
 	let credential = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = credential["token"].as_str().unwrap();
-	let (status, body) = request(
-		&rig.app,
-		&rig.token,
-		"GET",
-		&format!("/api/tasks/{root}/executions"),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = rig
+		.app
+		.get_as(&rig.token, &format!("/api/tasks/{root}/executions"))
+		.await;
 	assert_eq!(status, 200, "the owner reads the Subnode's Task: {body}");
-	let (status, body) = request(
-		&rig.app,
-		bob,
-		"GET",
-		&format!("/api/tasks/{root}/executions"),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = rig
+		.app
+		.get_as(bob, &format!("/api/tasks/{root}/executions"))
+		.await;
 	assert_eq!(status, 403, "bob: {body}");
 	cleanup(f, &url, &schema).await;
 }
@@ -971,7 +958,7 @@ async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
 	let credential = common::issued_credential(&rig.f.store, "acme", "carol").await;
 	let carol = credential["token"].as_str().unwrap();
 	let runs = format!("/api/tasks/{root}/executions");
-	let (status, body) = request(&rig.app, carol, "GET", &runs, Value::Null).await;
+	let (status, body) = rig.app.get_as(carol, &runs).await;
 	assert_eq!(status, 200, "carol before the withdrawal: {body}");
 	// Catalog Approval governs use, not read dependencies (#769). Deny the
 	// discovered definition instead to withdraw the creator's read.
@@ -980,7 +967,7 @@ async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
 		"actions":["registry.read"], "resources":{"kinds":["agent"],"ids":["delegate-target"]},
 	}));
 	set_policy(&rig.f, &rig.app, &policy).await;
-	let (status, body) = request(&rig.app, carol, "GET", &runs, Value::Null).await;
+	let (status, body) = rig.app.get_as(carol, &runs).await;
 	assert_eq!(status, 403, "carol after the withdrawal: {body}");
 	rig.set_run_control(leader, "PAUSED").await;
 	rig.set_run_control(creator, "ACTIVE").await;
@@ -1013,14 +1000,14 @@ async fn dissolving_the_subnode_stops_members_that_outlived_the_creators_read(
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
 	let (subnode, member) = withdraw_what_the_creator_read(&rig).await;
-	let (status, body) = request(
-		&rig.app,
-		&rig.token,
-		"POST",
-		&format!("/api/subnodes/{}/dissolve", subnode.as_str().unwrap()),
-		json!({}),
-	)
-	.await;
+	let (status, body) = rig
+		.app
+		.post_as(
+			&rig.token,
+			&format!("/api/subnodes/{}/dissolve", subnode.as_str().unwrap()),
+			json!({}),
+		)
+		.await;
 	assert_eq!(status, 200, "dissolve: {body}");
 	let stopped = aidash_server::database::test_root(async |outside| {
 		f.store.run(outside, &TEST_FIXTURE, member).await
@@ -1041,14 +1028,14 @@ async fn cancelling_the_creator_stops_members_that_outlived_its_read(
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
 	let (_, member) = withdraw_what_the_creator_read(&rig).await;
-	let (status, body) = request(
-		&rig.app,
-		&rig.token,
-		"POST",
-		&format!("/api/executions/{}/management", rig.creator_run),
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) = rig
+		.app
+		.post_as(
+			&rig.token,
+			&format!("/api/executions/{}/management", rig.creator_run),
+			json!({"action":"cancel"}),
+		)
+		.await;
 	assert_eq!(status, 200, "cancel: {body}");
 	let stopped = aidash_server::database::test_root(async |outside| {
 		f.store.run(outside, &TEST_FIXTURE, member).await
@@ -1200,18 +1187,13 @@ async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, 
 		}));
 		set_policy(&rig.f, &rig.app, &policy).await;
 	}
-	let (status, history) = request(
-		&rig.app,
-		carol,
-		"GET",
-		&format!("/api/threads/{home}/message-history"),
-		Value::Null,
-	)
-	.await;
+	let (status, history) = rig
+		.app
+		.get_as(carol, &format!("/api/threads/{home}/message-history"))
+		.await;
 	assert_eq!(status, 200, "history: {history}");
 	let in_history = history.to_string().contains(TEXT);
-	let (status, events) =
-		request(&rig.app, carol, "GET", "/api/events?after=0", Value::Null).await;
+	let (status, events) = rig.app.get_as(carol, "/api/events?after=0").await;
 	assert_eq!(status, 200, "events: {events}");
 	let in_events = events.to_string().contains(TEXT);
 	// The creating Run received the message, so it is bound to what the member read.

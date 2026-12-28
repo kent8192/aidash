@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../../execution/tests/support/sender_schedule.rs"]
-mod sender_schedule;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::sender_schedule;
 #[path = "../../../execution/tests/support/worker_process.rs"]
 mod worker_process;
 use aidash_application::tenancy::TEST_FIXTURE;
@@ -957,7 +957,8 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 		let updates: i64 = {
@@ -1022,7 +1023,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 				.await
 			}
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 		assert_eq!(
@@ -1036,7 +1038,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 	}

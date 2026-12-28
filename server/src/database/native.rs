@@ -62,7 +62,7 @@ impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
 		let size = driver.options().get_max_connections() as usize;
 		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
-		let in_flight = super::authority_change::InFlightLocks::new(driver.connect_options());
+		let in_flight = super::authority_change::InFlightLocks::new(driver.clone());
 		Self {
 			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(

@@ -1,7 +1,5 @@
 //! Run receiver tests once in the startup suite. SSE imports only the receiver.
-#[path = "support/otlp.rs"]
-mod receiver;
-pub use receiver::OtlpReceiver;
+pub use aidash_server_test_support::otlp::OtlpReceiver;
 
 #[cfg(test)]
 mod tests {

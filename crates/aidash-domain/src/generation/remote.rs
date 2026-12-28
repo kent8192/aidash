@@ -184,7 +184,7 @@ pub enum Finalization {
 /// One immutable accounting decision; the reservation comes from validated Usage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
-	pub state: &'static str,
+	pub state: super::lifecycle::ReservationState,
 	pub reported: Option<i64>,
 	pub release_call: bool,
 }
@@ -193,12 +193,12 @@ impl Finalization {
 	pub fn accounting(&self) -> Settlement {
 		match self {
 			Self::Aborted {} => Settlement {
-				state: "RELEASED",
+				state: super::lifecycle::ReservationState::Released,
 				reported: None,
 				release_call: true,
 			},
 			Self::Settled { reported } => Settlement {
-				state: "SETTLED",
+				state: super::lifecycle::ReservationState::Settled,
 				reported: *reported,
 				release_call: false,
 			},
@@ -215,7 +215,7 @@ pub struct Attempt {
 #[derive(Debug, Clone)]
 pub struct ReservedCharge {
 	pub request_id: Uuid,
-	pub state: String,
+	pub state: super::lifecycle::ReservationState,
 	pub reported_tokens: Option<i64>,
 }
 
@@ -223,7 +223,7 @@ pub struct ReservedCharge {
 #[derive(Debug, Clone)]
 pub struct ReservationBinding {
 	pub digest: String,
-	pub state: String,
+	pub state: super::lifecycle::ReservationState,
 }
 
 pub fn ancestor(node: &str, job: &crate::generation::requests::Request) -> Ancestor {
@@ -244,7 +244,10 @@ pub fn lineage_live(
 	enabled: bool,
 	now: chrono::DateTime<Utc>,
 ) -> bool {
-	(job.status == "ACTIVE" || (job.status == "QUEUED" && job.prepared && !job.is_local()))
+	(job.status == crate::generation::lifecycle::GenerationRequestStatus::Active
+		|| (job.status == crate::generation::lifecycle::GenerationRequestStatus::Queued
+			&& job.prepared
+			&& !job.is_local()))
 		&& job.expires_at > now
 		&& enabled
 		&& !job.quota_released
@@ -255,5 +258,8 @@ pub fn usage_live(
 	enabled: bool,
 	now: chrono::DateTime<Utc>,
 ) -> bool {
-	job.status == "ACTIVE" && job.expires_at > now && enabled && !job.quota_released
+	job.status == crate::generation::lifecycle::GenerationRequestStatus::Active
+		&& job.expires_at > now
+		&& enabled
+		&& !job.quota_released
 }

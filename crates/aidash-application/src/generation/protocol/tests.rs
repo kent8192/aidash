@@ -198,7 +198,7 @@ fn world() -> World {
 		digest: input.usage.digest().unwrap(),
 		peer_node: run.home_node.clone(),
 		boundary: input.boundary.clone(),
-		state: "PREPARING".into(),
+		state: aidash_domain::generation::lifecycle::DispatchState::Preparing,
 		finalization: None,
 		peer_finalized: false,
 	};
@@ -576,15 +576,16 @@ impl GenerationDispatchRepository for World {
 				.iter()
 				.all(|r| r.digest == input.usage.digest().unwrap())
 		);
-		self.0.lock().unwrap().record.as_mut().unwrap().state = "DISPATCHED".into();
+		self.0.lock().unwrap().record.as_mut().unwrap().state =
+			aidash_domain::generation::lifecycle::DispatchState::Dispatched;
 		Ok(1)
 	}
 	async fn finalize(
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_: Uuid,
-		from: &str,
-		state: &str,
+		from: aidash_domain::generation::lifecycle::DispatchState,
+		state: aidash_domain::generation::lifecycle::DispatchState,
 		result: &Value,
 	) -> Result<u64> {
 		self.point("dispatch.finalize").await?;
@@ -593,7 +594,7 @@ impl GenerationDispatchRepository for World {
 		if record.state != from {
 			return Ok(0);
 		}
-		record.state = state.into();
+		record.state = state;
 		record.finalization = Some(result.clone());
 		Ok(1)
 	}
@@ -967,7 +968,10 @@ async fn changed_dispatch_binding_never_passes_verification(world: World, #[case
 		let mut state = world.0.lock().unwrap();
 		match changed {
 			"peer" => state.record.as_mut().unwrap().peer_node = "aidash://other".into(),
-			"state" => state.record.as_mut().unwrap().state = "DISPATCHED".into(),
+			"state" => {
+				state.record.as_mut().unwrap().state =
+					aidash_domain::generation::lifecycle::DispatchState::Dispatched
+			}
 			"step" => state.run.step += 1,
 			"digest" => state.record.as_mut().unwrap().digest = "wrong".into(),
 			_ => panic!("case"),
@@ -1085,7 +1089,7 @@ async fn admission_reacquires_authority_only_after_exact_home_receipts(world: Wo
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 1));
-	assert_eq!(state.record.as_ref().unwrap().state, "DISPATCHED");
+	assert_eq!(state.record.as_ref().unwrap().state.as_str(), "DISPATCHED");
 }
 #[rstest]
 #[case("receipts")]
@@ -1111,7 +1115,7 @@ async fn unproven_home_or_lost_worker_authority_durably_aborts_before_charge(
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 0));
 	let record = state.record.as_ref().unwrap();
-	assert_eq!(record.state, "ABORTED");
+	assert_eq!(record.state.as_str(), "ABORTED");
 	assert!(record.peer_finalized);
 	assert_eq!(record.finalization, Some(json!({"state":"aborted"})));
 	if rejected == "receipts" {
@@ -1135,7 +1139,7 @@ async fn admission_errors_preserve_the_failure_after_durable_abort(
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!(state.active, 0);
-	assert_eq!(state.record.as_ref().unwrap().state, "ABORTED");
+	assert_eq!(state.record.as_ref().unwrap().state.as_str(), "ABORTED");
 	assert_eq!(
 		state.record.as_ref().unwrap().finalization,
 		Some(json!({"state":"aborted"}))
@@ -1152,7 +1156,7 @@ async fn cancellation_during_home_rpc_leaves_recoverable_preparation(world: Worl
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 0));
-	assert_eq!(state.record.as_ref().unwrap().state, "PREPARING");
+	assert_eq!(state.record.as_ref().unwrap().state.as_str(), "PREPARING");
 	assert!(
 		!state
 			.events

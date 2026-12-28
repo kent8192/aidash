@@ -118,7 +118,7 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
 	if case == "mismatch" {
 		loop {
-			let (_, state) = request(&f.c.app, &f.c.token, "GET", &f.path, Value::Null).await;
+			let (_, state) = f.c.app.get_as(&f.c.token, &f.path).await;
 			if state["extraction_state"] == "runtime_unavailable" {
 				break;
 			}
@@ -149,7 +149,7 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 		));
 	}
 	loop {
-		let (_, state) = request(&f.c.app, &f.c.token, "GET", &f.path, Value::Null).await;
+		let (_, state) = f.c.app.get_as(&f.c.token, &f.path).await;
 		if state["state"] == "ready" {
 			// The text is fetched as a file in parts, so a small command
 			// output budget no longer cuts it (#1168 decision 6).
@@ -180,14 +180,10 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 		assert!(tokio::time::Instant::now() < deadline, "{state}");
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
-	let (status, original) = request(
-		&f.c.app,
-		&f.c.token,
-		"GET",
-		&format!("{}/download", f.path),
-		Value::Null,
-	)
-	.await;
+	let (status, original) =
+		f.c.app
+			.get_as(&f.c.token, &format!("{}/download", f.path))
+			.await;
 	assert_eq!(status, 200, "{original}");
 	assert_eq!(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),

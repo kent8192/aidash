@@ -1,8 +1,6 @@
 use super::{ShutdownCoordinator, spawn_metrics};
+use aidash_test_infra::isolated;
 use std::time::Duration;
-
-#[path = "../apps/execution/tests/support/isolated.rs"]
-mod isolated;
 
 #[rstest::rstest]
 #[case::no_exporter(false)]

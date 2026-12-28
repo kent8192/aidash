@@ -1,5 +1,5 @@
+use super::run_fixtures::{approval_pending, human_pending, pending, run};
 use crate::native_database::{DatabaseFixture, database};
-use crate::run_fixtures::{approval_pending, human_pending, pending, run};
 use aidash_server::apps::execution::models::{
 	HumanRequest, Run,
 	states::{HumanRequestKind, RunControl, RunPhase},
@@ -39,9 +39,9 @@ async fn cancelling_a_run_preserves_its_old_agent_snapshot(
 			.contains("cluster")
 	);
 	run.context.0["binding_snapshot"] = snapshot.clone();
-	crate::run_fixtures::insert_run(&pool, &run).await;
+	super::run_fixtures::insert_run(&pool, &run).await;
 	run.control = RunControl::Cancelled;
-	crate::run_fixtures::try_update_run(&pool, &run)
+	super::run_fixtures::try_update_run(&pool, &run)
 		.await
 		.unwrap();
 	let saved = Run::objects()
@@ -68,7 +68,7 @@ async fn remote_waiting_requests_keep_home_identity_without_a_local_request(
 	run.context.0["binding_snapshot"] = serde_json::json!({"schema_version":1,"agent":{"registry_deployment":"aidash://receiver","id":"fixture","version":"1.0.0"},"remote":true,"bindings":[],"definitions":[]});
 	run.phase = RunPhase::Waiting;
 	run.pending = human_pending(request).into();
-	crate::run_fixtures::insert_run(&pool, &run).await;
+	super::run_fixtures::insert_run(&pool, &run).await;
 	let saved = Run::objects()
 		.get(run.id)
 		.get_with_db(&mut db)
@@ -116,7 +116,7 @@ async fn remote_approval_waits_keep_home_identity_and_capability_waits_name_no_r
 
 	// Act
 	for waiting in [&remote, &local] {
-		crate::run_fixtures::insert_run(&pool, waiting).await;
+		super::run_fixtures::insert_run(&pool, waiting).await;
 	}
 
 	// Assert: the Home request lives at Home, and a capability approval is no request.
@@ -161,8 +161,8 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 		.unwrap()
 		.id;
 	let mut db = database.lease.handle();
-	let mut waiting = crate::run_fixtures::insert_run(&store.pool, &run).await;
-	let other = crate::run_fixtures::insert_run(
+	let mut waiting = super::run_fixtures::insert_run(&store.pool, &run).await;
+	let other = super::run_fixtures::insert_run(
 		&store.pool,
 		&Run {
 			id: Uuid::new_v4(),
@@ -197,7 +197,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	waiting.phase = RunPhase::Waiting;
 	for invalid in [Uuid::new_v4(), requests[1].id] {
 		waiting.pending = human_pending(invalid).into();
-		let rejected = crate::run_fixtures::try_update_run(&store.pool, &waiting).await;
+		let rejected = super::run_fixtures::try_update_run(&store.pool, &waiting).await;
 		assert!(rejected.is_err(), "invalid waiting reference was saved");
 		let unchanged = Run::objects()
 			.get(waiting.id)
@@ -211,7 +211,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	waiting.pending = human_pending(requests[0].id).into();
 	// Callers cannot override the projected identity by supplying another scalar.
 	waiting.pending_human_request_id = Some(requests[1].id);
-	crate::run_fixtures::try_update_run(&store.pool, &waiting)
+	super::run_fixtures::try_update_run(&store.pool, &waiting)
 		.await
 		.unwrap();
 	let saved = Run::objects()
@@ -237,7 +237,7 @@ async fn waiting_requests_enforce_identity_ownership_and_reverse_references(
 	// Clearing the pending state releases the FK without manual column updates.
 	waiting.phase = RunPhase::Ready;
 	waiting.pending = pending(Default::default(), Default::default()).into();
-	crate::run_fixtures::try_update_run(&store.pool, &waiting)
+	super::run_fixtures::try_update_run(&store.pool, &waiting)
 		.await
 		.unwrap();
 	let resumed = Run::objects()

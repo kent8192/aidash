@@ -31,7 +31,7 @@ APP_TO_PARTITION = _PARTITION_CONTRACT["APP_TO_PARTITION"]
 
 # Keep these in sync with the repeated file-call regression's git diff in CI.
 ISOLATED_RUNNER_REPEAT_PATHS = frozenset({
-    "server/src/apps/execution/tests/support/fixtures.rs",
+    "crates/aidash-server-test-support/src/fixtures.rs",
     "server/src/apps/execution/repositories/capability_objects.rs",
 })
 

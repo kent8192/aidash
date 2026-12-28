@@ -1,5 +1,5 @@
 //! Distributed transaction behavior over production Reinhardt routes.
-use crate::fixtures::{Node, Pair, WorkerProcess, pair};
+use super::fixtures::{Node, Pair, WorkerProcess, pair};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
@@ -306,7 +306,8 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 		assert_eq!(updates(node, thread_id).await, 1);
@@ -341,7 +342,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 				.await
 			}
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 		let share = share_for(&a.f, &manifest, &node.address).await;
@@ -356,7 +358,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 	}
@@ -512,7 +515,7 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 		})
 		.await
 		.unwrap();
-	let run = crate::fixtures::tenant_roots::remote_run(
+	let run = super::fixtures::tenant_roots::remote_run(
 		&b.f.store,
 		&task,
 		a.address.as_str(),
@@ -569,7 +572,7 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 	pending_run(&b, run.id, json!([])).await;
 	if delete_after_decision {
 		let sibling =
-			crate::fixtures::tenant_roots::second_node_in(b.f.store.pool.fixture_driver(), "acme")
+			super::fixtures::tenant_roots::second_node_in(b.f.store.pool.fixture_driver(), "acme")
 				.await;
 		let (status, body) = b
 			.post(
@@ -752,7 +755,7 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 	let (a, b, manifest, wa, _wb) = pair.await;
 	// reinhardt-web#6661: incremental SSE frames need the fixture-owned raw streaming client.
 	let subject =
-		crate::fixtures::tenant_roots::subject_credential(&a.f.store, "acme", "alice").await;
+		super::fixtures::tenant_roots::subject_credential(&a.f.store, "acme", "alice").await;
 	let mut response =
 		a.f.client
 			.get(format!(
@@ -811,7 +814,7 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	// What a participant receives is a share (ADR 0151).
 	let forged = share_for(&a.f, &forged, &b.address).await;
 	let body = serde_json::to_vec(&forged).unwrap();
-	let token = crate::fixtures::peering::token(
+	let token = super::fixtures::peering::token(
 		a.f.config.deployment_key.as_deref().unwrap(),
 		a.f.config.deployment.as_str(),
 		&a.address,
@@ -820,7 +823,7 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 		("POST", "/transactions/reserve", &body),
 	)
 	.await;
-	let peer_headers = crate::fixtures::peering::peer_headers(&token);
+	let peer_headers = super::fixtures::peering::peer_headers(&token);
 	let peer_headers: Vec<_> = peer_headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 	let response = async {
 		let client = &(client);

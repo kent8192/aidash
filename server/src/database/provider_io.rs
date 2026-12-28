@@ -23,8 +23,8 @@ use aidash_application::{
 use std::{future::Future, pin::Pin};
 
 /// Establish the execution owner's lifetime scope for `run_root` calls.
-pub async fn run_owner<T>(work: impl Future<Output = T>) -> T {
-	super::disposal::run_owner(OutsideTx::with_owner(work)).await
+pub fn run_owner<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+	super::disposal::run_owner(OutsideTx::with_owner(work))
 }
 
 /// Lend the server task's capability with strict transaction checks.
@@ -64,12 +64,13 @@ pub(crate) async fn with_drive_personal_index_send<T>(
 /// transactions never collide with the caller task's per-task transaction count
 /// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
 #[cfg(test)]
-pub(crate) async fn isolated_task<F>(work: F) -> F::Output
+pub(crate) fn isolated_task<F>(work: F) -> impl Future<Output = F::Output> + Send
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	isolated_task_scoped(work).await.value
+	let work: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(work);
+	async move { isolated_task_scoped_boxed(work).await.value }
 }
 
 /// Run `work` against a freshly created local [`DrainSupervisor`], always
@@ -95,11 +96,21 @@ pub(crate) async fn with_local_drain<T>(work: impl AsyncFnOnce(DrainSupervisor) 
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
 /// longer-lived one, draining physical disposals before returning or unwinding.
 #[cfg(test)]
-pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
+pub(crate) fn isolated_task_scoped<F>(
+	work: F,
+) -> impl Future<Output = IsolatedOutput<F::Output>> + Send
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
+	let work: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(work);
+	isolated_task_scoped_boxed(work)
+}
+
+#[cfg(test)]
+async fn isolated_task_scoped_boxed<T: Send + 'static>(
+	work: Pin<Box<dyn Future<Output = T> + Send>>,
+) -> IsolatedOutput<T> {
 	with_local_drain(async move |supervisor| {
 		isolated_task_under(&supervisor, work)
 			.await
@@ -112,21 +123,31 @@ where
 /// present so parent cancellation keeps the recovery/authority fence held until
 /// physical disposal completes, and returning [`DrainError`] if that supervisor
 /// is already draining (ADR 0234, #1967).
-pub(crate) async fn try_isolated_task<F>(work: F) -> std::result::Result<F::Output, DrainError>
+pub(crate) fn try_isolated_task<F>(
+	work: F,
+) -> impl Future<Output = std::result::Result<F::Output, DrainError>> + Send
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	Ok(try_isolated_task_scoped(work).await?.value)
+	let work: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(work);
+	async move { Ok(try_isolated_task_scoped_boxed(work).await?.value) }
 }
 
-pub(crate) async fn try_isolated_task_scoped<F>(
+pub(crate) fn try_isolated_task_scoped<F>(
 	work: F,
-) -> std::result::Result<IsolatedOutput<F::Output>, DrainError>
+) -> impl Future<Output = std::result::Result<IsolatedOutput<F::Output>, DrainError>> + Send
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
+	let work: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(work);
+	try_isolated_task_scoped_boxed(work)
+}
+
+async fn try_isolated_task_scoped_boxed<T: Send + 'static>(
+	work: Pin<Box<dyn Future<Output = T> + Send>>,
+) -> std::result::Result<IsolatedOutput<T>, DrainError> {
 	match aidash_application::task_group::current_drain_supervisor() {
 		Some(supervisor) => isolated_task_under(&supervisor, work).await,
 		None => Ok(with_local_drain(async move |supervisor| {
@@ -138,30 +159,42 @@ where
 	}
 }
 
+type RootWork<T> = Box<
+	dyn for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> + Send,
+>;
+
 /// Run closure-scoped work on an isolated Tokio task with its own `OutsideTx`
 /// root (pre-PR 5/6 adapter boundary until `ExecutionTool` and `Home::complete`
 /// thread `&mut OutsideTx`), inheriting the enclosing [`DrainSupervisor`] when
 /// present so parent cancellation keeps the recovery/authority fence held until
 /// physical disposal completes (ADR 0234, #1967, #1992).
-pub(crate) async fn try_isolated_root<T>(
+pub(crate) fn try_isolated_root<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
-) -> std::result::Result<T, DrainError>
+) -> impl Future<Output = std::result::Result<T, DrainError>> + Send
 where
 	T: Send + 'static,
 {
-	Ok(try_isolated_root_scoped(work).await?.value)
+	let work: RootWork<T> = Box::new(work);
+	async move { Ok(try_isolated_root_scoped_boxed(work).await?.value) }
 }
 
-pub(crate) async fn try_isolated_root_scoped<T>(
+pub(crate) fn try_isolated_root_scoped<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
-) -> std::result::Result<IsolatedOutput<T>, DrainError>
+) -> impl Future<Output = std::result::Result<IsolatedOutput<T>, DrainError>> + Send
 where
 	T: Send + 'static,
 {
+	let work: RootWork<T> = Box::new(work);
+	try_isolated_root_scoped_boxed(work)
+}
+
+async fn try_isolated_root_scoped_boxed<T: Send + 'static>(
+	work: RootWork<T>,
+) -> std::result::Result<IsolatedOutput<T>, DrainError> {
 	match aidash_application::task_group::current_drain_supervisor() {
 		Some(supervisor) => isolated_root_under(&supervisor, work).await,
 		None => Ok(with_local_drain(async move |supervisor| {
@@ -241,17 +274,20 @@ where
 	)
 }
 
-pub(crate) async fn isolated_root_under<T>(
-	supervisor: &DrainSupervisor,
+pub(crate) fn isolated_root_under<'s, T>(
+	supervisor: &'s DrainSupervisor,
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
-) -> std::result::Result<IsolatedOutput<T>, DrainError>
+) -> impl Future<Output = std::result::Result<IsolatedOutput<T>, DrainError>> + Send + 's
 where
 	T: Send + 'static,
 {
-	let handle = spawn_isolated_root_under(supervisor, work)?;
-	join_isolated_child(supervisor, handle).await
+	let work: RootWork<T> = Box::new(work);
+	async move {
+		let handle = spawn_isolated_root_under(supervisor, work)?;
+		join_isolated_child(supervisor, handle).await
+	}
 }
 
 /// Run fenced blob-store I/O (ADR 0255: generation-scoped deletes, staged
@@ -384,20 +420,23 @@ fn child_context(supervisor: &DrainSupervisor) -> aidash_application::task_group
 /// so parent cancellation keeps the recovery/authority fence held until the
 /// child finishes unwinding and dropping its transactions (ADR 0234, #1967).
 /// `work` gets no token, so it may open the child's one root itself.
-pub(crate) async fn isolated_task_under<F>(
-	supervisor: &DrainSupervisor,
+pub(crate) fn isolated_task_under<'a, F>(
+	supervisor: &'a DrainSupervisor,
 	work: F,
-) -> std::result::Result<IsolatedOutput<F::Output>, DrainError>
+) -> impl Future<Output = std::result::Result<IsolatedOutput<F::Output>, DrainError>> + Send + 'a
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let handle = aidash_application::task_group::try_spawn_independent(
-		CleanupOwner::AbortUnder(supervisor.clone()),
-		super::visibility::inherited(),
-		super::disposal::run_owner(CapturedTaskScope::capture().scope(work)),
-	)?;
-	join_isolated_child(supervisor, handle).await
+	let work: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(work);
+	async move {
+		let handle = aidash_application::task_group::try_spawn_independent(
+			CleanupOwner::AbortUnder(supervisor.clone()),
+			super::visibility::inherited(),
+			super::disposal::run_owner(CapturedTaskScope::capture().scope(work)),
+		)?;
+		join_isolated_child(supervisor, handle).await
+	}
 }
 
 async fn with_drain_supervisor<T>(
@@ -597,6 +636,7 @@ pub(crate) fn spawn_detached_under<F>(
 where
 	F: Future<Output = ()> + Send + 'static,
 {
+	let work: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(work);
 	spawn_registered_detached(slot, |supervisor| {
 		aidash_application::task_group::try_spawn_detached(
 			supervisor,
@@ -1404,5 +1444,26 @@ mod tests {
 	) -> std::result::Result<(), DrainError> {
 		isolated_root_under(&supervisor, |_child| Box::pin(async {})).await?;
 		Ok(())
+	}
+
+	#[tokio::test]
+	async fn try_isolated_task_erases_large_future_before_await() {
+		let payload = [9u8; 64 * 1024];
+		let fut = try_isolated_task(async move { payload[payload.len() - 1] });
+		let size = std::mem::size_of_val(&fut);
+		assert!(
+			size <= 4096,
+			"expected try_isolated_task future <= 4096 bytes, got {size}"
+		);
+		assert_eq!(fut.await.unwrap(), 9);
+
+		let owner_payload = [5u8; 64 * 1024];
+		let owner_fut = run_owner(async move { owner_payload[owner_payload.len() - 1] });
+		let owner_size = std::mem::size_of_val(&owner_fut);
+		assert!(
+			owner_size <= 4096,
+			"expected run_owner future <= 4096 bytes, got {owner_size}"
+		);
+		assert_eq!(owner_fut.await, 5);
 	}
 }

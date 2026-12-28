@@ -1,8 +1,8 @@
 //! A terminal participant is not proof that its remote coordinator saved its
 //! reply. Ordinary Node data and finite audit may expire while this exact
 //! cryptographic/routing recovery dependency remains usable after restart.
+use super::super::fixtures::peering;
 use super::*;
-use crate::fixtures::peering;
 use aidash_application::{
 	federation::{
 		inbound::{self, Inbound, Proof, RequestDigest},
@@ -21,13 +21,13 @@ use aidash_domain::{
 	nodes::{DeploymentKeyId, NodeAddress},
 	tenancy::TenantName,
 };
-use aidash_server::database::test_root;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use secrecy::ExposeSecret;
-#[path = "../../../execution/tests/support/federation_clock.rs"]
-mod federation_clock;
 use aidash_server::apps::identity::services::node_purge;
+use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation_clock;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use federation_clock::Clock;
+use secrecy::ExposeSecret;
 
 async fn peer_call(
 	source: &Node,
@@ -558,7 +558,7 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	})
 	.await
 	.unwrap();
-	assert_eq!(terminal.phase, phase);
+	assert_eq!(terminal.phase.as_str(), phase);
 	retired_admission(&b, &a, &decision_claims, &next_b, &[], after)
 		.await
 		.unwrap();

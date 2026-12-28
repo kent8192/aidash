@@ -1,10 +1,8 @@
 //! Peer origins are declared before production runtime and route composition.
 #![allow(dead_code)] // Shared integration binaries consume different peer scenarios.
-use super::upstream_fixtures as transport;
-use super::{
-	ApplicationFuture, RouterTransform, RuntimeFixture, RuntimeFuture, TestApplication,
-	native_application, runtime,
-};
+use crate::application::{ApplicationFuture, RouterTransform, TestApplication, native_application};
+use crate::fixtures::{RuntimeFixture, RuntimeFuture, runtime};
+use crate::upstream as transport;
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
