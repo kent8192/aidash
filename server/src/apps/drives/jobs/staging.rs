@@ -14,6 +14,7 @@ use crate::authorization::identity::SubjectIdentity;
 use crate::database::leased_settlement::{self, DEFAULT_POLICY, SettlementError};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking, queries};
 use aidash_application::ports::authorization::ExecutionGrantSession;
+use aidash_domain::drive::pipeline::StagingState;
 use aidash_domain::identity::execution::ExecutionGrant;
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -29,7 +30,7 @@ pub(super) struct StagingRow {
 	pub(super) owner_token: Uuid,
 	pub(super) digest: String,
 	pub(super) size: i64,
-	pub(super) state: String,
+	pub(super) state: StagingState,
 	pub(super) lease_until: DateTime<Utc>,
 }
 
@@ -225,7 +226,7 @@ impl<'a> Staging<'a> {
 							owner_token.into(),
 							digest.clone().into(),
 							size.into(),
-							"reserved".into(),
+							StagingState::Reserved.as_str().into(),
 							lease_until.into(),
 							now.into(),
 						],
@@ -364,15 +365,16 @@ impl<'a> Staging<'a> {
 						staged,
 					)
 					.await?;
-				if row.state == "reserved" {
+				if row.state == StagingState::Reserved {
+					// orm-query-exception: Lease-fenced conditional UPDATE against clock_timestamp() verifying rows_affected == 1.
 					let (sql, values) = Query::update()
 						.table("drive_job_staging")
-						.value("state", "uploaded")
+						.value("state", StagingState::Uploaded.as_str())
 						.and_where(db::col("tenant").eq(reservation.tenant.as_str()))
 						.and_where(db::col("id").eq(Expr::value(reservation.id)))
 						.and_where(db::col("job_id").eq(Expr::value(reservation.job_id)))
 						.and_where(db::col("owner_token").eq(Expr::value(reservation.owner_token)))
-						.and_where(db::col("state").eq("reserved"))
+						.and_where(db::col("state").eq(StagingState::Reserved.as_str()))
 						.and_where(db::col("lease_until").gt(ownership::clock()))
 						.build(PostgresQueryBuilder);
 					if tx

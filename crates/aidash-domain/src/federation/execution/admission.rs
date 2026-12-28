@@ -76,7 +76,35 @@ pub enum RemoteExecutionControl {
 		pause_id: Uuid,
 	},
 }
+/// A Home can never clear a receiver Safety Stop through a continuation.
+/// Cancellation uses the separate admission/receipt transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeCommand {
+	Pause,
+	Resume,
+	Decline,
+	Cancel,
+}
+impl HomeCommand {
+	pub fn authorize(self, safety_paused: bool) -> crate::Result<()> {
+		if safety_paused && self != Self::Cancel {
+			return Err(crate::Error::Conflict(
+				"the receiving Node's Safety Stop holds the remote Run".into(),
+			));
+		}
+		Ok(())
+	}
+}
 impl RemoteExecutionControl {
+	pub fn command(&self) -> HomeCommand {
+		match self {
+			Self::Pause => HomeCommand::Pause,
+			Self::Cancel => HomeCommand::Cancel,
+			Self::Resume | Self::ResumeSettlement { .. } | Self::Recompact { .. } => {
+				HomeCommand::Resume
+			}
+		}
+	}
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
@@ -248,6 +276,11 @@ pub enum RemoteActivity {
 }
 
 impl Activation {
+	/// Home must synchronize the receiver's Intervention only for a live pause.
+	pub fn requires_attention(&self) -> bool {
+		self.recoverable() && self.control == RemoteExecutionControlState::Paused
+	}
+
 	pub fn activity(&self) -> RemoteActivity {
 		use RemoteExecutionControlState as Control;
 		use RemoteExecutionPhase as Phase;

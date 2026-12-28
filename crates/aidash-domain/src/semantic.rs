@@ -320,6 +320,7 @@ impl Source {
 }
 
 pub mod degraded;
+pub mod embedding_attempt;
 pub mod indexing;
 
 pub mod mutations;

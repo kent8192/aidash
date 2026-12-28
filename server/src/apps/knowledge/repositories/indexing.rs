@@ -17,7 +17,7 @@ use crate::{
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{Result, ports::semantic::*};
-use aidash_domain::semantic::indexing::{IndexingEntry, IndexingPlan, IndexingSpec};
+use aidash_domain::semantic::indexing::{EntryState, IndexingEntry, IndexingPlan, IndexingSpec};
 use async_trait::async_trait;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
@@ -53,16 +53,16 @@ struct Cleanup<'a> {
 	transaction: &'a mut Transaction,
 }
 
-fn snapshot(entry: &Entry) -> IndexingEntry {
-	IndexingEntry {
+fn snapshot(entry: &Entry) -> Result<IndexingEntry> {
+	Ok(IndexingEntry {
 		id: entry.id,
 		thread_id: entry.thread_id,
 		source: entry.source.clone(),
 		revision: entry.revision,
 		point_id: entry.point_id,
-		state: entry.state.clone(),
+		state: EntryState::parse(&entry.state)?,
 		attempts: entry.attempts,
-	}
+	})
 }
 #[async_trait]
 impl SemanticIndexingRepository for NativeIndexing {
@@ -86,7 +86,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 				.expr(SimpleExpr::from(Expr::col(Alias::new("id"))))
 				.from(Alias::new("semantic_entries"))
 				.and_where(Expr::cust(
-					"NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP()",
+					"NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') NOT IN ('awaiting_owner_run','retry_limit_exhausted') AND next_attempt <= CLOCK_TIMESTAMP()",
 				))
 				.order_by_expr(
 					SimpleExpr::from(Expr::col(Alias::new("next_attempt"))),
@@ -177,7 +177,10 @@ impl SemanticIndexingRepository for NativeIndexing {
 					crate::database::native::query_as(
 						&Query::update()
 							.table(Alias::new("semantic_entries"))
-							.value_expr(Alias::new("state"), Expr::cust("'REVOKED'"))
+							.value_expr(
+								Alias::new("state"),
+								Expr::value(EntryState::Revoked.as_str()),
+							)
 							.value_expr(
 								Alias::new("last_error"),
 								Expr::cust("'indexing credential or policy revoked'"),
@@ -317,10 +320,9 @@ impl SemanticIndexingSession for Session<'_, '_> {
 					// Repeat `due`'s eligibility under the row lock: a rebuild
 					// may exclude a queued image after it was selected.
 					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
+						"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') NOT IN ('awaiting_owner_run','retry_limit_exhausted') AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
 						vec![Expr::value(id).into()],
-					))
-					;
+					));
 		let entry: Option<Entry> = crate::database::lock_order::queries::query_optional_as(
 			lease.tx().as_mut(),
 			crate::database::lock_order::LockResource::SemanticEntries,
@@ -330,7 +332,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			query,
 		)
 		.await?;
-		let output = entry.as_ref().map(snapshot);
+		let output = entry.as_ref().map(snapshot).transpose()?;
 		self.entry = entry;
 		Ok(output)
 	}
@@ -401,7 +403,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 	) -> Result<()> {
 		let statement = Query::update()
 			.table(Alias::new("semantic_entries"))
-			.value(Alias::new("state"), "UNSUPPORTED")
+			.value(Alias::new("state"), EntryState::Unsupported.as_str())
 			.value(Alias::new("last_error"), reason.as_str())
 			.value_expr(Alias::new("updated_at"), Expr::cust("CLOCK_TIMESTAMP()"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
@@ -419,7 +421,10 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			crate::database::native::query(
 				&Query::update()
 					.table(Alias::new("semantic_entries"))
-					.value_expr(Alias::new("state"), Expr::cust("'REVOKED'"))
+					.value_expr(
+						Alias::new("state"),
+						Expr::value(EntryState::Revoked.as_str()),
+					)
 					.value_expr(
 						Alias::new("last_error"),
 						SimpleExpr::CustomWithExpr(
@@ -518,7 +523,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			crate::database::native::query(
 				&Query::update()
 					.table(Alias::new("semantic_entries"))
-					.value_expr(Alias::new("state"), Expr::cust("'READY'"))
+					.value_expr(Alias::new("state"), Expr::value(EntryState::Ready.as_str()))
 					.value_expr(Alias::new("attempts"), Expr::cust("0"))
 					.value_expr(Alias::new("last_error"), Expr::cust("NULL"))
 					.value_expr(Alias::new("updated_at"), Expr::cust("CLOCK_TIMESTAMP()"))
@@ -537,16 +542,27 @@ impl SemanticIndexingSession for Session<'_, '_> {
 		};
 		Ok(())
 	}
-	async fn failed(&mut self, id: Uuid, attempts: i32, delay: f64) -> Result<()> {
+	async fn failed(
+		&mut self,
+		id: Uuid,
+		failure: aidash_domain::semantic::indexing::IndexFailure,
+	) -> Result<()> {
 		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
-			let query_bind_2 = attempts;
-			let query_bind_3 = delay;
+			use aidash_domain::semantic::indexing::IndexFailure;
+			let (query_bind_2, query_bind_3, reason) = match failure {
+				IndexFailure::Failed { attempts } => (attempts, 0.0, "retry_limit_exhausted"),
+				IndexFailure::Retry { attempts, delay } => (
+					attempts,
+					delay,
+					"embedding or vector backend unavailable, invalid, or source too large",
+				),
+			};
 			crate::database::native::query(
 				&Query::update()
 					.table(Alias::new("semantic_entries"))
-					.value_expr(Alias::new("state"), Expr::cust("'ERROR'"))
+					.value_expr(Alias::new("state"), Expr::value(EntryState::Error.as_str()))
 					.value_expr(
 						Alias::new("attempts"),
 						SimpleExpr::CustomWithExpr(
@@ -554,12 +570,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 							vec![Expr::value(query_bind_2.to_owned()).into()],
 						),
 					)
-					.value_expr(
-						Alias::new("last_error"),
-						Expr::cust(
-							"'embedding or vector backend unavailable, invalid, or source too large'",
-						),
-					)
+					.value_expr(Alias::new("last_error"), Expr::value(reason))
 					.value_expr(Alias::new("updated_at"), Expr::cust("CLOCK_TIMESTAMP()"))
 					.value_expr(
 						Alias::new("next_attempt"),
@@ -616,7 +627,10 @@ impl SemanticIndexingSession for Session<'_, '_> {
 							vec![Expr::value(query_bind_2.to_owned()).into()],
 						),
 					)
-					.value_expr(Alias::new("state"), Expr::cust("'PENDING'"))
+					.value_expr(
+						Alias::new("state"),
+						Expr::value(EntryState::Pending.as_str()),
+					)
 					.value_expr(Alias::new("attempts"), Expr::cust("0"))
 					.value_expr(Alias::new("last_error"), Expr::cust("NULL"))
 					.and_where(SimpleExpr::CustomWithExpr(
@@ -629,7 +643,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			.fetch_one(&mut **lease.tx())
 			.await?
 		};
-		let output = snapshot(&entry);
+		let output = snapshot(&entry)?;
 		self.entry = Some(entry);
 		Ok(output)
 	}
@@ -718,7 +732,7 @@ impl SemanticIndexingSession for Session<'_, '_> {
 			query,
 		)
 		.await?;
-		let output = entry.as_ref().map(snapshot);
+		let output = entry.as_ref().map(snapshot).transpose()?;
 		self.entry = entry;
 		Ok(output)
 	}

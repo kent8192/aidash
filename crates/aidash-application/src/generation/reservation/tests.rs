@@ -327,7 +327,7 @@ impl GenerationReservationScope for Session {
 			job.id,
 			ReservationBinding {
 				digest: digest.into(),
-				state: "RESERVED".into(),
+				state: aidash_domain::generation::lifecycle::ReservationState::Reserved,
 			},
 		);
 		self.effects.push(format!("insert:{}", job.id));
@@ -358,7 +358,8 @@ async fn lineage_requires_current_live_authority(
 	{
 		let mut state = world.0.lock().unwrap();
 		let job = &mut state.jobs[1];
-		job.status = status.into();
+		job.status =
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 		job.prepared = prepared;
 		job.home_node = home.into();
 		job.foreign_intent = (!home.is_empty()).then(|| serde_json::json!({}));
@@ -403,7 +404,8 @@ async fn prepared_lineage_does_not_grant_provider_usage(
 ) {
 	{
 		let mut state = world.0.lock().unwrap();
-		state.jobs[1].status = status.into();
+		state.jobs[1].status =
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 		state.jobs[1].home_node = "aidash://home".into();
 		state.jobs[1].foreign_intent = Some(serde_json::json!({}));
 	}
@@ -647,7 +649,7 @@ async fn changed_or_final_reservations_cannot_be_debited_again_or_rebound(
 			} else {
 				usage.digest().unwrap()
 			},
-			state: state.into(),
+			state: aidash_domain::generation::lifecycle::ReservationState::parse(state).unwrap(),
 		},
 	);
 	let (mut authority, repository) = adapters(&world);

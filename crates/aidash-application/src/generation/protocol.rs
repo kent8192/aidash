@@ -305,7 +305,10 @@ pub async fn verify(
 			boundary,
 			retrieved,
 		} = journaled?;
-		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
+		if record.peer_node != source
+			|| record.state != aidash_domain::generation::lifecycle::DispatchState::Preparing
+			|| boundary.step != run.step
+		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		if lease.description().semantic.disabled() {

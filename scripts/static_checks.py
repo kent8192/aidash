@@ -5965,6 +5965,38 @@ def check_transient_retries(root):
     return errors
 
 
+def check_tier2_protocols(root):
+    """Tier 2 protocol projections cross storage and wire boundaries (ADR 0228)."""
+    domains = root / "crates/aidash-domain/src"
+    apps = root / "server/src/apps"
+    paths = [
+        domains / name for name in (
+            "transactions/coordination.rs", "transactions/management.rs",
+            "generation/dispatch.rs", "generation/remote.rs", "generation/requests.rs",
+            "semantic/remote/journal.rs", "semantic/indexing.rs",
+        )
+    ] + [
+        apps / name for name in (
+            "execution/capabilities/models/live_previews.rs",
+            "execution/generation/models/generation_requests.rs",
+            "execution/generation/models/generation_history.rs",
+            "execution/models/generation_remote_dispatches.rs",
+            "execution/models/generation_remote_usage.rs",
+            "drives/models.rs", "knowledge/models/memory_records.rs",
+            "knowledge/models/embedding_attempt.rs", "knowledge/models/semantic_remote_attempts.rs",
+            "knowledge/models/semantic_remote_operations.rs", "knowledge/repositories/receiver_caches.rs",
+        )
+    ]
+    paths.extend((apps / "federation/transactions/models").glob("*.rs"))
+    untyped = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:state|status|phase)\s*:\s*(?:Option\s*<\s*)?String\b")
+    for path in sorted(paths):
+        if not path.is_file():
+            continue
+        for line, source in enumerate(strip_rust_comments(path.read_text()).splitlines(), 1):
+            if untyped.match(source):
+                yield f"{path.relative_to(root)}:{line}: use the typed protocol state (ADR 0228)"
+
+
 def check_side_effect_states(root):
     """Catch raw predicates at the Operation and Approval persistence seams (#1934)."""
     errors = []
@@ -8058,6 +8090,7 @@ def check_graphql_serial_resolvers(root):
 
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "tier2-protocols": check_tier2_protocols,
     "side-effect-states": check_side_effect_states,
     "egress-scope-forwarding": check_egress_scope_forwarding,
     "graphql-serial-resolvers": check_graphql_serial_resolvers,

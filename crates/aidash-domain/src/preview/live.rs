@@ -182,6 +182,49 @@ impl StopReason {
 	}
 }
 
+/// A stop always has a reason. Keep its original reason through late
+/// dispatch reports, repeated stops, and termination acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+	Starting,
+	Running,
+	Stale,
+	Stopped(StopReason),
+}
+impl Lifecycle {
+	pub fn restore(state: State, reason: Option<StopReason>) -> Result<Self> {
+		match (state, reason) {
+			(State::Starting, None) => Ok(Self::Starting),
+			(State::Running, None) => Ok(Self::Running),
+			(State::Stale, None) => Ok(Self::Stale),
+			(State::Stopped, Some(reason)) => Ok(Self::Stopped(reason)),
+			_ => Err(Error::UnsupportedState(
+				"inconsistent live preview stop reason".into(),
+			)),
+		}
+	}
+	pub fn state(self) -> State {
+		match self {
+			Self::Starting => State::Starting,
+			Self::Running => State::Running,
+			Self::Stale => State::Stale,
+			Self::Stopped(_) => State::Stopped,
+		}
+	}
+	pub fn reason(self) -> Option<StopReason> {
+		match self {
+			Self::Stopped(reason) => Some(reason),
+			_ => None,
+		}
+	}
+	/// Common update for all nonterminal rows, including atomic bulk stops.
+	pub fn request_stop(reason: StopReason) -> (Self, bool) {
+		(Self::Stopped(reason), false)
+	}
+	pub fn stop(self, reason: StopReason) -> Self {
+		Self::request_stop(self.reason().unwrap_or(reason)).0
+	}
+}
 /// One persisted Live preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivePreview {
@@ -190,8 +233,7 @@ pub struct LivePreview {
 	pub run_id: Uuid,
 	/// The port the Pod declares and the Preview gateway reaches.
 	pub port: u16,
-	pub state: State,
-	pub stop_reason: Option<StopReason>,
+	pub lifecycle: Lifecycle,
 	pub limits: Limits,
 	pub started_at: DateTime<Utc>,
 	pub last_request_at: DateTime<Utc>,
@@ -207,6 +249,34 @@ pub struct LivePreview {
 }
 
 impl LivePreview {
+	pub fn state(&self) -> State {
+		self.lifecycle.state()
+	}
+	pub fn stop_reason(&self) -> Option<StopReason> {
+		self.lifecycle.reason()
+	}
+	pub fn late_dispatch(&mut self) {
+		if self.state().is_stopped() {
+			self.termination_confirmed = false;
+		}
+	}
+	pub fn confirm_termination(&mut self) {
+		if self.state().is_stopped() {
+			self.termination_confirmed = true;
+		}
+	}
+	pub fn timeout(&self, now: DateTime<Utc>) -> Option<StopReason> {
+		self.expired(now)
+			.or_else(|| self.start_expired(now).then_some(StopReason::StartFailed))
+	}
+	pub fn tick(&mut self, now: DateTime<Utc>) -> bool {
+		let Some(reason) = self.timeout(now) else {
+			return false;
+		};
+		self.stopping(reason);
+		true
+	}
+
 	/// A row for a start that is being dispatched. The state stays `Starting`
 	/// until the Runner reports the port is accepting, so a crash mid-start
 	/// leaves nothing claiming to serve; a sweep ends it after the start
@@ -226,8 +296,7 @@ impl LivePreview {
 			tenant: tenant.into(),
 			run_id,
 			port,
-			state: State::Starting,
-			stop_reason: None,
+			lifecycle: Lifecycle::Starting,
 			started_at: now,
 			last_request_at: now,
 			expires_at: now + limits.absolute(),
@@ -240,9 +309,12 @@ impl LivePreview {
 
 	/// The Runner's declared port accepts connections: now it serves.
 	pub fn serving(&mut self, pod_host: impl Into<String>, now: DateTime<Utc>) {
+		if self.lifecycle != Lifecycle::Starting {
+			self.late_dispatch();
+			return;
+		}
 		self.pod_host = Some(pod_host.into());
-		self.state = State::Running;
-		self.stop_reason = None;
+		self.lifecycle = Lifecycle::Running;
 		self.started_at = now;
 		self.last_request_at = now;
 		self.expires_at = now + self.limits.absolute();
@@ -252,17 +324,17 @@ impl LivePreview {
 	/// Whether a start that never became ready has exhausted its wait. The
 	/// dispatcher waits [`START_SECONDS`], plus a margin for a slow restart.
 	pub fn start_expired(&self, now: DateTime<Utc>) -> bool {
-		self.state == State::Starting
+		self.state() == State::Starting
 			&& now >= self.started_at + TimeDelta::seconds(START_SECONDS + 30)
 	}
 
 	pub fn running(&self) -> bool {
-		matches!(self.state, State::Running | State::Stale)
+		matches!(self.state(), State::Running | State::Stale)
 	}
 
 	/// A gateway request keeps it alive, but never past its absolute deadline.
 	pub fn touched(&mut self, now: DateTime<Utc>) {
-		if self.running() {
+		if self.admits(now) && now > self.last_request_at {
 			self.last_request_at = now;
 		}
 	}
@@ -295,21 +367,21 @@ impl LivePreview {
 	/// Begin stopping; it stops serving at once and the hold stays until the
 	/// Runner proves the Pod is gone.
 	pub fn stopping(&mut self, reason: StopReason) {
-		self.state = State::Stopped;
-		self.stop_reason = Some(reason);
-		self.termination_confirmed = false;
+		if self.state().is_stopped() {
+			return;
+		}
+		(self.lifecycle, self.termination_confirmed) = Lifecycle::request_stop(reason);
 	}
 
 	/// The Runner proved the Pod stopped: the row is settled.
 	pub fn stopped(&mut self, reason: StopReason) {
-		self.state = State::Stopped;
-		self.stop_reason = Some(reason);
+		self.lifecycle = self.lifecycle.stop(reason);
 		self.termination_confirmed = true;
 	}
 
 	/// A stop that must still reach the Runner before the row is settled.
 	pub fn needs_termination(&self) -> bool {
-		self.state.is_stopped() && !self.termination_confirmed
+		self.state().is_stopped() && !self.termination_confirmed
 	}
 }
 

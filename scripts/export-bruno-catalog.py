@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 import re
 
+from bruno_catalog import pack, read_json, reference, schema_contract, unpack
+
 METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 METHOD_PATTERN = "(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
 ROUTE = re.compile(
@@ -154,7 +156,7 @@ ADDITIONS = {
     ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows", "registry/script_tools"),
-    ("PUT", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flows-set", "registry/script_tools"),
+    ("PUT", "/api/registry/{id}/{version}/script/data-flows"): ("script-tool-data-flow-decide", "registry/script_tools"),
     ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
     # Tenant Apps and App Placements (#1658).
     ("GET", "/api/tenant-apps"): ("tenant-app-list", "server/src/apps/tenant_apps/views.rs"),
@@ -187,19 +189,6 @@ LEGACY_RENAMES = {
 }
 
 
-def object_without_duplicates(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
-def read_json(path):
-    return json.loads(path.read_text(), object_pairs_hook=object_without_duplicates)
-
-
 def native_routes(text):
     routes = {}
     for raw in text.splitlines():
@@ -220,18 +209,6 @@ def native_routes(text):
     return routes
 
 
-def reference(document, ref):
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        raise ValueError(f"only local native references are supported: {ref}")
-    value = document
-    for token in ref[2:].split("/"):
-        token = token.replace("~1", "/").replace("~0", "~")
-        if not isinstance(value, dict) or token not in value:
-            raise ValueError(f"unresolved native reference: {ref}")
-        value = value[token]
-    return value
-
-
 def resolve_object(document, value):
     seen = set()
     while isinstance(value, dict) and "$ref" in value:
@@ -243,35 +220,6 @@ def resolve_object(document, value):
     if not isinstance(value, dict):
         raise ValueError("native operation metadata must be an object")
     return value
-
-
-def schema_contract(document, schema):
-    definitions = {}
-
-    def visit(value):
-        if isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            if "$ref" in value:
-                ref = value["$ref"]
-                prefix = "#/components/schemas/"
-                if not isinstance(ref, str) or not ref.startswith(prefix):
-                    raise ValueError(f"unsupported native schema reference: {ref}")
-                encoded = ref[len(prefix):]
-                if "/" in encoded:
-                    raise ValueError(f"unsupported native schema sub-reference: {ref}")
-                name = encoded.replace("~1", "/").replace("~0", "~")
-                target = reference(document, ref)
-                if name not in definitions:
-                    definitions[name] = deepcopy(target)
-                    visit(target)
-            for key, child in value.items():
-                if key != "$ref":
-                    visit(child)
-
-    visit(schema)
-    return {"schema": deepcopy(schema), "definitions": definitions}
 
 
 def operations(document):
@@ -416,8 +364,12 @@ def main():
     mode.add_argument("--check", type=Path, help="Compare with this committed catalog without writing")
     args = parser.parse_args()
     try:
-        catalog = project(args.showurls.read_text(), read_json(args.openapi), read_json(args.metadata))
-        encoded = json.dumps(catalog, indent=2, sort_keys=True) + "\n"
+        metadata = read_json(args.metadata)
+        # Legacy arrays are valid only as input to the one-way migration.
+        reviewed = metadata if isinstance(metadata, list) else unpack(metadata)
+        routes = project(args.showurls.read_text(), read_json(args.openapi), reviewed)
+        catalog = pack(routes)
+        encoded = json.dumps(catalog, sort_keys=True) + "\n"
         if args.check:
             # Repository JSON formatting may compact arrays. Compare native
             # structure while retaining value types and semantic array order.
@@ -427,7 +379,7 @@ def main():
             args.output.write_text(encoded)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Bruno catalog export failed: {error}\n")
-    print(f"Bruno native catalog: {len(catalog)} endpoints")
+    print(f"Bruno native catalog: {len(routes)} endpoints")
 
 
 if __name__ == "__main__":

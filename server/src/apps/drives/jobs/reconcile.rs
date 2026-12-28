@@ -201,7 +201,7 @@ pub(super) async fn recover_staging(
 				if row.owner_token != owner_token && row.lease_until > now {
 					return Err(Error::SweepBusy("Drive staging"));
 				}
-				let reusable = row.state == "uploaded"
+				let reusable = row.state == aidash_domain::drive::pipeline::StagingState::Uploaded
 					&& needed.get(row.digest.as_str()) == Some(&row.size)
 					&& store
 						.capabilities
