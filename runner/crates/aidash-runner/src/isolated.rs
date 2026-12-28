@@ -613,7 +613,7 @@ impl Controller {
 		for pod in self.kube.list(&selector).await? {
 			self.stop_isolated_pod(&pod)
 				.await
-				.map_err(|_| anyhow::anyhow!("isolated Pod stop unconfirmed"))?;
+				.map_err(|cause| anyhow::anyhow!("isolated Pod stop unconfirmed: {cause}"))?;
 		}
 		anyhow::ensure!(
 			!self

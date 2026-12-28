@@ -5,7 +5,7 @@ use crate::{
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
 	now,
-	refusal::unwritten,
+	refusal::{unreadable, unwritten},
 	task_pods::thread_clears,
 	unavailable,
 };
@@ -598,14 +598,14 @@ impl Controller {
 	}
 	pub(crate) fn records(&self) -> Reply<Vec<Value>> {
 		let dir = self.root.join("execution-v2");
-		if !dir.try_exists().map_err(|_| unavailable())? {
+		if !dir.try_exists().map_err(unreadable)? {
 			return Ok(vec![]);
 		}
 		let mut out = vec![];
-		for file in std::fs::read_dir(dir).map_err(|_| unavailable())? {
-			let path = file.map_err(|_| unavailable())?.path();
+		for file in std::fs::read_dir(dir).map_err(unreadable)? {
+			let path = file.map_err(unreadable)?.path();
 			if path.extension().is_some_and(|e| e == "json") {
-				out.push(read(&path).map_err(|_| unavailable())?)
+				out.push(read(&path).map_err(unreadable)?)
 			}
 		}
 		Ok(out)
@@ -1366,12 +1366,12 @@ impl Controller {
 	pub(crate) fn recover_commands(&self) -> Reply<()> {
 		self.recover_local_commands()?;
 		let tasks = self.global_root.join("task-pods");
-		if !tasks.try_exists().map_err(|_| unavailable())? {
+		if !tasks.try_exists().map_err(unreadable)? {
 			return Ok(());
 		}
-		for folder in std::fs::read_dir(tasks).map_err(|_| unavailable())? {
-			let folder = folder.map_err(|_| unavailable())?;
-			if !folder.file_type().map_err(|_| unavailable())?.is_dir() {
+		for folder in std::fs::read_dir(tasks).map_err(unreadable)? {
+			let folder = folder.map_err(unreadable)?;
+			if !folder.file_type().map_err(unreadable)?.is_dir() {
 				continue;
 			}
 			let pod = folder
@@ -1382,9 +1382,9 @@ impl Controller {
 				continue;
 			}
 			let prefix = format!("task-{pod}-");
-			for entry in std::fs::read_dir(folder.path()).map_err(|_| unavailable())? {
-				let entry = entry.map_err(|_| unavailable())?;
-				if !entry.file_type().map_err(|_| unavailable())?.is_dir() {
+			for entry in std::fs::read_dir(folder.path()).map_err(unreadable)? {
+				let entry = entry.map_err(unreadable)?;
+				if !entry.file_type().map_err(unreadable)?.is_dir() {
 					continue;
 				}
 				if let Some(generation) = entry
