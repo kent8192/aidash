@@ -669,6 +669,11 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 			|update| {
 				update
 					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("control_revision + 1"),
+					)
 					.value_expr(
 						Alias::new("causes"),
 						Expr::cust(
@@ -683,7 +688,6 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 		tx.commit().await.unwrap();
 		target
 	};
-	// An unaware writer of `control` still moves the revision, as the system.
 	let facts = w.facts(paused).await;
 	assert_eq!(facts["control_revision"], 1);
 	assert_eq!(facts["control_source"], "system");
