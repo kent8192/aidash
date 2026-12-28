@@ -62,6 +62,7 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			.await
 			.map_err(|_| fail("could not provision Workload database roles"))?;
 		if let Some(mappings) = args.get_many::<String>("iam-role-map") {
+			let mut mapped_users = std::collections::BTreeSet::new();
 			for mapping in mappings {
 				let Some((role_key, iam_user)) = mapping.split_once('=') else {
 					return Err(fail(
@@ -116,6 +117,37 @@ impl reinhardt::commands::CapabilityCommand for Command {
 							fail("could not configure default privileges for IAM migration owner")
 						})?;
 					}
+				}
+				mapped_users.insert(quoted_user);
+			}
+			// Isolate Environments sharing one Cloud SQL instance: revoke
+			// default PUBLIC and instance-wide role CONNECT privileges on this
+			// database and grant CONNECT solely to this Environment's mapped
+			// IAM principals.
+			if !mapped_users.is_empty() {
+				let db_name: String = sqlx::query_scalar("SELECT current_database()")
+					.fetch_one(&mut *transaction)
+					.await
+					.map_err(|_| fail("could not determine current database name"))?;
+				let quoted_db = format!("\"{}\"", db_name.replace('"', "\"\""));
+				let revoke_sql = format!(
+					"REVOKE CONNECT ON DATABASE {quoted_db} FROM PUBLIC, aidash_owner, aidash_server, aidash_worker, aidash_egress, aidash_preview, aidash_runner, aidash_memory_recovery, aidash_dml"
+				);
+				transaction
+					.execute(revoke_sql.as_str())
+					.await
+					.map_err(|_| {
+						fail("could not restrict database CONNECT to Environment IAM principals")
+					})?;
+				for quoted_user in &mapped_users {
+					let grant_connect =
+						format!("GRANT CONNECT ON DATABASE {quoted_db} TO {quoted_user}");
+					transaction
+						.execute(grant_connect.as_str())
+						.await
+						.map_err(|_| {
+							fail("could not grant database CONNECT to Environment IAM principal")
+						})?;
 				}
 			}
 		}

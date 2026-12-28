@@ -346,23 +346,10 @@ impl Controller {
 
 	pub async fn initialize(&self) -> anyhow::Result<()> {
 		self.set_leader_ready(false);
-		if let Some(pg) = &self.postgres_journal {
-			match pg.acquire_or_renew_lease() {
-				Ok(lease) if lease.acquired => {
-					pg.hydrate_into(&self.global_root)?;
-					self.reset_index();
-					self.activate_leader().await?;
-					self.set_leader_ready(true);
-				}
-				Ok(_) => {
-					tracing::info!(
-						"aidash-runner starting in standby mode; leader lease held by peer"
-					);
-				}
-				Err(err) => {
-					tracing::warn!(%err, "aidash-runner initial leader lease check deferred; staying standby");
-				}
-			}
+		if self.postgres_journal.is_some() {
+			// Run initial lease acquisition, hydration, and activation inside
+			// monitor_with_postgres() under the concurrent lease renewal loop so
+			// slow startup probes cannot outlive the 15s lease TTL.
 			return Ok(());
 		}
 		self.activate_leader().await?;
