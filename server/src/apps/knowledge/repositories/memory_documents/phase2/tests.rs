@@ -339,7 +339,9 @@ async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuil
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	sweep(&pool).await.unwrap();
+	test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let before = active(&mut tx, &target).await.unwrap();
@@ -362,7 +364,9 @@ async fn deleting_a_widely_read_source_hides_every_derived_episode_before_rebuil
 	));
 	tx.commit().await.unwrap();
 
-	sweep(&pool).await.unwrap();
+	test_root(async |outside| sweep(outside, &pool).await)
+		.await
+		.unwrap();
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert!(rebuilt.body.contains("independent measurement"));

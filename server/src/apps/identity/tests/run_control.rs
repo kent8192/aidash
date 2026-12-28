@@ -303,7 +303,7 @@ impl World {
 				"jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"account_suspension_epoch\": 1}')",
 			)
 		} else {
-			Expr::col(Alias::new("pending")).into()
+			Expr::col(Alias::new("pending"))
 		};
 		aidash_server::database::lock_order::execute_update_for_mode(
 			tx.as_mut(),

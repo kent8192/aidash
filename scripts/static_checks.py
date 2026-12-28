@@ -1056,6 +1056,24 @@ def check_runner_docker_manifests(root):
     return errors
 
 
+SERVER_DOCKERFILES = ("Dockerfile", "enterprise/Dockerfile")
+
+
+def check_server_image_apps(root):
+    """Every image that starts the server carries the built-in apps, without which it creates no Tenant."""
+    errors = []
+    for name in SERVER_DOCKERFILES:
+        servers = [
+            stage for stage in _docker_stages((root / name).read_text()) if ("ENTRYPOINT", '["aidash"]') in stage
+        ]
+        if not servers:
+            errors.append(f"{name}: no stage starts `aidash`; update SERVER_DOCKERFILES")
+        for stage in servers:
+            if ("COPY", "apps /app/apps") not in stage:
+                errors.append(f"{name}: `{' '.join(stage[0])}` starts the server and must `COPY apps /app/apps`")
+    return errors
+
+
 # The admission probe has one of two names, by the age of the selected sandbox source.
 PROBE_SOURCE = "runner/[ap]*robe.py"
 PROBE_NAMES = {"probe.py", "admission_probe.py"}
@@ -8286,6 +8304,7 @@ CHECKS = {
     "cargo-locks": check_cargo_locks,
     "runner-docker-manifests": check_runner_docker_manifests,
     "runner-image-sources": check_runner_image_sources,
+    "server-image-apps": check_server_image_apps,
     "runner-python-imports": check_runner_python_imports,
     "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
