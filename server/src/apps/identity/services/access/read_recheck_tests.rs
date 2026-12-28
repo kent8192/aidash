@@ -190,7 +190,7 @@ impl Fixture {
 			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
 			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
 			vec![
-				Expr::value(71003202_i32).cast_as("int4").into(),
+				Expr::value(71003202_i32).cast_as("int4"),
 				reinhardt::query::SimpleExpr::FunctionCall(
 					reinhardt::query::IntoIden::into_iden("hashtext"),
 					vec![Expr::value(tenant).into()],

@@ -1817,7 +1817,7 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 
 	enum StepBehavior {
 		HoldBridgeLock {
-			store: Store,
+			store: Box<Store>,
 			scope: TenancyScope,
 			card: Uuid,
 			locked: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1941,7 +1941,7 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		run: run.clone(),
 		recovery: crate::bootstrap::recovery_store(&proxied_store),
 		behavior: StepBehavior::HoldBridgeLock {
-			store: proxied_store.clone(),
+			store: Box::new(proxied_store.clone()),
 			scope: scope.clone(),
 			card,
 			locked: Some(locked_tx),
