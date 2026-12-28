@@ -103,6 +103,20 @@ pub(crate) async fn options_with_credentials(url: &str) -> Result<PgConnectOptio
 	Ok(options)
 }
 
+/// Refresh the Cloud SQL IAM access token on existing `PgConnectOptions` while
+/// preserving its endpoint and session settings (used by long-lived reconnect
+/// loops such as disposal observers).
+pub(crate) async fn refresh_options_credentials(
+	options: &PgConnectOptions,
+) -> Result<PgConnectOptions> {
+	let policy = current_auth_policy()?;
+	if policy.mode == DatabaseAuthMode::CloudSqlIam {
+		let (token, _) = fetch_cloud_sql_iam_token(false).await?;
+		return Ok(options.clone().password(&token));
+	}
+	Ok(options.clone())
+}
+
 /// Return a normalized connection URL carrying the current Cloud SQL IAM access
 /// token when running in `cloud_sql_iam` mode (used by connection APIs that
 /// accept only a URL string, such as Reinhardt's `MigrateCommand`). Never log

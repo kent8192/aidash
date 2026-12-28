@@ -87,6 +87,7 @@ impl Controller {
 			let slots = self.space_record(&p)?["command_slots"]
 				.as_u64()
 				.unwrap_or(32);
+			scope.close_command_admission(&pod_name, pod_uid).await?;
 			self.allow_commands(&pod_name, pod_uid, false, slots)
 				.await?;
 			scope

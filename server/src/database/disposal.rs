@@ -936,11 +936,11 @@ async fn observe_endpoint(
 			// The same session check as every pooled connection (ADR 0200): an
 			// unauthenticated session proves nothing about a disposal.
 			let connected = tokio::time::timeout(super::limits::RELEASE_LIMIT, async {
-				let mut connection =
-					sqlx::PgConnection::connect_with(due[0].options.as_ref()).await?;
-				match super::workload::check_for_options(&mut connection, due[0].options.as_ref())
+				let options = super::workload::refresh_options_credentials(due[0].options.as_ref())
 					.await
-				{
+					.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+				let mut connection = sqlx::PgConnection::connect_with(&options).await?;
+				match super::workload::check_for_options(&mut connection, &options).await {
 					Ok(()) => Ok(connection),
 					Err(error) => {
 						let _ = connection.close().await;

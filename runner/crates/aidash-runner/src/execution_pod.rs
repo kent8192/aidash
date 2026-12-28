@@ -1913,6 +1913,22 @@ impl Controller {
 		save(&path, &state).map_err(unwritten)?;
 		pod_receipt(name, claim, mounted.as_ref(), &pod, mounted_uid, changed)
 	}
+	/// Persist a closed command-admission gate under the same `execution_lock`
+	/// used by `accept_command`, keeping new submissions refused through final
+	/// checkpoint capture (ADR 0268).
+	pub(crate) async fn close_command_admission(&self, pod: &str, uid: &str) -> Reply<()> {
+		let _lock = self.execution_lock.lock().await;
+		let path = self.space_file(pod);
+		let mut state = read(&path).map_err(|_| unavailable())?;
+		if state["pod_uid"] == uid {
+			state["admitted"] = json!(false);
+			if let Some(map) = state.as_object_mut() {
+				map.remove("admitted_pod_uid");
+			}
+			save(&path, &state).map_err(unwritten)?;
+		}
+		Ok(())
+	}
 	/// Tell the guest whether it may take commands, and how many at a time.
 	pub(crate) async fn allow_commands(
 		&self,
