@@ -79,7 +79,7 @@ async fn client(app: &EndpointFixture, tenant: &str, subject: &str) -> Arc<APICl
 
 /// A transaction that keeps `tenant`'s policy row shared, as a running step does.
 async fn hold(pool: &Pool, tenant: &str) -> Transaction {
-	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut tx = pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_all(
 		tx.as_mut(),
 		aidash_server::database::lock_order::LockResource::AuthorizationBundles,

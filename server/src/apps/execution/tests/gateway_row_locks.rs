@@ -658,16 +658,16 @@ async fn gateway_row_locks_enforce_tenant_and_serialize_with_a_writer(
 		assert_eq!(status, 200, "{opened}");
 		let cfg_thread_id: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 		let acme_scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-		let cfg_run = server_f
-			.store
-			.runs(&acme_scope)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| {
-				run.thread_id == cfg_thread_id && run.agent_id == aidash_domain::tool::conductor::ID
-			})
-			.expect("configurator conductor run");
+		let cfg_run = aidash_server::database::test_root(async |outside| {
+			server_f.store.runs(outside, &acme_scope).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| {
+			run.thread_id == cfg_thread_id && run.agent_id == aidash_domain::tool::conductor::ID
+		})
+		.expect("configurator conductor run");
 		let expected_area_id = {
 			let mut seed_scope = aidash_server::database::scope::begin_fixture_deployment(&owner)
 				.await

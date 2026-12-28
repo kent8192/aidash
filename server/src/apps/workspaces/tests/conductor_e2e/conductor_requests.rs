@@ -3940,16 +3940,21 @@ async fn complete_core_operation(s: &Scenario, op_id: Uuid) {
 
 async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	let suffix = format!("/{seat}");
-	for candidate in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for candidate in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if !candidate.context.is_independent_reading() {
 			continue;
 		}
-		let task = s
-			.runtime
-			.store
-			.task(&TEST_FIXTURE, candidate.task_id)
-			.await
-			.unwrap();
+		let task = test_root(async |outside| {
+			s.runtime
+				.store
+				.task(outside, &TEST_FIXTURE, candidate.task_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if task.title.ends_with(&suffix) {
 			return Some(candidate);
 		}
@@ -4035,7 +4040,10 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4250,7 +4258,10 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4344,7 +4355,10 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4495,7 +4509,10 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4622,15 +4639,17 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 			observed.context.independent_pages
 		);
 	}
-	let succ_inputs: Vec<String> = s
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, succ_reader.id)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|input| input.content)
-		.collect();
+	let succ_inputs: Vec<String> = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, succ_reader.id)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|input| input.content)
+	.collect();
 	assert!(
 		!succ_inputs.iter().any(|text| {
 			text.contains("Read pages 1 and 2.")
@@ -4663,7 +4682,10 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 
 	// Also prove explicit isolation release survives a stale worker save carrying
 	// pre-release `independent_pages`.
-	for other in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for other in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if other.id != succ_reader.id && !other.phase().is_terminal() {
 			set_run_control(&s, other.id, "PAUSED", "tenant").await;
 		}
@@ -4770,7 +4792,10 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	answer_human(&s, gate, "Proceed at limit 1.").await;
 
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -4884,7 +4909,10 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 
 	// Pause all non-book-1 active runs and prove activation cannot claim book-1's
 	// due sibling or blocked reader even after the slot release committed.
-	for other in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
+	for other in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
 		if other.id != reader_run.id && other.id != reviewer_run.id && !other.phase().is_terminal()
 		{
 			set_run_control(&s, other.id, "PAUSED", "tenant").await;
@@ -4926,7 +4954,10 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	let readers = || async {
-		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		let mut runs =
+			test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+				.await
+				.unwrap();
 		runs.retain(|r| r.context.is_independent_reading());
 		runs
 	};
@@ -5020,13 +5051,18 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 async fn item_seat_runs(s: &Scenario, item: &str, seat: &str) -> Vec<Run> {
 	let title = format!("{PAGES_QUEUE}/{item}/{seat}");
 	let mut matched = Vec::new();
-	for candidate in s.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
-		let task = s
-			.runtime
-			.store
-			.task(&TEST_FIXTURE, candidate.task_id)
-			.await
-			.unwrap();
+	for candidate in test_root(async |outside| s.runtime.store.runs(outside, &TEST_FIXTURE).await)
+		.await
+		.unwrap()
+	{
+		let task = test_root(async |outside| {
+			s.runtime
+				.store
+				.task(outside, &TEST_FIXTURE, candidate.task_id)
+				.await
+		})
+		.await
+		.unwrap();
 		if task.title == title {
 			matched.push(candidate);
 		}
@@ -6812,14 +6848,19 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 }
 
 async fn insert_broken_storage_layer(s: &Scenario, task_id: Uuid, withdrawn: bool) {
-	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
-	let space = s
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, task.thread_id)
-		.await
-		.unwrap()
-		.scratch_space_id;
+	let task =
+		test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task_id).await)
+			.await
+			.unwrap();
+	let space = test_root(async |outside| {
+		s.runtime
+			.store
+			.thread(outside, &TEST_FIXTURE, task.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.scratch_space_id;
 	let base_id = Uuid::new_v4();
 	let layer_id = Uuid::new_v4();
 	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
@@ -7416,14 +7457,19 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 }
 
 async fn insert_pending_stowed_checkpoint(s: &Scenario, task_id: Uuid) -> (Uuid, Uuid) {
-	let task = s.runtime.store.task(&TEST_FIXTURE, task_id).await.unwrap();
-	let space = s
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, task.thread_id)
-		.await
-		.unwrap()
-		.scratch_space_id;
+	let task =
+		test_root(async |outside| s.runtime.store.task(outside, &TEST_FIXTURE, task_id).await)
+			.await
+			.unwrap();
+	let space = test_root(async |outside| {
+		s.runtime
+			.store
+			.thread(outside, &TEST_FIXTURE, task.thread_id)
+			.await
+	})
+	.await
+	.unwrap()
+	.scratch_space_id;
 	let base_id = Uuid::new_v4();
 	let layer_id = Uuid::new_v4();
 	let checkpoint_id = Uuid::new_v4();
@@ -8857,15 +8903,17 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 	);
 	// No ordinary item input or peer message may reach replacement_reader before
 	// it commits its new page-1 receipt.
-	let pre_receipt_inputs: Vec<String> = s
-		.runtime
-		.store
-		.run_inputs(&TEST_FIXTURE, replacement_reader.id)
-		.await
-		.unwrap()
-		.into_iter()
-		.map(|input| input.content)
-		.collect();
+	let pre_receipt_inputs: Vec<String> = test_root(async |outside| {
+		s.runtime
+			.store
+			.run_inputs(outside, &TEST_FIXTURE, replacement_reader.id)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.map(|input| input.content)
+	.collect();
 	assert!(
 		!pre_receipt_inputs.iter().any(|text| {
 			text.contains("Read pages 1 and 2.")
