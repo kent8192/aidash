@@ -46,12 +46,12 @@ const SPOOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// reservation (when running on a remote blob backend with
 /// `AIDASH_WORKER_SPOOL_DIR` configured).
 ///
-/// Field drop order is significant: `file` must close before `_guard` drops so
-/// the file descriptor is closed before `SpoolFile::drop` unlinks the path and
-/// returns its reserved bytes to the budget.
+/// Rust drops struct fields in declaration order: `file` is declared before
+/// `_guard` so the file descriptor closes before `SpoolFile::drop` unlinks
+/// the path and returns its reserved bytes to the budget.
 pub(crate) struct UploadSpool {
-	_guard: Option<aidash_application::worker_budget::SpoolFile>,
 	file: tokio::fs::File,
+	_guard: Option<aidash_application::worker_budget::SpoolFile>,
 	reserved: Option<u64>,
 	written: u64,
 }

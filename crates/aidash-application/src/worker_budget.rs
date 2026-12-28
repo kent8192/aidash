@@ -1100,9 +1100,13 @@ impl Drop for SpoolFile {
 /// Disk-backed Closing Extraction capture written incrementally during HTTP send
 /// (zero RAM retention of the up-to-16 MiB wire body; deleted on completion,
 /// abort, expiry, or drop).
+///
+/// Rust drops struct fields in declaration order: `writer` is declared before
+/// `spool_file` so the buffered file descriptor closes before `SpoolFile::drop`
+/// unlinks the path and releases reserved capacity.
 pub struct SpoolCapture {
-	spool_file: SpoolFile,
 	writer: Option<io::BufWriter<fs::File>>,
+	spool_file: SpoolFile,
 	written: u64,
 }
 
