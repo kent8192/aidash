@@ -171,29 +171,28 @@ impl OperationReconciliationRepository for Repository<'_> {
 		};
 		let subjects_value = snapshot.subjects.clone();
 		let store = self.store;
-		let fut =
-			Access::scoped_boxed_mode(outside, store, &identity, false, move |access, _within| {
-				Box::pin(async move {
-					access.subjects =
-						serde_json::from_value(subjects_value).map_err(crate::Error::from)?;
-					let mut transition = None;
-					let mut scope = Scope {
-						store,
-						access,
-						run: None,
-						area: None,
-						external_agent_phase: None,
-						external_agent_state: None,
-						external_agent_transition: &mut transition,
-						external_agent_wakes: Default::default(),
-					};
-					work(&mut scope, std::marker::PhantomData)
-						.await
-						.map_err(crate::Error::from)?;
-					let wakes = scope.external_agent_wakes;
-					Ok((transition, wakes))
-				})
-			});
+		let fut = Access::scoped_boxed_saved(outside, store, &identity, move |access, _within| {
+			Box::pin(async move {
+				access.subjects =
+					serde_json::from_value(subjects_value).map_err(crate::Error::from)?;
+				let mut transition = None;
+				let mut scope = Scope {
+					store,
+					access,
+					run: None,
+					area: None,
+					external_agent_phase: None,
+					external_agent_state: None,
+					external_agent_transition: &mut transition,
+					external_agent_wakes: Default::default(),
+				};
+				work(&mut scope, std::marker::PhantomData)
+					.await
+					.map_err(crate::Error::from)?;
+				let wakes = scope.external_agent_wakes;
+				Ok((transition, wakes))
+			})
+		});
 		Box::pin(async move {
 			let (transition, wakes) = fut.await?;
 			wakes.deliver();
@@ -242,7 +241,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			subject: snapshot.principal.clone(),
 		};
 		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
-		let plan = Access::scoped(outside, self.store, &identity, async |access| {
+		let plan = Access::scoped_saved(outside, self.store, &identity, async |access| {
 			access.subjects = subjects;
 			let mut check = access.rechecking(snapshot.run_id);
 			let run = check.run_for_continued_use(snapshot.run_id).await?;
@@ -347,7 +346,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// The Run, its Subnode and the file write are checked in the transaction
 		// that asks for the Pod and again in the one that takes it.
 		let mut rounds = super::pods::Rounds::default();
-		let context = Access::scoped(outside, self.store, &identity, async |access| {
+		let context = Access::scoped_saved(outside, self.store, &identity, async |access| {
 			access.subjects.clone_from(&subjects);
 			let run = access
 				.rechecking(run_id)
@@ -361,7 +360,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
 		super::pods::require_app_writable_storage(outside, self.store, tenant, task_id).await?;
 		let pod = loop {
-			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
+			let attempt = Access::scoped_saved(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
 				let mut check = access.rechecking(run_id);
 				let run = check.run_for_continued_use(run_id).await?;
