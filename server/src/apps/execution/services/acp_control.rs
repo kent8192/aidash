@@ -371,6 +371,8 @@ pub(crate) async fn put_raw_blob_from_reader(
 	let size_i64 = i64::try_from(size)
 		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
 	let ref_id = Uuid::new_v4();
+	let reservation_id = Uuid::new_v4();
+	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
 	let scope = TenancyScope::tenant(tenant)?;
 	let existing = store
 		.pool
@@ -413,7 +415,43 @@ pub(crate) async fn put_raw_blob_from_reader(
 					Ok(Some(generation))
 				}
 				Some(_) => Err(Error::Conflict("OBJECT_INTEGRITY".into())),
-				None => Ok(None),
+				None => {
+					// Reserve the fresh generation before writing to BlobStore so a
+					// quota refusal, DB error, or crash leaves a recoverable upload
+					// reservation instead of an untracked orphan object.
+					// orm-query-exception: registers a leased staging reservation in core_blob_uploads before external I/O.
+					let reserve_sql = Query::insert()
+						.into_table(Alias::new("core_blob_uploads"))
+						.columns(
+							[
+								"id",
+								"tenant",
+								"size",
+								"digest",
+								"purpose",
+								"storage_generation",
+								"lease_until",
+							]
+							.map(Alias::new),
+						)
+						.values_expr(vec![
+							Expr::value(reservation_id).into(),
+							Expr::value(tenant).into(),
+							Expr::value(size_i64).into(),
+							Expr::value(digest_str.as_str()).into(),
+							Expr::value("object").into(),
+							Expr::value(target_generation.get()).into(),
+							reinhardt::query::SimpleExpr::Custom(
+								"clock_timestamp() + interval '30 minutes'".into(),
+							),
+						])
+						.map_err(Error::Invalid)?
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&reserve_sql)
+						.execute(&mut **tx)
+						.await?;
+					Ok(None)
+				}
 			}
 		})
 		.await?;
@@ -426,15 +464,44 @@ pub(crate) async fn put_raw_blob_from_reader(
 	}
 
 	let blobs = store.capabilities.blob_store().await?;
-	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
-	blobs
+	let delete_reservation = async |outside: &mut OutsideTx| {
+		let _ = store
+			.pool
+			.atomic_with(outside, &scope, async |tx| {
+				use reinhardt::query::{
+					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				};
+				// orm-query-exception: removes a settled or cleaned-up ACP upload reservation row by ID.
+				let sql = Query::delete()
+					.from_table(Alias::new("core_blob_uploads"))
+					.and_where(Expr::col(Alias::new("id")).eq(reservation_id))
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&sql)
+					.execute(&mut **tx)
+					.await?;
+				Ok(())
+			})
+			.await;
+	};
+	if let Err(err) = blobs
 		.put_generation(outside, tenant, digest, size, target_generation, reader)
-		.await?;
-	let (chosen_generation, redundant) = store
+		.await
+	{
+		if blobs
+			.delete_generation(outside, tenant, digest, target_generation)
+			.await
+			.is_ok()
+		{
+			delete_reservation(outside).await;
+		}
+		return Err(err.into());
+	}
+	let publish_result = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
-				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
+				QueryStatementBuilder,
 			};
 			super::super::repositories::blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
 			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
@@ -474,6 +541,14 @@ pub(crate) async fn put_raw_blob_from_reader(
 						crate::database::native::query(&blob_sql)
 							.execute(&mut **tx)
 							.await?;
+						// orm-query-exception: consumes the promoted ACP upload reservation row in the same transaction.
+						let drop_res = Query::delete()
+							.from_table(Alias::new("core_blob_uploads"))
+							.and_where(Expr::col(Alias::new("id")).eq(reservation_id))
+							.to_string(PostgresQueryBuilder);
+						crate::database::native::query(&drop_res)
+							.execute(&mut **tx)
+							.await?;
 						(target_generation, false)
 					}
 				};
@@ -502,11 +577,27 @@ pub(crate) async fn put_raw_blob_from_reader(
 				.await?;
 			Ok((chosen_generation, redundant))
 		})
-		.await?;
-	if redundant {
-		let _ = blobs
+		.await;
+	let (chosen_generation, redundant) = match publish_result {
+		Ok(outcome) => outcome,
+		Err(err) => {
+			if blobs
+				.delete_generation(outside, tenant, digest, target_generation)
+				.await
+				.is_ok()
+			{
+				delete_reservation(outside).await;
+			}
+			return Err(err);
+		}
+	};
+	if redundant
+		&& blobs
 			.delete_generation(outside, tenant, digest, target_generation)
-			.await;
+			.await
+			.is_ok()
+	{
+		delete_reservation(outside).await;
 	}
 	Ok(StoredBlobEntry {
 		digest: digest_str,
@@ -1337,15 +1428,16 @@ pub(crate) async fn commit_output(
 	Ok(json!({ "stored": true, "digest": digest, "size": size }))
 }
 
-/// Read an output file previously uploaded by `aidash-acp control` directly
-/// from `BlobStore` without calling the Runner.
-pub(crate) async fn read_staged_output(
+/// Stream an output file previously uploaded by `aidash-acp control` directly
+/// from `BlobStore` into `sink` without buffering the full object in memory.
+pub(crate) async fn stream_staged_output(
 	outside: &mut OutsideTx,
 	store: &Store,
 	profile: &AcpProfileKey,
 	job_id: Uuid,
 	file_id: Uuid,
-) -> Result<Option<Vec<u8>>> {
+	sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+) -> Result<Option<u64>> {
 	let scope = TenancyScope::tenant(&profile.tenant)?;
 	let entry = store
 		.control_pool
@@ -1363,9 +1455,21 @@ pub(crate) async fn read_staged_output(
 	let Some(entry) = entry else {
 		return Ok(None);
 	};
-	read_blob(outside, store, &profile.tenant, &entry)
-		.await
-		.map(Some)
+	let digest: Digest = entry
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid blob digest".into()))?;
+	let generation = entry
+		.storage_generation
+		.map(StorageGeneration::from_column)
+		.transpose()?
+		.unwrap_or(StorageGeneration::UNFENCED);
+	let blobs = store.capabilities.blob_store().await?;
+	let copied = blobs
+		.read_generation(outside, &profile.tenant, digest, generation, None, sink)
+		.await?
+		.ok_or_else(|| Error::NotFound("staged ACP blob unavailable".into()))?;
+	Ok(Some(copied))
 }
 
 async fn read_blob(

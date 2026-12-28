@@ -334,6 +334,9 @@ execution:
     # worker and migration Pods plus these same-namespace Pod label sets.
     ingress:
       podSelectors: []
+    # Scratch volume size mounted at /tmp for Document input staging and the
+    # ephemeral journal mirror (size for admitted inputs and concurrency).
+    tmpSizeLimit: 2Gi
     resources:
       requests: { cpu: 100m, memory: 128Mi }
       limits: { cpu: "1", memory: 512Mi }

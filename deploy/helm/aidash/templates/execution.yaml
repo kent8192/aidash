@@ -502,7 +502,7 @@ spec:
       volumes:
         {{- include "aidash.materialVolumes" $ | nindent 8 }}
         - {{ include "aidash.enrolmentVolume" $ | nindent 10 | trim }}
-        - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+        - { name: tmp, emptyDir: { sizeLimit: {{ $e.runner.tmpSizeLimit | default "2Gi" | quote }} } }
         - { name: profile, configMap: { name: {{ $name }}-profile } }
 ---
 apiVersion: v1

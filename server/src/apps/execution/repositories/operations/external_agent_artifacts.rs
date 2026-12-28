@@ -143,6 +143,41 @@ fn collision(path: &str) -> Error {
 	))
 }
 
+struct HashingWriter<'a> {
+	inner: &'a mut tokio::fs::File,
+	hasher: Sha256,
+	written: u64,
+}
+
+impl tokio::io::AsyncWrite for HashingWriter<'_> {
+	fn poll_write(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+		buf: &[u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, buf);
+		if let std::task::Poll::Ready(Ok(n)) = &poll {
+			self.hasher.update(&buf[..*n]);
+			self.written += *n as u64;
+		}
+		poll
+	}
+
+	fn poll_flush(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::pin::Pin::new(&mut *self.inner).poll_flush(cx)
+	}
+
+	fn poll_shutdown(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::pin::Pin::new(&mut *self.inner).poll_shutdown(cx)
+	}
+}
+
 async fn download(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -152,17 +187,25 @@ async fn download(
 	file: &TransferFile,
 	output: &mut tokio::fs::File,
 ) -> Result<()> {
-	if let Some(profile) = profile
-		&& let Some(bytes) = acp_control::read_staged_output(outside, store, profile, job, file.id)
-			.await
-			.map_err(Error::from)?
-	{
-		if bytes.len() as u64 != file.size || format!("{:x}", Sha256::digest(&bytes)) != file.digest
+	if let Some(profile) = profile {
+		let mut writer = HashingWriter {
+			inner: output,
+			hasher: Sha256::new(),
+			written: 0,
+		};
+		if let Some(copied) =
+			acp_control::stream_staged_output(outside, store, profile, job, file.id, &mut writer)
+				.await
+				.map_err(Error::from)?
 		{
-			return Err(integrity());
+			if copied != file.size
+				|| writer.written != file.size
+				|| format!("{:x}", writer.hasher.finalize()) != file.digest
+			{
+				return Err(integrity());
+			}
+			return Ok(());
 		}
-		output.write_all(&bytes).await.map_err(io_error)?;
-		return Ok(());
 	}
 	let mut digest = Sha256::new();
 	let mut offset = 0;

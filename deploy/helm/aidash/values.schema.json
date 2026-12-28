@@ -281,6 +281,10 @@
               "type": "string",
               "minLength": 1
             },
+            "tmpSizeLimit": {
+              "type": "string",
+              "minLength": 2
+            },
             "ingress": {
               "type": "object",
               "properties": {
