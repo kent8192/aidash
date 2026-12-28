@@ -88,7 +88,6 @@ async fn cloud_sql_iam_and_local_session_checks_verify_principal_and_aidash_role
 	);
 }
 
-
 /// Restrictive host umask (077) copies `0600` root-owned certificates into the
 /// container; `aidash-postgres-entrypoint` drops privileges to `postgres`, so
 /// startup must grant `postgres` read access to every copied TLS/config file
