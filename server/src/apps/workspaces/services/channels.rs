@@ -100,8 +100,9 @@ impl Channels {
 			work(runtime.clone(), &mut lease, guard).await
 		};
 		if let Some(home) = &location.placement.home {
-			let origins = identity
-				.check_home_binding(outside, directory, home)
+			let read = action == "thread.read";
+			let binding = identity
+				.check_home_binding(outside, directory, &store.pool, home, read)
 				.await?;
 			let scope = identity.tenancy()?;
 			Access::scoped_with_opened_tx(
@@ -117,14 +118,7 @@ impl Channels {
 						return Err(tx.abandon(error).await);
 					}
 					let locked = identity
-						.lock_on_copy(
-							origins,
-							directory,
-							&mut *tx,
-							&location.node,
-							home,
-							action == "thread.read",
-						)
+						.lock_on_copy(binding, directory, &mut *tx, &location.node, home)
 						.await;
 					let (snapshot, guard) = match locked {
 						Ok(locked) => locked,

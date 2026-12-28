@@ -102,11 +102,13 @@ impl TenantAdministrations {
 				crate::database::cells::Data::TenantAndNode(&node),
 			)
 			.await?;
-		let origins = if let Some(home) = &placement.home {
-			administrator
+		let home = if let Some(home) = &placement.home {
+			let read = update.is_none();
+			let binding = administrator
 				.identity
-				.check_home_binding(outside, store, home)
-				.await?
+				.check_home_binding(outside, store, &pool, home, read)
+				.await?;
+			Some((home, binding))
 		} else {
 			None
 		};
@@ -130,10 +132,10 @@ impl TenantAdministrations {
 					.await,
 				)?;
 				placement.lock_serving(tx, &tenant, &node).await?;
-				let snapshot = if let Some(home) = &placement.home {
+				let snapshot = if let Some((home, binding)) = home {
 					let (snapshot, guard) = administrator
 						.identity
-						.lock_on_copy(origins, store, tx, &node, home, update.is_none())
+						.lock_on_copy(binding, store, tx, &node, home)
 						.await?;
 					policy = guard;
 					snapshot

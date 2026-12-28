@@ -79,6 +79,15 @@ pub(crate) async fn require_live_subject(
 	Ok(())
 }
 
+/// What [`SubjectIdentity::check_home_binding`] found before the transaction on
+/// a moved Node's copy, for [`SubjectIdentity::lock_on_copy`] to hold.
+pub(crate) enum HomeBinding {
+	/// A read by a bearer the Node owns. Its own copy is the authority.
+	NodeOwned,
+	/// Home was asked, with no transaction open.
+	Checked(Option<std::sync::Arc<OriginChecks>>),
+}
+
 /// Validate the delegation chain before checking each Node's current state.
 pub(crate) fn subject_nodes<'a>(snapshot: &'a Snapshot, subject: &str) -> Result<Vec<&'a str>> {
 	if !enabled(snapshot, subject) {
@@ -520,16 +529,33 @@ impl SubjectIdentity {
 		self.lock_holder(expected, tx, snapshot, policy).await
 	}
 
-	/// Check the home Mapping before acquiring any locks on the copy.
+	/// Decide which copy authorizes this request on `serving`, and check the
+	/// home Mapping before acquiring any locks there. A Node-owned bearer reads
+	/// from its Node's own copy, so home may be offline.
 	pub(crate) async fn check_home_binding(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		directory: &crate::store::Store,
+		serving: &crate::database::native::Pool,
 		home: &str,
-	) -> Result<Option<std::sync::Arc<OriginChecks>>> {
+		read: bool,
+	) -> Result<HomeBinding> {
+		let scope = self.tenancy()?;
+		if read && self.http_session.is_none() {
+			let local = serving
+				.scoped_with(outside, &scope, async |tx| {
+					AuthorizationBundle::lock_snapshot(&mut **tx, &self.tenant, false).await
+				})
+				.await?;
+			if !subject_nodes(&local, &self.subject)?.is_empty() {
+				return Ok(HomeBinding::NodeOwned);
+			}
+		}
 		let pool = directory.cells.pool(&directory.pool, home).await?;
 		self.check_binding(outside, &pool).await?;
-		OriginChecks::credentials(outside, &pool, &self.tenancy()?).await
+		Ok(HomeBinding::Checked(
+			OriginChecks::credentials(outside, &pool, &scope).await?,
+		))
 	}
 
 	/// A moved Node owns its non-user credentials. Keep Tenant-wide
@@ -537,12 +563,11 @@ impl SubjectIdentity {
 	/// through the Node commit. Never trust an unrelated local user record.
 	pub(crate) async fn lock_on_copy(
 		&self,
-		origins: Option<std::sync::Arc<OriginChecks>>,
+		binding: HomeBinding,
 		directory: &crate::store::Store,
 		tx: &mut dyn TransactionExecutor,
 		node: &str,
 		home: &str,
-		read: bool,
 	) -> Result<(Snapshot, Option<crate::database::native::Transaction>)> {
 		let policy = directory.pool.dashboard_policy();
 		let local = AuthorizationBundle::lock_snapshot(tx, &self.tenant, false).await?;
@@ -555,12 +580,19 @@ impl SubjectIdentity {
 			));
 		}
 		let local_bearer = !owners.is_empty();
-		if read && local_bearer {
-			return Ok((
-				self.lock_holder(None, tx, local, policy.as_ref()).await?,
-				None,
-			));
-		}
+		let origins = match binding {
+			HomeBinding::NodeOwned if local_bearer => {
+				return Ok((
+					self.lock_holder(None, tx, local, policy.as_ref()).await?,
+					None,
+				));
+			}
+			// The subject left its Node since the check, and nothing asked home.
+			HomeBinding::NodeOwned => {
+				return Err(Error::Unavailable("Node policy is catching up".into()));
+			}
+			HomeBinding::Checked(origins) => origins,
+		};
 		let pool = directory.cells.pool(&directory.pool, home).await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		authority.origins = origins;

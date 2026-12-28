@@ -767,3 +767,87 @@ async fn delegated_user_keeps_authority_through_decoding(#[future] database: Dat
 	let attached = paused.resume().await.unwrap();
 	upload.assert_published(&db, attached.id).await;
 }
+
+/// A moved Node's own bearer reads on that Node while home is unreachable. Every
+/// other request asks home before it opens a transaction.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_node_owned_bearer_reads_without_its_home_cell(#[future] database: DatabaseFixture) {
+	use crate::authorization::identity::HomeBinding;
+
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut policy =
+		test_root(async |outside| upload.authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
+	policy.bundle.subjects.insert(
+		"ci".into(),
+		serde_json::from_value(serde_json::json!({"kind":"service", "node":node})).unwrap(),
+	);
+	upload
+		.authorization
+		.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let token =
+		crate::tenant_roots::subject_credential(&upload.channels.runtime.store, "acme", "ci").await;
+	let actor = test_root(async |outside| upload.authorization.authenticate(outside, &token).await)
+		.await
+		.unwrap();
+	let (Actor::Subject(service), Actor::Subject(user)) = (&actor, &upload.channels.actor) else {
+		unreachable!()
+	};
+	// No endpoint is configured for the home Cell.
+	let store = &mut upload.channels.runtime.store;
+	store.cells = Arc::new(crate::database::cells::Cells::new([]));
+	let store = &*store;
+	let check = async |identity: &crate::authorization::identity::SubjectIdentity, read| {
+		test_root(async |outside| {
+			identity
+				.check_home_binding(outside, store, &store.pool, "away", read)
+				.await
+		})
+		.await
+	};
+
+	let binding = check(service, true).await.unwrap();
+	assert!(matches!(binding, HomeBinding::NodeOwned));
+	for (identity, read) in [(service, false), (user, true), (user, false)] {
+		assert!(matches!(
+			check(identity, read).await,
+			Err(Error::Unavailable(_))
+		));
+	}
+
+	let scope = service.tenancy().unwrap();
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let (snapshot, authority) = service
+		.lock_on_copy(binding, store, &mut *tx, node.as_str(), "away")
+		.await
+		.unwrap();
+	assert!(snapshot.bundle.subjects.contains_key("ci"));
+	assert!(authority.is_none());
+	tx.rollback().await.unwrap();
+
+	// A subject that stopped belonging to the Node after the check is refused,
+	// because nothing asked home about it.
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let refused = user
+		.lock_on_copy(
+			HomeBinding::NodeOwned,
+			store,
+			&mut *tx,
+			node.as_str(),
+			"away",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Unavailable(_))));
+	tx.rollback().await.unwrap();
+}
