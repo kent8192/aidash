@@ -429,10 +429,10 @@ impl DashboardExecutionOrigin {
 		tx: &mut crate::database::native::Transaction,
 		run: Uuid,
 	) -> Result<()> {
-		if !tx
+		if tx
 			.pool()
 			.dashboard_policy()
-			.is_some_and(|p| p.authority.is_some())
+			.is_none_or(|p| p.authority.is_none())
 		{
 			return Ok(());
 		}
