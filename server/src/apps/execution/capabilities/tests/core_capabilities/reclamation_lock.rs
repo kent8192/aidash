@@ -181,7 +181,7 @@ async fn recovering_an_orphan_preserves_another_writers_uncatalogued_bytes(
 				&Query::select()
 					.column("id")
 					.from("core_blob_uploads")
-					.and_where(Expr::col("id").eq(dead))
+					.and_where(Expr::col("id").eq(Expr::value(dead)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(pool)
