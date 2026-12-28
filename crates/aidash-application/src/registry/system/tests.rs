@@ -686,6 +686,106 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 	}
 }
 
+/// The Responses API makes a definition without `strict` strict where it can, and
+/// a strict call carries every property. The model would then invent a value for an
+/// argument that a call may leave out but not send as null (#2702).
+#[test]
+fn the_plan_route_lets_a_call_leave_out_the_optional_arguments_of_every_published_tool() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::{
+		provider::{ModelRequest, responses::input_body},
+		registry::bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+	};
+	use serde_json::Value;
+
+	/// Optional properties at any depth that a validator refuses as null.
+	fn omit_only(root: &Value, schema: &Value) -> Vec<String> {
+		let mut found = Vec::new();
+		if let Some(properties) = schema["properties"].as_object() {
+			for (name, property) in properties {
+				let required = schema["required"]
+					.as_array()
+					.is_some_and(|names| names.contains(&json!(name)));
+				let mut property = property.clone();
+				if let (Some(property), Some(definitions)) =
+					(property.as_object_mut(), root.get("$defs"))
+				{
+					property.insert("$defs".into(), definitions.clone());
+				}
+				let validator = jsonschema::validator_for(&property).unwrap();
+				if !required && !validator.is_valid(&Value::Null) {
+					found.push(name.clone());
+				}
+			}
+		}
+		match schema {
+			Value::Object(fields) => {
+				found.extend(fields.values().flat_map(|field| omit_only(root, field)));
+			}
+			Value::Array(items) => {
+				found.extend(items.iter().flat_map(|item| omit_only(root, item)));
+			}
+			_ => {}
+		}
+		found
+	}
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut checked = Vec::new();
+	for definition in pinned_declarations(&validation, NODE)
+		.unwrap()
+		.filter(|entry| entry.kind == "tool")
+	{
+		let name = format!("{}@{}", definition.id, definition.version);
+		let operation = definition.config["operation"]
+			.as_str()
+			.unwrap_or(&definition.id)
+			.to_owned();
+		let binding = ResolvedBinding {
+			identity: QualifiedRef {
+				registry_deployment: NODE.into(),
+				id: definition.id.clone(),
+				version: definition.version.clone(),
+			},
+			definition,
+			digest: String::new(),
+			origin: BindingOrigin::Explicit,
+			alias: Some(operation.clone()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let provider = ToolSpec {
+			name: operation,
+			description: String::new(),
+			parameters: json!({"type":"object"}),
+		};
+		let offered = bound_specification(&binding, provider);
+		let arguments = omit_only(&offered.parameters, &offered.parameters);
+		if arguments.is_empty() {
+			continue;
+		}
+		let request = ModelRequest {
+			tools: vec![offered.clone()],
+			..Default::default()
+		};
+		let body = input_body(&request, std::iter::empty()).unwrap();
+		let tool = &body["tools"][0]["tools"][0];
+		assert_eq!(tool["strict"], false, "{name}: {arguments:?}");
+		assert_eq!(tool["parameters"], offered.parameters, "{name}");
+		checked.push(name);
+	}
+	for name in [
+		"aidash.capability_load@1.2.0",
+		"aidash.skill_asset_read@1.1.0",
+		"aidash.task_wait@1.0.0",
+	] {
+		assert!(checked.contains(&name.to_owned()), "{name}");
+	}
+}
+
 #[test]
 fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
