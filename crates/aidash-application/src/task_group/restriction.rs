@@ -13,13 +13,15 @@ use std::{any::Any, future::Future, sync::Arc};
 pub(super) struct Restriction(Arc<dyn Any + Send + Sync>);
 
 tokio::task_local! {
-	static CURRENT: Restriction;
+	static CURRENT: Option<Restriction>;
 }
 
 /// Run `work`, and every child it waits for, under `limit`. An inner limit
 /// replaces an outer one.
 pub async fn restricted<F: Future>(limit: impl Any + Send + Sync, work: F) -> F::Output {
-	CURRENT.scope(Restriction(Arc::new(limit)), work).await
+	CURRENT
+		.scope(Some(Restriction(Arc::new(limit))), work)
+		.await
 }
 
 /// The limit of type `T` on the work running now.
@@ -28,12 +30,9 @@ pub fn restriction<T: Any + Send + Sync>() -> Option<Arc<T>> {
 }
 
 pub(super) fn inherited() -> Option<Restriction> {
-	CURRENT.try_with(Clone::clone).ok()
+	CURRENT.try_with(Clone::clone).ok().flatten()
 }
 
 pub(super) async fn under<F: Future>(limit: Option<Restriction>, work: F) -> F::Output {
-	match limit {
-		Some(limit) => CURRENT.scope(limit, work).await,
-		None => work.await,
-	}
+	CURRENT.scope(limit, work).await
 }

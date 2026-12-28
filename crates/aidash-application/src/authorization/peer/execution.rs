@@ -218,6 +218,8 @@ async fn inspect_in(
 		));
 	}
 	let pinned_agent = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+	aidash_domain::registry::execution_exposure(pinned_agent.exposure)
+		.map_err(Error::ExposureRetired)?;
 	aidash_domain::registry::execution_contract(
 		pinned_agent.projection_version,
 		pinned_agent.harness_contract,
@@ -370,7 +372,7 @@ fn required_binding_tools(snapshot: &BindingSnapshot) -> Result<BTreeSet<&str>> 
 		required.insert("file_read");
 	}
 	if config.core_capabilities.skills || !config.skills.is_empty() {
-		required.extend(config.exposure_policy().skill_support_tools());
+		required.extend(config.exposure_policy()?.skill_support_tools());
 	}
 	Ok(required)
 }

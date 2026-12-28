@@ -89,7 +89,12 @@ pub(crate) enum Standing {
 /// Reads one sample as the Run the host resolved from the journaled delivery.
 #[async_trait::async_trait]
 pub(crate) trait ConsumerReader: Send + Sync {
-	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
+	async fn read(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		sample: &Sample,
+		consumer: Uuid,
+	) -> PilotReadOutcome;
 	/// How the result stands for the consumer in the host's own transaction, after
 	/// a read at `places`. It stays so until that transaction ends. Asks the
 	/// database only: a Space Base that moved on counts as busy, and a file that is
@@ -266,19 +271,32 @@ impl<'a> ConsumerRunReader<'a> {
 	}
 
 	/// Open the consumer's access and the Thread it works in.
-	async fn access(&self, tenant: &str, consumer: Uuid) -> Result<(Access, Uuid)> {
+	async fn access<'o>(
+		&self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &str,
+		consumer: Uuid,
+	) -> Result<(native::Open<'o, Access>, Uuid)> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let run = self.f.store.run(&scope, consumer).await?;
+		let run = self.f.store.run(outside, &scope, consumer).await?;
 		let access = match &self.authority {
-			Authority::Grant => {
-				super::super::super::super::access_for_run(&self.f.store, &run.metadata(), false)
-					.await?
-					.ok_or(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
-					))?
-			}
+			Authority::Grant => super::super::super::super::access_for_run(
+				outside,
+				&self.f.store,
+				&run.metadata(),
+				false,
+			)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			))?,
 			#[cfg(test)]
-			Authority::Subject(subject) => Access::begin(&self.f.store, subject).await?,
+			Authority::Subject(subject) => {
+				native::Open::with(outside, async |opening| {
+					Access::open(&opening, &self.f.store, subject).await
+				})
+				.await?
+			}
 		};
 		Ok((access, run.thread_id))
 	}
@@ -287,11 +305,12 @@ impl<'a> ConsumerRunReader<'a> {
 	/// the places as a proof names them. All of them were looked up in one Space Base.
 	async fn locate<'f>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		consumer: Uuid,
 		files: &'f [ItemFile],
 	) -> Result<(Vec<(Found, Option<&'f DeliverableBinding>)>, ReadPlaces)> {
-		let (mut access, thread) = self.access(tenant, consumer).await?;
+		let (mut access, thread) = self.access(outside, tenant, consumer).await?;
 		let looked: Result<(Option<ThreadSpace>, Vec<Sighting<'f>>)> = async {
 			let space = ThreadSpace::of(&mut access, tenant, thread, files).await?;
 			let mut lookups = Vec::with_capacity(files.len());
@@ -345,26 +364,37 @@ impl<'a> ConsumerRunReader<'a> {
 			.collect())
 	}
 
-	async fn read_files(&self, sample: &Sample, consumer: Uuid) -> Result<PilotReadOutcome> {
+	async fn read_files(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		sample: &Sample,
+		consumer: Uuid,
+	) -> Result<PilotReadOutcome> {
 		let tenant = sample.check.route.queue.tenant();
 		let Some(result) = &sample.result else {
 			return Ok(PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot sample has no recorded result yet.".into(),
 			});
 		};
-		let (found, before) = self.locate(tenant, consumer, &result.files).await?;
+		let (found, before) = self
+			.locate(outside, tenant, consumer, &result.files)
+			.await?;
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
+		let mut expected_places = BTreeMap::new();
+		let mut observed_places = BTreeMap::new();
 		let mut mismatched = Vec::new();
 		// Look at every file before concluding: what is wrong with one must not
 		// depend on which file came first.
 		let mut missing = None;
 		let mut pending = None;
 		for (file, (found, _)) in result.files.iter().zip(&found) {
+			let label = place_name(file);
+			expected_places.insert(label.clone(), file.digest.clone());
 			let digest = match found {
 				Found::Absent => {
-					missing.get_or_insert_with(|| place_name(file));
+					missing.get_or_insert(label);
 					continue;
 				}
 				// Other content lies at the place; its bytes prove nothing more.
@@ -372,13 +402,14 @@ impl<'a> ConsumerRunReader<'a> {
 				Found::Blob(digest) => match hash(blobs.as_ref(), tenant, digest).await? {
 					Some(read) => read,
 					None => {
-						pending.get_or_insert_with(|| place_name(file));
+						pending.get_or_insert(label);
 						continue;
 					}
 				},
 				Found::Inline(digest) => digest.clone(),
 			};
 			let digest = Sha256Digest::parse(&digest)?;
+			observed_places.insert(label, digest.clone());
 			if digest != file.digest {
 				mismatched.push(Mismatch {
 					deliverable: file.deliverable,
@@ -390,13 +421,17 @@ impl<'a> ConsumerRunReader<'a> {
 		}
 		// The read took time. What counts is what the consumer may read now.
 		// The same content again does not mean that nobody published in between.
-		let (current, places) = self.locate(tenant, consumer, &result.files).await?;
+		let (current, mut places) = self
+			.locate(outside, tenant, consumer, &result.files)
+			.await?;
 		if current != found || places != before {
 			return Ok(PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::DestinationChanged,
 				detail: "The delivered result changed while the consumer read it.".into(),
 			});
 		}
+		places.expected = expected_places;
+		places.observed = observed_places;
 		let places = Some(places);
 		// Changed content is a fact about a file and taints it. It outweighs a
 		// file that is gone, which a repair can still bring, and both outweigh
@@ -410,7 +445,7 @@ impl<'a> ConsumerRunReader<'a> {
 			}
 			if let Some(place) = pending {
 				return Ok(PilotReadOutcome::Unverifiable {
-					reason: UnverifiableReason::PublicationPending,
+					reason: UnverifiableReason::PublicationInProgress,
 					detail: format!("The content of {place} is not in storage yet."),
 				});
 			}
@@ -432,9 +467,14 @@ impl<'a> ConsumerRunReader<'a> {
 
 #[async_trait::async_trait]
 impl ConsumerReader for ConsumerRunReader<'_> {
-	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome {
+	async fn read(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		sample: &Sample,
+		consumer: Uuid,
+	) -> PilotReadOutcome {
 		provider_io::require_no_transaction("pilot gate consumer read");
-		match self.read_files(sample, consumer).await {
+		match self.read_files(outside, sample, consumer).await {
 			Ok(outcome) => outcome,
 			Err(error) => unverifiable(&error),
 		}
@@ -482,7 +522,7 @@ fn unverifiable(error: &Error) -> PilotReadOutcome {
 			"The Node that holds the delivered result did not answer.".to_owned(),
 		),
 		Error::NotFound(_) => (
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::Undelivered,
 			"The delivered result is not visible to the consumer yet.".to_owned(),
 		),
 		error => {
@@ -528,6 +568,8 @@ pub(super) fn read_places<'f>(
 		hasher.update(b"\n");
 	}
 	Ok(ReadPlaces {
+		expected: BTreeMap::new(),
+		observed: BTreeMap::new(),
 		files: Sha256Digest::parse(&format!("{:x}", hasher.finalize()))?,
 		space_base: space_base.filter(|_| in_space).cloned(),
 	})
@@ -572,7 +614,12 @@ async fn standing_of(
 		places.push(place);
 	}
 	let now = read_places(places, base.as_ref())?;
-	Ok(if same && read == Some(&now) {
+	let same_places = read.is_some_and(|seen| {
+		seen.files == now.files
+			&& seen.space_base == now.space_base
+			&& (seen.expected.is_empty() || seen.expected == seen.observed)
+	});
+	Ok(if same && same_places {
 		Standing::Unchanged
 	} else {
 		Standing::Changed

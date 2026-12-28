@@ -49,7 +49,7 @@ impl Executor<'_> {
 		let provider = self.environment.provider(config.clone())?;
 		let scope = match &request.cache_scope {
 			Some(scope) => Some(scope.clone()),
-			None => self.environment.cache_scope(run).await.ok(),
+			None => self.environment.cache_scope(outside, run).await.ok(),
 		};
 		let investigating = purpose == Purpose::GoalJudge && run.context.investigation.is_some();
 		let mut previous = None;
@@ -57,10 +57,12 @@ impl Executor<'_> {
 		let mut request = request;
 		let (result, attempt, progress, reservation, checked) = loop {
 			if let Some(guard) = guard {
-				guard.inference().await?;
+				guard.inference(outside).await?;
 			}
 			if investigating {
-				self.environment.recheck_judgment(run, reference).await?;
+				self.environment
+					.recheck_judgment(outside, run, reference)
+					.await?;
 				let state = run.context.investigation.as_deref().unwrap();
 				if state.exhausted() {
 					return Ok((None, None));
@@ -76,7 +78,7 @@ impl Executor<'_> {
 			let dispatch = Dispatch::new(purpose, &request)?.with_retry_key(&retry_key);
 			let attempt = Uuid::new_v4();
 			let reservation = match guard {
-				Some(guard) => guard.admit_inference(attempt, &request).await?,
+				Some(guard) => guard.admit_inference(outside, attempt, &request).await?,
 				None => None,
 			};
 			if let Err(error) = enter_provider_gate(
@@ -89,7 +91,7 @@ impl Executor<'_> {
 			.await
 			{
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
 				return Err(error);
 			}
@@ -109,9 +111,9 @@ impl Executor<'_> {
 					.replace(Box::new(pending.clone()));
 				if let Err(error) = store.checkpoint_goal(run, token).await {
 					if let Some(reservation) = reservation {
-						reservation.abort().await?;
+						reservation.abort(outside).await?;
 					}
-					visibility.resume().await?;
+					visibility.resume(outside).await?;
 					return Err(error);
 				}
 			}
@@ -143,9 +145,9 @@ impl Executor<'_> {
 				.await;
 			if let Err(error) = dispatched {
 				if let Some(reservation) = reservation {
-					reservation.abort().await?;
+					reservation.abort(outside).await?;
 				}
-				visibility.resume().await?;
+				visibility.resume(outside).await?;
 				if purpose == Purpose::GoalJudge {
 					if let Some(s) = run.context.investigation.as_deref_mut() {
 						s.settle(attempt, InvestigationOutcome::NotSent, 0, None, vec![])?;
@@ -288,7 +290,7 @@ impl Executor<'_> {
 			if let Some(guard) = guard {
 				let released = guard.release().await;
 				if let Err(error) = released {
-					visibility.resume().await?;
+					visibility.resume(outside).await?;
 					return Err(error);
 				}
 			}
@@ -327,15 +329,15 @@ impl Executor<'_> {
 				store.complete_model_call(run, attempt, &refused, Outcome::Refused),
 			)
 			.await;
-			let resumed = visibility.resume().await;
+			let resumed = visibility.resume(outside).await;
 			if let Some(reservation) = reservation {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 			resumed?;
 			recorded?;
 			checked?;
 			if let Some(guard) = guard {
-				guard.resume().await?;
+				guard.resume(outside).await?;
 			}
 			if investigating {
 				run.context.goal_judging.pending = previous.take();
@@ -365,19 +367,19 @@ impl Executor<'_> {
 			store.complete_model_call(run, attempt, &usage, outcome),
 		)
 		.await;
-		let resumed = visibility.resume().await;
+		let resumed = visibility.resume(outside).await;
 		if let Some(reservation) = reservation {
 			if let Some(response) = settled_usage(&result) {
 				reservation.settle(outside, response).await?;
 			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
-				reservation.abort().await?;
+				reservation.abort(outside).await?;
 			}
 		}
 		resumed?;
 		recorded?;
 		checked?;
 		if let Some(guard) = guard {
-			guard.resume().await?;
+			guard.resume(outside).await?;
 		}
 		if purpose == Purpose::GoalJudge && matches!(&usage, UsageOutcome::Rejected { .. }) {
 			run.context.goal_judging.pending = previous;

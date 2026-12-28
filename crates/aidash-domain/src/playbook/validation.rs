@@ -197,31 +197,6 @@ fn recommendation(seat: &Seat, reference: &str, path: &str, out: &mut Vec<Violat
 pub(super) fn teams(playbook: &Playbook, out: &mut Vec<Violation>) {
 	for task in &playbook.tasks {
 		out.extend(task.topology.refusals(&task.id));
-		for (lb_idx, lb) in task
-			.topology
-			.placeholders()
-			.load_balancing
-			.iter()
-			.enumerate()
-		{
-			for (ev_idx, req) in lb.evidence_requirements.iter().enumerate() {
-				if matches!(
-					req,
-					crate::topology::EvidenceRequirement::PageImage { source,.. }
-						| crate::topology::EvidenceRequirement::IndependentReading { source,.. } if source!=&crate::topology::EvidenceSource::Input
-				) {
-					out.push(Violation::new(
-						Rule::WorkQueues,
-						"playbook_concrete_evidence_input",
-						format!(
-							"/tasks/{}/topology/load_balancing/{lb_idx}/evidence_requirements/{ev_idx}",
-							task.id
-						),
-						"Use $input as the source of a Playbook page check. Supply one input when enqueuing the item.",
-					));
-				}
-			}
-		}
 		for violation in task.topology.violations() {
 			out.push(under_task(violation, task));
 		}
@@ -249,7 +224,6 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 		completion_criteria: task.completion_criteria.clone(),
 		required_byproducts: task.required_byproducts.clone(),
 		approvals: Vec::new(),
-		duty_observation: None,
 		topology: Some(task.topology.placeholders().clone()),
 		dependencies: task
 			.dependencies
@@ -262,6 +236,7 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 				consumed_deliverables: vec![],
 			})
 			.collect(),
+		fold_verification: None,
 	}
 }
 

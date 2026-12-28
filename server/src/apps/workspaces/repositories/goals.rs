@@ -426,6 +426,14 @@ pub(crate) async fn change_under(
 			},
 		)
 		.await?;
+		if input.goal != task.goal {
+			crate::apps::execution::repositories::completion_reviews::retire_for_task(
+				tx,
+				task.id,
+				"Goal changed during Completion Review",
+			)
+			.await?;
+		}
 	}
 	detail.goal = input.goal;
 	Ok((detail, remote))
@@ -487,6 +495,12 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 	run.context.final_completion = None;
 	run.context.final_settlement = None;
 	run.context.task_outcome = None;
+	crate::apps::execution::repositories::completion_reviews::retire_for_run(
+		tx,
+		run.id,
+		"Card continued with a new completion attempt",
+	)
+	.await?;
 	run.context.completion_attempt = run
 		.context
 		.completion_attempt
@@ -500,32 +514,7 @@ async fn finish_restart(tx: &mut dyn TransactionExecutor, mut run: Run) -> Resul
 	run.causes.current_wait = None;
 	run.causes.terminal_cause = None;
 	let next = run.step.saturating_add(1);
-	let pending = run.stored_pending()?;
-	let context = serde_json::to_value(&run.context)?;
-	let causes = serde_json::to_value(&run.causes)?;
-	let changed = crate::database::lock_order::execute_update_for_mode(
-		tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-		crate::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value_expr(Alias::new("phase"), Expr::value("THINKING"))
-				.value_expr(Alias::new("step"), Expr::value(next))
-				.value_expr(Alias::new("pending"), Expr::value(pending))
-				.value_expr(Alias::new("context"), Expr::value(context))
-				.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-				.value_expr(Alias::new("causes"), Expr::value(causes))
-				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("revision").eq(run.revision));
-		},
-	)
-	.await?;
-	if changed != 1 {
-		return Err(Error::Conflict("Execution changed".into()));
-	}
+	crate::apps::execution::repositories::store::run_state::restart_run_for_goal(tx, &run).await?;
 	crate::apps::execution::repositories::interventions::transition(
 		tx,
 		run.id,

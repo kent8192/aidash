@@ -1095,11 +1095,13 @@ fn update_flag(map: &HashMap<StorageKey, Entry>) {
 }
 
 pub(crate) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
-	if ACTIVE_OWNER.try_with(|_| ()).is_ok() {
-		return work.await;
-	}
-	let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
-	let _guard = OwnerGuard(owner_id);
+	let (owner_id, _guard) = match ACTIVE_OWNER.try_with(|&id| id) {
+		Ok(existing) => (existing, None),
+		Err(_) => {
+			let owner_id = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+			(owner_id, Some(OwnerGuard(owner_id)))
+		}
+	};
 	ACTIVE_OWNER.scope(owner_id, work).await
 }
 
@@ -1151,8 +1153,8 @@ impl Drop for OwnerGuard {
 	}
 }
 
-pub(super) async fn scope<T>(slot: Slot, work: impl AsyncFnOnce() -> T) -> T {
-	ACTIVE_SLOT.scope(slot, work()).await
+pub(super) async fn scope<T>(slot: Slot, work: impl Future<Output = T>) -> T {
+	ACTIVE_SLOT.scope(slot, work).await
 }
 
 pub(super) fn has_slot() -> bool {
@@ -1518,13 +1520,13 @@ impl Drop for PendingDisposal {
 }
 
 #[cfg(test)]
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../apps/execution/tests/support/workload_pki.rs"]
-mod test_pki;
+#[allow(dead_code)]
+use aidash_test_infra::workload_pki as test_pki;
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::fixture::PoolFixture as _;
 	use crate::database::{dispatch_provider, run_owner, run_root};
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
@@ -1543,7 +1545,7 @@ mod tests {
 		let mut pending_a = run_owner(run_root(async |outside| {
 			let fence = outside.disposal_fence("tx A");
 			let slot = Arc::new(Mutex::new(Some(fence)));
-			let mut pending = scope(slot, async || {
+			let mut pending = scope(slot, async {
 				take_slot(backend).expect("slot must hold A's fence")
 			})
 			.await;
@@ -1566,7 +1568,7 @@ mod tests {
 			let _pending_b = run_root(async |outside| {
 				let fence = outside.disposal_fence("held B rollback");
 				let slot = Arc::new(Mutex::new(Some(fence)));
-				let mut pending = scope(slot, async || {
+				let mut pending = scope(slot, async {
 					take_slot(backend).expect("slot must hold B's fence")
 				})
 				.await;
@@ -1633,7 +1635,7 @@ mod tests {
 				let slot = Arc::new(Mutex::new(Some(
 					outside.disposal_fence("preflight and main"),
 				)));
-				scope(slot, async || {
+				scope(slot, async {
 					let mut preflight = take_slot(first).expect("the first takes the fence");
 					preflight.register_before_terminal();
 					preflight.confirm();
@@ -3493,10 +3495,14 @@ mod tests {
 		let child_raw_pool = raw_pool.clone();
 		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
 			Box::pin(async move {
-				let _epoch = crate::database::visibility::VisibilityEpoch::begin_on_pool(
-					&child_raw_pool,
-					"wave8_cancel_open",
-				)
+				let _epoch = crate::database::test_root(async |outside| {
+					crate::database::visibility::VisibilityEpoch::begin_on_pool(
+						outside,
+						&child_raw_pool,
+						"wave8_cancel_open",
+					)
+					.await
+				})
 				.await?;
 				child_epoch_ready.notify_one();
 				child_proceed.notified().await;

@@ -99,7 +99,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_refusals" => Node("node"),
 		"workload_egress_credentials" => Either("space_id",ScratchSpace,"run_id",Run),
 		"drives" => Node("node"),
-		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_layer_stint_ends" | "execution_task_layer_commands" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" | "execution_pod_heartbeats" | "execution_staging_claims" => Link("scratch_space_id", ScratchSpace),
+		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_layer_stint_ends" | "execution_task_layer_commands" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" | "execution_pod_heartbeats" | "execution_staging_claims" | "execution_fold_verifications" => Link("scratch_space_id", ScratchSpace),
+		"execution_completion_reviews" => Node("node"),
 		"drive_csv_keys" | "drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
 		"drive_job_blobs" | "drive_job_staging" => Link("job_id", DriveJob),
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
@@ -160,15 +161,19 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 			Link("duty_id", Duty)
 		}
 		"duty_delayed_events"
+		| "app_request_keys"
 		| "collections"
 		| "collection_rules"
 		| "collection_records"
 		| "collection_record_versions"
-		| "collection_unique_values" => Node("node"),
+		| "collection_unique_values"
+		| "script_tool_invocations"
+		| "script_tool_flows"
+		| "script_tool_agent_calls" => Node("node"),
 		"app_notifications" => Subject("recipient"),
 		"app_run_reads" => Link("run_id", Run),
 		"app_read_audit" => Audit,
-		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
+		"duty_plan_waits" | "duty_seats" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
@@ -330,6 +335,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "tenants"
 		| "memory_learning_discovery"
 		| "semantic_vector_collections"
+		| "marketplace_app_packages"
 		| "marketplace_audiences"
 		| "marketplace_consents"
 		| "marketplace_installations"
@@ -387,7 +393,20 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// A resumable upload belongs to the person who started it, not to a
 		// Node, and expires on its own (ADR 0168).
 		| "core_tus_uploads"
-		| "core_tus_upload_parts" => Shared,
+		| "core_tus_upload_parts"
+		// Script tool dependency locks and example test receipts belong to the
+		// Tenant's Registry definition version, not to any Node (#1657).
+		| "script_tool_dependencies"
+		| "script_tool_tests"
+		// Tenant App serving versions, placements (node is nullable for Tenant
+		// Placements), audit rows, pins, recent-open markers, and one person's
+		// trials (#1658).
+		| "app_serving_versions"
+		| "app_placements"
+		| "app_placement_changes"
+		| "app_pins"
+		| "app_recent_opens"
+		| "app_trials" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables

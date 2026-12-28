@@ -3,6 +3,7 @@
 //! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+pub mod follow_up;
 mod pilot;
 pub mod resolver;
 
@@ -27,6 +28,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 4;
 /// Default consecutive initial-failure threshold before a queue enters a Breaker Hold.
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+/// Default consecutive system-Intervention threshold before holding new dispatches (ADR 0227 §6).
+///
+/// Distinct from [`DEFAULT_CIRCUIT_BREAKER_THRESHOLD`]: an Intervention hold pauses
+/// dispatches without cancelling pending items, and ignores logical failures and
+/// protected human, safety, or budget stops.
+pub const DEFAULT_INTERVENTION_HOLD_THRESHOLD: u32 = 3;
 /// How many Breaker Holds the Conductor may resume. The next one waits for a
 /// person (#1849).
 pub const CONDUCTOR_BREAKER_RESUMES: u32 = 2;
@@ -393,6 +400,131 @@ impl CircuitBreaker {
 	}
 }
 
+/// Separate queue hold triggered by consecutive system Interventions (ADR 0227 §6).
+///
+/// Never feeds into [`CircuitBreaker`] and never cancels pending items; pauses new
+/// dispatches until resolved or cleared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InterventionHold {
+	pub threshold: u32,
+	pub consecutive_system_interventions: u32,
+	pub held: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_kind: Option<crate::intervention::Kind>,
+}
+
+impl Default for InterventionHold {
+	fn default() -> Self {
+		Self {
+			threshold: DEFAULT_INTERVENTION_HOLD_THRESHOLD,
+			consecutive_system_interventions: 0,
+			held: false,
+			reason: None,
+			last_kind: None,
+		}
+	}
+}
+
+impl InterventionHold {
+	/// Only unprotected system Interventions count toward the queue hold.
+	/// Manual pauses, Safety Stops, and Budget stops (even with `ControlSource::System`)
+	/// are excluded.
+	pub fn counts_toward_hold(kind: crate::intervention::Kind) -> bool {
+		let summary = kind.summary(uuid::Uuid::nil(), false);
+		summary.origin == crate::ControlSource::System
+			&& summary.protection == crate::intervention::Protection::None
+	}
+
+	pub fn on_intervention(&mut self, kind: crate::intervention::Kind, reason: &str) -> bool {
+		if !Self::counts_toward_hold(kind) {
+			return false;
+		}
+		self.consecutive_system_interventions =
+			self.consecutive_system_interventions.saturating_add(1);
+		if self.consecutive_system_interventions >= self.threshold.max(1) {
+			self.held = true;
+			self.last_kind = Some(kind);
+			self.reason = Some(format!(
+				"Intervention hold active after {} consecutive system Interventions (last: {reason}).",
+				self.consecutive_system_interventions
+			));
+		}
+		self.held
+	}
+
+	/// Resets the consecutive streak on progress without silently lifting an active hold.
+	pub fn on_progress(&mut self) {
+		if !self.held {
+			self.consecutive_system_interventions = 0;
+		}
+	}
+
+	/// Lifts the hold cleanly once resolved or cleared.
+	pub fn clear(&mut self) {
+		self.consecutive_system_interventions = 0;
+		self.held = false;
+		self.reason = None;
+		self.last_kind = None;
+	}
+}
+
+/// All four safety invariants required before returning a Work Queue Slot when an
+/// Item Run pauses (ADR 0227 §6, ADR 0226 §4 Property 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SlotParkingSafety {
+	/// 1. The Attempt is uniquely identified (matches item Task and attempt number).
+	pub attempt_uniquely_identified: bool,
+	/// 2. The previous writer cannot write (lease released, pause committed).
+	pub writer_fenced: bool,
+	/// 3. External side effects are settled or fenced against replay.
+	pub side_effects_settled_or_fenced: bool,
+	/// 4. Resuming or re-dispatching cannot double-count the Attempt.
+	pub cannot_double_count: bool,
+}
+
+impl SlotParkingSafety {
+	pub fn all_hold(self) -> bool {
+		self.attempt_uniquely_identified
+			&& self.writer_fenced
+			&& self.side_effects_settled_or_fenced
+			&& self.cannot_double_count
+	}
+
+	pub fn first_violation(self) -> Option<&'static str> {
+		if !self.attempt_uniquely_identified {
+			Some("attempt_not_uniquely_identified")
+		} else if !self.writer_fenced {
+			Some("writer_not_fenced")
+		} else if !self.side_effects_settled_or_fenced {
+			Some("side_effects_not_settled_or_fenced")
+		} else if !self.cannot_double_count {
+			Some("attempt_could_double_count")
+		} else {
+			None
+		}
+	}
+}
+
+/// ADR 0187 continuation semantics when releasing a scoped ACP outage hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageContinuation {
+	/// The reported external allowance reset time elapsed.
+	Reset,
+	/// Newer Task input woke this specific Item while leaving siblings held.
+	NewTaskInput,
+}
+
+/// Scopes a `WaitingOutage` item to the exact dependency scope, Attempt, and hold generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutageHoldScope {
+	pub dependency_scope: String,
+	pub attempt: u32,
+	pub generation: u64,
+}
+
 /// Dispatch is held after the circuit breaker trips. Running items go on, and
 /// the failed items keep their Task Layers so a resume can retry them (#1849).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -498,6 +630,9 @@ pub struct SharedOutageHold {
 	pub reset_at: Option<String>,
 	/// Exhausting a subscription allowance never authorizes metered billing or silent vendor switch.
 	pub metered_fallback_forbidden: bool,
+	/// Monotonic generation per queue to fence stale `HoldReleased` events (ADR 0227 §6).
+	#[serde(default)]
+	pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -580,6 +715,27 @@ pub struct QueueItemRecord {
 	pub awaiting_correction: bool,
 	#[serde(default)]
 	pub judgment_hold: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judgment_hold_cause: Option<crate::goal::machine::HoldCause>,
+	/// True when the item's slot was safely returned after a Run pause (ADR 0227 §6).
+	/// Stays ineligible for Activation until Resume authorization and `Readmitted`.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub slot_parked: bool,
+	/// Human Resume authorization separated from Work Queue slot re-admission.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub resume_authorized: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub parked_intervention_id: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub parked_intervention_generation: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub parked_intervention_kind: Option<crate::intervention::Kind>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sign_in_scope: Option<AcpProfileKey>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outage_scope: Option<OutageHoldScope>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outage_continuation: Option<OutageContinuation>,
 	pub attempts: u32,
 	/// How many times the item went back to Pending because its Task waited out
 	/// Pod capacity (#1503 decision 11). Kept apart from `attempts` so a
@@ -657,6 +813,8 @@ pub struct QueueEvent {
 pub struct ManifestEntry {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub deliveries: Vec<delivery::DeliveryView>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub follow_ups: Vec<follow_up::FollowUpSummary>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wave_name: Option<String>,
 	#[serde(default)]
@@ -722,6 +880,8 @@ pub struct WorkQueueSummary {
 	/// Whether the queue is in a Breaker Hold.
 	pub circuit_broken: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention_hold: Option<InterventionHold>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub breaker_hold: Option<BreakerHoldView>,
 	/// Present once the queue is large enough to need a verified pilot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -733,6 +893,9 @@ pub struct WorkQueueSummary {
 	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub profile_holds: Vec<ProfileHoldRecord>,
+	/// True once mandatory evidence gates were retired for this Card (ADR 0274).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub evidence_gates_retired: bool,
 	pub items: Vec<ManifestEntry>,
 }
 
@@ -745,10 +908,14 @@ pub struct WorkQueueState {
 	pub items: BTreeMap<String, QueueItemRecord>,
 	pub scaler: AimdScaler,
 	pub circuit_breaker: CircuitBreaker,
+	#[serde(default)]
+	pub intervention_hold: InterventionHold,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
+	#[serde(default)]
+	pub outage_generation: u64,
 	/// Generation-scoped multi-profile holds (stored as a `Vec` because JSON objects
 	/// cannot use struct keys; ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -778,8 +945,10 @@ impl WorkQueueState {
 			items: BTreeMap::new(),
 			scaler: AimdScaler::from_limit(limit),
 			circuit_breaker: CircuitBreaker::default(),
+			intervention_hold: InterventionHold::default(),
 			sign_in_hold: None,
 			outage_hold: None,
+			outage_generation: 0,
 			profile_holds: Vec::new(),
 			resolved_profile_holds: Vec::new(),
 			pilot_gate: None,
@@ -862,6 +1031,15 @@ impl WorkQueueState {
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
 					judgment_hold: false,
+					judgment_hold_cause: None,
+					slot_parked: false,
+					resume_authorized: false,
+					parked_intervention_id: None,
+					parked_intervention_generation: None,
+					parked_intervention_kind: None,
+					sign_in_scope: None,
+					outage_scope: None,
+					outage_continuation: None,
 					attempts: 0,
 					capacity_returns: 0,
 					child_task_id: None,
@@ -915,6 +1093,7 @@ impl WorkQueueState {
 				item.status == QueueItemStatus::Pending
 					&& !item.judgment_hold
 					&& !self.taint_held.contains(&item.item_id)
+					&& (!item.slot_parked || item.resume_authorized)
 					&& (!item.awaiting_correction || ready(&item.item_id))
 			})
 			.partition(|item| item.retry_of.is_some());
@@ -925,8 +1104,23 @@ impl WorkQueueState {
 	/// The one item that may start next, whatever starts it: a dispatch or the
 	/// readmission of a correction. Slots are a separate question.
 	pub fn next_runnable(&self, ready: impl Fn(&str) -> bool, now: DateTime<Utc>) -> Option<&str> {
+		self.next_runnable_with_outage(ready, now, false)
+	}
+
+	/// As [`Self::next_runnable`]; when `only_new_task_input` is true during an
+	/// active `outage_hold`, considers only items woken via ADR 0187 `NewTaskInput`.
+	pub fn next_runnable_with_outage(
+		&self,
+		ready: impl Fn(&str) -> bool,
+		now: DateTime<Utc>,
+		only_new_task_input: bool,
+	) -> Option<&str> {
 		self.waiting_in_order(ready)
 			.into_iter()
+			.filter(|item| {
+				!only_new_task_input
+					|| item.outage_continuation == Some(OutageContinuation::NewTaskInput)
+			})
 			.map(|item| item.item_id.as_str())
 			.find(|id| self.item_admitted(id, now))
 	}
@@ -1001,7 +1195,12 @@ impl WorkQueueState {
 		for event in events {
 			gate.apply(event)?;
 		}
-		if events.contains(&PilotGateEvent::RetryGranted) {
+		if events.iter().any(|event| {
+			matches!(
+				event,
+				PilotGateEvent::RetryGranted | PilotGateEvent::RetryDecided { .. }
+			)
+		}) {
 			self.reopen_unsettled();
 		}
 		self.pilot_gate = Some(gate);
@@ -1057,6 +1256,7 @@ impl WorkQueueState {
 	) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.hold.is_some()
+			|| self.intervention_hold.held
 			|| self.sign_in_hold.is_some()
 			|| self.outage_hold.is_some()
 		{
@@ -1131,16 +1331,107 @@ impl WorkQueueState {
 		self.dispatch_slots(admission).unwrap_or_default()
 	}
 
+	/// Available slots ignoring `outage_hold` solely for re-admitting a specific item
+	/// released via ADR 0187 `OutageContinuation::NewTaskInput` while siblings remain held.
+	pub(super) fn available_slots_for_new_task_input(&self, admission: DispatchAdmission) -> usize {
+		if self.stopped
+			|| self.circuit_breaker.hold.is_some()
+			|| self.intervention_hold.held
+			|| self.sign_in_hold.is_some()
+			|| admission.budget_refused
+			|| admission.capacity_waiting
+			|| self
+				.scaler
+				.dispatch_hold_until
+				.is_some_and(|until| admission.now < until)
+		{
+			return 0;
+		}
+		let limit = self.scaler.effective_limit() as usize;
+		let running = self.running_count();
+		limit.saturating_sub(running)
+	}
+
+	/// Returns the first parked item that has Resume authorization and can be
+	/// re-admitted via `Readmitted` without bypassing slot concurrency limits
+	/// or jumping ahead of an earlier eligible item in the unified queue order.
+	pub fn next_readmittable_item(&self, admission: DispatchAdmission) -> Option<String> {
+		let only_new_task_input = self.outage_hold.is_some();
+		let head_id =
+			self.next_runnable_with_outage(|_| false, admission.now, only_new_task_input)?;
+		let candidate = self.items.get(head_id)?;
+		if !((candidate.slot_parked && candidate.resume_authorized)
+			|| (!candidate.slot_parked
+				&& candidate.outage_continuation == Some(OutageContinuation::NewTaskInput)))
+		{
+			return None;
+		}
+		let slots = if candidate.outage_continuation == Some(OutageContinuation::NewTaskInput) {
+			self.available_slots_for_new_task_input(admission)
+		} else {
+			self.available_slots(admission)
+		};
+		(slots > 0).then(|| candidate.item_id.clone())
+	}
+
+	/// True when the Run's slot was returned (or the item is not actively holding a slot)
+	/// and therefore MUST NOT be activated until `Readmitted` completes (ADR 0226 §4 Prop 4).
+	pub fn is_ineligible_for_activation(&self, item_id: &str) -> bool {
+		match self.items.get(item_id) {
+			Some(item) => item.status != QueueItemStatus::Running || item.slot_parked,
+			None => true,
+		}
+	}
+
+	/// True when at least one pending item was released via ADR 0187 `NewTaskInput`
+	/// and can be re-admitted even while sibling items hold `outage_hold`.
+	pub fn has_new_task_input_readmission(&self) -> bool {
+		!self.stopped
+			&& self.circuit_breaker.hold.is_none()
+			&& !self.intervention_hold.held
+			&& self.sign_in_hold.is_none()
+			&& self.items.values().any(|item| {
+				item.status == QueueItemStatus::Pending
+					&& !item.judgment_hold
+					&& !item.awaiting_correction
+					&& item.outage_continuation == Some(OutageContinuation::NewTaskInput)
+					&& (!item.slot_parked || item.resume_authorized)
+			})
+	}
+
+	/// True when one item may occupy a slot, including a held judgment or
+	/// ADR 0187 `NewTaskInput` continuation resuming inside the concurrency window.
+	pub fn can_start_with_readmission(&self, admission: DispatchAdmission) -> bool {
+		self.can_start_with_readmission_and_corrections(admission, |_| false)
+	}
+
+	/// As [`Self::can_start_with_readmission`]; a correction whose reply has arrived counts.
+	pub fn can_start_with_readmission_and_corrections(
+		&self,
+		admission: DispatchAdmission,
+		ready: impl Fn(&str) -> bool,
+	) -> bool {
+		self.can_start_with_corrections(admission, ready)
+			|| (self.has_new_task_input_readmission()
+				&& self.available_slots_for_new_task_input(admission) != 0)
+	}
+
 	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
 		let slots = self.available_slots(admission);
 		if slots == 0 {
 			return Vec::new();
 		}
 		// The batch is returned in item order, which is how the Journal compares it.
+		// Stop before any ready readmission item so fresh dispatch never skips the
+		// head of the unified runnable queue order.
 		let mut ids: Vec<String> = self
 			.waiting_in_order(|_| false)
 			.into_iter()
 			.filter(|item| self.item_admitted(&item.item_id, admission.now))
+			.take_while(|item| {
+				!item.slot_parked
+					&& item.outage_continuation != Some(OutageContinuation::NewTaskInput)
+			})
 			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
@@ -1205,6 +1496,14 @@ impl WorkQueueState {
 			return;
 		}
 		item.status = QueueItemStatus::Completed;
+		item.slot_parked = false;
+		item.resume_authorized = false;
+		item.parked_intervention_id = None;
+		item.parked_intervention_generation = None;
+		item.parked_intervention_kind = None;
+		item.sign_in_scope = None;
+		item.outage_scope = None;
+		item.outage_continuation = None;
 		item.summary = summary;
 		item.error = None;
 		item.acp = acp;
@@ -1214,6 +1513,101 @@ impl WorkQueueState {
 		// The breaker can no longer trip, so earlier failures are final.
 		self.circuit_breaker.unsettled.clear();
 		self.reopen_held();
+		self.intervention_hold.on_progress();
+	}
+
+	/// Record a Run Intervention on a running item, parking it and returning its
+	/// concurrency slot ONLY when all four [`SlotParkingSafety`] invariants hold (ADR 0227 §6).
+	/// Returns `Ok(true)` if the slot was returned, or `Ok(false)` if kept occupied.
+	///
+	/// Never touches [`CircuitBreaker`]. Only consecutive unprotected system Interventions
+	/// advance [`InterventionHold`].
+	pub fn park_for_intervention(
+		&mut self,
+		item_id: &str,
+		kind: crate::intervention::Kind,
+		intervention_id: uuid::Uuid,
+		generation: i64,
+		reason: String,
+		safety: SlotParkingSafety,
+	) -> Result<bool, &'static str> {
+		let item = self.items.get_mut(item_id).ok_or("unknown_item")?;
+		if item.status.is_terminal() {
+			return Err("ended");
+		}
+		let already_parked = item.status == QueueItemStatus::Pending && item.slot_parked;
+		if item.status != QueueItemStatus::Running && !already_parked {
+			return Err("stale_holder");
+		}
+		let same_intervention = item.parked_intervention_id == Some(intervention_id)
+			&& item.parked_intervention_generation == Some(generation);
+		if same_intervention && already_parked {
+			return Ok(true);
+		}
+		if !same_intervention {
+			self.intervention_hold.on_intervention(kind, &reason);
+		}
+		item.parked_intervention_id = Some(intervention_id);
+		item.parked_intervention_generation = Some(generation);
+		item.parked_intervention_kind = Some(kind);
+		item.error = Some(reason);
+		if already_parked || safety.all_hold() {
+			item.status = QueueItemStatus::Pending;
+			item.slot_parked = true;
+			item.resume_authorized = false;
+			Ok(true)
+		} else {
+			item.slot_parked = false;
+			item.resume_authorized = false;
+			Ok(false)
+		}
+	}
+
+	/// Record human Resume authorization for a parked item without allocating a slot
+	/// or enabling worker Activation (ADR 0227 §6, ADR 0226 §4 Prop 4).
+	pub fn authorize_parked_resume(
+		&mut self,
+		item_id: &str,
+		intervention_id: uuid::Uuid,
+		generation: i64,
+	) -> Result<(), &'static str> {
+		let item = self.items.get_mut(item_id).ok_or("unknown_item")?;
+		if item.status.is_terminal() {
+			return Err("ended");
+		}
+		if item.parked_intervention_id != Some(intervention_id)
+			|| item.parked_intervention_generation != Some(generation)
+		{
+			return Err("stale_holder");
+		}
+		if item.slot_parked {
+			if item.status != QueueItemStatus::Pending {
+				return Err("stale_holder");
+			}
+			item.resume_authorized = true;
+		} else {
+			// Slot remained occupied; clearing the intervention metadata keeps the hold check honest.
+			item.parked_intervention_id = None;
+			item.parked_intervention_generation = None;
+			item.parked_intervention_kind = None;
+			item.error = None;
+		}
+		let any_unresolved_system = self.items.values().any(|i| {
+			!i.status.is_terminal()
+				&& i.parked_intervention_id.is_some()
+				&& i.parked_intervention_kind
+					.is_some_and(InterventionHold::counts_toward_hold)
+				&& (!i.slot_parked || !i.resume_authorized)
+		});
+		if !any_unresolved_system {
+			self.intervention_hold.clear();
+		}
+		Ok(())
+	}
+
+	/// Lift the separate Intervention queue hold cleanly without cancelling pending items.
+	pub fn clear_intervention_hold(&mut self) {
+		self.intervention_hold.clear();
 	}
 
 	/// Record a transient environment/429 error: re-queue for retry. Congestion reaches
@@ -1348,6 +1742,7 @@ impl WorkQueueState {
 				item.retry_of = item.child_task_id.take().or(item.retry_of);
 				item.pass = None;
 				item.attempts = 0;
+				item.clear_waits();
 			}
 		}
 	}
@@ -1440,6 +1835,9 @@ impl WorkQueueState {
 	) -> bool {
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::WaitingOutage;
+			item.sign_in_scope = Some(profile.clone());
+			item.outage_scope = None;
+			item.outage_continuation = None;
 		}
 		if self
 			.sign_in_hold
@@ -1464,15 +1862,33 @@ impl WorkQueueState {
 		reset_at: Option<String>,
 		reason: String,
 	) {
+		let scope = format!("acp:{}:{}", profile.requester, profile.harness);
+		// Always mint a fresh monotonic per-item outage generation so re-opening
+		// the same Item attempt while a sibling remains held can never reuse a
+		// previously released generation (ADR 0227 §6).
+		self.outage_generation = self.outage_generation.saturating_add(1);
+		let item_generation = self.outage_generation;
+		let hold_generation = match self.outage_hold.as_ref() {
+			Some(existing) if existing.dependency_scope == scope => existing.generation,
+			_ => item_generation,
+		};
 		if let Some(item) = self.items.get_mut(item_id) {
 			item.status = QueueItemStatus::WaitingOutage;
 			item.error = Some(reason.clone());
+			item.sign_in_scope = None;
+			item.outage_scope = Some(OutageHoldScope {
+				dependency_scope: scope.clone(),
+				attempt: item.attempts,
+				generation: item_generation,
+			});
+			item.outage_continuation = None;
 		}
 		self.outage_hold = Some(SharedOutageHold {
-			dependency_scope: format!("acp:{}:{}", profile.requester, profile.harness),
+			dependency_scope: scope,
 			reason,
 			reset_at,
 			metered_fallback_forbidden: true,
+			generation: hold_generation,
 		});
 	}
 
@@ -1775,8 +2191,56 @@ impl WorkQueueState {
 		for item in self.items.values_mut() {
 			if item.status == QueueItemStatus::WaitingOutage && item.held_by_hold_ids.is_empty() {
 				item.status = QueueItemStatus::Pending;
+				item.sign_in_scope = None;
+				item.outage_scope = None;
 			}
 		}
+	}
+
+	/// Scoped ADR 0187 / ADR 0227 §6 release targeting one exact `(dependency_scope, item, attempt, generation)`.
+	/// Leaves every other `WaitingOutage` item untouched.
+	pub fn resume_after_outage_scoped(
+		&mut self,
+		dependency_scope: &str,
+		item_id: &str,
+		attempt: u32,
+		generation: u64,
+		continuation: OutageContinuation,
+	) -> Result<(), &'static str> {
+		let item = self.items.get_mut(item_id).ok_or("unknown_item")?;
+		if item.status.is_terminal() {
+			return Err("ended");
+		}
+		if item.status != QueueItemStatus::WaitingOutage || item.attempts != attempt {
+			return Err("stale_holder");
+		}
+		let matches_scope = item.outage_scope.as_ref().is_some_and(|s| {
+			s.dependency_scope == dependency_scope
+				&& s.attempt == attempt
+				&& s.generation == generation
+		});
+		if !matches_scope {
+			return Err("stale_holder");
+		}
+		item.status = QueueItemStatus::Pending;
+		item.outage_scope = None;
+		item.outage_continuation = Some(continuation);
+		let others_held_on_scope = self.items.values().any(|other| {
+			other.status == QueueItemStatus::WaitingOutage
+				&& other
+					.outage_scope
+					.as_ref()
+					.is_some_and(|s| s.dependency_scope == dependency_scope)
+		});
+		if !others_held_on_scope
+			&& self
+				.outage_hold
+				.as_ref()
+				.is_some_and(|h| h.dependency_scope == dependency_scope)
+		{
+			self.outage_hold = None;
+		}
+		Ok(())
 	}
 
 	/// Close the queue: nothing new is enqueued or dispatched, and every
@@ -1924,6 +2388,9 @@ impl WorkQueueState {
 			current_concurrency: self.scaler.effective_limit(),
 			max_concurrency: self.scaler.max_concurrency,
 			circuit_broken: self.breaker_hold().is_some(),
+			intervention_hold: (self.intervention_hold.held
+				|| self.intervention_hold.consecutive_system_interventions > 0)
+				.then(|| self.intervention_hold.clone()),
 			breaker_hold: self.breaker_hold(),
 			pilot: self
 				.pilot_gate
@@ -1933,6 +2400,7 @@ impl WorkQueueState {
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
 			profile_holds: self.profile_holds.clone(),
+			evidence_gates_retired: false,
 			items,
 		}
 	}
@@ -1944,6 +2412,11 @@ impl QueueItemRecord {
 		self.held_by_hold_ids.clear();
 		self.unreconciled.clear();
 		self.keeps_slot = false;
+		self.slot_parked = false;
+		self.resume_authorized = false;
+		self.parked_intervention_id = None;
+		self.parked_intervention_generation = None;
+		self.parked_intervention_kind = None;
 	}
 
 	/// Whether the item waits for a profile hold or for a reconciliation.
@@ -1955,12 +2428,21 @@ impl QueueItemRecord {
 	pub fn to_manifest_entry(&self) -> ManifestEntry {
 		ManifestEntry {
 			deliveries: Vec::new(),
+			follow_ups: Vec::new(),
 			wave_name: self.wave_name.clone(),
 			attempts: self.attempts,
 			wait_reason: if self.judgment_hold && !self.status.is_terminal() {
 				Some("Judgment Hold".into())
 			} else if self.awaiting_correction && !self.status.is_terminal() {
 				Some("Waiting for a corrective Back Pass".into())
+			} else if self.slot_parked && !self.status.is_terminal() {
+				Some(if self.resume_authorized {
+					"Resume authorized; awaiting Work Queue slot re-admission".into()
+				} else {
+					"Paused pending Intervention (slot returned)".into()
+				})
+			} else if self.parked_intervention_id.is_some() && !self.status.is_terminal() {
+				Some("Paused pending Intervention (slot retained)".into())
 			} else {
 				match self.status {
 					QueueItemStatus::WaitingSignIn => {
@@ -2732,6 +3214,447 @@ mod tests {
 		assert_eq!(q.runnable_count(), 0);
 	}
 
+	#[test]
+	fn slot_parking_requires_all_four_invariants_and_gates_readmission() {
+		let all_safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		for unsafe_case in [
+			SlotParkingSafety {
+				attempt_uniquely_identified: false,
+				..all_safe
+			},
+			SlotParkingSafety {
+				writer_fenced: false,
+				..all_safe
+			},
+			SlotParkingSafety {
+				side_effects_settled_or_fenced: false,
+				..all_safe
+			},
+			SlotParkingSafety {
+				cannot_double_count: false,
+				..all_safe
+			},
+		] {
+			let mut q = WorkQueueState::new("q", Some(1));
+			q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+				.unwrap();
+			assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+			let returned = q
+				.park_for_intervention(
+					"a",
+					crate::intervention::Kind::ContextUnreducible,
+					uuid::Uuid::new_v4(),
+					1,
+					"paused".into(),
+					unsafe_case,
+				)
+				.unwrap();
+			assert!(!returned);
+			assert_eq!(q.running_count(), 1);
+			assert!(!q.items["a"].slot_parked);
+			assert!(q.next_dispatch_batch(admit(t(1))).is_empty());
+		}
+
+		// With all four invariants satisfied, slot returns without closing the wave;
+		// sibling b occupies the slot, and a stays ineligible until Resume + Readmitted.
+		let mut q = WorkQueueState::new("q", Some(1));
+		let (wave, _) = q
+			.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				all_safe,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.running_count(), 0);
+		assert!(!q.wave_complete(&wave));
+		assert!(q.is_ineligible_for_activation("a"));
+		assert!(q.next_readmittable_item(admit(t(1))).is_none());
+		assert_eq!(q.next_dispatch_batch(admit(t(1))), ["b"]);
+		assert_eq!(q.running_count(), 1);
+
+		// Resume authorization alone does NOT allocate a slot or bypass b occupying it.
+		q.authorize_parked_resume("a", id, 1).unwrap();
+		assert!(q.items["a"].resume_authorized);
+		assert!(q.is_ineligible_for_activation("a"));
+		assert!(q.next_readmittable_item(admit(t(2))).is_none());
+
+		q.record_success("b", Some("done".into()), None);
+		assert_eq!(q.next_readmittable_item(admit(t(3))).as_deref(), Some("a"));
+		assert!(q.next_dispatch_batch(admit(t(3))).is_empty());
+	}
+
+	#[test]
+	fn intervention_queue_hold_is_separate_from_failure_circuit_breaker() {
+		let mut q = WorkQueueState::new("q", Some(4));
+		let items = (1..=6).map(|i| spec(&format!("i{i}"))).collect();
+		q.enqueue_wave("worker", None, items).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))).len(), 4);
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+
+		// Protected stops (human, safety, budget) never advance the system Intervention hold.
+		for kind in [
+			crate::intervention::Kind::ManualPause,
+			crate::intervention::Kind::SafetyStop,
+			crate::intervention::Kind::BudgetStop,
+		] {
+			q.intervention_hold.on_intervention(kind, "protected");
+		}
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 0);
+		assert!(!q.intervention_hold.held);
+
+		// 3 consecutive system Interventions hold new dispatches WITHOUT cancelling pending items.
+		for idx in 1..=3 {
+			let item_id = format!("i{idx}");
+			assert!(
+				q.park_for_intervention(
+					&item_id,
+					crate::intervention::Kind::ContextUnreducible,
+					uuid::Uuid::new_v4(),
+					1,
+					"context unreducible".into(),
+					safe,
+				)
+				.unwrap()
+			);
+		}
+		assert!(q.intervention_hold.held);
+		assert!(q.circuit_breaker.hold.is_none());
+		assert_eq!(q.runnable_count(), 0);
+		assert_eq!(q.items["i5"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["i6"].status, QueueItemStatus::Pending);
+
+		// Progress resets streak when not held, and explicit clear lifts hold cleanly.
+		q.clear_intervention_hold();
+		assert!(!q.intervention_hold.held);
+		assert_eq!(q.runnable_count(), 2);
+		q.record_success("i4", Some("ok".into()), None);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 0);
+	}
+
+	#[test]
+	fn sign_in_and_scoped_outage_holds_never_cross_reset_items() {
+		let mut q = WorkQueueState::new("acp", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let alice = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		let bob = AcpProfileKey {
+			requester: "bob".into(),
+			harness: "codex".into(),
+		};
+		let h_sign_in = uuid::Uuid::from_u128(501);
+		assert!(q.open_profile_hold(
+			ProfileHoldRecord {
+				hold_id: h_sign_in,
+				profile: ext_profile("alice", crate::external_agent::Harness::ClaudeCode),
+				kind: ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "sign-in needed".into(),
+				resets_at: None,
+				expired: false,
+			},
+			Some("a"),
+		));
+		q.record_acp_allowance_exhausted("b", &alice, None, "alice quota".into());
+		let alice_gen = q.outage_hold.as_ref().unwrap().generation;
+		q.record_acp_allowance_exhausted("c", &bob, None, "bob quota".into());
+		let bob_gen = q.outage_hold.as_ref().unwrap().generation;
+		assert_ne!(alice_gen, bob_gen);
+
+		// Releasing sign-in only resets item a, leaving allowance-exhausted b and c intact.
+		let sign_in_release = q.resolve_profile_hold(
+			h_sign_in,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		);
+		assert!(sign_in_release.applied);
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingOutage);
+
+		// Wrong scope/generation fails without resetting b or c.
+		assert!(
+			q.resume_after_outage_scoped(
+				"acp:alice:claude_code",
+				"b",
+				1,
+				bob_gen,
+				OutageContinuation::Reset,
+			)
+			.is_err()
+		);
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"b",
+			1,
+			alice_gen,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["c"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+	}
+
+	#[test]
+	fn reopening_same_attempt_outage_while_sibling_held_mints_new_generation() {
+		let mut q = WorkQueueState::new("q", Some(2));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let alice = AcpProfileKey {
+			requester: "alice".into(),
+			harness: "claude_code".into(),
+		};
+		q.record_acp_allowance_exhausted("a", &alice, None, "quota".into());
+		let a_gen_1 = q.items["a"].outage_scope.as_ref().unwrap().generation;
+		q.record_acp_allowance_exhausted("b", &alice, None, "quota".into());
+		let b_gen = q.items["b"].outage_scope.as_ref().unwrap().generation;
+		assert_ne!(a_gen_1, b_gen);
+
+		// Release A while B stays held on the same scope.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"a",
+			1,
+			a_gen_1,
+			OutageContinuation::NewTaskInput,
+		)
+		.unwrap();
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+
+		// Re-open A on the same attempt while B retains the scope hold.
+		q.record_acp_allowance_exhausted("a", &alice, None, "quota again".into());
+		let a_gen_2 = q.items["a"].outage_scope.as_ref().unwrap().generation;
+		assert!(a_gen_2 > a_gen_1);
+		assert_ne!(a_gen_2, b_gen);
+
+		// Delayed duplicate release from A's first outage must be rejected.
+		assert_eq!(
+			q.resume_after_outage_scoped(
+				"acp:alice:claude_code",
+				"a",
+				1,
+				a_gen_1,
+				OutageContinuation::NewTaskInput,
+			),
+			Err("stale_holder")
+		);
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingOutage);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+
+		// Releasing A's fresh generation leaves B held and keeps outage_hold active.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"a",
+			1,
+			a_gen_2,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+		assert!(q.outage_hold.is_some());
+
+		// Releasing B finally clears outage_hold.
+		q.resume_after_outage_scoped(
+			"acp:alice:claude_code",
+			"b",
+			1,
+			b_gen,
+			OutageContinuation::Reset,
+		)
+		.unwrap();
+		assert!(q.outage_hold.is_none());
+	}
+
+	#[test]
+	fn reopening_failed_parked_item_clears_parking_metadata() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.circuit_breaker.threshold = 1;
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				safe,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+
+		assert!(q.record_logical_failure("a", "boom".into()));
+		assert!(!q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+		assert!(q.items["a"].parked_intervention_id.is_none());
+
+		q.resume_breaker(BreakerResumer::Conductor).unwrap();
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert!(!q.items["a"].slot_parked);
+		assert_eq!(q.next_runnable(|_| false, t(1)), Some("a"));
+	}
+
+	#[test]
+	fn superseding_intervention_updates_already_parked_item_without_reallocating_slot() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let first_id = uuid::Uuid::new_v4();
+		let second_id = uuid::Uuid::new_v4();
+		let safe = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				first_id,
+				1,
+				"first".into(),
+				safe,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: false,
+			cannot_double_count: false,
+		};
+		// A superseding Intervention (e.g. Safety Stop) on the already-parked item
+		// updates its identity without reallocating the slot or tripping resume.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].slot_parked);
+		assert!(!q.items["a"].resume_authorized);
+		assert_eq!(q.items["a"].parked_intervention_id, Some(second_id));
+		assert_eq!(q.items["a"].parked_intervention_generation, Some(2));
+		assert_eq!(q.running_count(), 0);
+
+		// Old superseded Intervention cannot authorize resume; new one can.
+		assert_eq!(
+			q.authorize_parked_resume("a", first_id, 1),
+			Err("stale_holder")
+		);
+		q.authorize_parked_resume("a", second_id, 2).unwrap();
+		assert!(q.items["a"].resume_authorized);
+		// Duplicate open of the same already-parked Intervention preserves resume_authorized.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::SafetyStop,
+				second_id,
+				2,
+				"safety stop".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert!(q.items["a"].resume_authorized);
+	}
+
+	#[test]
+	fn reevaluating_same_intervention_parks_once_safe_without_double_counting() {
+		let mut q = WorkQueueState::new("q", Some(1));
+		q.enqueue_wave("worker", None, vec![spec("a")]).unwrap();
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["a"]);
+		let id = uuid::Uuid::new_v4();
+		let unsafe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: false,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		let safe_safety = SlotParkingSafety {
+			attempt_uniquely_identified: true,
+			writer_fenced: true,
+			side_effects_settled_or_fenced: true,
+			cannot_double_count: true,
+		};
+		assert!(
+			!q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				unsafe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(!q.items["a"].slot_parked);
+
+		// Reevaluating the same Intervention once safe returns the slot without double-counting.
+		assert!(
+			q.park_for_intervention(
+				"a",
+				crate::intervention::Kind::ContextUnreducible,
+				id,
+				1,
+				"paused".into(),
+				safe_safety,
+			)
+			.unwrap()
+		);
+		assert_eq!(q.intervention_hold.consecutive_system_interventions, 1);
+		assert!(q.items["a"].slot_parked);
+		assert_eq!(q.running_count(), 0);
+	}
+
 	fn ext_profile(
 		subject: &str,
 		harness: crate::external_agent::Harness,
@@ -3370,6 +4293,8 @@ mod tests {
 			t(2),
 		);
 		let places = crate::settlement::ReadPlaces {
+			expected: Default::default(),
+			observed: Default::default(),
 			files: Sha256Digest::parse(&"4".repeat(64)).unwrap(),
 			space_base: Some(crate::settlement::SpaceBaseRead {
 				version: Sha256Digest::parse(&"5".repeat(64)).unwrap(),
@@ -3407,7 +4332,7 @@ mod tests {
 			Some("item-0002")
 		);
 
-		let mut delivery = delivery::Delivery::new("collector".into(), None);
+		let mut delivery = delivery::Delivery::legacy("collector".into(), None);
 		assert!(
 			delivery
 				.bind_consumer_receipt("bulk-ocr", "item-0001", (*receipt).clone())

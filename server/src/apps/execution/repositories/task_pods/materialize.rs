@@ -164,20 +164,22 @@ impl From<crate::apps::execution::repositories::blob_fencing::staging::StagingEr
 /// One worker loop. It never multiplexes futures: an idle worker waits on
 /// its wake-up with a timeout and checks `stopping` between attempts.
 pub(crate) async fn worker(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	worker_with(store, stopping, Timing::PRODUCTION).await
+	worker_with(outside, store, stopping, Timing::PRODUCTION).await
 }
 
 pub(super) async fn worker_with(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	stopping: watch::Receiver<bool>,
 	timing: Timing,
 ) -> aidash_application::Result<()> {
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		let worked = match once(store, timing, &stopping).await {
+		let worked = match once(outside, store, timing, &stopping).await {
 			Ok(worked) => {
 				repeats.recover("materialize");
 				worked
@@ -193,6 +195,7 @@ pub(super) async fn worker_with(
 				false
 			}
 		};
+		outside.require_disposed("the next pass")?;
 		if !worked {
 			let _ = tokio::time::timeout(timing.idle, WAKE.notified()).await;
 		}
@@ -202,20 +205,22 @@ pub(super) async fn worker_with(
 
 /// The heartbeat loop: extends this process's live claims.
 pub(crate) async fn heartbeat(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	heartbeat_with(store, stopping, Timing::PRODUCTION).await
+	heartbeat_with(outside, store, stopping, Timing::PRODUCTION).await
 }
 
 pub(super) async fn heartbeat_with(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: watch::Receiver<bool>,
 	timing: Timing,
 ) -> aidash_application::Result<()> {
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		match claim::renew(store, timing).await {
+		match claim::renew(outside, store, timing).await {
 			Ok(()) => repeats.recover("materialize_heartbeat"),
 			Err(error) => repeats.warn(
 				"materialize_heartbeat",
@@ -224,6 +229,7 @@ pub(super) async fn heartbeat_with(
 				"Checkpoint Tree claim renewal failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(timing.heartbeat, stopping.changed()).await;
 	}
 	Ok(())
@@ -232,12 +238,13 @@ pub(super) async fn heartbeat_with(
 /// The maintenance loop: requeues orphaned and quota-paused trees and
 /// collects abandoned versions under construction.
 pub(crate) async fn maintenance(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		match maintain(store, Timing::PRODUCTION).await {
+		match maintain(outside, store, Timing::PRODUCTION).await {
 			Ok(()) => repeats.recover("materialize_maintenance"),
 			Err(error) if crate::database::sweep::busy(&error) => {}
 			Err(error) => repeats.warn(
@@ -247,6 +254,7 @@ pub(crate) async fn maintenance(
 				"Checkpoint Tree maintenance failed",
 			),
 		}
+		outside.require_disposed("the next pass")?;
 		let _ = tokio::time::timeout(Timing::PRODUCTION.maintenance, stopping.changed()).await;
 	}
 	Ok(())
@@ -254,6 +262,7 @@ pub(crate) async fn maintenance(
 
 /// Run at most one command. `false` when none was due.
 pub(super) async fn once(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	timing: Timing,
 	stopping: &watch::Receiver<bool>,
@@ -261,7 +270,7 @@ pub(super) async fn once(
 	let capacity = snapshot::spool_capacity();
 	let mut missed = None;
 	let (claimed, permit) = loop {
-		let Some((command, size)) = claim::peek(store).await? else {
+		let Some((command, size)) = claim::peek(outside, store).await? else {
 			return Ok(false);
 		};
 		if missed == Some(command) {
@@ -281,7 +290,7 @@ pub(super) async fn once(
 		} else {
 			None
 		};
-		match claim::claim(store, command, timing).await? {
+		match claim::claim(outside, store, command, timing).await? {
 			Some(claimed) => break (claimed, permit),
 			// Another worker took it: look at what is due now.
 			None => missed = Some(command),
@@ -289,6 +298,7 @@ pub(super) async fn once(
 	};
 	let heartbeat = claim::Heartbeat::start(&claimed);
 	let outcome = construct::run(
+		outside,
 		store,
 		&claimed,
 		permit,
@@ -297,7 +307,7 @@ pub(super) async fn once(
 		stopping,
 	)
 	.await;
-	let concluded = conclude(store, &claimed, outcome, timing).await;
+	let concluded = conclude(outside, store, &claimed, outcome, timing).await;
 	drop(heartbeat);
 	concluded?;
 	Ok(true)
@@ -307,24 +317,27 @@ pub(super) async fn once(
 /// go on once this attempt committed the tree's end. An attempt that lost its
 /// claim changes nothing: its successor's tree may still be pending.
 async fn conclude(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	claimed: &Claimed,
 	outcome: std::result::Result<construct::Built, Failure>,
 	timing: Timing,
 ) -> Result<()> {
 	let outcome = match outcome {
-		Ok(built) => construct::finalize(store, claimed, built).await,
+		Ok(built) => construct::finalize(outside, store, claimed, built).await,
 		Err(failure) => Err(failure),
 	};
 	let terminal = match outcome {
 		Ok(()) => true,
-		Err(failure) => settle(store, claimed, failure, timing).await?,
+		Err(failure) => settle(outside, store, claimed, failure, timing).await?,
 	};
 	if terminal {
 		// A Fold uploads for as long as the storage takes; it must not hold
 		// this worker from the next tree.
 		fold::wake();
-		if let Err(error) = waits::retry_checkpoint_waiters(store, claimed.checkpoint).await {
+		if let Err(error) =
+			waits::retry_checkpoint_waiters(outside, store, claimed.checkpoint).await
+		{
 			// The outcome is committed; the waiters retry after their backoff.
 			tracing::debug!(%error, checkpoint = %claimed.checkpoint, "Checkpoint Tree waiters keep their backoff");
 		}
@@ -335,18 +348,22 @@ async fn conclude(
 /// Record a materialization that did not publish, in one transaction
 /// fenced by the claim. `true` when the tree will never be built.
 async fn settle(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	claimed: &Claimed,
 	failure: Failure,
 	timing: Timing,
 ) -> Result<bool> {
-	let mut tx = store.control_pool.begin(&claim::scope()).await?;
-	let Some(rows) = lifecycle::load(&mut *tx, claimed.layer).await? else {
+	let mut tx = store
+		.control_pool
+		.begin_with(outside, &claim::scope())
+		.await?;
+	let Some(rows) = lifecycle::load(&mut **tx, claimed.layer).await? else {
 		// The Layer is gone with its checkpoints and commands.
 		tx.commit().await?;
 		return Ok(false);
 	};
-	if !claim::hold(&mut *tx, claimed).await? {
+	if !claim::hold(&mut **tx, claimed).await? {
 		// Another worker owns the command now; its outcome counts.
 		tx.commit().await?;
 		return Ok(false);
@@ -357,7 +374,7 @@ async fn settle(
 		Failure::Stale => None,
 		Failure::Busy(detail) => {
 			tracing::debug!(checkpoint = %claimed.checkpoint, %detail, "Checkpoint Tree materialization deferred");
-			claim::release(&mut *tx, claimed, timing.busy_retry).await?;
+			claim::release(&mut **tx, claimed, timing.busy_retry).await?;
 			tx.commit().await?;
 			return Ok(false);
 		}
@@ -373,7 +390,7 @@ async fn settle(
 	};
 	let mut settled = false;
 	if let Some(event) = event {
-		let applied = lifecycle::apply_rows(&mut *tx, rows, &event, now).await?;
+		let applied = lifecycle::apply_rows(&mut **tx, rows, &event, now).await?;
 		// A counted failure with budget left repeats the command: the seam
 		// rescheduled this row after its backoff and ended our claim.
 		settled = applied.step.ignored.is_none();
@@ -387,7 +404,7 @@ async fn settle(
 			return Ok(false);
 		}
 	}
-	claim::finish(&mut *tx, claimed).await?;
+	claim::finish(&mut **tx, claimed).await?;
 	tx.commit().await?;
 	if settled {
 		super::wait_release::notify();
@@ -400,9 +417,16 @@ use claim::Claimed;
 /// Requeue a pending tree whose command is gone, ask again for a tree paused
 /// on a full Tenant once `quota_retry` passed, and collect versions whose
 /// construction was abandoned.
-pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
+pub(super) async fn maintain(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	timing: Timing,
+) -> Result<()> {
 	let _pass = crate::database::sweep::Pass::start("checkpoint_trees");
-	let mut tx = store.control_pool.begin(&claim::scope()).await?;
+	let mut tx = store
+		.control_pool
+		.begin_with(outside, &claim::scope())
+		.await?;
 	let orphaned = query(
 		&Query::select()
 			.columns(["id", "layer_id"])
@@ -424,7 +448,7 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 			.limit(64)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.fetch_all(&mut **tx)
 	.await?;
 	let paused_before = Utc::now()
 		- chrono::Duration::from_std(timing.quota_retry)
@@ -441,7 +465,7 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 			.limit(64)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.fetch_all(&mut **tx)
 	.await?;
 	let abandoned = query_scalar::<Uuid>(
 		&Query::select()
@@ -466,7 +490,7 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 			.limit(64)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_all(&mut *tx)
+	.scalar_all(&mut **tx)
 	.await?;
 	tx.commit().await?;
 
@@ -484,7 +508,10 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 			Event::MaterializationRequested { checkpoint }
 		};
 		let result = async {
-			let mut tx = store.control_pool.begin(&claim::scope()).await?;
+			let mut tx = store
+				.control_pool
+				.begin_with(outside, &claim::scope())
+				.await?;
 			lifecycle::apply(&mut tx, layer, &event, Utc::now()).await?;
 			tx.commit().await?;
 			Ok::<_, Error>(())
@@ -498,7 +525,7 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 		}
 	}
 	for space in abandoned {
-		if let Err(error) = collect_abandoned(store, space).await
+		if let Err(error) = collect_abandoned(outside, store, space).await
 			&& !crate::database::sweep::busy(&error)
 			&& !matches!(error, Error::TransactionPending)
 			&& outcome.is_ok()
@@ -511,8 +538,15 @@ pub(super) async fn maintain(store: &Store, timing: Timing) -> Result<()> {
 
 /// Collect the Space's unreferenced versions, including those whose
 /// construction no pending tree owns any more.
-async fn collect_abandoned(store: &Store, space: Uuid) -> Result<()> {
-	let mut tx = store.control_pool.begin(&claim::scope()).await?;
+async fn collect_abandoned(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	space: Uuid,
+) -> Result<()> {
+	let mut tx = store
+		.control_pool
+		.begin_with(outside, &claim::scope())
+		.await?;
 	let tenant = query_scalar::<String>(
 		&Query::select()
 			.column("tenant")
@@ -520,15 +554,15 @@ async fn collect_abandoned(store: &Store, space: Uuid) -> Result<()> {
 			.and_where(Expr::col("id").eq(Expr::value(space)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.scalar_optional(&mut **tx)
 	.await?;
 	let Some(tenant) = tenant else {
 		tx.commit().await?;
 		return Ok(());
 	};
-	locks::space(&mut *tx, &tenant, space).await?;
-	locks::versions(&mut *tx, space).await?;
-	bases::collect_versions(&mut *tx, space).await?;
+	locks::space(&mut **tx, &tenant, space).await?;
+	locks::versions(&mut **tx, space).await?;
+	bases::collect_versions(&mut **tx, space).await?;
 	tx.commit().await?;
 	Ok(())
 }

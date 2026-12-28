@@ -20,9 +20,9 @@ pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor
 pub use notice::{AgentNotice, Notify, named};
 pub use notices::{
 	BlockCause, BreakerResume, CapabilityNotice, CompletionNotice, ConductorNotice, ConductorReply,
-	DeliveryUpdate, ExchangedFile, GoalNotice, HostNotice, NoticeText, PilotCause, PodNotice,
-	QueueNotice, ReconciledCall, ReplyTool, RequestAuthor, RetryBase, Said, SavedTree, TeamNotice,
-	UpdateStatus, Writer, render_quoted, render_texts,
+	DeferredExchange, DeliveryUpdate, ExchangedFile, GoalNotice, HostNotice, NoticeText,
+	PilotCause, PodNotice, QueueNotice, ReconciledCall, ReplyTool, RequestAuthor, RetryBase, Said,
+	SavedTree, TeamNotice, UpdateStatus, Writer, render_quoted, render_texts,
 };
 pub use recorded::{
 	Recorded, add_notice, has_offloaded_quote, is_error, payload, payload_mut, replace_content,

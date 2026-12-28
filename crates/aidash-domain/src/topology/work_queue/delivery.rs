@@ -24,8 +24,22 @@ pub enum Destination {
 	},
 }
 
+/// Immutable Exit identity captured when the Card Writer creates a delivery.
+/// The Attempt is the original item attempt, including on an amendment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryProducer {
+	pub participant: String,
+	pub task_id: Uuid,
+	pub run_id: Uuid,
+	pub attempt_id: crate::settlement::AttemptId,
+	pub agent_binding: crate::registry::EntityRef,
+	pub deliverable_id: crate::settlement::DeliverableId,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Delivery {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub producer: Option<DeliveryProducer>,
 	pub recipient: String,
 	pub destination: Destination,
 	/// None denotes an old result with incomplete lineage.
@@ -150,8 +164,23 @@ pub struct DeliveryView {
 }
 
 impl Delivery {
-	pub fn new(recipient: String, requests: Option<BTreeSet<String>>) -> Self {
+	pub fn new(
+		recipient: String,
+		requests: Option<BTreeSet<String>>,
+		producer: DeliveryProducer,
+	) -> Self {
 		Self {
+			producer: Some(producer),
+			..Self::legacy(recipient, requests)
+		}
+	}
+
+	/// Historical or legacy fallback delivery whose exact delivering Exit Agent
+	/// identity was not recorded at creation time. Newly labeled deliveries
+	/// must pass an immutable [`DeliveryProducer`] via [`Self::new`].
+	pub fn legacy(recipient: String, requests: Option<BTreeSet<String>>) -> Self {
+		Self {
+			producer: None,
 			recipient,
 			requests,
 			destination: Destination::Waiting,
@@ -257,6 +286,7 @@ impl Delivery {
 		}
 	}
 
+	/// Number of recipient decisions. It never identifies file content.
 	pub fn version(&self) -> u64 {
 		self.decisions.len() as u64
 	}

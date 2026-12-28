@@ -17,6 +17,7 @@ use crate::apps::{
 	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::fixture::AccessFixture as _;
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
@@ -161,6 +162,20 @@ async fn update_run_state(
 			update
 				.value(Alias::new("phase"), phase)
 				.value(Alias::new("control"), control_str)
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN 'system' ELSE control_source END",
+						[Expr::value(control_str)],
+					),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+						[Expr::value(control_str)],
+					),
+				)
 				.value(Alias::new("pending"), pending)
 				.and_where(Expr::col("id").eq(Expr::value(run_id)));
 		},
@@ -317,6 +332,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				title: "OCR Subnode",
 				scratch_space_id,
 				created_by: "alice",
+				completion_review: None,
 			},
 		)
 		.await
@@ -499,9 +515,9 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				completion_criteria: "All pages".into(),
 				required_byproducts: vec![],
 				approvals: vec![],
-				duty_observation: None,
 				topology: None,
 				dependencies: vec![],
+				fold_verification: None,
 			},
 			execution: Execution::Stopped,
 			stop_reason: Some("Conductor stopped Task".into()),
@@ -1227,6 +1243,62 @@ async fn card_as(env: &FixtureEnv, viewer: &SubjectIdentity, thread: Uuid) -> Ka
 	.expect("the Card itself stays readable")
 }
 
+/// A viewer may keep the Card and all its Runs while losing the only
+/// Budget that covers it. Neither tier may retain the previous projection.
+#[rstest]
+#[tokio::test]
+async fn card_spend_follows_the_viewers_budget_permission(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "card-budget").await;
+	let mut tx = env.begin().await;
+	let (card, _) = env.seed_conducted_card(&mut tx, "Budget").await;
+	crate::apps::identity::repositories::budgets::insert(
+		&mut *tx,
+		&env.tenant,
+		&aidash_domain::budgets::Definition {
+			scope: aidash_domain::budgets::Scope::Tenant,
+			period: Default::default(),
+			soft_limit_nanocredits: None,
+			hard_limit_nanocredits: Some(100_000),
+			on_hard_limit: Default::default(),
+			recipients: Vec::new(),
+		},
+		"alice",
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	for allowed in [true, false] {
+		if !allowed {
+			let bundle = serde_json::from_value(json!({
+                "tenant":env.tenant, "subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},
+                "policies":[
+                    {"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+                    {"id":"hide-budget","effect":"deny","subjects":{"ids":["bob"]},"actions":["budget.manage"],"resources":{"kinds":["tenant"]}}
+                ]
+            })).unwrap();
+			env.authorization
+				.replace(&env.tenant, 1, bundle, "fixture")
+				.await
+				.unwrap();
+		}
+		let tile = card_as(&env, &env.bob, card).await;
+		let mut access = Access::begin(&env.store, &env.bob).await.unwrap();
+		let result = crate::apps::workspaces::repositories::outcome::detail(
+			&mut access,
+			card,
+			Some(tile.number),
+		)
+		.await;
+		let detail = access.finish(result).await.unwrap().unwrap();
+		assert_eq!(tile.flow_spend_nanocredits, allowed.then_some(0));
+		assert_eq!(tile.budget_limit_nanocredits, allowed.then_some(100_000));
+		assert_eq!(detail.flow_spend_nanocredits, allowed.then_some(0));
+		assert_eq!(detail.budget_limit_nanocredits, allowed.then_some(100_000));
+		assert_eq!(detail.budget_scope.as_deref(), allowed.then_some("tenant"));
+	}
+}
+
 /// The policy may hide the Thread of a team and still let its Tasks through. The
 /// Card then shows neither those Tasks nor what waits in them, in both views.
 #[rstest]
@@ -1252,6 +1324,10 @@ async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database
 	let open = card_as(&env, &env.bob, queue.card).await;
 	assert_eq!(open.column, BoardColumn::YourTurn);
 	assert_eq!(open.open_questions, 1);
+	assert_eq!(
+		open.your_turn_reason,
+		Some(aidash_domain::threads::kanban::YourTurnReason::HumanRequest)
+	);
 
 	env.hide_from(1, "bob", "thread", queue.team).await;
 	let hidden = card_as(&env, &env.bob, queue.card).await;
@@ -1261,6 +1337,7 @@ async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database
 		hidden.column
 	);
 	assert_eq!(hidden.open_questions, 0);
+	assert_eq!(hidden.your_turn_reason, None);
 	assert!(
 		hidden.tasks_by_status.values().sum::<u64>() < open.tasks_by_status.values().sum::<u64>(),
 		"no Task of the hidden Thread is counted"
@@ -1404,6 +1481,7 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 				title: "Team",
 				scratch_space_id,
 				created_by: "alice",
+				completion_review: None,
 			},
 		)
 		.await

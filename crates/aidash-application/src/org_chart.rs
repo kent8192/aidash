@@ -72,6 +72,8 @@ pub struct DutyRow {
 	pub requester: String,
 	pub agent: Option<EntityRef>,
 	pub playbook: Option<EntityRef>,
+	/// Its work goes to the Conductor (#1659).
+	pub conductor: bool,
 	pub state: String,
 	/// The Task whose Run set it up, if an Agent did.
 	pub created_by_task: Option<Uuid>,
@@ -118,6 +120,8 @@ pub struct ChartDuty {
 	pub requester: String,
 	pub agent: Option<EntityRef>,
 	pub playbook: Option<EntityRef>,
+	/// Its work goes to the Conductor, which chooses the team (#1659).
+	pub conductor: bool,
 	/// `active`, `paused` or `stopped`.
 	pub state: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -255,6 +259,7 @@ pub fn shape(viewer: &Viewer, rows: Rows, since: chrono::DateTime<chrono::Utc>) 
 				requester: duty.requester.clone(),
 				agent: duty.agent.clone(),
 				playbook: duty.playbook.clone(),
+				conductor: duty.conductor,
 				state: duty.state.clone(),
 				created_by_task: duty.created_by_task,
 				flow: root(duty.created_by_task),

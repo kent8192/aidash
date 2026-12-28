@@ -705,14 +705,19 @@ pub(crate) fn node_lost(pod: &Value) -> bool {
 		})
 }
 
+/// A missing runtime ID does not erase evidence that a container started.
+pub(crate) fn has_start_evidence(pod: &Value) -> bool {
+	["initContainerStatuses", "containerStatuses"]
+		.into_iter()
+		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
+		.any(|c| !never_started(c))
+}
+
 /// Whether no container of a Pod that is being deleted ever started, or can still
 /// start: the scheduler skips the Pod, or its kubelet has ended it.
 fn never_ran(pod: &Value) -> bool {
-	let started = ["initContainerStatuses", "containerStatuses"]
-		.into_iter()
-		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
-		.any(|c| !never_started(c));
-	!started && (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty) || over(pod))
+	!has_start_evidence(pod)
+		&& (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty) || over(pod))
 }
 
 fn quarantine(v: &mut Value, reason: &str) {
@@ -1206,7 +1211,7 @@ impl Controller {
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup && !(lost && v["writer_stopped"] == true) {
+		if !(cleanup || lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}
 		if !draining {

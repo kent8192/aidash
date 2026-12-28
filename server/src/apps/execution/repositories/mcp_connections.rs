@@ -27,7 +27,17 @@ struct Source {
 #[async_trait]
 impl BearerSource for Source {
 	async fn bearer(&self) -> Result<SecretString> {
-		let bearer = self.service.bearer(&self.owner, &self.resource).await?;
+		// The transport asks from inside its call, so the lookup has its own root.
+		let (service, owner, resource) = (
+			self.service.clone(),
+			self.owner.clone(),
+			self.resource.clone(),
+		);
+		let bearer = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move { service.bearer(outside, &owner, &resource).await })
+		})
+		.await
+		.map_err(|_| Error::Unavailable("connection lookup draining".into()))??;
 		if bearer.connection != self.id {
 			// Disconnect + reconnect must not silently change the invocation's recorded owner grant.
 			return Err(Error::Invalid(
@@ -52,9 +62,23 @@ struct BrokerSource {
 #[async_trait]
 impl SecretRouteSource for BrokerSource {
 	async fn route(&self) -> Result<SecretRoute> {
-		self.service
-			.brokered_route_for(&self.owner, &self.resource, self.id, self.call.clone())
-			.await
+		// Like `bearer`, a transport asks for this from inside its call.
+		let (service, owner, resource, id, call) = (
+			self.service.clone(),
+			self.owner.clone(),
+			self.resource.clone(),
+			self.id,
+			self.call.clone(),
+		);
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				service
+					.brokered_route_for(outside, &owner, &resource, id, call)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Unavailable("connection lookup draining".into()))?
 	}
 	async fn invalidate(&self) {
 		let _ = self.service.invalidate(&self.owner, &self.resource).await;
@@ -62,6 +86,7 @@ impl SecretRouteSource for BrokerSource {
 }
 
 pub(crate) async fn connection(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	run: &Run,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -70,9 +95,10 @@ pub(crate) async fn connection(
 	key: &str,
 ) -> Result<CallSecret> {
 	let required = || Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into());
-	let owner = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
-		.await?
-		.ok_or_else(required)?;
+	let owner =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(outside, store, run)
+			.await?
+			.ok_or_else(required)?;
 	if scope
 		.tenant_name()
 		.is_none_or(|tenant| tenant.as_str() != owner.tenant)
@@ -81,7 +107,7 @@ pub(crate) async fn connection(
 			aidash_domain::ForbiddenReason::WrongScope,
 		));
 	}
-	let auth = for_owner(store, &owner, resource, call).await?;
+	let auth = for_owner(outside, store, &owner, resource, call).await?;
 	let (CallSecret::Connection { record, .. } | CallSecret::BrokeredConnection { record, .. }) =
 		&auth
 	else {
@@ -95,6 +121,7 @@ pub(crate) async fn connection(
 
 /// Home-side dispatch already verified the authoritative grant's chain-root person.
 pub(crate) async fn for_owner(
+	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	owner: &Owner,
 	resource: &str,
@@ -106,7 +133,7 @@ pub(crate) async fn for_owner(
 	let id = if service.calls.is_some() {
 		service.brokered_connection(owner, &resource).await?
 	} else {
-		service.bearer(owner, &resource).await?.connection
+		service.bearer(outside, owner, &resource).await?.connection
 	};
 	let record = ConnectionRecord {
 		id,
@@ -302,6 +329,7 @@ impl Sessions {
 	#[allow(clippy::too_many_arguments)] // Mirrors the pinned server and complete logical wire round.
 	async fn proxy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -345,6 +373,7 @@ impl Sessions {
 		let value: Value = self
 			.home
 			.command(
+				outside,
 				if list {
 					connections::LIST
 				} else {
@@ -377,6 +406,7 @@ impl Sessions {
 	/// header that secret replaces removed from `config`. No secret named means no credential.
 	async fn auth(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -407,7 +437,17 @@ impl Sessions {
 			aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
 		{
 			let call = call(aidash_capability::tenant_secret::Attach::Bearer)?;
-			match connection(&self.store, &self.run, &self.scope, &resource, call, key).await {
+			match connection(
+				outside,
+				&self.store,
+				&self.run,
+				&self.scope,
+				&resource,
+				call,
+				key,
+			)
+			.await
+			{
 				Ok(auth) => return Ok((Some(auth), config.clone())),
 				Err(Error::Invalid(code))
 					if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED => {}
@@ -419,6 +459,7 @@ impl Sessions {
 		};
 		let call = call(attach(&secret))?;
 		let auth = crate::apps::execution::repositories::tools::run_secret(
+			outside,
 			&self.store,
 			&self.run,
 			&self.scope,
@@ -474,6 +515,7 @@ impl PluginSessions for Sessions {
 	) -> Result<Vec<ListedTool>> {
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -497,7 +539,7 @@ impl PluginSessions for Sessions {
 			}
 			return Ok(serde_json::from_value(value)?);
 		}
-		let (auth, config) = self.auth(run, server, config, "").await?;
+		let (auth, config) = self.auth(outside, run, server, config, "").await?;
 		let sessions = self.local_sessions()?;
 		self.endpoint_call(
 			server,
@@ -523,6 +565,7 @@ impl PluginSessions for Sessions {
 	) -> Result<Value> {
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -536,7 +579,7 @@ impl PluginSessions for Sessions {
 		{
 			return Ok(value);
 		}
-		let (auth, config) = match self.auth(run, server, config, key).await {
+		let (auth, config) = match self.auth(outside, run, server, config, key).await {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error),
 		};
@@ -589,6 +632,7 @@ impl PluginSessions for Sessions {
 		}
 		if let Some(value) = self
 			.proxy(
+				outside,
 				run,
 				server,
 				config,
@@ -602,7 +646,7 @@ impl PluginSessions for Sessions {
 		{
 			return Ok(ToolRound::Complete(value));
 		}
-		let (auth, config) = match self.auth(run, server, config, key).await {
+		let (auth, config) = match self.auth(outside, run, server, config, key).await {
 			Ok(auth) => auth,
 			Err(error) => return secret_refusal(error).map(ToolRound::Complete),
 		};

@@ -261,15 +261,17 @@ async fn lookup(
 	else {
 		return Ok(refused());
 	};
-	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let run = f.store.run(scope, source.run).await?;
+	let creator = f.store.run(outside, scope, c.creator_run_id).await?;
+	let run = f.store.run(outside, scope, source.run).await?;
 	if run.task_id != source.task {
 		return Ok(refused());
 	}
 	let metadata = creator.metadata();
-	let observation = Access::scoped_with_setup(
+	let observation = crate::authorization::execution::with_run_access(
 		outside,
-		async || crate::authorization::execution::access_for_run(&f.store, &metadata, true).await,
+		&f.store,
+		&metadata,
+		true,
 		async |access| {
 			let current = super::super::super::saved(access, c.root)
 				.await?
@@ -398,13 +400,13 @@ pub(super) async fn resume(
 		if !progress.state.exhausted() {
 			return Ok(Some(progress));
 		}
-		let creator = f.store.run(scope, c.creator_run_id).await?;
+		let creator = f.store.run(outside, scope, c.creator_run_id).await?;
 		let metadata = creator.metadata();
-		let held = Access::scoped_with_setup(
+		let held = crate::authorization::execution::with_run_access(
 			outside,
-			async || {
-				crate::authorization::execution::access_for_run(&f.store, &metadata, true).await
-			},
+			&f.store,
+			&metadata,
+			true,
 			async |access| {
 				let Some(mut saved) = lock_and_load_state(access, c.root, false).await? else {
 					return Ok(true);
@@ -467,6 +469,7 @@ pub(super) async fn resume(
 								item: c.item_id.clone(),
 								task: c.item_task_id,
 								held: true,
+								cause: Some(HoldCause::InvestigationAllowanceExhausted),
 							},
 							format!("judgment:{}:held", progress.state.id),
 						)

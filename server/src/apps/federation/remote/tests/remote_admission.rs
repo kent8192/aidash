@@ -1,8 +1,9 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{federation::Federation, store::Store};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -75,7 +76,8 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = b.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&b.registry, &tenant, "research", "1.0.0").await;
 		agent.config["projection_version"] = json!("ordered");
 		let changed = sqlx::query(
 			&Query::update()
@@ -112,7 +114,15 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		.await
 		.unwrap();
 		assert_eq!(admission, None);
-		assert!(b.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+		assert!(
+			aidash_server::database::test_root(async |outside| b
+				.store
+				.runs(outside, &TEST_FIXTURE)
+				.await)
+			.await
+			.unwrap()
+			.is_empty()
+		);
 		drop(aa);
 		drop(ba);
 		cleanup(a, &au, &aschema).await;
@@ -128,7 +138,11 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		first, second,
 		"duplicate delivery must return the same local binding"
 	);
-	let source_task = a.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let source_task = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let receipt = first.1;
 	assert_eq!(receipt["task_id"], task.to_string());
 	let verification = format!("{admit}/{}/verify", receipt["id"].as_str().unwrap());
@@ -169,10 +183,13 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	);
 	// Rebuilding the application seeds the Tenant Configurator subject (#1155),
 	// so the receiver's policy writes start from its live revision.
-	let b_snapshot = aidash_server::authorization::Authorization {
-		pool: b.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let b_snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: b.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let b_revision = b_snapshot.revision;
@@ -241,10 +258,13 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	);
 	// Remote reads can also seed the Configurator on the source. Keep its
 	// subject and start the source policy changes from that live revision.
-	let a_snapshot = aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.snapshot("acme")
+	let a_snapshot = aidash_server::database::test_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.snapshot(outside, "acme")
+		.await
+	})
 	.await
 	.unwrap();
 	let a_revision = a_snapshot.revision;
@@ -499,7 +519,11 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	let (status, activation) =
 		common::post(&aa, &token, &format!("{path}/{grant}/activate"), json!({})).await;
 	assert_eq!(status, 200, "{activation}");
-	let parent = a.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let parent = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	let (status, child) = common::post(
 		&aa,
 		&token,

@@ -50,7 +50,12 @@ use uuid::Uuid;
 pub enum UnverifiableReason {
 	PermissionPending,
 	SilentNode,
-	PublicationPending,
+	Undelivered,
+	#[serde(alias = "publication_pending")]
+	PublicationInProgress,
+	ConsumerAbsent,
+	PendingDecision,
+	DestinationChanged,
 	TemporaryStorageUnavailable,
 	/// The worker reading the sample was lost before it reported.
 	VerifierLost,
@@ -236,6 +241,11 @@ pub enum ProofSource {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadPlaces {
+	/// The delivered file manifest and digests read back at those destinations.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub expected: BTreeMap<String, Sha256Digest>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub observed: BTreeMap<String, Sha256Digest>,
 	/// The digest of the places, one for each file in the order of the result.
 	pub files: Sha256Digest,
 	/// The Space Base that held those of them that lie in one. It changes in place,
@@ -344,6 +354,7 @@ pub enum PilotGateInput {
 /// Journaled facts. Replaying them never evaluates a rule again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum PilotGateEvent {
 	WaveAccepted {
 		wave: String,
@@ -397,7 +408,11 @@ pub enum PilotGateEvent {
 		reason: NonEmptyReason,
 	},
 	WaiverEnded,
+	/// Legacy retries lacked an operator identity. Count them conservatively.
 	RetryGranted,
+	RetryDecided {
+		operator: GateOperator,
+	},
 	QueueClosed,
 }
 
@@ -526,15 +541,20 @@ impl ActiveGate {
 		self.sample = None;
 	}
 
-	/// An operator's decision starts over with a fresh budget and deadline.
-	fn begin_round(&mut self) {
+	/// A route change invalidates the proof while preserving the open round.
+	fn invalidate_route(&mut self) {
 		self.release_sample();
 		self.standing = None;
+		self.epoch += 1;
+	}
+
+	/// Only an explicit operator decision replenishes the budget and deadline.
+	fn begin_round(&mut self) {
+		self.invalidate_route();
 		self.intervention = None;
 		self.repair_attempts_used = 0;
 		self.last_failure = None;
 		self.window = None;
-		self.epoch += 1;
 	}
 
 	fn deadline_passed(&self, now: DateTime<Utc>) -> bool {
@@ -589,6 +609,8 @@ impl ActiveGate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PilotGate {
+	#[serde(default)]
+	conductor_retries: u32,
 	queue: QueueId,
 	/// Accepted waves. The cumulative count is their sum, so neither a repeated
 	/// wave nor a retry can change it.
@@ -597,10 +619,16 @@ pub struct PilotGate {
 	active: Option<ActiveGate>,
 }
 
+pub const CONDUCTOR_RETRIES: u32 = 2;
+
 impl PilotGate {
+	pub fn conductor_retries(&self) -> u32 {
+		self.conductor_retries
+	}
 	pub fn new(queue: QueueId) -> Self {
 		Self {
 			queue,
+			conductor_retries: 0,
 			waves: BTreeMap::new(),
 			closed: false,
 			active: None,
@@ -854,6 +882,19 @@ impl PilotGate {
 				_ => Err(GateRefusal::Closed),
 			};
 		}
+		// A late reply cannot win the race against the absolute deadline.
+		if self.awaits_proof()
+			&& self.active.as_ref().is_some_and(|a| a.deadline_passed(now))
+			&& matches!(
+				input,
+				PilotGateInput::StartCheck
+					| PilotGateInput::ConcludeCheck { .. }
+					| PilotGateInput::QueueChanged
+			) {
+			return Ok(vec![PilotGateEvent::InterventionRaised {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			}]);
+		}
 		let mut step = Step {
 			gate: self.clone(),
 			events: Vec::new(),
@@ -1010,7 +1051,10 @@ impl PilotGate {
 				exit,
 			} => {
 				let active = active.ok_or(GateRefusal::NotActivated)?;
-				if !operator.may(exit) {
+				if !operator.may(exit)
+					|| (operator.kind == GateOperatorKind::Conductor
+						&& self.conductor_retries >= CONDUCTOR_RETRIES)
+				{
 					return Err(GateRefusal::Unauthorized);
 				}
 				if active.epoch != *epoch {
@@ -1020,7 +1064,9 @@ impl PilotGate {
 					PilotExit::Retry | PilotExit::Waive { .. } if active.intervention.is_none() => {
 						return Err(GateRefusal::NoIntervention);
 					}
-					PilotExit::Retry => PilotGateEvent::RetryGranted,
+					PilotExit::Retry => PilotGateEvent::RetryDecided {
+						operator: operator.clone(),
+					},
 					PilotExit::Waive { reason } => PilotGateEvent::WaiverGranted {
 						waived_by: operator.subject.clone(),
 						reason: reason.clone(),
@@ -1121,8 +1167,8 @@ impl PilotGate {
 			CheckFinding::Read {
 				observed,
 				authority,
-				source: _,
-				places: _,
+				source,
+				places,
 			} => {
 				let delivery = check.delivery.as_ref().ok_or(GateRefusal::Invalid)?;
 				let receipt = ConsumerReceipt::new(
@@ -1134,7 +1180,20 @@ impl PilotGate {
 					now,
 				)
 				.map_err(|_| GateRefusal::Unauthorized)?;
-				if *observed == delivery.digest {
+				let verified_files = matches!(source, ProofSource::Run { .. })
+					&& places.as_ref().is_some_and(|p| {
+						!p.expected.is_empty()
+							&& p.expected.keys().all(|path| !path.trim().is_empty())
+							&& p.expected == p.observed
+					});
+				if check.route.endpoints.requires_files() && !verified_files {
+					PilotGateEvent::SampleFailed {
+						reason: NonEmptyReason::parse(
+							"Verify each delivered file at its destination under consumer authority.",
+						)
+						.map_err(|_| GateRefusal::Invalid)?,
+					}
+				} else if *observed == delivery.digest {
 					PilotGateEvent::ClearanceGranted(receipt)
 				} else {
 					PilotGateEvent::SampleFailed {
@@ -1219,7 +1278,7 @@ impl PilotGate {
 			}
 			PilotGateEvent::Reconfigured { config, endpoints } => {
 				let active = self.active_mut()?;
-				active.begin_round();
+				active.invalidate_route();
 				active.config = *config;
 				active.endpoints = endpoints.clone();
 				active.config_generation += 1;
@@ -1329,7 +1388,13 @@ impl PilotGate {
 				active.standing = None;
 				active.epoch += 1;
 			}
-			PilotGateEvent::RetryGranted => self.active_mut()?.begin_round(),
+			PilotGateEvent::RetryGranted | PilotGateEvent::RetryDecided { .. } => {
+				self.active_mut()?.begin_round();
+				if !matches!(event,PilotGateEvent::RetryDecided {operator} if operator.kind==GateOperatorKind::Person)
+				{
+					self.conductor_retries = self.conductor_retries.saturating_add(1);
+				}
+			}
 			PilotGateEvent::QueueClosed => self.closed = true,
 		}
 		Ok(())
@@ -1364,28 +1429,25 @@ impl Step {
 		if blocked {
 			self.emit(PilotGateEvent::SampleReleased);
 		}
-		// With nobody waiting there is nothing to release or to escalate.
+		// Even the last running sample can have an outstanding check.
+		if self.active().deadline_passed(now) {
+			self.emit(PilotGateEvent::InterventionRaised {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			});
+			return;
+		}
 		let Some(next) = waiting.first() else {
 			return;
 		};
 		let active = self.active();
-		let deadline_passed = active.deadline_passed(now);
 		let event = match &active.sample {
 			None if active.repair_attempts_used >= active.config.max_repair_attempts => {
 				PilotGateEvent::InterventionRaised {
 					reason: PilotInterventionReason::RepairBudgetExhausted,
 				}
 			}
-			None if deadline_passed => PilotGateEvent::InterventionRaised {
-				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
-			},
 			None => PilotGateEvent::SampleDesignated {
 				item_id: next.clone(),
-			},
-			// The first deadline holds for every sample of the round, so a later
-			// one that still runs does not put it off.
-			Some(_) if deadline_passed => PilotGateEvent::InterventionRaised {
-				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
 			},
 			Some(_) => return,
 		};

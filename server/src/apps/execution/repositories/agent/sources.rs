@@ -116,9 +116,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			))?;
 		let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 			serde_json::from_value(binding.definition.config.clone())?;
-		let expected = if request.route.arguments.get("skill_id").is_some() {
-			"skill_read"
-		} else if request.route.arguments.get("kind").is_some() {
+		let expected = if request.route.arguments.get("kind").is_some() {
 			"workspace_read"
 		} else {
 			return Err(aidash_application::Error::Internal(
@@ -136,7 +134,11 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			.ok_or(aidash_application::Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::NotGranted,
 			))?;
-		let tools = self.environment.binding_resolver().tools(self.run).await?;
+		let tools = self
+			.environment
+			.binding_resolver()
+			.tools(outside, self.run)
+			.await?;
 		let tool = tools
 			.get(alias)
 			.ok_or(aidash_application::Error::ForbiddenBecause(
@@ -148,7 +150,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 				aidash_domain::ForbiddenReason::NotGranted,
 			));
 		}
-		self.environment.recheck_source_observation(self.run,&json!({"semantic_memory":if matches!(self.slot,Slot::Semantic){self.authorized_content.clone()}else{Value::Null}})).await?;
+		self.environment.recheck_source_observation(outside, self.run, &json!({"semantic_memory":if matches!(self.slot,Slot::Semantic){self.authorized_content.clone()}else{Value::Null}})).await?;
 		let mut arguments = request.route.arguments.clone();
 		if let Some(max_chars) = arguments.get("max_chars").and_then(Value::as_u64) {
 			arguments["max_chars"] = json!(max_chars.min(request.request.max_bytes as u64));
@@ -159,7 +161,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			arguments: arguments.clone(),
 		};
 		if let Some(authority) = self.environment.authority() {
-			authority.tool(&call, &contract).await?;
+			authority.tool(outside, &call, &contract).await?;
 		}
 		let mut output = tool
 			.invoke(outside, self.run, arguments, &request.identity.key())
@@ -219,10 +221,8 @@ impl ContextSourceProvider for NativeContribution<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
 	ResidentSkills,
-	RegistrySkills,
 	References,
 	ReferenceImages,
-	Skills,
 	Semantic,
 	Observation,
 }
@@ -234,8 +234,6 @@ impl Slot {
 		match self {
 			Self::References => "references",
 			Self::ReferenceImages => "reference_images",
-			Self::Skills => "skills",
-			Self::RegistrySkills => "registry_skills",
 			Self::ResidentSkills => "resident_skills",
 			Self::Semantic => "semantic_memory",
 			Self::Observation => "thread",
@@ -248,9 +246,6 @@ impl Slot {
 			&& binding.definition.kind == "skill"
 		{
 			return true;
-		}
-		if matches!(self, Self::RegistrySkills) {
-			return binding.excluded_reason.is_none() && binding.definition.kind == "skill";
 		}
 		if binding.excluded_reason.is_some() {
 			return false;
@@ -269,7 +264,7 @@ impl Slot {
 					Self::References | Self::ReferenceImages,
 					NativeSource::PrivateReferences { .. }
 				) | (
-					Self::Skills | Self::ResidentSkills,
+					Self::ResidentSkills,
 					NativeSource::SkillAttachments { .. } | NativeSource::SkillRoots { .. }
 				) | (
 					Self::Semantic,
@@ -348,7 +343,7 @@ impl Environment<'_> {
 					})
 					.unwrap_or(SourceDeclaration {
 						provider: "aidash.native-context/1".into(),
-						operation: if matches!(slot, Slot::RegistrySkills | Slot::ResidentSkills) {
+						operation: if matches!(slot, Slot::ResidentSkills) {
 							"skills"
 						} else {
 							slot.name()
@@ -418,7 +413,14 @@ impl Environment<'_> {
 		let content = content.clone();
 		let assembled: Result<_> = async {
 			let provider = self
-				.partition_context_sources(run, slot, &content, &declarations, resident_blocks)
+				.partition_context_sources(
+					outside,
+					run,
+					slot,
+					&content,
+					&declarations,
+					resident_blocks,
+				)
 				.await?;
 			let mut selected = std::collections::BTreeSet::new();
 			let mut retained = false;
@@ -491,7 +493,7 @@ impl Environment<'_> {
 			// An explicit native Skill Source contributes attributed data rather
 			// than a system instruction. Leave historical Registry/implicit Skill
 			// blocks byte-identical, including other sources in this same slot.
-			if matches!(slot, Slot::Skills | Slot::ResidentSkills) {
+			if matches!(slot, Slot::ResidentSkills) {
 				removals.extend(
 					provider
 						.fragments
@@ -515,7 +517,7 @@ impl Environment<'_> {
 					contribution.placement = Some(SourcePlacement {
 						slot: slot.name().into(),
 						pointer: if declared_volatility(&contribution.identity.source).is_some()
-							&& matches!(slot, Slot::Skills | Slot::ResidentSkills)
+							&& matches!(slot, Slot::ResidentSkills)
 						{
 							fragment.pointer.clone()
 						} else {
@@ -609,6 +611,7 @@ fn remove_pointer(value: &mut Value, pointer: &str) -> Result<()> {
 impl Environment<'_> {
 	async fn partition_context_sources<'a>(
 		&'a self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &'a Run,
 		slot: Slot,
 		content: &Value,
@@ -688,52 +691,13 @@ impl Environment<'_> {
 						offset = end;
 					}
 				}
-				Slot::RegistrySkills => {
-					let mut offset = 0;
-					for skill in snapshot
-						.bindings
-						.iter()
-						.filter(|binding| Slot::RegistrySkills.matches(binding))
-					{
-						let block = self.registry_skill_block(run, skill).await?;
-						let end = offset + block.len();
-						if &skill.identity == source {
-							if content.as_str().and_then(|text| text.get(offset..end))
-								!= Some(block.as_str())
-							{
-								return Err(aidash_application::Error::Conflict(
-									"Registry Skill source placement changed".into(),
-								));
-							}
-							fragments.push(Fragment {
-								pointer: format!("/@text/{offset}/{end}"),
-								candidate: SourceCandidate {
-									identity: CandidateIdentity {
-										source: source.clone(),
-										item: format!("registry_skills/{}", source.id),
-										revision: pin.revision_digest.clone(),
-										range: None,
-									},
-									content: json!(&block),
-									preview: utf8_prefix(&block, MAX_PREVIEW_BYTES).into(),
-									provenance: vec![pin.clone()],
-									dependencies: vec![pin.clone()],
-									completeness: Completeness::Complete,
-									detail: None,
-									mandatory: false,
-								},
-							});
-						}
-						offset = end;
-					}
-				}
 				Slot::References => {
 					if let Some(NativeContext {
 						source: NativeSource::PrivateReferences { .. },
 						..
 					}) = &native
 					{
-						let tenant = self.federation.store.run_tenant(run.id).await?;
+						let tenant = self.federation.store.run_tenant(outside, run.id).await?;
 						// A table of contents places each of this Source's
 						// documents on its own line, if it is listed (#624).
 						if let Some(lines) =
@@ -743,6 +707,7 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
+									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									false,
@@ -761,6 +726,7 @@ impl Environment<'_> {
 								.federation
 								.registry
 								.reference_listed(
+									outside,
 									&tenant,
 									std::slice::from_ref(&binding.definition),
 									true,
@@ -880,84 +846,6 @@ impl Environment<'_> {
 								}
 							}
 						}
-					}
-				}
-				Slot::Skills => {
-					let Some(authority) = self
-						.authority
-						.as_ref()
-						.map(|authority| authority.guard.authority())
-					else {
-						continue;
-					};
-					let items = authority
-						.skill_context_items(&self.federation.store, run)
-						.await?;
-					let mut offset =
-						"\nPinned Skills (select by UUID and origin; use skill_load):\n".len();
-					for item in items {
-						let end = offset + item.text.len();
-						if content.as_str().and_then(|text| text.get(offset..end))
-							!= Some(item.text.as_str())
-						{
-							return Err(aidash_application::Error::Conflict(
-								"pinned Skill source placement changed".into(),
-							));
-						}
-						let owns = match native.as_ref().map(|native| &native.source) {
-							Some(NativeSource::SkillAttachments { attachments }) => attachments
-								.iter()
-								.any(|attachment| attachment.skill_id == item.metadata.skill_id),
-							Some(NativeSource::SkillRoots { roots }) => {
-								item.metadata.origin.starts_with("area:")
-									&& roots.iter().any(|root| {
-										item.metadata.origin.contains(&format!(":{root}/"))
-									})
-							}
-							_ => false,
-						};
-						if owns {
-							let resource = SourcePin {
-								resource: format!("skill:{}", item.metadata.skill_id),
-								revision_digest: item.metadata.digest.clone(),
-							};
-							let detail =
-								declaration.tools.detail.as_ref().map(|tool| DetailRoute {
-									tool: tool.clone(),
-									arguments: json!(
-										aidash_domain::capabilities::skills::SkillDetailArguments {
-											skill_id: item.metadata.skill_id,
-											path: "SKILL.md".into(),
-											offset: Some(0),
-											max_chars: Some(2048),
-										}
-									),
-									revision: item.metadata.digest.clone(),
-								});
-							fragments.push(Fragment {
-								pointer: format!("/@text/{offset}/{end}"),
-								candidate: SourceCandidate {
-									identity: CandidateIdentity {
-										source: source.clone(),
-										item: format!("skills/{}", item.metadata.skill_id),
-										revision: item.metadata.digest.clone(),
-										range: None,
-									},
-									content: json!(item.text),
-									preview: utf8_prefix(
-										&item.metadata.description,
-										MAX_PREVIEW_BYTES,
-									)
-									.into(),
-									provenance: vec![pin.clone(), resource.clone()],
-									dependencies: vec![pin.clone(), resource],
-									completeness: Completeness::Complete,
-									detail,
-									mandatory: false,
-								},
-							});
-						}
-						offset = end;
 					}
 				}
 			}

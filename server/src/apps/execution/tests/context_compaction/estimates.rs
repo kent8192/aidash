@@ -25,7 +25,7 @@ async fn the_registry_refuses_an_active_tokenizer_override(
 ) {
 	let l = LongRun::new(runtime, json!({})).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = l.f.registry.get(&tenant, "small", "1.0.0").await.unwrap();
+	let mut model = crate::common::registry_entry(&l.f.registry, &tenant, "small", "1.0.0").await;
 	model.version = "1.0.1".into();
 	model.config["request_estimator"] = json!({"tokenized": "o200k_base"});
 	let (status, body) = common::post(&l.app, &l.token, "/api/registry", json!(model)).await;

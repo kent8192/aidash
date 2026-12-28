@@ -642,10 +642,17 @@ pub(crate) async fn published(
 			"relay_runs",
 		)?
 		.unwrap_or_default();
+	let producer = match row.data.get("producer_run_id") {
+		None | Some(reinhardt::db::backends::QueryValue::Null) => None,
+		Some(_) => Some(
+			row.get::<Uuid>("producer_run_id")
+				.map_err(FrameworkError::from)?,
+		),
+	};
 	Ok(Some((
 		Publication {
 			content,
-			producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+			producer,
 			audience: parse_audience(&scope, audience)?,
 			subnode_handoff,
 		},

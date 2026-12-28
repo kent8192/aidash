@@ -5,10 +5,10 @@
 //! leased Run with its invocation row. The fakes record every request, so each test asserts
 //! what reached the tool server, what came back to the Run and what was recorded.
 #![allow(clippy::disallowed_methods)] // Fixtures and assertions read rows outside a scope.
-#[path = "support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[allow(dead_code)] // Only the encrypted Store setup is used here.
 #[path = "../../identity/tests/support/personal_credentials.rs"]
 mod personal_credentials;
@@ -72,11 +72,13 @@ impl Dispatch {
 			)
 			.await
 			.unwrap();
-		let lead = f
-			.registry
-			.get(scope.tenant_name().unwrap(), "lead", "1.0.0")
-			.await
-			.unwrap();
+		let lead = aidash_server::database::test_root(async |outside| {
+			f.registry
+				.get(outside, scope.tenant_name().unwrap(), "lead", "1.0.0")
+				.await
+		})
+		.await
+		.unwrap();
 		endpoint_fixtures::local_run(&f.store, &scope, &task, &lead).await;
 		let worker = Uuid::new_v4();
 		let run = f.store.lease_run(worker, 600).await.unwrap().unwrap();
@@ -97,24 +99,28 @@ impl Dispatch {
 
 	/// Stores the shared Tenant Secret `name` for `hosts`.
 	async fn secret(&self, name: &str, hosts: &[&str]) {
-		self.fixture
-			.runtime
-			.store
-			.tenant_secrets
-			.as_ref()
-			.unwrap()
-			.put(
-				"acme",
-				name,
-				Put {
-					expected_revision: 0,
-					value: Some(CANARY.into()),
-					hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
-				},
-				"alice",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::test_root(async |outside| {
+			self.fixture
+				.runtime
+				.store
+				.tenant_secrets
+				.as_ref()
+				.unwrap()
+				.put(
+					outside,
+					"acme",
+					name,
+					Put {
+						expected_revision: 0,
+						value: Some(CANARY.into()),
+						hosts: Some(hosts.iter().map(|host| (*host).to_owned()).collect()),
+					},
+					"alice",
+				)
+				.await
+		})
+		.await
+		.unwrap();
 	}
 
 	/// A registry tool `id` whose transport is `transport`; its origin is permitted.
@@ -291,10 +297,13 @@ async fn an_unavailable_tenant_secret_fails_the_call_before_any_request(
 	d.secret("deleted", &["127.0.0.1"]).await;
 	let secrets = d.fixture.runtime.store.tenant_secrets.clone().unwrap();
 	let metadata = secrets.get("acme", "deleted").await.unwrap();
-	secrets
-		.delete("acme", "deleted", metadata.revision, "alice")
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		secrets
+			.delete(outside, "acme", "deleted", metadata.revision, "alice")
+			.await
+	})
+	.await
+	.unwrap();
 	let server = MockServiceWorker::new();
 	server.handle(rest::post("/effect").respond(MockResponse::json(json!({"done":true}))));
 	server.start().await;

@@ -1,10 +1,8 @@
 //! A retained Runner session must never retain the step transaction. Discovery,
 //! calls and teardown run with that lease released and check the Run afresh.
-use super::{Access, AuthoritySlot, WorkerAuthority};
+use super::{Access, ToolBatchLease, WorkerAuthority};
 use crate::{Error, Result, domain::Run, federation::Federation, store::Store};
 use aidash_application::{ports::capabilities::pod_operations::PodContext, tenancy::TenancyScope};
-use std::sync::Arc;
-use tokio::sync::RwLock;
 
 pub(super) struct SessionHost {
 	pub(super) store: Store,
@@ -14,16 +12,23 @@ pub(super) struct SessionHost {
 }
 
 impl SessionHost {
-	pub(super) async fn access(&self) -> Result<Access> {
+	pub(super) async fn access<'o>(
+		&self,
+		outside: &'o mut aidash_application::OutsideTx,
+	) -> Result<crate::database::native::Open<'o, Access>> {
 		if let Some(remote) = &self.remote {
-			crate::authorization::peer::admission::worker_lease(remote, &self.run.metadata())
-				.await?
-				.map(|(access, _)| access)
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))
+			crate::authorization::peer::admission::worker_lease(
+				outside,
+				remote,
+				&self.run.metadata(),
+			)
+			.await?
+			.map(|(access, _)| access)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 		} else {
-			super::required_access_for_run(&self.store, &self.run.metadata(), true).await
+			super::required_access_for_run(outside, &self.store, &self.run.metadata(), true).await
 		}
 	}
 
@@ -65,21 +70,24 @@ impl SessionHost {
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Option<PodContext>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
-		pods::require_app_writable_storage(&self.store, self.tenant()?, self.run.task_id).await?;
-		let mut fresh = self.access().await?;
-		if let Err(error) = WorkerAuthority::lend_own_agent(&mut fresh, &self.run).await {
+		pods::require_app_writable_storage(outside, &self.store, self.tenant()?, self.run.task_id)
+			.await?;
+		let mut fresh = self.access(outside).await?;
+		if let Err(error) = WorkerAuthority::remember_agent(&mut fresh, &self.run.metadata()).await
+		{
 			return fresh.finish(Err(error)).await;
 		}
-		let authority = WorkerAuthority {
-			access: Arc::new(RwLock::new(AuthoritySlot::active(fresh))),
-			remote: self.remote.clone(),
-		};
+		let authority = WorkerAuthority::new(
+			self.store.clone(),
+			self.run.metadata(),
+			self.remote.clone(),
+			ToolBatchLease::of_calls(fresh.detach()),
+		);
 		let mut rounds = super::OutsideRounds::default();
 		let attempted = loop {
 			let placed = rounds.take();
 			let attempt = async {
-				let outer = authority.access.read().await;
-				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let mut access = authority.under_lease(outside).await?;
 				let result = async {
 					// `register_stdio` writes the Run, which comes before its
 					// Scratch Space (ADR 0256).
@@ -117,10 +125,6 @@ impl SessionHost {
 				break attempted;
 			}
 		};
-		let access = authority.access.write().await.take().await;
-		match access {
-			Some(access) => access.finish(attempted).await,
-			None => attempted,
-		}
+		authority.finish(attempted).await
 	}
 }

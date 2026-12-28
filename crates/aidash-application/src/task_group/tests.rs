@@ -1066,3 +1066,118 @@ async fn a_shared_lease_outlasts_a_transaction_that_still_ends_after_the_join() 
 	.await;
 	assert!(current_shared_lease().is_none());
 }
+
+#[tokio::test]
+async fn child_context_wrapper_does_not_multiply_large_future_size() {
+	let payload = [42u8; 64 * 1024];
+	let (_, cancel_signal) = CancelSignal::pair();
+	let child = ChildStart::Future(Box::pin(async move { payload[0] }));
+	let wrapped = drain::with_active_context(
+		Some(DrainSupervisor::new(1)),
+		None,
+		run_child_body(Inherited::default(), child, cancel_signal),
+	);
+	let size = std::mem::size_of_val(&wrapped);
+	assert!(
+		size <= 4096,
+		"expected erased child context future <= 4096 bytes, got {size}"
+	);
+	let output = wrapped.await;
+	assert_eq!(output.value, 42);
+
+	let spawned = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let payload = [7u8; 64 * 1024];
+			let handle = spawn_isolated(outside, async move { payload[payload.len() - 1] });
+			handle.join().await.value
+		},
+	))
+	.await;
+	assert_eq!(spawned, 7);
+}
+
+/// A child that takes the lease again must not become its owner: its drain
+/// barrier would stay closed, and the lease would keep itself alive.
+#[tokio::test]
+async fn a_lease_taken_again_by_a_child_belongs_to_the_step() {
+	let supervisor = DrainSupervisor::new(1);
+	let step = TransactionOwner::current();
+	let owner = Arc::new(());
+	let lent = LentLease::new(SharedLease::new(LeaseUse::default(), owner.clone()), ());
+	// What the database adapter keeps for as long as a transaction is open.
+	let transaction = || (current_shared_lease(), current_disposal_hold());
+	let (own, taken) = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new()
+						.abort_under(supervisor.clone())
+						.under_lease(&lent),
+					async move {
+						let own = transaction();
+						(
+							own.0.is_some() && own.1.is_some(),
+							step.open(async move { transaction() }).await,
+						)
+					},
+				)
+				.unwrap();
+			group.join_all_ordered().await.remove(0).value
+		},
+	))
+	.await;
+	assert!(own, "the child's own transactions stay under the lease");
+	assert!(taken.0.is_none(), "the lease must not hold itself");
+	assert!(taken.1.is_none(), "the child must be drained without it");
+	drop(lent);
+	assert!(Arc::try_unwrap(owner).is_ok());
+}
+
+/// A Run's stdio session keeps the authority of the step that used it last
+/// (ADR 0073). Named there, the ended step must still drain.
+#[tokio::test]
+async fn an_owner_that_outlives_its_task_does_not_hold_the_drain() {
+	let supervisor = DrainSupervisor::new(1);
+	let lease = Arc::new(());
+	let lent = LentLease::new(SharedLease::new(LeaseUse::default(), lease.clone()), ());
+	let in_task = || current_shared_lease().is_some() && has_disposal_hold();
+	let owner = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new()
+						.abort_under(supervisor.clone())
+						.under_lease(&lent),
+					async move {
+						let owner = TransactionOwner::current();
+						assert!(!owner.has_ended());
+						assert!(owner.open(async move { in_task() }).await);
+						owner
+					},
+				)
+				.unwrap();
+			group.join_all_ordered().await.remove(0).value
+		},
+	))
+	.await;
+	tokio::time::timeout(Duration::from_secs(5), supervisor.abort_and_drain())
+		.await
+		.expect("the kept owner must not hold the drain barrier");
+	drop(lent);
+	assert!(
+		Arc::try_unwrap(lease).is_ok(),
+		"the kept owner must not keep the lease"
+	);
+	assert!(owner.has_ended());
+	assert!(
+		!owner.open(async move { in_task() }).await,
+		"later work belongs to the task that opens it"
+	);
+}

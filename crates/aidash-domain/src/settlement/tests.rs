@@ -719,6 +719,18 @@ fn verdict_for(attempt: AttemptId) -> AdoptedVerdictRef {
 	.unwrap()
 }
 
+#[test]
+fn adopted_verdict_ref_defaults_and_roundtrips_same_family_judge() {
+	let attempt = AttemptId::new();
+	let v = verdict_for(attempt).with_same_family_judge(true);
+	assert!(v.same_family_judge());
+	let mut raw = serde_json::to_value(&v).unwrap();
+	assert_eq!(raw["same_family_judge"], true);
+	raw.as_object_mut().unwrap().remove("same_family_judge");
+	let legacy: AdoptedVerdictRef = serde_json::from_value(raw).unwrap();
+	assert!(!legacy.same_family_judge());
+}
+
 fn completed_record() -> SettlementRecord {
 	let attempt_id = AttemptId::new();
 	SettlementRecord::new(
@@ -2024,10 +2036,13 @@ mod attempt_ends {
 			response_epoch: 1,
 			goal: "Ship the report".into(),
 			judgment: Judgment {
+				unmet_criterion: None,
+				correction: None,
 				verdict,
 				reason: "checked".into(),
 			},
 			model: None,
+			same_family_judge: false,
 			cost_nanocredits: None,
 			judged_at: "2030-01-01T00:00:00Z".parse().unwrap(),
 			input_digest: Some(sample_digest('a')),
@@ -2290,4 +2305,29 @@ mod attempt_ends {
 			Some(BoundaryFailure::Authority(ForbiddenReason::PolicyDenied))
 		);
 	}
+}
+
+#[test]
+fn inspecting_a_defect_does_not_exempt_reuse_or_taint_a_clean_replacement() {
+	let (mut graph, [source, clean, _]) = small_lineage();
+	let tainted = taint(&mut graph, source);
+	let new = produced(AttemptId::new(), 'd');
+	let amendment = new.id();
+	graph.record_produced(new).unwrap();
+	let link = super::CorrectiveLink {
+		original: source,
+		amendment,
+		defect: reason("March is missing"),
+	};
+	graph.record_corrective_link(link.clone()).unwrap();
+	graph
+		.record_derivation(amendment, BTreeSet::from([clean]))
+		.unwrap();
+	assert_eq!(graph.corrective_link(amendment), Some(&link));
+	assert!(graph.reaches(tainted, source));
+	assert!(!graph.reaches(tainted, amendment));
+	graph
+		.record_derivation(amendment, BTreeSet::from([source]))
+		.unwrap();
+	assert!(graph.reaches(tainted, amendment));
 }

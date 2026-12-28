@@ -1,4 +1,17 @@
 use super::*;
+use aidash_domain::goal::evidence::VerifiedPublicationDigest;
+
+#[track_caller]
+fn total_not_yet(run: &Run) -> u8 {
+	run.context.goal_judging.budget.as_ref().unwrap().total()
+}
+
+fn publication(digest: &str) -> Vec<VerifiedPublicationDigest> {
+	vec![VerifiedPublicationDigest {
+		destination: "reports/out.md".into(),
+		content_digest: digest.into(),
+	}]
+}
 
 // One snapshot at dispatch and one after the provider responds.
 fn stable_evidence<T: Clone>(rounds: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
@@ -46,7 +59,12 @@ async fn restoring_the_goal_during_judgment_discards_every_kind_of_stale_verdict
 			.unwrap()
 			.extend(["Check the invoices".into(), original]);
 		fixture.backend.0.goal_replies.lock().unwrap().extend([
-			json!({"verdict": verdict, "reason": "Stale assessment"}).to_string(),
+			if verdict == "not_yet" {
+				json!({"verdict": verdict, "reason": "Stale assessment", "unmet_criterion": "Report", "correction": "Add totals"})
+			} else {
+				json!({"verdict": verdict, "reason": "Stale assessment"})
+			}
+			.to_string(),
 			r#"{"verdict":"met","reason":"criteria_satisfied"}"#.into(),
 		]);
 
@@ -84,7 +102,7 @@ async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() 
 			.goal_replies
 			.lock()
 			.unwrap()
-			.extend((0..prior).map(|_| r#"{"verdict":"not_yet","reason":"Earlier"}"#.into()));
+			.extend((0..prior).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Earlier"}"#.into()));
 		for _ in 0..prior * 2 {
 			advance_sources(&mut fixture).await.unwrap();
 		}
@@ -96,8 +114,8 @@ async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() 
 			.unwrap()
 			.extend(["Other goal".into(), original]);
 		backend.0.goal_replies.lock().unwrap().extend([
-			r#"{"verdict":"not_yet","reason":"Obsolete feedback"}"#.into(),
-			r#"{"verdict":"not_yet","reason":"Fresh feedback"}"#.into(),
+			r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Obsolete feedback"}"#.into(),
+			r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Fresh feedback"}"#.into(),
 		]);
 		for _ in 0..2 {
 			advance_sources(&mut fixture).await.unwrap();
@@ -130,7 +148,7 @@ async fn restored_goal_after_home_record_discards_feedback_and_exhausted_wait() 
 async fn goal_must_be_judged_before_a_task_completes() {
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"not_yet","reason":"incomplete_read"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"incomplete_read"}"#.into(),
 		r#"{"verdict":"met","reason":"Transcript shows a successful read"}"#.into(),
 	]);
 
@@ -251,7 +269,7 @@ async fn three_uninterrupted_not_yet_verdicts_ask_for_guidance() {
 		.goal_replies
 		.lock()
 		.unwrap()
-		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Read the report"}"#.into()));
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Read the report"}"#.into()));
 	for _ in 0..6 {
 		advance_sources(&mut fixture).await.unwrap();
 	}
@@ -271,7 +289,7 @@ async fn unrelated_provider_activity_does_not_restart_the_goal_budget() {
 		.goal_replies
 		.lock()
 		.unwrap()
-		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Read the report"}"#.into()));
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Read the report"}"#.into()));
 	for attempt in 1..=3 {
 		Arc::get_mut(&mut fixture.backend.0)
 			.unwrap()
@@ -311,11 +329,14 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 	// The response is accepted, but its text has not crossed the completion gate.
 	advance_sources(&mut fixture).await.unwrap();
 	let epoch = fixture.run.state.tool().unwrap().response_epoch;
-	let before = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX)
-		.await
-		.unwrap();
+	let before = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(before.iter().any(|entry| matches!(&entry.event,
 		ContextEvent::Assistant { epoch: saved, text, provider_activity, .. }
 			if *saved == epoch && text.is_empty() && provider_activity.as_slice() == std::slice::from_ref(&activity)
@@ -350,11 +371,14 @@ async fn final_answer_with_provider_activity_becomes_citable_only_after_adoption
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 2);
 
 	// Read the immutable Journal, not the model-visible projection.
-	let journal = fixture
-		.backend
-		.context_journal(fixture.run.id, 1, u64::MAX)
-		.await
-		.unwrap();
+	let journal = aidash_application::OutsideTx::test_root(async |outside| {
+		fixture
+			.backend
+			.context_journal(outside, fixture.run.id, 1, u64::MAX)
+			.await
+	})
+	.await
+	.unwrap();
 	let ranges = eligible_ranges(&journal, &Coverage::default());
 	let answers: Vec<_> = journal
 		.iter()
@@ -394,9 +418,9 @@ async fn revising_a_completion_attachment_resets_the_stalled_not_yet_budget() {
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"not_yet","reason":"Revise section 1"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Revise section 2"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Revise section 3"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 1"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 2"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise section 3"}"#.into(),
 		r#"{"verdict":"met","reason":"Attachment satisfies the Goal"}"#.into(),
 	]);
 	fixture
@@ -453,7 +477,7 @@ async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdic
 		.goal_replies
 		.lock()
 		.unwrap()
-		.extend((0..3).map(|_| r#"{"verdict":"not_yet","reason":"Revise the attachment"}"#.into()));
+		.extend((0..3).map(|_| r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Revise the attachment"}"#.into()));
 	fixture
 		.backend
 		.0
@@ -483,15 +507,15 @@ async fn unchanged_completion_attachment_still_pauses_after_three_not_yet_verdic
 #[tokio::test]
 async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_restart() {
 	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceDelivery};
-	use aidash_domain::goal::evidence::{AttachmentDigest, VerifiedPublicationDigest};
+	use aidash_domain::goal::evidence::AttachmentDigest;
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"not_yet","reason":"Check updated source"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Publish updated bytes"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Verify publication"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Still unchanged"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Still unchanged after restart"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Check updated source"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Publish updated bytes"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Verify publication"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Still unchanged"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Still unchanged after restart"}"#.into(),
 	]);
 	let same_attachment = || {
 		vec![AttachmentDigest {
@@ -514,26 +538,11 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 		.lock()
 		.unwrap()
 		.extend(stable_evidence([
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-000000000001-v2".into(),
-			}],
+			publication("pub-sha-000000000001-v1"),
+			publication("pub-sha-000000000001-v1"),
+			publication("pub-sha-000000000001-v2"),
+			publication("pub-sha-000000000001-v2"),
+			publication("pub-sha-000000000001-v2"),
 		]));
 
 	let set_source_read = |run: &mut Run, content_digest: &str| {
@@ -559,100 +568,40 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		1
-	);
+	assert_eq!(total_not_yet(&fixture.run), 1);
 
 	// Round 2: equal attachments & publication, changed verified source read bytes -> resets stalled.
 	set_source_read(&mut fixture.run, &"2".repeat(64));
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		2
-	);
+	assert_eq!(total_not_yet(&fixture.run), 2);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 
 	// Round 3: equal attachments & source read, changed verified publication full digest -> resets stalled.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		3
-	);
+	assert_eq!(total_not_yet(&fixture.run), 3);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 
 	// Round 4: identical replay -> increments stalled to 2.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		4
-	);
+	assert_eq!(total_not_yet(&fixture.run), 4);
 
 	// Restart round-trip: persisted budget and last progress fingerprint survive intact.
 	let persisted = serde_json::to_string(&fixture.run).unwrap();
 	fixture.run = serde_json::from_str(&persisted).unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 2);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		4
-	);
+	assert_eq!(total_not_yet(&fixture.run), 4);
 
 	// Round 5: identical replay after restart -> hits stalled limit 3 and pauses for human input.
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 3);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		5
-	);
+	assert_eq!(total_not_yet(&fixture.run), 5);
 	assert!(matches!(&fixture.run.state, RunState::Waiting(wait)
 		if matches!(wait.as_ref(), WaitingState::Human { .. })));
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
@@ -662,13 +611,12 @@ async fn verified_read_and_publication_digests_reset_stalled_budget_and_survive_
 async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publication_digest_does()
 {
 	use aidash_domain::deliverable::OutsideVersion;
-	use aidash_domain::goal::evidence::VerifiedPublicationDigest;
 
 	let mut fixture = goal_fixture();
 	fixture.backend.0.goal_replies.lock().unwrap().extend([
-		r#"{"verdict":"not_yet","reason":"Round 1"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Round 2 opaque note"}"#.into(),
-		r#"{"verdict":"not_yet","reason":"Round 3 verified publish"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 1"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 2 opaque note"}"#.into(),
+		r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Round 3 verified publish"}"#.into(),
 	]);
 	let note = |version: &str| {
 		vec![OutsideVersion {
@@ -692,18 +640,9 @@ async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publi
 		.lock()
 		.unwrap()
 		.extend(stable_evidence([
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-fixed-1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-fixed-1".into(),
-			}],
-			vec![VerifiedPublicationDigest {
-				destination: "reports/out.md".into(),
-				content_digest: "pub-sha-updated-2".into(),
-			}],
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-fixed-1"),
+			publication("pub-sha-updated-2"),
 		]));
 
 	// Round 1: baseline.
@@ -720,17 +659,7 @@ async fn opaque_outside_version_note_does_not_reset_stalled_while_verified_publi
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.context.goal_judging.consecutive_not_yet, 1);
-	assert_eq!(
-		fixture
-			.run
-			.context
-			.goal_judging
-			.budget
-			.as_ref()
-			.unwrap()
-			.total(),
-		3
-	);
+	assert_eq!(total_not_yet(&fixture.run), 3);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
 
@@ -852,7 +781,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 }
 
 #[test]
-fn successful_required_commands_fit_a_small_judge_window() {
+fn advisory_commands_fit_a_small_judge_window() {
 	use aidash_domain::goal::evidence::{CommandResult, Evidence};
 
 	let config = aidash_domain::model::ModelConfig::from_stored(json!({
@@ -942,22 +871,44 @@ fn goal_judge_dispatches_even_when_mandatory_input_exceeds_the_planning_window()
 }
 
 #[tokio::test]
-async fn missing_required_command_vetoes_completion_and_pauses_without_model_calls() {
-	let mut fixture = goal_fixture();
-	fixture.backend.0.task.lock().unwrap().goal = Some("Verify with `cargo test`".into());
-	for _ in 0..6 {
-		advance_sources(&mut fixture).await.unwrap();
+async fn inline_code_and_unresolved_publication_are_advisory_and_a_gap_pauses_once() {
+	for verdict in ["met", "observation_gap"] {
+		let mut fixture = goal_fixture();
+		fixture.backend.0.task.lock().unwrap().goal = Some("Describe `cargo test`".into());
+		fixture.run.context.publish_failures.push(failed_publish());
+		fixture
+			.backend
+			.0
+			.goal_replies
+			.lock()
+			.unwrap()
+			.push_back(json!({"verdict":verdict,"reason":"The report is described"}).to_string());
+		for _ in 0..2 {
+			advance_sources(&mut fixture).await.unwrap();
+		}
+		let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+		assert_eq!(verdicts.len(), 1);
+		assert!(verdicts[0].model.is_some());
+		if verdict == "met" {
+			assert_eq!(fixture.run.phase(), RunPhase::Completed);
+		} else {
+			assert!(
+				matches!(fixture.run.state,RunState::Waiting(ref wait) if matches!(**wait, WaitingState::Human {..}))
+			);
+			assert_eq!(
+				fixture
+					.run
+					.context
+					.goal_judging
+					.budget
+					.as_ref()
+					.unwrap()
+					.total(),
+				0
+			);
+			assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+		}
 	}
-	assert!(
-		matches!(fixture.run.state, RunState::Waiting(ref wait) if matches!(**wait, WaitingState::Human { .. }))
-	);
-	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 3);
-	let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
-	assert_eq!(verdicts.len(), 3);
-	assert!(verdicts.iter().all(|record| record.model.is_none()
-		&& record.judgment.verdict == aidash_domain::goal::Verdict::NotYet
-		&& record.judgment.reason.contains("cargo test")));
-	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1499,6 +1450,187 @@ fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 	assert!(!b.volatile.contains("Done"));
 }
 
+fn openrouter_model_json(model_id: &str) -> Value {
+	json!({
+		"provider": "openrouter",
+		"provider_credential": "openrouter",
+		"model_id": model_id,
+		"endpoint": "https://openrouter.ai/api/v1",
+		"context_window": 128_000,
+		"provider_max_output_tokens": 4096,
+		"modalities": ["text"],
+		"cost": {}
+	})
+}
+
+#[rstest]
+#[case::local_cross_model(false)]
+#[case::remote_cross_model(true)]
+#[tokio::test]
+async fn cross_model_judge_resolves_for_local_and_remote_runs_with_failover(#[case] remote: bool) {
+	use aidash_application::ports::execution::TenantGoalJudgeConfig;
+
+	let mut fixture = goal_fixture();
+	let template = fixture.backend.entry("model");
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		state.remote_home = remote;
+		*state.working_model_override.lock().unwrap() =
+			Some(openrouter_model_json("anthropic/claude-sonnet-4.5"));
+		*state.goal_judge_config.lock().unwrap() = TenantGoalJudgeConfig {
+			models: vec![
+				Entry {
+					id: "judge-claude".into(),
+					version: "1.0.0".into(),
+					config: openrouter_model_json("anthropic/claude-opus-4.1"),
+					..template.clone()
+				},
+				Entry {
+					id: "judge-gpt".into(),
+					version: "1.0.0".into(),
+					config: openrouter_model_json("openai/gpt-6.3-astra"),
+					..template.clone()
+				},
+			],
+			require_distinct_judge_family: true,
+		};
+		state
+			.goal_replies
+			.lock()
+			.unwrap()
+			.push_back(r#"{"verdict":"met","reason":"Verified"}"#.into());
+	}
+
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	assert_eq!(fixture.run.phase(), RunPhase::Completed);
+	let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+	assert_eq!(verdicts.len(), 1);
+	assert_eq!(
+		verdicts[0].model,
+		Some(EntityRef {
+			id: "judge-gpt".into(),
+			version: "1.0.0".into(),
+		})
+	);
+	assert!(!verdicts[0].same_family_judge);
+	let providers = fixture.backend.0.provider_configs.lock().unwrap();
+	assert_eq!(providers.last().unwrap().model_id, "openai/gpt-6.3-astra");
+}
+
+#[rstest]
+#[case::hold_when_required(true)]
+#[case::fallback_when_optional(false)]
+#[tokio::test]
+async fn distinct_family_requirement_holds_without_calling_provider_or_records_same_family_fallback(
+	#[case] require_distinct: bool,
+) {
+	use aidash_application::ports::execution::TenantGoalJudgeConfig;
+
+	let mut fixture = goal_fixture();
+	let template = fixture.backend.entry("model");
+	{
+		let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+		*state.working_model_override.lock().unwrap() =
+			Some(openrouter_model_json("anthropic/claude-sonnet-4.5"));
+		*state.goal_judge_config.lock().unwrap() = TenantGoalJudgeConfig {
+			models: vec![Entry {
+				id: "judge-claude".into(),
+				version: "1.0.0".into(),
+				config: openrouter_model_json("anthropic/claude-opus-4.1"),
+				..template.clone()
+			}],
+			require_distinct_judge_family: require_distinct,
+		};
+		if !require_distinct {
+			state
+				.goal_replies
+				.lock()
+				.unwrap()
+				.push_back(r#"{"verdict":"met","reason":"Fallback met"}"#.into());
+		}
+	}
+
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+
+	if require_distinct {
+		assert!(
+			matches!(fixture.run.state, RunState::Waiting(ref wait) if matches!(**wait, WaitingState::Human { .. }))
+		);
+		assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+		assert_eq!(
+			fixture.backend.0.requests.lock().unwrap().len(),
+			1,
+			"judge model must not be called on Judgment Hold"
+		);
+		assert_eq!(
+			last_write(&fixture).0,
+			aidash_domain::run_state::RunEventKind::GoalWaiting.as_str()
+		);
+	} else {
+		assert_eq!(fixture.run.phase(), RunPhase::Completed);
+		let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+		assert_eq!(verdicts.len(), 1);
+		assert_eq!(
+			verdicts[0].model,
+			Some(EntityRef {
+				id: "judge-claude".into(),
+				version: "1.0.0".into(),
+			})
+		);
+		assert!(verdicts[0].same_family_judge);
+	}
+}
+
+#[test]
+fn changed_paths_render_inside_judge_request_within_deliverable_budget() {
+	use aidash_domain::goal::evidence::{ChangedPath, Evidence, PathChangeKind};
+
+	let config = ModelConfig::from_stored(openrouter_model_json("openai/gpt-6.3-astra")).unwrap();
+	let evidence = Evidence {
+		changed_paths: (0..120)
+			.map(|i| ChangedPath {
+				path: format!("crates/module_{i}/src/long_file_name_for_budget_test.rs"),
+				change: if i % 3 == 0 {
+					PathChangeKind::Added
+				} else if i % 3 == 1 {
+					PathChangeKind::Modified
+				} else {
+					PathChangeKind::Deleted
+				},
+				added_lines: None,
+				deleted_lines: None,
+				byte_delta: Some(128),
+			})
+			.collect(),
+		omitted_changed_paths: 7,
+		..Default::default()
+	};
+	let request = crate::agent::completion::judge_request(
+		"Verify the code changes",
+		&ModelContext::native_data(&json!({})),
+		"Updated crates",
+		&config,
+		&evidence,
+	)
+	.unwrap();
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context");
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	let deliverable = &data["aidash_deliverable_record"];
+	assert!(serde_json::to_vec(deliverable).unwrap().len() <= 16 * 1024);
+	assert_eq!(deliverable["omitted_changed_paths"], 7);
+	let rendered = deliverable["changed_paths"].as_array().unwrap();
+	assert!(!rendered.is_empty() && rendered.len() < 120);
+	assert_eq!(rendered[0]["change"], "added");
+	assert_eq!(rendered[0]["byte_delta"], 128);
+}
+
 #[tokio::test]
 async fn resumed_finalization_discards_a_paid_verdict_after_the_goal_is_restored() {
 	use aidash_domain::{goal::scope::GoalRevision, settlement::AttemptId};
@@ -1849,7 +1981,7 @@ async fn changing_evidence_during_a_paid_call_discards_the_correction() {
 		.goal_replies
 		.lock()
 		.unwrap()
-		.push_back(r#"{"verdict":"not_yet","reason":"Old report"}"#.into());
+		.push_back(r#"{"verdict":"not_yet","unmet_criterion":"Complete report","correction":"Include the missing results","reason":"Old report"}"#.into());
 	fixture
 		.backend
 		.0
@@ -2025,7 +2157,14 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 				vec![]
 			}
 		);
-		assert!(f.run.context.goal_judging.budget.is_none());
+		assert!(
+			f.run
+				.context
+				.goal_judging
+				.budget
+				.as_deref()
+				.is_none_or(|b| b.total() == 0)
+		);
 		if approved && !revoked {
 			assert_eq!(f.run.phase(), RunPhase::Completed);
 			assert_eq!(state.spent, 2);
@@ -2043,7 +2182,16 @@ async fn judgment_extension_keeps_the_drive_result_and_never_grants_itself_more_
 			assert!(matches!(f.run.state, RunState::Waiting(_)));
 			assert_eq!(state.spent, 1);
 			assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
-			assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
+			let verdicts = f.backend.0.goal_verdicts.lock().unwrap();
+			if approved && revoked {
+				assert_eq!(verdicts.len(), 1);
+				assert_eq!(
+					verdicts[0].judgment.verdict,
+					aidash_domain::goal::Verdict::ObservationGap
+				);
+			} else {
+				assert!(verdicts.is_empty());
+			}
 			assert!(f.backend.0.published.lock().unwrap().is_empty());
 			if !approved {
 				assert!(state.incomplete)
@@ -2144,7 +2292,7 @@ async fn goal_judge_investigates_compacted_text_ranges_and_json_in_one_turn() {
             {"id":"inspect-json","name":"file_read","arguments":{"run":run,"version":2,"path":"result.json","max_bytes":4096}},
             {"id":"superseded","name":"journal_read","arguments":{"run":Uuid::new_v4(),"from":1,"through":3}}
         ]).to_string(),
-        json!({"verdict":"not_yet","reason":"value_mismatch 1 synthetic-source"}).to_string(),
+        json!({"verdict":"not_yet","reason":"value_mismatch 1 synthetic-source","unmet_criterion":"contains synthetic-source","correction":"fix synthetic-source"}).to_string(),
     ]);
 	advance_sources(&mut f).await.unwrap();
 	let mut snapshot = DeferredSnapshot::default();
@@ -2186,6 +2334,7 @@ async fn goal_judge_investigates_compacted_text_ranges_and_json_in_one_turn() {
 		aidash_domain::goal::Verdict::NotYet
 	);
 	assert!(!verdicts[0].judgment.reason.contains("synthetic-source"));
+	assert!(!verdicts[0].judgment.feedback().contains("synthetic-source"));
 	assert!(verdicts[0].judgment.reason.contains("published file range"));
 	assert!(f.backend.0.published.lock().unwrap().is_empty());
 }
@@ -2220,4 +2369,90 @@ async fn a_recorded_goal_cannot_settle_on_replaced_conversation_evidence() {
 	assert_eq!(f.backend.0.requests.lock().unwrap().len(), 2);
 	assert!(f.backend.0.goal_verdicts.lock().unwrap().is_empty());
 	assert!(f.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[test]
+fn drive_text_read_chunks_coalesce_without_storing_source_bytes() {
+	use aidash_domain::{
+		context::Context, goal::evidence::ByteRange, provider::ToolCall, tool::builtin_contract,
+	};
+
+	let mut context = Context::default();
+	let contract = builtin_contract("file_read").unwrap();
+	for (offset, chunk_len) in [(0_u64, 250_000_usize), (250_000, 302_864)] {
+		let call = ToolCall {
+			id: format!("call-{offset}"),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "default", "path": "docs/spec.txt"},
+				"offset": offset,
+				"max_bytes": chunk_len
+			}),
+		};
+		let result = json!({
+			"file": {
+				"path": "docs/spec.txt",
+				"digest": "a".repeat(64),
+				"size": 552_864,
+				"media_type": "text/plain",
+				"added_in_version": 4
+			},
+			"content": "x".repeat(chunk_len),
+			"encoding": "utf8",
+			"offset": offset,
+			"next_offset": if offset == 0 { json!(250_000) } else { serde_json::Value::Null }
+		});
+		super::super::completion::record_completion_tool(&mut context, &contract, &call, &result);
+	}
+
+	let reads = context
+		.drive_text_reads
+		.as_deref()
+		.expect("drive_text_reads recorded");
+	assert_eq!(reads.len(), 1);
+	assert_eq!(reads[0].path, "docs/spec.txt");
+	assert_eq!(reads[0].version, 4);
+	assert_eq!(reads[0].bytes, 552_864);
+	assert_eq!(
+		reads[0].ranges,
+		vec![ByteRange {
+			start: 0,
+			end: 552_864
+		}]
+	);
+	let serialized = serde_json::to_string(&reads[0]).unwrap();
+	assert!(
+		!serialized.contains("xxxx"),
+		"must never store source bytes"
+	);
+}
+
+#[tokio::test]
+async fn observation_gap_stops_for_decision_without_loop_or_synthetic_met() {
+	let mut fixture = goal_fixture();
+	fixture.backend.0.goal_replies.lock().unwrap().push_back(
+		r#"{"verdict":"observation_gap","reason":"External read records unavailable to judge"}"#
+			.into(),
+	);
+
+	// Turn 1: Thinking -> ToolCall (working model answers).
+	advance_sources(&mut fixture).await.unwrap();
+	// Turn 2: ToolCall -> Goal judge returns observation_gap -> stops immediately for
+	// human decision without advancing not_yet budget or fabricating Met.
+	advance_sources(&mut fixture).await.unwrap();
+
+	assert!(matches!(
+		&fixture.run.state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. })
+	));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+	let budget = fixture
+		.run
+		.context
+		.goal_judging
+		.budget
+		.as_deref()
+		.expect("budget initialized");
+	assert_eq!(budget.total(), 0);
+	assert_eq!(budget.stalled(), 0);
 }

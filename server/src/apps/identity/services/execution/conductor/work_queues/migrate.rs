@@ -902,6 +902,7 @@ pub(in super::super) async fn migrate_item(
 			aidash_domain::topology::journal::AdmissionPolicy {
 				conductor_requests: true,
 				image_hold_recovery: f.store.image_hold_recovery_enabled(),
+				journal_outer_edges: f.store.journal_outer_edges_enabled(),
 			},
 		)
 		.await?;
@@ -1376,6 +1377,7 @@ fn carried_seats(
 						request: id.to_string(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
 						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Agent,
 						text: request.text().to_string(),

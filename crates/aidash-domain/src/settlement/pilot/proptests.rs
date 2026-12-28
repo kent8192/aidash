@@ -686,3 +686,25 @@ fn a_receipt_opens_only_its_own_queue() {
 		QueueAdmissionDecision::HoldWaitingForPilot { .. }
 	));
 }
+
+#[test]
+fn changing_endpoints_does_not_renew_a_deadline_or_clear_the_intervention() {
+	let mut rig = started(SMALL, &[6]);
+	rig.read_sample();
+	let change = Step::Reconfigure {
+		side: 0,
+		threshold: 1,
+		fresh: true,
+	};
+	rig.accept([
+		conclude(Finding::Unverifiable),
+		Step::Advance { secs: 1 },
+		change,
+	]);
+	assert_eq!(rig.view().window, Some((0, DEADLINE)));
+	rig.accept([Step::Advance { secs: 1 }, change]);
+	assert_eq!(
+		rig.view().items[5].verdict,
+		Verdict::Operator(PilotInterventionReason::UnverifiableDeadlineExceeded)
+	);
+}

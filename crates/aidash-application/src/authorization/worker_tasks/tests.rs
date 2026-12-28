@@ -2,14 +2,13 @@ use super::*;
 use crate::ports::authorization::worker_tasks::WorkerTaskScope;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	RunControl, RunPhase, TaskStatus,
+	coordination::{self, task::TaskRefusal},
+	tool::ReceiptRefusal,
+};
+use aidash_domain::{
 	generation::requests::Request,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
 	policy::Resource,
-};
-use aidash_domain::{
-	coordination::{self, task::TaskRefusal},
-	tool::ReceiptRefusal,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -33,24 +32,15 @@ fn refusal(error: &Error) -> &TaskRefusal {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "producer".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 5,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 fn input() -> NewTask {
@@ -98,7 +88,7 @@ fn generated() -> Request {
 		agent_id: "generated".into(),
 		agent_version: "1".into(),
 		definition: json!({}),
-		status: "PENDING_APPROVAL".into(),
+		status: aidash_domain::generation::lifecycle::GenerationRequestStatus::PendingApproval,
 		reason: "reason".into(),
 		depth: 1,
 		quota_released: false,
@@ -145,19 +135,9 @@ fn scope() -> Scope {
 			thread_id: id(3),
 			title: "saved child".into(),
 			description: "saved description".into(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "producer".into(),
-			dependencies: vec![],
 			parent_id: Some(id(2)),
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: Utc::now(),
+			..crate::test_support::open_task("producer".into(), Utc::now())
 		},
 		origin: CreatedTaskOrigin {
 			source_run_id: id(1),

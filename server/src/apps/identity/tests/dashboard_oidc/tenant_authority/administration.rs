@@ -25,17 +25,13 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 			"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	t.d.federation
-		.registry
-		.register(&tenant, entry)
-		.await
-		.unwrap();
+	crate::common::register_entry(&t.d.federation.registry, &tenant, entry).await;
 	for (route, update) in [
 		("subnode-limits", json!({"remote_runs_may_create":true})),
 		("credential-maximum", json!({"seconds":7200})),
 		(
 			"goal-judge-model",
-			json!({"model":model,"investigation":{
+			json!({"model":model,"goal_judge_models":[model],"require_distinct_judge_family":false,"investigation":{
 				"defaults":{"dispatches":32,"active_seconds":600},
 				"ceilings":{"dispatches":45,"active_seconds":1200},
 				"tasks":{"00000000-0000-0000-0000-000000000001":{"dispatches":42,"active_seconds":800}},
@@ -99,6 +95,7 @@ async fn members_read_tenant_limits_and_only_an_authorized_mapping_can_change_th
 			);
 			let mut over = update.clone();
 			over["model"] = Value::Null;
+			over["goal_judge_models"] = json!([]);
 			over["investigation"]["queues"]["00000000-0000-0000-0000-000000000002"]["pages"]["dispatches"] =
 				json!(46);
 			let (status, denied) =

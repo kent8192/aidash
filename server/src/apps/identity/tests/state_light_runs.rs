@@ -1,9 +1,9 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 //! Run lists expose aggregates, while the detail endpoint retains context.
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -87,8 +87,8 @@ async fn all_run_lists_are_light_and_detail_still_has_context(
 	common::cleanup(f, &url, &schema).await;
 }
 
-#[path = "../../execution/tests/support/statements.rs"]
-mod statements;
+#[allow(unused_imports)]
+use aidash_server_test_support::statements;
 
 /// A single result can still have many shared dependencies before pagination.
 #[rstest::rstest]
@@ -104,7 +104,12 @@ async fn task_run_list_and_detail_bound_sql_round_trips_and_respect_revocation(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut bundle, token, root) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, root).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, root).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let claim = async |title: &str| {
 		let (status, task) = common::post(
 			&app,

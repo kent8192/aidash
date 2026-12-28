@@ -5,16 +5,15 @@
 //! authority while the Run is active, cancels it through the real endpoint, and
 //! then makes the write the call would make.
 use super::*;
+use aidash_server::database::test_root;
 
 fn note(case: &str, what: &str, value: impl std::fmt::Debug) {
 	eprintln!("#781 {case} | {what} | {value:?}");
 }
 
 async fn cancel(app: &common::TestApplication, token: &str, run: Uuid) -> (u16, Value) {
-	request(
-		app,
+	app.post_as(
 		token,
-		"POST",
 		&format!("/api/executions/{run}/control"),
 		json!({"action":"cancel"}),
 	)
@@ -23,7 +22,7 @@ async fn cancel(app: &common::TestApplication, token: &str, run: Uuid) -> (u16, 
 
 /// What the person sees of `request` on every surface that lists questions.
 async fn person_sees(case: &str, app: &common::TestApplication, token: &str, run: Uuid, id: Uuid) {
-	let (status, state) = request(app, token, "GET", "/api/state", Value::Null).await;
+	let (status, state) = app.get_as(token, "/api/state").await;
 	let shown: Vec<Value> = state["human_requests"]
 		.as_array()
 		.cloned()
@@ -41,14 +40,9 @@ async fn person_sees(case: &str, app: &common::TestApplication, token: &str, run
 			.collect::<Vec<_>>(),
 	);
 	for query in ["", "?state=pending", &format!("?run={run}&state=pending")] {
-		let (status, page) = request(
-			app,
-			token,
-			"GET",
-			&format!("/api/human-requests{query}"),
-			Value::Null,
-		)
-		.await;
+		let (status, page) = app
+			.get_as(token, &format!("/api/human-requests{query}"))
+			.await;
 		let listed = page["items"]
 			.as_array()
 			.or(page.as_array())
@@ -59,14 +53,7 @@ async fn person_sees(case: &str, app: &common::TestApplication, token: &str, run
 			(status, listed),
 		);
 	}
-	let (status, run_body) = request(
-		app,
-		token,
-		"GET",
-		&format!("/api/executions/{run}"),
-		Value::Null,
-	)
-	.await;
+	let (status, run_body) = app.get_as(token, &format!("/api/executions/{run}")).await;
 	note(
 		case,
 		"GET /api/executions/{run} status, phase, control",
@@ -79,14 +66,13 @@ async fn person_sees(case: &str, app: &common::TestApplication, token: &str, run
 }
 
 async fn answer(_case: &str, app: &common::TestApplication, token: &str, id: Uuid) {
-	let (status, body) = request(
-		app,
-		token,
-		"POST",
-		&format!("/api/human-requests/{id}/answer"),
-		json!("an answer after the cancel"),
-	)
-	.await;
+	let (status, body) = app
+		.post_as(
+			token,
+			&format!("/api/human-requests/{id}/answer"),
+			json!("an answer after the cancel"),
+		)
+		.await;
 	assert_eq!(status, 409, "closed request answer: {body}");
 }
 
@@ -128,14 +114,9 @@ async fn m1_a_question_the_run_waits_on_when_it_is_cancelled(
 	person_sees(&format!("{case} / before cancel"), app, &token, run.id, id).await;
 	let (status, body) = cancel(app, &token, run.id).await;
 	assert_eq!(status, 200, "cancel: {body}");
-	let (status, page) = request(
-		app,
-		&token,
-		"GET",
-		"/api/human-requests?state=pending",
-		Value::Null,
-	)
-	.await;
+	let (status, page) = app
+		.get_as(&token, "/api/human-requests?state=pending")
+		.await;
 	assert_eq!(status, 200);
 	assert!(
 		!page["items"]
@@ -146,14 +127,12 @@ async fn m1_a_question_the_run_waits_on_when_it_is_cancelled(
 			.any(|item| item["id"] == json!(id))
 	);
 	// `/api/state` lists pending requests only (#664); the closed one is answered.
-	let (status, answered) = request(
-		app,
-		&token,
-		"GET",
-		&format!("/api/human-requests?state=answered&run={}", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, answered) = app
+		.get_as(
+			&token,
+			&format!("/api/human-requests?state=answered&run={}", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{answered}");
 	let closed = answered["items"]
 		.as_array()
@@ -177,7 +156,11 @@ async fn m1_a_question_the_run_waits_on_when_it_is_cancelled(
 	)
 	.await;
 	answer(case, app, &token, id).await;
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run after answer: phase, control",
@@ -199,7 +182,7 @@ async fn m2_a_question_written_after_the_cancel(
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let app = &t.application.application;
-	let authority = StepAuthority::begin(&f, &run).await;
+	let authority = test_root(async |outside| StepAuthority::begin(outside, &f, &run).await).await;
 	note(case, "authority begun while active", authority.is_ok());
 	let (status, body) = cancel(app, &token, run.id).await;
 	assert_eq!(status, 200, "cancel: {body}");
@@ -234,7 +217,11 @@ async fn m2_a_question_written_after_the_cancel(
 		.await,
 		0
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run: phase, control",
@@ -257,7 +244,9 @@ async fn m3_a_sampling_approval_opened_after_the_cancel(
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let app = &t.application.application;
-	let authority = StepAuthority::begin(&f, &run).await.unwrap();
+	let authority = test_root(async |outside| StepAuthority::begin(outside, &f, &run).await)
+		.await
+		.unwrap();
 	let (status, body) = cancel(app, &token, run.id).await;
 	assert_eq!(status, 200, "cancel: {body}");
 	let request = aidash_application::capabilities::approvals::SamplingApprovalRequest {
@@ -311,7 +300,11 @@ async fn m3_a_sampling_approval_opened_after_the_cancel(
 			})
 			.collect::<Vec<_>>(),
 	);
-	let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let current = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	note(
 		case,
 		"Run: phase, control",

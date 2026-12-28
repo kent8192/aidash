@@ -1,8 +1,11 @@
+import type { Duty } from "./duties-model";
+import { ReviewOverride } from "./completion-settings";
 import { PlaybookAuthoringField } from "./topology/playbook-editor";
 import { PlaybookReading } from "./topology/playbook-view";
 import { startThread } from "./topology/api";
 import {
   editablePlaybook,
+  openDuties,
   openSeats,
   playbookViolations,
   violationsFromError,
@@ -63,7 +66,7 @@ import {
 import { ReferenceName } from "./record-view";
 import { AgentDocuments, type DocumentInput } from "./agent-documents";
 import { AgentPluginImport } from "./agent-plugin-import";
-import { agentPlugins } from "./agent-plugins";
+
 import type { ReferenceDocument } from "./generated/models";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -168,6 +171,33 @@ export function RequestForm({
       ? editablePlaybook(chosenEntries[0].config)
       : null;
   const openSeatList = chosenDoc ? openSeats(chosenDoc) : [];
+  // A Playbook may leave a standing Duty for its user to choose (#1659).
+  const dutyChoices = chosenEntries.flatMap((entry) => {
+    const doc = editablePlaybook(entry.config);
+    return doc
+      ? openDuties(doc).map(({ key, duty }) => ({
+          playbook: entry.id,
+          key,
+          duty,
+        }))
+      : [];
+  });
+  const [standing, setStanding] = useState<Record<string, string>>({});
+  const standingKey = (playbook: string, key: string) =>
+    JSON.stringify([playbook, key]);
+  const standingDuties: Record<string, Record<string, string>> = {};
+  for (const { playbook, key } of dutyChoices) {
+    const duty = standing[standingKey(playbook, key)];
+    if (duty) (standingDuties[playbook] ??= {})[key] = duty;
+  }
+  const ownDuties = useQuery({
+    queryKey: ["duties", { kind: "mine" }, "choose", transportGeneration()],
+    enabled: !configurator && dutyChoices.length > 0,
+    queryFn: () => apiFetch<Duty[]>("/api/duties?scope=mine"),
+  });
+  const unchosenDuties = dutyChoices.filter(
+    ({ playbook, key }) => !standing[standingKey(playbook, key)],
+  );
   // "As written" is a person's choice, and only for one Playbook the host can
   // run without filling a seat (contract §3).
   const asWrittenBlocked =
@@ -181,13 +211,18 @@ export function RequestForm({
             ? t("playbookAsWrittenOpenSeat") +
               ": " +
               openSeatList.map(([task, seat]) => task + "/" + seat).join(", ")
-            : "";
+            : unchosenDuties.length
+              ? t("playbookAsWrittenOpenDuty") +
+                ": " +
+                unchosenDuties.map(({ key }) => key).join(", ")
+              : "";
   const useMode =
     playbookUse === "as_written" && !asWrittenBlocked
       ? "as_written"
       : "adapted";
   // A named Scratch Space keeps this request's files apart from the Node's
   // shared space; the Conductor cannot change it later (#1271 decision 44).
+  const [review, setReview] = useState<boolean | null>(null);
   const [scratchChoice, setScratchChoice] = useState<{
     node: string | undefined;
     id: string;
@@ -228,8 +263,14 @@ export function RequestForm({
                         ? {
                             playbooks: chosen.map(ref),
                             playbook_use: useMode,
+                            ...(Object.keys(standingDuties).length
+                              ? { standing_duties: standingDuties }
+                              : {}),
                           }
                         : {}),
+                      completion_review: configurator
+                        ? undefined
+                        : (review ?? undefined),
                       scratch_space_id:
                         !configurator && scratchId ? scratchId : undefined,
                     },
@@ -291,6 +332,34 @@ export function RequestForm({
           })}
         </fieldset>
       )}
+      {!configurator &&
+        dutyChoices.map(({ playbook, key, duty }) => (
+          <div key={standingKey(playbook, key)} className="grid gap-1">
+            <Field label={t("playbookChooseDuty") + " · " + key}>
+              <NativeSelect
+                value={standing[standingKey(playbook, key)] ?? ""}
+                onChange={(event) =>
+                  setStanding({
+                    ...standing,
+                    [standingKey(playbook, key)]: event.target.value,
+                  })
+                }
+              >
+                <option value="">{t("playbookDutyLater")}</option>
+                {(ownDuties.data ?? [])
+                  .filter(
+                    (own) => own.status === "active" && !own.document_seat,
+                  )
+                  .map((own) => (
+                    <option key={own.id} value={own.id}>
+                      {own.title}
+                    </option>
+                  ))}
+              </NativeSelect>
+            </Field>
+            <Hint>{duty.description || duty.why}</Hint>
+          </div>
+        ))}
       {chosen.length > 0 && (
         <fieldset className="grid gap-1">
           <legend>{t("playbookUse")}</legend>
@@ -344,6 +413,7 @@ export function RequestForm({
                 ))}
             </NativeSelect>
           </Field>
+          <ReviewOverride value={review} change={setReview} />
           {!scratchId && <Hint>{t("scratchNodeVisibility")}</Hint>}
           {spaces.isLoading && <Hint>{t("scratchLoading")}</Hint>}
           {spaces.isError && (
@@ -660,6 +730,7 @@ export function EntityForm({
             if (thresholdError) throw new Error(thresholdError);
             const modelConfigInput: {
               model_id: string;
+              model_family?: string;
               endpoint: string;
               reasoning_effort: string | null;
               context_window: number;
@@ -670,6 +741,9 @@ export function EntityForm({
               cost: unknown;
             } = {
               model_id: s("model_id"),
+              ...(modelSource === "keyless" && s("model_family")
+                ? { model_family: s("model_family") }
+                : {}),
               endpoint: s("endpoint"),
               reasoning_effort: s("reasoning_effort") || null,
               context_window: windowCheck.value,
@@ -754,7 +828,6 @@ export function EntityForm({
               core.bindings,
               data.registry,
               registryDeployment(data),
-              agentPlugins({ kind, config: pluginConfig }) ?? [],
             )
           )
             throw new Error(t("agentNeedsSkill"));
@@ -1054,6 +1127,10 @@ export function EntityForm({
                       onChange={(event) => setModelName(event.target.value)}
                     />
                   </Field>
+                  <Field label={t("modelFamily")}>
+                    <Input name="model_family" placeholder="qwen" />
+                  </Field>
+                  <Hint>{t("modelFamilyHelp")}</Hint>
                   <div className={pairClass}>
                     <Field label={t("contextWindow")}>
                       <Input

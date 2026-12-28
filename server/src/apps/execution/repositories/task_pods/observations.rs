@@ -205,25 +205,14 @@ fn evidence_window(
 	Ok(Some((observed_at, settled_at.min(observed_at))))
 }
 
-/// [`poll_with`] on a task that holds no root yet.
-pub(crate) async fn poll(store: &Store) -> Result<()> {
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| poll_with(outside, store).await,
-	))
-	.await
-}
-
 /// Poll the Runner once and apply what it saw.
-pub(crate) async fn poll_with(
-	outside: &mut aidash_application::OutsideTx,
-	store: &Store,
-) -> Result<()> {
+pub(crate) async fn poll(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("pod_observations");
 	let (boot, after) = (*CURSOR.lock().expect("cursor")).unwrap_or((Uuid::nil(), 0));
 	// Capture candidates before asking the Runner. An overlapping poll can
 	// establish a claim while this request is in flight. Never infer absence
 	// for that new claim from this request's older inventory.
-	let (pods, layers) = candidates(store).await?;
+	let (pods, layers) = candidates(outside, store).await?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
 	let reply = runner.request(outside, "GET", &path, None).await?;
@@ -313,7 +302,7 @@ pub(crate) async fn poll_with(
 	}
 	let mut batch = Delivery::default();
 	for report in &reports {
-		if let Err(error) = route(store, &mut batch, report).await {
+		if let Err(error) = route(outside, store, &mut batch, report).await {
 			batch.defer(error);
 		}
 	}
@@ -321,6 +310,9 @@ pub(crate) async fn poll_with(
 	// advance the cursor until every delivery committed.
 	*WARM_POOL_SIZE.lock().expect("warm pool size") = Some(poll.warm_pool_size);
 	outbox::wake();
+	if batch.wake_fold {
+		super::fold::wake();
+	}
 	if let Some(error) = batch.error {
 		return Err(error);
 	}
@@ -328,19 +320,22 @@ pub(crate) async fn poll_with(
 	Ok(())
 }
 
-async fn candidates(store: &Store) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
-	let mut tx = store.control_pool.begin(&scope()).await?;
+async fn candidates(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
+	let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_id().is_not_null())
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
 	let mut layers = TaskLayer::objects()
 		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	heartbeat::overlay(&mut *tx, &mut pods, &mut layers).await?;
+	heartbeat::overlay(&mut **tx, &mut pods, &mut layers).await?;
 	tx.commit().await?;
 	Ok((pods, layers))
 }
@@ -569,6 +564,7 @@ fn note_orphans<'a>(
 struct Delivery {
 	blocked: HashSet<Uuid>,
 	error: Option<Error>,
+	wake_fold: bool,
 }
 
 impl Delivery {
@@ -580,15 +576,20 @@ impl Delivery {
 }
 
 /// A node loss goes to every slot with a Pod on that node.
-async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<()> {
+async fn route(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	batch: &mut Delivery,
+	report: &Report,
+) -> Result<()> {
 	let observation = &report.observation;
 	match &observation.kind {
 		ObservationKind::NodeGone { node, .. } => {
-			let mut tx = store.control_pool.begin(&scope()).await?;
+			let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 			let pods = TaskPod::objects()
 				.filter(TaskPod::field_id().is_not_null())
 				.order_by(&["id"])
-				.all_with_executor(&mut *tx)
+				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?;
 			tx.commit().await?;
@@ -597,7 +598,7 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 				let there = pod.node.as_ref() == Some(node)
 					|| retiring.iter().any(|old| old.node.as_ref() == Some(node));
 				if there {
-					apply_to(store, batch, pod.layer_id, Some(pod.id), report).await;
+					apply_to(outside, store, batch, pod.layer_id, Some(pod.id), report).await;
 				}
 			}
 			Ok(())
@@ -623,10 +624,10 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 				Some(layer) => Some(layer),
 				None => match observation.pod_id {
 					Some(pod) => {
-						let mut tx = store.control_pool.begin(&scope()).await?;
+						let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
 						let row = TaskPod::objects()
 							.filter(TaskPod::field_id().eq(pod))
-							.all_with_executor(&mut *tx)
+							.all_with_executor(&mut **tx)
 							.await
 							.map_err(DbError::from)?
 							.pop();
@@ -647,13 +648,14 @@ async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<(
 					None => None,
 				},
 			};
-			apply_to(store, batch, layer, observation.pod_id, report).await;
+			apply_to(outside, store, batch, layer, observation.pod_id, report).await;
 			Ok(())
 		}
 	}
 }
 
 async fn apply_to(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	batch: &mut Delivery,
 	layer: Option<Uuid>,
@@ -661,19 +663,23 @@ async fn apply_to(
 	report: &Report,
 ) {
 	let subject = layer.or(pod).unwrap_or_default();
-	if batch.blocked.contains(&subject) {
+	if batch.blocked.contains(&subject) || !outside.is_usable() {
 		return;
 	}
 	let result = sweep::attempt("pod_observation", subject, async {
-		let mut tx = store.control_pool.begin(&scope()).await?;
-		ingest(&mut tx, layer, pod, report).await?;
+		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
+		let wake_fold = ingest_report(&mut tx, layer, pod, report).await?;
 		tx.commit().await?;
-		Ok(())
+		Ok(wake_fold)
 	})
 	.await;
-	if let Err(error) = result {
-		batch.blocked.insert(subject);
-		batch.defer(error);
+	match result {
+		Ok(true) => batch.wake_fold = true,
+		Ok(false) => {}
+		Err(error) => {
+			batch.blocked.insert(subject);
+			batch.defer(error);
+		}
 	}
 }
 
@@ -707,17 +713,36 @@ pub(super) fn hold_volume_gone_after_load(
 }
 
 /// Apply `report` to the slot of `layer`, or to the Warm Pod `pod`, in `tx`.
+#[cfg(test)]
 pub(super) async fn ingest(
 	tx: &mut crate::database::native::Transaction,
 	layer: Option<Uuid>,
 	pod: Option<Uuid>,
 	report: &Report,
 ) -> Result<()> {
+	ingest_report(tx, layer, pod, report).await?;
+	Ok(())
+}
+
+fn awaiting_ensured_claim(rows: &lifecycle::Rows) -> bool {
+	rows.layer.has_volume
+		&& rows.layer.claim_uid.is_none()
+		&& rows.pod.as_ref().is_some_and(|pod| {
+			pod.ensured_at.is_some() && PodState::parse(&pod.state).is_some_and(PodState::live)
+		})
+}
+
+async fn ingest_report(
+	tx: &mut crate::database::native::Transaction,
+	layer: Option<Uuid>,
+	pod: Option<Uuid>,
+	report: &Report,
+) -> Result<bool> {
 	let observation = &report.observation;
 	// The lease counts from when the Runner saw the Pod.
 	let now = lifecycle::clock(observation.observed_at.min(Utc::now()));
 	if heartbeat::renew(tx, layer, pod, report, now).await? {
-		return Ok(());
+		return Ok(false);
 	}
 	match layer {
 		Some(layer) => {
@@ -728,7 +753,7 @@ pub(super) async fn ingest(
 					Some(layer),
 					pod,
 				);
-				return Ok(());
+				return Ok(false);
 			};
 			#[cfg(test)]
 			if matches!(observation.kind, ObservationKind::VolumeGone { .. }) {
@@ -767,7 +792,7 @@ pub(super) async fn ingest(
 						Some(layer),
 						pod,
 					);
-					return Ok(());
+					return Ok(false);
 				}
 			}
 			let current = rows.pod.as_ref().is_some_and(|p| {
@@ -793,10 +818,22 @@ pub(super) async fn ingest(
 			}
 			let tenant = rows.layer.tenant.clone();
 			let task = rows.layer.task_id;
+			let awaited_claim = awaiting_ensured_claim(&rows);
 			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation.clone()), now).await?;
+			let wake_fold = applied.step.ignored.is_none()
+				&& awaited_claim
+				&& !awaiting_ensured_claim(&applied.rows);
 			if applied.step.ignored.is_none() {
-				record_capacity(tx, &tenant, task, current, report).await?;
+				record_capacity(
+					tx,
+					&tenant,
+					applied.rows.layer.scratch_space_id,
+					task,
+					current,
+					report,
+				)
+				.await?;
 				if current
 					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
 					&& let Some(base) = &report.base
@@ -807,6 +844,7 @@ pub(super) async fn ingest(
 						.await?;
 				}
 			}
+			return Ok(wake_fold);
 		}
 		None => match pod {
 			Some(pod) => {
@@ -835,7 +873,7 @@ pub(super) async fn ingest(
 			),
 		},
 	}
-	Ok(())
+	Ok(false)
 }
 
 /// Compute and attach the UID-bound base-update decision (ADR 0235).
@@ -914,13 +952,14 @@ fn identify_bare_node(row: &mut TaskPod, uid: &str, seen: &str) {
 async fn record_capacity(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
+	space: Uuid,
 	task: Uuid,
 	current: bool,
 	report: &Report,
 ) -> Result<()> {
 	match (&report.observation.kind, report.capacity) {
 		(ObservationKind::PodStarted { .. }, Some(Some(capacity))) if current => {
-			waits::record_reported(tx, tenant, task, capacity.kind(), capacity.reason()).await
+			waits::record_pod_capacity(tx, tenant, space, task, capacity).await
 		}
 		(ObservationKind::PodStarted { .. }, Some(None)) if current => {
 			waits::clear_reported(tx, task).await

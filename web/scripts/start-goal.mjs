@@ -1,3 +1,4 @@
+import { chromiumOptions } from "../playwright-browser.mjs";
 import { chromium, expect } from "@playwright/test";
 // Only a Tenant subject sends requests (#371); golden_path.py passes its credential.
 // A Node request opens the Thread and its Root Task for manual assignment.
@@ -9,7 +10,7 @@ if (!token || !tenant || !subject)
     "AIDASH_E2E_TOKEN, AIDASH_E2E_TENANT and AIDASH_E2E_SUBJECT are required",
   );
 const mapping = "acceptance-mapping";
-const browser = await chromium.launch();
+const browser = await chromium.launch(chromiumOptions);
 try {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1000 },

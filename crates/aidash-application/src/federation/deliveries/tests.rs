@@ -3,7 +3,7 @@ use aidash_domain::ForbiddenReason;
 use aidash_domain::{identity::commands::Binding, policy::Resource};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 struct Scope {
 	binding: Option<Binding>,
@@ -20,21 +20,10 @@ fn scope() -> Scope {
 		task: Task {
 			id: Uuid::from_u128(2),
 			thread_id: Uuid::from_u128(3),
-			title: String::new(),
-			description: String::new(),
 			status: TaskStatus::Claimed,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
 			owner: Some(aidash_domain::agent_subject("aidash://peer", "agent", "1")),
-			created_by: "root".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 8,
-			created_at: chrono::Utc::now(),
+			..crate::test_support::open_task("root".into(), chrono::Utc::now())
 		},
 		calls: vec![],
 	}

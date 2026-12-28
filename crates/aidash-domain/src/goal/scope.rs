@@ -184,22 +184,6 @@ impl ScopedItemInput {
 	}
 }
 
-// The pinned queue contract returns either legacy requirements or a fallible
-// projection that binds typed media before it reaches the judge.
-trait ProjectEvidence {
-	fn project(self) -> Result<Vec<EvidenceRequirement>>;
-}
-impl ProjectEvidence for Vec<EvidenceRequirement> {
-	fn project(self) -> Result<Vec<EvidenceRequirement>> {
-		Ok(self)
-	}
-}
-impl ProjectEvidence for std::result::Result<Vec<EvidenceRequirement>, String> {
-	fn project(self) -> Result<Vec<EvidenceRequirement>> {
-		self.map_err(Error::Invalid)
-	}
-}
-
 /// Authoritative scope passed to the Goal judge request builder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "scope", rename_all = "snake_case")]
@@ -280,7 +264,7 @@ impl GoalScope {
 			item_instruction: spec.instruction.clone(),
 			assigned_inputs,
 			criteria,
-			evidence_requirements: load_balancing.effective_evidence(spec).project()?,
+			evidence_requirements: Vec::new(),
 			revision,
 		})
 	}
@@ -312,7 +296,7 @@ impl GoalScope {
 				item_instruction,
 				assigned_inputs,
 				criteria,
-				evidence_requirements,
+				evidence_requirements: _,
 				revision,
 			} => {
 				let inputs: Vec<Value> = assigned_inputs
@@ -328,7 +312,6 @@ impl GoalScope {
 					"assigned_inputs": inputs,
 					"criteria": criteria.criteria().as_str(),
 					"criteria_origin": criteria.origin_str(),
-					"evidence_requirements": evidence_requirements,
 				});
 				if matches!(criteria, WorkQueueCriteria::QueueShared(_)) {
 					payload["boundary_instruction"] = json!(format!(
@@ -355,6 +338,7 @@ mod tests {
 			scaling: Some(QueueScaling::default()),
 			completion_criteria: criteria.into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "parallel work".into(),
 		}
 	}
@@ -421,7 +405,7 @@ mod tests {
 	}
 
 	#[test]
-	fn work_queue_scope_projects_effective_evidence_with_dedup_and_input_substitution() {
+	fn pinned_legacy_proof_selectors_do_not_block_or_enter_the_judge_scope() {
 		let shared_file = EvidenceRequirement::File {
 			path: "part.md".into(),
 			participant: None,
@@ -442,22 +426,10 @@ mod tests {
 			},
 		];
 
-		let drive = json!({"kind":"drive","node":"calm-river-abcd1234","path":"input/ch-03.pdf"});
-		let mut expected = json!("input/ch-03.pdf");
-		if let Ok(inputs) = serde_json::from_value(json!([drive])) {
-			assert!(GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).is_err());
-			spec.inputs = serde_json::from_value(json!([drive, drive])).unwrap();
-			assert!(GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).is_err());
-			spec.inputs = inputs;
-			expected = drive;
-		}
-		let scope = GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).unwrap();
-		let payload = scope.judge_payload();
-		let reqs = payload["evidence_requirements"].as_array().unwrap();
-		assert_eq!(reqs.len(), 3);
-		assert_eq!(reqs[0]["kind"], "file");
-		assert_eq!(reqs[1]["source"], expected);
-		assert_eq!(payload["assigned_inputs"][0]["value"], expected);
-		assert_eq!(reqs[2]["kind"], "read_back");
+		let payload = GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1))
+			.unwrap()
+			.judge_payload();
+		assert!(payload.get("evidence_requirements").is_none());
+		assert_eq!(payload["assigned_inputs"][0]["value"], "input/ch-03.pdf");
 	}
 }

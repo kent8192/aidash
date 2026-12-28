@@ -65,7 +65,7 @@ fn snapshot_of(agent: &AgentBindings, agent_plugins: Vec<PinnedAgentPlugin>) -> 
 	let mut definitions = vec![
 		ResolvedDefinition::new(qualified("model"), entry("model", "model", json!({}))).unwrap(),
 	];
-	let support = agent.exposure_policy().skill_support_tools();
+	let support = agent.exposure_policy().unwrap().skill_support_tools();
 	let mut bindings = vec![];
 	for normalized in root.normalized_bindings(NODE).unwrap() {
 		let target = normalized.binding.target;
@@ -199,7 +199,9 @@ fn attachment_selection_requires_the_current_admitted_tool_and_arguments() {
 
 #[test]
 fn a_definition_without_plugins_keeps_its_bytes_and_its_digest() {
-	let definition = agent();
+	let mut definition = agent();
+	// Preserve the historical bytes from before Agents required an exposure pin.
+	definition.exposure = None;
 
 	let stored = serde_json::to_value(&definition).unwrap();
 
@@ -309,10 +311,10 @@ fn plugin_names_and_digests_are_unique() {
 }
 
 #[rstest]
-#[case::one_with_skills(Some(&["lint"][..]), true)]
+#[case::one_with_skills(Some(&["lint"][..]), false)]
 #[case::one_without_skills(Some(&[][..]), false)]
 #[case::none(None, false)]
-fn empty_instructions_need_a_plugin_that_carries_a_skill(
+fn plugin_skills_do_not_replace_an_eager_skill_binding(
 	#[case] directories: Option<&[&str]>,
 	#[case] accepted: bool,
 ) {
@@ -391,14 +393,18 @@ fn a_run_may_pin_more_than_sixteen_plugin_skills() {
 }
 
 #[test]
-fn an_agent_whose_instructions_are_empty_runs_on_plugin_skills() {
+fn a_plugin_skill_alone_cannot_bootstrap_a_saved_definition() {
 	let plugins = [("acme-tools", &["lint"][..])];
-	let mut definition = agent_with(&plugins);
-	definition.instructions.clear();
-
-	snapshot_of(&definition, pinned_for(&plugins))
-		.validate()
+	let definition = agent_with(&plugins);
+	let mut snapshot = snapshot_of(&definition, pinned_for(&plugins));
+	let root = snapshot
+		.definitions
+		.iter_mut()
+		.find(|item| item.identity == snapshot.agent)
 		.unwrap();
+	root.definition.config["instructions"] = json!("");
+	root.digest = crate::registry::rules::digest(&serde_json::to_value(&root.definition).unwrap());
+	assert!(snapshot.validate().is_err());
 }
 
 #[test]
@@ -454,7 +460,7 @@ fn a_pinned_skill_must_be_a_valid_unchanged_direct_skill() {
 fn plugin_skills_require_the_skill_support_tools() {
 	let plugins = [("acme-tools", &["lint"][..])];
 	let mut definition = agent_with(&plugins);
-	definition.remove_default.push("skill_read".into());
+	definition.remove_default.push("skill_asset_read".into());
 
 	let error = refusal(&snapshot_of(&definition, pinned_for(&plugins)));
 
@@ -469,7 +475,7 @@ fn plugin_skills_promote_the_skill_support_tools() {
 	let support = snapshot
 		.bindings
 		.iter_mut()
-		.find(|binding| binding.identity == QualifiedRef::builtin(NODE, "skill_read"))
+		.find(|binding| binding.identity == QualifiedRef::builtin(NODE, "skill_asset_read"))
 		.unwrap();
 	assert_eq!(support.origin, BindingOrigin::SkillSupport);
 	support.origin = BindingOrigin::Default;

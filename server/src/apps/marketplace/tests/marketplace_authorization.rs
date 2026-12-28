@@ -1,17 +1,20 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
-use futures_util::FutureExt;
-#[path = "../../execution/tests/support/catalog_wait.rs"]
-mod catalog_wait;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{Authorization, policy::PolicyBundle},
 	federation::Federation,
 	registry::{EntityRef, Entry},
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::catalog_wait;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::TestApplication as Router;
+use common::native_application as application_fixture;
 use common::request;
+use futures_util::FutureExt;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -46,7 +49,11 @@ async fn policy(f: &Federation, tenant: &str, revision: i64, mut value: Value) {
 		common::tenant_root(f, tenant).await;
 		0
 	} else {
-		let current = authorization.snapshot(tenant).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			authorization.snapshot(outside, tenant).await
+		})
+		.await
+		.unwrap();
 		let existing = serde_json::to_value(&current.bundle).unwrap();
 		for (name, subject) in existing["subjects"].as_object().unwrap() {
 			if subject["kind"] == "agent" && value["subjects"].get(name).is_none() {
@@ -67,10 +74,13 @@ async fn policy(f: &Federation, tenant: &str, revision: i64, mut value: Value) {
 }
 async fn token(f: &Federation, tenant: &str, kind: &str) -> String {
 	policy(f, tenant, 0, bundle(tenant, kind)).await;
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential(tenant, "viewer", 3600, "deployment_administrator")
+	test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token
@@ -83,16 +93,25 @@ fn trace_errors() {
 }
 async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 	let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	if f.registry
-		.get(&name, &entry.id, &entry.version)
-		.await
-		.is_err()
+	if aidash_server::database::test_root(async |outside| {
+		f.registry
+			.get(outside, &name, &entry.id, &entry.version)
+			.await
+	})
+	.await
+	.is_err()
 	{
 		for source in ["a", "b", "c"] {
 			let source = aidash_domain::tenancy::TenantName::new(source).unwrap();
-			if let Ok(mut copy) = f.registry.get(&source, &entry.id, &entry.version).await {
+			if let Ok(mut copy) = aidash_server::database::test_root(async |outside| {
+				f.registry
+					.get(outside, &source, &entry.id, &entry.version)
+					.await
+			})
+			.await
+			{
 				copy.binding_normalization = None;
-				f.registry.register(&name, copy).await.unwrap();
+				crate::common::register_entry(&f.registry, &name, copy).await;
 				break;
 			}
 		}
@@ -116,7 +135,7 @@ async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 	.unwrap();
 }
 async fn publish(app: &Router, token: &str, id: &str) -> Value {
-	let result=request(app,token,"POST","/api/marketplace/packages",json!({"source":reference(id),"package_id":"shared-name","author":"display only","idempotency_key":Uuid::new_v4()})).await;
+	let result=app.post_as(token, "/api/marketplace/packages", json!({"source":reference(id),"package_id":"shared-name","author":"display only","idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(result.0, 200, "{result:?}");
 	result.1
 }
@@ -124,10 +143,8 @@ fn install_input(package: &Value) -> Value {
 	json!({"digest":package["digest"],"config":{},"idempotency_key":Uuid::new_v4()})
 }
 async fn install(app: &Router, token: &str, package: &Value, input: &Value) -> (u16, Value) {
-	request(
-		app,
+	app.post_as(
 		token,
-		"POST",
 		&format!(
 			"/api/marketplace/packages/{}/install",
 			package["key"].as_str().unwrap()
@@ -147,14 +164,17 @@ async fn activate(
 	catalog: i64,
 	enabled: bool,
 ) -> (u16, Value) {
-	let approver = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential(tenant, "viewer", 3600, "deployment_administrator")
+	let approver = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, tenant, "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
-	request(app,&approver,"POST",&format!("/api/marketplace/installations/{}/activation",installation["installation"]["id"].as_str().unwrap()),json!({"tenant":tenant,"revision":revision,"expected_activation_revision":pointer,"expected_catalog_revision":catalog,"enabled":enabled})).await
+	app.post_as(&approver, &format!("/api/marketplace/installations/{}/activation",installation["installation"]["id"].as_str().unwrap()), json!({"tenant":tenant,"revision":revision,"expected_activation_revision":pointer,"expected_catalog_revision":catalog,"enabled":enabled})).await
 }
 fn deny(mut value: Value, actions: Value) -> Value {
 	value["policies"].as_array_mut().unwrap().push(json!({"id":"deny","effect":"deny","subjects":{"any":true},"actions":actions,"resources":{"kinds":["*"]}}));
@@ -168,9 +188,7 @@ fn deny(mut value: Value, actions: Value) -> Value {
 #[case("service")]
 #[tokio::test]
 async fn tenant_publication_pending_installation_and_revisions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] kind: &str,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -179,44 +197,32 @@ async fn tenant_publication_pending_installation_and_revisions(
 	let a = token(&f, "a", kind).await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("source-a"),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("source-b"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("source-a"),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("source-b"),
+	)
+	.await;
 	approve(&f, "a", &reference("source-a")).await;
 	approve(&f, "b", &reference("source-b")).await;
 	let pa = publish(&app, &a, "source-a").await;
 	let pb = publish(&app, &b, "source-b").await;
 	assert_ne!(pa["key"], pb["key"]);
-	let list = request(&app, &a, "GET", "/api/marketplace/packages", Value::Null).await;
+	let list = app.get_as(&a, "/api/marketplace/packages").await;
 	assert_eq!(list.0, 200);
 	assert_eq!(list.1.as_array().unwrap().len(), 1);
 	assert_eq!(list.1[0]["owner_tenant"], "a");
-	let missing = request(
-		&app,
-		&a,
-		"GET",
-		"/api/marketplace/packages/missing",
-		Value::Null,
-	)
-	.await;
+	let missing = app.get_as(&a, "/api/marketplace/packages/missing").await;
 	assert_eq!(
-		request(
-			&app,
+		app.get_as(
 			&a,
-			"GET",
 			&format!("/api/marketplace/packages/{}", pb["key"].as_str().unwrap()),
-			Value::Null
 		)
 		.await,
 		missing
@@ -259,14 +265,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let listed = request(
-		&app,
-		&a,
-		"GET",
-		"/api/marketplace/installations",
-		Value::Null,
-	)
-	.await;
+	let listed = app.get_as(&a, "/api/marketplace/installations").await;
 	assert_eq!(
 		listed.0, 200,
 		"foreign data affected the tenant list: {listed:?}"
@@ -274,15 +273,9 @@ async fn tenant_publication_pending_installation_and_revisions(
 	assert_eq!(listed.1.as_array().unwrap().len(), 1);
 	assert_eq!(listed.1[0]["installation"]["id"], id);
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			&format!("/api/marketplace/installations/{id}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&b, &format!("/api/marketplace/installations/{id}"))
+			.await
+			.0,
 		403
 	);
 	assert!(
@@ -307,7 +300,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 		.await
 		.is_err()
 	);
-	let catalog = request(&app, &a, "GET", "/api/registry", Value::Null).await;
+	let catalog = app.get_as(&a, "/api/registry").await;
 	assert!(!catalog.1.to_string().contains(&entry.id));
 	let active = activate(&app, &f, "a", &installed.1, 1, 0, 0, true).await;
 	assert_eq!(active.0, 200, "{active:?}");
@@ -354,42 +347,38 @@ async fn tenant_publication_pending_installation_and_revisions(
 		);
 	}
 	let change = json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/reconfigured","replay":"read_only"}},"idempotency_key":Uuid::new_v4()});
-	let changed = request(
-		&app,
-		&a,
-		"POST",
-		&format!("/api/marketplace/installations/{id}"),
-		change.clone(),
-	)
-	.await;
+	let changed = app
+		.post_as(
+			&a,
+			&format!("/api/marketplace/installations/{id}"),
+			change.clone(),
+		)
+		.await;
 	assert_eq!(changed.0, 200, "{changed:?}");
 	assert_eq!(changed.1["revision"], 2);
 	assert_eq!(changed.1["installation"]["active_revision"], 1);
 	assert_eq!(changed.1["approved"], false);
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"POST",
-			&format!("/api/marketplace/installations/{id}"),
-			change
-		)
-		.await,
+		app.post_as(&a, &format!("/api/marketplace/installations/{id}"), change)
+			.await,
 		changed
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&entry.id,
 				&entry.version
 			)
-			.await
-			.unwrap()
-			.config["transport"]["endpoint"],
+			.await)
+		.await
+		.unwrap()
+		.config["transport"]["endpoint"],
 		"https://tools.example/original"
 	);
-	let current = request(&app, &a, "GET", "/api/registry", Value::Null).await;
+	let current = app.get_as(&a, "/api/registry").await;
 	assert!(current.1.to_string().contains(&entry.id));
 	assert!(
 		!current
@@ -399,7 +388,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 	);
 	let result = activate(&app, &f, "a", &installed.1, 2, 1, 0, true).await;
 	assert_eq!(result.0, 200, "{result:?}");
-	let current = request(&app, &a, "GET", "/api/registry", Value::Null).await;
+	let current = app.get_as(&a, "/api/registry").await;
 	assert!(!current.1.to_string().contains(&entry.id));
 	assert!(
 		current
@@ -409,15 +398,9 @@ async fn tenant_publication_pending_installation_and_revisions(
 	);
 	// Exact old reads survive activation and disappear only on explicit revocation.
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"GET",
-			&format!("/api/registry/{}/{}", entry.id, entry.version),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&a, &format!("/api/registry/{}/{}", entry.id, entry.version))
+			.await
+			.0,
 		200
 	);
 	assert_eq!(
@@ -427,15 +410,9 @@ async fn tenant_publication_pending_installation_and_revisions(
 		200
 	);
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"GET",
-			&format!("/api/registry/{}/{}", entry.id, entry.version),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&a, &format!("/api/registry/{}/{}", entry.id, entry.version))
+			.await
+			.0,
 		403
 	);
 	assert_eq!(
@@ -445,7 +422,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 		200
 	);
 	assert!(
-		!request(&app, &a, "GET", "/api/registry", Value::Null)
+		!app.get_as(&a, "/api/registry")
 			.await
 			.1
 			.to_string()
@@ -467,15 +444,9 @@ async fn tenant_publication_pending_installation_and_revisions(
 	assert_eq!(install(&app, &a, &pa, &input).await.0, 403);
 	// Local committed management/configuration does not require distribution.
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"GET",
-			&format!("/api/marketplace/installations/{id}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&a, &format!("/api/marketplace/installations/{id}"))
+			.await
+			.0,
 		200
 	);
 	common::cleanup(f, &url, &schema).await;
@@ -485,9 +456,7 @@ async fn tenant_publication_pending_installation_and_revisions(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn node_resources_do_not_acquire_subject_credentials(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -496,10 +465,19 @@ async fn node_resources_do_not_acquire_subject_credentials(
 	// A Deployment Administrator holds no Tenant credential authority (#484):
 	// the host-side issuance refuses a Node name as a credential subject too.
 	let node = common::default_node(&f.store, "a").await;
-	let refused = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", node.node.as_str(), 3600, "deployment_administrator")
+	let refused = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(
+			outside,
+			"a",
+			node.node.as_str(),
+			3600,
+			"deployment_administrator",
+		)
+		.await
+	})
 	.await
 	.err()
 	.map(|error| error.to_string());
@@ -509,18 +487,7 @@ async fn node_resources_do_not_acquire_subject_credentials(
 			.is_some_and(|error| error.contains("credential subject must exist and be enabled")),
 		"{refused:?}"
 	);
-	assert_eq!(
-		request(
-			&app,
-			&agent,
-			"GET",
-			"/api/marketplace/packages",
-			Value::Null
-		)
-		.await
-		.0,
-		200
-	);
+	assert_eq!(app.get_as(&agent, "/api/marketplace/packages").await.0, 200);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -528,9 +495,7 @@ async fn node_resources_do_not_acquire_subject_credentials(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn hidden_typed_dependency_and_denial_leave_no_installation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -539,97 +504,70 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Visible agent"},"description":{"en":"Public summary"},"config":{"model":reference("hidden-model"),"instructions":"hello","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	approve(&f, "a", &reference("hidden-model")).await;
 	approve(&f, "a", &reference("agent")).await;
 	let package = publish(&app, &a, "agent").await;
 	let key = package["key"].as_str().unwrap();
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{key}/audience"),
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
 		200
 	);
-	let list = request(&app, &b, "GET", "/api/marketplace/packages", Value::Null).await;
+	let list = app.get_as(&b, "/api/marketplace/packages").await;
 	assert_eq!(list.0, 200);
 	assert_eq!(list.1.as_array().unwrap().len(), 1);
 	assert!(!list.1.to_string().contains("hidden-model"));
 	assert_eq!(list.1[0]["actions"], json!([]));
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			"/api/marketplace/packages?q=hidden-model",
-			Value::Null
-		)
-		.await
-		.1,
+		app.get_as(&b, "/api/marketplace/packages?q=hidden-model")
+			.await
+			.1,
 		json!([])
 	);
-	let denied = request(
-		&app,
-		&b,
-		"GET",
-		&format!("/api/marketplace/packages/{key}"),
-		Value::Null,
-	)
-	.await;
+	let denied = app
+		.get_as(&b, &format!("/api/marketplace/packages/{key}"))
+		.await;
 	assert_eq!(
 		denied,
-		request(
-			&app,
-			&b,
-			"GET",
-			"/api/marketplace/packages/missing",
-			Value::Null
-		)
-		.await
+		app.get_as(&b, "/api/marketplace/packages/missing").await
 	);
 	let input = install_input(&package);
 	assert_eq!(install(&app, &b, &package, &input).await.0, 403);
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			"/api/marketplace/installations",
-			Value::Null
-		)
-		.await
-		.1,
+		app.get_as(&b, "/api/marketplace/installations").await.1,
 		json!([])
 	);
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("b").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	approve(&f, "b", &reference("hidden-model")).await;
 	let mut wrong = input.clone();
@@ -649,18 +587,16 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	)
 	.await;
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{key}/audience"),
-			json!({"expected_revision":2,"tenants":[]})
+			json!({"expected_revision":2,"tenants":[]}),
 		)
 		.await
 		.0,
 		403
 	);
-	assert_eq!(request(&app,&a,"POST","/api/marketplace/packages",json!({"source":reference("agent"),"package_id":"second","author":"a","idempotency_key":Uuid::new_v4()})).await.0,403);
+	assert_eq!(app.post_as(&a, "/api/marketplace/packages", json!({"source":reference("agent"),"package_id":"second","author":"a","idempotency_key":Uuid::new_v4()})).await.0,403);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -668,9 +604,7 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn browse_pages_hidden_versions_before_returning_a_visible_package(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -678,13 +612,12 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("paged-source"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("paged-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("paged-source")).await;
 	let published = publish(&app, &a, "paged-source").await;
 	let source_key = published["key"].as_str().unwrap();
@@ -753,14 +686,9 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 		.await
 		.unwrap();
 	}
-	let (status, page) = request(
-		&app,
-		&a,
-		"GET",
-		"/api/marketplace/packages?q=shared-name&limit=1",
-		Value::Null,
-	)
-	.await;
+	let (status, page) = app
+		.get_as(&a, "/api/marketplace/packages?q=shared-name&limit=1")
+		.await;
 	assert_eq!(status, 200, "{page}");
 	assert_eq!(page.as_array().unwrap().len(), 1);
 	assert_eq!(page[0]["key"], source_key);
@@ -785,9 +713,7 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -796,23 +722,20 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("original"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("original"),
+	)
+	.await;
 	approve(&f, "a", &reference("original")).await;
 	let original = publish(&app, &a, "original").await;
 	let key = original["key"].as_str().unwrap();
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{key}/audience"),
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
@@ -832,83 +755,51 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	};
 	let publication = json!({"source":source,"package_id":"downstream","author":"B","idempotency_key":Uuid::new_v4()});
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"POST",
-			"/api/marketplace/packages",
-			publication.clone()
-		)
-		.await
-		.0,
+		app.post_as(&b, "/api/marketplace/packages", publication.clone())
+			.await
+			.0,
 		403
 	);
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{key}/consents/b"),
-			json!({"expected_revision":0,"tenants":["b","c"]})
+			json!({"expected_revision":0,"tenants":["b","c"]}),
 		)
 		.await
 		.0,
 		200
 	);
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"GET",
-			&format!("/api/marketplace/packages/{key}/consents/b"),
-			Value::Null,
-		)
-		.await
-		.1,
+		app.get_as(&a, &format!("/api/marketplace/packages/{key}/consents/b"))
+			.await
+			.1,
 		json!({"revision":1,"tenants":["b","c"]}),
 	);
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			&format!("/api/marketplace/packages/{key}/consents/b"),
-			Value::Null,
-		)
-		.await
-		.0,
+		app.get_as(&b, &format!("/api/marketplace/packages/{key}/consents/b"))
+			.await
+			.0,
 		403,
 	);
-	let downstream = request(
-		&app,
-		&b,
-		"POST",
-		"/api/marketplace/packages",
-		publication.clone(),
-	)
-	.await;
+	let downstream = app
+		.post_as(&b, "/api/marketplace/packages", publication.clone())
+		.await;
 	assert_eq!(downstream.0, 200, "{downstream:?}");
 	let child = downstream.1["key"].as_str().unwrap();
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&b,
-			"PUT",
 			&format!("/api/marketplace/packages/{child}/audience"),
-			json!({"expected_revision":1,"tenants":["b","c"]})
+			json!({"expected_revision":1,"tenants":["b","c"]}),
 		)
 		.await
 		.0,
 		200
 	);
-	let detail = request(
-		&app,
-		&c,
-		"GET",
-		&format!("/api/marketplace/packages/{child}"),
-		Value::Null,
-	)
-	.await;
+	let detail = app
+		.get_as(&c, &format!("/api/marketplace/packages/{child}"))
+		.await;
 	assert_eq!(detail.0, 200, "{detail:?}");
 	assert_eq!(
 		detail.1["manifest"]["entity"]["config"]["transport"]["endpoint"],
@@ -920,36 +811,26 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	// The acquisition audience remains live in known downstream provenance too.
 	let audience_path = format!("/api/marketplace/packages/{key}/audience");
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience_path,
-			json!({"expected_revision":2,"tenants":["a"]})
+			json!({"expected_revision":2,"tenants":["a"]}),
 		)
 		.await
 		.0,
 		200
 	);
 	assert_eq!(
-		request(
-			&app,
-			&c,
-			"GET",
-			&format!("/api/marketplace/packages/{child}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&c, &format!("/api/marketplace/packages/{child}"))
+			.await
+			.0,
 		403
 	);
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience_path,
-			json!({"expected_revision":3,"tenants":["a","b"]})
+			json!({"expected_revision":3,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
@@ -957,57 +838,41 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	);
 	// Withdrawing the original consent blocks already-published child versions.
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{key}/consents/b"),
-			json!({"expected_revision":1,"tenants":[]})
+			json!({"expected_revision":1,"tenants":[]}),
 		)
 		.await
 		.0,
 		200
 	);
 	assert_eq!(
-		request(&app, &c, "GET", "/api/marketplace/packages", Value::Null)
-			.await
-			.1,
+		app.get_as(&c, "/api/marketplace/packages").await.1,
 		json!([])
 	);
 	assert_eq!(
-		request(
-			&app,
-			&c,
-			"GET",
-			&format!("/api/marketplace/packages/{child}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&c, &format!("/api/marketplace/packages/{child}"))
+			.await
+			.0,
 		403
 	);
 	assert_eq!(
-		request(&app, &b, "POST", "/api/marketplace/packages", publication)
+		app.post_as(&b, "/api/marketplace/packages", publication)
 			.await
 			.0,
 		403
 	);
 	let local_id = local_c.1["installation"]["id"].as_str().unwrap();
 	assert_eq!(
-		request(
-			&app,
-			&c,
-			"GET",
-			&format!("/api/marketplace/installations/{local_id}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&c, &format!("/api/marketplace/installations/{local_id}"))
+			.await
+			.0,
 		200
 	);
-	assert_eq!(request(&app,&c,"POST",&format!("/api/marketplace/installations/{local_id}"),json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/retained","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await.0,200);
+	assert_eq!(app.post_as(&c, &format!("/api/marketplace/installations/{local_id}"), json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/retained","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await.0,200);
 	// Unknown event families leak nothing.
-	let events = request(&app, &c, "GET", "/api/events", Value::Null).await;
+	let events = app.get_as(&c, "/api/events").await;
 	assert!(!events.1.to_string().contains(key));
 	common::cleanup(f, &url, &schema).await;
 }
@@ -1088,9 +953,7 @@ async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn audience_revocation_and_install_commit_have_a_durable_order(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -1102,24 +965,21 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("racing"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("racing"),
+	)
+	.await;
 	approve(&f, "a", &reference("racing")).await;
 	let package = publish(&app, &a, "racing").await;
 	let key = package["key"].as_str().unwrap();
 	let audience_path = format!("/api/marketplace/packages/{key}/audience");
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience_path,
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
@@ -1196,13 +1056,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		environment
 			.bounded(
 				stage("list installations after revocation"),
-				request(
-					&app,
-					&b,
-					"GET",
-					"/api/marketplace/installations",
-					Value::Null
-				)
+				app.get_as(&b, "/api/marketplace/installations")
 			)
 			.await
 			.1,
@@ -1214,12 +1068,10 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		environment
 			.bounded(
 				stage("restore the audience"),
-				request(
-					&app,
+				app.put_as(
 					&a,
-					"PUT",
 					&audience_path,
-					json!({"expected_revision":3,"tenants":["a","b"]})
+					json!({"expected_revision":3,"tenants":["a","b"]}),
 				)
 			)
 			.await
@@ -1241,10 +1093,8 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		.await;
 	let (app2, a2) = (app.clone(), a.clone());
 	let revoked = tokio::spawn(async move {
-		request(
-			&app2,
+		app2.put_as(
 			&a2,
-			"PUT",
 			&audience_path,
 			json!({"expected_revision":4,"tenants":["a"]}),
 		)
@@ -1277,13 +1127,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		environment
 			.bounded(
 				stage("read the revoked package"),
-				request(
-					&app,
-					&b,
-					"GET",
-					&format!("/api/marketplace/packages/{key}"),
-					Value::Null
-				)
+				app.get_as(&b, &format!("/api/marketplace/packages/{key}"))
 			)
 			.await
 			.0,
@@ -1293,13 +1137,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		environment
 			.bounded(
 				stage("list installations after the install commit"),
-				request(
-					&app,
-					&b,
-					"GET",
-					"/api/marketplace/installations",
-					Value::Null
-				)
+				app.get_as(&b, "/api/marketplace/installations")
 			)
 			.await
 			.1
@@ -1319,9 +1157,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 #[case("policy")]
 #[tokio::test]
 async fn revoked_authority_cannot_commit_a_waiting_installation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] authority: &str,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -1330,13 +1166,12 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("revocation"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("revocation"),
+	)
+	.await;
 	approve(&f, "a", &reference("revocation")).await;
 	let package = publish(&app, &a, "revocation").await;
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
@@ -1381,19 +1216,21 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let denied = blocked.await.unwrap();
 	assert!(matches!(denied.0, 401 | 403), "{denied:?}");
 	assert!(
-		!f.registry
+		!aidash_server::database::test_root(async |outside| f
+			.registry
 			.list(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&Default::default()
 			)
-			.await
-			.unwrap()
-			.iter()
-			.any(|e| e.installation.is_some())
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.any(|e| e.installation.is_some())
 	);
 	assert!(
-		!f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		!test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -1406,9 +1243,7 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_reference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (mut f, url, schema) = application_fixture.runtime.parts();
@@ -1425,21 +1260,19 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Original instructions","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	approve(&f, "a", &reference("agent")).await;
 	approve(&f, "a", &reference("model")).await;
 	let package = publish(&app, &a, "agent").await;
@@ -1460,33 +1293,36 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&old_ref.version,
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("a"),"roles":["manager"]});
 	policy(&f, "a", 1, authority.clone()).await;
-	let thread = request(
-		&app,
-		&a,
-		"POST",
-		"/api/threads",
-		json!({
-			"title":"Pinned","request":"Pinned old run","target_kind":"node",
-			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
-		}),
-	)
-	.await;
+	let thread = app
+		.post_as(
+			&a,
+			"/api/threads",
+			json!({
+				"title":"Pinned","request":"Pinned old run","target_kind":"node",
+				"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+			}),
+		)
+		.await;
 	assert_eq!(thread.0, 200, "{thread:?}");
 	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
 	let task = &thread.1["task"];
-	let claimed = request(
-		&app,
-		&a,
-		"POST",
-		&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
-		json!({"revision":0,"agent":old_ref}),
-	)
-	.await;
+	let claimed = app
+		.post_as(
+			&a,
+			&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
+			json!({"revision":0,"agent":old_ref}),
+		)
+		.await;
 	assert_eq!(claimed.0, 200, "{claimed:?}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(run.agent_id, old_ref.id);
 	let installed_id = original.1["installation"]["id"].as_str().unwrap();
-	let changed=request(&app,&a,"POST",&format!("/api/marketplace/installations/{installed_id}"),json!({"expected_revision":1,"config":{"instructions":"Replacement instructions"},"idempotency_key":Uuid::new_v4()})).await;
+	let changed=app.post_as(&a, &format!("/api/marketplace/installations/{installed_id}"), json!({"expected_revision":1,"config":{"instructions":"Replacement instructions"},"idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(changed.0, 200, "{changed:?}");
 	assert_eq!(
 		activate(&app, &f, "a", &original.1, 2, 1, 0, true).await.0,
@@ -1502,32 +1338,25 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&new_ref.version,
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("a"),"roles":["manager"]});
 	policy(&f, "a", 2, authority).await;
-	let task2 = request(
-		&app,
-		&a,
-		"POST",
-		&task_path,
-		json!({"title":"Second","description":"Select active revision","parent_id":task["id"]}),
-	)
-	.await;
+	let task2 = app
+		.post_as(
+			&a,
+			&task_path,
+			json!({"title":"Second","description":"Select active revision","parent_id":task["id"]}),
+		)
+		.await;
 	let claim_path = format!("/api/tasks/{}/claim", task2.1["id"].as_str().unwrap());
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"POST",
-			&claim_path,
-			json!({"revision":0,"agent":old_ref})
-		)
-		.await
-		.0,
+		app.post_as(&a, &claim_path, json!({"revision":0,"agent":old_ref}))
+			.await
+			.0,
 		403
 	);
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
 	let area_path = format!("/api/executions/{}/execution-scope", run.id);
-	let available = request(&app, &a, "GET", &area_path, Value::Null).await;
+	let available = app.get_as(&a, &area_path).await;
 	assert_eq!(
 		available.0, 200,
 		"default file Tools require an admitted working area: {available:?}"
@@ -1547,21 +1376,15 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	}))
 	.await
 	.unwrap();
-	let denied = request(&app, &a, "GET", &area_path, Value::Null).await;
+	let denied = app.get_as(&a, &area_path).await;
 	assert_eq!(
 		denied.0, 403,
 		"a direct capability boundary must recheck pinned approvals: {denied:?}"
 	);
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"POST",
-			&claim_path,
-			json!({"revision":0,"agent":new_ref})
-		)
-		.await
-		.0,
+		app.post_as(&a, &claim_path, json!({"revision":0,"agent":new_ref}))
+			.await
+			.0,
 		403
 	);
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -1580,31 +1403,34 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	.await
 	.unwrap();
 	assert_eq!(
-		request(
-			&app,
-			&a,
-			"POST",
-			&claim_path,
-			json!({"revision":0,"agent":new_ref})
-		)
-		.await
-		.0,
+		app.post_as(&a, &claim_path, json!({"revision":0,"agent":new_ref}))
+			.await
+			.0,
 		200
 	);
 	assert_eq!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().agent_id,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.agent_id,
 		old_ref.id
 	);
 	assert_eq!(
-		f.registry
+		aidash_server::database::test_root(async |outside| f
+			.registry
 			.get(
+				outside,
 				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
 				&old_ref.id,
 				&old_ref.version
 			)
-			.await
-			.unwrap()
-			.config["instructions"],
+			.await)
+		.await
+		.unwrap()
+		.config["instructions"],
 		"Original instructions"
 	);
 	// A fresh harness resumes from durable rows, not a current active alias.
@@ -1617,12 +1443,14 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.unwrap()
 	);
 	assert_eq!(
-		f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.as_str(),
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase()
+		.as_str(),
 		"THINKING"
 	);
 	assert_eq!(
@@ -1640,23 +1468,31 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 			.await
 			.unwrap()
 		);
-		if f.store.run(&TEST_FIXTURE, run.id).await.unwrap().control
-			== aidash_server::domain::RunControl::Paused
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.control == aidash_server::domain::RunControl::Paused
 		{
 			break;
 		}
 	}
-	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let paused = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, run.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(paused.control, aidash_server::domain::RunControl::Paused);
 	assert_eq!(paused.agent_id, old_ref.id);
-	let active = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|current| current.agent_id == new_ref.id)
-		.unwrap();
+	let active = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|current| current.agent_id == new_ref.id)
+	.unwrap();
 	assert_eq!(active.control, aidash_server::domain::RunControl::Active);
 	common::cleanup(f, &url, &schema).await;
 }
@@ -1665,9 +1501,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -1675,13 +1509,12 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "agent").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("policy-source"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("policy-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("policy-source")).await;
 	let package = publish(&app, &a, "policy-source").await;
 	let key = package["key"].as_str().unwrap();
@@ -1715,27 +1548,25 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 		revision += 1;
 		let result = match action {
 			"marketplace.browse" => {
-				let result = request(&app, &a, "GET", "/api/marketplace/packages", Value::Null).await;
+				let result = app.get_as(&a, "/api/marketplace/packages").await;
 				assert_eq!(result.1, json!([]));
 				continue;
 			},
-			"marketplace.read" => request(&app, &a, "GET", &path, Value::Null).await,
+			"marketplace.read" => app.get_as(&a, &path).await,
 			"marketplace.install" => install(&app, &a, &package, &install_input(&package)).await,
-			"marketplace.share" => request(&app, &a, "PUT", &format!("{path}/audience"), json!({"expected_revision":1,"tenants":["a","b"]})).await,
-			"marketplace.redistribution.manage" => request(&app, &a, "PUT", &format!("{path}/consents/b"), json!({"expected_revision":0,"tenants":["b"]})).await,
-			"installation.configure" => request(&app, &a, "POST", &install_path, json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/changed","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await,
-			_ => request(&app, &a, "POST", "/api/marketplace/packages", publication.clone()).await,
+			"marketplace.share" => app.put_as(&a, &format!("{path}/audience"), json!({"expected_revision":1,"tenants":["a","b"]})).await,
+			"marketplace.redistribution.manage" => app.put_as(&a, &format!("{path}/consents/b"), json!({"expected_revision":0,"tenants":["b"]})).await,
+			"installation.configure" => app.post_as(&a, &install_path, json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/changed","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await,
+			_ => app.post_as(&a, "/api/marketplace/packages", publication.clone()).await,
 		};
 		assert_eq!(result.0, 403, "deny {action}: {result:?}");
 	}
 	policy(&f, "a", revision, bundle("a", "user")).await;
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("{path}/audience"),
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
@@ -1744,23 +1575,23 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 	let mut conditional = bundle("b", "agent");
 	conditional["policies"][0]["condition"] = json!({"op":"eq","left":{"source":"resource","path":"/owner_tenant"},"right":{"source":"literal","value":"a"}});
 	policy(&f, "b", 1, conditional.clone()).await;
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 200);
+	assert_eq!(app.get_as(&b, &path).await.0, 200);
 	conditional["policies"][0]["condition"]["right"]["value"] = json!("b");
 	policy(&f, "b", 2, conditional).await;
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 403);
+	assert_eq!(app.get_as(&b, &path).await.0, 403);
 	let mut delegated = bundle("b", "agent");
 	delegated["subjects"]["viewer"]["delegated_by"] = json!("parent");
 	delegated["subjects"]["parent"] = json!({"kind":"user"});
 	policy(&f, "b", 3, delegated).await;
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 403);
+	assert_eq!(app.get_as(&b, &path).await.0, 403);
 	let mut disabled = bundle("b", "agent");
 	disabled["subjects"]["viewer"]["enabled"] = json!(false);
 	policy(&f, "b", 4, disabled).await;
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 403);
+	assert_eq!(app.get_as(&b, &path).await.0, 403);
 	let mut default_deny = bundle("b", "agent");
 	default_deny["policies"] = json!([]);
 	policy(&f, "b", 5, default_deny).await;
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 403);
+	assert_eq!(app.get_as(&b, &path).await.0, 403);
 	let mut spoofed = publication;
 	spoofed["owner_tenant"] = json!("b");
 
@@ -1783,9 +1614,7 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_revisions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -1794,34 +1623,31 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("dependency"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("dependency"),
+	)
+	.await;
 	let agent: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"dependency","version":"1.0.0"},"narrow":{}}],"remove_default":[],"instructions":"Use the exact tool"}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	for id in ["model", "dependency", "agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
 	approve(&f, "b", &reference("model")).await;
 	let dependency = publish(&app, &a, "dependency").await;
-	let agent = request(&app, &a, "POST", "/api/marketplace/packages", json!({"source":reference("agent"),"package_id":"agent","author":"A","idempotency_key":Uuid::new_v4()})).await.1;
+	let agent = app.post_as(&a, "/api/marketplace/packages", json!({"source":reference("agent"),"package_id":"agent","author":"A","idempotency_key":Uuid::new_v4()})).await.1;
 	let published: Value = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("document"))
@@ -1844,15 +1670,13 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	);
 	for package in [&dependency, &agent] {
 		assert_eq!(
-			request(
-				&app,
+			app.put_as(
 				&a,
-				"PUT",
 				&format!(
 					"/api/marketplace/packages/{}/audience",
 					package["key"].as_str().unwrap()
 				),
-				json!({"expected_revision":1,"tenants":["a","b"]})
+				json!({"expected_revision":1,"tenants":["a","b"]}),
 			)
 			.await
 			.0,
@@ -1860,15 +1684,12 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		);
 	}
 	assert_eq!(
-		request(
-			&app,
+		app.get_as(
 			&b,
-			"GET",
 			&format!(
 				"/api/marketplace/packages/{}",
 				agent["key"].as_str().unwrap()
 			),
-			Value::Null
 		)
 		.await
 		.0,
@@ -1880,15 +1701,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		403
 	);
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			"/api/marketplace/installations",
-			Value::Null
-		)
-		.await
-		.1,
+		app.get_as(&b, "/api/marketplace/installations").await.1,
 		json!([])
 	);
 	let dep_local = install(&app, &b, &dependency, &install_input(&dependency)).await;
@@ -1905,7 +1718,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		200
 	);
 	assert_eq!(activate(&app, &f, "b", &root.1, 1, 0, 0, true).await.0, 200);
-	let dep_changed = request(&app, &b, "POST", &format!("/api/marketplace/installations/{}",dep_local.1["installation"]["id"].as_str().unwrap()), json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/new","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await;
+	let dep_changed = app.post_as(&b, &format!("/api/marketplace/installations/{}",dep_local.1["installation"]["id"].as_str().unwrap()), json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/new","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(dep_changed.0, 200, "{dep_changed:?}");
 	for config in [
 		json!({"model":reference("model")}),
@@ -1917,15 +1730,13 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		input["config"] = config.clone();
 		assert_eq!(install(&app, &b, &agent, &input).await.0, 400);
 		assert_eq!(
-			request(
-				&app,
+			app.post_as(
 				&b,
-				"POST",
 				&format!(
 					"/api/marketplace/installations/{}",
 					root.1["installation"]["id"].as_str().unwrap()
 				),
-				json!({"expected_revision":1,"config":config,"idempotency_key":Uuid::new_v4()})
+				json!({"expected_revision":1,"config":config,"idempotency_key":Uuid::new_v4()}),
 			)
 			.await
 			.0,
@@ -1937,10 +1748,8 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		root.1["installation"]["id"].as_str().unwrap()
 	);
 	let bindings = json!([{"source":reference("dependency"),"target":{"id":dep_changed.1["entry"]["id"],"version":"1.0.0"}}]);
-	let next = request(
-		&app,
+	let next = app.post_as(
 		&b,
-		"POST",
 		&root_path,
 		json!({"expected_revision":1,"config":{"projection_version":null,"harness_contract":null},"bindings":bindings,"idempotency_key":Uuid::new_v4()}),
 	)
@@ -1961,12 +1770,10 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	);
 	let wrong_kind = json!([{"source":reference("dependency"),"target":reference("model")}]);
 	assert_eq!(
-		request(
-			&app,
+		app.post_as(
 			&b,
-			"POST",
 			&root_path,
-			json!({"expected_revision":2,"config":{},"bindings":wrong_kind,"idempotency_key":Uuid::new_v4()})
+			json!({"expected_revision":2,"config":{},"bindings":wrong_kind,"idempotency_key":Uuid::new_v4()}),
 		)
 		.await
 		.0,
@@ -1978,31 +1785,27 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	authority["policies"].as_array_mut().unwrap().push(json!({"id":"deny-pending","effect":"deny","subjects":{"any":true},"actions":["installation.read"],"resources":{"kinds":["installation"],"ids":[dep_local.1["installation"]["id"]]},"condition":{"op":"eq","left":{"source":"resource","path":"/installation_revision"},"right":{"source":"literal","value":2}}}));
 	policy(&f, "b", 1, authority).await;
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!(
 				"/api/marketplace/packages/{}/audience",
 				dependency["key"].as_str().unwrap()
 			),
-			json!({"expected_revision":2,"tenants":["a"]})
+			json!({"expected_revision":2,"tenants":["a"]}),
 		)
 		.await
 		.0,
 		200
 	);
-	let detail = request(
-		&app,
-		&b,
-		"GET",
-		&format!(
-			"/api/marketplace/packages/{}",
-			agent["key"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let detail = app
+		.get_as(
+			&b,
+			&format!(
+				"/api/marketplace/packages/{}",
+				agent["key"].as_str().unwrap()
+			),
+		)
+		.await;
 	assert_eq!(
 		detail.0, 200,
 		"the active local dependency must retain manifest access: {detail:?}"
@@ -2014,9 +1817,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_replay(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use futures_util::StreamExt;
 	use http::Request;
@@ -2027,30 +1828,27 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("handoff"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("handoff"),
+	)
+	.await;
 	approve(&f, "a", &reference("handoff")).await;
 	let package = publish(&app, &a, "handoff").await;
 	let key = package["key"].as_str().unwrap();
 	let audience = format!("/api/marketplace/packages/{key}/audience");
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience,
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
 		200
 	);
-	let state = request(&app, &b, "GET", "/api/state", Value::Null).await;
+	let state = app.get_as(&b, "/api/state").await;
 	assert_eq!(state.0, 200, "{state:?}");
 	assert!(
 		state.1["events"]
@@ -2094,25 +1892,28 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 
 	// Disconnect in the middle of the recipient batch. The browser cursor
 	// must identify the first copy, even when other Tenants interleave.
-	let copies = f
-		.store
-		.events(
-			&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
-			0,
-			None,
-			1000,
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|event| {
-			event.data["key"] == key
-				&& matches!(
-					event.kind.as_str(),
-					"marketplace.published" | "marketplace.distribution_changed"
-				)
-		})
-		.collect::<Vec<_>>();
+	let copies = test_root(async |outside| {
+		f.store
+			.events(
+				outside,
+				&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
+				0,
+				None,
+				1000,
+			)
+			.await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|event| {
+		event.data["key"] == key
+			&& matches!(
+				event.kind.as_str(),
+				"marketplace.published" | "marketplace.distribution_changed"
+			)
+	})
+	.collect::<Vec<_>>();
 	assert_eq!(copies.len(), 2);
 	assert_eq!(cursor, copies[0].sequence);
 	assert!(frame.contains(&copies[0].id.to_string()), "{frame}");
@@ -2157,10 +1958,8 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	assert_eq!(stream.status, 200);
 	let withdrawn = tokio::time::timeout(
 		std::time::Duration::from_secs(3),
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience,
 			json!({"expected_revision":2,"tenants":["a"]}),
 		),
@@ -2168,7 +1967,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	.await
 	.expect("slow HTTP or SSE consumers must not retain database leases");
 	assert_eq!(withdrawn.0, 200);
-	let state = request(&app, &b, "GET", "/api/state", Value::Null).await;
+	let state = app.get_as(&b, "/api/state").await;
 	assert_eq!(state.0, 200);
 	assert!(
 		!state.1["events"].to_string().contains(key),
@@ -2185,7 +1984,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 		"replay admitted before withdrawal must not newly queue a protected frame"
 	);
 	drop(frames);
-	let polled = request(&app, &b, "GET", "/api/events", Value::Null).await;
+	let polled = app.get_as(&b, "/api/events").await;
 	assert_eq!(
 		polled,
 		(
@@ -2194,18 +1993,15 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 		)
 	);
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			&format!("/api/marketplace/packages/{key}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&b, &format!("/api/marketplace/packages/{key}"))
+			.await
+			.0,
 		403
 	);
-	let events = f.store.events(&TEST_FIXTURE, 0, None, 1000).await.unwrap();
+	let events =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap();
 	let audit = events
 		.iter()
 		.find(|e| {
@@ -2224,9 +2020,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tenant_reads_one(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::tenancy::TenancyScope;
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -2266,39 +2060,46 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 	.await
 	.unwrap();
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("announced"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("announced"),
+	)
+	.await;
 	approve(&f, "a", &reference("announced")).await;
 	let package = publish(&app, &a, "announced").await;
 	let key = package["key"].as_str().unwrap();
 	let marketplace_events = |tenant: &'static str| {
 		let store = &f.store;
 		async move {
-			store
-				.events(&TenancyScope::tenant(tenant).unwrap(), 0, None, 1000)
-				.await
-				.unwrap()
-				.into_iter()
-				.filter(|e| e.kind.starts_with("marketplace.") && e.data["key"] == key)
-				.map(|e| e.kind)
-				.collect::<Vec<_>>()
+			test_root(async |outside| {
+				store
+					.events(
+						outside,
+						&TenancyScope::tenant(tenant).unwrap(),
+						0,
+						None,
+						1000,
+					)
+					.await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|e| e.kind.starts_with("marketplace.") && e.data["key"] == key)
+			.map(|e| e.kind)
+			.collect::<Vec<_>>()
 		}
 	};
 	assert_eq!(marketplace_events("a").await, ["marketplace.published"]);
 	// Act: the audience names a Tenant with no root record and a deleted one beside a real one.
-	let shared = request(
-		&app,
-		&a,
-		"PUT",
-		&format!("/api/marketplace/packages/{key}/audience"),
-		json!({"expected_revision":1,"tenants":["a","b","ghost","gone"]}),
-	)
-	.await;
+	let shared = app
+		.put_as(
+			&a,
+			&format!("/api/marketplace/packages/{key}/audience"),
+			json!({"expected_revision":1,"tenants":["a","b","ghost","gone"]}),
+		)
+		.await;
 	assert_eq!(shared.0, 200, "{shared:?}");
 	// Assert: the publisher keeps its own events, and b has its own copies.
 	assert_eq!(
@@ -2313,21 +2114,20 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 	assert!(marketplace_events("ghost").await.is_empty());
 	assert!(marketplace_events("gone").await.is_empty());
 	// A Tenant outside the audience reads none through any surface.
-	let polled = request(&app, &c, "GET", "/api/events?after=0", Value::Null).await;
+	let polled = app.get_as(&c, "/api/events?after=0").await;
 	assert_eq!(polled.0, 200, "{polled:?}");
 	assert!(!polled.1.to_string().contains(key), "{polled:?}");
-	let state = request(&app, &c, "GET", "/api/state", Value::Null).await;
+	let state = app.get_as(&c, "/api/state").await;
 	assert_eq!(state.0, 200, "{state:?}");
 	assert!(!state.1["events"].to_string().contains(key), "{state:?}");
 	// A consent change is the owner's to read, so it reaches no recipient.
-	let consent = request(
-		&app,
-		&a,
-		"PUT",
-		&format!("/api/marketplace/packages/{key}/consents/b"),
-		json!({"expected_revision":0,"tenants":["b"]}),
-	)
-	.await;
+	let consent = app
+		.put_as(
+			&a,
+			&format!("/api/marketplace/packages/{key}/consents/b"),
+			json!({"expected_revision":0,"tenants":["b"]}),
+		)
+		.await;
 	assert_eq!(consent.0, 200, "{consent:?}");
 	assert_eq!(marketplace_events("a").await.len(), 3);
 	assert_eq!(marketplace_events("b").await.len(), 2);
@@ -2342,9 +2142,7 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 #[case("consent", true)]
 #[tokio::test]
 async fn live_dependency_and_consent_leases_order_installation_with_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[case] boundary: &str,
 	#[case] installation_wins: bool,
 ) {
@@ -2356,35 +2154,31 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("race-root"),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("race-dependency"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("race-root"),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("race-dependency"),
+	)
+	.await;
 	for tenant in ["a", "c"] {
 		approve(&f, tenant, &reference("race-dependency")).await;
 	}
 	approve(&f, "a", &reference("race-root")).await;
-	let publication = request(&app, &a, "POST", "/api/marketplace/packages", json!({"source":reference("race-root"),"package_id":"root","author":"A","dependencies":if boundary=="dependency" { vec![reference("race-dependency")] } else {vec![]},"idempotency_key":Uuid::new_v4()})).await;
+	let publication = app.post_as(&a, "/api/marketplace/packages", json!({"source":reference("race-root"),"package_id":"root","author":"A","dependencies":if boundary=="dependency" { vec![reference("race-dependency")] } else {vec![]},"idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(publication.0, 200, "{publication:?}");
 	let mut package = publication.1;
 	let source_key = package["key"].as_str().unwrap().to_owned();
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&format!("/api/marketplace/packages/{source_key}/audience"),
-			json!({"expected_revision":1,"tenants":["a","b","c"]})
+			json!({"expected_revision":1,"tenants":["a","b","c"]}),
 		)
 		.await
 		.0,
@@ -2393,12 +2187,10 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	let consent_path = format!("/api/marketplace/packages/{source_key}/consents/b");
 	if boundary == "consent" {
 		assert_eq!(
-			request(
-				&app,
+			app.put_as(
 				&a,
-				"PUT",
 				&consent_path,
-				json!({"expected_revision":0,"tenants":["b","c"]})
+				json!({"expected_revision":0,"tenants":["b","c"]}),
 			)
 			.await
 			.0,
@@ -2410,17 +2202,15 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			activate(&app, &f, "b", &imported.1, 1, 0, 0, true).await.0,
 			200
 		);
-		package = request(&app, &b, "POST", "/api/marketplace/packages", json!({"source":{"id":imported.1["entry"]["id"],"version":"1.0.0"},"package_id":"child","author":"B","idempotency_key":Uuid::new_v4()})).await.1;
+		package = app.post_as(&b, "/api/marketplace/packages", json!({"source":{"id":imported.1["entry"]["id"],"version":"1.0.0"},"package_id":"child","author":"B","idempotency_key":Uuid::new_v4()})).await.1;
 		assert_eq!(
-			request(
-				&app,
+			app.put_as(
 				&b,
-				"PUT",
 				&format!(
 					"/api/marketplace/packages/{}/audience",
 					package["key"].as_str().unwrap()
 				),
-				json!({"expected_revision":1,"tenants":["b","c"]})
+				json!({"expected_revision":1,"tenants":["b","c"]}),
 			)
 			.await
 			.0,
@@ -2533,12 +2323,10 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 				.unwrap();
 			} else {
 				assert_eq!(
-					request(
-						&app2,
+					app2.put_as(
 						&a2,
-						"PUT",
 						&consent_path,
-						json!({"expected_revision":1,"tenants":[]})
+						json!({"expected_revision":1,"tenants":[]}),
 					)
 					.await
 					.0,
@@ -2577,14 +2365,13 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 		if installation_wins { 200 } else { 403 },
 		"{boundary}: {result:?}"
 	);
-	let successes = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|e| e.kind == "marketplace.installed" && e.data["tenant"] == "c")
-		.count();
+	let successes =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|e| e.kind == "marketplace.installed" && e.data["tenant"] == "c")
+			.count();
 	assert_eq!(successes, usize::from(installation_wins));
 	assert_eq!(
 		install(&app, &c, &package, &install_input(&package))
@@ -2599,9 +2386,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -2627,30 +2412,33 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	let replay = executor.apply_migrations(&migrations).await.unwrap();
 	assert!(replay.applied.is_empty());
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("immutable-source"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("immutable-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("immutable-source")).await;
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("published-later"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("published-later"),
+	)
+	.await;
 	approve(&f, "a", &reference("published-later")).await;
 	approve(&f, "b", &reference("published-later")).await;
 	let input = json!({"source":reference("immutable-source"),"package_id":"immutable","author":"A","dependencies":[reference("published-later")],"idempotency_key":Uuid::new_v4()});
-	let published = request(&app, &a, "POST", "/api/marketplace/packages", input.clone()).await;
+	let published = app
+		.post_as(&a, "/api/marketplace/packages", input.clone())
+		.await;
 	assert_eq!(published.0, 200, "{published:?}");
-	let renewed = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", "viewer", 3600, "deployment_administrator")
+	let renewed = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "a", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap()
 	.token;
@@ -2667,8 +2455,7 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 		published
 	);
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -2680,25 +2467,17 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	// earlier idempotent result's immutable provenance/graph.
 	publish(&app, &a, "published-later").await;
 	assert_eq!(
-		request(
-			&app,
-			&renewed,
-			"POST",
-			"/api/marketplace/packages",
-			input.clone()
-		)
-		.await,
+		app.post_as(&renewed, "/api/marketplace/packages", input.clone())
+			.await,
 		published
 	);
 	let key = published.1["key"].as_str().unwrap();
 	let audience = format!("/api/marketplace/packages/{key}/audience");
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience,
-			json!({"expected_revision":1,"tenants":["a","b"]})
+			json!({"expected_revision":1,"tenants":["a","b"]}),
 		)
 		.await
 		.0,
@@ -2706,30 +2485,26 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	);
 	let mut second = tool("immutable-source");
 	second.version = "2.0.0".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			second,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		second,
+	)
+	.await;
 	let second_ref = EntityRef {
 		id: "immutable-source".into(),
 		version: "2.0.0".into(),
 	};
 	approve(&f, "a", &second_ref).await;
-	let second = request(&app,&a,"POST","/api/marketplace/packages",json!({"source":second_ref,"package_id":"immutable","author":"A","idempotency_key":Uuid::new_v4()})).await;
+	let second = app.post_as(&a, "/api/marketplace/packages", json!({"source":second_ref,"package_id":"immutable","author":"A","idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(second.0, 200, "{second:?}");
 	assert_eq!(
-		request(
-			&app,
+		app.get_as(
 			&b,
-			"GET",
 			&format!(
 				"/api/marketplace/packages/{}",
 				second.1["key"].as_str().unwrap()
 			),
-			Value::Null
 		)
 		.await
 		.0,
@@ -2758,30 +2533,28 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	changed["author"] = json!("replacement");
 	changed["idempotency_key"] = json!(Uuid::new_v4());
 	assert_eq!(
-		request(&app, &a, "POST", "/api/marketplace/packages", changed)
+		app.post_as(&a, "/api/marketplace/packages", changed)
 			.await
 			.0,
 		409
 	);
 	assert_eq!(
-		request(
-			&app,
+		app.put_as(
 			&a,
-			"PUT",
 			&audience,
-			json!({"expected_revision":2,"tenants":["b"]})
+			json!({"expected_revision":2,"tenants":["b"]}),
 		)
 		.await
 		.0,
 		200
 	);
 	let installation_path = format!("/api/marketplace/installations/{protected_id}");
-	let before_replay = request(&app, &a, "GET", &installation_path, Value::Null).await;
+	let before_replay = app.get_as(&a, &installation_path).await;
 	assert_eq!(before_replay.0, 200, "{before_replay:?}");
 	// A native baseline replay must retain populated tenant projections exactly.
 	let replay = executor.apply_migrations(&migrations).await.unwrap();
 	assert!(replay.applied.is_empty());
-	let after_replay = request(&app, &a, "GET", &installation_path, Value::Null).await;
+	let after_replay = app.get_as(&a, &installation_path).await;
 	assert_eq!(after_replay, before_replay);
 	policy(
 		&f,
@@ -2791,9 +2564,7 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	)
 	.await;
 	assert_eq!(
-		request(&app, &a, "POST", "/api/marketplace/packages", input)
-			.await
-			.0,
+		app.post_as(&a, "/api/marketplace/packages", input).await.0,
 		403,
 		"publication replay cannot recover currently denied read access"
 	);
@@ -2832,15 +2603,9 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 		.await
 		.unwrap();
 	assert_eq!(
-		request(
-			&app,
-			&b,
-			"GET",
-			&format!("/api/marketplace/packages/{key}"),
-			Value::Null
-		)
-		.await
-		.0,
+		app.get_as(&b, &format!("/api/marketplace/packages/{key}"))
+			.await
+			.0,
 		409
 	);
 	assert_eq!(
@@ -2856,38 +2621,37 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("events"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("events"),
+	)
+	.await;
 	approve(&f, "a", &reference("events")).await;
 	let package = publish(&app, &a, "events").await;
 	let installed = install(&app, &a, &package, &install_input(&package)).await;
 	assert_eq!(installed.0, 200, "{installed:?}");
-	let after = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
+	let after =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.last()
+			.unwrap()
+			.sequence;
+	let identity = match aidash_server::database::test_root(async |outside| {
+		(Authorization {
+			pool: f.store.pool.clone(),
+		})
+		.authenticate(outside, &a)
 		.await
-		.unwrap()
-		.last()
-		.unwrap()
-		.sequence;
-	let identity = match (Authorization {
-		pool: f.store.pool.clone(),
 	})
-	.authenticate(&a)
 	.await
 	.unwrap()
 	{
@@ -2950,15 +2714,17 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		}
 	}
 	tx.commit().await.unwrap();
-	let denied_cursor = f
-		.store
-		.committed_event(&scope_a, denied_id.unwrap())
-		.await
-		.unwrap()
-		.sequence;
+	let denied_cursor = test_root(async |outside| {
+		f.store
+			.committed_event(outside, &scope_a, denied_id.unwrap())
+			.await
+	})
+	.await
+	.unwrap()
+	.sequence;
 	// A state snapshot must release its authority lease after bounded work,
 	// even when older visible events exist behind thousands of denials.
-	let state = request(&app, &a, "GET", "/api/state", Value::Null).await;
+	let state = app.get_as(&a, "/api/state").await;
 	assert_eq!(state.0, 200, "{state:?}");
 	assert_eq!(state.1["events"], json!([]));
 	let mut tx = f.store.pool.begin(&scope_a).await.unwrap();
@@ -2973,7 +2739,10 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	let visible = f.store.committed_event(&scope_a, visible).await.unwrap();
+	let visible =
+		test_root(async |outside| f.store.committed_event(outside, &scope_a, visible).await)
+			.await
+			.unwrap();
 	let response = app
 		.clone()
 		.native_oneshot(
@@ -2995,14 +2764,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		json!({"cursor": denied_cursor, "partial": true, "events": [], "unconfirmed": []})
 	);
 	let cursor = first["cursor"].as_i64().unwrap();
-	let page = request(
-		&app,
-		&a,
-		"GET",
-		&format!("/api/events?after={cursor}"),
-		Value::Null,
-	)
-	.await;
+	let page = app.get_as(&a, &format!("/api/events?after={cursor}")).await;
 	assert_eq!(page.0, 200, "{page:?}");
 	assert_eq!(page.1["cursor"], visible.sequence);
 	assert_eq!(page.1["partial"], false);
@@ -3063,22 +2825,24 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("browser-source"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("browser-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("browser-source")).await;
 	let package = publish(&app, &a, "browser-source").await;
 	let identity = Uuid::new_v4();
 	let session = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
-	let issued = Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.issue_credential("a", "viewer", 3600, "deployment_administrator")
+	let issued = test_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.issue_credential(outside, "a", "viewer", 3600, "deployment_administrator")
+		.await
+	})
 	.await
 	.unwrap();
 	{
@@ -3248,14 +3012,13 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 		}
 		_ => unreachable!(),
 	};
-	let before = f
-		.store
-		.events(&TEST_FIXTURE, 0, None, 1000)
-		.await
-		.unwrap()
-		.iter()
-		.filter(|e| e.kind == event_kind)
-		.count();
+	let before =
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|e| e.kind == event_kind)
+			.count();
 	if revocation == "expiry" {
 		{
 			let query_bind_1 = session;
@@ -3429,8 +3192,7 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 		);
 	}
 	assert_eq!(
-		f.store
-			.events(&TEST_FIXTURE, 0, None, 1000)
+		test_root(async |outside| f.store.events(outside, &TEST_FIXTURE, 0, None, 1000).await)
 			.await
 			.unwrap()
 			.iter()
@@ -3441,10 +3203,11 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	// The separate durable credential stays valid after logout; the browser
 	// session does not become a lifetime requirement for an already admitted Run.
 	assert!(
-		Authorization {
+		aidash_server::database::test_root(async |outside| Authorization {
 			pool: f.store.pool.clone()
 		}
-		.authenticate(&issued.token)
+		.authenticate(outside, &issued.token)
+		.await)
 		.await
 		.is_ok()
 	);
@@ -3455,9 +3218,7 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn global_event_cursors_bound_thread_and_marketplace_candidates(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use futures_util::StreamExt;
 	use http::Request;
@@ -3466,62 +3227,60 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
-	let thread = request(
-		&app,
-		&a,
-		"POST",
-		"/api/threads",
-		json!({
-			"title":"Cursor","request":"Track event cursors","target_kind":"node",
-			"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
-		}),
-	)
-	.await;
+	let thread = app
+		.post_as(
+			&a,
+			"/api/threads",
+			json!({
+				"title":"Cursor","request":"Track event cursors","target_kind":"node",
+				"target":{"id":aidash_domain::nodes::NodeName::derived("a"),"version":"1"}
+			}),
+		)
+		.await;
 	assert_eq!(thread.0, 200);
 	let ws = thread.1["id"].as_str().unwrap().parse().unwrap();
 	let mut after = 0;
 	for i in 0..501 {
-		after = f
-			.store
+		after = test_root(async |outside| {
+			f.store
+				.emit(
+					outside,
+					&TEST_FIXTURE,
+					Some(ws),
+					"thread.updated",
+					json!({"id":ws,"number":i}),
+				)
+				.await
+		})
+		.await
+		.unwrap()
+		.sequence;
+	}
+	trace_errors();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("cursor-source"),
+	)
+	.await;
+	approve(&f, "a", &reference("cursor-source")).await;
+	let package = publish(&app, &a, "cursor-source").await;
+	let newest = test_root(async |outside| {
+		f.store
 			.emit(
+				outside,
 				&TEST_FIXTURE,
 				Some(ws),
 				"thread.updated",
-				json!({"id":ws,"number":i}),
+				json!({"id":ws,"number":502}),
 			)
 			.await
-			.unwrap()
-			.sequence;
-	}
-	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("cursor-source"),
-		)
-		.await
-		.unwrap();
-	approve(&f, "a", &reference("cursor-source")).await;
-	let package = publish(&app, &a, "cursor-source").await;
-	let newest = f
-		.store
-		.emit(
-			&TEST_FIXTURE,
-			Some(ws),
-			"thread.updated",
-			json!({"id":ws,"number":502}),
-		)
-		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let result = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
-		request(
-			&app,
-			&a,
-			"GET",
-			&format!("/api/events?after={after}&limit=1000"),
-			Value::Null,
-		),
+		app.get_as(&a, &format!("/api/events?after={after}&limit=1000")),
 	)
 	.await
 	.expect("global polling must advance past a full page of old thread events");
@@ -3557,7 +3316,7 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 		"old thread frames must not replay: {frame}"
 	);
 	drop(frames);
-	let state = request(&app, &a, "GET", "/api/state", Value::Null).await;
+	let state = app.get_as(&a, "/api/state").await;
 	assert_eq!(state.0, 200);
 	assert!(
 		state.1["events"]
@@ -3573,9 +3332,7 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3583,47 +3340,45 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"nested","version":"1.0.0","kind":"agent","name":{"en":"Nested"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Nested agent","bindings":[],"remove_default":[]}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent.clone(),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent.clone(),
+	)
+	.await;
 	let mut replacement = agent.clone();
 	replacement.id = "replacement".into();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			replacement,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		replacement,
+	)
+	.await;
 	let mut bridge = tool("bridge");
 	bridge.config = json!({"registry_deployment":f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate","tier":"integration","transport":{"transport":"agent","node_id":f.config.deployment,"agent":reference("nested")}});
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			bridge,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		bridge,
+	)
+	.await;
 	let mut root = agent;
 	root.id = "root".into();
 	root.binding_normalization = None;
 	root.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
-	f.registry
-		.register(&aidash_domain::tenancy::TenantName::new("a").unwrap(), root)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		root,
+	)
+	.await;
 	for id in ["model", "nested", "replacement", "bridge", "root"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3633,9 +3388,12 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	assert_eq!(install(&app, &a, &package, &input).await.0, 403);
 	let installed = install(&app, &a, &package, &install_input(&package)).await;
 	assert_eq!(installed.0, 200, "{installed:?}");
-	assert_eq!(request(&app, &a, "POST", &format!("/api/marketplace/installations/{}",installed.1["installation"]["id"].as_str().unwrap()),
-		json!({"expected_revision":1,"config":{},"bindings":input["bindings"],"idempotency_key":Uuid::new_v4()})).await.0, 403);
-	let bridge_package = request(&app, &a, "POST", "/api/marketplace/packages", json!({"source":reference("bridge"),"package_id":"bridge","author":"A","idempotency_key":Uuid::new_v4()})).await.1;
+	assert_eq!(app.post_as(
+		&a,
+		&format!("/api/marketplace/installations/{}",installed.1["installation"]["id"].as_str().unwrap()),
+		json!({"expected_revision":1,"config":{},"bindings":input["bindings"],"idempotency_key":Uuid::new_v4()}),
+	).await.0, 403);
+	let bridge_package = app.post_as(&a, "/api/marketplace/packages", json!({"source":reference("bridge"),"package_id":"bridge","author":"A","idempotency_key":Uuid::new_v4()})).await.1;
 	let mut bridge_input = install_input(&bridge_package);
 	bridge_input["bindings"] = input["bindings"].clone();
 	let bound = install(&app, &a, &bridge_package, &bridge_input).await;
@@ -3663,9 +3421,7 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn installation_rejects_missing_private_knowledge(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	use sha2::{Digest, Sha256};
@@ -3675,23 +3431,21 @@ async fn installation_rejects_missing_private_knowledge(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let documents = json!([{"name":"Note","media_type":"text/plain","text":"source"}]);
 	let digest = format!("{:x}", Sha256::digest(documents.to_string().as_bytes()));
 	let agent: Entry = serde_json::from_value(json!({"id":"private-agent","version":"1.0.0","kind":"source","name":{"en":"Private Source"},"description":{"en":"fixture"},"config":{"schema_version":1,"source":{"adapter":"private_references","digest":digest}}})).unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			agent,
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	for id in ["private-model", "private-agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3761,9 +3515,7 @@ async fn installation_rejects_missing_private_knowledge(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn source_and_administration_pages_preserve_candidate_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3772,13 +3524,12 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	trace_errors();
 	for i in 0..5 {
 		let id = format!("page-{i}");
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool(&id),
-			)
-			.await
-			.unwrap();
+		crate::common::register_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			tool(&id),
+		)
+		.await;
 		approve(&f, "a", &reference(&id)).await;
 	}
 	let mut authority = bundle("a", "user");
@@ -3807,14 +3558,12 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	assert_eq!(first.as_array().unwrap().len(), 2);
 	assert_eq!(first[0]["id"], "page-1");
 	assert_eq!(first[1]["id"], "page-3");
-	let second = request(
-		&app,
-		&a,
-		"GET",
-		&format!("/api/marketplace/sources?limit=2&offset={offset}"),
-		Value::Null,
-	)
-	.await;
+	let second = app
+		.get_as(
+			&a,
+			&format!("/api/marketplace/sources?limit=2&offset={offset}"),
+		)
+		.await;
 	assert_eq!(second.0, 200, "{second:?}");
 	assert_eq!(second.1.as_array().unwrap().len(), 1);
 	assert_eq!(second.1[0]["id"], "page-4");
@@ -3822,27 +3571,23 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	let installed = install(&app, &a, &package, &install_input(&package)).await;
 	assert_eq!(installed.0, 200, "{installed:?}");
 	let id = installed.1["installation"]["id"].as_str().unwrap();
-	let staged=request(&app,&a,"POST",&format!("/api/marketplace/installations/{id}"),json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/new","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await;
+	let staged=app.post_as(&a, &format!("/api/marketplace/installations/{id}"), json!({"expected_revision":1,"config":{"transport":{"transport":"http","endpoint":"https://tools.example/new","replay":"read_only"}},"idempotency_key":Uuid::new_v4()})).await;
 	assert_eq!(staged.0, 200, "{staged:?}");
-	let first = request(
-		&app,
-		&common::administrator_token(&f.store.pool).await,
-		"GET",
-		"/api/marketplace/administration?tenant=a&limit=1",
-		Value::Null,
-	)
-	.await;
+	let first = app
+		.get_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/marketplace/administration?tenant=a&limit=1",
+		)
+		.await;
 	assert_eq!(first.0, 200, "{first:?}");
 	assert_eq!(first.1.as_array().unwrap().len(), 1);
 	assert_eq!(first.1[0]["revision"], 1);
-	let second = request(
-		&app,
-		&common::administrator_token(&f.store.pool).await,
-		"GET",
-		"/api/marketplace/administration?tenant=a&limit=1&offset=1",
-		Value::Null,
-	)
-	.await;
+	let second = app
+		.get_as(
+			&common::administrator_token(&f.store.pool).await,
+			"/api/marketplace/administration?tenant=a&limit=1&offset=1",
+		)
+		.await;
 	assert_eq!(second.0, 200, "{second:?}");
 	assert_eq!(second.1.as_array().unwrap().len(), 1);
 	assert_eq!(second.1[0]["revision"], 2);
@@ -3853,22 +3598,19 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("approval-set-tool"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("approval-set-tool"),
+	)
+	.await;
 	approve(&f, "a", &reference("approval-set-tool")).await;
 	let package = publish(&app, &a, "approval-set-tool").await;
 	let (status, pending) = install(&app, &a, &package, &install_input(&package)).await;
@@ -3891,26 +3633,26 @@ async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
 			"expected_catalog_revision": 0
 		}]
 	});
-	let foreign = request(&app, &b, "POST", path, reviewed.clone()).await;
+	let foreign = app.post_as(&b, path, reviewed.clone()).await;
 	assert_eq!(foreign.0, 403, "{foreign:?}");
 	let mut stale = reviewed.clone();
 	stale["installations"][0]["digest"] = json!("stale-review-digest");
-	let rejected = request(&app, &a, "POST", path, stale).await;
+	let rejected = app.post_as(&a, path, stale).await;
 	assert_eq!(rejected.0, 409, "{rejected:?}");
-	let unchanged = request(&app, &a, "GET", &detail, Value::Null).await;
+	let unchanged = app.get_as(&a, &detail).await;
 	assert_eq!(unchanged.0, 200, "{unchanged:?}");
 	assert_eq!(unchanged.1["approved"], false);
 	assert_eq!(unchanged.1["installation"], pending["installation"]);
 
-	let active = request(&app, &a, "POST", path, reviewed.clone()).await;
+	let active = app.post_as(&a, path, reviewed.clone()).await;
 	assert_eq!(active.0, 200, "{active:?}");
 	assert_eq!(active.1.as_array().unwrap().len(), 1);
 	assert_eq!(active.1[0]["id"], id);
 	assert_eq!(active.1[0]["active_revision"], pending["revision"]);
 	assert_eq!(active.1[0]["activation_revision"], 1);
-	let replayed = request(&app, &a, "POST", path, reviewed).await;
+	let replayed = app.post_as(&a, path, reviewed).await;
 	assert_eq!(replayed.0, 409, "{replayed:?}");
-	let committed = request(&app, &a, "GET", &detail, Value::Null).await;
+	let committed = app.get_as(&a, &detail).await;
 	assert_eq!(committed.0, 200, "{committed:?}");
 	assert_eq!(committed.1["approved"], true);
 	assert_eq!(committed.1["installation"], active.1[0]);
@@ -3921,9 +3663,7 @@ async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn owner_can_reload_and_restore_a_withdrawn_audience(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -3931,44 +3671,41 @@ async fn owner_can_reload_and_restore_a_withdrawn_audience(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			tool("recover-audience"),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("recover-audience"),
+	)
+	.await;
 	approve(&f, "a", &reference("recover-audience")).await;
 	let package = publish(&app, &a, "recover-audience").await;
 	let path = format!(
 		"/api/marketplace/packages/{}",
 		package["key"].as_str().unwrap()
 	);
-	let withdrawn = request(
-		&app,
-		&a,
-		"PUT",
-		&format!("{path}/audience"),
-		json!({"expected_revision":1,"tenants":[]}),
-	)
-	.await;
+	let withdrawn = app
+		.put_as(
+			&a,
+			&format!("{path}/audience"),
+			json!({"expected_revision":1,"tenants":[]}),
+		)
+		.await;
 	assert_eq!(withdrawn.0, 200, "{withdrawn:?}");
 	assert_eq!(withdrawn.1["tenants"], json!(["a"]));
-	let reload = request(&app, &a, "GET", &path, Value::Null).await;
+	let reload = app.get_as(&a, &path).await;
 	assert_eq!(reload.0, 200, "{reload:?}");
 	assert_eq!(reload.1["audience"]["revision"], 2);
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 403);
-	let restored = request(
-		&app,
-		&a,
-		"PUT",
-		&format!("{path}/audience"),
-		json!({"expected_revision":reload.1["audience"]["revision"],"tenants":["b"]}),
-	)
-	.await;
+	assert_eq!(app.get_as(&b, &path).await.0, 403);
+	let restored = app
+		.put_as(
+			&a,
+			&format!("{path}/audience"),
+			json!({"expected_revision":reload.1["audience"]["revision"],"tenants":["b"]}),
+		)
+		.await;
 	assert_eq!(restored.0, 200, "{restored:?}");
 	assert_eq!(restored.1["tenants"], json!(["a", "b"]));
-	assert_eq!(request(&app, &b, "GET", &path, Value::Null).await.0, 200);
+	assert_eq!(app.get_as(&b, &path).await.0, 200);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -4052,19 +3789,14 @@ fn one_seat_playbook() -> Entry {
 async fn publish_named(app: &Router, token: &str, id: &str, package_id: &str) -> Value {
 	let mut input = json!({"source":reference(id), "package_id":package_id,
 		"author":"display only", "idempotency_key":Uuid::new_v4()});
-	let preview = request(
-		app,
-		token,
-		"POST",
-		"/api/marketplace/publication-access",
-		input.clone(),
-	)
-	.await;
+	let preview = app
+		.post_as(token, "/api/marketplace/publication-access", input.clone())
+		.await;
 	assert_eq!(preview.0, 200, "{preview:?}");
 	if let Some(digest) = preview.1.get("document_digest") {
 		input["document_digest"] = digest.clone();
 	}
-	let result = request(app, token, "POST", "/api/marketplace/packages", input).await;
+	let result = app.post_as(token, "/api/marketplace/packages", input).await;
 	assert_eq!(result.0, 200, "{result:?}");
 	result.1
 }
@@ -4089,17 +3821,17 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 
 	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
 	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
-	f.registry.register(&tenant, entry).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry).await;
 	approve(&f, "a", &reference("books-to-skills")).await;
-	let (status, refused) = request(
-		&fixture.application,
-		&a,
-		"POST",
-		"/api/marketplace/publication-access",
-		json!({"source":reference("books-to-skills"),"package_id":"books",
+	let (status, refused) = fixture
+		.application
+		.post_as(
+			&a,
+			"/api/marketplace/publication-access",
+			json!({"source":reference("books-to-skills"),"package_id":"books",
 			"author":"test","idempotency_key":Uuid::new_v4()}),
-	)
-	.await;
+		)
+		.await;
 	assert_eq!(status, 400, "{refused}");
 	assert!(
 		refused["violations"]
@@ -4123,9 +3855,7 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
@@ -4147,13 +3877,12 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	root.config["bindings"] = json!([{"kind":"tool","target":{
 		"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
 	for entry in [model_entry(), nested, bridge, root, playbook] {
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				entry,
-			)
-			.await
-			.unwrap();
+		crate::common::register_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			entry,
+		)
+		.await;
 	}
 	for id in [
 		"writer-model",
@@ -4166,7 +3895,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	}
 	let b = token(&f, "b", "user").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
-	f.registry.register(&tenant, model_entry()).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model_entry()).await;
 	approve(&f, "b", &reference("writer-model")).await;
 	let nested = publish_named(&app, &a, "nested", "nested-package").await;
 	let bridge = publish_named(&app, &a, "bridge", "bridge-package").await;
@@ -4174,14 +3903,13 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	let books = publish_named(&app, &a, "books-to-skills", "books-package").await;
 	for package in [&nested, &bridge, &writer, &books] {
 		let key = package["key"].as_str().unwrap();
-		let shared = request(
-			&app,
-			&a,
-			"PUT",
-			&format!("/api/marketplace/packages/{key}/audience"),
-			json!({"expected_revision":1,"tenants":["a","b"]}),
-		)
-		.await;
+		let shared = app
+			.put_as(
+				&a,
+				&format!("/api/marketplace/packages/{key}/audience"),
+				json!({"expected_revision":1,"tenants":["a","b"]}),
+			)
+			.await;
 		assert_eq!(shared.0, 200, "{shared:?}");
 	}
 	let mut invalid = install_input(&books);
@@ -4210,7 +3938,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 		"/api/authorization/b/catalog/review?node={node}&entry=playbook/{}@{}",
 		entry.id, entry.version
 	);
-	let (status, review) = request(&app, &b, "GET", &path, Value::Null).await;
+	let (status, review) = app.get_as(&b, &path).await;
 	assert_eq!(status, 200, "{review}");
 	let items = review["items"].as_array().unwrap();
 	assert!(items.iter().any(|i| i["kind"] == "agent"
@@ -4239,19 +3967,18 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 		})
 		.collect::<Vec<_>>();
 	assert_eq!(activations.len(), 4, "{review}");
-	let active = request(
-		&app,
-		&b,
-		"POST",
-		"/api/authorization/b/catalog/review",
-		json!({
-		"node":node,
-		"root":review["root"],
-		"closure_digest":review["closure_digest"],
-		"installations":activations
-		}),
-	)
-	.await;
+	let active = app
+		.post_as(
+			&b,
+			"/api/authorization/b/catalog/review",
+			json!({
+			"node":node,
+			"root":review["root"],
+			"closure_digest":review["closure_digest"],
+			"installations":activations
+			}),
+		)
+		.await;
 	assert_eq!(active.0, 200, "{active:?}");
 	assert_eq!(active.1["installations"].as_array().unwrap().len(), 4);
 	common::cleanup(f, &url, &schema).await;
@@ -4264,36 +3991,31 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let _fixture = FIXTURE_LOCK.lock().await;
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			model_entry(),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			writer_agent(),
-		)
-		.await
-		.unwrap();
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-			one_seat_playbook(),
-		)
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model_entry(),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		writer_agent(),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		one_seat_playbook(),
+	)
+	.await;
 	for id in ["writer-model", "writer", "books-to-skills"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -4303,7 +4025,7 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	let key = package["key"].as_str().unwrap();
 	let path = format!("/api/marketplace/packages/{key}/recall");
 	// A Tenant Administrator is not a Deployment Administrator.
-	let denied = request(&app, &a, "POST", &path, json!({"reason": "Changed."})).await;
+	let denied = app.post_as(&a, &path, json!({"reason": "Changed."})).await;
 	assert_eq!(denied.0, 403, "{denied:?}");
 	// The Deployment Administrator recalls it.
 	let admin = &application_fixture.deployment_administrator;
@@ -4327,14 +4049,9 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	let again: Value = again.json_value().unwrap();
 	assert_eq!(again["reason"], "The Skill format changed.");
 	// The package read shows the Recall.
-	let detail = request(
-		&app,
-		&a,
-		"GET",
-		&format!("/api/marketplace/packages/{key}"),
-		Value::Null,
-	)
-	.await;
+	let detail = app
+		.get_as(&a, &format!("/api/marketplace/packages/{key}"))
+		.await;
 	assert_eq!(detail.0, 200, "{detail:?}");
 	assert_eq!(detail.1["recall"]["reason"], "The Skill format changed.");
 	// A new install of that version is refused.
@@ -4354,9 +4071,7 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
 async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_reference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::ports::marketplace::PlaybookRecallScope;
 	let _fixture = FIXTURE_LOCK.lock().await;
@@ -4367,12 +4082,9 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 	trace_errors();
 	for tenant in ["a", "b"] {
 		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-		f.registry.register(&name, model_entry()).await.unwrap();
-		f.registry.register(&name, writer_agent()).await.unwrap();
-		f.registry
-			.register(&name, one_seat_playbook())
-			.await
-			.unwrap();
+		crate::common::register_entry(&f.registry, &name, model_entry()).await;
+		crate::common::register_entry(&f.registry, &name, writer_agent()).await;
+		crate::common::register_entry(&f.registry, &name, one_seat_playbook()).await;
 		for id in ["writer-model", "writer", "books-to-skills"] {
 			approve(&f, tenant, &reference(id)).await;
 		}
@@ -4408,17 +4120,15 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 	publish_named(&app, &b, "writer", "writer-package").await;
 	let b_package = publish_named(&app, &b, "books-to-skills", "books-package").await;
 	assert_ne!(package["key"], b_package["key"]);
-	let detail = request(
-		&app,
-		&b,
-		"GET",
-		&format!(
-			"/api/marketplace/packages/{}",
-			b_package["key"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let detail = app
+		.get_as(
+			&b,
+			&format!(
+				"/api/marketplace/packages/{}",
+				b_package["key"].as_str().unwrap()
+			),
+		)
+		.await;
 	assert_eq!(detail.0, 200, "{detail:?}");
 	assert!(detail.1["recall"].is_null(), "{detail:?}");
 	common::cleanup(f, &url, &schema).await;

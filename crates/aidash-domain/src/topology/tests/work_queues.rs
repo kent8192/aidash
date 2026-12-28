@@ -261,6 +261,7 @@ fn item_criteria_override_the_queue_criteria() {
 		scaling: None,
 		completion_criteria: "queue rule".into(),
 		evidence_requirements: vec![],
+		fold_verification: None,
 		why: "standard".into(),
 	};
 	let mut item = QueueItemSpec {
@@ -607,6 +608,7 @@ fn queue_delivery_and_wave_tools_follow_recipient_and_feeder_routes() {
 			scaling: None,
 			completion_criteria: "Process q1 item.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "Scale q1 items.".into(),
 		},
 		LoadBalancing {
@@ -617,6 +619,7 @@ fn queue_delivery_and_wave_tools_follow_recipient_and_feeder_routes() {
 			scaling: None,
 			completion_criteria: "Process q2 item.".into(),
 			evidence_requirements: vec![],
+			fold_verification: None,
 			why: "Scale q2 items.".into(),
 		},
 	];
@@ -661,4 +664,55 @@ fn queue_delivery_and_wave_tools_follow_recipient_and_feeder_routes() {
 	assert!(!observer_tools.contains(&"queue_wave_read"));
 	assert!(!observer_tools.contains(&"queue_delivery_read"));
 	assert!(!observer_tools.contains(&"queue_delivery_decide"));
+}
+
+#[test]
+fn admission_retires_proof_fields_without_breaking_pinned_pass_only_queues() {
+	let mut raw = queue_document();
+	raw["load_balancing"][0]["acceptance"] = json!({"recipients":["finish"]});
+	assert!(parse(&raw.to_string(), &ALL_PARTICIPANTS).is_ok());
+	raw["load_balancing"][0]["acceptance"]["require_evidence"] = json!(true);
+	let doc = decode(&raw.to_string()).unwrap();
+	assert!(validate_for_replay(&doc, &ALL_PARTICIPANTS).is_empty());
+	let errors = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap_err();
+	assert!(errors.iter().any(|v| v.code == "require_evidence_retired"
+		&& v.path == "/load_balancing/0/acceptance/require_evidence"));
+}
+
+#[test]
+fn load_balancing_validates_fold_verification_policy() {
+	let mut doc = flow(
+		&["feeder", "worker", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[],
+		&[("feeder", "worker"), ("worker", "collector")],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
+		queue: "ocr".into(),
+		members: vec!["worker".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Process item.".into(),
+		evidence_requirements: vec![],
+		fold_verification: Some(crate::scratch::FoldVerificationPolicy {
+			command: None,
+			integration_criteria: Some("   ".into()),
+		}),
+		why: "Parallel OCR".into(),
+	}];
+	let violations = validate(&doc, &ALL_PARTICIPANTS);
+	assert!(
+		violations.iter().any(|v| {
+			v.code == "invalid_fold_verification" && v.path == "/load_balancing/0/fold_verification"
+		}),
+		"{violations:?}"
+	);
+
+	doc.load_balancing[0].fold_verification = Some(crate::scratch::FoldVerificationPolicy {
+		command: Some("pytest -q".into()),
+		integration_criteria: Some("Terms match glossary.".into()),
+	});
+	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
 }

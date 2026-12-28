@@ -10,6 +10,8 @@ use crate::{
 use aidash_application::{
 	ports::capabilities::pod_operations::PodOperation, tenancy::TenancyScope,
 };
+use aidash_domain::capabilities::operations::OperationState;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::{RunControl, run_state::PlacementWait};
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -33,6 +35,7 @@ pub(crate) const REASON: &str =
 /// Commit this proof before yielding the step, so even a crash before the wait
 /// write can resume an unsafe Tool. Never touch submitted or completed siblings.
 pub(super) async fn unsent(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	run: Uuid,
@@ -41,19 +44,20 @@ pub(super) async fn unsent(
 ) -> Result<()> {
 	store
 		.pool
-		.scoped(scope, async |tx| {
+		.scoped_with(outside, scope, async |tx| {
 			if !RunRecord::hold_worker_lease(tx.as_mut(), run, token).await? {
 				return Err(Error::Conflict(
 					"worker lease lost before placement journal".into(),
 				));
 			}
+			// orm-query-exception: CAS update checks `rows_affected()` on `TransactionExecutor`
 			let changed = query(
 				&Query::update()
 					.table("invocations")
 					.value(Alias::new("delivery_pending"), true)
 					.and_where(Expr::col("run_id").eq(Expr::value(run)))
 					.and_where(Expr::col("idempotency_key").eq(Expr::value(key.to_owned())))
-					.and_where(Expr::col("status").eq("STARTED"))
+					.and_where(Expr::col("status").eq(InvocationState::Started.as_str()))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
@@ -80,10 +84,16 @@ pub(crate) async fn clock(tx: &mut dyn TransactionExecutor) -> Result<DateTime<U
 
 /// Re-read after rollback. In particular, a sibling may have committed results
 /// or a checkpoint since the worker loaded its original projection.
-pub(crate) async fn defer(store: &Store, id: Uuid, token: Uuid, space: Uuid) -> Result<()> {
+pub(crate) async fn defer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+	token: Uuid,
+	space: Uuid,
+) -> Result<()> {
 	let saved = store
 		.pool
-		.scoped(&claimed(), async |tx| {
+		.scoped_with(outside, &claimed(), async |tx| {
 			if !RunRecord::hold_worker_lease(tx.as_mut(), id, token).await? {
 				return Ok(None);
 			}
@@ -106,34 +116,11 @@ pub(crate) async fn defer(store: &Store, id: Uuid, token: Uuid, space: Uuid) -> 
 			// A successful yield ends an isolated step too. Keep every unrelated
 			// retry budget, including any previous delivery failures.
 			run.recovery.lease_recoveries = 0;
-			RunRecord::worker_context(tx.as_mut()).await?;
-			let pending = run.stored_pending()?;
-			let changed = crate::database::lock_order::execute_update_for_mode(
-				&mut **tx,
-				crate::database::lock_order::LockResource::TaskExecutions,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::NoKeyUpdate,
-				true,
-				|update| {
-					update
-						.value(Alias::new("pending"), pending)
-						.value_expr(Alias::new("lease_owner"), Expr::null())
-						.value_expr(
-							Alias::new("revision"),
-							Expr::col("revision").add(Expr::value(1_i64)),
-						)
-						.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-						.and_where(Expr::col("id").eq(Expr::value(id)))
-						.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-						.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-						.and_where(crate::apps::execution::models::RunLease::live(
-							"task_executions",
-						))
-						.and_where(Expr::col("control").eq("ACTIVE"));
-				},
+			if !crate::apps::execution::repositories::store::run_state::yield_placement_wait(
+				&mut **tx, &run, token,
 			)
-			.await?;
-			if changed != 1 {
+			.await?
+			{
 				return Ok(None);
 			}
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), id, token).await?;
@@ -198,22 +185,27 @@ pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 		.add(Expr::col("generation").eq(Expr::value(op.generation)))
 		.add(Expr::col("kind").eq(op.kind.clone()))
 		.add(Expr::col("input").eq(Expr::value(op.input.clone())))
-		.add(Expr::col("state").eq("prepared"))
+		.add(Expr::col("state").eq(OperationState::Prepared.as_str()))
 		.add(Expr::col("result").eq(Expr::value(op.result.clone())))
 }
 
 /// Multiple reconcilers may have read the same prepared command. Only one
 /// can advance its exact observed result. A late attempt cannot re-arm it.
-pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid) -> Result<()> {
+pub(crate) async fn defer_command(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	op: &PodOperation,
+	space: Uuid,
+) -> Result<()> {
 	let previous = command_wait(&op.result)?;
-	if op.state != "prepared" || op.input["scratch_space_id"] != space.to_string() {
+	if op.state != OperationState::Prepared || op.input["scratch_space_id"] != space.to_string() {
 		return Err(Error::Conflict(
 			"placement no longer matches the prepared command".into(),
 		));
 	}
 	let saved = store
 		.pool
-		.scoped(&TenancyScope::tenant(&op.tenant)?, async |tx| {
+		.scoped_with(outside, &TenancyScope::tenant(&op.tenant)?, async |tx| {
 			let wait = PlacementWait::blocked(
 				previous.as_ref(),
 				format!("{}:{}", op.id, op.generation),
@@ -249,13 +241,17 @@ pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid)
 	Ok(())
 }
 
-pub(crate) async fn command_ready(store: &Store, op: &PodOperation) -> Result<bool> {
+pub(crate) async fn command_ready(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	op: &PodOperation,
+) -> Result<bool> {
 	let Some(wait) = command_wait(&op.result)? else {
 		return Ok(true);
 	};
 	store
 		.pool
-		.scoped(&TenancyScope::tenant(&op.tenant)?, async |tx| {
+		.scoped_with(outside, &TenancyScope::tenant(&op.tenant)?, async |tx| {
 			let now = clock(tx.as_mut()).await?;
 			if wait.due() > now
 				|| wait.operation != format!("{}:{}", op.id, op.generation)

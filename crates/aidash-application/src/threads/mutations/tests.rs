@@ -1,7 +1,7 @@
 use super::*;
 use crate::Error;
 use aidash_domain::ForbiddenReason;
-use aidash_domain::{TaskStatus, policy::Resource};
+use aidash_domain::policy::Resource;
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -32,6 +32,7 @@ fn scope() -> Scope {
 			id: Uuid::from_u128(1),
 			title: "saved".into(),
 			created_by: "subject".into(),
+			completion_review: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -40,19 +41,8 @@ fn scope() -> Scope {
 			thread_id: Uuid::from_u128(1),
 			title: "task".into(),
 			description: "task".into(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "primary".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 1,
-			created_at: now,
+			..crate::test_support::open_task("primary".into(), now)
 		},
 		calls: vec![],
 		resources: vec![],
@@ -144,9 +134,18 @@ impl ThreadMutations for Scope {
 		assert_eq!(id, self.thread.id);
 		self.touch("owner_record")
 	}
-	async fn update_title(&mut self, id: Uuid, revision: i64, title: &str) -> Result<Thread> {
+	async fn update_thread(
+		&mut self,
+		id: Uuid,
+		revision: i64,
+		title: &str,
+		completion_review: Option<Option<bool>>,
+	) -> Result<Thread> {
 		assert_eq!(id, self.thread.id);
 		self.touch("title_update")?;
+		if let Some(review) = completion_review {
+			self.thread.completion_review = review;
+		}
 		self.title_writes.push((revision, title.to_owned()));
 		Ok(self.thread.clone())
 	}

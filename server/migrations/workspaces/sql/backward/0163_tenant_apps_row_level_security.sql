@@ -1,0 +1,15 @@
+DROP POLICY tenant_isolation ON public.app_recent_opens;
+ALTER TABLE public.app_recent_opens NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.app_recent_opens DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.app_pins;
+ALTER TABLE public.app_pins NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.app_pins DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.app_placement_changes;
+ALTER TABLE public.app_placement_changes NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.app_placement_changes DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.app_placements;
+ALTER TABLE public.app_placements NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.app_placements DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.app_serving_versions;
+ALTER TABLE public.app_serving_versions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.app_serving_versions DISABLE ROW LEVEL SECURITY;

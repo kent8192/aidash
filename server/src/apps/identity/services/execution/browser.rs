@@ -24,7 +24,7 @@ impl WorkerAuthority {
 	) -> Arc<dyn BrowserHost> {
 		Arc::new(SessionHost {
 			store: store.clone(),
-			remote: self.remote.clone(),
+			remote: self.remote().cloned(),
 			run: run.clone(),
 			tenancy: tenancy.clone(),
 		})
@@ -78,18 +78,22 @@ impl BrowserHost for SessionHost {
 		};
 		// Only the browser needs this credential, so only it is issued one (#1822).
 		context.browser_credential =
-			pods::browser_credential(&self.store, tenant, &context, self.run.id).await?;
+			pods::browser_credential(outside, &self.store, tenant, &context, self.run.id).await?;
 		Ok(Some(context))
 	}
 
-	async fn admit_call(&self, tool: &str) -> Result<()> {
+	async fn admit_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tool: &str,
+	) -> Result<()> {
 		if !aidash_domain::browser::is_browser_tool(tool) {
 			return Err(Error::Invalid(format!("{tool} is not a browser tool")));
 		}
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let mut access = self.access().await?;
+		let mut access = self.access(outside).await?;
 		let result = self.browser_gate(&mut access, tool).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -101,8 +105,12 @@ impl BrowserHost for SessionHost {
 		.await
 	}
 
-	async fn recheck_call(&self, tool: &str) -> Result<()> {
-		let mut access = self.access().await?;
+	async fn recheck_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tool: &str,
+	) -> Result<()> {
+		let mut access = self.access(outside).await?;
 		let result = async {
 			super::invoke_run_tool(&mut access, &self.run, tool).await?;
 			self.browser_gate(&mut access, tool).await?;
@@ -112,11 +120,14 @@ impl BrowserHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn acting_person(&self) -> Result<Option<ActingPerson>> {
+	async fn acting_person(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<ActingPerson>> {
 		if self.remote.is_some() || !self.run.is_local(self.store.deployment.as_str()) {
 			return Ok(None);
 		}
-		let access = self.access().await?;
+		let access = self.access(outside).await?;
 		let person = access.subjects.first().map(|person| ActingPerson {
 			tenant: access.identity.tenant.clone(),
 			person: person.clone(),

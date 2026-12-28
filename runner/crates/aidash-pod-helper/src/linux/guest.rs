@@ -215,6 +215,12 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 		check(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) })?;
 		args = rest
 	}
+	let stage = if let ["--private-files", stage, rest @ ..] = args {
+		args = rest;
+		Some(Path::new(*stage))
+	} else {
+		None
+	};
 	let [
 		mode @ ("docker" | "normal" | "investigation"),
 		root,
@@ -230,7 +236,11 @@ pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	let investigation = *mode == "investigation";
 	install(limits, investigation)?;
 	if investigation {
+		ensure!(stage.is_none(), "private files need normal rights");
 		isolate_tests(root)?;
+	} else if let Some(stage) = stage {
+		ensure!(*mode == "normal", "private files need normal rights");
+		layer::private_files(root, stage)?;
 	}
 	let mut cmd = Command::new(prog);
 	cmd.args(argv);

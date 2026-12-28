@@ -1,5 +1,6 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 
 pub(super) fn manifest(node: &str, thread: Uuid) -> Value {
@@ -12,15 +13,18 @@ pub(super) fn manifest(node: &str, thread: Uuid) -> Value {
 #[case("participants")]
 #[tokio::test]
 async fn abort_honors_manifest_attribute_denies(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] attribute: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let manifest = manifest(node(&f).await.as_str(), thread);
 	assert_eq!(
 		common::post(&app, &token, "/api/transactions", manifest.clone())
@@ -61,11 +65,18 @@ async fn abort_honors_manifest_attribute_denies(
 		403
 	);
 	assert!(
-		aidash_server::transactions::coordinator::status(&f, Uuid::parse_str(id).unwrap())
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(
+				outside,
+				&f,
+				Uuid::parse_str(id).unwrap(),
+			)
 			.await
-			.unwrap()
-			.decision
-			.is_none()
+		})
+		.await
+		.unwrap()
+		.decision
+		.is_none()
 	);
 	cleanup(f, &url, &schema).await;
 }
@@ -73,14 +84,17 @@ async fn abort_honors_manifest_attribute_denies(
 #[rstest::rstest]
 #[tokio::test]
 async fn authorization_submission_and_abort_work_with_one_control_connection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let old_pool = f.store.control_pool.clone();
 	f.store.control_pool = old_pool
 		.options()
@@ -186,7 +200,12 @@ async fn transaction_visibility_scans_past_hidden_rows_without_poll_audits(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let oldest = manifest(node(&f).await.as_str(), thread);
 	assert_eq!(
 		common::post(&app, &token, "/api/transactions", oldest.clone())
@@ -231,9 +250,7 @@ async fn transaction_visibility_scans_past_hidden_rows_without_poll_audits(
 #[rstest::rstest]
 #[tokio::test]
 async fn peer_mapping_writes_work_with_one_control_connection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -267,14 +284,17 @@ async fn peer_mapping_writes_work_with_one_control_connection(
 #[rstest::rstest]
 #[tokio::test]
 async fn subject_transaction_errors_do_not_reveal_other_owners(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://localhost:1").await;
-	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let own = manifest(node(&f).await.as_str(), thread);
 	assert_eq!(
 		common::post(&app, &token, "/api/transactions", own.clone())
@@ -388,20 +408,18 @@ use reinhardt::query::SimpleExpr;
 #[case::run("finish_run")]
 #[tokio::test]
 async fn transaction_targets_must_belong_to_the_exact_participant_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] kind: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let thread = f
-		.store
-		.task(&TEST_FIXTURE, task_id)
-		.await
-		.unwrap()
-		.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		f.store.task(outside, &TEST_FIXTURE, task_id).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let (status, body) = common::post(
 		&app,
 		&token,
@@ -410,7 +428,12 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = aidash_server::database::test_root(async |outside| {
+		f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.remove(0);
 	let (status, sibling) = common::BrowserMapping::new(&f, "acme", "alice")
 		.await
 		.send(
@@ -440,19 +463,28 @@ async fn transaction_targets_must_belong_to_the_exact_participant_node(
 	);
 	let manifest: aidash_server::transactions::Manifest = serde_json::from_value(input).unwrap();
 	assert!(
-		aidash_server::transactions::coordinator::status(&f, manifest.id)
-			.await
-			.is_err()
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::coordinator::status(outside, &f, manifest.id).await
+		})
+		.await
+		.is_err()
 	);
 	// Deployment Administrator participation bypasses subject preflight, but must
 	// independently enforce the same stored ownership before any mutation.
-	let result = aidash_server::transactions::participant::reserve(
-		&f,
-		None,
-		&manifest.coordinator,
-		&common::share(&f, &manifest, &manifest.coordinator).await,
-	)
-	.await;
+	let result = {
+		let before = common::share(&f, &manifest, &manifest.coordinator).await;
+		aidash_server::database::test_root(async |outside| {
+			aidash_server::transactions::participant::reserve(
+				outside,
+				&f,
+				None,
+				&manifest.coordinator,
+				&before,
+			)
+			.await
+		})
+		.await
+	};
 	assert!(
 		matches!(&result, Err(error) if error.is_forbidden()),
 		"{result:?}"

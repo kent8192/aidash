@@ -1,16 +1,19 @@
 //! Tenant model selection for the Goal judge.
 use crate::{Error, Result, database::native};
-use aidash_domain::registry::{EntityRef, Entry};
+use aidash_domain::{
+	goal::GoalJudgePolicy,
+	registry::{EntityRef, Entry},
+};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 
-pub(crate) async fn read(
+pub(crate) async fn read_policy(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-) -> Result<Option<EntityRef>> {
+) -> Result<GoalJudgePolicy> {
 	let value: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("goal_judge_model"))
@@ -21,10 +24,7 @@ pub(crate) async fn read(
 	.scalar_optional(tx)
 	.await?
 	.flatten();
-	value
-		.map(serde_json::from_value)
-		.transpose()
-		.map_err(Into::into)
+	GoalJudgePolicy::from_stored_json(value).map_err(Into::into)
 }
 
 pub(crate) async fn registered(
@@ -41,16 +41,33 @@ pub(crate) async fn registered(
 pub(crate) async fn set(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	model: Option<&EntityRef>,
+	policy: &GoalJudgePolicy,
 ) -> Result<()> {
-	if let Some(model) = model
-		&& registered(&mut *tx, model).await?.is_none()
-	{
-		return Err(Error::Invalid(
-			"Goal judge must name a registered model".into(),
-		));
+	policy.validate()?;
+	for model in &policy.models {
+		if registered(&mut *tx, model).await?.is_none() {
+			return Err(Error::Invalid(format!(
+				"Goal judge model {}@{} must name a registered model",
+				model.id, model.version
+			)));
+		}
 	}
-	let value = model.map(serde_json::to_value).transpose()?;
+	// Forward/backward storage gate (ADR 0270):
+	// - Empty policy stores NULL.
+	// - Single-model, non-strict policy stores the legacy `EntityRef` JSON so
+	//   prior readers and rollbacks continue to decode it cleanly.
+	// - Multi-model or `require_distinct_judge_family = true` stores the
+	//   extended `GoalJudgePolicy` object; rollback to pre-ADR-0270 binaries
+	//   must not occur while any Tenant row contains that extended shape.
+	// Note: runtime candidate-specific `model.infer` authority is enforced
+	// before transcript dispatch in `goal_judge_config` and `prepare_judge_call`.
+	let value = if policy.models.is_empty() && !policy.require_distinct_judge_family {
+		None
+	} else if policy.models.len() == 1 && !policy.require_distinct_judge_family {
+		Some(serde_json::to_value(&policy.models[0])?)
+	} else {
+		Some(serde_json::to_value(policy)?)
+	};
 	native::query(
 		&Query::update()
 			.table(Alias::new("tenants"))

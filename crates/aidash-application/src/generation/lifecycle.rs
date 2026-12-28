@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::lifecycle::{GenerationControls, GenerationLifecycleScope},
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::requests::{Action, Control, Request},
 	identity::Principal,
@@ -94,23 +95,20 @@ pub async fn control_in(
 pub async fn transition(
 	scope: &mut dyn GenerationLifecycleScope,
 	job: &Request,
-	status: &str,
+	status: GenerationStatus,
 	actor: &str,
 	reason: &str,
 ) -> Result<Request> {
-	let terminal = matches!(
-		status,
-		"COMPLETED" | "DENIED" | "STOPPED" | "EXPIRED" | "FAILED" | "DELETED"
-	);
-	if terminal && !job.quota_released {
+	let effects = job.phase().transition(status, job.quota_released)?;
+	if effects.release_quota {
 		let unused_calls = scope.unused(job).await?;
 		scope.release_policy(job, &unused_calls).await?;
 		scope.mark_quota_released(job).await?;
 	}
-	if matches!(status, "STOPPED" | "EXPIRED" | "DELETED") {
+	if effects.cancel_runs {
 		scope.cancel_runs(job).await?;
 	}
-	if terminal {
+	if effects.retire_authority {
 		let mut snapshot = scope.authority(&job.tenant).await?;
 		let subject = job.executor_subject(scope.node_id());
 		if let Some(subject) = snapshot.bundle.subjects.get_mut(&subject)
@@ -144,15 +142,17 @@ pub async fn activate(
 	actor: &str,
 	reason: &str,
 ) -> Result<()> {
-	scope.update_status(job, "ACTIVE").await?;
-	scope.history(job, "ACTIVE", actor, reason).await
+	scope.update_status(job, GenerationStatus::Active).await?;
+	scope
+		.history(job, GenerationStatus::Active, actor, reason)
+		.await
 }
 
 /// Sends the event of a status that a request has reached.
 pub async fn announce(
 	scope: &mut dyn GenerationLifecycleScope,
 	job: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	if job.is_local() {
 		scope

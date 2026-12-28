@@ -155,6 +155,7 @@ fn an_attempt_keeps_its_revision_until_a_fresh_item_task_starts() {
 				item: "0".into(),
 				task: task(0, 1),
 				held,
+				cause: None,
 			},
 		));
 		assert_eq!(value_of(pin(&state, "0").unwrap()), kept);
@@ -309,6 +310,7 @@ impl Model for PinModel {
 				item: k.to_string(),
 				task: row(k).child_task_id.unwrap(),
 				held,
+				cause: None,
 			},
 			Act::CapacityReturn(k) => {
 				settle(k, row(k).child_task_id.unwrap(), Outcome::CapacityReturned)

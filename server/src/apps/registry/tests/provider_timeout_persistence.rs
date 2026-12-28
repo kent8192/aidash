@@ -2,10 +2,10 @@
 //! survive registry HTTP requests, persisted local overrides and the database
 //! constraints.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_domain::tenancy::TenantName;
 use aidash_server::apps::registry::models::Definition;
@@ -123,12 +123,14 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let tenant = TenantName::new("endpoint").unwrap();
-	let seeded_definitions = app
-		.runtime
-		.registry
-		.list(&tenant, &Default::default())
-		.await
-		.unwrap();
+	let seeded_definitions = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.registry
+			.list(outside, &tenant, &Default::default())
+			.await
+	})
+	.await
+	.unwrap();
 	let mut connection = app.database.lease.handle();
 	for (index, invalid) in invalid_configs.into_iter().enumerate() {
 		let mut value = timeout_model.clone();
@@ -169,11 +171,13 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 		);
 	}
 	assert_eq!(
-		app.runtime
+		aidash_server::database::test_root(async |outside| app
+			.runtime
 			.registry
-			.list(&tenant, &Default::default())
-			.await
-			.unwrap(),
+			.list(outside, &tenant, &Default::default())
+			.await)
+		.await
+		.unwrap(),
 		seeded_definitions
 	);
 }

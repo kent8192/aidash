@@ -8,7 +8,9 @@ use aidash_domain::semantic::{
 	Failure,
 	remote::{
 		Binding, Operation, Receipt,
-		journal::{Attempt, Claim, ClaimPlan, Record, claim_plan, retry},
+		journal::{
+			Attempt, Claim, ClaimPlan, OperationState as JournalState, Record, claim_plan, retry,
+		},
 	},
 };
 use serde_json::{Value, json};
@@ -48,17 +50,23 @@ pub async fn prepare(
 	.await
 }
 pub async fn bound(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn JournalRepository,
 	operation: &Operation,
 	binding: &Binding,
 ) -> Result<Record> {
-	let record = repository.bound(operation.id).await?;
+	let record = repository.bound(outside, operation.id).await?;
+	matches(&record, operation, binding)?;
+	Ok(record)
+}
+/// The record belongs to this very operation and memory binding.
+pub fn matches(record: &Record, operation: &Operation, binding: &Binding) -> Result<()> {
 	if record.digest != operation.digest()?
 		|| record.binding != json!({"operation":operation,"semantic":binding})
 	{
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
-	Ok(record)
+	Ok(())
 }
 pub async fn claim(
 	repository: &dyn JournalRepository,
@@ -96,7 +104,7 @@ pub async fn claim(
 					} else {
 						Failure::RetriesExhausted
 					};
-					let state = if delay.is_some() { "WAITING" } else { "PAUSED" };
+					let state = JournalState::after_failure(delay);
 					scope
 						.wait_expired(id, failures, delay, state, &code(failure)?)
 						.await?;
@@ -160,7 +168,7 @@ pub async fn complete(
 				Err(Error::RemoteSemantic(Failure::Pending)) => {
 					// A save whose commit reply was lost finds its own attempt stored.
 					let stored = scope.locked(attempt.operation_id).await?;
-					if stored.state == "READY"
+					if stored.state == JournalState::Ready
 						&& stored.attempt_id == Some(attempt.id)
 						&& stored.fence == attempt.fence
 					{
@@ -216,13 +224,13 @@ pub async fn resume(
 	actor: &str,
 ) -> Result<()> {
 	for record in scope.resume_records(grant, admission).await? {
-		if record.state == "INVALIDATED" {
+		if record.state == JournalState::Invalidated {
 			return Err(Error::RemoteSemantic(Failure::Invalidated));
 		};
-		if record.state == "CANCELLED" {
+		if record.state == JournalState::Cancelled {
 			return Err(Error::RemoteSemantic(Failure::Authority));
 		};
-		if !matches!(record.state.as_str(), "PAUSED" | "WAITING") {
+		if !record.state.can_retry() {
 			continue;
 		};
 		scope.resume_record(&record).await?;

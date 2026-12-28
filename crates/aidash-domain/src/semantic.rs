@@ -120,7 +120,7 @@ pub struct EmbeddingConfig {
 	pub inputs: std::collections::BTreeSet<EmbeddingInputKind>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "SemanticVectorConfig")]
 #[serde(deny_unknown_fields)]
 pub struct VectorConfig {
@@ -320,6 +320,7 @@ impl Source {
 }
 
 pub mod degraded;
+pub mod embedding_attempt;
 pub mod indexing;
 
 pub mod mutations;

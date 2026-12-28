@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::identity::models::DashboardIdentity;
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::ports::{
 	accounts::Authority,
 	authorization::dashboard::{AccountPolicy, Issuer},
@@ -84,12 +85,15 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.replace("acme", 0, policy, "deployment_administrator")
 		.await
 		.unwrap();
-	let credential = crate::authorization::Authorization { pool: pool.clone() }
-		.issue_credential("acme", "alice", 3600, "deployment_administrator")
-		.await
-		.unwrap()
-		.credential
-		.id;
+	let credential = crate::database::test_root(async |outside| {
+		crate::authorization::Authorization { pool: pool.clone() }
+			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+			.await
+	})
+	.await
+	.unwrap()
+	.credential
+	.id;
 	let source = Uuid::new_v4();
 	let mapping = Uuid::new_v4();
 	let run = Uuid::new_v4();
@@ -338,6 +342,14 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		|update| {
 			update
 				.value(Alias::new("control"), "ACTIVE")
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.value(Alias::new("causes"), serde_json::json!({}))
 				.value(Alias::new("lease_owner"), worker)
 				.and_where(Expr::col("id").eq(Expr::value(run)));

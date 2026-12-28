@@ -236,8 +236,10 @@ pub(super) async fn check(
 }
 
 impl super::WorkerAuthority {
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn ask_participant(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		run: &aidash_domain::Run,
 		participant: &str,
@@ -254,8 +256,7 @@ impl super::WorkerAuthority {
 				aidash_domain::ForbiddenReason::LocalRunOnly,
 			));
 		}
-		let lease = self.access.read().await;
-		let mut access = Access::under_lease(lease.active_ref()?).await?;
+		let mut access = self.under_lease(outside).await?;
 		let result = ask(&mut access, run, participant, kind, prompt, key).await;
 		access.finish(result).await
 	}

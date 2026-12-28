@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod cron;
+pub mod delivery;
 pub mod events;
 pub mod scripts;
 pub mod templates;
@@ -128,6 +129,9 @@ pub enum Halt {
 	PlaybookUnusable,
 	/// Its Thread was deleted.
 	ThreadDeleted,
+	/// The Thread that created it as a Duty Seat no longer needs it. It never
+	/// runs again: the document that wrote it is over (#1659, ADR 0266).
+	ThreadEnded,
 	/// The named Scratch Space it works in was deleted, or its Requester may
 	/// no longer use it (#1377). The reason names the space.
 	ScratchSpaceUnusable,
@@ -144,6 +148,7 @@ impl Halt {
 			Self::AgentVersionUnusable => "agent_version_unusable",
 			Self::PlaybookUnusable => "playbook_unusable",
 			Self::ThreadDeleted => "thread_deleted",
+			Self::ThreadEnded => "thread_ended",
 			Self::ScratchSpaceUnusable => "scratch_space_unusable",
 			Self::TenantDeleted => "tenant_deleted",
 		}
@@ -157,6 +162,7 @@ impl Halt {
 			"agent_version_unusable" => Self::AgentVersionUnusable,
 			"playbook_unusable" => Self::PlaybookUnusable,
 			"thread_deleted" => Self::ThreadDeleted,
+			"thread_ended" => Self::ThreadEnded,
 			"scratch_space_unusable" => Self::ScratchSpaceUnusable,
 			"tenant_deleted" => Self::TenantDeleted,
 			other => return Err(Error::Invalid(format!("unknown Duty halt {other}"))),
@@ -164,9 +170,26 @@ impl Halt {
 	}
 
 	/// Whether the Requester is told: every stop nobody chose, so a person
-	/// who paused a Duty hears nothing about it.
+	/// who paused a Duty hears nothing about it. A Duty Seat ends as planned.
 	pub fn notifies(self) -> bool {
-		!matches!(self, Self::Paused | Self::TenantDeleted)
+		!matches!(self, Self::Paused | Self::TenantDeleted | Self::ThreadEnded)
+	}
+
+	/// Whether this stop replaces `current`. Only the end of its Thread
+	/// replaces a stop with another reason, and nothing replaces that end.
+	pub fn replaces(self, current: Option<Self>) -> bool {
+		match (self, current) {
+			(_, Some(Self::ThreadEnded)) => false,
+			(Self::ThreadEnded, _) | (_, None) => true,
+			// Waiting for a successor explains more than the reason before it.
+			(Self::RequesterLeft, Some(current)) => {
+				!matches!(current, Self::RequesterLeft | Self::TenantDeleted)
+			}
+			// A paused Duty stays paused when its Thread or space goes: resuming
+			// it then refuses until that is changed. One already stopped keeps
+			// its reason through a Tenant Deletion and its restore.
+			_ => false,
+		}
 	}
 }
 
@@ -191,6 +214,10 @@ pub struct Definition {
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<EntityRef>,
+	/// Hand each piece of work to the Conductor, which chooses the team, in
+	/// place of an Agent or a Playbook. `goal` says what it has to reach (#1659).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub conductor: bool,
 	/// When the Duty wakes by the clock, if it does.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<Trigger>,
@@ -211,10 +238,25 @@ pub struct Definition {
 	/// reports events.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::Watcher>,
+	/// The exact Script tool version that is its Router, in place of an inline
+	/// one, such as `route-invoice@1.2.0` (#1657).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<String>,
+	/// The exact Script tool version its Watcher runs, in place of an inline
+	/// script; `watcher` still gives the interval.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<String>,
+	/// The exact Script tool versions an inline Router or Watcher may call.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub allowed_script_tools: Vec<String>,
 	/// The named Scratch Space every Task it starts works in; None works in
 	/// its Node's default space (#1274).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<Uuid>,
+	/// Optional override for Completion Review on Cards started by this Duty;
+	/// None inherits the Scratch Space setting (ADR 0271).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_review: Option<bool>,
 }
 
 fn default_lateness() -> i64 {
@@ -279,32 +321,97 @@ impl Definition {
 				"pause_after_failures must be from 0 (never) to {MAX_PAUSE_AFTER_FAILURES}"
 			)));
 		}
-		if self.agent.is_some() == self.playbook.is_some()
-			|| self
-				.agent
-				.as_ref()
-				.or(self.playbook.as_ref())
-				.is_none_or(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
-		{
-			return Err(Error::Invalid(
-				"a Duty names one version of an Agent or a Playbook".into(),
-			));
-		}
+		self.validate_target()?;
 		if !MAX_LATENESS_SECONDS.contains(&self.max_lateness_seconds) {
 			return Err(Error::Invalid(
 				"a Duty's maximum lateness must be between one minute and seven days".into(),
 			));
 		}
-		if let Some(router) = &self.router {
-			router.validate()?;
-		}
-		if let Some(watcher) = &self.watcher {
-			watcher.validate()?;
-		}
+		self.validate_scripts()?;
 		match &self.trigger {
 			Some(trigger) => trigger.validate(now),
 			None => Ok(()),
 		}
+	}
+
+	/// Exactly one of an Agent, a Playbook and the Conductor carries it out.
+	fn validate_target(&self) -> Result<()> {
+		let named: Vec<&EntityRef> = self.agent.iter().chain(&self.playbook).collect();
+		if named.len() + usize::from(self.conductor) != 1
+			|| named
+				.iter()
+				.any(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
+		{
+			return Err(Error::Invalid(
+				"a Duty names one version of an Agent or a Playbook, or the Conductor".into(),
+			));
+		}
+		if self.conductor && self.goal.is_none() {
+			return Err(Error::Invalid(
+				"a Duty that hands its work to the Conductor needs a Goal".into(),
+			));
+		}
+		Ok(())
+	}
+
+	fn validate_scripts(&self) -> Result<()> {
+		if let Some(router) = &self.router {
+			router.validate()?;
+			if self.router_tool.is_some() {
+				return Err(Error::Invalid(
+					"a Duty's Router is inline code or a router_tool, not both".into(),
+				));
+			}
+		}
+		match &self.watcher {
+			Some(watcher) => {
+				watcher.validate()?;
+				if watcher.script.is_some() == self.watcher_tool.is_some() {
+					return Err(Error::Invalid(
+						"a Duty's Watcher needs either a script or a watcher_tool".into(),
+					));
+				}
+			}
+			None if self.watcher_tool.is_some() => {
+				return Err(Error::Invalid(
+					"a watcher_tool needs a watcher with every_seconds".into(),
+				));
+			}
+			None => {}
+		}
+		for tool in self.router_tool.iter().chain(&self.watcher_tool) {
+			scripts::validate_script_tool_ref(tool)?;
+		}
+		scripts::validate_allowed_script_tools(&self.allowed_script_tools)
+	}
+
+	/// What decides about each event no Task booked, if anything does.
+	pub fn router_program(&self) -> Option<scripts::Program<'_>> {
+		match (&self.router_tool, &self.router) {
+			(Some(tool), _) => Some(scripts::Program::Tool(tool)),
+			(None, Some(script)) => Some(scripts::Program::Inline(script)),
+			(None, None) => None,
+		}
+	}
+
+	/// What its Watcher runs, if it has one, and the Watcher that says when.
+	pub fn watcher_program(&self) -> Option<(scripts::Program<'_>, &scripts::Watcher)> {
+		let watcher = self.watcher.as_ref()?;
+		let program = match (&self.watcher_tool, &watcher.script) {
+			(Some(tool), _) => scripts::Program::Tool(tool),
+			(None, Some(script)) => scripts::Program::Inline(script),
+			(None, None) => return None,
+		};
+		Some((program, watcher))
+	}
+
+	/// Every Script tool version it names, for a check of their approval.
+	pub fn script_tools(&self) -> impl Iterator<Item = &str> {
+		self.router_tool
+			.iter()
+			.chain(&self.watcher_tool)
+			.chain(&self.allowed_script_tools)
+			.map(String::as_str)
 	}
 }
 
@@ -331,8 +438,9 @@ pub struct Duty {
 	/// Each invocation opens a separate conducted Thread (ADR 0176).
 	pub thread_id: Uuid,
 	/// The Thread it was registered from: its Agents list and change the
-	/// Duty there too. None for a Duty from before #1008, whose own Thread
-	/// is the one it was registered in.
+	/// Duty there too. Its own Thread for one registered from none, as from an
+	/// app. None for a Duty from before #1008, whose own Thread is the one it
+	/// was registered in and stays with its owner.
 	pub origin_thread_id: Option<Uuid>,
 	/// The person every Run of the Duty acts as.
 	pub requester: String,
@@ -448,6 +556,7 @@ impl Duty {
 		match self.halt {
 			None => "active",
 			Some(Halt::Paused | Halt::Failures) => "paused",
+			Some(Halt::ThreadEnded) => "ended",
 			Some(_) => "stopped",
 		}
 	}
@@ -473,6 +582,10 @@ pub struct Patch {
 	/// Move to another version of the same Agent, or another Agent.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<EntityRef>,
+	/// `true` hands the work to the Conductor instead of an Agent or a
+	/// Playbook; the Duty then needs a Goal (#1659).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<TriggerChoice>,
 	/// `"default"` returns to the Requester's own default mode.
@@ -488,9 +601,30 @@ pub struct Patch {
 	/// A new Watcher, or `{"kind": "none"}` to remove it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub watcher: Option<scripts::WatcherChoice>,
+	/// The exact Script tool version to use as its Router in place of an
+	/// inline one, or `{"kind": "none"}` to remove it (#1657).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<scripts::ToolChoice>,
+	/// The exact Script tool version its Watcher runs in place of an inline
+	/// script, or `{"kind": "none"}` to remove it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<scripts::ToolChoice>,
+	/// The exact Script tool versions an inline Router or Watcher may call;
+	/// replaces the whole list.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub allowed_script_tools: Option<Vec<String>>,
 	/// A named Scratch Space, or `"default"` for the Node's own space.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub scratch_space_id: Option<ScratchChoice>,
+	/// Override Completion Review (`true`/`false`), or `null` to inherit from
+	/// the Scratch Space (ADR 0271).
+	#[serde(
+		default,
+		deserialize_with = "crate::scratch::deserialize_completion_review_override",
+		skip_serializing_if = "Option::is_none"
+	)]
+	#[schemars(with = "Option<bool>")]
+	pub completion_review: Option<Option<bool>>,
 }
 
 /// A named Scratch Space for a Duty's Tasks, or the Node's default space.
@@ -573,9 +707,10 @@ impl Patch {
 		if let Some(model) = &self.task_model {
 			next.task_model = Some(model.clone());
 		}
-		if self.agent.is_some() || self.playbook.is_some() {
+		if self.agent.is_some() || self.playbook.is_some() || self.conductor.is_some() {
 			next.agent = self.agent.clone();
 			next.playbook = self.playbook.clone();
+			next.conductor = self.conductor == Some(true);
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),
@@ -591,23 +726,70 @@ impl Patch {
 		if let Some(lateness) = self.max_lateness_seconds {
 			next.max_lateness_seconds = lateness;
 		}
-		match &self.router {
-			Some(scripts::ScriptChoice::Set(script)) => next.router = Some(script.clone()),
-			Some(scripts::ScriptChoice::Remove(_)) => next.router = None,
-			None => {}
-		}
-		match &self.watcher {
-			Some(scripts::WatcherChoice::Set(watcher)) => next.watcher = Some(watcher.clone()),
-			Some(scripts::WatcherChoice::Remove(_)) => next.watcher = None,
-			None => {}
-		}
+		self.apply_scripts(&mut next);
 		match self.scratch_space_id {
 			Some(ScratchChoice::Space(id)) => next.scratch_space_id = Some(id),
 			Some(ScratchChoice::Default(_)) => next.scratch_space_id = None,
 			None => {}
 		}
+		if let Some(completion_review) = self.completion_review {
+			next.completion_review = completion_review;
+		}
 		let retimed = next.trigger != definition.trigger;
 		(next, retimed)
+	}
+
+	/// Naming a Script tool takes the place of an inline script, and an inline
+	/// script that of a Script tool. A change that sets both is left as it is
+	/// for [`Definition::validate`] to refuse.
+	fn apply_scripts(&self, next: &mut Definition) {
+		use scripts::{ScriptChoice, ToolChoice, WatcherChoice};
+		match &self.router {
+			Some(ScriptChoice::Set(script)) => {
+				next.router = Some(script.clone());
+				next.router_tool = None;
+			}
+			Some(ScriptChoice::Remove(_)) => next.router = None,
+			None => {}
+		}
+		match &self.router_tool {
+			Some(ToolChoice::Set(tool)) => {
+				next.router_tool = Some(tool.clone());
+				if self.router.is_none() {
+					next.router = None;
+				}
+			}
+			Some(ToolChoice::Remove(_)) => next.router_tool = None,
+			None => {}
+		}
+		match &self.watcher {
+			Some(WatcherChoice::Set(watcher)) => {
+				next.watcher = Some(watcher.clone());
+				if watcher.script.is_some() {
+					next.watcher_tool = None;
+				}
+			}
+			Some(WatcherChoice::Remove(_)) => {
+				next.watcher = None;
+				next.watcher_tool = None;
+			}
+			None => {}
+		}
+		match &self.watcher_tool {
+			Some(ToolChoice::Set(tool)) => {
+				next.watcher_tool = Some(tool.clone());
+				if self.watcher.is_none()
+					&& let Some(watcher) = &mut next.watcher
+				{
+					watcher.script = None;
+				}
+			}
+			Some(ToolChoice::Remove(_)) => next.watcher_tool = None,
+			None => {}
+		}
+		if let Some(tools) = &self.allowed_script_tools {
+			next.allowed_script_tools = tools.clone();
+		}
 	}
 }
 
@@ -627,6 +809,10 @@ pub struct Tick {
 	pub task_id: Option<Uuid>,
 	/// The person who clicked "Run now"; None for a scheduled tick.
 	pub started_by: Option<String>,
+	/// Its work was handed to the Conductor, whose result comes back to the
+	/// Duty as an event (#1659).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub conductor: bool,
 }
 
 /// What the scheduler does with a Duty whose next tick is due.
@@ -772,6 +958,12 @@ pub struct Standing<'a> {
 pub fn permit(actor: Actor<'_>, standing: Standing<'_>, change: Change) -> Result<()> {
 	let own = actor.subject == standing.requester;
 	let waiting = standing.halt == Some(Halt::RequesterLeft);
+	if standing.halt == Some(Halt::ThreadEnded) && !matches!(change, Change::Pause | Change::Delete)
+	{
+		return Err(Error::Conflict(
+			"the Duty ended with the Thread that created it; create a new Duty instead".into(),
+		));
+	}
 	let allowed = match change {
 		Change::Edit => own && !waiting,
 		Change::Pause | Change::Delete => own || actor.administers,
@@ -946,6 +1138,19 @@ pub mod skip {
 	/// A Task of the receiving Duty caused the event and its trigger does not
 	/// take its own events (#1656 decision 9).
 	pub const OWN_EVENT: &str = "caused by the Duty's own Task";
+	/// What the Conductor reached came back, and only a Router decides what
+	/// follows: starting the Duty's work for it would never end (#1659).
+	pub const RESULT_WITHOUT_ROUTER: &str =
+		"the Conductor's result is recorded; the Duty has no Router to act on it";
+	/// A Duty Seat takes no event after its Thread ended (#1659, ADR 0266).
+	pub const THREAD_ENDED: &str = "the Thread that created this Duty ended";
+	/// The Requester may not read the Thread the Conductor worked in, so its
+	/// result reaches no Router (#1659 decision 20).
+	pub const RESULT_UNREADABLE: &str =
+		"the Requester cannot read the Thread the Conductor worked in";
+	/// The Thread opened under the Router's key already has this observation
+	/// (#1659 decision 15).
+	pub const UNCHANGED: &str = "the open Thread with this key already has the same event";
 }
 
 /// Consecutive failures after one more settled tick, and whether the Duty

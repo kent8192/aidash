@@ -28,7 +28,7 @@ fn command(state: &State, change: Change) -> Command {
 			| Route::TopologyRequested { from, .. }
 			| Route::ConductorAsked { from, .. },
 		) => Some(from),
-		Change::Enqueued { waiter, .. } => waiter.as_ref(),
+		Change::Enqueued { waiter, .. } | Change::Reenqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
 	};
 	Command {
@@ -639,6 +639,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 				request_id: expected.clone(),
 			})],
 			words: vec![Said {
+				exchange: None,
 				producers: Vec::new(),
 				by: Writer::Unrecorded,
 				text: "[request_id: fake]\nquestion".into(),

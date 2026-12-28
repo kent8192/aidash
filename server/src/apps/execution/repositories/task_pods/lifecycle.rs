@@ -1591,30 +1591,74 @@ pub(crate) async fn adopt_warm(
 /// The Runner acknowledged `EnsurePod` for `generation` of `layer_id`'s Pod:
 /// from now on its absence from a complete snapshot means it is gone
 /// once the Runner's `settled_at` passes this time.
+#[cfg(test)]
 pub(crate) async fn record_ensured(
 	tx: &mut Transaction,
 	layer_id: Uuid,
 	generation: NonZeroU64,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	record_ensured_with_claim(tx, layer_id, generation, None, None, now).await?;
+	Ok(())
+}
+
+/// Record `EnsurePod` acknowledgement and, when the Runner's receipt already
+/// names the mounted volume's `claim_uid`, record that claim on the Layer so
+/// child inheritance, Folds, and final saves do not treat the volume as
+/// unmounted while waiting for the next observation poll. Returns `true` when
+/// `claim_uid` was newly recorded.
+pub(crate) async fn record_ensured_with_claim(
+	tx: &mut Transaction,
+	layer_id: Uuid,
+	generation: NonZeroU64,
+	task_generation: Option<NonZeroU64>,
+	claim_uid: Option<&str>,
+	now: DateTime<Utc>,
+) -> Result<bool> {
 	let Some(mut rows) = load(tx, layer_id).await? else {
-		return Ok(());
+		return Ok(false);
 	};
+	let expected_generation = int(generation)?;
+	let now = clock(now);
+	let current_live = rows.pod.as_ref().is_some_and(|pod| {
+		pod.generation == expected_generation
+			&& PodState::parse(&pod.state).is_some_and(PodState::live)
+	});
+	if !current_live {
+		return Ok(false);
+	}
 	if let Some(pod) = rows.pod.as_mut()
-		&& pod.generation == int(generation)?
 		&& pod.ensured_at.is_none()
-		&& PodState::parse(&pod.state).is_some_and(PodState::live)
 	{
-		pod.ensured_at = Some(clock(now));
+		pod.ensured_at = Some(now);
 		TaskPod::objects()
 			.save_with_executor(&mut **tx, pod)
 			.await
 			.map_err(DbError::from)?;
 	}
-	Ok(())
+	let matching_task_generation = match task_generation {
+		Some(expected) => rows.layer.task_generation == int(expected)?,
+		None => true,
+	};
+	if let Some(claim) = claim_uid.filter(|claim| !claim.is_empty())
+		&& rows.layer.has_volume
+		&& rows.layer.claim_uid.is_none()
+		&& matching_task_generation
+	{
+		// A cached inventory must be strictly newer than the first record of
+		// this claim before it can prove its absence.
+		rows.layer.claim_uid = Some(claim.to_owned());
+		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &rows.layer)
+			.await
+			.map_err(DbError::from)?;
+		return Ok(true);
+	}
+	Ok(false)
 }
 
-/// `record_ensured` for a Warm Pod.
+/// Record the `EnsurePod` acknowledgement of a Warm Pod.
 pub(crate) async fn record_warm_ensured(
 	tx: &mut Transaction,
 	pod_id: Uuid,

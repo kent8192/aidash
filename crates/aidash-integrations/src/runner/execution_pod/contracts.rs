@@ -241,6 +241,22 @@ async fn server_requests() {
 	client.browser_state(outside, &r).await.unwrap();
 	expect(&["browser_stop"]);
 	client.browser_stop(outside, &r).await.unwrap();
+	// The payload tests of the Runner and its launcher read the same requests.
+	let scripts = load("script-launch.json");
+	let run: script::ScriptRun = serde_json::from_value(scripts["run"].clone()).unwrap();
+	expect(&["script_run"]);
+	let ended = client.script_run(outside, &run).await.unwrap();
+	assert_eq!(ended.check(run.operation_id), Ok(()));
+	expect(&["script_stop"]);
+	let stopped = client
+		.script_stop(outside, &script::ScriptStop {
+			operation_id: run.operation_id,
+			scratch_space_id: run.scratch_space_id,
+			run_id: run.run_id,
+		})
+		.await
+		.unwrap();
+	assert_eq!(stopped.status, script::ScriptStatus::Cancelled);
 	// The server outbox's Task Layer lifecycle commands (#1731).
 	let one = NonZeroU64::MIN;
 	let claim = id(21).to_string();
@@ -443,6 +459,12 @@ async fn server_requests() {
 			.operation_id,
 		id(33)
 	);
+	let test: script::ScriptTest = serde_json::from_value(scripts["test"].clone()).unwrap();
+	expect(&["script_test"]);
+	let tested = aidash_application::script_tools::run_test(outside, &client, &test)
+		.await
+		.unwrap();
+	assert_eq!(tested.output, Some(Value::Null));
 	server.abort();
 	assert!(
 		expected.lock().unwrap().is_empty(),
@@ -660,6 +682,11 @@ fn runner_responses() {
 					}
 					terminal.push(result.status);
 				}
+			}
+			"scripts/run" | "scripts/stop" | "/v2/script-tests" => {
+				let receipt: script::ScriptReceipt = serde_json::from_str(wire).unwrap();
+				assert_eq!(receipt.check(receipt.operation_id), Ok(()));
+				assert_eq!(receipt.ok, route != "scripts/stop");
 			}
 			"layer/quiesce" => assert_eq!(value["quiescent"], true),
 			"layer/release" => assert_eq!(value["released"], true),

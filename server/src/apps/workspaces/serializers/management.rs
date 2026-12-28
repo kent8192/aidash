@@ -35,6 +35,10 @@ pub(crate) struct ThreadInput {
 	/// `adapted` by default; `as_written` keeps the Playbook's structure.
 	#[serde(default)]
 	pub(crate) playbook_use: aidash_domain::threads::playbooks::PlaybookUse,
+	/// The person's own Duty for each standing Duty a Playbook leaves open, by
+	/// Playbook id and then `task/duty` (#1659).
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub(crate) standing_duties: aidash_domain::threads::playbooks::StandingDuties,
 	#[serde(default)]
 	pub(crate) target_kind: Option<aidash_domain::threads::ThreadTargetKind>,
 	/// The Node the Thread belongs to. The Tenant's default Node when absent.
@@ -45,14 +49,27 @@ pub(crate) struct ThreadInput {
 	/// Start in share-intended mode without Personal L0 injection (ADR 0241).
 	#[serde(default)]
 	pub(crate) share_intended: bool,
+	/// Optional override for Completion Review on this Thread (ADR 0271).
+	/// Absent inherits the Scratch Space setting.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) completion_review: Option<bool>,
 }
-/// Renaming a Thread: its title is the only attribute that changes.
+/// Updating a Thread's title and optional Completion Review override.
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TitleInput {
 	pub(crate) revision: i64,
 	pub(crate) title: String,
+	/// Omit to keep the current override or send null to inherit the Space default.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		deserialize_with = "aidash_domain::scratch::deserialize_completion_review_override"
+	)]
+	#[schemars(with = "Option<bool>")]
+	pub(crate) completion_review: Option<Option<bool>>,
 }
+
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MessageInput {

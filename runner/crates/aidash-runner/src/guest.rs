@@ -249,6 +249,7 @@ impl Bound {
 			kind,
 			client_digest: None,
 			session: None,
+			staged: None,
 		};
 		self.submit(request, start).await
 	}
@@ -438,6 +439,7 @@ impl Bound {
 			kind: "python_cell",
 			client_digest: Some(digest),
 			session: Some(session.operation_id),
+			staged: None,
 		};
 		self.submit(request, start).await
 	}

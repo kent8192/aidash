@@ -712,6 +712,18 @@ impl SealedObject {
 		&self.hash
 	}
 
+	/// Let a row of the caller's transaction own the blob, in place of a
+	/// published object. Keep this value until that transaction commits: it
+	/// holds the reservation that protects the bytes until then.
+	pub(crate) async fn hold_for_owner(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+	) -> Result<()> {
+		self.upload.require_tenant(tenant)?;
+		self.upload.require_live(tx, &self.hash).await
+	}
+
 	pub(crate) async fn publish(self, access: &mut Access) -> Result<(Uuid, String)> {
 		self.publish_in(access.tx.as_mut(), &access.identity.tenant)
 			.await
@@ -1223,6 +1235,7 @@ impl Runtime {
 	/// Remove durable local upload intents and spools for a deleted Tenant.
 	pub(crate) async fn purge_tenant_intents(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<()> {
@@ -1237,7 +1250,7 @@ impl Runtime {
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(pool.in_scope(&MAINTENANCE))
+		.scalar_optional(pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		if transferring.is_some() {
 			return Err(transfer::busy());
@@ -1950,17 +1963,6 @@ impl Runtime {
 		}
 		Ok(bytes)
 	}
-	/// Transfer chunks are provisional until the receiving side verifies the
-	/// complete size and digest; they must never be disclosed as verified text.
-	pub(crate) async fn read_chunk(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_range(access, entry, offset, 4 << 20).await
-	}
-
 	pub(crate) async fn read_range(
 		&self,
 		access: &mut Access,
@@ -2067,6 +2069,23 @@ async fn retained_limit(
 		.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)))
 }
 
+/// Read used and reserved bytes in the caller's transaction. Each caller
+/// decides whether a missing Tenant ledger is valid at this point.
+pub(crate) async fn quota_usage(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+) -> Result<Option<(i64, i64)>> {
+	use crate::apps::execution::capabilities::models::CoreQuotas;
+	use reinhardt::db::orm::Model;
+	Ok(CoreQuotas::objects()
+		.filter(CoreQuotas::field_tenant().eq(tenant.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.map(|row| (row.used_bytes, row.reserved_bytes)))
+}
+
 /// Why a charge was refused, naming the usage it would reach and the limit.
 async fn quota_refusal(
 	tx: &mut crate::database::native::Transaction,
@@ -2079,18 +2098,7 @@ async fn quota_refusal(
 	} else {
 		retained_limit(tx, tenant).await.ok().flatten()
 	};
-	let usage: Option<(i64, i64)> = crate::database::native::query_as(
-		&Query::select()
-			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-			.from(Alias::new("core_quotas"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["used_bytes", "reserved_bytes"])
-	.fetch_optional(&mut **tx)
-	.await
-	.ok()
-	.flatten();
+	let usage = quota_usage(&mut **tx, tenant).await.ok().flatten();
 	match (limit, usage) {
 		(Some(limit), Some((used, reserved))) if bytes >= 0 => {
 			Error::Conflict(aidash_domain::capacity::storage_quota(
@@ -2112,17 +2120,7 @@ impl Runtime {
 		let Some(limit) = retained_limit(tx, &tenant).await? else {
 			return Ok(None);
 		};
-		let usage: Option<(i64, i64)> = crate::database::native::query_as(
-			&Query::select()
-				.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-				.from(Alias::new("core_quotas"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["used_bytes", "reserved_bytes"])
-		.fetch_optional(&mut **tx)
-		.await?;
-		let (used, reserved) = usage.unwrap_or_default();
+		let (used, reserved) = quota_usage(&mut **tx, &tenant).await?.unwrap_or_default();
 		Ok(Some(
 			u64::try_from(limit.saturating_sub(used.saturating_add(reserved))).unwrap_or(0),
 		))

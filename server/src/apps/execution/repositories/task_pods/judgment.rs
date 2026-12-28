@@ -120,35 +120,31 @@ async fn approve(
 		return Ok(false);
 	};
 	let metadata = judge.metadata();
-	let decision = Access::scoped_with_setup(
-		outside,
-		async || execution::access_for_run(store, &metadata, true).await,
-		async |access| {
-			authorize(access, store, run).await?;
-			let mut scope = crate::bootstrap::approval_scope(Some(store), access);
-			scope.run = Some(Box::new(judge.clone()));
-			Ok(approvals::tool_call(
-				&mut scope,
-				&judge.metadata(),
-				ToolCallRequest {
-					key: format!("judgment:{operation}"),
-					tool: ToolCallTarget::Registry(binding.identity.local()),
-					operation: approvals::INVOKE.into(),
-					call: aidash_domain::provider::ToolCall {
-						id: operation.to_string(),
-						name: "shell".into(),
-						arguments: json!({"command":suite.command()}),
-					},
-					area: None,
-					read_only: false,
-					host: None,
-					context_revision: None,
-					ask_person: false,
+	let decision = execution::with_run_access(outside, store, &metadata, true, async |access| {
+		authorize(access, store, run).await?;
+		let mut scope = crate::bootstrap::approval_scope(Some(store), access);
+		scope.run = Some(Box::new(judge.clone()));
+		Ok(approvals::tool_call(
+			&mut scope,
+			&judge.metadata(),
+			ToolCallRequest {
+				key: format!("judgment:{operation}"),
+				tool: ToolCallTarget::Registry(binding.identity.local()),
+				operation: approvals::INVOKE.into(),
+				call: aidash_domain::provider::ToolCall {
+					id: operation.to_string(),
+					name: "shell".into(),
+					arguments: json!({"command":suite.command()}),
 				},
-			)
-			.await?)
-		},
-	)
+				area: None,
+				read_only: false,
+				host: None,
+				context_revision: None,
+				ask_person: false,
+			},
+		)
+		.await?)
+	})
 	.await?
 	.ok_or_else(denied)?;
 	match decision {
@@ -301,7 +297,7 @@ pub(crate) async fn check(
 	{
 		return Ok(None);
 	}
-	let tenant = store.run_tenant(run.id).await?;
+	let tenant = store.run_tenant(outside, run.id).await?;
 	let tenant = tenant.as_str();
 	let scope = TenancyScope::tenant(tenant)?;
 	let Some(pin) = outside
@@ -324,11 +320,9 @@ pub(crate) async fn check(
 		await_running(outside, store, &binding).await?;
 		let runner = bound_runner(store, tenant, binding).await?;
 		let metadata = judge.metadata();
-		Access::scoped_with_setup(
-			outside,
-			async || execution::access_for_run(store, &metadata, true).await,
-			async |access| recheck(access, store, run, &json!({"source":pin})).await,
-		)
+		execution::with_run_access(outside, store, &metadata, true, async |access| {
+			recheck(access, store, run, &json!({"source":pin})).await
+		})
 		.await?
 		.ok_or_else(denied)?;
 		let seconds = (remaining_ms / 1000).min(300);

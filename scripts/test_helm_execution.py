@@ -760,6 +760,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        # It signs App API tokens as the server does, and gets no other key of that Secret.
+        self.assertIn({'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': self.base['existingSecret'], 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}},
+            gateway['template']['spec']['containers'][0]['env'])
+        self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
         hpa = select(objects, 'HorizontalPodAutoscaler', '-egress')['spec']
@@ -807,6 +812,60 @@ class ChartsTest(unittest.TestCase):
             'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'app-sandbox'}},
             'podSelector': {'matchLabels': {'aidash-external-agent': 'true'}},
         }, ingress['from'])
+
+    def test_app_pods_answer_only_the_preview_gateway_and_reach_only_the_egress_gateway(self):
+        execution = {'sandboxImage': 'sandbox' + DIGEST, 'sandboxNamespace': 'fixture-sandbox',
+                     'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                'appPods': {'image': 'apps' + DIGEST}},
+                     'guard': {'enabled': True, 'image': 'control' + DIGEST},
+                     'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950},
+                     'pods': {'enabled': True, 'helperImage': 'control' + DIGEST, 'storageClassName': 'bounded'}}
+        def named(objects, name):
+            return [value for value in objects if value['kind'] == 'NetworkPolicy'
+                    and value['metadata']['name'] == name]
+        token_key = {'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': 'fixture', 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}}
+        for in_process, component in ((False, 'preview'), (True, 'server')):
+            with self.subTest(in_process=in_process):
+                preview = {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': in_process}
+                objects = render(self.aidash, dict(self.base, execution=execution, preview=preview))
+                data = select(objects, 'ConfigMap', '-execution-profile')['data']
+                self.assertEqual(json.loads(data['profile.json'])['runner']['app_pods'], {'image': 'apps' + DIGEST})
+                self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
+                (policy,) = named(objects, 'fixture-app-pods')
+                self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
+                def peer(role):
+                    return {
+                        'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
+                        'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
+                                                        'app.kubernetes.io/component': role}}}
+                self.assertEqual(policy['spec'], {
+                    'podSelector': {'matchLabels': {'aidash-app-pod': 'true'}},
+                    'policyTypes': ['Ingress', 'Egress'],
+                    'ingress': [{'from': [peer(component)], 'ports': [{'protocol': 'TCP', 'port': 8080}]}],
+                    'egress': [{'to': [peer('egress')], 'ports': [{'protocol': 'TCP', 'port': 8950}]}]})
+                # The policy of Live previews opens other ports, so it leaves App Pods out.
+                (live,) = named(objects, 'fixture-preview-sandbox')
+                self.assertIn({'key': 'aidash-app-pod', 'operator': 'DoesNotExist'},
+                              live['spec']['podSelector']['matchExpressions'])
+                (runner,) = named(objects, 'fixture-execution-runner')
+                callers = runner['spec']['ingress'][0]['from'][0]['podSelector']['matchExpressions'][0]['values']
+                self.assertEqual('preview' in callers, not in_process)
+                # A gateway gets the key of App API tokens and no other entry of the Secret.
+                for name in ['fixture-egress'] + ([] if in_process else ['fixture-preview']):
+                    (gateway,) = [value for value in objects if value['kind'] == 'Deployment'
+                                  and value['metadata']['name'] == name]
+                    (container,) = gateway['spec']['template']['spec']['containers']
+                    self.assertIn(token_key, container['env'], name)
+                    self.assertNotIn('envFrom', container)
+        plain = dict(execution, runner={key: value for key, value in execution['runner'].items() if key != 'appPods'})
+        objects = render(self.aidash, dict(self.base, execution=plain))
+        self.assertNotIn('app_pods', json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])['runner'])
+        self.assertEqual(named(objects, 'fixture-app-pods'), [])
+        for bad in (dict(execution, runner=dict(execution['runner'], appPods={'image': 'apps:latest'})),
+                    dict(execution, egress={'enabled': False})):
+            with self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, execution=bad))
 
     def test_external_agent_jobs_wires_gateway_from_egress_or_explicit_overrides(self):
         acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
@@ -950,6 +1009,17 @@ class ChartsTest(unittest.TestCase):
             service = select(objects, 'Service', '-backend')['spec']
             self.assertEqual(service['selector']['app.kubernetes.io/component'], 'server')
             self.assertIn(8444, [p['port'] for p in service['ports']])
+            # Script tools reach the App API through the gateway (#1657).
+            self.assertEqual(env['AIDASH_APP_API_URL']['value'],
+                             env['AIDASH_SECRET_ATTACHER_HOST']['value'].join(('http://', ':8080/')))
+            self.assertIn(8080, [p['port'] for p in service['ports']])
+        guarded = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres},
+                                           backendIngress={'podSelectors': [{'aidash.run/edge': 'env'}]}))
+        gateway = select(guarded, 'Deployment', '-egress')['spec']['selector']['matchLabels']
+        gateway = {key: value for key, value in gateway.items() if key != 'aidash.run/egress-ip-group'}
+        admitted = select(guarded, 'NetworkPolicy', '-backend')['spec']['ingress'][0]
+        self.assertIn({'podSelector': {'matchLabels': gateway}}, admitted['from'])
+        self.assertEqual(admitted['ports'], [{'protocol': 'TCP', 'port': 8080}])
         store = {'kind': 'secret_manager', 'byok_project_id': 'aidash-byok-1', 'environment_id': 'pr-1'}
         tenant = {'endpoint': 'https://tenant-broker.run.app', 'issuer': 'aidash-server',
                   'audience': 'pr-1-tsec', 'kid': 'server-key-1'}

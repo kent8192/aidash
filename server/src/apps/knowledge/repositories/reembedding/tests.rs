@@ -1,18 +1,21 @@
 //! Real PostgreSQL transactions, the semantic worker and an HTTP embedding endpoint.
 //! Stop between preparation and activation to control the order of competing writes.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
+use crate::database::test_root;
 use crate::{
 	apps::{
 		drives::repository::publish_test_file,
 		execution::test_database::{DatabaseFixture, database},
 		identity::services::embedding_settings_command,
-		knowledge::repositories::fixture::{administrator, bounds, reference, setup_endpoint},
+		knowledge::repositories::fixture::{administrator, reference, setup_endpoint},
 	},
 	authorization::{Authorization, access::Access, identity::Actor},
 	semantic::{self, PutEntry, Source, service},
 };
 use aidash_application::embedding::default_embedding;
-use aidash_domain::{memory::Bounds, tenancy::TenantName};
+use aidash_domain::tenancy::TenantName;
 use reinhardt::test::{
 	fixtures::server::{TestServerGuard, test_server_guard},
 	stub::StubRouter,
@@ -57,7 +60,7 @@ fn document(text: &str, expected_revision: i64) -> PutEntry {
 }
 
 impl Fixture {
-	async fn new(database: &DatabaseFixture, bounds: Bounds) -> Self {
+	async fn new(database: &DatabaseFixture) -> Self {
 		let provider = Arc::new(Provider::default());
 		let capture = provider.clone();
 		let router = StubRouter::new()
@@ -82,7 +85,8 @@ impl Fixture {
 			.into_server_router();
 		let server = test_server_guard(router).await;
 		let endpoint = format!("{}/v1", server.url);
-		let (store, _, thread) = setup_endpoint(database, bounds, &endpoint).await;
+		let (store, _, thread) =
+			setup_endpoint(database, &endpoint, "deployment_administrator").await;
 		let actor = administrator(&store).await;
 		let original = crate::database::run_owner(crate::database::run_root(async |outside| {
 			service::get_index(outside, &store, &actor, thread).await
@@ -104,9 +108,11 @@ impl Fixture {
 		let source = entries.into_iter().next().unwrap();
 		assert_eq!(source.state, "READY");
 		assert_eq!(provider.count.swap(0, Ordering::SeqCst), 1);
-		let settings = embedding_settings_command::set(&store.pool, TENANT, reference("e"))
-			.await
-			.unwrap();
+		let settings = test_root(async |outside| {
+			embedding_settings_command::set(outside, &store.pool, TENANT, reference("e")).await
+		})
+		.await
+		.unwrap();
 		assert_eq!(settings.pending, Some(reference("e")));
 		Self {
 			store,
@@ -214,10 +220,9 @@ impl Fixture {
 #[tokio::test]
 async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revision(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let mut results = crate::database::provider_io::map_isolated_roots([0, 1], 2, |_| {
 		let store = f.store.clone();
 		let revision = f.revision;
@@ -245,12 +250,16 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 	));
 	let current = f.stage().await;
 	assert!(matches!(
-		old.activate(&f.store).await,
+		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
-	current.activate(&f.store).await.unwrap();
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| current.activate(outside, &f.store).await)
+		.await
+		.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let settings = f
 		.store
 		.pool
@@ -303,20 +312,22 @@ enum Change {
 async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 	#[case] change: Change,
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	match change {
 		Change::Revoke => {
 			let Actor::Subject(identity) = &f.actor else {
 				panic!("expected a publisher")
 			};
-			Authorization {
-				pool: f.store.pool.clone(),
-			}
-			.revoke_credential(TENANT, identity.credential_id)
+			test_root(async |outside| {
+				Authorization {
+					pool: f.store.pool.clone(),
+				}
+				.revoke_credential(outside, TENANT, identity.credential_id)
+				.await
+			})
 			.await
 			.unwrap();
 		}
@@ -366,7 +377,11 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 			f.update_one(&sql).await;
 		}
 	}
-	assert!(build.activate(&f.store).await.is_err());
+	assert!(
+		crate::database::test_root(async |outside| build.activate(outside, &f.store).await)
+			.await
+			.is_err()
+	);
 	f.assert_pending().await;
 	let sql = Query::select()
 		.column(Alias::new("tenant"))
@@ -392,10 +407,9 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 async fn activation_uses_the_current_ready_drive_set(
 	#[case] ready: bool,
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	// Exercise the actual Drive readiness query on a new publication. The
 	// personal worker's status is the race input. There is no replacement
@@ -432,7 +446,8 @@ async fn activation_uses_the_current_ready_drive_set(
 	native::query(&sql).execute(&mut **access.tx).await.unwrap();
 	access.finish(Ok(())).await.unwrap();
 
-	let result = build.activate(&f.store).await;
+	let result =
+		crate::database::test_root(async |outside| build.activate(outside, &f.store).await).await;
 	if ready {
 		assert!(matches!(result, Err(Error::Conflict(_))));
 		f.assert_pending().await;
@@ -502,21 +517,28 @@ async fn age_dispatch(f: &Fixture) -> Uuid {
 #[tokio::test]
 async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, revision) = tokio::time::timeout(Duration::from_secs(10), async {
-		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+		// The rebuild has a root of its own, so it runs on a task of its own.
+		let rebuilt = tokio::spawn({
+			let (store, revision) = (f.store.clone(), f.revision);
+			async move { rebuild(&store, TENANT, revision).await }
+		});
+		tokio::join!(async { rebuilt.await.unwrap() }, async {
 			f.provider.accepted.notified().await;
 			let attempt = age_dispatch(&f).await;
 			decision(&f, attempt, paid::Decision::Decline)
 				.await
 				.unwrap();
-			let again = embedding_settings_command::set(&f.store.pool, TENANT, reference("e"))
-				.await
-				.unwrap();
+			let again = test_root(async |outside| {
+				embedding_settings_command::set(outside, &f.store.pool, TENANT, reference("e"))
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(again.active, default_embedding());
 			assert_eq!(again.pending, Some(reference("e")));
 			assert!(again.revision > f.revision);
@@ -567,10 +589,9 @@ async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 #[tokio::test]
 async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_retry(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	f.provider.delay.store(true, Ordering::SeqCst);
 	tokio::time::timeout(Duration::from_secs(10), async {
 		tokio::select! {
@@ -584,13 +605,17 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 	f.provider.release.notify_one();
 	f.expire().await;
 	let attempt = age_dispatch(&f).await;
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	f.assert_pending().await;
 	assert_eq!(f.calls(), 1);
 	decision(&f, attempt, paid::Decision::Approve)
 		.await
 		.unwrap();
-	sweep(&f.store).await.unwrap();
+	crate::database::test_root(async |outside| sweep(outside, &f.store).await)
+		.await
+		.unwrap();
 	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::get_index(outside, &f.store, &f.actor, f.thread).await
 	}))
@@ -608,10 +633,9 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 #[tokio::test]
 async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let (old, source) = f
 		.store
@@ -628,20 +652,28 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	let replacement = paid::Replacement::claimed(&old, &source.entry, &source.authority, &digest);
 	// Renewal changes only ownership. Neither the model nor the request,
 	// source identity or settings revision can distinguish this stale send.
-	let result = paid::run_index(&f.store, Some(replacement), |dispatch| async {
-		let current = f
-			.store
-			.pool
-			.atomic(&scope, async |tx| old.renew(tx).await)
-			.await
-			.unwrap();
-		f.store
-			.pool
-			.atomic(&scope, async |tx| current.require(tx, false).await)
-			.await
-			.unwrap();
-		dispatch.unwrap().begin(None).await?;
-		panic!("a superseded claim was admitted");
+	let result = test_root(async |outside| {
+		paid::run_index(
+			outside,
+			&f.store,
+			Some(replacement),
+			async |_outside, dispatch: Option<paid::Attempt>| {
+				let current = f
+					.store
+					.pool
+					.atomic(&scope, async |tx| old.renew(tx).await)
+					.await
+					.unwrap();
+				f.store
+					.pool
+					.atomic(&scope, async |tx| current.require(tx, false).await)
+					.await
+					.unwrap();
+				dispatch.unwrap().0.begin(None).await?;
+				panic!("a superseded claim was admitted");
+			},
+		)
+		.await
 	})
 	.await;
 	assert!(result.is_err());
@@ -660,7 +692,10 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	);
 	assert_eq!(f.calls(), 0);
 	f.expire().await;
-	f.stage().await.activate(&f.store).await.unwrap();
+	let staged = f.stage().await;
+	crate::database::test_root(async |outside| staged.activate(outside, &f.store).await)
+		.await
+		.unwrap();
 	assert_eq!(f.calls(), 1);
 }
 
@@ -668,21 +703,26 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 #[tokio::test]
 async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.await
-		.unwrap();
-	registry
-		.register(&TenantName::new("other").unwrap(), target)
-		.await
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		registry
+			.register(outside, &TenantName::new("other").unwrap(), target)
+			.await
+	})
+	.await
+	.unwrap();
 	// Reproduce a second due switch whose last indexed document was deleted.
 	// It needs only local activation. Its deadline follows the slow job's.
 	let pending = Query::insert()
@@ -724,8 +764,13 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 		f.assert_pending().await;
 		f.provider.release.notify_one();
 	};
+	let sweep_task = tokio::spawn({
+		let store = f.store.clone();
+		async move { crate::database::test_root(async |outside| sweep(outside, &store).await).await }
+	});
 	let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-		tokio::join!(Box::pin(sweep(&f.store)), observe)
+		let (joined, ()) = tokio::join!(sweep_task, observe);
+		(joined.unwrap(), ())
 	})
 	.await
 	.expect("a second ready Tenant must activate before the first reply");
@@ -743,21 +788,26 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 #[tokio::test]
 async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let mut f = Fixture::new(&database, bounds).await;
+	let mut f = Fixture::new(&database).await;
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
-	let target = registry
-		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
-		.await
-		.unwrap();
-	registry
-		.register(&TenantName::new("other").unwrap(), target)
-		.await
-		.unwrap();
+	let target = crate::database::test_root(async |outside| {
+		registry
+			.get(outside, &TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+			.await
+	})
+	.await
+	.unwrap();
+	test_root(async |outside| {
+		registry
+			.register(outside, &TenantName::new("other").unwrap(), target)
+			.await
+	})
+	.await
+	.unwrap();
 
 	// The authority for acme may keep one Work connection. A second Tenant
 	// can commit with the remaining one while the provider remains stalled.
@@ -769,11 +819,19 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 		.into();
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, updated) = tokio::time::timeout(Duration::from_secs(10), async {
-		tokio::join!(rebuild(&f.store, TENANT, f.revision), async {
+		// The rebuild has a root of its own, so it runs on a task of its own.
+		let rebuilt = tokio::spawn({
+			let (store, revision) = (f.store.clone(), f.revision);
+			async move { rebuild(&store, TENANT, revision).await }
+		});
+		tokio::join!(async { rebuilt.await.unwrap() }, async {
 			f.provider.accepted.notified().await;
-			let changed = embedding_settings_command::set(&f.store.pool, "other", reference("e"))
-				.await
-				.unwrap();
+			let changed = test_root(async |outside| {
+				embedding_settings_command::set(outside, &f.store.pool, "other", reference("e"))
+					.await
+			})
+			.await
+			.unwrap();
 			assert_eq!(changed.active, reference("e"));
 			let committed = f
 				.store
@@ -836,10 +894,9 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 #[tokio::test]
 async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let sibling = f.add_index().await;
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::put(
@@ -881,7 +938,7 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 	.unwrap();
 	assert_eq!(changed.revision, sibling.revision + 1);
 	assert!(matches!(
-		old.activate(&f.store).await,
+		crate::database::test_root(async |outside| old.activate(outside, &f.store).await).await,
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
@@ -932,11 +989,10 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 #[tokio::test]
 async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	use crate::apps::knowledge::repositories::{access::Lease, contention};
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let pending = crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::put(
 			outside,
@@ -957,48 +1013,58 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 			aidash_application::semantic::process(outside, &repository, &vector, pending.id).await
 		},
 	));
-	let (gate_pid_tx, gate_pid_rx) = tokio::sync::oneshot::channel();
-	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-	let gate_store = f.store.clone();
-	let gate_thread = f.thread;
-	let gate_task = tokio::spawn(async move {
-		crate::database::run_owner(crate::database::run_root(async |outside| {
-			Lease::scoped_within(
-				outside,
-				&gate_store,
-				&TenancyScope::tenant(TENANT).unwrap(),
-				async |gate| {
-					service::index(gate.tx(), gate_thread, true).await.unwrap();
-					let holder = contention::pid(gate).await;
-					gate_pid_tx.send(holder).unwrap();
-					release_rx.await.unwrap();
-					Ok(())
-				},
-			)
-			.await
-			.unwrap();
-		}))
-		.await;
-	});
 	let writer = async {
 		f.provider.accepted.notified().await;
-		// Stop configuration between its Thread lock and active entry locks.
+		// Stop configuration between its Thread lock and active entry locks
+		// only after the worker has reached the provider call.
+		let (gate_pid_tx, gate_pid_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+		let gate_store = f.store.clone();
+		let gate_thread = f.thread;
+		let gate_task = tokio::spawn(async move {
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				Lease::scoped_within(
+					outside,
+					&gate_store,
+					&TenancyScope::tenant(TENANT).unwrap(),
+					async |gate| {
+						service::index(gate.tx(), gate_thread, true).await.unwrap();
+						let holder = contention::pid(gate).await;
+						gate_pid_tx.send(holder).unwrap();
+						release_rx.await.unwrap();
+						Ok(())
+					},
+				)
+				.await
+				.unwrap();
+			}))
+			.await;
+		});
 		let holder = gate_pid_rx.await.unwrap();
 		let mut spec = f.original.configuration().unwrap();
 		spec.auto_context = !spec.auto_context;
-		let configure = crate::database::run_owner(crate::database::run_root(async |outside| {
-			service::configure(
-				outside,
-				&f.store,
-				&f.actor,
-				f.thread,
-				semantic::ConfigureIndex {
-					expected_revision: f.original.revision,
-					spec,
-				},
-			)
-			.await
-		}));
+		let configure = tokio::spawn({
+			let store = f.store.clone();
+			let actor = f.actor.clone();
+			let thread = f.thread;
+			let expected_revision = f.original.revision;
+			async move {
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					service::configure(
+						outside,
+						&store,
+						&actor,
+						thread,
+						semantic::ConfigureIndex {
+							expected_revision,
+							spec,
+						},
+					)
+					.await
+				}))
+				.await
+			}
+		});
 		let release = async {
 			let config_pid = contention::waiter(&f.store, holder).await;
 			f.provider.release.notify_one();
@@ -1007,7 +1073,7 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 			gate_task.await.unwrap();
 		};
 		let (changed, ()) = tokio::join!(configure, release);
-		assert_eq!(changed.unwrap().revision, f.original.revision + 1);
+		assert_eq!(changed.unwrap().unwrap().revision, f.original.revision + 1);
 	};
 	let (processed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
 		tokio::join!(worker, writer)
@@ -1046,11 +1112,10 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 #[tokio::test]
 async fn unsent_switch_preserves_embedding_calls(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 	#[case] saved: bool,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	let point = &build.generations[0].points[0];
 	if !saved {
