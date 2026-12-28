@@ -1307,6 +1307,7 @@ impl ToolOperations for Operations {
 /// The named secret of one call a Run makes: the Run's chain-root person's personal secret wins
 /// over the shared Tenant Secret, and `SecretOwner::Personal` refuses the shared one. Registry tools
 /// and the remote servers of Agent Plugins resolve through this one path.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 pub(crate) async fn run_secret(
 	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,

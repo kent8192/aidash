@@ -107,6 +107,7 @@ pub async fn script_tool(
 
 /// Resolves `callScriptTool(node, toolRef, input, idempotencyKey)`: runs the
 /// tool in a Run of its own, waits for it and returns what it recorded.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 pub async fn call_script_tool(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

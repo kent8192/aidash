@@ -1198,6 +1198,7 @@ impl WorkerAuthority {
 		Ok(root)
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn complete_receiving_card(
 		outside: &mut aidash_application::OutsideTx,
 		step: Option<&Self>,

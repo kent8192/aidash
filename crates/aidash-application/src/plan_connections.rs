@@ -374,6 +374,7 @@ pub trait Repository: Send + Sync {
 	/// generation, base_revision, intent_version)` and an unexpired lease.
 	/// Expired claims transition to `uncertain` with incremented generation and
 	/// return [`CommitRefreshOutcome::Expired`].
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the fenced claim and its new state.
 	async fn commit_refreshed(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -388,6 +389,7 @@ pub trait Repository: Send + Sync {
 	/// still matches `expected_revision` and the claim (if present) is `idle`
 	/// or `uncertain` at `expected_generation`. Resets the claim to `idle` with
 	/// an incremented generation.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the fenced claim and its new state.
 	async fn commit_recovered(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -436,6 +438,7 @@ pub trait Repository: Send + Sync {
 	/// and resets the claim to `idle` with incremented generation. When `claim`
 	/// is `Some`, enforces exact `(owner, generation, base_revision)` and an
 	/// unexpired lease; when `None`, refuses if an unexpired claim is active.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the fenced claim and its new state.
 	async fn finish_discard(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -965,6 +968,7 @@ impl Service {
 	/// A reconnection never creates one: the connection it renews was
 	/// disconnected meanwhile, and recreating it would undo that.
 	/// Returns whether this call created it.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the identity being connected.
 	async fn register(
 		&self,
 		outside: &mut crate::OutsideTx,

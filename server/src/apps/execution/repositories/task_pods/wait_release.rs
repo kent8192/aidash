@@ -683,6 +683,7 @@ pub(crate) async fn release_for_capacity(
 
 /// Discovery and CSI sampling are unlocked. If pressure came from an
 /// unsent Tool, each independent writer must still own that wait episode.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn release_for_request(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
