@@ -422,7 +422,10 @@ pub(super) async fn assemble(
 			.collect();
 		let (mut record, positions) =
 			match goal_evidence::item_record(&f.store, scope, access, &run, &commands).await {
-				Ok(found) => found,
+				Ok(found) => {
+					omitted_optional += found.omitted;
+					(found.evidence, found.positions)
+				}
 				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 					omitted_optional += 1;
 					(

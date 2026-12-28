@@ -774,10 +774,13 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	access.read_run = Some(creator_run.id);
 
-	let (evidence, positions) =
-		item_record(&env.store, &env.scope, &mut access, &target_run, &commands)
-			.await
-			.unwrap();
+	let ItemRecord {
+		evidence,
+		positions,
+		omitted,
+	} = item_record(&env.store, &env.scope, &mut access, &target_run, &commands)
+		.await
+		.unwrap();
 	access.finish(Ok(())).await.unwrap();
 
 	assert_eq!(evidence.files.len(), 1);
@@ -791,9 +794,11 @@ async fn item_record_collects_strictly_for_target_run_without_creator_read_depen
 	assert_eq!(evidence.outside_versions.len(), 1);
 	assert_eq!(evidence.outside_versions[0].item, "target-pr");
 
-	assert_eq!(evidence.attachments.len(), 1);
-	assert_eq!(evidence.attachments[0].name, "target.txt");
-	assert_eq!(evidence.attachments[0].bytes, 13);
+	// The creator's Run never received the Message with target.txt, so that
+	// file alone stays out (ADR 0221, ADR 0274).
+	assert!(evidence.attachments.is_empty());
+	assert!(evidence.attachment_digests.is_empty());
+	assert_eq!(omitted, 1);
 
 	assert_eq!(evidence.commands.len(), 3);
 	assert_eq!(evidence.commands[0].0, "echo `literal`");
@@ -943,11 +948,16 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 		.map(|cmd| Some(cmd.as_str()))
 		.collect::<Vec<_>>();
 	commands.push(Some("cmd-8"));
-	let (evidence, positions) = item_record(&env.store, &env.scope, &mut access, &run, &commands)
+	let ItemRecord {
+		evidence,
+		positions,
+		omitted,
+	} = item_record(&env.store, &env.scope, &mut access, &run, &commands)
 		.await
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
 
+	assert_eq!(omitted, 0);
 	assert_eq!(evidence.attachments.len(), 1);
 	assert_eq!(evidence.attachments[0].name, "staged.txt");
 	assert_eq!(evidence.attachments[0].bytes, 17);
@@ -972,7 +982,7 @@ async fn item_record_bounds_command_outputs_and_resolves_planned_completion_atta
 
 #[rstest::rstest]
 #[tokio::test]
-async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unauthorized(
+async fn item_record_leaves_out_only_what_its_reader_may_not_see(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -984,20 +994,30 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 		.unwrap();
 	let run = env.create_run(thread.id, "Private files", "reader").await;
 
-	// Case 1: Private Drive file owned by alice cannot be authorized for non-admin bob.
+	// Case 1: bob, who is no administrator, may not see alice's private Drive
+	// file. He still sees what the Run attached to its Message.
 	env.insert_drive_file(&run, "alice", 1, "private/alice/secret.txt", b"secret")
 		.await;
+	let sender = run.executor_subject(env.store.deployment.as_str());
+	env.insert_message_attachment(&run, &sender, "shown.txt", b"shown")
+		.await;
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
-	let denied_drive = item_record(&env.store, &env.scope, &mut bob_access, &run, &[]).await;
-	let denied_drive = bob_access.finish(denied_drive).await;
-	assert!(matches!(&denied_drive, Err(error) if error.is_forbidden()));
+	let without_drive = item_record(&env.store, &env.scope, &mut bob_access, &run, &[])
+		.await
+		.unwrap();
+	bob_access.finish(Ok(())).await.unwrap();
+	assert!(without_drive.evidence.files.is_empty());
+	assert!(without_drive.evidence.verified_publications.is_empty());
+	assert_eq!(without_drive.evidence.attachments[0].name, "shown.txt");
+	assert_eq!(without_drive.omitted, 1);
 
 	// Alice can read her own private Drive file.
 	let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let allowed_drive = item_record(&env.store, &env.scope, &mut alice_access, &run, &[])
 		.await
 		.unwrap();
-	assert_eq!(allowed_drive.0.files.len(), 1);
+	assert_eq!(allowed_drive.evidence.files.len(), 1);
+	assert_eq!(allowed_drive.omitted, 0);
 	alice_access.finish(Ok(())).await.unwrap();
 
 	// Case 2: Scope/Access tenant mismatch returns Forbidden.
@@ -1007,7 +1027,7 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	let wrong_tenant = alice_access.finish(wrong_tenant).await;
 	assert!(matches!(&wrong_tenant, Err(error) if error.is_forbidden()));
 
-	// Case 3: Denied message.read forbids run attachment collection.
+	// Case 3: Denied message.read leaves out the files of the Message.
 	let run_msg = env
 		.create_run(thread.id, "Message visibility", "reader")
 		.await;
@@ -1039,12 +1059,15 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 	}))
 	.await;
 	let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
-	let denied_attachment =
-		item_record(&env.store, &env.scope, &mut bob_access, &run_msg, &[]).await;
-	let denied_attachment = bob_access.finish(denied_attachment).await;
-	assert!(matches!(&denied_attachment, Err(error) if error.is_forbidden()));
+	let without_message = item_record(&env.store, &env.scope, &mut bob_access, &run_msg, &[])
+		.await
+		.unwrap();
+	bob_access.finish(Ok(())).await.unwrap();
+	assert!(without_message.evidence.attachments.is_empty());
+	assert!(without_message.evidence.attachment_digests.is_empty());
+	assert_eq!(without_message.omitted, 1);
 
-	// Case 4: Denied file.read on Working Area forbids command collection.
+	// Case 4: Denied file.read on the Working Area leaves out every shell result.
 	let area_id = env.create_area(&run_msg, "alice").await;
 	env.insert_shell_op(
 		&run_msg,
@@ -1078,15 +1101,21 @@ async fn item_record_rechecks_file_and_attachment_visibility_and_forbids_unautho
 		]
 	}))
 	.await;
-	let mut alice_area_denied = Access::begin(&env.store, &env.alice).await.unwrap();
-	let denied_commands = item_record(
-		&env.store,
-		&env.scope,
-		&mut alice_area_denied,
-		&run_msg,
-		&[Some("check")],
-	)
-	.await;
-	let denied_commands = alice_area_denied.finish(denied_commands).await;
-	assert!(matches!(&denied_commands, Err(error) if error.is_forbidden()));
+	for commands in [&[Some("check")][..], &[]] {
+		let mut alice_area_denied = Access::begin(&env.store, &env.alice).await.unwrap();
+		let without_commands = item_record(
+			&env.store,
+			&env.scope,
+			&mut alice_area_denied,
+			&run_msg,
+			commands,
+		)
+		.await
+		.unwrap();
+		alice_area_denied.finish(Ok(())).await.unwrap();
+		assert!(without_commands.evidence.commands.is_empty());
+		assert_eq!(without_commands.positions, vec![None; commands.len()]);
+		assert_eq!(without_commands.evidence.attachments[0].name, "hidden.txt");
+		assert_eq!(without_commands.omitted, 1);
+	}
 }

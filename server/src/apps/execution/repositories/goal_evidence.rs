@@ -159,15 +159,29 @@ async fn plan_run_layer_diff(
 
 type CommandPositions = Vec<Option<(DateTime<Utc>, Uuid)>>;
 
+/// What one Participant Run left behind, as far as its reader may see it.
+pub(crate) struct ItemRecord {
+	pub(crate) evidence: Evidence,
+	/// Where each command stands among the results of the item.
+	pub(crate) positions: CommandPositions,
+	/// How many observations the reader may not see.
+	pub(crate) omitted: usize,
+}
+
 /// Collect system Deliverable, publication, attachment, outside-version, and
 /// exact command records strictly for one Participant `run` under `access`.
+///
+/// An observation the reader may not see is counted and left out, and never
+/// hides the others (ADR 0274). The Run in `access` sees only a Message it
+/// received or wrote (ADR 0221). A Message of an item reaches the item alone,
+/// so the creator's Run seldom sees the files attached to it.
 pub(crate) async fn item_record(
 	store: &Store,
 	scope: &TenancyScope,
 	access: &mut Access,
 	run: &Run,
 	commands: &[Option<&str>],
-) -> Result<(Evidence, CommandPositions)> {
+) -> Result<ItemRecord> {
 	let tenant = scope.tenant_name().ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::WrongScope,
 	))?;
@@ -177,14 +191,22 @@ pub(crate) async fn item_record(
 		));
 	}
 
+	let mut omitted = 0;
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),
 		..Default::default()
 	};
 	if run.is_local(store.deployment.as_str()) {
-		collect_run_publishes(access, tenant.as_str(), run, &mut evidence.publishes).await?;
+		collect_run_publishes(
+			access,
+			tenant.as_str(),
+			run,
+			&mut evidence.publishes,
+			&mut omitted,
+		)
+		.await?;
 		let (files, verified_publications) =
-			collect_run_published_files(access, tenant.as_str(), run).await?;
+			collect_run_published_files(access, tenant.as_str(), run, &mut omitted).await?;
 		evidence.files = files;
 		evidence.verified_publications = verified_publications;
 		evidence.drive_text_coverage =
@@ -195,21 +217,18 @@ pub(crate) async fn item_record(
 		.sort_by_key(|attempt| std::cmp::Reverse(attempt.at));
 	evidence.outside_versions = collect_run_outside_versions(access, tenant.as_str(), run).await?;
 	let (attachments, digests) =
-		collect_run_attachments(store, access, tenant.as_str(), run).await?;
+		collect_run_attachments(store, access, tenant.as_str(), run, &mut omitted).await?;
 	evidence.attachments = attachments;
 	evidence.attachment_digests = digests;
 
 	let mut positions = Vec::with_capacity(commands.len());
-	if commands.iter().any(Option::is_some) {
-		if !crate::apps::execution::capabilities::services::sessions::run_area_readable(
-			access, run.id,
-		)
+	if !crate::apps::execution::capabilities::services::sessions::run_area_readable(access, run.id)
 		.await?
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			));
-		}
+	{
+		// The Working Area holds every shell result of the Run.
+		omitted += 1;
+		positions.resize(commands.len(), None);
+	} else if commands.iter().any(Option::is_some) {
 		let runs = BTreeMap::from([(run.id, run.thread_id)]);
 		let mut operations = BTreeMap::new();
 		let mut latest = Vec::new();
@@ -251,11 +270,7 @@ pub(crate) async fn item_record(
 				};
 			evidence.commands.push((command.to_owned(), result));
 		}
-	} else if crate::apps::execution::capabilities::services::sessions::run_area_readable(
-		access, run.id,
-	)
-	.await?
-	{
+	} else {
 		// After retiring mandatory Command requirements (ADR 0274), still collect
 		// up to eight bounded advisory shell observations per Run so the Judge
 		// can verify execution-based criteria from recorded host facts.
@@ -268,12 +283,16 @@ pub(crate) async fn item_record(
 					positions.push(Some((at, operation.id)));
 					evidence.commands.push((command, Some(result)));
 				}
-				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => omitted += 1,
 				Err(err) => return Err(err),
 			}
 		}
 	}
-	Ok((evidence, positions))
+	Ok(ItemRecord {
+		evidence,
+		positions,
+		omitted,
+	})
 }
 
 async fn drive_destination_readable(
@@ -340,6 +359,7 @@ async fn collect_run_publishes(
 	tenant: &str,
 	run: &Run,
 	publishes: &mut Vec<PublishAttempt>,
+	omitted: &mut usize,
 ) -> Result<()> {
 	let mut query = Query::select();
 	query
@@ -368,8 +388,22 @@ async fn collect_run_publishes(
 		let raw_result: Option<String> = row.try_get("result")?;
 		let at: DateTime<Utc> = row.try_get("created_at")?;
 		let destination_str = destination.as_deref().unwrap_or_default();
-		drive_destination_readable(access, tenant, drive_id, destination_str, &mut drive_cache)
-			.await?;
+		match drive_destination_readable(
+			access,
+			tenant,
+			drive_id,
+			destination_str,
+			&mut drive_cache,
+		)
+		.await
+		{
+			Ok(()) => {}
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+				*omitted += 1;
+				continue;
+			}
+			Err(error) => return Err(error),
+		}
 		let result: Value = raw_result
 			.as_deref()
 			.map(serde_json::from_str)
@@ -413,6 +447,7 @@ async fn collect_run_published_files(
 	access: &mut Access,
 	tenant: &str,
 	run: &Run,
+	omitted: &mut usize,
 ) -> Result<(Vec<PublishedFile>, Vec<VerifiedPublicationDigest>)> {
 	let entries = Alias::new("drive_entries");
 	let versions = Alias::new("drive_versions");
@@ -456,9 +491,8 @@ async fn collect_run_published_files(
 	for row in rows {
 		let entry_id: Uuid = row.try_get("id")?;
 		if !drives::repository::source_visible(access, entry_id).await? {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			));
+			*omitted += 1;
+			continue;
 		}
 		let path: String = row.try_get("path")?;
 		let size: i64 = row.try_get("size")?;
@@ -628,11 +662,24 @@ impl AttachmentRow {
 	}
 }
 
+/// Whether the reader in `access` may see `message`, checked without recording a read.
+async fn message_readable(access: &mut Access, thread: Uuid, message: Uuid) -> Result<bool> {
+	Ok(
+		aidash_application::authorization::records::messages_readable(
+			&mut crate::bootstrap::run_visibility_scope(access),
+			thread,
+			[message],
+		)
+		.await?,
+	)
+}
+
 async fn collect_run_attachments(
 	store: &Store,
 	access: &mut Access,
 	tenant: &str,
 	run: &Run,
+	omitted: &mut usize,
 ) -> Result<(Vec<Attachment>, Vec<AttachmentDigest>)> {
 	let ca = Alias::new("channel_attachments");
 	let m = Alias::new("messages");
@@ -692,21 +739,14 @@ async fn collect_run_attachments(
 		seen.insert(entry.id);
 		collected.push(entry);
 	}
-	let mut checked_thread = false;
-	if !message_ids.is_empty() {
-		if !aidash_application::authorization::records::messages_readable(
-			&mut crate::bootstrap::run_visibility_scope(access),
-			run.thread_id,
-			message_ids,
-		)
-		.await?
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			));
+	let mut hidden = BTreeSet::new();
+	for message in message_ids {
+		if !message_readable(access, run.thread_id, message).await? {
+			hidden.insert(message);
 		}
-		checked_thread = true;
 	}
+	*omitted += hidden.len();
+	collected.retain(|entry| entry.message_id.is_none_or(|id| !hidden.contains(&id)));
 
 	if let Some(completion) = run.context.final_completion.as_deref() {
 		let uploader = run.executor_subject(store.deployment.as_str());
@@ -741,36 +781,26 @@ async fn collect_run_attachments(
 					.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut **access.tx)
-			.await?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			))?;
+			.await?;
+			let Some(row) = row else {
+				*omitted += 1;
+				continue;
+			};
 			let entry = AttachmentRow::from_row(&row)?;
-			if let Some(msg_id) = entry.message_id {
-				if msg_id != completion.message_id
-					|| !aidash_application::authorization::records::messages_readable(
-						&mut crate::bootstrap::run_visibility_scope(access),
-						run.thread_id,
-						[msg_id],
-					)
-					.await?
-				{
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotVisible,
-					));
+			let readable = match entry.message_id {
+				Some(message) => {
+					message == completion.message_id
+						&& message_readable(access, run.thread_id, message).await?
 				}
-				checked_thread = true;
-			} else {
-				if entry.planned_completion != Some(completion.message_id) {
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::WrongScope,
-					));
-				}
-				if !checked_thread {
+				None => {
 					let thread = access.thread(run.thread_id).await?;
-					access.require(&thread, "thread.read").await?;
-					checked_thread = true;
+					entry.planned_completion == Some(completion.message_id)
+						&& access.decide(&thread, "thread.read").await?
 				}
+			};
+			if !readable {
+				*omitted += 1;
+				continue;
 			}
 			seen.insert(entry.id);
 			collected.push(entry);
@@ -782,7 +812,7 @@ async fn collect_run_attachments(
 	for entry in collected {
 		let bytes = u64::try_from(entry.size_bytes)
 			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
-		if let Some(object_id) = entry.object_id {
+		let intact = if let Some(object_id) = entry.object_id {
 			let verified: Option<(String, i64)> = crate::database::native::query_as(
 				&Query::select()
 					.columns(["digest", "size"].map(Alias::new))
@@ -794,19 +824,16 @@ async fn collect_run_attachments(
 			.columns(&["digest", "size"])
 			.fetch_optional(&mut **access.tx)
 			.await?;
-			if verified
+			verified
 				.as_ref()
 				.map(|(digest, size)| (digest.as_str(), *size))
-				!= Some((entry.sha256.as_str(), entry.size_bytes))
-			{
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotVisible,
-				));
-			}
-		} else if !entry.has_content {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			));
+				== Some((entry.sha256.as_str(), entry.size_bytes))
+		} else {
+			entry.has_content
+		};
+		if !intact {
+			*omitted += 1;
+			continue;
 		}
 		attachments.push(Attachment {
 			name: entry.filename.clone(),

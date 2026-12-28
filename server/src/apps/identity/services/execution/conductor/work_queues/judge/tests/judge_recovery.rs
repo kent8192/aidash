@@ -4625,3 +4625,127 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 	evaluate().await;
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
 }
+
+/// The Message of a Participant reaches its item alone, so the creator's Run
+/// never receives a file attached to it. The judge misses that file and still
+/// gets everything else the Participant left (#2254).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_file_the_creator_never_received_hides_nothing_else_from_the_judge(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::workspaces::models::{Message, NewMessage, Publisher};
+
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		access,
+		mut saved,
+		..
+	} = ReaderLayer::team(&database).await;
+	access.finish(Ok(())).await.unwrap();
+	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
+	let source = layer.candidate.exec.participants["reader"]
+		.source()
+		.unwrap();
+	let run = rooted(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await;
+		let run = fed.store.run(outside, &scope, source.run).await.unwrap();
+		fed.store
+			.record_outside_version(
+				outside,
+				&scope,
+				&run,
+				&format!("{}:0:0", run.id),
+				&aidash_domain::deliverable::OutsideVersion {
+					system: "github".into(),
+					item: "reader-pr".into(),
+					version: "1".into(),
+					url: None,
+				},
+			)
+			.await
+			.unwrap();
+		run
+	})
+	.await;
+	let judged = async || {
+		rooted(async |outside| {
+			evidence::collect(outside, &layer.fed, &scope, &layer.candidate, false).await
+		})
+		.await
+		.unwrap()
+		.data
+	};
+	let before = judged().await;
+	let kept = &before["aidash_deliverable_record"]["outside_versions"][0];
+	assert_eq!(kept["participant"], "reader");
+	assert_eq!(kept["item"], "reader-pr");
+
+	let sender = run.executor_subject(fed.store.deployment.as_str());
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	let message = Message::publish_message(
+		&mut *tx,
+		NewMessage {
+			thread: run.thread_id,
+			sender: &sender,
+			content: "attached",
+			key: None,
+			publisher: Publisher::Run(run.id),
+			cause: None,
+		},
+		aidash_domain::provenance::Audience::Item(first),
+	)
+	.await
+	.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("channel_attachments"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"message_id",
+					"uploaded_by",
+					"idempotency_key",
+					"filename",
+					"media_type",
+					"sha256",
+					"size_bytes",
+					"content",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(Uuid::new_v4()),
+				Expr::value("acme"),
+				Expr::value(message.thread_id),
+				Expr::value(message.id),
+				Expr::value(sender),
+				Expr::value(Uuid::new_v4()),
+				Expr::value("result.json"),
+				Expr::value("application/json"),
+				Expr::value("a".repeat(64)),
+				Expr::value(2_i64),
+				Expr::value("{}"),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let after = judged().await;
+	assert_eq!(
+		after["aidash_deliverable_record"],
+		before["aidash_deliverable_record"]
+	);
+	let omitted = |data: &Value| data["aidash_item_evidence"]["omitted"].as_u64().unwrap();
+	assert_eq!(omitted(&after), omitted(&before) + 1);
+}
