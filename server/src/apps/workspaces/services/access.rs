@@ -126,6 +126,10 @@ impl<'a> Lease<'a> {
 		require_thread_read: bool,
 	) -> Result<()> {
 		let result: Result<()> = async {
+			if crate::apps::identity::services::access::subnode_thread_write(action) {
+				crate::apps::workspaces::repositories::conducted::hold(&mut access.tx, thread)
+					.await?;
+			}
 			let resource = access.thread(thread).await?;
 			if require_thread_read || action == "thread.read" {
 				access.require(&resource, "thread.read").await?;

@@ -28,6 +28,10 @@ pub trait HomeScope: Send {
 	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
 	fn is_human(&self) -> bool;
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource;
+	/// Wait for the Thread of Task `id` before a write reads the Task. Without it, a write that
+	/// meets another one in the same Thread is refused instead of waiting. It says nothing about
+	/// the Task, so it may run before the caller is authorized.
+	async fn hold_task(&mut self, id: Uuid) -> Result<()>;
 	async fn task_read(&mut self, id: Uuid) -> Result<Task>;
 	/// Load the Task for control, locking it for mutation when requested.
 	async fn control_task(&mut self, id: Uuid, lock: bool) -> Result<Option<Task>>;
