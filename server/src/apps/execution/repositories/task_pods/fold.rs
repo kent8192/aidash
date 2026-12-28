@@ -842,6 +842,18 @@ fn awaits_copy(layer: &TaskLayer) -> bool {
 	mounted(layer) && !layer.discarded
 }
 
+/// Whether `layer` has an ensured live volume whose `claim_uid` has not yet
+/// been recorded. Until `PodStarted` supplies the claim or the Pod ends
+/// without one, a Fold must wait rather than settling the Layer empty.
+fn awaiting_ensured_claim(layer: &TaskLayer, pod: Option<&TaskPod>) -> bool {
+	layer.has_volume
+		&& layer.claim_uid.is_none()
+		&& !layer.discarded
+		&& pod.is_some_and(|p| {
+			p.ensured_at.is_some() && PodState::parse(&p.state).is_some_and(PodState::live)
+		})
+}
+
 /// Why what a Layer wrote is gone without a saved copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Forfeit {
@@ -1006,7 +1018,7 @@ pub(crate) async fn complete(
 		Some(layer) => lifecycle::load(tx, layer.id).await?,
 		None => None,
 	};
-	let Some(lifecycle::Rows { mut layer, .. }) = rows else {
+	let Some(lifecycle::Rows { mut layer, pod, .. }) = rows else {
 		let Some(child) = waiting.first().or(unfolded.first()) else {
 			return Completing::settled(tx, task.id).await;
 		};
@@ -1036,8 +1048,10 @@ pub(crate) async fn complete(
 	};
 	let saved = selected(tx, &layer).await?;
 	let copying = saved.is_none() && awaits_copy(&layer);
+	let awaiting_claim = saved.is_none() && awaiting_ensured_claim(&layer, pod.as_ref());
 	let pending = saved.is_some()
 		|| copying
+		|| awaiting_claim
 		|| !waiting.is_empty()
 		|| !unfolded.is_empty()
 		|| (!mounted(&layer) && layer.patch_version_id.is_some())
@@ -1576,6 +1590,9 @@ async fn attempt(
 			wake_checkpoint_work();
 			return Ok(Step::Settled);
 		}
+		None if awaiting_ensured_claim(layer, rows.pod.as_ref()) => {
+			return Ok(Step::Settled);
+		}
 		None => match layer.patch_version_id.filter(|_| !mounted(layer)) {
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
@@ -1921,9 +1938,11 @@ pub(super) async fn child_base(
 			)));
 		}
 		RetrySource::Layer(found) => {
-			let (_, layer) = *found;
+			let (source_pod, layer) = *found;
 			inspection::require_complete(&layer)?;
-			match inherit::from_layer(locked, tenant, space, task, &layer).await? {
+			match inherit::from_layer(locked, tenant, space, task, &layer, Some(&source_pod))
+				.await?
+			{
 				inherit::Inherited::Adopted {
 					work,
 					inherited,
@@ -2059,12 +2078,14 @@ async fn snapshot_of(
 		return Err(Error::Conflict("Task Pod source Layer changed".into()));
 	}
 	let layer = layer.filter(|layer| !layer.discarded);
-	if let (Some(_), Some(source_layer)) = (id, layer.as_ref()) {
+	if let (Some(source_pod), Some(source_layer)) = (pod.as_ref(), layer.as_ref()) {
 		let unfolded_copy = !source_layer.has_volume
 			&& source_layer.result_version_id.is_none()
 			&& source_layer.retained_version_id.is_none();
 		if source_layer.has_volume || unfolded_copy {
-			match inherit::from_layer(locked, tenant, space, task, source_layer).await? {
+			match inherit::from_layer(locked, tenant, space, task, source_layer, Some(source_pod))
+				.await?
+			{
 				inherit::Inherited::Adopted {
 					work,
 					inherited,

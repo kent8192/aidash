@@ -2,7 +2,6 @@ use super::*;
 use crate::generation::test_support;
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{
-	TaskStatus,
 	federation::execution::Inspection,
 	generation::{
 		intent::guards::{Authority, Record},
@@ -42,19 +41,8 @@ fn scope() -> Scope {
 		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: "Work".into(),
-		status: TaskStatus::Open,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
-		owner: None,
-		created_by: "root".into(),
-		dependencies: vec![],
-		parent_id: None,
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: now,
+		..crate::test_support::open_task("root".into(), now)
 	};
 	let authority = Authority {
 		tenant: "tenant".into(),

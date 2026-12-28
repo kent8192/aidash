@@ -458,12 +458,12 @@ async fn a_failed_script_tool_call_fails_its_run_with_the_reason(mut fixture: Fi
 }
 
 #[rstest]
-#[case::truncated("completed",json!({"truncated":true}),"cut at the Runner")]
-#[case::failed("failed",json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]
+#[case::truncated(aidash_domain::capabilities::operations::OperationState::Completed,json!({"truncated":true}),"cut at the Runner")]
+#[case::failed(aidash_domain::capabilities::operations::OperationState::Failed,json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]
 #[tokio::test]
 async fn projected_receipts_refuse_incomplete_script_output(
 	mut fixture: Fixture,
-	#[case] state: &str,
+	#[case] state: aidash_domain::capabilities::operations::OperationState,
 	#[case] mut data: Value,
 	#[case] reason: &str,
 ) {

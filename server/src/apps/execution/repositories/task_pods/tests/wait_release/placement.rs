@@ -10,6 +10,7 @@ use crate::{
 	},
 	database::native,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run, RunControl, RunControlAction,
 	run_state::{PersistedCapability, PlacementWait},
@@ -509,7 +510,7 @@ async fn prepared_command(rig: &Rig, run: Uuid) -> Uuid {
 async fn save_attempt(
 	repository: &dyn aidash_application::ports::capabilities::pod_operations::PodOperationRepository,
 	op: &aidash_application::ports::capabilities::pod_operations::PodOperation,
-	state: &str,
+	state: OperationState,
 	result: &serde_json::Value,
 ) -> aidash_application::Result<bool> {
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -521,8 +522,8 @@ async fn save_attempt(
 async fn save(
 	repository: &dyn aidash_application::ports::capabilities::pod_operations::PodOperationRepository,
 	id: Uuid,
-	expected: &str,
-	state: &str,
+	expected: OperationState,
+	state: OperationState,
 	result: &serde_json::Value,
 ) -> aidash_application::Result<bool> {
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -583,7 +584,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	assert_eq!(current.result["placement_wait"]["collisions"], 1);
 	assert!(current.result.get("waiting_reason").is_none());
 	assert!(
-		!save_attempt(&repository, &op, "failed", &json!({}))
+		!save_attempt(&repository, &op, OperationState::Failed, &json!({}))
 			.await
 			.unwrap()
 	);
@@ -591,7 +592,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 		save_attempt(
 			&repository,
 			&current,
-			"cancelled",
+			OperationState::Cancelled,
 			&json!({"termination_confirmed":true})
 		)
 		.await
@@ -607,7 +608,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
 		.unwrap();
-	assert_eq!(cancelled.state, "cancelled");
+	assert_eq!(cancelled.state, OperationState::Cancelled);
 	assert!(cancelled.result.get("placement_wait").is_none());
 
 	// An erasure redacts the ended result while the Runner still stops what the
@@ -634,7 +635,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let mut confirmed = loaded.result.clone();
 	confirmed["run_stop_confirmed"] = json!(true);
 	assert!(
-		save_attempt(&repository, &loaded, "cancelled", &confirmed)
+		save_attempt(&repository, &loaded, OperationState::Cancelled, &confirmed)
 			.await
 			.unwrap()
 	);
@@ -684,31 +685,31 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 		.await
 		.unwrap();
 	assert!(
-		save_attempt(&repository, &prepared, "submitted", &intent)
+		save_attempt(&repository, &prepared, OperationState::Submitted, &intent)
 			.await
 			.unwrap()
 	);
 	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
 		.unwrap();
-	assert_eq!(submitted.state, "submitted");
+	assert_eq!(submitted.state, OperationState::Submitted);
 	assert_eq!(submitted.result["dispatch_pending"], true);
 
 	// Without an observation: the Runner's receipt.
 	let (state, result) = observe(&submitted, &receipt(id), 1.0);
 	assert!(
-		save(&repository, id, "submitted", &state, &result)
+		save(&repository, id, OperationState::Submitted, state, &result)
 			.await
 			.unwrap()
 	);
 	let completed = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
 		.unwrap();
-	assert_eq!(completed.state, "completed");
+	assert_eq!(completed.state, OperationState::Completed);
 	assert_eq!(completed.result["pod_status"], "completed");
 	assert!(completed.result.get("dispatch_pending").is_none());
 	assert!(
-		!save(&repository, id, "submitted", &state, &result)
+		!save(&repository, id, OperationState::Submitted, state, &result)
 			.await
 			.unwrap()
 	);
@@ -722,9 +723,15 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	// A receipt that arrives after cancellation is refused.
 	let id = prepared_command(&rig, run).await;
 	assert!(
-		save(&repository, id, "prepared", "submitted", &intent)
-			.await
-			.unwrap()
+		save(
+			&repository,
+			id,
+			OperationState::Prepared,
+			OperationState::Submitted,
+			&intent
+		)
+		.await
+		.unwrap()
 	);
 	let submitted = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
@@ -733,8 +740,8 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 		save(
 			&repository,
 			id,
-			"submitted",
-			"cancelled",
+			OperationState::Submitted,
+			OperationState::Cancelled,
 			&json!({"termination_confirmed": true})
 		)
 		.await
@@ -742,14 +749,14 @@ async fn receipts_persist_once_with_or_without_an_observation_and_not_after_canc
 	);
 	let (state, result) = observe(&submitted, &receipt(id), 1.0);
 	assert!(
-		!save(&repository, id, "submitted", &state, &result)
+		!save(&repository, id, OperationState::Submitted, state, &result)
 			.await
 			.unwrap()
 	);
 	let cancelled = crate::database::test_root(async |outside| repository.load(outside, id).await)
 		.await
 		.unwrap();
-	assert_eq!(cancelled.state, "cancelled");
+	assert_eq!(cancelled.state, OperationState::Cancelled);
 	assert!(cancelled.result.get("pod_status").is_none());
 }
 

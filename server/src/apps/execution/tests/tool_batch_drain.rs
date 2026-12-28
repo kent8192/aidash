@@ -436,31 +436,21 @@ async fn leased_run(database: &DatabaseFixture) -> LeasedRun {
 			}),
 		),
 	] {
-		crate::database::test_root(async |outside| {
-			f.registry
-				.register(
-					outside,
-					&name,
-					serde_json::from_value(json!({
-						"id": id, "version": "1.0.0", "kind": kind,
-						"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
-						"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-						"config": config,
-					}))
-					.unwrap(),
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		crate::tenant_roots::register_entry(
+			&f.registry,
+			&name,
+			serde_json::from_value(json!({
+				"id": id, "version": "1.0.0", "kind": kind,
+				"name": {"en": id}, "description": {"en": "Tool Batch drain fixture"},
+				"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+				"config": config,
+			}))
+			.unwrap(),
+		)
+		.await;
 	}
-	let agent = crate::database::test_root(async |outside| {
-		f.registry
-			.get(outside, &name, "batch-drain-agent", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let agent =
+		crate::tenant_roots::registry_entry(&f.registry, &name, "batch-drain-agent", "1.0.0").await;
 	let task = f
 		.store
 		.create_task(

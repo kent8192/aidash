@@ -32,6 +32,7 @@ pub enum Pause {
 	/// The bounded retries of a refusal only a person can end are spent.
 	OperatorNeeded,
 	PlanAllowance,
+	ThrottleExhausted,
 	Node,
 }
 
@@ -44,9 +45,11 @@ impl Pause {
 			Self::AccountSuspended(_) => Kind::AccountSuspended,
 			Self::Budget => Kind::BudgetStop,
 			Self::MediaRoute => Kind::MediaRoute,
-			Self::Service | Self::OperatorNeeded | Self::PlanAllowance | Self::Node => {
-				Kind::OutageExhausted
-			}
+			Self::Service
+			| Self::OperatorNeeded
+			| Self::PlanAllowance
+			| Self::ThrottleExhausted
+			| Self::Node => Kind::OutageExhausted,
 		}
 	}
 	pub fn event(self) -> aidash_domain::run_state::RunEventKind {
@@ -59,6 +62,7 @@ impl Pause {
 			Self::MediaRoute => RunEventKind::MediaRouteBlocked,
 			Self::Service | Self::OperatorNeeded => RunEventKind::ServiceUnavailable,
 			Self::PlanAllowance => RunEventKind::PlanAllowanceExhausted,
+			Self::ThrottleExhausted => RunEventKind::ThrottleExhausted,
 			Self::Node => RunEventKind::NodeUnreachable,
 		}
 	}
@@ -128,22 +132,7 @@ pub struct ProviderThrottle {
 	pub reason: String,
 }
 
-/// A real retry is already scheduled for this authorized dependency.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("{service} is waiting for recovery ({reason})")]
-pub struct DependencyWait {
-	pub service: String,
-	pub reason: String,
-	/// The manager or operator the representative asked for help, if any.
-	pub asked: Option<String>,
-	/// The shared dependency outage row (`dependency_outages.id`) when coordinated.
-	pub outage_id: Option<String>,
-	/// `next_try` is this Run's own probe of the shared Outage, so it must wake then.
-	/// Otherwise `next_try` is only a safety net and a wake may already be saved.
-	pub probes: bool,
-	pub started_at: chrono::DateTime<chrono::Utc>,
-	pub next_try: chrono::DateTime<chrono::Utc>,
-}
+pub use aidash_domain::outages::DependencyWait;
 
 /// The shared provider gate parked this attempt before entering the adapter.
 /// A wait returned after an HTTP failure has no such guarantee.

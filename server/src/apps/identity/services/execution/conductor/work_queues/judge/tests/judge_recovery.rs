@@ -1335,7 +1335,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		.await
 		.unwrap();
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let worker = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let worker = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let settle_run =
 		crate::tenant_roots::local_run(&fed.store, &scope, &settle_task, &worker).await;
 	let settle_task = fed.store.task(&scope, settle_task.id).await.unwrap();
@@ -2589,6 +2589,53 @@ async fn insert_conductor_stint(tx: &mut crate::database::native::Transaction, c
 	.unwrap();
 }
 
+/// Reconcile queue attempt 1 on p1. Keep the caller and dispatch proof explicit.
+struct ReconcilePage<'a> {
+	token: &'a str,
+	card: &'a str,
+	generation: &'a str,
+	attempt_id: &'a str,
+	request_digest: &'a str,
+	evidence_ref: &'a str,
+	fingerprint: &'a str,
+	reason: &'a str,
+}
+
+impl<'a> ReconcilePage<'a> {
+	fn args(self) -> [&'a str; 28] {
+		[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			self.token,
+			"--card",
+			self.card,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			self.generation,
+			"--attempt-id",
+			self.attempt_id,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			self.request_digest,
+			"--evidence-ref",
+			self.evidence_ref,
+			"--fingerprint",
+			self.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			self.reason,
+		]
+	}
+}
+
 async fn run_recovery_cli(
 	store: &crate::store::Store,
 	args: &[&str],
@@ -3052,36 +3099,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// An Agent subject credential is strictly refused (never accepts an agent-authored verdict).
 	let agent_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&agent_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&request_digest,
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Agent attempt must be rejected.",
-		],
+		&ReconcilePage {
+			token: &agent_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: &request_digest,
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Agent attempt must be rejected.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3091,36 +3119,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// Untrusted/mismatched durable request_digest is refused.
 	let bad_digest_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			"sha256:wrong",
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Mismatched digest must fail.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: "sha256:wrong",
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Mismatched digest must fail.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3134,36 +3143,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// the durable request_digest proved by model_calls + inference_usage.
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&request_digest,
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled from provider record.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: &request_digest,
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Reconciled from provider record.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3265,11 +3255,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = crate::database::test_root(async |outside| {
-		fed.registry.get(outside, &acme, "worker", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 	assert_ne!(card_a, card_b);
@@ -3429,36 +3415,17 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	// Cross-Card mismatch (card_b with card_a's attempt_id) is strictly refused.
 	let cross_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_b_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_a,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_a,
-			"--evidence-ref",
-			"provider-req-a",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Cross-card attempt must fail.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_b_str,
+			generation: &gen_a,
+			attempt_id: &attempt_a,
+			request_digest: &digest_a,
+			evidence_ref: "provider-req-a",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Cross-card attempt must fail.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3468,36 +3435,17 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	// Reconcile ONLY card_a via the real operator CLI entry.
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_a,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_a,
-			"--evidence-ref",
-			"provider-req-a",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled card_a only.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_a,
+			request_digest: &digest_a,
+			evidence_ref: "provider-req-a",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Reconciled card_a only.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3837,11 +3785,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = crate::database::test_root(async |outside| {
-		fed.registry.get(outside, &acme, "worker", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 
@@ -4023,36 +3967,17 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let attempt_0_str = attempt_0_id.to_string();
 	let stale_attempt_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_0_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_1,
-			"--evidence-ref",
-			"provider-req-attempt-0",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Attempt 0 evidence cannot clear attempt 1.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_0_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-0",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Attempt 0 evidence cannot clear attempt 1.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -4067,36 +3992,17 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let attempt_1_str = attempt_1_id.to_string();
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_1_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_1,
-			"--evidence-ref",
-			"provider-req-attempt-1",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled from parse-retry attempt 1.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_1_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-1",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Reconciled from parse-retry attempt 1.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await

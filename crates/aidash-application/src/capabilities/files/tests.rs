@@ -1011,24 +1011,15 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		vec![tool],
 	));
 	let run = RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
 		thread_id: area.thread_id,
 		home_node: node.into(),
 		agent_id: agent.id,
 		agent_version: agent.version,
-		phase: aidash_domain::RunPhase::Ready,
-		control: aidash_domain::RunControl::Active,
-		step: 0,
 		revision: 1,
-		observed_input_seq: 0,
 		ledger_worker_ready: true,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: chrono::Utc::now(),
+		..crate::test_support::ready_run_metadata(chrono::Utc::now())
 	};
 	file.scope = FileScope::References;
 	file.provenance = json!({"kind": "reference", "id": Uuid::new_v4()});

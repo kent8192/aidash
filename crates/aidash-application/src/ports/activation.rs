@@ -113,7 +113,7 @@ pub struct ReconcilePage {
 }
 
 pub struct Approval {
-	pub state: String,
+	pub state: aidash_domain::capabilities::approvals::ApprovalState,
 	pub expires_at: Option<DateTime<Utc>>,
 }
 

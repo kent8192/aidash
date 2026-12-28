@@ -57,19 +57,13 @@ async fn register_remote_discovery_peer(
 	b_token: &str,
 ) -> (NodeAddress, NodeAddress) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		b.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&b.registry, &tenant, "research", "1.0.0").await;
 	entry.id = "remote-only".into();
 	entry.binding_normalization = None;
 	entry
 		.description
 		.insert("en".into(), "remote-private-metadata".into());
-	test_root(async |outside| b.registry.register(outside, &tenant, entry).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&b.registry, &tenant, entry).await;
 	let b_node = common::default_node(&b.store, "acme").await;
 	let a_node = common::default_node(&a.store, "acme").await;
 	let (status, approved) = common::request(
@@ -174,13 +168,8 @@ async fn attach_remote_registry_read_to_run(
 	b_node: &NodeAddress,
 ) {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let remote_entry = aidash_server::database::test_root(async |outside| {
-		b.registry
-			.get(outside, &tenant, "remote-only", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let remote_entry =
+		crate::common::registry_entry(&b.registry, &tenant, "remote-only", "1.0.0").await;
 	let metadata = serde_json::to_value(&remote_entry).unwrap();
 	let hash = aidash_domain::registry::rules::digest(&metadata);
 	sqlx::query(

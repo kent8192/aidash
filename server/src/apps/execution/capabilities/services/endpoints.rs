@@ -9,6 +9,8 @@ use crate::{
 	store::Store,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::capabilities::approvals::ApprovalState as DomainApproval;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	capabilities::faults::{FaultKind, PodCause},
 	tool::ReceiptRefusal,
@@ -701,7 +703,8 @@ pub(crate) async fn outbound_history(
 /// Approval records that end with their Run, so a pending one whose Run has
 /// ended is closed rather than left to be decided.
 fn ends_with_run(row: &super::records::Record) -> bool {
-	matches!(row.kind.as_str(), "tool_call" | "sampling") && row.state == "pending"
+	matches!(row.kind.as_str(), "tool_call" | "sampling")
+		&& row.state == DomainApproval::Pending.as_str()
 }
 /// The most cards one page of approvals holds.
 const APPROVAL_PAGE: usize = 50;
@@ -733,10 +736,11 @@ pub(crate) async fn approval_list(
 						&& person.attributes["capability_approver"] == true
 				});
 		let (kinds, state): (&[&str], _) = match query.state {
-			Some(ApprovalState::Pending) => {
-				(&["outbound", "tool_call", "sampling"], Some("pending"))
-			}
-			Some(ApprovalState::Active) => (&["grant"], Some("active")),
+			Some(ApprovalState::Pending) => (
+				&["outbound", "tool_call", "sampling"],
+				Some(DomainApproval::Pending.as_str()),
+			),
+			Some(ApprovalState::Active) => (&["grant"], Some(DomainApproval::Active.as_str())),
 			None => (&["outbound", "grant", "tool_call", "sampling"], None),
 		};
 		let mut cursor = query.cursor.unwrap_or(Uuid::nil());
@@ -852,28 +856,30 @@ async fn approval_card(
 	let run_ended = ends_with_run(row) && ended.contains(&run);
 	// A Run grant past its `expires_at` no longer admits anything, so
 	// it reads as expired rather than active and revocable.
-	let expired = matches!(row.state.as_str(), "pending" | "active")
-		&& row.expires_at.is_some_and(|t| t < chrono::Utc::now());
+	let expired = matches!(
+		row.state.parse::<DomainApproval>()?,
+		DomainApproval::Pending | DomainApproval::Active
+	) && row.expires_at.is_some_and(|t| t < chrono::Utc::now());
 	let data = &row.data;
 	let state = if run_ended {
-		"closed"
+		DomainApproval::Closed
 	} else if expired {
-		"expired"
+		DomainApproval::Expired
 	} else {
-		&row.state
+		row.state.parse()?
 	};
 	// A rule can name an outbound read or a tool call, and
 	// only the person the Run's delegation chain starts at may make one. Only
 	// someone who may decide it can, which also skips a record whose Thread
 	// is no longer live, as its Run's context no longer loads.
-	let allow_always = state == "pending"
+	let allow_always = state == DomainApproval::Pending
 		&& reader.approver
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call" | "sampling")
 		&& data["subjects"][0] == json!(subject)
 		&& super::approvals::can_allow_always(&f.store, access, row).await?;
 	// The Thread offers a pending card inline only when the reader decides it
 	// as the requester at the root of the Run's delegation chain (#896).
-	let decide_inline = state == "pending"
+	let decide_inline = state == DomainApproval::Pending
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call")
 		&& reader.approver
 		&& row.owner == subject
@@ -1150,14 +1156,31 @@ pub(crate) async fn operation_history(
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<OperationPage> {
 	let value = with_run_access(outside, &f, actor, id, async |access, run| {
-        let area=sessions::for_run(access,&run).await?;
-        let rows:Vec<(Uuid,String,String)>={ let query_bind_1 = run.id; let query_bind_2 = area.id; let query_bind_3 = page.cursor.unwrap_or(Uuid::nil()); crate::database::native::query_as(&reinhardt::query::Query::select().columns(["id","kind","state"].map(Alias::new)).from(Alias::new("core_operations"))
-            .and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(query_bind_1.to_owned())))
-            .and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(query_bind_2.to_owned())))
-            .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned()))).order_by(Alias::new("id"),Order::Asc).limit(33).to_string(PostgresQueryBuilder)).columns(&["id", "kind", "state"]).fetch_all(&mut **access.tx).await? };
-        let cursor=if rows.len()==33 {Some(rows[31].0)}else{None};
-        Ok(json!({"items":rows.into_iter().take(32).map(|(id,kind,status)|json!({"operation_id":id,"kind":kind,"status":status})).collect::<Vec<_>>(),"next_cursor":cursor}))
-    }).await?;
+		let area = sessions::for_run(access, &run).await?;
+		// orm-query-exception: three-column projection executes on raw `TransactionExecutor`
+		let rows: Vec<(Uuid, String, OperationState)> = crate::database::native::query_as(
+			&reinhardt::query::Query::select()
+				.columns(["id", "kind", "state"].map(Alias::new))
+				.from(Alias::new("core_operations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("area_id").eq(Expr::value(area.id)))
+				.and_where(Expr::col("id").gt(Expr::value(page.cursor.unwrap_or(Uuid::nil()))))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(33)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "kind", "state"])
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let cursor = (rows.len() == 33).then(|| rows[31].0);
+		let items = rows
+			.into_iter()
+			.take(32)
+			.map(|(id, kind, status)| json!({"operation_id":id,"kind":kind,"status":status}))
+			.collect::<Vec<_>>();
+		Ok(json!({"items":items,"next_cursor":cursor}))
+	})
+	.await?;
 	typed(value)
 }
 
