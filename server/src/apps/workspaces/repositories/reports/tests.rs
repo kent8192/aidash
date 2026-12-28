@@ -499,7 +499,6 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				completion_criteria: "All pages".into(),
 				required_byproducts: vec![],
 				approvals: vec![],
-				duty_observation: None,
 				topology: None,
 				dependencies: vec![],
 				fold_verification: None,

@@ -1,0 +1,2435 @@
+{
+  "topology": {
+    "$defs": {
+      "AcceptanceRequirement": {
+        "additionalProperties": false,
+        "properties": {
+          "recipients": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "require_evidence": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": ["recipients"],
+        "type": "object"
+      },
+      "BackPass": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "$ref": "#/$defs/LoopControl"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["pair", "rounds"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "enum": ["break_continue"],
+                "type": "string"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "type": "null"
+              }
+            },
+            "required": ["pair"],
+            "type": "object"
+          }
+        ]
+      },
+      "EvidenceRequirement": {
+        "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A required output file path, optionally attributed to a specific Participant.",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A verified read-back of the submitted file version.",
+            "properties": {
+              "kind": {
+                "const": "read_back",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A shell command whose latest eligible run must succeed.",
+            "properties": {
+              "command": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "command",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind", "command"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An accepted model request carrying the exact source page as an image.",
+            "properties": {
+              "kind": {
+                "const": "page_image",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participant"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Isolated first readings of the same source page by distinct Participants.",
+            "properties": {
+              "kind": {
+                "const": "independent_reading",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participants": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 2,
+                "type": "array"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participants"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+            "properties": {
+              "from": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "handoff",
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/$defs/HandoffOperation"
+              },
+              "to": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "from", "to", "operation"],
+            "type": "object"
+          }
+        ]
+      },
+      "EvidenceSource": {
+        "anyOf": [
+          {
+            "enum": ["$input"],
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          }
+        ]
+      },
+      "HandoffOperation": {
+        "enum": ["ask", "pass", "back_pass", "work_return"],
+        "type": "string"
+      },
+      "LoadBalancing": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AcceptanceRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A downstream Goal condition evaluated after judgment and Fold."
+          },
+          "completion_criteria": {
+            "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidence_requirements": {
+            "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "scaling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueScaling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["queue", "members", "completion_criteria", "why"],
+        "type": "object"
+      },
+      "LoopControl": {
+        "enum": ["fixed", "break_continue"],
+        "type": "string"
+      },
+      "MediaSourceRef": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "drive",
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "node", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference_document",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "thread_attachment",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "filename"],
+            "type": "object"
+          }
+        ]
+      },
+      "QueueItemInput": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/QueueItemSpec"
+          }
+        ]
+      },
+      "QueueItemInputValue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "QueueItemSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "completion_criteria": {
+            "type": ["string", "null"]
+          },
+          "evidence_requirements": {
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/QueueItemInputValue"
+            },
+            "type": "array"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": ["item_id", "instruction"],
+        "type": "object"
+      },
+      "QueueScaling": {
+        "additionalProperties": false,
+        "description": "Host-managed dynamic scaling. The protective concurrency ceiling is not\npart of this contract: a person owns it per (Thread, queue) through the\nqueue limit control, and the Conductor never chooses it (ADR 0193).",
+        "properties": {
+          "mode": {
+            "$ref": "#/$defs/ScalingMode",
+            "default": "dynamic"
+          }
+        },
+        "type": "object"
+      },
+      "QueueSource": {
+        "anyOf": [
+          {
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/QueueItemInput"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["items"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "manifest_path": {
+                "type": "string"
+              }
+            },
+            "required": ["manifest_path"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "glob": {
+                "type": "string"
+              }
+            },
+            "required": ["glob"],
+            "type": "object"
+          }
+        ]
+      },
+      "ScalingMode": {
+        "enum": ["dynamic"],
+        "type": "string"
+      },
+      "TopologyParticipant": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "external_agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["external_agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "person": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["person", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["node", "id", "why"],
+            "type": "object"
+          }
+        ]
+      },
+      "TopologyThread": {
+        "additionalProperties": false,
+        "properties": {
+          "ask": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "back": {
+            "items": {
+              "$ref": "#/$defs/BackPass"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "participants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pass": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Wake"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "writers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["id", "participants", "writers", "ask", "pass", "why"],
+        "type": "object"
+      },
+      "Wake": {
+        "oneOf": [
+          {
+            "enum": ["named", "all"],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "moderator": {
+                "type": "string"
+              }
+            },
+            "required": ["moderator"],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "entry_points": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "exit_points": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "load_balancing": {
+        "items": {
+          "$ref": "#/$defs/LoadBalancing"
+        },
+        "type": "array"
+      },
+      "participants": {
+        "items": {
+          "$ref": "#/$defs/TopologyParticipant"
+        },
+        "type": "array"
+      },
+      "threads": {
+        "items": {
+          "$ref": "#/$defs/TopologyThread"
+        },
+        "type": "array"
+      },
+      "why_entry_exit": {
+        "maxLength": 500,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "participants",
+      "threads",
+      "entry_points",
+      "exit_points",
+      "why_entry_exit"
+    ],
+    "title": "Topology",
+    "type": "object"
+  },
+  "task_plan": {
+    "$defs": {
+      "AcceptanceRequirement": {
+        "additionalProperties": false,
+        "properties": {
+          "recipients": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "require_evidence": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": ["recipients"],
+        "type": "object"
+      },
+      "BackPass": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "$ref": "#/$defs/LoopControl"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["pair", "rounds"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "enum": ["break_continue"],
+                "type": "string"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "type": "null"
+              }
+            },
+            "required": ["pair"],
+            "type": "object"
+          }
+        ]
+      },
+      "Confirmation": {
+        "oneOf": [
+          {
+            "enum": ["conductor"],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "exit_point": {
+                "type": "string"
+              }
+            },
+            "required": ["exit_point"],
+            "type": "object"
+          }
+        ]
+      },
+      "DeliverableId": {
+        "description": "Immutable identifier assigned to a Deliverable at generation time.\nNever embeds future Drive versions or Fold targets.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "DutyObservation": {
+        "additionalProperties": false,
+        "properties": {
+          "condition": {
+            "type": "string"
+          },
+          "matches": true
+        },
+        "required": ["condition", "matches"],
+        "type": "object"
+      },
+      "EvidenceRequirement": {
+        "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A required output file path, optionally attributed to a specific Participant.",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A verified read-back of the submitted file version.",
+            "properties": {
+              "kind": {
+                "const": "read_back",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A shell command whose latest eligible run must succeed.",
+            "properties": {
+              "command": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "command",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind", "command"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An accepted model request carrying the exact source page as an image.",
+            "properties": {
+              "kind": {
+                "const": "page_image",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participant"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Isolated first readings of the same source page by distinct Participants.",
+            "properties": {
+              "kind": {
+                "const": "independent_reading",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participants": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 2,
+                "type": "array"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participants"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+            "properties": {
+              "from": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "handoff",
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/$defs/HandoffOperation"
+              },
+              "to": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "from", "to", "operation"],
+            "type": "object"
+          }
+        ]
+      },
+      "EvidenceSource": {
+        "anyOf": [
+          {
+            "enum": ["$input"],
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          }
+        ]
+      },
+      "HandoffOperation": {
+        "enum": ["ask", "pass", "back_pass", "work_return"],
+        "type": "string"
+      },
+      "LoadBalancing": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AcceptanceRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A downstream Goal condition evaluated after judgment and Fold."
+          },
+          "completion_criteria": {
+            "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidence_requirements": {
+            "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "scaling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueScaling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["queue", "members", "completion_criteria", "why"],
+        "type": "object"
+      },
+      "LoopControl": {
+        "enum": ["fixed", "break_continue"],
+        "type": "string"
+      },
+      "MediaSourceRef": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "drive",
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "node", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference_document",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "thread_attachment",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "filename"],
+            "type": "object"
+          }
+        ]
+      },
+      "PlannedTask": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "description": "Human approval records required before this Task may start.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "completion_criteria": {
+            "type": "string"
+          },
+          "deliverable": {
+            "type": "string"
+          },
+          "dependencies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TaskDependency"
+            },
+            "type": "array"
+          },
+          "duty_observation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DutyObservation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An observation the assigned team is setting up as a Duty."
+          },
+          "id": {
+            "type": "string"
+          },
+          "parent": {
+            "default": null,
+            "description": "A plan-local Task ID. An omitted parent places the Task under the Root Task.",
+            "type": ["string", "null"]
+          },
+          "required_byproducts": {
+            "description": "Paths relative to the Root Task's private Node Drive by-products folder.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "topology": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Topology"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": ["id", "deliverable", "completion_criteria"],
+        "type": "object"
+      },
+      "QueueItemInput": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/QueueItemSpec"
+          }
+        ]
+      },
+      "QueueItemInputValue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "QueueItemSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "completion_criteria": {
+            "type": ["string", "null"]
+          },
+          "evidence_requirements": {
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/QueueItemInputValue"
+            },
+            "type": "array"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": ["item_id", "instruction"],
+        "type": "object"
+      },
+      "QueueScaling": {
+        "additionalProperties": false,
+        "description": "Host-managed dynamic scaling. The protective concurrency ceiling is not\npart of this contract: a person owns it per (Thread, queue) through the\nqueue limit control, and the Conductor never chooses it (ADR 0193).",
+        "properties": {
+          "mode": {
+            "$ref": "#/$defs/ScalingMode",
+            "default": "dynamic"
+          }
+        },
+        "type": "object"
+      },
+      "QueueSource": {
+        "anyOf": [
+          {
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/QueueItemInput"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["items"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "manifest_path": {
+                "type": "string"
+              }
+            },
+            "required": ["manifest_path"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "glob": {
+                "type": "string"
+              }
+            },
+            "required": ["glob"],
+            "type": "object"
+          }
+        ]
+      },
+      "ScalingMode": {
+        "enum": ["dynamic"],
+        "type": "string"
+      },
+      "TaskDependency": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed_by": {
+            "$ref": "#/$defs/Confirmation"
+          },
+          "consumed_deliverables": {
+            "description": "Generation-time Deliverable IDs bound to this dependency (ADR 0253, #1510).",
+            "items": {
+              "$ref": "#/$defs/DeliverableId"
+            },
+            "type": "array"
+          },
+          "producer": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "version": {
+            "description": "Persistent evidence accepted for this particular handoff.",
+            "format": "uuid",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["producer", "result", "confirmed_by"],
+        "type": "object"
+      },
+      "Topology": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "exit_points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "load_balancing": {
+            "items": {
+              "$ref": "#/$defs/LoadBalancing"
+            },
+            "type": "array"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/$defs/TopologyParticipant"
+            },
+            "type": "array"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/$defs/TopologyThread"
+            },
+            "type": "array"
+          },
+          "why_entry_exit": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "participants",
+          "threads",
+          "entry_points",
+          "exit_points",
+          "why_entry_exit"
+        ],
+        "type": "object"
+      },
+      "TopologyParticipant": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "external_agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["external_agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "person": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["person", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["node", "id", "why"],
+            "type": "object"
+          }
+        ]
+      },
+      "TopologyThread": {
+        "additionalProperties": false,
+        "properties": {
+          "ask": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "back": {
+            "items": {
+              "$ref": "#/$defs/BackPass"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "participants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pass": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Wake"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "writers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["id", "participants", "writers", "ask", "pass", "why"],
+        "type": "object"
+      },
+      "Wake": {
+        "oneOf": [
+          {
+            "enum": ["named", "all"],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "moderator": {
+                "type": "string"
+              }
+            },
+            "required": ["moderator"],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "tasks": {
+        "items": {
+          "$ref": "#/$defs/PlannedTask"
+        },
+        "type": "array"
+      }
+    },
+    "required": ["tasks"],
+    "title": "TaskPlan",
+    "type": "object"
+  },
+  "change": {
+    "$defs": {
+      "AcceptanceRequirement": {
+        "additionalProperties": false,
+        "properties": {
+          "recipients": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "require_evidence": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": ["recipients"],
+        "type": "object"
+      },
+      "BackPass": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "$ref": "#/$defs/LoopControl"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": ["pair", "rounds"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "control": {
+                "enum": ["break_continue"],
+                "type": "string"
+              },
+              "pair": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "rounds": {
+                "type": "null"
+              }
+            },
+            "required": ["pair"],
+            "type": "object"
+          }
+        ]
+      },
+      "Confirmation": {
+        "oneOf": [
+          {
+            "enum": ["conductor"],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "exit_point": {
+                "type": "string"
+              }
+            },
+            "required": ["exit_point"],
+            "type": "object"
+          }
+        ]
+      },
+      "DeliverableId": {
+        "description": "Immutable identifier assigned to a Deliverable at generation time.\nNever embeds future Drive versions or Fold targets.",
+        "format": "uuid",
+        "type": "string"
+      },
+      "DutyObservation": {
+        "additionalProperties": false,
+        "properties": {
+          "condition": {
+            "type": "string"
+          },
+          "matches": true
+        },
+        "required": ["condition", "matches"],
+        "type": "object"
+      },
+      "EvidenceRequirement": {
+        "description": "A structured, verifiable requirement checked against Aidash-observed records\nfor a Work Queue item (ADR 0211).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A required output file path, optionally attributed to a specific Participant.",
+            "properties": {
+              "kind": {
+                "const": "file",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A verified read-back of the submitted file version.",
+            "properties": {
+              "kind": {
+                "const": "read_back",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              },
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A shell command whose latest eligible run must succeed.",
+            "properties": {
+              "command": {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "command",
+                "type": "string"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind", "command"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "An accepted model request carrying the exact source page as an image.",
+            "properties": {
+              "kind": {
+                "const": "page_image",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participant": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participant"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Isolated first readings of the same source page by distinct Participants.",
+            "properties": {
+              "kind": {
+                "const": "independent_reading",
+                "type": "string"
+              },
+              "page": {
+                "format": "uint32",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "participants": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 2,
+                "type": "array"
+              },
+              "source": {
+                "$ref": "#/$defs/EvidenceSource"
+              }
+            },
+            "required": ["kind", "source", "page", "participants"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A declared Ask, Return, or Pass handoff recorded on this item's route.",
+            "properties": {
+              "from": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "handoff",
+                "type": "string"
+              },
+              "operation": {
+                "$ref": "#/$defs/HandoffOperation"
+              },
+              "to": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["kind", "from", "to", "operation"],
+            "type": "object"
+          }
+        ]
+      },
+      "EvidenceSource": {
+        "anyOf": [
+          {
+            "enum": ["$input"],
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          }
+        ]
+      },
+      "HandoffOperation": {
+        "enum": ["ask", "pass", "back_pass", "work_return"],
+        "type": "string"
+      },
+      "LoadBalancing": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AcceptanceRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A downstream Goal condition evaluated after judgment and Fold."
+          },
+          "completion_criteria": {
+            "description": "What done means for an item of this queue; an item's own\n`completion_criteria` overrides it (#1403).",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "evidence_requirements": {
+            "description": "Structured evidence requirements verified by Aidash for every item\nin this queue (ADR 0211, #1558).",
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "scaling": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueScaling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QueueSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": ["queue", "members", "completion_criteria", "why"],
+        "type": "object"
+      },
+      "LoopControl": {
+        "enum": ["fixed", "break_continue"],
+        "type": "string"
+      },
+      "MediaSourceRef": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "drive",
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "node", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "reference_document",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": ["kind", "path"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "thread_attachment",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "filename"],
+            "type": "object"
+          }
+        ]
+      },
+      "Operation": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "append",
+                "type": "string"
+              },
+              "task": {
+                "$ref": "#/$defs/PlannedTask"
+              }
+            },
+            "required": ["operation", "task"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "operation": {
+                "const": "edit",
+                "type": "string"
+              },
+              "task": {
+                "$ref": "#/$defs/PlannedTask"
+              }
+            },
+            "required": ["operation", "task"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "invalidate_deliverables": {
+                "description": "Explicit Deliverable IDs invalidated by this replacement. Leaving\nthis empty keeps ordinary plan-improvement replacements taint-free.",
+                "items": {
+                  "$ref": "#/$defs/DeliverableId"
+                },
+                "type": "array"
+              },
+              "operation": {
+                "const": "replace",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "successor": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PlannedTask"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": ["operation", "id", "reason"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "operation": {
+                "const": "stop",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": ["operation", "id", "reason"],
+            "type": "object"
+          }
+        ]
+      },
+      "PlannedTask": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "description": "Human approval records required before this Task may start.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "completion_criteria": {
+            "type": "string"
+          },
+          "deliverable": {
+            "type": "string"
+          },
+          "dependencies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TaskDependency"
+            },
+            "type": "array"
+          },
+          "duty_observation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DutyObservation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An observation the assigned team is setting up as a Duty."
+          },
+          "id": {
+            "type": "string"
+          },
+          "parent": {
+            "default": null,
+            "description": "A plan-local Task ID. An omitted parent places the Task under the Root Task.",
+            "type": ["string", "null"]
+          },
+          "required_byproducts": {
+            "description": "Paths relative to the Root Task's private Node Drive by-products folder.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "topology": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Topology"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": ["id", "deliverable", "completion_criteria"],
+        "type": "object"
+      },
+      "QueueItemInput": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/QueueItemSpec"
+          }
+        ]
+      },
+      "QueueItemInputValue": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/MediaSourceRef"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "QueueItemSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "completion_criteria": {
+            "type": ["string", "null"]
+          },
+          "evidence_requirements": {
+            "items": {
+              "$ref": "#/$defs/EvidenceRequirement"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/QueueItemInputValue"
+            },
+            "type": "array"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": ["item_id", "instruction"],
+        "type": "object"
+      },
+      "QueueScaling": {
+        "additionalProperties": false,
+        "description": "Host-managed dynamic scaling. The protective concurrency ceiling is not\npart of this contract: a person owns it per (Thread, queue) through the\nqueue limit control, and the Conductor never chooses it (ADR 0193).",
+        "properties": {
+          "mode": {
+            "$ref": "#/$defs/ScalingMode",
+            "default": "dynamic"
+          }
+        },
+        "type": "object"
+      },
+      "QueueSource": {
+        "anyOf": [
+          {
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/QueueItemInput"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["items"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "manifest_path": {
+                "type": "string"
+              }
+            },
+            "required": ["manifest_path"],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "glob": {
+                "type": "string"
+              }
+            },
+            "required": ["glob"],
+            "type": "object"
+          }
+        ]
+      },
+      "ScalingMode": {
+        "enum": ["dynamic"],
+        "type": "string"
+      },
+      "TaskDependency": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed_by": {
+            "$ref": "#/$defs/Confirmation"
+          },
+          "consumed_deliverables": {
+            "description": "Generation-time Deliverable IDs bound to this dependency (ADR 0253, #1510).",
+            "items": {
+              "$ref": "#/$defs/DeliverableId"
+            },
+            "type": "array"
+          },
+          "producer": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "version": {
+            "description": "Persistent evidence accepted for this particular handoff.",
+            "format": "uuid",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["producer", "result", "confirmed_by"],
+        "type": "object"
+      },
+      "Topology": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "exit_points": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "load_balancing": {
+            "items": {
+              "$ref": "#/$defs/LoadBalancing"
+            },
+            "type": "array"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/$defs/TopologyParticipant"
+            },
+            "type": "array"
+          },
+          "threads": {
+            "items": {
+              "$ref": "#/$defs/TopologyThread"
+            },
+            "type": "array"
+          },
+          "why_entry_exit": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "participants",
+          "threads",
+          "entry_points",
+          "exit_points",
+          "why_entry_exit"
+        ],
+        "type": "object"
+      },
+      "TopologyParticipant": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "external_agent": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["external_agent", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "person": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["person", "id", "why"],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": ["string", "null"]
+              },
+              "node": {
+                "type": "string"
+              },
+              "why": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": ["node", "id", "why"],
+            "type": "object"
+          }
+        ]
+      },
+      "TopologyThread": {
+        "additionalProperties": false,
+        "properties": {
+          "ask": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "back": {
+            "items": {
+              "$ref": "#/$defs/BackPass"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "participants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pass": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "wake": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Wake"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "writers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["id", "participants", "writers", "ask", "pass", "why"],
+        "type": "object"
+      },
+      "Wake": {
+        "oneOf": [
+          {
+            "enum": ["named", "all"],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "moderator": {
+                "type": "string"
+              }
+            },
+            "required": ["moderator"],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "operations": {
+        "items": {
+          "$ref": "#/$defs/Operation"
+        },
+        "type": "array"
+      },
+      "revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": ["revision", "operations"],
+    "title": "Change",
+    "type": "object"
+  }
+}

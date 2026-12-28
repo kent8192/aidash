@@ -4,8 +4,9 @@ pub const ID: &str = "aidash.conductor";
 /// stopped worker reads there whether anything was committed (ADR 0258).
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.19";
-/// Modular Conducting guide with deferred rare tools (ADR 0268) and Fold
-/// Verification (ADR 0271), before retiring mandatory evidence gates (ADR 0274).
+/// Fold Verification (ADR 0271) and the modular Conducting guide with deferred
+/// rare schemas (ADR 0268), before a Topology could hold Duties (#1659, ADR 0266)
+/// and before retiring mandatory evidence gates (ADR 0274).
 pub const MODULAR_GUIDE_VERSION: &str = "0.1.18";
 /// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271) and the
 /// modular Conducting guide with deferred rare schemas (ADR 0268).
@@ -133,6 +134,12 @@ pub const REQUEST_TOOLS: &[&str] = &["request_reply"];
 /// Every other Agent keeps 1.1.0, the version all Agents require.
 pub const LOST_CALL_HUMAN_REQUEST: &str = "1.2.0";
 
+/// Whether a Conductor of `version` uses the modular Conducting guide and
+/// deferred rare tools (ADR 0268, ADR 0271).
+pub fn uses_modular_guide(version: &str) -> bool {
+	matches!(version, VERSION | MODULAR_GUIDE_VERSION)
+}
+
 /// Whether a Conductor of `version` takes part in Conductor Requests (ADR
 /// 0240): it binds `request_reply`, so its Participants may ask with
 /// `conductor_ask` and a request blocks its waits until it is decided. A Card
@@ -237,8 +244,9 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 	}
 }
 
-/// A document that names no external Node or External Agent can be applied
-/// without requesting an additional grant approval. Agent tools and Secrets
+/// A document that names no external Node, External Agent or Duty can be applied
+/// without requesting an additional grant approval. A Duty acts as the person the
+/// Thread works for, so it needs what `duty_create` needs (#1659). Agent tools and Secrets
 /// belong exclusively to Registry definitions (ADR 0193).
 ///
 /// A document that does not pass `decode` grants nothing either: `topology_apply`
@@ -246,13 +254,14 @@ pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
 /// would only park the Conductor in front of a call that cannot succeed (#1439).
 pub fn grants_nothing(document: &str) -> bool {
 	crate::topology::decode(document).map_or(true, |doc| {
-		doc.participants.iter().all(|p| {
-			matches!(
-				p,
-				crate::topology::Participant::Agent { .. }
-					| crate::topology::Participant::Person { .. }
-			)
-		})
+		doc.duties.is_empty()
+			&& doc.participants.iter().all(|p| {
+				matches!(
+					p,
+					crate::topology::Participant::Agent { .. }
+						| crate::topology::Participant::Person { .. }
+				)
+			})
 	})
 }
 
@@ -301,19 +310,20 @@ pub fn person_assignments(document: &str, planned: bool) -> Vec<PersonAssignment
 	people
 }
 
-/// A planned Node or External Agent seat uses the same exact-call approval as
-/// a Topology seat (ADR 0193).
+/// A planned Node or External Agent seat, or a planned Duty, uses the same
+/// exact-call approval as in a Topology (ADR 0193, #1659).
 pub fn plan_names_grants(document: &str) -> bool {
 	planned_tasks(document)
 		.filter_map(|task| task.topology)
 		.any(|topology| {
-			topology.participants.iter().any(|seat| {
-				matches!(
-					seat,
-					crate::topology::Participant::Node { .. }
-						| crate::topology::Participant::ExternalAgent { .. }
-				)
-			})
+			!topology.duties.is_empty()
+				|| topology.participants.iter().any(|seat| {
+					matches!(
+						seat,
+						crate::topology::Participant::Node { .. }
+							| crate::topology::Participant::ExternalAgent { .. }
+					)
+				})
 		})
 }
 
@@ -325,6 +335,7 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	let mut nodes = std::collections::BTreeSet::new();
 	let mut external_agents = std::collections::BTreeSet::new();
 	let mut writers = std::collections::BTreeMap::new();
+	let mut duties = Vec::new();
 	let mut inputs = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
 	if let Some(document) = arguments["document"].as_str() {
 		let plans =
@@ -338,6 +349,8 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 			for thread in &topology.threads {
 				writers.insert(thread.id.clone(), thread.writers.clone());
 			}
+			// A Duty acts as the requester on its own, so they see all of it.
+			duties.extend(topology.duties);
 			for participant in topology.participants {
 				match participant {
 					Participant::Node { id, node, .. } => {
@@ -362,8 +375,8 @@ pub fn approval_summary(arguments: &serde_json::Value) -> String {
 	}
 	inputs.retain(|_, versions| !versions.is_empty());
 	format!(
-		"Approve this receiving team's grants and writing rights once? {}",
-		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
+		"Approve this receiving team's grants, writing rights and Duties once? {}",
+		serde_json::json!({"people":people,"nodes":nodes,"external_agents":external_agents,"writers":writers,"duties":duties,"confirmed_messages":inputs,"call_digest":crate::registry::rules::digest(arguments)})
 	)
 }
 
@@ -742,6 +755,46 @@ mod tests {
 		assert!(!plan_names_grants(
 			r#"{"revision":1,"operations":[{"operation":"stop","id":"audit","reason":"No longer needed"}]}"#
 		));
+	}
+
+	#[test]
+	fn a_written_duty_requires_the_exact_call_to_be_approved() {
+		let topology = |duties: serde_json::Value| {
+			serde_json::json!({
+				"participants":[{"id":"seat","agent":"audit@1.0.0","why":"It audits."}],
+				"threads":[],"entry_points":["seat"],"exit_points":["seat"],
+				"why_entry_exit":"Own the audit","duties":duties
+			})
+		};
+		let change = |topology: serde_json::Value| {
+			serde_json::json!({"revision":0,"operations":[{"operation":"append","task":{
+				"id":"audit","deliverable":"The audit","completion_criteria":"Signed result",
+				"topology":topology
+			}}]})
+			.to_string()
+		};
+		let seat = serde_json::json!([{
+			"kind":"seat","id":"watch","why":"The archive appears later.",
+			"duty":{"title":"Archive watch","mission":"Report the archive.","conductor":true,"goal":"The archive is filed."}
+		}]);
+		let standing = serde_json::json!([{
+			"kind":"standing","id":"ledger","why":"It files results.",
+			"duty":uuid::Uuid::from_u128(7),"send_result":true
+		}]);
+		let none = topology(serde_json::json!([]));
+		assert!(grants_nothing(&none.to_string()));
+		assert!(!plan_names_grants(&change(none)));
+		for duties in [seat, standing] {
+			let document = topology(duties);
+			assert!(!grants_nothing(&document.to_string()));
+			assert!(plan_names_grants(&change(document.clone())));
+			let summary = approval_summary(&serde_json::json!({"document":change(document)}));
+			assert!(
+				summary.contains("The archive appears later.")
+					|| summary.contains(&uuid::Uuid::from_u128(7).to_string()),
+				"{summary}"
+			);
+		}
 	}
 
 	#[test]
