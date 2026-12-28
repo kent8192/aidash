@@ -11042,6 +11042,57 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 	cleanup(f, &url, &schema).await;
 }
 
+/// A person approves an Agent that uses the outbound GET bundle without approving
+/// the bundle first, so the next version of that Agent carries over too (#2705).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_dependency_that_needs_no_approval_does_not_stop_the_carry(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
+	agent.binding_normalization = None;
+	agent.version = "1.1.0".into();
+	agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"kind":"bundle","target":{
+			"registry_deployment":f.config.deployment,
+			"id":"aidash.bundle.outbound_get","version":"1.0.0"
+		},"narrow":{}}));
+	let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/authorization/acme/catalog",
+			json!({
+				"node":node,"entry":{"id":"research","version":"1.1.0"},"enabled":true,
+				"expected_revision":0,"carry_over":true,"scope":"node"
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	agent.version = "1.2.0".into();
+	agent.config["instructions"] = json!("updated instructions");
+	let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{body}");
+	let carry = body["carry_results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|result| result["node"] == node.as_str())
+		.unwrap();
+	assert_eq!(carry["source_version"], "1.1.0", "{carry}");
+	assert_eq!(carry["unapproved_dependencies"], json!([]), "{carry}");
+	assert_eq!(carry["carried"], true, "{carry}");
+	cleanup(f, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restrictions(

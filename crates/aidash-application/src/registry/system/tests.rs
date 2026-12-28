@@ -608,6 +608,17 @@ struct Writer {
 fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let declarations: Vec<_> = pinned_declarations(&validation, NODE).unwrap().collect();
+	// A Run that another Run starts admits a declaration only by its reference (#2703).
+	let unknown: Vec<_> = declarations
+		.iter()
+		.filter(|entry| is_builtin(entry))
+		.map(|entry| EntityRef {
+			id: entry.id.clone(),
+			version: entry.version.clone(),
+		})
+		.filter(|reference| !builtin_reference(reference))
+		.collect();
+	assert!(unknown.is_empty(), "{unknown:?}");
 	for (id, versions) in [
 		(
 			"aidash.agent_discover",
