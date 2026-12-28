@@ -637,6 +637,7 @@ pub async fn status<R: PeerAdmissionRepository>(
 		causes: Default::default(),
 	}))
 }
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the admitted request and its target.
 pub async fn control<R: PeerAdmissionRepository>(
 	outside: &mut crate::OutsideTx,
 	repository: &R,
@@ -716,6 +717,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
 /// the lease as for resuming; whether the call can be declined is the store's to say (#763).
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the admitted request and its target.
 pub async fn decline_call<R: PeerAdmissionRepository>(
 	outside: &mut crate::OutsideTx,
 	repository: &R,

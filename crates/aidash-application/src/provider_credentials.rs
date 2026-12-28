@@ -503,6 +503,7 @@ impl Service {
 	/// version. A rejected code or verifier stores nothing; a failure after the
 	/// exchange reports the issued key's settings page, and a reconnect reports
 	/// the settings page of the key it replaced.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the exchange inputs.
 	pub async fn authorize(
 		&self,
 		outside: &mut crate::OutsideTx,
@@ -764,6 +765,7 @@ impl Service {
 	/// else Provider Authorization stays the only source (ADR 0006). No key
 	/// digest is kept: the same pasted key may be stored in several Tenants,
 	/// so it must not correlate them the way a freshly issued key cannot.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins the supplied key and its target.
 	pub async fn supply(
 		&self,
 		outside: &mut crate::OutsideTx,

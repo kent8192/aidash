@@ -134,6 +134,7 @@ pub trait InboundRepository: Send + Sync {
 	/// transaction, both revisions and quarantine. A live Node/enabled registration
 	/// is not required; never restore enabled/permissions or change authorization.
 	/// Pass the actual signed subject and request unchanged to the proof owner.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins both revisions and the signed request.
 	async fn advance_recovery_keys(
 		&self,
 		outside: &mut crate::OutsideTx,
