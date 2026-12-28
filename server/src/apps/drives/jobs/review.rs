@@ -206,7 +206,7 @@ pub(super) async fn require_owner(
 async fn close(
 	tx: &mut dyn TransactionExecutor,
 	job: &Job,
-	state: &str,
+	state: PublicationState,
 	receipt: Value,
 ) -> Result<()> {
 	db::update(
@@ -215,7 +215,7 @@ async fn close(
 		&job.tenant,
 		job.id,
 		[
-			("state", Expr::value(state).into()),
+			("state", Expr::value(state.as_str()).into()),
 			("result", Expr::value(receipt.to_string()).into()),
 		],
 	)
@@ -234,7 +234,7 @@ async fn supersede(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
 	close(
 		tx,
 		job,
-		"superseded",
+		PublicationState::Superseded,
 		json!({"status":"superseded","job_id":job.id}),
 	)
 	.await?;
@@ -330,7 +330,7 @@ pub(crate) async fn publish(
 			close(
 				access.tx.as_mut(),
 				&job,
-				"finished",
+				PublicationState::Finished,
 				serde_json::to_value(result)?,
 			)
 			.await?;

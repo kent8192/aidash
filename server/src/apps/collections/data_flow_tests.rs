@@ -28,7 +28,8 @@ const TENANT: &str = "acme";
 const TOOL: &str = "acme.reports.router";
 const TOPIC: &str = "topic:reports.follow.*";
 
-/// Registers `id` at `version` with these flows. Every declared effect is there.
+/// Registers `id` at `version` with these flows and approves it in the default
+/// Node. Every declared effect is there.
 pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows: Value) {
 	let mut effects = vec![
 		"records:read".to_owned(),
@@ -68,6 +69,18 @@ pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows:
 	.bind(id)
 	.bind(version)
 	.bind(serde_json::to_value(&tool).unwrap())
+	.execute(env.driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_catalog \
+		 (tenant, node, entry_id, entry_version, enabled, carry_over, scope, revision) \
+		 VALUES ($1, $2, $3, $4, true, false, 'node', 1)",
+	)
+	.bind(TENANT)
+	.bind(NodeName::derived(TENANT).as_str())
+	.bind(id)
+	.bind(version)
 	.execute(env.driver())
 	.await
 	.unwrap();
@@ -631,7 +644,13 @@ async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
 		next.read_everything(1000, 1).await["errors"],
 		unapproved["errors"]
 	);
-	assert_eq!(next.outputs().await, ALL);
+	// It read nothing either, so it may write all but the measurement.
+	assert_eq!(
+		next.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
 }
 
 #[rstest]
@@ -661,7 +680,7 @@ async fn a_duty_from_an_app_reads_no_further_than_its_placement(
 		&world.alice,
 		Method::POST,
 		"/api/app-placements",
-		json!({"app_id": "aidash.collection-view", "scope": "tenant", "name": "Board",
+		json!({"app_id": "aidash.reports", "scope": "tenant", "name": "Board",
 			"allowed_nodes": [world.a, world.b], "settings": {}}),
 	)
 	.await;

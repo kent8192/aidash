@@ -2523,8 +2523,9 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	// Rights are read live: a viewer who loses the Node loses the report.
 	env.replace_policy(&auth, tenant, two_node_policy(tenant, Some(&beta)))
 		.await;
-	let (_, refused) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
-	assert!(refused["errors"].is_array(), "{refused}");
+	let (status, refused) = graphql_token(&env, &both, query, json!({"node":alpha})).await;
+	assert_eq!(status, 403, "{refused}");
+	assert_eq!(refused, json!({"error": "forbidden"}));
 }
 
 #[rstest]
