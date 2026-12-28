@@ -298,8 +298,6 @@ async fn append_event(
 struct QueueCard {
 	card: Uuid,
 	team: Uuid,
-	stream: Stream,
-	sequence: u64,
 }
 
 async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
@@ -500,7 +498,6 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	)
 	.await
 	.unwrap();
-	seq = team.sequence();
 
 	let mut active_plan = ActivePlan::default();
 	active_plan.entries.insert(
@@ -550,8 +547,6 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 	QueueCard {
 		card: card_thread,
 		team: subnode_thread.id,
-		stream,
-		sequence: seq,
 	}
 }
 

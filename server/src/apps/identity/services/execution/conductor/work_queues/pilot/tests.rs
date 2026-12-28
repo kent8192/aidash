@@ -776,7 +776,6 @@ struct Scripted<'a> {
 enum Answer {
 	Same,
 	Changed,
-	Missing,
 	NotPermittedYet,
 }
 
@@ -831,10 +830,6 @@ impl ConsumerReader for Scripted<'_> {
 			Answer::Changed => PilotReadOutcome::Read {
 				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
 				mismatched: Vec::new(),
-				places: None,
-			},
-			Answer::Missing => PilotReadOutcome::MissingExpectedOutput {
-				detail: "The consumer found no file.".into(),
 				places: None,
 			},
 			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
@@ -1319,14 +1314,6 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
 		assert!(!card.admitted(2).await);
 	});
-}
-
-/// What happens to a result while its consumer reads it.
-#[derive(Clone, Copy, PartialEq)]
-enum During {
-	Moves,
-	Busy,
-	AccessLost,
 }
 
 /// A receipt clears the bulk only while it describes what is there. The next

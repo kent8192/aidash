@@ -182,9 +182,4 @@ fn may_receive<'a>(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
-
-	fn schema() -> Value {
-		json!({"type":"object","required":["total"],"properties":{"total":{"type":"integer"}}})
-	}
 }

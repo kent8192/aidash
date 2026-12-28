@@ -254,17 +254,6 @@ fn supersede(winner: Uuid, loser: Uuid) -> ModelDecision {
 	}
 }
 
-fn duplicate(winner: Uuid, loser: Uuid) -> ModelDecision {
-	ModelDecision::Duplicate {
-		canonical_fact_id: winner,
-		duplicate_fact_id: loser,
-		reason_code: ReasonCode::SemanticDuplicate,
-		confidence_millionths: 950_000,
-		mutually_equivalent: true,
-		loser_conditions: vec![],
-	}
-}
-
 fn alice() -> MemoryScope {
 	MemoryScope::Personal(PersonalOwner::Subject("alice".into()))
 }

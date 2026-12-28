@@ -450,8 +450,4 @@ pub(crate) async fn allow_run_only_on_home(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn source() -> NodeAddress {
-		NodeAddress::parse("aidash://calm-heron/able-oak-abcd1234").unwrap()
-	}
 }

@@ -25,7 +25,6 @@ use crate::database::{
 use crate::domain::{NewTask, RecoveryState, RunState, Task, TaskStatus, TerminalState};
 use aidash_application::{
 	ports::settlement::{SettlementRepository as _, TerminalFence},
-	settlement_mappers::map_application_error,
 	tenancy::TenancyScope,
 };
 use aidash_domain::{

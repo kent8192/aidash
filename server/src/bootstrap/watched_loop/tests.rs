@@ -1,10 +1,7 @@
 use super::run;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use rstest::rstest;
-use std::{
-	sync::{Arc, Mutex},
-	time::Duration,
-};
+use std::time::Duration;
 
 const SERVICE: &str = "test.watched";
 

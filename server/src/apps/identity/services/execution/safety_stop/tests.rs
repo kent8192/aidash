@@ -1,4 +1,3 @@
-use super::SafetyStopInput;
 use crate::Error;
 use crate::apps::identity::services::execution::management::ManagementRequest;
 use rstest::rstest;

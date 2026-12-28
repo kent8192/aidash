@@ -1,7 +1,4 @@
-use super::{
-	CHANGED_DURING_CALL, DUTY_AUTHORITY_UNAVAILABLE, ERROR_DETAIL_BYTES, error_detail,
-	settle_while_claimed, settled,
-};
+use super::{CHANGED_DURING_CALL, settle_while_claimed, settled};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
 

@@ -1,6 +1,6 @@
 //! The Node Tool Parallelism ceiling must fit one step in the pool; Step
 //! Admission decides how many steps share it (ADR 0153).
-use super::{tool_parallelism, worker_pool_connections};
+use super::tool_parallelism;
 use crate::Error;
 
 #[rstest::rstest]

@@ -9,9 +9,7 @@
 use super::super::super::{
 	PlacementWait, SpaceAncestor, cluster, events,
 	fold::Files,
-	inspection, new_layer,
-	publication::Draft,
-	stint,
+	inspection, new_layer, stint,
 	tests::counting::{Counting, Op, unlocked_while_held},
 	view,
 };
@@ -23,7 +21,7 @@ use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
 use crate::database::test_root;
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
-use aidash_domain::agent_result::{Notify, PodNotice};
+use aidash_domain::agent_result::PodNotice;
 use aidash_domain::{
 	deliverable::Completion,
 	scratch::{

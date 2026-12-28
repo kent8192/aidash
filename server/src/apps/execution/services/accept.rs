@@ -47,7 +47,6 @@ impl AcceptErrorHandler for ListenerAcceptFailures {
 mod tests {
 	use super::*;
 	use metrics_exporter_prometheus::PrometheusBuilder;
-	use rstest::rstest;
 
 	#[test]
 	fn each_failed_accept_is_counted_and_retried_after_one_second() {

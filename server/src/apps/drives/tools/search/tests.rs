@@ -1,5 +1,4 @@
 use super::*;
-use rstest::rstest;
 
 fn cursor() -> SearchCursor {
 	SearchCursor {

@@ -3,8 +3,6 @@ use super::{Binding, Operation};
 pub(crate) use crate::apps::knowledge::repositories::remote_journal::Record;
 use crate::{Result, store::Store};
 use aidash_application::tenancy::TenancyScope;
-#[cfg(test)]
-pub(crate) use aidash_domain::semantic::remote::journal::retry_delay;
 use uuid::Uuid;
 pub(crate) async fn prepare(
 	store: &Store,

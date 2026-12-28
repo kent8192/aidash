@@ -100,7 +100,6 @@ impl SettingsValidation for TenancySettings {
 mod tests {
 	use super::TenancySettings;
 	use aidash_domain::offering::Offering;
-	use reinhardt::conf::settings::{fragment::SettingsValidation, profile::Profile};
 
 	fn settings(value: serde_json::Value) -> TenancySettings {
 		serde_json::from_value(value).unwrap()

@@ -985,38 +985,4 @@ fn describe_with_live(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn pod(task: Uuid, layer: Uuid, state: &str) -> TaskPod {
-		TaskPod::build()
-			.id(Uuid::new_v4())
-			.tenant("acme".to_owned())
-			.scratch_space_id(Uuid::nil())
-			.layer_id(Some(layer))
-			.task_id(Some(task))
-			.generation(1)
-			.state(state.to_owned())
-			.image("image".to_owned())
-			.cpu_millis(1000)
-			.memory_bytes(2 << 30)
-			.storage_bytes(20 << 30)
-			.start_cpu_millis(Some(250))
-			.floor_cpu_millis(None)
-			.start_memory_bytes(Some(512 << 20))
-			.floor_memory_bytes(None)
-			.reservation_cpu_millis(Some(250))
-			.reservation_memory_bytes(Some(512 << 20))
-			.ready_since(None)
-			.base_update(None)
-			.placement_backoff_ms(0)
-			.next_placement_at(None)
-			.lease_expires_at(None)
-			.last_active_at(Utc::now())
-			.uid(None)
-			.node(None)
-			.ready(false)
-			.stop_at(None)
-			.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
-			.ensured_at(None)
-			.finish()
-	}
 }

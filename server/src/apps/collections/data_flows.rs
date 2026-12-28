@@ -240,9 +240,6 @@ mod tests {
 	fn own() -> NodeName {
 		NodeName::derived("own")
 	}
-	fn other() -> NodeName {
-		NodeName::derived("other")
-	}
 	fn page(node: NodeName, list: &str, range: (usize, usize), total: usize) -> Row {
 		let source = AppSource::TaskPage {
 			list: list.into(),

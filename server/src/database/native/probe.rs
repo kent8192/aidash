@@ -3,7 +3,6 @@ use super::{Pool, Transaction};
 use async_trait::async_trait;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::{QueryResult, QueryValue, Row, TransactionExecutor, error::Result};
-use std::sync::{Arc, Mutex};
 
 pub(crate) fn transaction(
 	pool: Pool,
@@ -16,21 +15,13 @@ pub(crate) fn transaction(
 	)
 }
 
-/// Logs the savepoint statements that reach the wire, in order.
 #[derive(Clone, Default)]
-pub(crate) struct SavepointProbe(Arc<Mutex<Vec<&'static str>>>);
+pub(crate) struct SavepointProbe;
 
 impl SavepointProbe {
 	/// A transaction whose statements reach this probe instead of a connection.
 	pub(crate) fn transaction(&self, pool: Pool) -> Transaction {
 		transaction(pool, self.clone())
-	}
-	pub(crate) fn statements(&self) -> Vec<&'static str> {
-		self.0.lock().unwrap().clone()
-	}
-	fn log(&self, statement: &'static str) -> Result<()> {
-		self.0.lock().unwrap().push(statement);
-		Ok(())
 	}
 	fn refused<T>() -> Result<T> {
 		Err(FrameworkError::Validation(
@@ -60,12 +51,12 @@ impl TransactionExecutor for SavepointProbe {
 		Ok(())
 	}
 	async fn savepoint(&mut self, _: &str) -> Result<()> {
-		self.log("SAVEPOINT")
+		Ok(())
 	}
 	async fn release_savepoint(&mut self, _: &str) -> Result<()> {
-		self.log("RELEASE SAVEPOINT")
+		Ok(())
 	}
 	async fn rollback_to_savepoint(&mut self, _: &str) -> Result<()> {
-		self.log("ROLLBACK TO SAVEPOINT")
+		Ok(())
 	}
 }

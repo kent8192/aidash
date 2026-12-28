@@ -1529,63 +1529,12 @@ pub(super) async fn deliver_carried_text(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::agent_result::render_texts;
 	use aidash_domain::{
 		conductor_request::{
-			ConductorRequestId, ConductorRequestKind, ConductorSeat, JournalLink, OpenRequest,
-			Reply, RequestOrigin,
+			ConductorRequestId, ConductorRequestKind, JournalLink, OpenRequest, RequestOrigin,
 		},
-		run_state::{ReadyState, ResumeState},
-		topology::journal::{AttemptParticipant, RunRecord},
-		topology::work_queue::execution::{
-			ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemSource,
-		},
+		topology::work_queue::execution::ItemSource,
 	};
-
-	const CARD: Uuid = Uuid::from_u128(0xca7d);
-	const SUBNODE: Uuid = Uuid::from_u128(0x51);
-
-	fn scope() -> ItemScope {
-		ItemScope {
-			queue: "pages".into(),
-			item: "page-1".into(),
-			attempt: 1,
-		}
-	}
-
-	fn question(ledger: &mut ConductorRequestLedger, who: &str, seq: u64) -> ConductorRequestId {
-		let (task, run) = (
-			Uuid::from_u128(0x7a + u128::from(seq)),
-			Uuid::from_u128(0x9a + u128::from(seq)),
-		);
-		ledger
-			.apply(LedgerCommand::Open(OpenRequest {
-				admission_key: who.into(),
-				kind: ConductorRequestKind::ConductorQuestion,
-				origin: RequestOrigin::WorkQueueParticipant {
-					subnode: SUBNODE,
-					queue: "pages".into(),
-					item_id: "page-1".into(),
-					attempt: 1,
-					source: ItemSource {
-						task,
-						run,
-						attempt: 1,
-					},
-					participant: who.into(),
-					task,
-					run,
-				},
-				proposal: None,
-				text: format!("{who} asks for the format."),
-				journal: Some(JournalLink {
-					subnode: SUBNODE,
-					sequence: seq,
-				}),
-			}))
-			.unwrap();
-		ConductorRequestId::mint(CARD, who)
-	}
 
 	#[test]
 	fn every_run_of_a_moved_seat_is_owed_what_came_along() {

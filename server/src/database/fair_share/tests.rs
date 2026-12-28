@@ -1,7 +1,5 @@
 use super::*;
 use futures_util::poll;
-use reinhardt::StatusCode;
-use serde_json::Value;
 
 async fn occupy(pool: &Arc<FairShare>, tenant: &str, count: usize) -> Vec<Permit> {
 	let tenant = TenantName::new(tenant).unwrap();

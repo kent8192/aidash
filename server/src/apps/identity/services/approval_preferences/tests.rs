@@ -1,6 +1,6 @@
 use super::*;
 use aidash_domain::approval_rules::{APPROVAL_ADVANCE, MODE_BYPASS, RuleEffect};
-use aidash_domain::identity::tenancy::{MEMBER_TOOL_APPROVAL, MEMBERS, OWNER, initial_policy};
+use aidash_domain::identity::tenancy::{MEMBERS, OWNER, initial_policy};
 use aidash_domain::policy::{
 	Condition, Effect, Operand, Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector,
 };

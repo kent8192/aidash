@@ -11,10 +11,7 @@ use aidash_domain::{
 	nodes::{DeploymentId, NodeName},
 	tenancy::TenantName,
 };
-use futures_util::poll;
 use rstest::rstest;
-use std::cell::Cell;
-use tokio::sync::Semaphore;
 
 /// Peers are asked together from one task, and a submission asks them while its
 /// own transaction is open, so a route lookup must not open one beside another.

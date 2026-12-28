@@ -1,18 +1,6 @@
 //! Unit tests for services::operations.
 use super::*;
 
-fn file(scope: FileScope, path: &str) -> FileEntry {
-	FileEntry {
-		file_id: Uuid::new_v4(),
-		path: path.into(),
-		digest: "digest".into(),
-		size: 1,
-		media_type: "text/plain".into(),
-		scope,
-		provenance: Value::Null,
-	}
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn operations_run_composes_nested_reclamation_group_without_duplicate_root(

@@ -11005,13 +11005,9 @@ mod tests {
 		topology::{
 			self,
 			team::can_enqueue,
-			work_queue::{
-				QueueItemStatus,
-				execution::{ItemParticipantKind, PinnedRevision},
-			},
+			work_queue::{QueueItemStatus, execution::ItemParticipantKind},
 		},
 	};
-	use metrics_exporter_prometheus::PrometheusBuilder;
 
 	#[test]
 	fn an_ask_and_its_files_reach_an_external_agent_seat_under_the_hosts_request_key() {

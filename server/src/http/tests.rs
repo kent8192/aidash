@@ -1,7 +1,4 @@
-use super::{
-	MAX_RATE_BUCKETS, PRUNE_INTERVAL, Protection, ProxyNetwork, Settings, mark_sensitive_headers,
-	private_response,
-};
+use super::{MAX_RATE_BUCKETS, PRUNE_INTERVAL, Protection, Settings, private_response};
 use http::{HeaderValue, header};
 use reinhardt::server::{RequestAdmission, RequestHead};
 use reinhardt::{Request, Response};

@@ -1,5 +1,4 @@
 use super::*;
-use rstest::rstest;
 
 fn key(session: Uuid) -> Key {
 	Key {

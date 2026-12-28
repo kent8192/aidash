@@ -717,21 +717,6 @@ async fn live_process_blocks_release_identifies_holder_and_notifies_conductor_on
 	assert!(notices[0].content.contains("live process prevents release"));
 }
 
-async fn thread_node(rig: &Rig) -> aidash_domain::nodes::NodeName {
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let node: String = crate::database::native::query_scalar(
-		&Query::select()
-			.column("node")
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await
-	.unwrap();
-	aidash_domain::nodes::NodeName::parse(&node).unwrap()
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn release_for_capacity_stops_once_start_reservation_fits_without_stowing_second_holder(

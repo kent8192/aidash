@@ -5,7 +5,6 @@ use super::*;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::database::test_root;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
-use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
@@ -166,25 +165,6 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 		.expect("outbox completed after release")
 		.expect("the outbox task ran to its end")
 		.unwrap();
-}
-
-async fn advance_base(rig: &Rig, expected: &str) {
-	let digest =
-		fixtures::store_blobs(&rig.store, "acme", [b"folded by another Task".to_vec()]).await[0];
-	let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
-	test_root(async |outside| {
-		rig.store
-			.publish(
-				outside,
-				"acme",
-				rig.space,
-				Some(expected.parse().unwrap()),
-				&next,
-			)
-			.await
-	})
-	.await
-	.unwrap();
 }
 
 #[rstest::rstest]

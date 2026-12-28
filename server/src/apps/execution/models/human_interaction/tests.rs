@@ -5,7 +5,7 @@ use crate::apps::execution::models::{
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
 use crate::database::fixture::PoolFixture as _;
-use crate::store::{Store, ThreadInsert};
+use crate::store::Store;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{

@@ -268,13 +268,6 @@ pub(crate) fn live_condition(grant: &str) -> SimpleExpr {
 #[cfg(test)]
 mod live_condition_tests {
 	use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-
-	fn rendered(condition: reinhardt::query::SimpleExpr) -> String {
-		Query::select()
-			.expr(condition)
-			.from_as(Alias::new("authorization_remote_grants"), Alias::new("g"))
-			.to_string(PostgresQueryBuilder)
-	}
 }
 
 pub(crate) mod authority;

@@ -633,16 +633,6 @@ impl From<&Reservations> for Leases {
 	}
 }
 
-/// Extend every reservation's lease. Refuses when any already lapsed.
-#[cfg(test)]
-pub(crate) async fn renew(
-	pool: &Pool,
-	outside: &mut OutsideTx,
-	reservations: &Reservations,
-) -> std::result::Result<(), StagingError> {
-	extend(pool, outside, &reservations.into()).await
-}
-
 async fn extend(
 	pool: &Pool,
 	outside: &mut OutsideTx,

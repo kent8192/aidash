@@ -729,25 +729,6 @@ pub(crate) async fn drain_all(
 	.await
 }
 
-#[cfg(test)]
-pub(crate) async fn drain_all_starting_at_settle(
-	outside: &mut aidash_application::OutsideTx,
-	federation: &crate::federation::Federation,
-	scope: &TenancyScope,
-	card: Uuid,
-) -> Result<Vec<Uuid>> {
-	run_turn_with_start(
-		outside,
-		&federation.store,
-		Some(federation),
-		scope,
-		card,
-		TURN_TIME,
-		QueueKind::Settle.index(),
-	)
-	.await
-}
-
 /// Once only backed-off kinds are left, a turn waits for them within its time.
 /// A sweep's turn ends there instead: the sweep comes back to the Card, and
 /// until then other Cards do not wait behind it.

@@ -1,20 +1,11 @@
-use super::{Command, generate, show};
+use super::{generate, show};
+use crate::Error;
 use crate::apps::operations::serializers::deployment::DeploymentKeySettings;
 use crate::bootstrap::configure_deployment_key;
-use crate::{Error, Result};
-use aidash_domain::nodes::DeploymentKeyId;
-use reinhardt::commands::CapabilityCommand;
 use std::path::Path;
 
 fn file(name: &str) -> DeploymentKeySettings {
 	serde_json::from_value(serde_json::json!({ "file": name })).unwrap()
-}
-
-fn kms() -> DeploymentKeySettings {
-	serde_json::from_value(serde_json::json!({
-		"kms": "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
-	}))
-	.unwrap()
 }
 
 fn key_id(report: &str) -> &str {
@@ -51,12 +42,6 @@ fn generate_keeps_an_existing_key_unless_forced() {
 	assert!(error.to_string().contains("--force"));
 	let second = generate(Some(&settings), dir.path(), true).unwrap();
 	assert_ne!(key_id(&first), key_id(&second));
-}
-
-#[cfg(unix)]
-fn restrict(path: &Path) {
-	use std::os::unix::fs::PermissionsExt;
-	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 #[cfg(not(unix))]

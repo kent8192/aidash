@@ -383,21 +383,4 @@ async fn relay_item_request(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::provenance::Audience;
-
-	fn seat(item: &str, item_task: Uuid) -> ItemSeat {
-		ItemSeat {
-			scope: ItemScope {
-				queue: "pages".into(),
-				item: item.into(),
-				attempt: 1,
-			},
-			source: ItemSource {
-				task: Uuid::from_u128(0x7a),
-				run: Uuid::from_u128(0x9a),
-				attempt: 1,
-			},
-			item_task,
-		}
-	}
 }

@@ -1,7 +1,6 @@
 use super::*;
 use aidash_application::capabilities::extraction::Extracted;
 use aidash_domain::capabilities::extraction::{Bookmark as Outline, Summary};
-use rstest::rstest;
 
 fn extracted(state: &str, text: bool) -> Extracted {
 	Extracted {

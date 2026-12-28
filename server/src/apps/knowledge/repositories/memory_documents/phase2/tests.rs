@@ -776,18 +776,6 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 	assert!(hints.iter().any(|h| h.slug == "zz-recent"));
 }
 
-/// Store the next revision of a document, as an edit outside Phase 2 does.
-async fn revise(tx: &mut Tx, doc: &mut Document, body: String) {
-	let refs = sources(tx, doc).await.unwrap();
-	doc.body = body;
-	doc.revision += 1;
-	Document::objects()
-		.save_with_executor(&mut **tx, doc)
-		.await
-		.unwrap();
-	record(tx, doc, None, &refs).await.unwrap();
-}
-
 /// An erased Run takes what was learned from it along. A message that the Run
 /// wrote is no copy of its journal.
 #[rstest]

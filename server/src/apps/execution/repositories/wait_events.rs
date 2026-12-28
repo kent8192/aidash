@@ -121,7 +121,6 @@ fn task_change(reason: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 	#[test]
 	fn wait_filter_pages_progress_without_skipping_duties() {
 		for count in [32, 33, 65] {

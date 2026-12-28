@@ -300,15 +300,6 @@ impl Rig {
 		.await
 	}
 
-	async fn renew(&self, reservations: &Reservations) -> Result<(), StagingError> {
-		let pool = self.store.pool.clone();
-		let reservations = reservations.clone();
-		blob_io(move |outside| {
-			Box::pin(async move { staging::renew(&pool, outside, &reservations).await })
-		})
-		.await
-	}
-
 	async fn abandon(&self, reservations: &Reservations) {
 		let pool = self.store.pool.clone();
 		let reservations = reservations.clone();

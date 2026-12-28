@@ -1377,7 +1377,6 @@ pub(crate) async fn remote_read(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::topology::work_queue::QueueEvent;
 
 	#[test]
 	fn acknowledge_node_clears_outbox_wait_and_records_deliver_event_once() {

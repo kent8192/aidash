@@ -3,10 +3,6 @@ use bytes::Bytes;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use reinhardt::Request;
 use rstest::rstest;
-use std::{
-	io::Write,
-	sync::{Arc, Mutex},
-};
 
 fn request(method: &str, uri: &str) -> Request {
 	Request::builder()

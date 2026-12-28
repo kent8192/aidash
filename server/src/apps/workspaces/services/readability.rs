@@ -223,15 +223,6 @@ pub(crate) async fn annotate(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{
-		apps::{
-			execution::test_database::{DatabaseFixture, database},
-			identity::services::access::Access,
-			workspaces::repositories::topology::test_fixtures::FixtureEnv,
-		},
-		database::fixture::AccessFixture as _,
-		egress_tests::statements::recorded,
-	};
 	use chrono::{Duration, Utc};
 	use serde_json::json;
 

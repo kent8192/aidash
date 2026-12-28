@@ -355,10 +355,6 @@ mod tests {
 		SettingsValidation::validate(settings, &Profile::parse("local"))
 	}
 
-	fn problem(extra: serde_json::Value) -> String {
-		check(&settings(extra)).unwrap_err().to_string()
-	}
-
 	#[test]
 	fn scratch_ceilings_and_tenant_host_policies_are_validated() {
 		let defaults = settings(json!({}));

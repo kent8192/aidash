@@ -214,20 +214,3 @@ async fn run(compatibility: bool) {
 		exit(exit_code);
 	}
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-	use super::*;
-	use std::ffi::OsStr;
-
-	#[inline(never)]
-	fn touch_stack_frames(remaining: usize, seed: u8) -> u8 {
-		let mut buf = [seed; 64 * 1024];
-		std::hint::black_box(&mut buf);
-		if remaining == 0 {
-			buf[0]
-		} else {
-			touch_stack_frames(remaining - 1, buf[0].wrapping_add(1))
-		}
-	}
-}

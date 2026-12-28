@@ -282,42 +282,6 @@ impl Rig {
 		.unwrap()
 	}
 
-	/// The Pod never started and its placement is given up: the Layer is
-	/// stowed, the Pod stops, and the volume no sandbox reported is deleted
-	/// without a copy.
-	async fn retire(&self, placed: &TaskPlacement) {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		retire_provisioning(&mut tx, self.space, self.task)
-			.await
-			.unwrap();
-		let generation = placed.fence.pod_generation.get();
-		ingest(
-			&mut tx,
-			placed,
-			&pod_report(placed, generation, gone(PodEndReason::Stopped)),
-		)
-		.await;
-		let rows = lifecycle::load(&mut tx, placed.layer_id)
-			.await
-			.unwrap()
-			.unwrap();
-		let deleted = Event::Observed(aidash_domain::scratch::lifecycle::Observation {
-			pod_id: None,
-			task_layer_id: Some(placed.layer_id),
-			pod_generation: None,
-			task_generation: std::num::NonZeroU64::new(rows.layer.task_generation as u64),
-			observed_at: Utc::now(),
-			kind: aidash_domain::scratch::lifecycle::ObservationKind::VolumeGone {
-				claim_uid: None,
-			},
-		});
-		lifecycle::apply(&mut tx, placed.layer_id, &deleted, Utc::now())
-			.await
-			.unwrap()
-			.unwrap();
-		tx.commit().await.unwrap();
-	}
-
 	/// A Stow under storage pressure: the Pod stops, its upper (`files`) is
 	/// saved and the volume goes.
 	async fn stow(&self, files: &[(&str, &[u8])]) {

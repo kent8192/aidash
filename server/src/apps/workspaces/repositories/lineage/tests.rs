@@ -22,14 +22,12 @@ use aidash_domain::{
 		DriveVersionRef,
 	},
 	settlement::{
-		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
-		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
-		TaintDispute, TaintEvaluation,
+		AttemptId, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
+		DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest, TaintDispute,
+		TaintEvaluation,
 	},
 	threads::kanban::{Column, Cursors},
-	topology::task_plan::{
-		ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask, TaskDependency,
-	},
+	topology::task_plan::{ActivePlan, Execution, PlanEntry, PlannedTask, TaskDependency},
 };
 use chrono::Utc;
 use rstest::rstest;

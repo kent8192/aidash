@@ -71,7 +71,6 @@ pub use crate::apps::execution::capabilities::serializers::errors::CapabilityErr
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_application::ports::capabilities::execution_pod::RunnerTimeout;
 	use reinhardt::http::{Handler, Middleware, ViewResult};
 	use reinhardt::{Request, Response};
 	use std::sync::Arc;
