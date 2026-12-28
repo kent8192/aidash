@@ -179,8 +179,3 @@ impl Policy {
 		Ok(Allowances { embedding_calls })
 	}
 }
-
-#[cfg(test)]
-mod removed_compaction_tests {
-	use super::*;
-}

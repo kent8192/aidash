@@ -460,6 +460,9 @@ else:
             text = (WORKFLOWS / name).read_text()
             self.assertIn("setup-ci-swap.sh", text, name)
             self.assertIn('CARGO_BUILD_JOBS: "1"', text, name)
+        group = (WORKFLOWS / "rust-group.yml").read_text()
+        self.assertIn("setup-ci-swap.sh", group)
+        self.assertLess(group.index("Swatinem/rust-cache@"), group.index("setup-ci-swap.sh --verify"))
         self.assertNotIn("retention-days: 1", CI_TEXT)
         self.assertIn("restore-server-release.sh", CI_TEXT)
         self.assertIn("restore-rust-partition.sh", (WORKFLOWS / "rust-partition.yml").read_text())
@@ -483,7 +486,7 @@ else:
                     )
                     compile_markers = [
                         body.find(marker, cache_pos)
-                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api")
+                        for marker in ("cargo ", "measure-server-rustc.py", "npm run build", "npm run generate:api", "wasm-build-release.sh")
                         if body.find(marker, cache_pos) != -1
                     ]
                     self.assertTrue(compile_markers, f"{wf_name}:{job_id} expected compile step after cache")

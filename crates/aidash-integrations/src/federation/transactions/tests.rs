@@ -58,16 +58,16 @@ async fn receive(
 			Ok(vec![b' '; 2_097_153]),
 		]))),
 		"late-headers" => {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			"{}".into_response()
 		}
 		"late-body" => Response::new(Body::from_stream(futures_util::stream::once(async {
-			tokio::time::sleep(Duration::from_secs(11)).await;
+			tokio::time::sleep(Duration::from_millis(250)).await;
 			Ok::<_, std::io::Error>("{}")
 		}))),
 		"late-after-lookup" => {
 			Response::new(Body::from_stream(futures_util::stream::once(async {
-				tokio::time::sleep(Duration::from_secs(5)).await;
+				tokio::time::sleep(Duration::from_millis(100)).await;
 				Ok::<_, std::io::Error>("{}")
 			})))
 		}

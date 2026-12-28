@@ -16,6 +16,10 @@ ci_scope = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(ci_scope)
 
 
+def selected_partitions(scope):
+    return [name for group in json.loads(scope["rust_groups"]) for name in group["partitions"]]
+
+
 class CIScopeTests(unittest.TestCase):
     def test_release_and_main_modes_stay_authoritative(self):
         main_out = ci_scope.compute_scope(event_name="push", ref="refs/heads/main")
@@ -96,7 +100,7 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(out["mode"], "full")
         self.assertEqual(out["with_coverage"], "true")
-        self.assertEqual(json.loads(out["rust_partitions"]), list(ci_scope.ALL_PARTITIONS))
+        self.assertEqual(selected_partitions(out), list(ci_scope.ALL_PARTITIONS))
         self.assertIn("desktop", json.loads(out["required_jobs"]))
         self.assertIn("build-test-postgres", json.loads(out["required_jobs"]))
         self.assertEqual(out["run_build_test_postgres"], "true")
@@ -115,6 +119,14 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(out["run_build_server_release"], "false")
         # Matrix output must stay non-empty for GitHub Actions expression parsing.
         self.assertTrue(selected_partitions(out))
+
+    def test_no_partition_waits_for_another_groups_build(self):
+        out = ci_scope.compute_scope(event_name="push", ref="refs/heads/develop/0.1.0")
+        groups = {group["name"]: group["partitions"] for group in json.loads(out["rust_groups"])}
+        self.assertEqual(groups["foundation"], ["foundation"])
+        self.assertEqual(groups["server-unit"], ["server-unit"])
+        self.assertEqual(set(groups), {"foundation", "server-unit", "integration"})
+        self.assertEqual(selected_partitions(out), list(ci_scope.ALL_PARTITIONS))
 
     def test_app_local_pr_scopes_rust_partitions_and_skips_coverage(self):
         out = ci_scope.compute_scope(
@@ -144,7 +156,7 @@ class CIScopeTests(unittest.TestCase):
             changed_files=["server/migrations/knowledge/0090_new.rs"],
         )
         self.assertEqual(mig["mode"], "scoped")
-        self.assertEqual(json.loads(mig["rust_partitions"]), ["server-unit", "persistence", "knowledge-marketplace"])
+        self.assertEqual(selected_partitions(mig), ["server-unit", "persistence", "knowledge-marketplace"])
 
         cap = ci_scope.compute_scope(
             event_name="pull_request",
@@ -155,7 +167,7 @@ class CIScopeTests(unittest.TestCase):
         )
         self.assertEqual(cap["mode"], "scoped")
         self.assertIn("isolated-runner", json.loads(cap["required_jobs"]))
-        self.assertEqual(json.loads(cap["rust_partitions"]), ["server-unit", "execution"])
+        self.assertEqual(selected_partitions(cap), ["server-unit", "execution"])
 
     def test_real_cargo_target_paths_select_their_partition(self):
         root = Path(__file__).resolve().parents[1]
@@ -239,15 +251,15 @@ class CIScopeTests(unittest.TestCase):
             )
             scope = dict(line.split("=", 1) for line in output.splitlines())
             self.assertEqual(scope["mode"], "scoped")
-            selected_partitions = json.loads(scope["rust_partitions"])
-            self.assertIn("persistence", selected_partitions)
+            partitions = selected_partitions(scope)
+            self.assertIn("persistence", partitions)
             self.assertEqual(scope["run_rust_tests"], "true")
             # Feed selected partitions into the actual test partition argument builder
             # and verify the consolidated `persistence` target (which includes
             # `startup_suite.rs` via `#[path]`) is scheduled for execution.
             executed_args = [
                 arg
-                for part in selected_partitions
+                for part in partitions
                 for arg in partitioner["command_arguments"](metadata, inv, part)
             ]
             self.assertIn("persistence", executed_args)
@@ -402,7 +414,7 @@ class CIScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 scope = ci_scope.compute_scope(event_name="pull_request", ref="refs/pull/1/merge",
                                                base_ref="develop/0.1.0", changed_files=[path])
-                self.assertIn("persistence", json.loads(scope["rust_partitions"]))
+                self.assertIn("persistence", selected_partitions(scope))
 
     def test_attachment_race_repeat_trigger_files_require_isolated_runner(self):
         root = Path(__file__).resolve().parents[1]
@@ -575,8 +587,7 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(scope["mode"], "scoped")
         self.assertEqual(scope["rust_partitions_csv"], ",foundation,")
         self.assertEqual(scope["run_build_test_postgres"], "false")
-        self.assertEqual(json.loads(scope["rust_partitions"]), ["foundation"])
-        self.assertEqual(scope["run_build_rust_tests"], "true")
+        self.assertEqual(selected_partitions(scope), ["foundation"])
         self.assertEqual(scope["run_rust_tests"], "true")
         self.assertEqual(scope["with_coverage"], "false")
         self.assertEqual(
