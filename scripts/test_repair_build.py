@@ -88,6 +88,10 @@ exit 42
                                capture_output=True, text=True).stdout.strip()
         self.assertIn(state[:1], ("", "Z"))
 
+    def test_terminating_monitor_reaps_stalled_metadata_without_building(self):
+        self.terminate_monitor(HOLD_METADATA="1")
+        self.assertFalse((self.root / "target.started").exists())
+
 
 @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
 class RepairCompilerIsolation(unittest.TestCase):

@@ -545,6 +545,44 @@ fn run_update() -> Event {
 
 #[rstest]
 #[tokio::test]
+async fn another_scan_or_thread_evaluates_the_run_again() {
+	let mut scope = Events::new();
+	let mut runs = RunVerdicts::default();
+	let mut elsewhere = run_update();
+	elsewhere.thread_id = Some(Uuid::from_u128(4));
+	assert!(
+		event_visible_in(&mut scope, &run_update(), &mut runs)
+			.await
+			.unwrap()
+	);
+	assert!(
+		event_visible_in(&mut scope, &elsewhere, &mut runs)
+			.await
+			.unwrap()
+	);
+	assert!(
+		event_visible_in(&mut scope, &run_update(), &mut RunVerdicts::default())
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		scope.calls,
+		vec![
+			"resource",
+			"run",
+			"run_visible",
+			"resource",
+			"run",
+			"run_visible",
+			"resource",
+			"run",
+			"run_visible"
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn human_events_recheck_their_request_but_reuse_the_run_verdict() {
 	let mut scope = Events::new();
 	let mut runs = RunVerdicts::default();

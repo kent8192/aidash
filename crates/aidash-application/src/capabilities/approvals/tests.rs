@@ -2158,6 +2158,29 @@ mod home {
 		));
 	}
 	#[tokio::test]
+	async fn an_unanswered_request_past_its_deadline_expires_with_the_record() {
+		let mut scope = outbound_scope();
+		let asked = ask(begin(&mut scope, Uuid::new_v4()).await);
+		let request = Uuid::from_u128(77);
+		settle(&mut scope, asked.record, HomeAnswer::Asked(request))
+			.await
+			.unwrap();
+		scope.records.get_mut(&asked.record).unwrap().expires_at =
+			Some(Utc::now() - Duration::seconds(1));
+		let refused = settle(
+			&mut scope,
+			asked.record,
+			HomeAnswer::Read {
+				request,
+				verdict: HomeVerdict::Pending,
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(refused["error"], "OUTBOUND_HOME_EXPIRED");
+	}
+
+	#[tokio::test]
 	async fn only_the_request_this_record_asked_can_settle_it() {
 		let mut scope = outbound_scope();
 		let asked = ask(begin(&mut scope, Uuid::new_v4()).await);

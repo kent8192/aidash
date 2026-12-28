@@ -74,6 +74,17 @@ class QualityGateTest(unittest.TestCase):
         self.assertEqual(denominator, {"pairs": 100, "baseline_successes": 100,
                                        "candidate_successes": 0})
 
+    def test_numeric_flags_and_nan_weights_are_not_valid_success_evidence(self):
+        for field, value in [("baseline_success", 1), ("candidate_success", None)]:
+            invalid = strata(250)
+            invalid[0]["pairs"][0][field] = value
+            self.assertEqual(stats.quality_bound(invalid)["status"], "inconclusive")
+        invalid = strata(250)
+        invalid[0]["weight"] = math.nan
+        self.assertEqual(stats.quality_bound(invalid)["status"], "inconclusive")
+        invalid[0]["task"] = []
+        self.assertEqual(stats.quality_bound(invalid)["status"], "inconclusive")
+
 
 class CostGateTest(unittest.TestCase):
     def test_bounded_constant_cost_still_has_positive_radius(self):

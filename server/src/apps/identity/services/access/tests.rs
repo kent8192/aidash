@@ -468,6 +468,34 @@ async fn no_negative_read_verdict_is_remembered_while_a_node_is_silent(mut acces
 	assert_eq!(access.cached_remote_read(other), Some(RemoteReads::Visible));
 }
 
+/// The memory path reads a call the same way: only a Node that call's own
+/// checks met is named, not one an earlier call found silent (#751).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_memory_step_names_only_a_node_its_own_call_met(mut access: Access) {
+	use aidash_domain::semantic::Failure;
+	access.mark_peer_unavailable("aidash://other/sibling");
+	let later = access.call_mark();
+	assert!(matches!(
+		access.memory_failure_since(later, Failure::Authority),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
+	));
+	assert!(matches!(
+		access.memory_failure_since(later, Failure::Invalidated),
+		Error::RemoteSemantic(Failure::Invalidated)
+	));
+	access.mark_peer_unavailable("aidash://other/sibling");
+	for reason in [Failure::Authority, Failure::Invalidated] {
+		assert!(matches!(
+			access.memory_failure_since(later, reason),
+			Error::NodeUnreachable {
+				after_effect: false,
+				..
+			}
+		));
+	}
+}
+
 /// A publisher check runs under another identity on the reader's `Access`. Its
 /// silent Nodes and denials are its own: they are discarded when it leaves, and
 /// the reader's survive it (#751).

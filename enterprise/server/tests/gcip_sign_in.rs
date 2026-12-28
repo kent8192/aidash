@@ -2984,6 +2984,60 @@ async fn start(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn startup_refuses_a_binding_to_a_missing_or_personal_tenant_and_keeps_a_deleted_one(
+	#[future(awt)]
+	#[from(gcip_runtime)]
+	gcip: GcipFixture,
+) {
+	let GcipFixture {
+		runtime, _admin, ..
+	} = gcip;
+	let (f, url, schema) = runtime.parts();
+	let bind = |tenant: &str| {
+		let mut gcip = gcip_settings();
+		gcip.tenant_bindings.insert("pool-b".into(), tenant.into());
+		gcip
+	};
+	let refusal = start(&f, &url, &bind("missing")).await.err().unwrap();
+	assert_eq!(
+		refusal.to_string(),
+		"a sign-in restricts identities to Tenant missing, which has no root record"
+	);
+	common::tenant_root(&f, "solo").await;
+	sqlx::query("UPDATE tenants SET personal = true WHERE name = 'solo'")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let refusal = start(&f, &url, &bind("solo")).await.err().unwrap();
+	assert_eq!(
+		refusal.to_string(),
+		"a sign-in restricts identities to Tenant solo, which is a Personal Tenant"
+	);
+	// A deleted bound Tenant keeps its root record: startup proceeds, and
+	// sign-in through its GCIP Tenant gets the deleted Tenant's answer.
+	sqlx::query(
+		"INSERT INTO tenant_deletions (id, tenant, deleted_at, deleted_by_kind, purge_after, purge_failures) VALUES (gen_random_uuid(), 'other', clock_timestamp(), 'deployment_administrator', clock_timestamp() + interval '30 days', 0)",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	start(&f, &url, &gcip_settings()).await.unwrap();
+	let app = common::application(f.clone()).await;
+	let (state, cookie) = transaction(&app, "pool-b").await;
+	let refused = exchange(
+		&app,
+		&state,
+		&cookie,
+		&token("pool-b", "Person", Utc::now().timestamp()),
+		"https://127.0.0.1:8080",
+	)
+	.await;
+	assert_eq!(refused.status(), 410);
+	common::cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_bound_tenants_administrators_decide_a_shared_pool_identitys_invitation(
 	#[future(awt)]
 	#[from(gcip_runtime)]
