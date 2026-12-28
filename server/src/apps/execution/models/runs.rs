@@ -272,6 +272,7 @@ impl Run {
 		causes.current_wait = None;
 		let causes = serde_json::to_value(causes)?;
 		let next_revision = row.revision + 1;
+		let next_control_revision = row.control_revision + 1;
 		let now = Utc::now();
 		lock_order::execute_update_for_mode(
 			&mut *tx,
@@ -282,6 +283,11 @@ impl Run {
 			|update| {
 				update
 					.value(Alias::new("control"), "ACTIVE")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::value(next_control_revision),
+					)
 					.value_expr(Alias::new("causes"), Expr::value(causes))
 					.value_expr(Alias::new("revision"), Expr::value(next_revision))
 					.value_expr(Alias::new("updated_at"), Expr::value(now))

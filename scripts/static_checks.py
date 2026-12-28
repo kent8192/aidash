@@ -6511,6 +6511,75 @@ def check_run_fsm_guards(root):
     return errors
 
 
+RUN_LIFECYCLE_WRITERS = {
+    "server/src/apps/execution/repositories/store.rs",
+    "server/src/apps/execution/repositories/store/run_state.rs",
+    "server/src/apps/execution/repositories/store/declines.rs",
+    "server/src/apps/execution/repositories/run_stops.rs",
+    "server/src/apps/execution/repositories/settle.rs",
+    "server/src/apps/execution/repositories/settlement/terminal.rs",
+    "server/src/apps/execution/activation/repositories/scheduling.rs",
+    "server/src/apps/execution/repositories/subnodes.rs",
+    "server/src/apps/execution/models/runs.rs",
+}
+RUN_LIFECYCLE_COLS = ("phase", "control", "control_source", "control_revision", "lease_owner")
+RUN_LIFECYCLE_VALUE = re.compile(
+    rf'\.value(?:_expr)?\(\s*(?:Alias::new\(\s*)?"({"|".join(RUN_LIFECYCLE_COLS)})"'
+    r"""|\bcurrent_wait\b"""
+)
+RUN_LIFECYCLE_RAW_SQL = re.compile(
+    rf"\bUPDATE\s+(?:public\.)?task_executions\b[^;]*?\bSET\b[^;]*?\b({'|'.join(RUN_LIFECYCLE_COLS)})\s*="
+    r"""|\bUPDATE\s+(?:public\.)?task_executions\b[^;]*?\bSET\b[^;]*?\{current_wait\}""",
+    re.I | re.S,
+)
+TRIGGER_IMPLICIT_ASSIGN = re.compile(
+    r"\bNEW\.(control_source|control_revision|control|phase)\s*:=",
+    re.I,
+)
+HISTORICAL_IMPLICIT_TRIGGERS = {
+    "server/migrations/execution/sql/forward/0076_run_control_trigger.sql",
+}
+
+
+def check_run_lifecycle_writes(root):
+    """Forbid direct task_executions lifecycle mutations and implicit trigger transitions (ADR 0226 §3)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src", "enterprise"):
+        if (
+            rel in RUN_LIFECYCLE_WRITERS
+            or _is_test_path(rel)
+            or rel.endswith(("_tests.rs", "/testing.rs"))
+        ):
+            continue
+        source = _strip_comments(_without_test_module(path.read_text()))
+        for match in re.finditer(r'\.table\(\s*(?:Alias::new\(\s*)?"task_executions"', source):
+            window = source[match.end() : match.end() + 1400].split(".to_string(", 1)[0]
+            for val in RUN_LIFECYCLE_VALUE.finditer(window):
+                line = source.count("\n", 0, match.end() + val.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not mutate task_executions.{val.group(1) or 'causes.current_wait'} "
+                    "outside authorized transition entry points (ADR 0226 §3)"
+                )
+        for match in RUN_LIFECYCLE_RAW_SQL.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not mutate task_executions lifecycle columns in raw SQL "
+                "outside authorized transition entry points (ADR 0226 §3)"
+            )
+    for path in sorted((root / "server/migrations").glob("*/sql/forward/*.sql")):
+        rel = path.relative_to(root).as_posix()
+        if rel in HISTORICAL_IMPLICIT_TRIGGERS:
+            continue
+        text = path.read_text()
+        for match in TRIGGER_IMPLICIT_ASSIGN.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not implicitly mutate NEW.{match.group(1)} inside a database trigger; "
+                "keep triggers as invariant guards only (ADR 0226 §3)"
+            )
+    return errors
+
+
 def check_journal_outer_edges(root):
     """Enforce PR 4 outer-edge invariants (ADR 0227 §6): no ACP string heuristics, no PAUSED-as-terminal, no blanket migration refusal, no Intervention->circuit_breaker coupling."""
     errors = []
@@ -6606,6 +6675,7 @@ def check_wait_resolvers(root):
     """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
     allowed_paused_writers = {
         "server/src/apps/execution/repositories/store.rs",
+        "server/src/apps/execution/repositories/store/run_state.rs",
         "server/src/apps/identity/repositories/tenant_deletions.rs",
         "server/src/apps/identity/models/dashboard_execution_origins.rs",
     }
@@ -8090,6 +8160,7 @@ def check_graphql_serial_resolvers(root):
 
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "run-lifecycle-writes": check_run_lifecycle_writes,
     "tier2-protocols": check_tier2_protocols,
     "side-effect-states": check_side_effect_states,
     "egress-scope-forwarding": check_egress_scope_forwarding,

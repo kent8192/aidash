@@ -1048,6 +1048,11 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			|update| {
 				update
 					.value("control", "PAUSED")
+					.value("control_source", "system")
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(Expr::col("id").eq(Expr::value(other_run)));
 			},
 		)
@@ -1560,6 +1565,11 @@ async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_a
 			|update| {
 				update
 					.value("control", "PAUSED")
+					.value("control_source", "system")
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(Expr::col("id").eq(Expr::value(paused_run)));
 			},
 		)
@@ -1677,6 +1687,11 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 			|update| {
 				update
 					.value("control", "PAUSED")
+					.value("control_source", "system")
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(Expr::col("id").is_in(paused_runs.iter().copied().map(Expr::value)));
 			},
 		)

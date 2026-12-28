@@ -340,9 +340,13 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 			.map_err(error)
 	}
 	async fn settle(&mut self, id: Uuid, reason: &str) -> aidash_application::Result<()> {
+		// orm-query-exception: atomic obligation settlement update in ClaimScope transaction
 		let (sql, values) = Query::update()
 			.table(Alias::new("run_activations"))
-			.value(Alias::new("state"), "settled")
+			.value(
+				Alias::new("state"),
+				aidash_domain::activation::ObligationState::Settled.as_str(),
+			)
 			.value(Alias::new("due_at"), None::<DateTime<Utc>>)
 			.value(Alias::new("disposition"), reason)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
@@ -369,11 +373,27 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 		id: Uuid,
 		due: Option<DateTime<Utc>>,
 	) -> aidash_application::Result<()> {
+		self.defer_with_reason(
+			id,
+			due,
+			aidash_domain::activation::DeferReason::SchedulingWait,
+		)
+		.await
+	}
+	async fn defer_with_reason(
+		&mut self,
+		id: Uuid,
+		due: Option<DateTime<Utc>>,
+		reason: aidash_domain::activation::DeferReason,
+	) -> aidash_application::Result<()> {
 		let (sql, values) = Query::update()
 			.table(Alias::new("run_activations"))
-			.value(Alias::new("state"), "deferred")
+			.value(
+				Alias::new("state"),
+				aidash_domain::activation::ObligationState::Deferred.as_str(),
+			)
 			.value(Alias::new("due_at"), due)
-			.value(Alias::new("disposition"), "owner_deadline_or_unblock")
+			.value(Alias::new("disposition"), reason.disposition().as_str())
 			.value_expr(
 				Alias::new("publication_epoch"),
 				Expr::col("publication_epoch").add(Expr::value(1_i64)),

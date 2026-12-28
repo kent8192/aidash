@@ -269,9 +269,19 @@ async fn a_plain_pause_by_a_person_is_not_declinable(
 		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 		true,
 		|update| {
-			update.value("control", "PAUSED").and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
-			);
+			update
+				.value("control", "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.id)),
+				);
 		},
 	)
 	.await

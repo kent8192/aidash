@@ -2941,6 +2941,14 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 			update
 				.value(Alias::new("control"), "PAUSED")
 				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
+				.value_expr(
 					Alias::new("causes"),
 					Expr::cust("jsonb_set(causes,'{current_wait}',jsonb_build_object('kind','account_suspended','detail','account_suspended'),true)"),
 				)
