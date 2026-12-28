@@ -382,6 +382,32 @@ async fn versions(rig: &Rig) -> Vec<SpaceBaseVersion> {
 	rows
 }
 
+/// The files the version `id` names.
+async fn files_of(rig: &Rig, id: Uuid) -> fold::Files {
+	let version = versions(rig)
+		.await
+		.into_iter()
+		.find(|version| version.id == id)
+		.expect("the version is stored");
+	fold::load_base(
+		&rig.store,
+		"acme",
+		&version.digest,
+		version.manifest_bytes as u64,
+	)
+	.await
+	.unwrap()
+}
+
+/// The members the inherited layout `id` restores, by their path in the volume.
+async fn layout_of(rig: &Rig, id: Uuid) -> BTreeMap<String, serde_json::Value> {
+	let digest = files_of(rig, id).await["layout.json"];
+	let bytes = fold::blob(&rig.store, "acme", digest, 1 << 20)
+		.await
+		.unwrap();
+	serde_json::from_slice(&bytes).unwrap()
+}
+
 async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 	versions(rig).await.iter().any(|row| row.id == id)
 }
@@ -1723,3 +1749,4 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 
 mod consumers;
 mod inheritance;
+mod resume;

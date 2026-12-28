@@ -78,8 +78,8 @@ async fn observe(
 			.ok_or(Error::TransactionPending)?
 		{
 			TreeStatus::Ready(tree) => Ok(Some(Source::Saved {
+				uninstalled: boot_patch::uninstalled(layer, &tree)?,
 				tree: Box::new(tree),
-				uninstalled: uninstalled_patch(layer)?,
 				patch,
 			})),
 			TreeStatus::NotRequested => {

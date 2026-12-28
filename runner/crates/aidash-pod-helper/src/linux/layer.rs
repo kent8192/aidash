@@ -2,7 +2,42 @@ use super::*;
 use crate::checkpoint::{digest, metadata, safe, special};
 use sha2::{Digest, Sha256};
 use std::{ffi::CString, os::unix::fs::symlink};
+/// The files of each recorded version, by its digest.
 const CACHE: &str = "/space-base";
+/// What an inherited lower records of each member, by its path in the root.
+type Layout = std::collections::BTreeMap<String, Value>;
+
+fn is_dir(p: &Path) -> bool {
+	p.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+/// Whether there is anything at `p`. Nothing is below a file.
+fn present(p: &Path) -> Result<bool> {
+	match p.symlink_metadata() {
+		Err(e)
+			if matches!(
+				e.kind(),
+				io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+			) =>
+		{
+			Ok(false)
+		}
+		m => Ok(m.map(|_| true)?),
+	}
+}
+fn clear(p: &Path) -> Result<()> {
+	if is_dir(p) {
+		Ok(fs::remove_dir_all(p)?)
+	} else {
+		remove(p)
+	}
+}
+fn layout(cache: &Path, inherited: &Value) -> Result<Layout> {
+	if inherited.is_null() {
+		return Ok(Layout::new());
+	}
+	let source = cache.join(hash(&inherited["digest"])?).join("work");
+	Ok(serde_json::from_slice(&read(&source.join("layout.json"))?)?)
+}
 
 fn dirs(base: &Path, relative: &str) -> Result<PathBuf> {
 	safe(Path::new(relative))?;
@@ -159,13 +194,17 @@ fn hash(v: &Value) -> Result<&str> {
 	);
 	Ok(s)
 }
-fn patch(state: &Path, work: &Path, spec: &Value) -> Result<()> {
+/// Writes the changes of `spec` over `work`. A file that is not there yet gets
+/// the metadata `inherited` records of it: a Layer that resumes its saved copy
+/// inherits the layout of that copy, and its own files come in the patch.
+fn patch(cache: &Path, state: &Path, work: &Path, spec: &Value, inherited: &Value) -> Result<()> {
 	let id = uuid::Uuid::parse_str(spec["id"].as_str().context("missing patch id")?)?.to_string();
-	let source = Path::new(CACHE).join(hash(&spec["digest"])?).join("work");
+	let source = cache.join(hash(&spec["digest"])?).join("work");
 	let marker = state.join("applied-patch");
 	if marker.try_exists()? && read(&marker)? == id.as_bytes() {
 		return Ok(());
 	}
+	let layout = layout(cache, inherited)?;
 	let paths: Value = serde_json::from_slice(&read(&source.join("paths.json"))?)?;
 	let mut ops = paths
 		.as_object()
@@ -178,14 +217,17 @@ fn patch(state: &Path, work: &Path, spec: &Value) -> Result<()> {
 		let mut p = work.to_owned();
 		for part in name.split('/').take(name.matches('/').count()) {
 			p.push(part);
-			if v.is_null() && !p.try_exists()? {
+			if v.is_null() && !is_dir(&p) {
 				continue 'apply;
 			}
 			mkdir(&p)?;
 		}
 		let dest = work.join(name);
 		if v.is_null() {
-			remove(&dest)?
+			// The patch deletes a file. Another member in its place stays.
+			if dest.symlink_metadata().is_ok_and(|m| m.is_file()) {
+				remove(&dest)?
+			}
 		} else {
 			let mut tmp = tempfile::NamedTempFile::new_in(&p)?;
 			io::copy(
@@ -193,17 +235,27 @@ fn patch(state: &Path, work: &Path, spec: &Value) -> Result<()> {
 				&mut tmp,
 			)?;
 			let mut mode = 0o644;
+			let mut saved = layout
+				.get(&format!("work/{name}"))
+				.filter(|item| item["kind"] == "file");
 			if let Ok(m) = dest.symlink_metadata() {
 				if m.is_file() {
 					std::os::unix::fs::fchown(tmp.as_file(), Some(m.uid()), Some(m.gid()))?;
-					mode = m.mode() & 0o777
+					mode = m.mode() & 0o777;
+					saved = None
 				}
 				if m.is_dir() {
-					fs::remove_dir(&dest)?
+					fs::remove_dir_all(&dest)?
 				}
 			}
 			tmp.as_file()
 				.set_permissions(fs::Permissions::from_mode(mode))?;
+			if let Some(item) = saved {
+				metadata(tmp.path(), item, true)?;
+				if item["digest"] != *v {
+					filetime::set_file_mtime(tmp.path(), filetime::FileTime::now())?
+				}
+			}
 			tmp.as_file().sync_all()?;
 			tmp.persist(dest)?;
 		}
@@ -212,7 +264,7 @@ fn patch(state: &Path, work: &Path, spec: &Value) -> Result<()> {
 	atomic(&marker, 0o600, id.as_bytes())
 }
 fn seed(src: &Path, dst: &Path) -> Result<()> {
-	if !src.try_exists()? {
+	if !is_dir(src) {
 		return Ok(());
 	}
 	directory(src)?;
@@ -229,7 +281,7 @@ fn seed(src: &Path, dst: &Path) -> Result<()> {
 	Ok(())
 }
 fn mask(src: &Path, dst: &Path) -> Result<()> {
-	if !src.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+	if !is_dir(src) {
 		return Ok(());
 	}
 	for entry in fs::read_dir(src)? {
@@ -244,7 +296,17 @@ fn mask(src: &Path, dst: &Path) -> Result<()> {
 	}
 	Ok(())
 }
-fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Result<PathBuf> {
+/// The folder of `state` that shows what `v` recorded over the base. The base
+/// holds the work files of a new Layer already. One that resumes its saved copy
+/// can have another member where the base has a file, or a file below it.
+fn inherited(
+	cache: &Path,
+	state: &Path,
+	base: &str,
+	image: &Path,
+	id: &str,
+	v: &Value,
+) -> Result<PathBuf> {
 	let key = hash(&v["digest"])?;
 	let parent = dirs(state, "inherited")?;
 	let out = parent.join(format!("{key}-{base}-{:x}", Sha256::digest(id)));
@@ -252,9 +314,8 @@ fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Res
 		directory(&out)?;
 		return Ok(out);
 	}
-	let source = Path::new(CACHE).join(key).join("work");
-	let layout: std::collections::BTreeMap<String, Value> =
-		serde_json::from_slice(&read(&source.join("layout.json"))?)?;
+	let source = cache.join(key).join("work");
+	let layout = layout(cache, v)?;
 	let temp = tempfile::tempdir_in(&parent)?;
 	let stage = temp.path();
 	let mut folders = vec![];
@@ -274,18 +335,21 @@ fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Res
 		if path.starts_with("work") && item["kind"] == "opaque" && !seeded {
 			let dest = stage.join(path);
 			fs::create_dir_all(dest.parent().unwrap())?;
-			seed(&Path::new(CACHE).join(base).join(path), &dest)?;
+			seed(&cache.join(base).join(path), &dest)?;
 		}
 	}
 	for (name, item) in &layout {
 		let p = stage.join(name);
 		let work = name.starts_with("work/");
-		let current = Path::new(CACHE).join(base).join(name);
+		let current = cache.join(base).join(name);
 		if let Some((prefix, _)) = name.rsplit_once('/') {
 			dirs(stage, prefix)?;
 		}
 		match item["kind"].as_str() {
 			Some("directory" | "opaque") => {
+				if !is_dir(&p) {
+					remove(&p)?
+				}
 				mkdir(&p)?;
 				folders.push((name, p, item));
 				continue;
@@ -314,13 +378,19 @@ fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Res
 				}
 			}
 			Some("deleted") => {
-				if !work || !current.try_exists()? {
+				if !work || !present(&current)? {
 					special(&p, false)?
 				}
 				continue;
 			}
-			Some("symlink") => symlink(item["symlink"].as_str().context("invalid symlink")?, &p)?,
-			Some("fifo") => special(&p, true)?,
+			Some("symlink") => {
+				clear(&p)?;
+				symlink(item["symlink"].as_str().context("invalid symlink")?, &p)?
+			}
+			Some("fifo") => {
+				clear(&p)?;
+				special(&p, true)?
+			}
 			_ => bail!("invalid inherited kind"),
 		}
 		metadata(&p, item, true)?;
@@ -330,7 +400,7 @@ fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Res
 			let mut src = image.to_owned();
 			for part in name.split('/') {
 				src.push(part);
-				if !src.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+				if !is_dir(&src) {
 					break;
 				}
 			}
@@ -344,6 +414,7 @@ fn inherited(state: &Path, base: &str, image: &Path, id: &str, v: &Value) -> Res
 	Ok(out)
 }
 pub fn overlay(state: &Path, b: &Value) -> Result<()> {
+	let cache = Path::new(CACHE);
 	let base = hash(&b["base_manifest"])?;
 	let id = env::var("AIDASH_IMAGE_ID")?;
 	let mounts = fs::read_to_string("/proc/self/mountinfo")?;
@@ -372,13 +443,13 @@ pub fn overlay(state: &Path, b: &Value) -> Result<()> {
 	let workdir = dirs(state, "overlay-work")?;
 	let mut layers = image.display().to_string();
 	if base != "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" {
-		directory(&Path::new(CACHE).join(base))?;
+		directory(&cache.join(base))?;
 		layers = format!("{CACHE}/{base}:{layers}");
 	}
 	if !b["inherited"].is_null() {
 		layers = format!(
 			"{}:{layers}",
-			inherited(state, base, image, &id, &b["inherited"])?.display()
+			inherited(cache, state, base, image, &id, &b["inherited"])?.display()
 		)
 	}
 	mount(
@@ -392,7 +463,7 @@ pub fn overlay(state: &Path, b: &Value) -> Result<()> {
 	)?;
 	let work = dirs(&root, "work")?;
 	if !b["patch"].is_null() {
-		patch(state, &work, &b["patch"])?
+		patch(cache, state, &work, &b["patch"], &b["inherited"])?
 	}
 	mount(work.to_str().unwrap(), &dirs(state, "scratch")?, None)?;
 	mount(
@@ -533,4 +604,163 @@ fn copy_image(
 		filetime::FileTime::from_last_modification_time(&m),
 	)?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::os::unix::fs::FileTypeExt;
+
+	struct Rig {
+		temp: tempfile::TempDir,
+	}
+	impl Rig {
+		fn new() -> Self {
+			let temp = tempfile::tempdir().unwrap();
+			for part in ["cache", "state", "image", "work"] {
+				fs::create_dir(temp.path().join(part)).unwrap()
+			}
+			Self { temp }
+		}
+		fn at(&self, part: &str) -> PathBuf {
+			self.temp.path().canonicalize().unwrap().join(part)
+		}
+		/// Caches a version with `files` and returns its digest.
+		fn version(&self, files: &[(&str, &str)]) -> String {
+			let digest = sum(&format!("{files:?}"));
+			write(&self.at("cache").join(&digest).join("work"), files);
+			digest
+		}
+	}
+	fn sum(content: &str) -> String {
+		format!("{:x}", Sha256::digest(content))
+	}
+	fn write(root: &Path, files: &[(&str, &str)]) {
+		for (name, content) in files {
+			let p = root.join(name);
+			fs::create_dir_all(p.parent().unwrap()).unwrap();
+			fs::write(p, content).unwrap()
+		}
+	}
+	/// A member as the layout of a copy records it.
+	fn member(kind: &str, mode: u32, more: Value) -> Value {
+		let mut item = json!({
+			"kind": kind, "mode": mode, "mtime": 1_700_000_000.25, "xattrs": {},
+			"uid": unsafe { libc::geteuid() }, "gid": unsafe { libc::getegid() },
+		});
+		item.as_object_mut()
+			.unwrap()
+			.extend(more.as_object().unwrap().clone());
+		item
+	}
+
+	#[test]
+	fn an_inherited_lower_shows_the_members_that_replaced_base_files() {
+		let rig = Rig::new();
+		let base = rig.version(&[
+			("file", "a folder now"),
+			("folder/a", "a link now"),
+			("made/node", "a folder now"),
+			("made/link", "a link now"),
+			("made/kept", "kept"),
+		]);
+		let layout = json!({
+			"work/file": member("opaque", 0o755, json!({})),
+			"work/file/gone": {"kind": "deleted"},
+			"work/file/pipe": member("fifo", 0o600, json!({})),
+			"work/folder": member("symlink", 0o777, json!({"symlink": "made"})),
+			"work/made": member("opaque", 0o755, json!({})),
+			"work/made/link": member("symlink", 0o777, json!({"symlink": "node"})),
+			"work/made/node": member("directory", 0o700, json!({})),
+		});
+		let digest = rig.version(&[("layout.json", &layout.to_string())]);
+
+		let lower = inherited(
+			&rig.at("cache"),
+			&rig.at("state"),
+			&base,
+			&rig.at("image"),
+			"image",
+			&json!({ "digest": digest }),
+		)
+		.unwrap()
+		.join("work");
+
+		let kind = |name: &str| lower.join(name).symlink_metadata().unwrap().file_type();
+		assert!(kind("file").is_dir());
+		assert!(kind("file/gone").is_char_device());
+		assert!(kind("file/pipe").is_fifo());
+		assert_eq!(
+			fs::read_link(lower.join("folder")).unwrap(),
+			Path::new("made")
+		);
+		assert_eq!(
+			fs::read_link(lower.join("made/link")).unwrap(),
+			Path::new("node")
+		);
+		assert!(kind("made/node").is_dir());
+		assert_eq!(fs::read(lower.join("made/kept")).unwrap(), b"kept");
+	}
+
+	#[test]
+	fn a_patch_gives_a_layer_the_files_of_its_copy_back() {
+		let rig = Rig::new();
+		let work = rig.at("work");
+		write(
+			&work,
+			&[
+				("folder/deep/a", "a file now"),
+				("changed", "before"),
+				("file/mine", "in a folder that was a file"),
+			],
+		);
+		fs::set_permissions(work.join("changed"), fs::Permissions::from_mode(0o600)).unwrap();
+		let layout = json!({
+			"work/run.sh": member("file", 0o755, json!({"digest": sum("script")})),
+			"work/merged": member("file", 0o755, json!({"digest": sum("mine alone")})),
+		});
+		let inherited = json!({"digest": rig.version(&[("layout.json", &layout.to_string())])});
+		let written = ["script", "merged", "after", "new", "a file"];
+		let paths = json!({
+			"run.sh": sum("script"),
+			"merged": sum("merged"),
+			"changed": sum("after"),
+			"changed/below": null,
+			"new/file": sum("new"),
+			"folder": sum("a file"),
+			"folder/deep/a": null,
+			"folder/deep/unknown": null,
+			"file": null,
+		})
+		.to_string();
+		let names = written.map(|content| format!("files/{}", sum(content)));
+		let mut files = vec![("paths.json", paths.as_str())];
+		files.extend(names.iter().map(String::as_str).zip(written));
+		let spec = json!({"id": uuid::Uuid::from_u128(1), "digest": rig.version(&files)});
+		let apply = || patch(&rig.at("cache"), &rig.at("state"), &work, &spec, &inherited);
+
+		apply().unwrap();
+
+		let shown = |name: &str| {
+			let p = work.join(name);
+			(
+				fs::read_to_string(&p).unwrap(),
+				p.metadata().unwrap().mode() & 0o777,
+			)
+		};
+		assert_eq!(shown("run.sh"), ("script".into(), 0o755));
+		assert_eq!(shown("merged"), ("merged".into(), 0o755));
+		assert_eq!(shown("changed"), ("after".into(), 0o600));
+		assert_eq!(shown("new/file"), ("new".into(), 0o644));
+		assert_eq!(shown("folder"), ("a file".into(), 0o644));
+		assert_eq!(shown("file/mine").0, "in a folder that was a file");
+		// A file as the copy had it keeps its time; a merged one is new.
+		let saved = |name: &str| work.join(name).metadata().unwrap().mtime() == 1_700_000_000;
+		assert!(saved("run.sh") && !saved("merged"));
+
+		// The Pod starts again on the same volume: what the Task wrote stays.
+		fs::write(work.join("run.sh"), "edited").unwrap();
+		apply().unwrap();
+		assert_eq!(shown("run.sh"), ("edited".into(), 0o755));
+	}
 }
