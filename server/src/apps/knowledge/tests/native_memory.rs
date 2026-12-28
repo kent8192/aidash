@@ -1,7 +1,6 @@
 //! Real PostgreSQL tests for Built-in Memory (`memory_amend`).
 use crate::native_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_domain::memory::Bounds;
 use aidash_server::authorization::identity::Actor;
 use aidash_server::database::test_root;
 use reinhardt::query::{
@@ -11,10 +10,10 @@ use rstest::{fixture, rstest};
 use serde_json::json;
 use uuid::Uuid;
 
-#[path = "native_memory/fixture.rs"]
+#[path = "native_memory/shared.rs"]
 mod fixture;
 use aidash_server::apps::knowledge::services::native_memory as memory;
-use fixture::{bounds, reference, setup_endpoint_flags_with_window};
+use fixture::{reference, setup_endpoint};
 
 struct RuntimeControls {
 	client: reqwest::Client,
@@ -37,7 +36,6 @@ fn runtime_controls(
 
 async fn memory_run(
 	database: &DatabaseFixture,
-	bounds: Bounds,
 	runtime_controls: RuntimeControls,
 ) -> (
 	aidash_server::federation::Federation,
@@ -47,14 +45,8 @@ async fn memory_run(
 	use aidash_domain::{NewTask, qualified_agent};
 	use aidash_server::{authorization::Authorization, config::Config, federation::Federation};
 
-	let (store, registry, thread) = setup_endpoint_flags_with_window(
-		database,
-		bounds,
-		"http://127.0.0.1:1/v1",
-		(false, false, false),
-		65_536,
-	)
-	.await;
+	let (store, registry, thread) =
+		setup_endpoint(database, "http://127.0.0.1:1/v1", "alice").await;
 	let agent_ref = reference("a");
 	let authorization = Authorization {
 		pool: store.pool.clone(),

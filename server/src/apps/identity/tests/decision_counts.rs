@@ -6,6 +6,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
+use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -26,9 +27,7 @@ async fn registry_reads(f: &aidash_server::federation::Federation) -> Vec<(Strin
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_live_runs_continue_to_an_older_paused_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -133,9 +132,7 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -235,9 +232,7 @@ async fn a_walk_over_two_runs_with_one_binding_decides_each_definition_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -292,9 +287,7 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 #[rstest::rstest]
 #[tokio::test]
 async fn state_decisions_stay_bounded_when_threads_and_runs_double(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -571,9 +564,7 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 #[rstest::rstest]
 #[tokio::test]
 async fn state_node_scope_empty_cursors_and_administrator_collections(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

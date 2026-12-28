@@ -147,7 +147,7 @@ fn requests_preserve_ordinary_grant_and_human_approval_precedence(
 	#[case] designated: bool,
 	#[case] state: &str,
 ) {
-	assert_eq!(requested_state(direct, grant, designated), state);
+	assert_eq!(requested_state(direct, grant, designated).as_str(), state);
 }
 
 #[rstest]
@@ -174,7 +174,7 @@ fn projection_keeps_the_existing_status_and_expiry_contract(
 		data: json!({"targets":["https://example.com"],"approver":"deployment_administrator","attempted_at":"saved-timestamp"}),
 		expires_at: None,
 	};
-	let value = projection(&record, expired);
+	let value = projection(&record, expired).unwrap();
 	assert_eq!(value["status"], status);
 	assert_eq!(value["approval_state"], approval_state);
 	assert_eq!(value["approval_revision"], 7);

@@ -66,7 +66,7 @@ pub struct DatabaseFixture {
 	_container: Arc<postgres::CertifiedPostgres>,
 }
 
-#[allow(dead_code)] // Shared by integration binaries without a crash test.
+#[allow(dead_code)] // Integration binaries use different transaction helpers.
 impl DatabaseFixture {
 	pub fn workload_directory(&self) -> PathBuf {
 		let url = reqwest::Url::parse(&self.url).unwrap();
@@ -204,60 +204,6 @@ impl DatabaseFixture {
 		aidash_server::database::native::Pool::from(
 			self.connection.clone().into_postgres().unwrap(),
 		)
-	}
-
-	/// Crash only this fixture's isolated server after committed writes.
-	pub async fn kill_and_restart(
-		&self,
-		store: &aidash_server::store::Store,
-	) -> aidash_server::store::Store {
-		let status = tokio::process::Command::new("docker")
-			.args(["kill", "--signal=KILL", self._container.container.id()])
-			.stdout(std::process::Stdio::null())
-			.status()
-			.await
-			.expect("kill this fixture PostgreSQL");
-		assert!(status.success());
-		self._container
-			.container
-			.start()
-			.await
-			.expect("restart this fixture PostgreSQL");
-		// Docker can assign a new published port when a container starts again.
-		// Reopen process-owned pools as an actual server restart would do.
-		store.pool.close().await;
-		store.control_pool.close().await;
-		let port = self
-			._container
-			.container
-			.get_host_port_ipv4(5432)
-			.await
-			.unwrap();
-		let mut url = reqwest::Url::parse(&self.url).unwrap();
-		url.set_port(Some(port)).unwrap();
-		let url = url.to_string();
-		let pool = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-			loop {
-				if let Ok(connection) = aidash_server::database::runtime::connect(&url, 12).await {
-					break connection.into_postgres().unwrap();
-				}
-				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-			}
-		})
-		.await
-		.expect("crashed PostgreSQL must finish recovery");
-		let mut restarted = aidash_server::store::Store::from_pool(pool, store.deployment.clone())
-			.await
-			.unwrap()
-			.with_cache_salt(store.cache_salt.clone());
-		// Deployment configuration survives a crash; only process state is lost.
-		restarted.keyless = store.keyless.clone();
-		aidash_server::semantic::services::memory_recovery::attach(
-			restarted,
-			self.recovery_directory.path().to_owned(),
-		)
-		.await
-		.unwrap()
 	}
 }
 

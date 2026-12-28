@@ -9,13 +9,13 @@ use crate::{
 		drives::repository::publish_test_file,
 		execution::test_database::{DatabaseFixture, database},
 		identity::services::embedding_settings_command,
-		knowledge::repositories::fixture::{administrator, bounds, reference, setup_endpoint},
+		knowledge::repositories::fixture::{administrator, reference, setup_endpoint},
 	},
 	authorization::{Authorization, access::Access, identity::Actor},
 	semantic::{self, PutEntry, Source, service},
 };
 use aidash_application::embedding::default_embedding;
-use aidash_domain::{memory::Bounds, tenancy::TenantName};
+use aidash_domain::tenancy::TenantName;
 use reinhardt::test::{
 	fixtures::server::{TestServerGuard, test_server_guard},
 	stub::StubRouter,
@@ -60,7 +60,7 @@ fn document(text: &str, expected_revision: i64) -> PutEntry {
 }
 
 impl Fixture {
-	async fn new(database: &DatabaseFixture, bounds: Bounds) -> Self {
+	async fn new(database: &DatabaseFixture) -> Self {
 		let provider = Arc::new(Provider::default());
 		let capture = provider.clone();
 		let router = StubRouter::new()
@@ -85,7 +85,8 @@ impl Fixture {
 			.into_server_router();
 		let server = test_server_guard(router).await;
 		let endpoint = format!("{}/v1", server.url);
-		let (store, _, thread) = setup_endpoint(database, bounds, &endpoint).await;
+		let (store, _, thread) =
+			setup_endpoint(database, &endpoint, "deployment_administrator").await;
 		let actor = administrator(&store).await;
 		let original = crate::database::run_owner(crate::database::run_root(async |outside| {
 			service::get_index(outside, &store, &actor, thread).await
@@ -219,10 +220,9 @@ impl Fixture {
 #[tokio::test]
 async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revision(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let mut results = crate::database::provider_io::map_isolated_roots([0, 1], 2, |_| {
 		let store = f.store.clone();
 		let revision = f.revision;
@@ -312,10 +312,9 @@ enum Change {
 async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 	#[case] change: Change,
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	match change {
 		Change::Revoke => {
@@ -408,10 +407,9 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 async fn activation_uses_the_current_ready_drive_set(
 	#[case] ready: bool,
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	// Exercise the actual Drive readiness query on a new publication. The
 	// personal worker's status is the race input. There is no replacement
@@ -519,10 +517,9 @@ async fn age_dispatch(f: &Fixture) -> Uuid {
 #[tokio::test]
 async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	f.provider.delay.store(true, Ordering::SeqCst);
 	let (result, revision) = tokio::time::timeout(Duration::from_secs(10), async {
 		// The rebuild has a root of its own, so it runs on a task of its own.
@@ -592,10 +589,9 @@ async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 #[tokio::test]
 async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_retry(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	f.provider.delay.store(true, Ordering::SeqCst);
 	tokio::time::timeout(Duration::from_secs(10), async {
 		tokio::select! {
@@ -637,10 +633,9 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 #[tokio::test]
 async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let (old, source) = f
 		.store
@@ -708,10 +703,9 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 #[tokio::test]
 async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
@@ -794,10 +788,9 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 #[tokio::test]
 async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let mut f = Fixture::new(&database, bounds).await;
+	let mut f = Fixture::new(&database).await;
 	let other = database.tenant("other").await;
 	let registry =
 		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
@@ -901,10 +894,9 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 #[tokio::test]
 async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let sibling = f.add_index().await;
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::put(
@@ -997,11 +989,10 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 #[tokio::test]
 async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 ) {
 	use crate::apps::knowledge::repositories::{access::Lease, contention};
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let pending = crate::database::run_owner(crate::database::run_root(async |outside| {
 		service::put(
 			outside,
@@ -1121,11 +1112,10 @@ async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
 #[tokio::test]
 async fn unsent_switch_preserves_embedding_calls(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 	#[case] saved: bool,
 ) {
 	let database = database.await;
-	let f = Fixture::new(&database, bounds).await;
+	let f = Fixture::new(&database).await;
 	let build = f.stage().await;
 	let point = &build.generations[0].points[0];
 	if !saved {

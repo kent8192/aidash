@@ -27,22 +27,17 @@ async fn seed_executor(f: &aidash_server::federation::Federation) {
 	common::tenant_scope(&f.store, "acme").await;
 	let mut definition = model();
 	definition.config["context_window"] = json!(128000);
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				definition,
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| f.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		definition,
+	)
+	.await;
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({
 		"id":"executor","version":"1.0.0","kind":"agent",
 		"name":{"en":"Executor"},"description":{"en":"Run codec fixture"},
 		"config":{"model":{"id":"test-model","version":"1.0.0"},"instructions":"Test persisted state","bindings":[],"remove_default":[]}
-	})).unwrap()).await).await.unwrap();
+	})).unwrap()).await;
 }
 
 #[rstest::fixture]

@@ -93,7 +93,7 @@ async fn seed(registry: &Registry) -> Entry {
 		.await
 		.unwrap();
 	test_root(async |outside| registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await).await.unwrap();
-	test_root(async |outside| registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await).await.unwrap()
+	crate::common::register_entry(registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await
 }
 fn new_task() -> NewTask {
 	NewTask {
@@ -275,7 +275,7 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 	let unconfigured = store.clone().with_cache_salt(None);
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	test_root(async |outside| registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await).await.unwrap();
-	let agent = test_root(async |outside| registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await).await.unwrap();
+	let agent = crate::common::register_entry(&registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","bindings":[],"remove_default":[]}))).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Research")
 		.await
@@ -336,14 +336,8 @@ async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
 		common::bootstrap_unassigned(&federation, &app, "http://localhost:1", false, false).await;
 	let store = &federation.store;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		federation
-			.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent =
+		crate::common::registry_entry(&federation.registry, &tenant, "research", "1.0.0").await;
 	agent.config["projection_version"] = json!("legacy");
 	let metadata = serde_json::to_value(agent).unwrap();
 	let updated = sqlx::query(
@@ -983,17 +977,12 @@ async fn registry_versions_and_authenticated_api(
 		"research-guide",
 		json!({"instructions":"Keep citations"}),
 	);
-	test_root(async |outside| {
-		registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				skill.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		skill.clone(),
+	)
+	.await;
 	assert_eq!(
 		aidash_server::database::test_root(async |outside| registry
 			.get(
@@ -1587,15 +1576,12 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 	// The tool fixture is a loopback endpoint the Deployment permits (#376).
 	f.store.keyless.permit_origin_of(&endpoint).unwrap();
 	seed(&f.registry).await;
-	test_root(async |outside| f.registry
-		.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"tool",
 			"retry-tool",
 			json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":endpoint,"replay":"idempotent"}}),
-		))
-		.await).await
-		.unwrap();
-	let agent = test_root(async |outside| f.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "retry-agent", json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test retries","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"retry-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await).await.unwrap();
+		)).await;
+	let agent = crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "retry-agent", json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test retries","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"retry-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Retries")
 		.await
@@ -1719,7 +1705,7 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	test_root(async |outside| federation.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await).await.unwrap();
+	crate::common::register_entry(&federation.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await;
 	test_root(async |outside| federation
 		.registry
 		.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1729,7 +1715,7 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		); tool.schema = json!({"type":"object","properties":{"url":{"type":"string","pattern":"^http://127\\.0\\.0\\.1:"}},"required":["url"],"additionalProperties":false}); tool })
 		.await).await
 		.unwrap();
-	let agent = test_root(async |outside| federation.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await).await.unwrap();
+	let agent = crate::common::register_entry(&federation.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Web research")
 		.await
@@ -1837,7 +1823,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	test_root(async |outside| federation.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await).await.unwrap();
+	crate::common::register_entry(&federation.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await;
 	test_root(async |outside| federation
 		.registry
 		.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1847,7 +1833,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		); tool.schema = json!({"type":"object","properties":{"url":{"type":"string","pattern":"^http://127\\.0\\.0\\.1:"}},"required":["url"],"additionalProperties":false}); tool })
 		.await).await
 		.unwrap();
-	let agent = test_root(async |outside| federation.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await).await.unwrap();
+	let agent = crate::common::register_entry(&federation.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await;
 	let thread = store.create_thread(&ACME, "alice", "Waits").await.unwrap();
 	// The first message of this test fails the way a fired statement limit does.
 	let owner = common::owner_pool(store.pool.fixture_driver()).await;
@@ -2011,29 +1997,21 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 ) {
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
-	test_root(async |outside| f.registry
-		.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"skill",
 			"bundled-skill",
 			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":format!("前置き{}", "界".repeat(3000))}]}),
-		))
-		.await).await
-		.unwrap();
+		)).await;
 	let mut agent = seed(&f.registry).await;
 	agent.id = "skilled-agent".into();
 	agent.binding_normalization = None;
 	agent.config["bindings"] = json!([{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"bundled-skill","version":"1.0.0"},"narrow":{}}]);
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				agent.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		agent.clone(),
+	)
+	.await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Skill read")
 		.await
@@ -2595,17 +2573,12 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 	agent.id = "unsafe-agent".into();
 	agent.binding_normalization = None;
 	agent.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"unsafe-http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}]);
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				agent.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		agent.clone(),
+	)
+	.await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Reconcile")
 		.await
@@ -2724,29 +2697,17 @@ async fn agent_tools_attach_children_and_clusters_are_no_longer_registered(
 		);
 	}
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	test_root(async |outside| f.registry
-		.register(outside,
-			&acme,
-			entry(
+	crate::common::register_entry(&f.registry, &acme, entry(
 				"tool",
 				"delegate-tool",
 				json!({"registry_deployment":f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":f.config.deployment,"agent":{"id":agent.id,"version":agent.version}}}),
-			),
-		)
-		.await).await
-		.unwrap();
-	let delegating = test_root(async |outside| f
-		.registry
-		.register(outside,
-			&acme,
-			entry(
+			)).await;
+	let delegating = crate::common::register_entry(&f
+		.registry, &acme, entry(
 				"agent",
 				"delegating",
 				json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"delegate-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}),
-			),
-		)
-		.await).await
-		.unwrap();
+			)).await;
 	common::approve_agent(&f, "acme", &agent).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Agent tool")

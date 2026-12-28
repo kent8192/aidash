@@ -8520,19 +8520,27 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	)
 	.await
 	.unwrap();
-	runtime
-		.registry
-		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		runtime
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	context.set_singleton(runtime.clone());
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let alice = auth
-		.issue_credential("acme", "alice", 3600, "operator")
-		.await
-		.unwrap();
+	let alice = aidash_server::database::test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(context.clone())

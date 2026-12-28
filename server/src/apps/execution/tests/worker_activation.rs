@@ -2106,11 +2106,8 @@ fn prepared_activation(
 		// grow. These process scenarios only request a model reply or task_wait.
 		let f = &runtime.federation;
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		agent.id = "activation".into();
 		agent.binding_normalization = None;
 		agent.config["bindings"] = json!([]);
@@ -2121,11 +2118,7 @@ fn prepared_activation(
 				.filter(|name| *name != "task_wait")
 				.collect::<Vec<_>>()
 		);
-		aidash_server::database::test_root(async |outside| {
-			f.registry.register(outside, &tenant, agent.clone()).await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, agent.clone()).await;
 		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),

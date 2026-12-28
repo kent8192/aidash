@@ -45,14 +45,7 @@ impl Fixture {
 			),
 		] {
 			let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Duty template fixture"},"schema":{},"config":config})).unwrap();
-			aidash_server::database::test_root(async |outside| {
-				d.federation
-					.registry
-					.register(outside, &name, entry.clone())
-					.await
-			})
-			.await
-			.unwrap();
+			crate::common::register_entry(&d.federation.registry, &name, entry.clone()).await;
 			agent = Some(entry);
 		}
 		common::approve_agent(&d.federation, &tenant, &agent.unwrap()).await;
