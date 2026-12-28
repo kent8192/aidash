@@ -8762,7 +8762,11 @@ async fn subnode_rows(f: &aidash_server::federation::Federation) -> i64 {
 		.unwrap()
 }
 
-const SUBNODE_TOOLS: [&str; 6] = [
+/// Every Agent has the capability tools, so an allowance has to name them too.
+const SUBNODE_TOOLS: [&str; 9] = [
+	"capability_search",
+	"capability_describe",
+	"capability_load",
 	"thread_read",
 	"thread_observe",
 	"task_wait",
@@ -9244,7 +9248,10 @@ const LATE_PIXEL: &[u8] = include_bytes!("../../execution/tests/support/media/pi
 
 /// The member's tools: the coordination tools need no entry, and the file tools
 /// give each member Run a Working Area.
-const SUBNODE_FILE_TOOLS: [&str; 9] = [
+const SUBNODE_FILE_TOOLS: [&str; 12] = [
+	"capability_search",
+	"capability_describe",
+	"capability_load",
 	"thread_read",
 	"thread_observe",
 	"task_wait",
