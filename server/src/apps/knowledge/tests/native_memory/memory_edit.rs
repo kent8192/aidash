@@ -18,11 +18,10 @@ use serde_json::Value;
 #[tokio::test]
 async fn memory_amend_confirmation_and_source_boundary(
 	#[future] database: DatabaseFixture,
-	bounds: Bounds,
 	runtime_controls: RuntimeControls,
 ) {
 	let database = database.await;
-	let (f, run, identity) = memory_run(&database, bounds, runtime_controls).await;
+	let (f, run, identity) = memory_run(&database, runtime_controls).await;
 	let step =
 		aidash_server::database::test_root(async |outside| Step::begin(outside, &f, &run).await)
 			.await
