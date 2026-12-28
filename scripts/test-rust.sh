@@ -143,6 +143,14 @@ elif [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
   ((${#test_args[@]})) || exit 2
 fi
 if [[ "$archive_mode" == build-archive ]]; then
+  if [[ "$partition" == server-unit ]]; then
+    # Leave out the fixtures that would compile the server a second time (ADR 0280).
+    if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+      export CARGO_ENCODED_RUSTFLAGS+=$'\x1f--cfg\x1faidash_library_tests'
+    else
+      export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg aidash_library_tests"
+    fi
+  fi
   build_flags=()
   "$clean_test_binaries" && build_flags+=(--clean-test-binaries)
   python3 scripts/rust-test-archive.py build "${build_flags[@]}" "$archive" -- "${test_args[@]}"

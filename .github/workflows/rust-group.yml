@@ -70,12 +70,12 @@ jobs:
       # A server compiler needs the whole runner's memory (#1865), so only steps that run one
       # at a time get four jobs. One job also limits rustc to one code generation thread.
       - name: Compile the server library with every core
-        if: inputs.group != 'foundation'
+        if: inputs.group == 'integration'
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
           cov_flag=(); [[ '${{ inputs.coverage }}' == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-library
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-library
       # Stream each selected partition: build -> bundle -> upload -> delete archive
       # and test executables while keeping aidash_server's compiled rlib cached.
       - uses: ./.github/actions/rust-partition-archive

@@ -407,8 +407,8 @@ def compute_scope(
 
 def rust_groups(partitions: list[str]) -> list[dict[str, object]]:
     """Partitions that share one build. `foundation` never compiles the server, and the library
-    tests compile it a second time, so neither has anything to gain from waiting for the
-    integration binaries (ADR 0280)."""
+    tests compile only their own harness of it, so neither has anything to gain from waiting
+    for the integration binaries (ADR 0280)."""
     grouped: dict[str, list[str]] = {}
     for partition in partitions:
         name = partition if partition in ("foundation", "server-unit") else "integration"
