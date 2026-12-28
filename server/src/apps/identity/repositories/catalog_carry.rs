@@ -248,6 +248,9 @@ impl CarryScope for TenantCarry<'_> {
 		Ok(result)
 	}
 	async fn approved(&mut self, node: &NodeAddress, dependency: &EntityRef) -> Result<bool> {
+		if catalog_approvals::needs_no_approval(node.deployment.as_str(), dependency)? {
+			return Ok(true);
+		}
 		let tenant = self.tenant.to_owned();
 		catalog_approvals::approved(self.tx, &tenant, &node.node, dependency).await
 	}
