@@ -3844,9 +3844,9 @@ mod tests {
 						.from(Alias::new("core_blob_uploads"))
 						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(res_id)))
 						.to_string(PostgresQueryBuilder);
-					Ok(crate::database::native::query_scalar(&sql)
+					crate::database::native::query_scalar(&sql)
 						.scalar_one(&mut **tx)
-						.await?)
+						.await
 				})
 				.await
 		})
