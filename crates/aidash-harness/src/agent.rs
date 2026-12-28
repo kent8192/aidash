@@ -7796,6 +7796,7 @@ async fn skill_blocks(
 /// The Exposure Entry for the updates a step applied: the definitions of
 /// newly visible tools and the bodies of newly loaded Skills, as the head
 /// would have carried them.
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn exposure_entry(
 	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,

@@ -2738,6 +2738,7 @@ async fn advance_under_lock(
 
 /// One pass at a given time that reserves the chosen judgment at once.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn advance_under_lock_at(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -5193,6 +5194,7 @@ async fn apply_judgment(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn apply_judgment_once(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

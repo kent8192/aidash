@@ -542,6 +542,7 @@ async fn post_message(
 	access.finish(result).await
 }
 
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn stage_completion(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
