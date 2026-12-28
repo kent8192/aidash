@@ -852,7 +852,7 @@ class ChartsTest(unittest.TestCase):
         for in_process, component in ((False, 'preview'), (True, 'server')):
             with self.subTest(in_process=in_process):
                 preview = {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': in_process}
-                objects = render(self.aidash, dict(self.base, execution=execution, preview=preview))
+                objects = render(self.aidash, dict(self.with_runner_storage, execution=execution, preview=preview))
                 data = select(objects, 'ConfigMap', '-execution-profile')['data']
                 self.assertEqual(json.loads(data['profile.json'])['runner']['app_pods'], {'image': 'apps' + DIGEST})
                 self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
@@ -883,13 +883,13 @@ class ChartsTest(unittest.TestCase):
                     self.assertIn(token_key, container['env'], name)
                     self.assertNotIn('envFrom', container)
         plain = dict(execution, runner={key: value for key, value in execution['runner'].items() if key != 'appPods'})
-        objects = render(self.aidash, dict(self.base, execution=plain))
+        objects = render(self.aidash, dict(self.with_runner_storage, execution=plain))
         self.assertNotIn('app_pods', json.loads(select(objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])['runner'])
         self.assertEqual(named(objects, 'fixture-app-pods'), [])
         for bad in (dict(execution, runner=dict(execution['runner'], appPods={'image': 'apps:latest'})),
                     dict(execution, egress={'enabled': False})):
             with self.assertRaises(subprocess.CalledProcessError):
-                render(self.aidash, dict(self.base, execution=bad))
+                render(self.aidash, dict(self.with_runner_storage, execution=bad))
 
     def test_external_agent_jobs_wires_gateway_and_control_endpoint_without_pvcs(self):
         acp = {'enabled': True, 'image': 'acp' + DIGEST,
@@ -907,6 +907,11 @@ class ChartsTest(unittest.TestCase):
             'proxy_ip': '192.0.2.20',
             'proxy_port': 3128,
             'control_endpoint': 'http://app-backend.tenant-app.svc:8080',
+            'control_namespace': 'tenant-app',
+            'control_selector': {
+                'app.kubernetes.io/instance': 'app',
+                'app.kubernetes.io/component': 'server',
+            },
             'gateway_ip': '10.96.0.90',
             'gateway_port': 8950,
             'gateway_origin': 'http://10.96.0.90:8950',
@@ -1037,7 +1042,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(env['AIDASH_APP_API_URL']['value'],
                              env['AIDASH_SECRET_ATTACHER_HOST']['value'].join(('http://', ':8080/')))
             self.assertIn(8080, [p['port'] for p in service['ports']])
-        guarded = render(self.aidash, dict(self.base, execution=execution, providerCredentials={'settings': postgres},
+        guarded = render(self.aidash, dict(self.with_runner_storage, execution=execution, providerCredentials={'settings': postgres},
                                            backendIngress={'podSelectors': [{'aidash.run/edge': 'env'}]}))
         gateway = select(guarded, 'Deployment', '-egress')['spec']['selector']['matchLabels']
         gateway = {key: value for key, value in gateway.items() if key != 'aidash.run/egress-ip-group'}
