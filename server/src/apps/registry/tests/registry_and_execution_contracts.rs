@@ -519,55 +519,35 @@ async fn large_agent_context_does_not_gate_registration(
 	let mut skill = tool("large-skill");
 	skill.kind = "skill".into();
 	skill.config = json!({"instructions":"x".repeat(60000)});
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				skill.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		skill.clone(),
+	)
+	.await;
 	skill.id = "large-skill-second".into();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				skill,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		skill,
+	)
+	.await;
 	let mut large_tool = tool("large-schema");
 	large_tool.schema = json!({"type":"object","description":"x".repeat(128000)});
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				large_tool,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		large_tool,
+	)
+	.await;
 	for source in ["instructions", "skills", "tools"] {
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"research",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		let mut agent = crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"research",
+			"1.0.0",
+		)
+		.await;
 		agent.id = format!("oversized-{source}");
 		agent.binding_normalization = None;
 		if source == "instructions" {
@@ -584,18 +564,13 @@ async fn large_agent_context_does_not_gate_registration(
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{source}: {body}");
 		assert_eq!(body["id"], agent.id);
-		let stored = aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					&agent.id,
-					&agent.version,
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		let stored = crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			&agent.id,
+			&agent.version,
+		)
+		.await;
 		assert_eq!(stored.config["instructions"], agent.config["instructions"]);
 		if source != "instructions" {
 			assert_eq!(

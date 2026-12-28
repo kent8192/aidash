@@ -1584,13 +1584,8 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 	};
 	let guide = skill("author-guide", "Author guide");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author = aidash_server::database::test_root(async |outside| {
-		p.f.registry
-			.get(outside, &tenant, "research", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut author =
+		crate::common::registry_entry(&p.f.registry, &tenant, "research", "1.0.0").await;
 	author.id = "skill-author".into();
 	author.version = "1.0.0".into();
 	author.binding_normalization = None;

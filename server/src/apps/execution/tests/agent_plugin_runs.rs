@@ -301,13 +301,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		test_root(async |outside| {
-			f.registry
-				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(

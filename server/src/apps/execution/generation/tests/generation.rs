@@ -670,18 +670,13 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 	.await
 	.unwrap();
 	assert_eq!(runs.len(), 1);
-	let entry = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				&runs[0].agent_id,
-				&runs[0].agent_version,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let entry = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		&runs[0].agent_id,
+		&runs[0].agent_version,
+	)
+	.await;
 	assert_eq!(entry.config["instructions"], "Test approved work");
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),

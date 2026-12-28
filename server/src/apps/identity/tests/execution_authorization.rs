@@ -86,11 +86,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		.parse()
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &target).await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
@@ -321,11 +317,7 @@ async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
 		.parse()
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &address).await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
@@ -1292,18 +1284,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		200
 	);
 	let mut entry = serde_json::to_value(
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"research",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap(),
+		crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"research",
+			"1.0.0",
+		)
+		.await,
 	)
 	.unwrap();
 	entry["id"] = json!("child");
@@ -1313,18 +1300,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		.unwrap()
 		.remove("binding_normalization");
 	let mut tool = serde_json::to_value(
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"http",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap(),
+		crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"http",
+			"1.0.0",
+		)
+		.await,
 	)
 	.unwrap();
 	tool["id"] = json!("child-http");
@@ -2551,18 +2533,11 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	if registered {
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		agent.id = "missing-agent".into();
 		agent.binding_normalization = None;
-		aidash_server::database::test_root(async |outside| {
-			f.registry.register(outside, &tenant, agent).await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, agent).await;
 	}
 	let harness = Harness {
 		federation: f.clone(),
@@ -3608,11 +3583,7 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	aidash_server::database::test_root(async |outside| {
-		f.registry.register(outside, &tenant, model).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let agent: Entry = serde_json::from_value(json!({
 		"id":"byok-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"BYOK agent"},"description":{"en":"BYOK fixture"},
@@ -3624,11 +3595,7 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	aidash_server::database::test_root(async |outside| {
-		f.registry.register(outside, &tenant, agent.clone()).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, agent.clone()).await;
 	common::approve_agent(&f, "acme", &agent).await;
 	openrouter.connect("acme").await;
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", t.server.url);
@@ -6398,17 +6365,12 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 		"provider":"integration.http@1","operation":"invoke","default_alias":"review",
 		"tier":"integration","narrow":{},"transport":{"transport":"http",
 		"endpoint":"https://tools.example/review","replay":"read_only"}}});
-	aidash_server::database::test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&tenant,
-				serde_json::from_value(source.clone()).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&tenant,
+		serde_json::from_value(source.clone()).unwrap(),
+	)
+	.await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
@@ -6799,13 +6761,13 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 		assert_eq!(retry["id"], first["id"]);
 		assert_eq!(retry["closure_digest"], first["closure_digest"]);
 
-		let model = aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(outside, &tenant, &role.model.id, &role.model.version)
-				.await
-		})
-		.await
-		.unwrap();
+		let model = crate::common::registry_entry(
+			&f.registry,
+			&tenant,
+			&role.model.id,
+			&role.model.version,
+		)
+		.await;
 		assert_eq!(model.config["model_id"], role.model.config["model_id"]);
 		let path = format!(
 			"/api/authorization/acme/catalog/review?node={node}&entry=agent/{}@{}",
@@ -7482,17 +7444,12 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 			"operation":"invoke","default_alias":"later","tier":"integration","narrow":{},
 			"transport":{"transport":"http","endpoint":"https://tools.example/later",
 				"replay":"read_only"}}});
-	aidash_server::database::test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(later).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(later).unwrap(),
+	)
+	.await;
 
 	// Approving through the stale request is refused before any write.
 	let stale_submission = json!({
@@ -7797,11 +7754,7 @@ impl SubnodeRig {
 		assert_eq!(status, 200, "policy: {body}");
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let base = serde_json::to_value(
-			aidash_server::database::test_root(async |outside| {
-				f.registry.get(outside, &tenant, "research", "1.0.0").await
-			})
-			.await
-			.unwrap(),
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await,
 		)
 		.unwrap();
 		if members.contains(&"restricted-member") {
@@ -11006,11 +10959,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = request(
@@ -11101,11 +11050,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = request(
@@ -11223,11 +11168,7 @@ async fn request_mail_respects_recipients_opt_out_and_never_blocks_or_notifies_c
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = request(
@@ -11344,11 +11285,7 @@ async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	entry.id = "new-model-without-carry-source".into();
 	let mut held = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	{
@@ -11494,11 +11431,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.binding_normalization = None;
 	for (version, source) in [("1.1.0", "1.0.0"), ("1.2.0", "1.1.0"), ("1.1.1", "1.1.0")] {
 		entry.version = version.into();
@@ -11569,11 +11502,7 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 	.await;
 	assert_eq!(status, 200, "{decision}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut tool = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "http", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut tool = crate::common::registry_entry(&f.registry, &tenant, "http", "1.0.0").await;
 	tool.version = "1.0.1".into();
 	tool.config["transport"]["endpoint"] = json!("https://example.com/effect");
 	let (status, registered) = request(&app, &token, "POST", "/api/registry", json!(tool)).await;
@@ -11626,11 +11555,7 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 		assert_eq!(status, 200, "{id}: {body}");
 	}
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	next.config["instructions"] = json!("updated instructions");
@@ -12542,11 +12467,7 @@ async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent
 		json!({"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,"expected_revision":1,"carry_over":true,"scope":"node"})).await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut tool = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "http", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut tool = crate::common::registry_entry(&f.registry, &tenant, "http", "1.0.0").await;
 	for (version, source, changed) in [
 		("1.1.0", "1.0.0", false),
 		("1.0.1", "1.0.0", false),

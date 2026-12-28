@@ -110,9 +110,7 @@ async fn approve(f: &Federation, tenant: &str, entry: &EntityRef) {
 			.await
 			{
 				copy.binding_normalization = None;
-				test_root(async |outside| f.registry.register(outside, &name, copy).await)
-					.await
-					.unwrap();
+				crate::common::register_entry(&f.registry, &name, copy).await;
 				break;
 			}
 		}
@@ -202,28 +200,18 @@ async fn tenant_publication_pending_installation_and_revisions(
 	let a = token(&f, "a", kind).await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("source-a"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("source-b"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("source-a"),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("source-b"),
+	)
+	.await;
 	approve(&f, "a", &reference("source-a")).await;
 	approve(&f, "b", &reference("source-b")).await;
 	let pa = publish(&app, &a, "source-a").await;
@@ -582,29 +570,19 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Visible agent"},"description":{"en":"Public summary"},"config":{"model":reference("hidden-model"),"instructions":"hello","bindings":[],"remove_default":[]}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				agent,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	approve(&f, "a", &reference("hidden-model")).await;
 	approve(&f, "a", &reference("agent")).await;
 	let package = publish(&app, &a, "agent").await;
@@ -732,17 +710,12 @@ async fn browse_pages_hidden_versions_before_returning_a_visible_package(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("paged-source"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("paged-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("paged-source")).await;
 	let published = publish(&app, &a, "paged-source").await;
 	let source_key = published["key"].as_str().unwrap();
@@ -854,17 +827,12 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("original"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("original"),
+	)
+	.await;
 	approve(&f, "a", &reference("original")).await;
 	let original = publish(&app, &a, "original").await;
 	let key = original["key"].as_str().unwrap();
@@ -1164,17 +1132,12 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("racing"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("racing"),
+	)
+	.await;
 	approve(&f, "a", &reference("racing")).await;
 	let package = publish(&app, &a, "racing").await;
 	let key = package["key"].as_str().unwrap();
@@ -1396,17 +1359,12 @@ async fn revoked_authority_cannot_commit_a_waiting_installation(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("revocation"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("revocation"),
+	)
+	.await;
 	approve(&f, "a", &reference("revocation")).await;
 	let package = publish(&app, &a, "revocation").await;
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
@@ -1497,29 +1455,19 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Original instructions","bindings":[],"remove_default":[]}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				agent,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	approve(&f, "a", &reference("agent")).await;
 	approve(&f, "a", &reference("model")).await;
 	let package = publish(&app, &a, "agent").await;
@@ -1779,17 +1727,12 @@ async fn policy_conditions_delegation_and_denies_apply_to_marketplace_boundaries
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "agent").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("policy-source"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("policy-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("policy-source")).await;
 	let package = publish(&app, &a, "policy-source").await;
 	let key = package["key"].as_str().unwrap();
@@ -1902,40 +1845,25 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	let b = token(&f, "b", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("dependency"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("dependency"),
+	)
+	.await;
 	let agent: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"dependency","version":"1.0.0"},"narrow":{}}],"remove_default":[],"instructions":"Use the exact tool"}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				agent,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	for id in ["model", "dependency", "agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -2147,17 +2075,12 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("handoff"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("handoff"),
+	)
+	.await;
 	approve(&f, "a", &reference("handoff")).await;
 	let package = publish(&app, &a, "handoff").await;
 	let key = package["key"].as_str().unwrap();
@@ -2396,17 +2319,12 @@ async fn each_audience_tenant_reads_its_own_copy_of_the_events_and_no_other_tena
 	.await
 	.unwrap();
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("announced"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("announced"),
+	)
+	.await;
 	approve(&f, "a", &reference("announced")).await;
 	let package = publish(&app, &a, "announced").await;
 	let key = package["key"].as_str().unwrap();
@@ -2499,28 +2417,18 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 	let b = token(&f, "b", "user").await;
 	let c = token(&f, "c", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("race-root"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("race-dependency"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("race-root"),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("race-dependency"),
+	)
+	.await;
 	for tenant in ["a", "c"] {
 		approve(&f, tenant, &reference("race-dependency")).await;
 	}
@@ -2777,29 +2685,19 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	let replay = executor.apply_migrations(&migrations).await.unwrap();
 	assert!(replay.applied.is_empty());
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("immutable-source"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("immutable-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("immutable-source")).await;
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("published-later"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("published-later"),
+	)
+	.await;
 	approve(&f, "a", &reference("published-later")).await;
 	approve(&f, "b", &reference("published-later")).await;
 	let input = json!({"source":reference("immutable-source"),"package_id":"immutable","author":"A","dependencies":[reference("published-later")],"idempotency_key":Uuid::new_v4()});
@@ -2866,17 +2764,12 @@ async fn immutable_versions_replays_and_recovery_keep_their_authority_boundaries
 	);
 	let mut second = tool("immutable-source");
 	second.version = "2.0.0".into();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				second,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		second,
+	)
+	.await;
 	let second_ref = EntityRef {
 		id: "immutable-source".into(),
 		version: "2.0.0".into(),
@@ -3029,17 +2922,12 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("events"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("events"),
+	)
+	.await;
 	approve(&f, "a", &reference("events")).await;
 	let package = publish(&app, &a, "events").await;
 	let installed = install(&app, &a, &package, &install_input(&package)).await;
@@ -3238,17 +3126,12 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("browser-source"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("browser-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("browser-source")).await;
 	let package = publish(&app, &a, "browser-source").await;
 	let identity = Uuid::new_v4();
@@ -3678,17 +3561,12 @@ async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 		.sequence;
 	}
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("cursor-source"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("cursor-source"),
+	)
+	.await;
 	approve(&f, "a", &reference("cursor-source")).await;
 	let package = publish(&app, &a, "cursor-source").await;
 	let newest = test_root(async |outside| {
@@ -3774,70 +3652,45 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let agent:Entry=serde_json::from_value(json!({"id":"nested","version":"1.0.0","kind":"agent","name":{"en":"Nested"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Nested agent","bindings":[],"remove_default":[]}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				agent.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent.clone(),
+	)
+	.await;
 	let mut replacement = agent.clone();
 	replacement.id = "replacement".into();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				replacement,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		replacement,
+	)
+	.await;
 	let mut bridge = tool("bridge");
 	bridge.config = json!({"registry_deployment":f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate","tier":"integration","transport":{"transport":"agent","node_id":f.config.deployment,"agent":reference("nested")}});
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				bridge,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		bridge,
+	)
+	.await;
 	let mut root = agent;
 	root.id = "root".into();
 	root.binding_normalization = None;
 	root.config["bindings"] = json!([{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				root,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		root,
+	)
+	.await;
 	for id in ["model", "nested", "replacement", "bridge", "root"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3889,31 +3742,21 @@ async fn installation_rejects_missing_private_knowledge(
 	let a = token(&f, "a", "user").await;
 	trace_errors();
 	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model,
+	)
+	.await;
 	let documents = json!([{"name":"Note","media_type":"text/plain","text":"source"}]);
 	let digest = format!("{:x}", Sha256::digest(documents.to_string().as_bytes()));
 	let agent: Entry = serde_json::from_value(json!({"id":"private-agent","version":"1.0.0","kind":"source","name":{"en":"Private Source"},"description":{"en":"fixture"},"config":{"schema_version":1,"source":{"adapter":"private_references","digest":digest}}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				agent,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		agent,
+	)
+	.await;
 	for id in ["private-model", "private-agent"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -3994,17 +3837,12 @@ async fn source_and_administration_pages_preserve_candidate_progress(
 	trace_errors();
 	for i in 0..5 {
 		let id = format!("page-{i}");
-		test_root(async |outside| {
-			f.registry
-				.register(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-					tool(&id),
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			tool(&id),
+		)
+		.await;
 		approve(&f, "a", &reference(&id)).await;
 	}
 	let mut authority = bundle("a", "user");
@@ -4088,17 +3926,12 @@ async fn approval_sets_activate_only_the_exact_reviewed_tenant_revision(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("approval-set-tool"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("approval-set-tool"),
+	)
+	.await;
 	approve(&f, "a", &reference("approval-set-tool")).await;
 	let package = publish(&app, &a, "approval-set-tool").await;
 	let (status, pending) = install(&app, &a, &package, &install_input(&package)).await;
@@ -4161,17 +3994,12 @@ async fn owner_can_reload_and_restore_a_withdrawn_audience(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				tool("recover-audience"),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		tool("recover-audience"),
+	)
+	.await;
 	approve(&f, "a", &reference("recover-audience")).await;
 	let package = publish(&app, &a, "recover-audience").await;
 	let path = format!(
@@ -4323,9 +4151,7 @@ async fn a_playbook_publication_refusal_carries_the_seat_violation(
 
 	topology["threads"] = json!([{"id":"review","participants":["reviewer","writer"],"writers":["reviewer","writer"],"ask":[],"pass":[],"why":"Review the Skill."}]);
 	let tenant = aidash_domain::tenancy::TenantName::new("a").unwrap();
-	test_root(async |outside| f.registry.register(outside, &tenant, entry).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry).await;
 	approve(&f, "a", &reference("books-to-skills")).await;
 	let (status, refused) = request(
 		&fixture.application,
@@ -4383,17 +4209,12 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	root.config["bindings"] = json!([{"kind":"tool","target":{
 		"registry_deployment":f.config.deployment,"id":"bridge","version":"1.0.0"},"narrow":{}}]);
 	for entry in [model_entry(), nested, bridge, root, playbook] {
-		test_root(async |outside| {
-			f.registry
-				.register(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-					entry,
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+			entry,
+		)
+		.await;
 	}
 	for id in [
 		"writer-model",
@@ -4406,9 +4227,7 @@ async fn a_playbook_install_reads_its_seat_as_the_installed_agent_copy(
 	}
 	let b = token(&f, "b", "user").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("b").unwrap();
-	test_root(async |outside| f.registry.register(outside, &tenant, model_entry()).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model_entry()).await;
 	approve(&f, "b", &reference("writer-model")).await;
 	let nested = publish_named(&app, &a, "nested", "nested-package").await;
 	let bridge = publish_named(&app, &a, "bridge", "bridge-package").await;
@@ -4515,39 +4334,24 @@ async fn a_recalled_playbook_version_is_shown_and_its_install_is_refused(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				model_entry(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				writer_agent(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("a").unwrap(),
-				one_seat_playbook(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		model_entry(),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		writer_agent(),
+	)
+	.await;
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("a").unwrap(),
+		one_seat_playbook(),
+	)
+	.await;
 	for id in ["writer-model", "writer", "books-to-skills"] {
 		approve(&f, "a", &reference(id)).await;
 	}
@@ -4621,19 +4425,9 @@ async fn a_recall_does_not_reach_another_tenants_playbook_with_the_same_referenc
 	trace_errors();
 	for tenant in ["a", "b"] {
 		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-		test_root(async |outside| f.registry.register(outside, &name, model_entry()).await)
-			.await
-			.unwrap();
-		test_root(async |outside| f.registry.register(outside, &name, writer_agent()).await)
-			.await
-			.unwrap();
-		test_root(async |outside| {
-			f.registry
-				.register(outside, &name, one_seat_playbook())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &name, model_entry()).await;
+		crate::common::register_entry(&f.registry, &name, writer_agent()).await;
+		crate::common::register_entry(&f.registry, &name, one_seat_playbook()).await;
 		for id in ["writer-model", "writer", "books-to-skills"] {
 			approve(&f, tenant, &reference(id)).await;
 		}

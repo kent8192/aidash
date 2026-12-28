@@ -4,7 +4,6 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
 use aidash_server::database::fixture::PoolFixture as _;
-use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -81,13 +80,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	common::approve_agent(&f, "acme", &registered[2]).await;
@@ -679,13 +672,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		),
 	] {
 		registered.push(
-			test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	// Registration has refused an External service Binding since #738, so the version is
@@ -704,11 +691,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await
 	.unwrap();
 	let name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &name, "npm-agent", "1.0.0").await;
 	let normalized = |entry: &aidash_server::registry::Entry| {
 		entry
 			.binding_normalization
@@ -745,11 +728,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await;
 
 	// Assert: the version keeps a consistent normalization, and its Run starts.
-	let migrated = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let migrated = crate::common::registry_entry(&f.registry, &name, "npm-agent", "1.0.0").await;
 	assert_eq!(migrated.config["bindings"], json!([]));
 	assert!(!normalized(&migrated));
 	common::subject_claim(&f, "acme", &task, &agent)

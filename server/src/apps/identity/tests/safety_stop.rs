@@ -64,13 +64,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		agent = Some(
-			aidash_server::database::test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	// An admitted Run keeps its origin, so the Tenant can resume it afterwards.
@@ -177,18 +171,13 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 ) {
 	let w = world(fixture).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		w.f.registry
-			.get(
-				outside,
-				scope.tenant_name().unwrap(),
-				"fixture-agent",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(
+		&w.f.registry,
+		scope.tenant_name().unwrap(),
+		"fixture-agent",
+		"1.0.0",
+	)
+	.await;
 	let mut runs = vec![w.run];
 	let mut subnodes = vec![];
 	for depth in 1..=3 {
