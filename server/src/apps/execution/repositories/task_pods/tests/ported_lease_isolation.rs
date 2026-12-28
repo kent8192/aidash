@@ -1032,7 +1032,12 @@ async fn renewal_passes_a_held_slot_and_cannot_cross_generations(
 		first,
 	)
 	.await;
-	let mut owner = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut owner = rig
+		.store
+		.control_pool
+		.begin_elsewhere(&rig.scope)
+		.await
+		.unwrap();
 	let before = lifecycle::load(&mut owner, layer).await.unwrap().unwrap();
 	let Event::Observed(event) = observed(&placed, machine_started("claim"), now) else {
 		unreachable!()
