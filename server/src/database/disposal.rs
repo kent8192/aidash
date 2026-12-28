@@ -593,7 +593,7 @@ async fn backend_alive(
 	let (observed, alive_set) = query_batch_alive(
 		&mut conn,
 		&[identity.key.backend_pid],
-		&[identity.backend_start.clone()],
+		std::slice::from_ref(&identity.backend_start),
 	)
 	.await?;
 	assert_eq!(
@@ -2081,8 +2081,7 @@ mod tests {
 			select_backend_identity(&mut select);
 			let sql = select.to_string(PostgresQueryBuilder);
 			let row = tx.fetch_one(&sql, vec![]).await?;
-			let identity =
-				BackendIdentity::from_row(&row).map_err(reinhardt::core::exception::Error::from)?;
+			let identity = BackendIdentity::from_row(&row)?;
 			if let Some(wait) = hold_before_ready {
 				tokio::time::sleep(wait).await;
 			}
@@ -2456,8 +2455,7 @@ mod tests {
 				select_backend_identity(&mut select);
 				let sql = select.to_string(PostgresQueryBuilder);
 				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)
-					.map_err(reinhardt::core::exception::Error::from)?;
+				let identity = BackendIdentity::from_row(&row)?;
 				let _ = identity_tx.send(identity);
 				child_started.notify_one();
 				std::future::pending::<()>().await;
@@ -2480,7 +2478,7 @@ mod tests {
 		let (standby_instance, standby_alive) = query_batch_alive(
 			&mut standby_conn,
 			&[identity.key.backend_pid],
-			&[identity.backend_start.clone()],
+			std::slice::from_ref(&identity.backend_start),
 		)
 		.await
 		.unwrap();
@@ -2718,8 +2716,7 @@ mod tests {
 				select_backend_identity(&mut select);
 				let sql = select.to_string(PostgresQueryBuilder);
 				let row = tx.fetch_one(&sql, vec![]).await?;
-				let identity = BackendIdentity::from_row(&row)
-					.map_err(reinhardt::core::exception::Error::from)?;
+				let identity = BackendIdentity::from_row(&row)?;
 				assert!(
 					identity.instance.in_recovery,
 					"child must start on the hot standby before promotion"
@@ -2764,7 +2761,7 @@ mod tests {
 		let (promoted_instance, alive_set) = query_batch_alive(
 			&mut standby_admin,
 			&[identity.key.backend_pid],
-			&[identity.backend_start.clone()],
+			std::slice::from_ref(&identity.backend_start),
 		)
 		.await
 		.unwrap();
@@ -2870,8 +2867,7 @@ mod tests {
 					select_backend_identity(&mut select);
 					let sql = select.to_string(PostgresQueryBuilder);
 					let row = tx.fetch_one(&sql, vec![]).await?;
-					let identity = BackendIdentity::from_row(&row)
-						.map_err(reinhardt::core::exception::Error::from)?;
+					let identity = BackendIdentity::from_row(&row)?;
 					let _ = identity_tx.send(identity);
 					child_started.notify_one();
 					std::future::pending::<()>().await;
@@ -3098,8 +3094,7 @@ mod tests {
 			select_backend_identity(&mut select);
 			let sql = select.to_string(PostgresQueryBuilder);
 			let row = tx.fetch_one(&sql, vec![]).await?;
-			let identity =
-				BackendIdentity::from_row(&row).map_err(reinhardt::core::exception::Error::from)?;
+			let identity = BackendIdentity::from_row(&row)?;
 			if let Some(wait) = hold_before_ready {
 				tokio::time::sleep(wait).await;
 			}
