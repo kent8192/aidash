@@ -44,6 +44,10 @@ pub(super) enum VerifyOutcome {
 		command_passed: Option<bool>,
 		verdict: Option<Verdict>,
 	},
+	ObservationGap {
+		command_passed: Option<bool>,
+		detail: String,
+	},
 	SemanticFailure {
 		failure_kind: &'static str,
 		command_passed: Option<bool>,
@@ -136,12 +140,17 @@ pub(super) async fn verify(
 			command_passed,
 			verdict: Some(Verdict::Met),
 		})
+	} else if judgment.verdict == Verdict::ObservationGap {
+		Ok(VerifyOutcome::ObservationGap {
+			command_passed,
+			detail: judgment.feedback().replace('\0', "�"),
+		})
 	} else {
 		let label = match judgment.verdict {
 			Verdict::NotYet => "not_yet",
-			Verdict::ObservationGap => "observation_gap",
 			Verdict::Impossible => "impossible",
 			Verdict::Met => "met",
+			Verdict::ObservationGap => "observation_gap",
 		};
 		Ok(VerifyOutcome::SemanticFailure {
 			failure_kind: "semantic_judge",

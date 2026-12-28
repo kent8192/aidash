@@ -27,6 +27,23 @@ use aidash_domain::topology::{
 
 const MAX_QUESTION_CHARS: usize = 4000;
 
+fn refusal_receipt(delivery_ref: Uuid, cause: CallRefusal, notified_conductor: bool) -> Value {
+	let explained = serde_json::to_value(aidash_domain::agent_result::Explain::explain(&cause))
+		.unwrap_or_default();
+	let code = explained["code"].as_str().unwrap_or("refused");
+	let reason = explained["message"]
+		.as_str()
+		.unwrap_or("Delivery follow-up refused.");
+	json!({
+		"status": "refused",
+		"code": code,
+		"reason": reason,
+		"delivery_ref": delivery_ref,
+		"notified_conductor": notified_conductor,
+		"refusal": cause.refused(),
+	})
+}
+
 fn parse_ask_input(input: &Value) -> Result<(Uuid, String)> {
 	let delivery_ref = input["delivery_ref"]
 		.as_str()
@@ -330,7 +347,7 @@ pub(crate) async fn ask(
 				"team_wait": open,
 			}))
 		}
-		Decision::Replay(Err(cause)) => Err(Error::ToolRefused(cause.refused())),
+		Decision::Replay(Err(cause)) => Ok(refusal_receipt(delivery_ref, cause, false)),
 		Decision::Record(event) => {
 			let journal_key = format!("delivery-follow-up:{}:{key}", run.id);
 			let (recorded, _) = state
@@ -375,7 +392,10 @@ pub(crate) async fn ask(
 						)
 						.await?;
 					}
-					Err(Error::ToolRefused(cause.refused()))
+					// Return a refusal receipt through the committing path so
+					// `teams.rs` persists both `Event::Refused` and the
+					// Conductor notice instead of rolling them back.
+					Ok(refusal_receipt(delivery_ref, cause, notified_conductor))
 				}
 				Event::Admitted(request) => {
 					// Spawn the fresh short-lived follow-up Task immediately when possible;

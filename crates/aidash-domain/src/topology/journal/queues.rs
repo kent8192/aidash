@@ -357,7 +357,9 @@ impl State {
 				cause,
 				..
 			} => {
-				if (self.evidence_cutover.is_some() && *held) != cause.is_some() {
+				if (self.evidence_cutover.is_some() && *held && cause.is_none())
+					|| (!held && cause.is_some())
+				{
 					return Err(Refusal::StaleHolder);
 				}
 				if !held && q.state.running_count() >= q.state.scaler.effective_limit() as usize {
@@ -2205,19 +2207,32 @@ impl State {
 							{
 								return Err(Refusal::StaleHolder);
 							}
-							None => {
-								let p = d.producer.as_ref().ok_or(Refusal::StaleHolder)?;
-								let pin = target.pinned().ok_or(Refusal::StaleHolder)?;
-								if p.agent_binding.is_latest()
-									|| pin.bindings.get(&p.participant).map(|b| &b.agent)
-										!= Some(&p.agent_binding) || p.attempt_id
-									!= crate::settlement::AttemptId::for_queue_item(
-										pin.item_task_id,
-									) || p.run_id.is_nil() || p.task_id.is_nil()
-								{
-									return Err(Refusal::StaleHolder);
+							None => match d.producer.as_ref() {
+								Some(p) => {
+									let pin = target.pinned().ok_or(Refusal::StaleHolder)?;
+									if p.agent_binding.is_latest()
+										|| pin.bindings.get(&p.participant).map(|b| &b.agent)
+											!= Some(&p.agent_binding) || p.attempt_id
+										!= crate::settlement::AttemptId::for_queue_item(
+											pin.item_task_id,
+										) || p.run_id.is_nil() || p.task_id.is_nil()
+									{
+										return Err(Refusal::StaleHolder);
+									}
 								}
-							}
+								None => {
+									// Allow constrained recovery of historical pre-cutover
+									// deliveries (`Delivery::legacy`) for already-completed
+									// items without fabricating producer provenance or
+									// follow-up eligibility (ADR 0274).
+									if target.phase != execution::ItemPhase::Completed
+										|| !d.decisions.is_empty() || d.verified_at_acceptance
+										|| d.consumer_receipt.is_some()
+									{
+										return Err(Refusal::StaleHolder);
+									}
+								}
+							},
 							_ => {}
 						}
 					}
