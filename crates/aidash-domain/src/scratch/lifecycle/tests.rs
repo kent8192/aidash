@@ -1146,7 +1146,7 @@ fn a_saving_pod_dying_after_its_own_final_is_saved_releases_the_volume() {
 	script.see(
 		ObservationKind::PodGone {
 			uid: "u1".into(),
-			reason: PodEndReason::Deleted,
+			reason: PodEndReason::Lost,
 		},
 		3,
 	);

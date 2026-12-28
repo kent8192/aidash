@@ -486,7 +486,7 @@ fn a_hand_over_before_the_reply_never_advertises_an_unsent_request() {
 		sent_generation: FIRST,
 		answer_by,
 	};
-	assert_eq!(stint_snapshots(&handed), [stale.clone()]);
+	assert_eq!(stint_snapshots(&handed), std::slice::from_ref(&stale));
 	assert_eq!(stale_reply(&handed, checkpoint, NOW), Some(Ignored::Stale));
 
 	// Saving captures Final on the live Pod before releasing, and a hand-over
