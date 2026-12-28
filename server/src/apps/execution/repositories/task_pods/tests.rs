@@ -11,6 +11,7 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use sha2::Digest as _;
+use std::collections::BTreeMap;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -1308,11 +1309,15 @@ async fn stow(
 			bytes: copy.size,
 		},
 	);
-	let mut step = lifecycle::apply(tx, layer, &uploaded, now)
+	let mut saved = lifecycle::apply(tx, layer, &uploaded, now)
 		.await
 		.unwrap()
-		.unwrap()
-		.step;
+		.unwrap();
+	let capture = lifecycle::Capture::of(&saved.rows.layer, gone.step.slot.layer.task_generation);
+	lifecycle::record_capture(&mut **tx, &mut saved.rows, checkpoint, &capture, copy.size)
+		.await
+		.unwrap();
+	let mut step = saved.step;
 	if step.slot.layer.state != LayerState::Stowed {
 		let claim_uid = step.slot.layer.claim_uid.clone();
 		let deleted = observe(
@@ -1370,6 +1375,55 @@ pub(super) async fn settle_trees(store: &Store) {
 		}
 	}
 	panic!("the Materializer kept finding work");
+}
+
+/// Place the Stowed Layer of `task`: the first attempt asks for the tree of
+/// its saved copy, and the next one starts from that tree.
+async fn resume(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> TaskPlacement {
+	let waiting = place_inheriting(store, scope, space, task, settings)
+		.await
+		.unwrap();
+	assert!(
+		matches!(waiting, Err(PlacementWait::Checkpoint(Some(_)))),
+		"{waiting:?}"
+	);
+	settle_trees(store).await;
+	place_inheriting(store, scope, space, task, settings)
+		.await
+		.unwrap()
+		.expect("the tree of the saved copy is ready")
+}
+
+/// What the Pod of `placed` writes over its volume before the first command: the
+/// content of each file, or `None` where it deletes one.
+pub(super) async fn patched(
+	store: &Store,
+	placed: &TaskPlacement,
+) -> BTreeMap<String, Option<Vec<u8>>> {
+	let Some(patch) = &placed.patch else {
+		return BTreeMap::new();
+	};
+	let manifest = fold::load_base(store, "acme", &patch.digest, patch.manifest_bytes)
+		.await
+		.unwrap();
+	let read = async |digest| fold::blob(store, "acme", digest, 1 << 20).await.unwrap();
+	let paths: BTreeMap<String, Option<String>> =
+		serde_json::from_slice(&read(manifest["paths.json"]).await).unwrap();
+	let mut written = BTreeMap::new();
+	for (path, digest) in paths {
+		let content = match digest {
+			Some(digest) => Some(read(digest.parse().unwrap()).await),
+			None => None,
+		};
+		written.insert(path, content);
+	}
+	written
 }
 
 /// Place `task` as production placement does (ADR 0255 §4): each attempt
@@ -1616,13 +1670,15 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 	};
 
 	test_root(async |outside| ensure_base(outside, &store, "acme", space).await).await;
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let first = place(&store, &mut tx, "acme", space, task.id, &settings)
-		.await
-		.unwrap()
-		.unwrap();
+	let attempt = async || {
+		place_inheriting(&store, &scope, space, task.id, &settings)
+			.await
+			.unwrap()
+	};
+	let first = attempt().await.unwrap();
 	// wait_release stowed the Layer: its Pod and volume are gone, the copy
 	// stays, and the Pod row stays for the next incarnation.
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	ingest(
 		&mut tx,
 		&first,
@@ -1630,6 +1686,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 	)
 	.await;
 	stow(&store, &mut tx, first.layer_id, &[]).await;
+	tx.commit().await.unwrap();
 
 	let now = Utc::now();
 	let spare = TaskPod::build()
@@ -1663,18 +1720,22 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.lease_expires_at(Some(now + LEASE_DURATION))
 		.last_active_at(now)
 		.finish();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	TaskPod::objects()
 		.insert_with_executor(&mut *tx, &spare)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
 
-	// Resuming a released Layer must not claim the pooled Pod; it drains it instead.
-	assert!(
-		place(&store, &mut tx, "acme", space, task.id, &settings)
-			.await
-			.unwrap()
-			.is_none()
-	);
+	// Resuming a released Layer must not claim the pooled Pod; once the tree of
+	// its copy is ready it drains the Pod instead.
+	assert!(matches!(
+		attempt().await,
+		Err(PlacementWait::Checkpoint(Some(_)))
+	));
+	settle_trees(&store).await;
+	assert!(matches!(attempt().await, Err(PlacementWait::Budget)));
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let drained = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(spare.id))
 		.all_with_executor(&mut *tx)
@@ -1688,14 +1749,11 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.delete_with_executor(&mut *tx, spare.id)
 		.await
 		.unwrap();
-	let resumed = place(&store, &mut tx, "acme", space, task.id, &settings)
-		.await
-		.unwrap()
-		.unwrap();
+	tx.commit().await.unwrap();
+	let resumed = attempt().await.unwrap();
 	assert_eq!(resumed.layer_id, first.layer_id);
 	assert!(resumed.fence.pod_generation > first.fence.pod_generation);
 	assert_eq!(resumed.reservation, Some(reservation));
-	tx.rollback().await.unwrap();
 }
 
 #[rstest::rstest]

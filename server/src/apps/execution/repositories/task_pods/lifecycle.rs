@@ -774,6 +774,14 @@ async fn store(
 		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
 	}
 	write_layer(&mut rows.layer, slot)?;
+	// Its Pod wrote the whole patch before it got ready.
+	if slot
+		.pod
+		.as_ref()
+		.is_some_and(|pod| pod.state == PodState::Running)
+	{
+		boot_patch::mark(&mut rows.layer, true)?;
+	}
 	TaskLayer::objects()
 		.save_with_executor(&mut *tx, &rows.layer)
 		.await

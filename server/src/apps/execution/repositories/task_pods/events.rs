@@ -8,7 +8,7 @@ use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::scratch::lifecycle::WAIT_WARNING;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SelectStatement, TableRef,
+	QueryStatementBuilder as _, SelectStatement, SimpleExpr, TableRef,
 };
 
 /// Slots taken per pass of each feed.
@@ -131,41 +131,86 @@ impl Feed {
 				"ended_at",
 				"layer_id",
 			),
-			Self::Folds => {
-				let saved = Query::select()
-					.column("layer_id")
-					.from("execution_layer_checkpoints")
-					.and_where(Expr::col("state").eq("saved"))
-					.to_owned();
-				(
-					Query::select()
-						.from_as("execution_task_layers", "c")
-						.and_where(Expr::col(("c", "fold_pending")).eq(true))
-						.and_where(
-							Condition::any()
-								.add(Expr::col(("c", "id")).in_subquery(saved))
-								.add(Expr::col(("c", "has_volume")).eq(false))
-								.add(Expr::col(("c", "discarded")).eq(true)),
-						)
-						.and_where(
-							Condition::any()
-								.add(Expr::col(("c", "discarded")).eq(true))
-								.add(Expr::not_exists(unbuilt_tree())),
-						)
-						.and_where(Expr::not_exists(unfolded_child()))
-						.to_owned(),
-					"last_active_at",
-					"id",
-				)
-			}
+			Self::Folds => (
+				Query::select()
+					.from_as("execution_task_layers", "c")
+					.and_where(Expr::col(("c", "fold_pending")).eq(true))
+					.and_where(
+						Condition::any()
+							.add(Expr::exists(copy_since_completion()))
+							.add(Expr::col(("c", "has_volume")).eq(false))
+							.add(Expr::col(("c", "discarded")).eq(true)),
+					)
+					.and_where(
+						Condition::any()
+							.add(Expr::col(("c", "discarded")).eq(true))
+							.add(Expr::not_exists(unbuilt_tree())),
+					)
+					.and_where(Expr::not_exists(unfolded_child()))
+					.to_owned(),
+				"last_active_at",
+				"id",
+			),
 		}
 	}
 }
 
-/// The checkpoint whose tree the Fold of Layer `c` reads (`inherit::choose`),
-/// while that tree is being built or waits for storage. The Materializer
-/// wakes the Fold workers once the tree is settled, so picking the Layer up
-/// before would only take a slot of the batch.
+/// The saved copy the Fold of Layer `c` reads (`Slot::copy_since`): the one its
+/// completion asked for or a later one. A Layer that was being saved already
+/// was asked for none, so its final copy counts; one no sandbox mounted holds
+/// what it started from. Until that copy is there, picking the Layer up would
+/// only take a slot of the batch.
+fn copy_since_completion() -> SelectStatement {
+	// `fold::complete` names the copy after the Completion Message.
+	let asked = Query::select()
+		.column(("asked", "position"))
+		.from_as("tasks", "t")
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("messages"), Alias::new("m")),
+			Expr::col(("m", "idempotency_key")).equals(("t", "completion_key")),
+		)
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(
+				Alias::new("execution_layer_checkpoints"),
+				Alias::new("asked"),
+			),
+			Condition::all()
+				.add(Expr::col(("asked", "id")).equals(("m", "id")))
+				.add(Expr::col(("asked", "layer_id")).equals(("c", "id"))),
+		)
+		.and_where(Expr::col(("t", "id")).equals(("c", "task_id")))
+		.to_owned();
+	let last = Query::select()
+		.expr(Func::max(Expr::col(("f", "position")).into()))
+		.from_as("execution_layer_checkpoints", "f")
+		.and_where(Expr::col(("f", "layer_id")).equals(("c", "id")))
+		.and_where(Expr::col(("f", "final_generation")).equals(("c", "task_generation")))
+		.to_owned();
+	let since = Func::coalesce(
+		[asked, last]
+			.map(|position| SimpleExpr::SubQuery(None, Box::new(position)))
+			.into(),
+	);
+	Query::select()
+		.expr(Expr::value(1))
+		.from_as("execution_layer_checkpoints", "k")
+		.and_where(Expr::col(("k", "layer_id")).equals(("c", "id")))
+		.and_where(Expr::col(("k", "state")).eq("saved"))
+		.and_where(
+			Condition::any()
+				.add(Expr::col(("c", "claim_uid")).is_null())
+				.add(Expr::col(("k", "position")).gte(since)),
+		)
+		.to_owned()
+}
+
+/// The newest saved checkpoint of Layer `c` while its tree is being built or
+/// waits for storage. The Fold reads that one once there is a copy since the
+/// completion ([`copy_since_completion`]). The Materializer wakes the Fold
+/// workers once the tree is settled, so picking the Layer up before would only
+/// take a slot of the batch.
 fn unbuilt_tree() -> SelectStatement {
 	let selectable = |row: &'static str| {
 		Condition::all()

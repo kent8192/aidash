@@ -86,11 +86,17 @@ fn archive(text: &[u8]) -> Vec<u8> {
 /// A running Layer of a new Task, with its placement.
 async fn placed_layer(rig: &Rig) -> (Uuid, Uuid, TaskPlacement) {
 	let task = rig.task().await;
+	let (layer, placed) = run_layer(rig, task).await;
+	(task, layer, placed)
+}
+
+/// Place `task` and report that its sandbox started.
+async fn run_layer(rig: &Rig, task: Uuid) -> (Uuid, TaskPlacement) {
 	let (layer, placed) = rig.place(task).await;
 	let now = lifecycle::clock(Utc::now());
 	rig.step(layer, observed(&placed, started("claim-1"), now), now)
 		.await;
-	(task, layer, placed)
+	(layer, placed)
 }
 
 /// A running Layer of a new Task.
@@ -376,11 +382,38 @@ async fn versions(rig: &Rig) -> Vec<SpaceBaseVersion> {
 	rows
 }
 
+/// The files the version `id` names.
+async fn files_of(rig: &Rig, id: Uuid) -> fold::Files {
+	let version = versions(rig)
+		.await
+		.into_iter()
+		.find(|version| version.id == id)
+		.expect("the version is stored");
+	fold::load_base(
+		&rig.store,
+		"acme",
+		&version.digest,
+		version.manifest_bytes as u64,
+	)
+	.await
+	.unwrap()
+}
+
+/// The members the inherited layout `id` restores, by their path in the volume.
+async fn layout_of(rig: &Rig, id: Uuid) -> BTreeMap<String, serde_json::Value> {
+	let digest = files_of(rig, id).await["layout.json"];
+	let bytes = fold::blob(&rig.store, "acme", digest, 1 << 20)
+		.await
+		.unwrap();
+	serde_json::from_slice(&bytes).unwrap()
+}
+
 async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 	versions(rig).await.iter().any(|row| row.id == id)
 }
 
-/// Run due commands until none is left, then the Folds they unblocked.
+/// Run due commands until none is left, then one batch of the Folds they
+/// unblocked.
 async fn drain(rig: &Rig) {
 	let (_stop, stopping) = watch::channel(false);
 	for _ in 0..16 {
@@ -1716,3 +1749,4 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 
 mod consumers;
 mod inheritance;
+mod resume;

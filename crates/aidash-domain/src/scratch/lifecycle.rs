@@ -103,8 +103,15 @@ pub enum Event {
 		stint_id: Uuid,
 	},
 	/// A copy of the Layer is needed (child placement or Stint rebase) without
-	/// blocking under a Space lock (#1735).
+	/// blocking under a Space lock (#1735). A capture already asked for answers
+	/// it.
 	CopyNeeded {
+		id: Uuid,
+	},
+	/// A copy with everything written so far is needed: the Fold of a completing
+	/// Task reads it by this id ([`Slot::copy_since`]). A capture already asked
+	/// for may be older, so it does not answer this one (#2710).
+	FreshCopyNeeded {
 		id: Uuid,
 	},
 	/// Ask the Runner to stop an idle Pod (`quiesce_layer`) before capturing a
@@ -185,6 +192,7 @@ impl Event {
 			Self::HandedOver { .. } => "handed_over",
 			Self::StintEnded { .. } => "stint_ended",
 			Self::CopyNeeded { .. } => "copy_needed",
+			Self::FreshCopyNeeded { .. } => "fresh_copy_needed",
 			Self::IdleStop => "idle_stop",
 			Self::SaveFailed { .. } => "save_failed",
 			Self::CopyChecked { .. } => "copy_checked",
@@ -211,8 +219,8 @@ impl Event {
 pub enum Command {
 	/// Start an incarnation. `claim_uid` names the volume it must mount; the
 	/// Runner refuses with `layer_gone` rather than make a blank one in its
-	/// place. Without a claim it makes the volume: from `restore`, the copy a
-	/// Stowed Layer starts from, or from the Space Base.
+	/// place. Without a claim it makes the volume. `restore` names the copy a
+	/// Stowed Layer starts from; the placement brings its files (ADR 0255 §2c).
 	EnsurePod {
 		pod_generation: NonZeroU64,
 		task_generation: NonZeroU64,
@@ -332,6 +340,12 @@ impl Slot {
 		self.pod.as_ref().is_none_or(Pod::quiet)
 	}
 
+	/// Whether a copy can be asked for. A Layer in any other state is already
+	/// being saved, or has nothing new to save.
+	fn can_copy(&self) -> bool {
+		self.layer.mounted() && self.layer.state == LayerState::Active
+	}
+
 	fn checkpoint_mut(&mut self, key: CheckpointKey) -> Option<&mut Checkpoint> {
 		self.checkpoints.iter_mut().find(|c| c.key == key)
 	}
@@ -351,6 +365,42 @@ impl Slot {
 			.iter()
 			.rev()
 			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	/// The newest saved copy that holds everything written before the copy
+	/// `asked` was asked for ([`Event::FreshCopyNeeded`]): that copy or a later
+	/// one. `None` while it is still to come.
+	///
+	/// A Layer that was being saved already was asked for none; its final copy
+	/// is the one to read, and it is taken once no sandbox can write. A Layer
+	/// no sandbox mounted holds only the copy it starts from.
+	pub fn copy_since(&self, asked: Uuid) -> Option<&Checkpoint> {
+		if !self.layer.mounted() {
+			return self.starts_from();
+		}
+		let position = |key| self.checkpoints.iter().position(|c| c.key == key);
+		let since = position(CheckpointKey::Copy(asked)).or_else(|| {
+			self.pod_quiet()
+				.then(|| position(self.final_key()))
+				.flatten()
+		})?;
+		self.checkpoints[since..]
+			.iter()
+			.rev()
+			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	/// The saved copy a Layer without a mounted volume starts from.
+	fn starts_from(&self) -> Option<&Checkpoint> {
+		let restore = self
+			.layer
+			.restore
+			.as_ref()
+			.filter(|_| !self.layer.has_volume);
+		self.checkpoints.iter().rev().find(|c| {
+			c.state == CheckpointState::Saved
+				&& restore.is_none_or(|digest| c.digest.as_ref() == Some(digest))
+		})
 	}
 
 	/// A delayed idle stop must never quiesce a replacement Pod.
@@ -457,7 +507,20 @@ impl Run {
 			Event::TaskEnded { stop_at } => self.task_ended(*stop_at),
 			Event::HandedOver { task_id } => self.hand_over(*task_id),
 			Event::StintEnded { stint_id } => self.request_copy(CheckpointKey::Stint(*stint_id)),
-			Event::CopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
+			Event::CopyNeeded { id } => {
+				let coming = self.slot.can_copy()
+					&& self
+						.slot
+						.checkpoints
+						.iter()
+						.any(|c| c.state == CheckpointState::Pending);
+				if coming {
+					self.ignore(Ignored::Duplicate);
+				} else {
+					self.request_copy(CheckpointKey::Copy(*id));
+				}
+			}
+			Event::FreshCopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
 			Event::IdleStop => {
 				if let Some(pod_generation) = self.slot.pod.as_ref().map(|p| p.generation)
 					&& self.slot.can_stop_idle(pod_generation)
@@ -828,15 +891,11 @@ impl Run {
 	}
 
 	fn request_copy(&mut self, key: CheckpointKey) {
-		let layer = &self.slot.layer;
-		if !(layer.has_volume && layer.claim_uid.is_some() && layer.state == LayerState::Active) {
+		if !self.slot.can_copy() {
 			self.ignore(Ignored::Unexpected);
 			return;
 		}
-		if self.slot.checkpoints.iter().any(|c| {
-			c.key == key
-				|| (matches!(key, CheckpointKey::Copy(_)) && c.state == CheckpointState::Pending)
-		}) {
+		if self.slot.checkpoints.iter().any(|c| c.key == key) {
 			self.ignore(Ignored::Duplicate);
 			return;
 		}

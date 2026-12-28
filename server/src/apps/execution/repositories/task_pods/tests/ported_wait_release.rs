@@ -278,25 +278,15 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	assert_eq!(kind.as_deref(), Some("checkpoint"));
 
 	// Finish Stow and verify placement succeeds cleanly.
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
-		let Ok(resumed) = try_place(
-			&rig.store,
-			&mut tx,
-			"acme",
-			rig.space,
-			task,
-			&rig.settings,
-			None,
-		)
-		.await
-		.unwrap() else {
-			panic!("stowed Layer resumes placement");
-		};
-		assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
-		tx.commit().await.unwrap();
-	}
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
+	tx.commit().await.unwrap();
+	let resumed = resume(&rig.store, &rig.scope, rig.space, task, &rig.settings).await;
+	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("resumed.txt".to_owned(), Some(b"ok".to_vec()))])
+	);
 }
 
 #[rstest::rstest]
@@ -643,6 +633,10 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	// Resuming issues EnsurePod restoring from the saved copy (not fresh).
 	let (_, resumed) = rig.place(task).await;
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("holder.txt".to_owned(), Some(b"holder data".to_vec()))])
+	);
 	let commands = rig.commands(layer).await;
 	assert!(commands.iter().any(|c| matches!(
 		c,
@@ -758,6 +752,10 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	// Resuming restores from the verified Stint copy.
 	let (_, resumed) = rig.place(task).await;
 	assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
+	assert_eq!(
+		patched(&rig.store, &resumed).await,
+		BTreeMap::from([("app.txt".to_owned(), Some(b"app".to_vec()))])
+	);
 	assert!(rig.commands(layer).await.iter().any(|c| matches!(
 		c,
 		Command::EnsurePod {
