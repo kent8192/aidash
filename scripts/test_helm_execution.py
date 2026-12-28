@@ -11,6 +11,8 @@ import unittest
 
 import yaml
 
+from test_app_pods_cluster import app_pod_policy
+
 ROOT = Path(__file__).resolve().parents[1]
 DIGEST = '@sha256:' + 'b' * 64
 # The shipped PostgreSQL value is the locally built image's tag; it must be pinned.
@@ -297,6 +299,11 @@ class ChartsTest(unittest.TestCase):
         ):
             with self.subTest(retired=retired), self.assertRaises(subprocess.CalledProcessError):
                 render(self.aidash, dict(self.base, **retired))
+
+    def test_the_chart_accepts_the_values_of_the_app_pod_cluster_test(self):
+        # That test needs a cluster, so a retired value would show only there.
+        policy = yaml.safe_load(app_pod_policy())
+        self.assertEqual((policy['kind'], policy['metadata']['name']), ('NetworkPolicy', 'aidash-app-pods'))
 
     @staticmethod
     def container_env(objects, suffix):

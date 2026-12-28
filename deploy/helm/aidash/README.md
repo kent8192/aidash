@@ -733,14 +733,16 @@ the App API: the gateways warn at startup, and the server refuses their tokens.
 Build the ACP worker from `runner/acp.Dockerfile` and set
 `execution.runner.externalAgentJobs.image` to its registry digest.
 Enable the job manager with `execution.runner.externalAgentJobs.enabled`.
-It needs a CSI storage class that supports `ReadWriteOncePod` and the address
-of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
+It needs the address of a dedicated CONNECT proxy for the permitted vendor
+hosts. Its Pods mount no persistent volume (ADR 0279). Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.
 
-Jobs of one profile run one at a time on its `ReadWriteOncePod` claim, whatever
-`snapshotStrategy` says. ACP sessions live on the profile and nothing stores them
-across Pods yet, so no job runs on a copy (ADR 0252). `snapshotStrategy`,
-`snapshotHarnesses` and `snapshotWaitSeconds` are checked and reported, and take
-effect only once sessions have their own storage.
+Profiles and ACP sessions live encrypted in external storage, and each job
+unpacks its own copy. Jobs of one profile run one at a time, because a token
+refresh can invalidate the other copies. Jobs that use an API key through the
+Egress gateway run at the same time, and so do the jobs of a harness named in
+`snapshotHarnesses`. Name a harness there only after a recorded test showed that
+a refresh from a copy does not invalidate the stored profile. Sign-in jobs always
+run one at a time.
