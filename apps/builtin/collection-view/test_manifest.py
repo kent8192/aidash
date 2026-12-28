@@ -17,7 +17,7 @@ STYLES_CSS_PATH = APP_DIR / "static" / "styles.css"
 ALLOWED_CDN_HOSTS = frozenset(
     {"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com"}
 )
-ALLOWED_EFFECTS = frozenset({"records:read", "records:write", "notify"})
+ALLOWED_EFFECTS = frozenset({"records:read", "records:write", "notify", "events:emit"})
 AIDASH_DATA_KINDS = frozenset(
     {"tasks", "runs", "drive", "people", "duties", "decisions", "spend", "settings"}
 )

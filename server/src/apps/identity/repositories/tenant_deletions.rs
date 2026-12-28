@@ -291,77 +291,19 @@ fn tenant_runs() -> &'static str {
 	 AND NOT phase IN ('COMPLETED', 'FAILED', 'CANCELLED')"
 }
 
-/// Control-plane updates must stay possible while a worker lease is fenced by
-/// `run_inputs`, as for a dashboard Run control.
-async fn control_plane(tx: &mut dyn TransactionExecutor) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(Expr::cust(
-			"set_config('aidash.input_ledger_worker', 'true', true)",
-		))
-		.build(PostgresQueryBuilder);
-	tx.fetch_one(&sql, convert_values(values)).await?;
-	Ok(())
-}
-
 /// Pauses every unfinished Run of `tenant` under [`RUN_REASON`], cancelled ones
 /// included. A paused Run is never claimed, so no worker keeps reclaiming a
 /// Run whose authority the deletion now refuses.
 async fn stop_runs(tx: &mut dyn TransactionExecutor, deletion: &TenantDeletion) -> Result<()> {
 	let tenant = deletion.tenant.as_str();
-	control_plane(tx).await?;
-	let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
+	crate::apps::execution::repositories::store::run_state::pause_runs_for_tenant_deletion(
 		tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::All],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(SimpleExpr::CustomWithExpr(
-				format!("({})", tenant_runs()),
-				vec![Expr::value(tenant).into(), Expr::value(tenant).into()],
-			))
-			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-			.to_owned(),
-		"id",
+		deletion.id,
+		tenant,
+		tenant_runs(),
+		RUN_REASON,
 	)
 	.await?;
-	if !ids.is_empty() {
-		let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(RUN_REASON))?;
-		crate::database::lock_order::execute_update_for_mode(
-			tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			ids.iter()
-				.copied()
-				.map(crate::database::lock_order::LockKey::Uuid)
-				.collect(),
-			crate::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value_expr(Alias::new("control"), Expr::value("PAUSED"))
-					.value_expr(
-						Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"jsonb_set(pending, '{tenant_deletion}', to_jsonb(?::uuid))".into(),
-							vec![Expr::value(deletion.id).into()],
-						),
-					)
-					.value_expr(
-						Alias::new("causes"),
-						SimpleExpr::CustomWithExpr(
-							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
-							vec![Expr::value(wait).into()],
-						),
-					)
-					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-					.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
-					.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)));
-			},
-		)
-		.await?;
-	}
 	crate::apps::execution::repositories::live_previews::mark_stopped_for_tenant(
 		tx,
 		tenant,
@@ -376,64 +318,24 @@ async fn cancel_stopped_runs(
 	deletion: &TenantDeletion,
 ) -> Result<()> {
 	let tenant = deletion.tenant.as_str();
-	control_plane(tx).await?;
-	let runs: Vec<Uuid> = crate::database::lock_order::locked_ids(
-		tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::All],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(SimpleExpr::CustomWithExpr(
-				// Deletion stopped this entire set. A missing marker is possible
-				// for deletions recorded before the typed marker existed.
-				format!(
-					"({}) AND control = 'PAUSED' AND (pending->'tenant_deletion' IS NULL OR pending->'tenant_deletion' = to_jsonb(?::uuid))",
-					tenant_runs()
-				),
-				vec![
-					Expr::value(tenant).into(),
-					Expr::value(tenant).into(),
-					Expr::value(deletion.id).into(),
-				],
-			))
-			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-			.to_owned(),
-		"id",
-	)
-	.await?;
-	if !runs.is_empty() {
-		crate::database::lock_order::execute_update_for_mode(
+	let runs =
+		crate::apps::execution::repositories::store::run_state::cancel_runs_for_tenant_deletion(
 			tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			runs.iter()
-				.copied()
-				.map(crate::database::lock_order::LockKey::Uuid)
-				.collect(),
-			crate::database::lock_order::LockMode::Update,
-			true,
-			|update| {
-				update
-					.value_expr(Alias::new("control"), Expr::value("CANCELLED"))
-					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-					.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
-					.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)));
-			},
+			deletion.id,
+			tenant,
+			tenant_runs(),
 		)
 		.await?;
-		for run in runs {
-			crate::apps::execution::repositories::interventions::transition(
-				tx,
-				run,
-				aidash_domain::intervention::Recovery::Automatic,
-				"",
-			)
-			.await?
-			.defer_to_sweep();
-			crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
-		}
+	for run in runs {
+		crate::apps::execution::repositories::interventions::transition(
+			tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
+		crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
 	}
 	Ok(())
 }

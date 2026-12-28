@@ -1338,27 +1338,8 @@ pub(crate) async fn start_with(
 		cursor: 0,
 		resume,
 	})?;
-	let pending = run.stored_pending()?;
-	let changed = crate::database::lock_order::execute_update_for_mode(
-		&mut **access.tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
-		crate::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			use reinhardt::query::{Alias, Expr, ExprTrait as _};
-			update
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("pending"), pending)
-				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("revision").eq(run.revision));
-		},
-	)
-	.await?;
-	if changed != 1 {
-		return Err(Error::Conflict("Duty Run changed".into()));
-	}
+	crate::apps::execution::repositories::store::run_state::park_duty_wait(&mut **access.tx, &run)
+		.await?;
 	Ok(task.id)
 }
 

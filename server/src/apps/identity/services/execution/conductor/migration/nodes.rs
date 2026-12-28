@@ -2299,6 +2299,14 @@ mod tests {
 				update
 					.value(Alias::new("phase"), Expr::value("CANCELLED"))
 					.value(Alias::new("control"), Expr::value("CANCELLED"))
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.and_where(Expr::col("id").eq(Expr::value(admission_id)));
 			},

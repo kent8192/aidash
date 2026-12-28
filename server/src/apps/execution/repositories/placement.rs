@@ -116,34 +116,11 @@ pub(crate) async fn defer(
 			// A successful yield ends an isolated step too. Keep every unrelated
 			// retry budget, including any previous delivery failures.
 			run.recovery.lease_recoveries = 0;
-			RunRecord::worker_context(tx.as_mut()).await?;
-			let pending = run.stored_pending()?;
-			let changed = crate::database::lock_order::execute_update_for_mode(
-				&mut **tx,
-				crate::database::lock_order::LockResource::TaskExecutions,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::NoKeyUpdate,
-				true,
-				|update| {
-					update
-						.value(Alias::new("pending"), pending)
-						.value_expr(Alias::new("lease_owner"), Expr::null())
-						.value_expr(
-							Alias::new("revision"),
-							Expr::col("revision").add(Expr::value(1_i64)),
-						)
-						.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-						.and_where(Expr::col("id").eq(Expr::value(id)))
-						.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-						.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-						.and_where(crate::apps::execution::models::RunLease::live(
-							"task_executions",
-						))
-						.and_where(Expr::col("control").eq("ACTIVE"));
-				},
+			if !crate::apps::execution::repositories::store::run_state::yield_placement_wait(
+				&mut **tx, &run, token,
 			)
-			.await?;
-			if changed != 1 {
+			.await?
+			{
 				return Ok(None);
 			}
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), id, token).await?;

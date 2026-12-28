@@ -432,12 +432,7 @@ impl JudgeRequestPayload {
 
 	fn kind_tag(&self) -> &'static str {
 		match &self.outcome {
-			JudgeRequestOutcome::Verdict { judgment } => match judgment.verdict {
-				Verdict::Met => "met",
-				Verdict::NotYet => "not_yet",
-				Verdict::ObservationGap => "observation_gap",
-				Verdict::Impossible => "impossible",
-			},
+			JudgeRequestOutcome::Verdict { judgment } => judgment.verdict.as_str(),
 			JudgeRequestOutcome::Hold { .. } => "hold",
 			JudgeRequestOutcome::Changed => "changed",
 			JudgeRequestOutcome::Failure { .. } => "failure",

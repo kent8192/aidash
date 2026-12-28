@@ -233,6 +233,13 @@ impl AppCallerScope {
 				.is_none_or(|placement| placement.allows_node(node))
 	}
 
+	/// The built-in app that asks, by its page or by a Script tool it brought.
+	pub fn builtin_app(&self) -> Option<&EntityRef> {
+		self.app
+			.as_ref()
+			.filter(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
+	}
+
 	/// Whether this caller may ask for `effect` data of `node`. A Script tool
 	/// reads past its Run's Node only what an approved data flow names; where
 	/// that may go is decided for every output. Everything a caller changes goes

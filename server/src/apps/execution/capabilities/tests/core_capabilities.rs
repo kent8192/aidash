@@ -1275,6 +1275,9 @@ mod area_queue_tests;
 #[path = "core_capabilities/duties.rs"]
 mod duty_tests;
 
+#[path = "core_capabilities/reports.rs"]
+mod report_tests;
+
 #[path = "core_capabilities/agent_nodes.rs"]
 mod agent_node_tests;
 

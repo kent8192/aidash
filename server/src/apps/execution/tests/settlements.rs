@@ -1812,7 +1812,7 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 
 	for (sql, id, expected) in [
 		(
-			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1",
+			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1",
 			w.run,
 			ResumeDenied::ResourcesUnavailable,
 		),
@@ -2730,7 +2730,7 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
-	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1";
+	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1";
 	let w = World::new(database.await, run).await;
 	let settled = w.fail().await;
 	let request = |operation: u128, acknowledged: BTreeSet<Uuid>| goals::RemoteResume {

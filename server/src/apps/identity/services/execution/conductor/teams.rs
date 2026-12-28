@@ -1548,22 +1548,10 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	let pending = run.stored_pending()?;
-	let context = serde_json::to_value(&run.context)?;
-	crate::database::lock_order::execute_update_for_mode(
+	crate::apps::execution::repositories::store::run_state::park_team_wait(
 		&mut **access.tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("observed_input_seq"), observed)
-				.value(Alias::new("pending"), pending)
-				.value(Alias::new("context"), context)
-				.and_where(Expr::col("id").eq(Expr::value(id)));
-		},
+		&run,
+		observed,
 	)
 	.await?;
 	f.store

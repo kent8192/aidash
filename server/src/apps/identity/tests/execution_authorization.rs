@@ -2361,6 +2361,14 @@ async fn run_with_pending_call(
 				reinhardt::query::Expr::cust("'PAUSED'"),
 			)
 			.value_expr(
+				reinhardt::query::Alias::new("control_source"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				reinhardt::query::Alias::new("control_revision"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+			)
+			.value_expr(
 				reinhardt::query::Alias::new("causes"),
 				reinhardt::query::Expr::cust(
 					"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
@@ -7539,6 +7547,20 @@ impl SubnodeRig {
 			|update| {
 				update
 					.value(Alias::new("control"), control)
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM ? THEN 'system' ELSE control_source END",
+							[Expr::value(control)],
+						),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+							[Expr::value(control)],
+						),
+					)
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
 			},
 		)
@@ -8483,6 +8505,20 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 			|update| {
 				update
 					.value(Alias::new("control"), control)
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM ? THEN 'system' ELSE control_source END",
+							[Expr::value(control)],
+						),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+							[Expr::value(control)],
+						),
+					)
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
 			},
 		)
@@ -9093,6 +9129,10 @@ async fn a_paused_subnode_member_run_can_be_cancelled(
 		.value_expr(
 			reinhardt::query::Alias::new("control_source"),
 			Expr::value("system"),
+		)
+		.value_expr(
+			reinhardt::query::Alias::new("control_revision"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
 		)
 		.value_expr(
 			reinhardt::query::Alias::new("causes"),

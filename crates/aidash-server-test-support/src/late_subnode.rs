@@ -253,9 +253,20 @@ impl EndFirst {
 			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 			true,
 			|update| {
-				update.value("control", "CANCELLED").and_where(
-					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(self.run)),
-				);
+				update
+					.value("control", "CANCELLED")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(self.run)),
+					);
 			},
 		)
 		.await
