@@ -100,7 +100,7 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","max_output_tokens":4096,"model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"strict":false,"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -167,10 +167,11 @@ fn requests_carry_the_projected_context_without_server_state() {
 			.unwrap()
 			.starts_with("data:image/png;base64,")
 	);
-	// Plan usage accepts function tools only inside a namespace.
+	// Plan usage accepts function tools only inside a namespace. A call may leave
+	// `q` out, so the definition refuses strict mode (#2702).
 	assert_eq!(
 		body["tools"],
-		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}])
+		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}},"strict":false}]}])
 	);
 	assert_eq!(body["text"]["format"]["type"], "json_schema");
 	assert_eq!(body["text"]["format"]["name"], "execution_summary");
