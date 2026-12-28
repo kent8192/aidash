@@ -3,7 +3,10 @@ use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Wat
 use k8s_openapi::{api::networking::v1::NetworkPolicy, apimachinery::pkg::apis::meta::v1::Status};
 use std::{
 	collections::{HashMap, HashSet},
-	sync::{Arc, LazyLock, Mutex},
+	sync::{
+		Arc, LazyLock, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
@@ -1309,16 +1312,16 @@ async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_s
 	let instance = Uuid::new_v4();
 	let op_ack = Uuid::new_v4();
 	let op_unacked = Uuid::new_v4();
-	let digest = "proof";
 	let make_record = |op: Uuid| {
-		json!({
+		let mut record = json!({
 			"profile": "document",
 			"operation_id": op,
 			"status": "succeeded",
 			"termination_confirmed": true,
-			"result_digest": digest,
 			"acknowledged": false,
-		})
+		});
+		record["result_digest"] = json!(result_digest(&record));
+		record
 	};
 	let ack_key = format!("isolated/outputs/{op_ack}/out.json");
 	let unacked_key = format!("isolated/outputs/{op_unacked}/out.json");
@@ -1343,7 +1346,7 @@ async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_s
 	crate::journal::register_postgres(dir1.path(), &pg1);
 	pg1.hydrate_into(dir1.path()).unwrap();
 	let runner1 = Arc::new(
-		Controller::new(Arc::new(FakeKube::default()), dir1.path().into(), json!({}))
+		Controller::new(Arc::new(RaceKube::default()), dir1.path().into(), json!({}))
 			.with_postgres_journal(pg1.clone()),
 	);
 	let ack_local = dir1.path().join(format!("isolated/{op_ack}.files"));
@@ -1354,7 +1357,7 @@ async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_s
 		.acknowledge_document(
 			op_ack,
 			DocumentAck {
-				result_digest: digest.into(),
+				result_digest: result_digest(&make_record(op_ack)),
 			},
 		)
 		.await
@@ -1381,7 +1384,7 @@ async fn acknowledged_outputs_are_reclaimed_after_delete_failure_while_unacked_s
 	crate::journal::register_postgres(dir2.path(), &pg2);
 	pg2.hydrate_into(dir2.path()).unwrap();
 	let runner2 = Arc::new(
-		Controller::new(Arc::new(FakeKube::default()), dir2.path().into(), json!({}))
+		Controller::new(Arc::new(RaceKube::default()), dir2.path().into(), json!({}))
 			.with_postgres_journal(pg2.clone()),
 	);
 	runner2.gc_isolated_outputs().await;
@@ -1418,7 +1421,7 @@ async fn output_gc_yields_while_postgres_stalls() {
 		Arc::new(AtomicBool::new(false)),
 	);
 	pg.set_lease_for_test(true, 1, Uuid::new_v4(), Duration::from_secs(30));
-	let runner = Controller::new(Arc::new(FakeKube::default()), dir.path().into(), json!({}))
+	let runner = Controller::new(Arc::new(RaceKube::default()), dir.path().into(), json!({}))
 		.with_postgres_journal(pg);
 
 	// Holding the entries keeps the mock database worker from replying.

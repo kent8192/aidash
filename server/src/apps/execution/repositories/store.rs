@@ -851,7 +851,7 @@ impl Store {
 			run_drains: Default::default(),
 			tenancies: Default::default(),
 			tool_slots,
-			step_admission,
+			step_admission: step_admission.clone(),
 			cache_salt: None,
 			usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
