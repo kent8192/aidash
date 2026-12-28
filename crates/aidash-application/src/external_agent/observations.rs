@@ -91,6 +91,8 @@ pub struct RunnerCapabilities {
 	pub gateway_ephemeral_profile: bool,
 	#[serde(default)]
 	pub direct_control: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub snapshot_harnesses: Vec<String>,
 }
 
 impl Default for RunnerCapabilities {
@@ -102,6 +104,7 @@ impl Default for RunnerCapabilities {
 			credential_generation: false,
 			gateway_ephemeral_profile: false,
 			direct_control: false,
+			snapshot_harnesses: Vec::new(),
 		}
 	}
 }
@@ -146,6 +149,32 @@ impl RunnerCapabilities {
 		} else {
 			AcpProfileMode::MasterSerialized
 		}
+	}
+
+	/// Resolve the harness-specific effective `profile_mode` matching the
+	/// Runner's `Settings::effective_mode` so direct-control checkout leases
+	/// and `/profile` write-back match the mode the Runner actually executes.
+	pub fn effective_profile_mode(
+		&self,
+		request: &Value,
+		gateway: bool,
+		harness: &str,
+	) -> AcpProfileMode {
+		if request["operation"] == "authenticate" {
+			return AcpProfileMode::MasterSerialized;
+		}
+		if gateway {
+			return AcpProfileMode::EphemeralSnapshot;
+		}
+		if self.snapshot_strategy == "serialized" {
+			return AcpProfileMode::MasterSerialized;
+		}
+		if self.preferred_profile_mode(request, false) == AcpProfileMode::EphemeralSnapshot
+			&& self.snapshot_harnesses.iter().any(|h| h == harness)
+		{
+			return AcpProfileMode::EphemeralSnapshot;
+		}
+		AcpProfileMode::MasterSerialized
 	}
 }
 

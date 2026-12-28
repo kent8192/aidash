@@ -103,6 +103,25 @@ pub(crate) async fn options_with_credentials(url: &str) -> Result<PgConnectOptio
 	Ok(options)
 }
 
+/// Return a normalized connection URL carrying the current Cloud SQL IAM access
+/// token when running in `cloud_sql_iam` mode (used by connection APIs that
+/// accept only a URL string, such as Reinhardt's `MigrateCommand`). Never log
+/// the returned value.
+pub(crate) async fn authenticated_url(url: &str) -> Result<String> {
+	let policy = current_auth_policy()?;
+	let verified = verified_url_for(url, policy.mode, policy.expected_role.as_deref())?;
+	if policy.mode == DatabaseAuthMode::CloudSqlIam {
+		let (token, _) = fetch_cloud_sql_iam_token(false).await?;
+		let mut parsed = reqwest::Url::parse(&verified)
+			.map_err(|_| Error::Invalid("invalid PostgreSQL database URL".into()))?;
+		parsed
+			.set_password(Some(&token))
+			.map_err(|_| Error::Invalid("invalid PostgreSQL database URL".into()))?;
+		return Ok(parsed.to_string());
+	}
+	Ok(verified)
+}
+
 pub(crate) fn spawn_cloud_sql_token_refresher(
 	pool: sqlx::PgPool,
 	base_options: PgConnectOptions,

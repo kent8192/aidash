@@ -11694,6 +11694,7 @@ mod tests {
 			credential_generation: true,
 			gateway_ephemeral_profile: true,
 			direct_control: true,
+			snapshot_harnesses: Vec::new(),
 		};
 		assert_eq!(
 			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),

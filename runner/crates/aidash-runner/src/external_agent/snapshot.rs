@@ -64,6 +64,10 @@ impl Settings {
 		self.strategy.unwrap_or(SnapshotStrategy::ExternalStorage)
 	}
 
+	pub(super) fn snapshot_harnesses(&self) -> Vec<String> {
+		self.harnesses.clone()
+	}
+
 	pub(super) fn control_endpoint(&self) -> Option<&str> {
 		self.control_endpoint
 			.as_deref()

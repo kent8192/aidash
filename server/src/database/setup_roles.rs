@@ -93,6 +93,30 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				transaction.execute(grant_sql.as_str()).await.map_err(|_| {
 					fail(&format!("could not grant {target_role} to IAM principal"))
 				})?;
+				// Cloud SQL IAM migrations create objects owned by the IAM
+				// principal (not aidash_owner) so current_user == session_user
+				// remains true for check_with_auth. Mirror aidash_owner's
+				// default privileges onto that owner principal.
+				if target_role == "aidash_owner" {
+					for stmt in [
+						format!(
+							"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM aidash_dml"
+						),
+						format!(
+							"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aidash_server"
+						),
+						format!(
+							"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} REVOKE USAGE, SELECT ON SEQUENCES FROM aidash_server"
+						),
+						format!(
+							"ALTER DEFAULT PRIVILEGES FOR ROLE {quoted_user} GRANT USAGE, SELECT ON SEQUENCES TO aidash_dml"
+						),
+					] {
+						transaction.execute(stmt.as_str()).await.map_err(|_| {
+							fail("could not configure default privileges for IAM migration owner")
+						})?;
+					}
+				}
 			}
 		}
 		transaction

@@ -143,9 +143,10 @@ impl Replay {
 				}
 				if let Some(capabilities) = &self.runner_capabilities {
 					let mode = if capabilities.direct_control {
-						capabilities.preferred_profile_mode(
+						capabilities.effective_profile_mode(
 							&body["job"]["request"],
 							!body["job"]["gateway"].is_null(),
+							body["job"]["harness"].as_str().unwrap_or(""),
 						)
 					} else {
 						// Legacy Runner mode stores sessions only on the master profile.

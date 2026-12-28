@@ -994,9 +994,13 @@ pub(crate) async fn reconcile(
 					.unwrap_or("prompt");
 				let capabilities =
 					RunnerCapabilities::from_value(&expected.result["runner_capabilities"]);
+				let harness = expected.input["job"]["harness"].as_str().unwrap_or("");
 				let chosen_mode = capabilities.as_ref().map(|capabilities| {
-					capabilities
-						.preferred_profile_mode(&expected.input["job"]["request"], has_gateway)
+					capabilities.effective_profile_mode(
+						&expected.input["job"]["request"],
+						has_gateway,
+						harness,
+					)
 				});
 				if let Some(capabilities) = &capabilities {
 					if let Some(mode) = chosen_mode {

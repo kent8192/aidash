@@ -125,7 +125,10 @@ fn valid_digest(s: &str) -> bool {
 /// Advertise ADR 0269 capabilities: externalized profile/session storage,
 /// direct internal ACP control API, and unrestricted concurrency for Gateway
 /// and verified snapshot harnesses.
-fn capabilities(snapshot_strategy: SnapshotStrategy) -> JobCapabilities {
+fn capabilities(
+	snapshot_strategy: SnapshotStrategy,
+	snapshot_harnesses: Vec<String>,
+) -> JobCapabilities {
 	JobCapabilities {
 		profile_modes: vec![
 			ProfileMode::MasterSerialized,
@@ -136,6 +139,7 @@ fn capabilities(snapshot_strategy: SnapshotStrategy) -> JobCapabilities {
 		credential_generation: true,
 		gateway_ephemeral_profile: true,
 		direct_control: true,
+		snapshot_harnesses,
 	}
 }
 
@@ -302,7 +306,10 @@ impl ExternalAgentControl for Controller {
 			protocol: "aidash-external-agent-jobs/1".into(),
 			verified: self.admitted(),
 			sign_in: true,
-			capabilities: Some(capabilities(settings.strategy())),
+			capabilities: Some(capabilities(
+				settings.strategy(),
+				settings.snapshot_harnesses(),
+			)),
 		})
 	}
 

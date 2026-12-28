@@ -119,6 +119,8 @@ pub struct JobCapabilities {
 	pub gateway_ephemeral_profile: bool,
 	#[serde(default)]
 	pub direct_control: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub snapshot_harnesses: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

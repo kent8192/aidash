@@ -44,6 +44,11 @@ impl NatsBus {
 				name: stream_name.clone(),
 				subjects: vec![subject.clone()],
 				storage: stream::StorageType::Memory,
+				// Reclaim acknowledged deliveries immediately so the memory-backed
+				// broker never retains the full historical event log in RAM.
+				// PostgreSQL holds durable event history for replay/dataref reads.
+				retention: stream::RetentionPolicy::WorkQueue,
+				max_bytes: 256 * 1024 * 1024,
 				discard: stream::DiscardPolicy::New,
 				duplicate_window: Duration::from_secs(120),
 				num_replicas,

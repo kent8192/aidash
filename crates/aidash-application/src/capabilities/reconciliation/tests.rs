@@ -1565,6 +1565,7 @@ async fn external_agent_negotiates_profile_mode_and_credential_generation_with_c
 	let capabilities = json!({
 		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
 		"snapshot_strategy": "csi_clone",
+		"snapshot_harnesses": ["codex"],
 		"structured_failures": true,
 		"credential_generation": true,
 		"gateway_ephemeral_profile": true,
@@ -1677,6 +1678,7 @@ async fn external_agent_replay_reads_the_session_from_the_master_profile(reposit
 	let capabilities = json!({
 		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
 		"snapshot_strategy": "csi_clone",
+		"snapshot_harnesses": ["codex"],
 		"structured_failures": true,
 		"credential_generation": true,
 		"gateway_ephemeral_profile": true,
