@@ -578,6 +578,16 @@ impl WorkerStep for Step {
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
+		if aidash_harness::recovery::pause_exhausted_item(
+			&self.recovery,
+			&self.run,
+			token,
+			chrono::Utc::now(),
+		)
+		.await?
+		{
+			return Ok(());
+		}
 		if self.run.phase() == aidash_domain::RunPhase::Thinking
 			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
 			&& self

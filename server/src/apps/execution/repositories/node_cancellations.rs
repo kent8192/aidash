@@ -1078,7 +1078,11 @@ async fn stop_operation(
 	.await?;
 	// The existing runtime housekeeping owns command ACK and its independent
 	// allocation usage journal; a deletion job only observes their durable result.
-	let state: (String, serde_json::Value, Option<String>) = crate::database::native::query_as(
+	let state: (
+		aidash_domain::capabilities::operations::OperationState,
+		serde_json::Value,
+		Option<String>,
+	) = crate::database::native::query_as(
 		&Query::select()
 			.columns([
 				Alias::new("state"),
@@ -1094,7 +1098,7 @@ async fn stop_operation(
 	.await?;
 	Ok(
 		aidash_domain::capabilities::operations::withdrawal::safe_to_erase(
-			&state.0,
+			state.0,
 			&state.1,
 			state.2.as_deref(),
 		),

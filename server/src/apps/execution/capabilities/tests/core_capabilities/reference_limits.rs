@@ -42,18 +42,13 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		assert!(ready["extraction"].is_null());
 		bindings.push(added["attachment"].clone());
 	}
-	let before = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let before = crate::common::registry_entry(
+		&c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	let source = register_reference_source(&c, "fixture-reference-set", &bindings).await;
 	let input = json!({"idempotency_key":Uuid::new_v4(),"source_version":"1.1.0","new_version":"1.2.0","bindings":[source],"remove_default":[]});
 	let path = "/api/agents/research/capabilities";
@@ -221,11 +216,7 @@ async fn a_textless_reference_document_renders_a_page_for_its_agent(
 	let bytes = extraction_case.bytes;
 	let upload = tus_upload(&c.app, &c.token, "blank.pdf", "application/pdf", &bytes).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = aidash_server::database::test_root(async |outside| {
-		c.f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(&c.f.registry, &tenant, "model", "1.0.0").await;
 	model.id = "document-vision".into();
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{"tag":"fixture/verified","formats":["image/png"],"source":"fixture","verified_at":chrono::Utc::now() - chrono::Duration::minutes(1),"expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);

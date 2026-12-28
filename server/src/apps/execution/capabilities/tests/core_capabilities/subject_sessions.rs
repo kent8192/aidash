@@ -105,19 +105,13 @@ async fn same_thread_agent_keeps_subject_run_history_private(
 #[rstest::fixture]
 async fn delegated_thread_child(#[future] shared_thread: SharedThread) -> (SharedThread, Uuid) {
 	let mut f = Box::pin(shared_thread).await;
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.c.f
-			.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&f.c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	entry.id = "reviewer".into();
 	entry.binding_normalization = None;
 	assert_eq!(

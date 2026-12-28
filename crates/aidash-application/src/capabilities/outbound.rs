@@ -4,6 +4,7 @@ use crate::{
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
@@ -42,7 +43,7 @@ pub async fn drive(
 	id: Uuid,
 ) -> Result<()> {
 	let snapshot = repository.snapshot(outside, id).await?;
-	if snapshot.state == "attempted" {
+	if snapshot.approval_state()? == ApprovalState::Attempted {
 		return repository
 			.fail(outside, id, "OUTBOUND_EFFECT_UNCERTAIN")
 			.await;

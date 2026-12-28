@@ -1,5 +1,6 @@
 //! Safety is affirmative: terminal status alone is not physical writer stop.
 use super::*;
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::SimpleExpr;
 use selectors::{col, json};
 
@@ -168,7 +169,7 @@ pub(super) async fn check(
 		"awaits Live preview termination proof",
 	)
 	.await?;
-	let terminal = Expr::col("state").is_in(["completed", "cancelled", "failed", "withdrawn"]);
+	let terminal = Expr::col("state").is_in(OperationState::SETTLED.map(OperationState::as_str));
 	let proof = |field: &str, value: bool| {
 		col("core_operations", "result")
 			.binary(
@@ -185,7 +186,9 @@ pub(super) async fn check(
 		.and(proof("effects_may_have_occurred", false));
 	let safe = terminal
 		.and(stopped.clone().or(never))
-		.or(Expr::col("state").eq(Expr::value("uncertain")).and(stopped));
+		.or(Expr::col("state")
+			.eq(Expr::value(OperationState::Uncertain.as_str()))
+			.and(stopped));
 	refuse(
 		tx,
 		"core_operations",

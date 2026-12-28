@@ -11,8 +11,9 @@ use crate::apps::{
 	workspaces::repositories::topology_requests,
 };
 use aidash_domain::{
-	ControlSource, RunControl, RunState, WaitingState, conductor_request::ItemScope,
-	intervention::Kind as InterventionKind, topology::migration::Mode,
+	ControlSource, RunControl, RunState, WaitingState, capabilities::operations::OperationState,
+	conductor_request::ItemScope, intervention::Kind as InterventionKind,
+	topology::migration::Mode,
 };
 
 fn notified(exec: &ItemExecution, conductor: Uuid) -> bool {
@@ -82,13 +83,10 @@ async fn has_pending_external_operations(
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
-	if ops.iter().any(|op| {
-		matches!(
-			op.state.as_str(),
-			"prepared" | "submitted" | "running" | "cancelling"
-		)
-	}) {
-		return Ok(true);
+	for op in ops {
+		if op.state.parse::<OperationState>()?.active() {
+			return Ok(true);
+		}
 	}
 	let gens = GenerationRequest::objects()
 		.filter(GenerationRequest::field_task_id().eq(task_id))

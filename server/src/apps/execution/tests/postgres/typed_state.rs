@@ -77,16 +77,13 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 	let endpoint = format!("{}/v1", server.url);
 	// The model fixture is a Keyless endpoint on loopback (ADR 0036).
 	f.store.keyless.permit_origin_of(&endpoint).unwrap();
-	test_root(async |outside| f.registry.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await).await.unwrap();
-	let agent = test_root(async |outside| f
-		.registry
-		.register(outside, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
+	crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await;
+	let agent = crate::common::register_entry(&f
+		.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"agent",
 			"research",
 			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Finish","bindings":[],"remove_default":[]}),
-		))
-		.await).await
-		.unwrap();
+		)).await;
 	let thread = store
 		.create_thread(&ACME, "alice", "Isolation")
 		.await

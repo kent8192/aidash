@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { chromiumOptions } from "./playwright-browser.mjs";
 const port = Number(process.env.AIDASH_UI_PORT ?? 18082);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
   throw new Error("AIDASH_UI_PORT must be a TCP port");
@@ -50,7 +51,13 @@ export default defineConfig({
   use: {
     baseURL,
     viewport: { width: 1440, height: 1000 },
-    launchOptions: { executablePath: process.env.AIDASH_CHROMIUM_EXECUTABLE },
+    ...(process.env.AIDASH_CHROMIUM_EXECUTABLE
+      ? {
+          launchOptions: {
+            executablePath: process.env.AIDASH_CHROMIUM_EXECUTABLE,
+          },
+        }
+      : chromiumOptions),
     trace: "retain-on-failure",
   },
   webServer: {

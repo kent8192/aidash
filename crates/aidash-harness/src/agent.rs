@@ -12,6 +12,7 @@ use aidash_application::{
 	tools::check_call_arguments,
 };
 use aidash_domain::capabilities::operations::projection::OperationHeader;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
 	agent_result::{AgentResult, Explain, GoalNotice, Recorded},
@@ -103,6 +104,83 @@ fn cursor_invocation_key(run_id: Uuid, pending: &ToolCallState) -> String {
 	}
 }
 
+/// Resolve the host operation name for `call_name` from the Run's admitted
+/// bindings, falling back to `call_name` when no snapshot alias maps it.
+fn operation_for_call<'a>(run: &'a Run, call_name: &'a str) -> &'a str {
+	let Some(snapshot) = run.context.binding_snapshot.as_ref() else {
+		return call_name;
+	};
+	snapshot
+		.bindings
+		.iter()
+		.find(|binding| {
+			binding.alias.as_deref() == Some(call_name)
+				|| binding.identity.id == call_name
+				|| binding.identity.id.strip_prefix("aidash.") == Some(call_name)
+		})
+		.and_then(|binding| {
+			binding.definition.config["operation"]
+				.as_str()
+				.or_else(|| binding.identity.id.strip_prefix("aidash."))
+		})
+		.unwrap_or(call_name)
+}
+
+/// A committed waiting tool call whose result must survive a new `run_input`
+/// (such as a team notice or human correction) without re-running the call or
+/// admitting any later calls from the stale turn.
+#[derive(Debug, Clone, PartialEq)]
+struct CommittedWait {
+	receipt_field: Option<(&'static str, Value)>,
+}
+
+fn committed_wait(contract: WaitReceipt, operation: &str, stored: &Value) -> Option<CommittedWait> {
+	let receipt = Recorded::read(stored)?.data()?;
+	if operation == "work_return"
+		&& matches!(
+			serde_json::from_value::<aidash_domain::media::IndependentReadingReceipt>(
+				receipt.clone(),
+			),
+			Ok(aidash_domain::media::IndependentReadingReceipt::WaitingForPeers { .. })
+		) {
+		return Some(CommittedWait {
+			receipt_field: None,
+		});
+	}
+	let continuation = ToolContinuation::decode_wait_receipt(contract, receipt).ok()?;
+	match (contract, continuation) {
+		(
+			WaitReceipt::ConductorHandoff,
+			ToolContinuation::AwaitTeam(TeamWaitCause::Handoff { .. })
+			| ToolContinuation::AwaitSingleHandoff { .. },
+		) => Some(CommittedWait {
+			receipt_field: None,
+		}),
+		(WaitReceipt::TeamAction, ToolContinuation::AwaitTeam(TeamWaitCause::Participant)) => {
+			let receipt_field = match operation {
+				"queue_enqueue" => Some(("wave", json!(final_queue_wave(receipt)?))),
+				"work_return" | "pass" | "ask" => {
+					let status = receipt.get("status")?.as_str()?;
+					match (operation, status) {
+						("work_return", "returned") | ("pass", "passed") | ("ask", "asked") => {
+							Some(("status", json!(status)))
+						}
+						_ => return None,
+					}
+				}
+				_ => None,
+			};
+			Some(CommittedWait { receipt_field })
+		}
+		(WaitReceipt::TeamAction, ToolContinuation::AwaitConductorRequest { .. }) => {
+			Some(CommittedWait {
+				receipt_field: None,
+			})
+		}
+		_ => None,
+	}
+}
+
 /// Preserve only the receipt field the submitter needs after a team wait.
 /// A wake reason alone attests neither to a handoff nor to a wave (ADR 0209).
 fn team_action_receipt(
@@ -112,7 +190,7 @@ fn team_action_receipt(
 	let ToolIdentity::Builtin(name) = identity else {
 		return None;
 	};
-	if invocation.status != "COMPLETED" || invocation.agent_refusal {
+	if invocation.status != InvocationState::Completed || invocation.agent_refusal {
 		return None;
 	}
 	let receipt = participant_receipt(invocation.result.as_ref()?)?;
@@ -715,7 +793,7 @@ impl<'a> Executor<'a> {
 			.iter()
 			.zip(&calls[cursor..end])
 			.map(|(outcome, call)| -> Result<bool> {
-				let nothing_ran = outcome.status == "COMPLETED"
+				let nothing_ran = outcome.status == InvocationState::Completed
 					&& outcome
 						.result
 						.as_ref()
@@ -736,14 +814,14 @@ impl<'a> Executor<'a> {
 		for (offset, outcome) in outcomes.iter().enumerate() {
 			let call = &calls[cursor + offset];
 			let denial = denied[offset].take();
-			match outcome.status.as_str() {
-				"COMPLETED" => {
+			match outcome.status {
+				InvocationState::Completed => {
 					let stored = Outcome::stored(outcome.result.clone())?;
 					outputs[offset] = Some(denial.map_or(stored, Outcome::Refused));
 					continue;
 				}
 				// A refused call is reopened by the store; it never ran, so it runs now.
-				"STARTED" | "REFUSED" => {}
+				InvocationState::Started | InvocationState::Refused => {}
 				_ => {
 					return Err(Error::Conflict(
 						"batched invocation is not replay-safe".into(),
@@ -4471,34 +4549,88 @@ impl<'a> Executor<'a> {
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
 					let pending = run.state.tool()?;
-					// A final enqueue was already committed before the wait. Read its
-					// original receipt without admitting any call from the stale turn.
+					// A waiting handoff or team action was already committed before the
+					// wait. Read its original receipt without admitting any call from
+					// the stale turn.
 					let current = pending.response.tool_calls.get(pending.cursor);
-					let wave = if let Some(call) = current
-						&& call.name == "queue_enqueue"
-						&& pending.wait_result.as_ref().is_some_and(|wake| wake.get("reason").is_some())
+					let committed = if let Some(call) = current
+						&& pending
+							.wait_result
+							.as_ref()
+							.is_some_and(|wake| wake.get("reason").is_some())
 					{
-						let key = cursor_invocation_key(run.id, pending);
-						store.completed_invocation(outside, run, token, &key, &call.name, &call.arguments)
-							.await?.as_ref().and_then(participant_receipt).and_then(final_queue_wave)
+						let operation = operation_for_call(run, &call.name);
+						let contract = WaitReceipt::for_call(
+							run.agent_id == aidash_domain::tool::conductor::ID,
+							operation,
+						);
+						if matches!(
+							contract,
+							WaitReceipt::ConductorHandoff | WaitReceipt::TeamAction
+						) {
+							let key = cursor_invocation_key(run.id, pending);
+							store
+								.completed_invocation(
+									outside,
+									run,
+									token,
+									&key,
+									&call.name,
+									&call.arguments,
+								)
+								.await?
+								.as_ref()
+								.and_then(|stored| committed_wait(contract, operation, stored))
+						} else {
+							None
+						}
 					} else {
 						None
 					};
-					// Preserve every page whose cursor advanced, even without a wave.
+					// Preserve every committed waiting call, every page whose cursor
+					// advanced, and any closed request or plan state carried on the
+					// wake, without admitting later calls from the stale turn.
 					if let Some(call) = current
 						&& let Some(wake) = &pending.wait_result
 						&& wake.get("reason").is_some()
-						&& (wave.is_some() || wake["changes"].as_array().is_some_and(|changes| !changes.is_empty()))
+						&& (committed.is_some()
+							|| wake["changes"]
+								.as_array()
+								.is_some_and(|changes| !changes.is_empty())
+							|| wake
+								.get("conductor_request_status")
+								.is_some_and(|value| !value.is_null())
+							|| wake.get("task_plan").is_some_and(|value| !value.is_null()))
 					{
 						let mut data = json!({
-							"reason":wake["reason"], "changes":wake["changes"],
-							"has_more":wake["has_more"].as_bool().unwrap_or(false)
+							"reason": wake["reason"],
+							"changes": wake["changes"],
+							"has_more": wake["has_more"].as_bool().unwrap_or(false),
 						});
-						if let Some(wave) = wave {
-							data["wave"] = json!(wave);
+						if let Some(plan) = wake.get("task_plan").filter(|value| !value.is_null()) {
+							data["task_plan"] = plan.clone();
+						}
+						if let Some(note) = wake
+							.get("conductor_request_status")
+							.filter(|value| !value.is_null())
+						{
+							data["conductor_request_status"] = note.clone();
+						}
+						if let Some(unassigned) = wake
+							.get("unassigned_tasks")
+							.filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+						{
+							data["unassigned_tasks"] = unassigned.clone();
+						}
+						if let Some((field, value)) = committed.and_then(|wait| wait.receipt_field)
+						{
+							data[field] = value;
 						}
 						let page = AgentResult::Done { data };
-						context.push(ContextEvent::tool(call.clone(), boundary::sealed(page, false, boundary::waited(run))?));
+						context.push(ContextEvent::tool(
+							call.clone(),
+							boundary::sealed(page, false, boundary::waited(run))?,
+						));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
@@ -5473,7 +5605,14 @@ impl<'a> Executor<'a> {
 						return Ok(());
 					}
 				}
-				let completed = |result: Option<Value>| InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result, uncertain_reason: None, retrying: false, unexecuted: false };
+				let completed = |result: Option<Value>| InvocationOutcome {
+					agent_refusal: false,
+					status: InvocationState::Completed,
+					result,
+					uncertain_reason: None,
+					retrying: false,
+					unexecuted: false,
+				};
 				// Set when the outcome is not the journal row's own.
 				let mut adopted = None;
 				let invocation = if run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some()) {
@@ -5502,7 +5641,7 @@ impl<'a> Executor<'a> {
 				};
 				// Aidash's record settles an unknown outcome first, then the Agent with the
 				// tool that reads what is in question, then a person (ADR 0258).
-				let mut ask_person = invocation.status == "UNCERTAIN";
+				let mut ask_person = invocation.status == InvocationState::Uncertain;
 				if ask_person {
 					match contract.behavior.effect.settles() {
 						Some(Settles::Reading(reading)) => {
@@ -5568,7 +5707,7 @@ impl<'a> Executor<'a> {
 					store.save_run(run, token, RunEventKind::Waiting).await?;
 					return Ok(());
 				}
-				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
+				let unfinished_key = (invocation.status != InvocationState::Completed).then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
 				// Whether this attempt got its receipt from the tool itself, not from a
@@ -5583,7 +5722,7 @@ impl<'a> Executor<'a> {
 					Outcome::Receipt(output)
 				} else if let Some(outcome) = adopted {
 					outcome
-				} else if invocation.status == "COMPLETED" {
+				} else if invocation.status == InvocationState::Completed {
 					Outcome::stored(invocation.result)?
 				} else if let Some(output) = prepared_result {
 					Outcome::Receipt(output)
@@ -5592,7 +5731,7 @@ impl<'a> Executor<'a> {
 						outside, tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
 					// An unknown outcome gets this far only when the record settles it.
-					invoked_again = invocation.status != "UNCERTAIN";
+					invoked_again = invocation.status != InvocationState::Uncertain;
 					match invoked {
 						Ok(output) => {
 							if contract.behavior.tenant_tool_call()
@@ -5832,7 +5971,7 @@ impl<'a> Executor<'a> {
 				// an answer nothing on this Node gives: the Home's person's, for a Run executing for
 				// another Home (ADR 0139). Its invocation stays open, so the next wake asks again
 				// instead of replaying this wait for good. Only a replay-safe call may run again.
-				let reraised = invocation.status != "COMPLETED"
+				let reraised = invocation.status != InvocationState::Completed
 					&& contract.replay_safe()
 					&& !contract.behavior.tenant_tool_call()
 					&& !resumed_operation
@@ -5842,7 +5981,7 @@ impl<'a> Executor<'a> {
 							Ok(ToolContinuation::AwaitApproval { approval_id }) if approval_id == approval
 						))
 					});
-				if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
+				if !reraised && invocation.status != InvocationState::Completed && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
 					let stored = store.finish_tool_result(run, token, &key, &output, boundary::counted(&output)).await?;
 					if boundary::is_journal_query(&stored) {
 						store.acknowledge_journal_query(outside, run).await?;

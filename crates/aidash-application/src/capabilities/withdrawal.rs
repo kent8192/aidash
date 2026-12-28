@@ -10,25 +10,33 @@ pub enum WithdrawalPlan {
 	Cancel(Snapshot),
 }
 
-pub fn plan_withdrawal(snapshot: &Snapshot) -> WithdrawalPlan {
+pub fn plan_withdrawal(snapshot: &Snapshot) -> Result<WithdrawalPlan> {
 	if !snapshot.active() {
-		return WithdrawalPlan::Skip;
+		return Ok(WithdrawalPlan::Skip);
 	}
 	if snapshot.never_dispatched() {
-		return WithdrawalPlan::Commit(snapshot.change(WriterStop::Confirmed));
+		return Ok(WithdrawalPlan::Commit(
+			snapshot.change(WriterStop::Confirmed)?,
+		));
 	}
 	if snapshot.marked_withdrawn() {
-		WithdrawalPlan::Cancel(snapshot.clone())
+		Ok(WithdrawalPlan::Cancel(snapshot.clone()))
 	} else {
-		WithdrawalPlan::Commit(snapshot.change(WriterStop::Unconfirmed))
+		Ok(WithdrawalPlan::Commit(
+			snapshot.change(WriterStop::Unconfirmed)?,
+		))
 	}
 }
 
-pub fn withdrawal_outcome(settled: &Snapshot, reply: &Value, stop: WriterStop) -> Option<Change> {
+pub fn withdrawal_outcome(
+	settled: &Snapshot,
+	reply: &Value,
+	stop: WriterStop,
+) -> Result<Option<Change>> {
 	if !settled.active() {
-		return None;
+		return Ok(None);
 	}
-	let mut change = settled.change(stop);
+	let mut change = settled.change(stop)?;
 	if settled.kind == aidash_domain::external_agent::TOOL {
 		if reply["history_truncated"] == true {
 			change.result["history_truncated"] = serde_json::json!(true);
@@ -40,7 +48,7 @@ pub fn withdrawal_outcome(settled: &Snapshot, reply: &Value, stop: WriterStop) -
 			}
 		}
 	}
-	Some(change)
+	Ok(Some(change))
 }
 
 pub enum CapturedStopPlan {
@@ -51,7 +59,7 @@ pub enum CapturedStopPlan {
 
 pub fn plan_captured_stop(snapshot: &Snapshot) -> Result<CapturedStopPlan> {
 	if aidash_domain::capabilities::operations::withdrawal::safe_to_erase(
-		&snapshot.state,
+		snapshot.state,
 		&snapshot.result,
 		snapshot.runner_instance.as_deref(),
 	) {
@@ -66,7 +74,7 @@ pub fn plan_captured_stop(snapshot: &Snapshot) -> Result<CapturedStopPlan> {
 		|| (snapshot.never_dispatched() && snapshot.runner_instance.is_none())
 	{
 		let mut change = if snapshot.active() {
-			snapshot.change(WriterStop::Confirmed)
+			snapshot.change(WriterStop::Confirmed)?
 		} else {
 			snapshot.confirm_terminal_stop(true)
 		};
@@ -83,19 +91,19 @@ pub fn captured_stop_outcome(
 	expected: &Snapshot,
 	current: &Snapshot,
 	stop: WriterStop,
-) -> Option<Change> {
+) -> Result<Option<Change>> {
 	if current != expected {
-		return None;
+		return Ok(None);
 	}
 	let mut change = if expected.active() {
-		expected.change(stop)
+		expected.change(stop)?
 	} else {
 		expected.confirm_terminal_stop(stop != WriterStop::Unconfirmed)
 	};
 	if expected.pod && stop != WriterStop::Unconfirmed {
 		change.result["runner_acknowledged"] = serde_json::json!(true);
 	}
-	Some(change)
+	Ok(Some(change))
 }
 
 /// End an operation whose authority is gone. A dispatched operation is marked
