@@ -216,6 +216,8 @@ pub(crate) async fn safety_paused(
 		}))
 }
 
+/// Whether a cancellation by `source` that cascades from the parent leaves this
+/// child paused for the authority that paused it (ADR 0227).
 pub(super) async fn protected_child(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
@@ -224,7 +226,9 @@ pub(super) async fn protected_child(
 	let Some((control, origin)) = lock_control(tx, run, LockMode::NoKeyUpdate).await? else {
 		return Ok(false);
 	};
-	if control != RunControl::Paused.as_str() {
+	// No pause outranks a Safety Stop, so its cancellation ends every member
+	// (ADR 0101, ADR 0110). A weaker caller leaves a stronger pause in place.
+	if control != RunControl::Paused.as_str() || source == ControlSource::DeploymentAdministrator {
 		return Ok(false);
 	}
 	let human_parent = source == ControlSource::Tenant;

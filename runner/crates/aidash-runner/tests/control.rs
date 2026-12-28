@@ -1792,6 +1792,99 @@ async fn a_late_stop_reaches_the_left_process_unless_only_waiting_commands_stop(
 	}
 }
 
+/// The health answer says only that admission is closed, so the log says why (#2698).
+#[tokio::test]
+async fn the_log_names_what_a_start_up_check_found() {
+	type Fault = fn(&mut Cluster);
+	let closed = |check: &str, causes: &[&str]| {
+		let mut found = vec![
+			"Runner start-up check failed".to_owned(),
+			format!("check=\"{check}\""),
+		];
+		found.extend(causes.iter().map(|cause| cause.to_string()));
+		(false, found)
+	};
+	let probed = |source: &str| json!({"resolved_image_source": null, "image_source": source});
+	let cases: [(Fault, Value, (bool, Vec<String>)); 6] = [
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-node-guard"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible node guard", "99.0.0", "space-stream"],
+			),
+		),
+		(
+			|cluster| cluster.incompatible_peer = Some("aidash-sandbox-tools"),
+			json!({}),
+			closed(
+				"prove_admission",
+				&["incompatible sandbox image", "99.0.0", "browser"],
+			),
+		),
+		(
+			|cluster| cluster.fail_probe.store(true, Ordering::SeqCst),
+			json!({}),
+			closed("prove_admission", &["isolation evidence mismatch"]),
+		),
+		(
+			|cluster| cluster.lose_guard.store(true, Ordering::SeqCst),
+			json!({}),
+			closed(
+				"prove_admission",
+				&[
+					"sandbox stop unconfirmed",
+					"after: no ready node guard on node test",
+				],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("imageVolume"),
+			closed(
+				"resolve_image_source",
+				&["Kubernetes ImageVolume probe failed: the probe Pod is Failed"],
+			),
+		),
+		(
+			|cluster| cluster.fail_image_probe.store(true, Ordering::SeqCst),
+			probed("auto"),
+			(
+				true,
+				vec![
+					"using the node cache".into(),
+					"the probe Pod is Failed".into(),
+				],
+			),
+		),
+	];
+	for (fault, overrides, (verified, found)) in cases {
+		let logs = Logs::default();
+		let captured = logs.clone();
+		let _subscriber = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.with_writer(move || captured.clone())
+				.finish(),
+		);
+		let root = tempfile::tempdir().unwrap();
+		let mut cluster = Cluster::default();
+		fault(&mut cluster);
+		let server = Server::start_with(&cluster, root.path(), overrides).await;
+		assert_eq!(
+			server.call("/v3/health", None).await["verified"],
+			verified,
+			"{found:?}"
+		);
+		let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+		assert!(
+			log.lines()
+				.any(|line| found.iter().all(|part| line.contains(part.as_str()))),
+			"no line with {found:?}:\n{log}"
+		);
+	}
+}
+
 #[tokio::test]
 async fn incompatible_live_peer_refuses_new_work() {
 	for peer in ["aidash-sandbox-tools", "aidash-node-guard"] {
