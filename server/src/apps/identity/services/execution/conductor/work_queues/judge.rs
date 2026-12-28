@@ -8094,7 +8094,7 @@ mod tests {
 		let (appended, _) = saved
 			.append_in(
 				&fed.store,
-				&mut **tx,
+				&mut *tx,
 				JournalChange::ItemParticipantBound {
 					queue: "pages".into(),
 					item: "p1".into(),
@@ -8129,7 +8129,7 @@ mod tests {
 			.await
 			.unwrap();
 		candidate.exec = saved.runtime.queues["pages"].executions["p1"].clone();
-		super::persist_state_in_tx(&mut **tx, card, saved)
+		super::persist_state_in_tx(&mut *tx, card, saved)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
