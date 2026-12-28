@@ -34,7 +34,7 @@ pub(crate) fn principal(actor: &Actor) -> Principal {
 	}
 }
 pub(crate) struct Scope<'a> {
-	pub tx: &'a mut dyn TransactionExecutor,
+	pub tx: &'a mut crate::database::native::Transaction,
 	pub actor: &'a Actor,
 	pub policy: Option<AccountPolicy>,
 }
@@ -68,7 +68,7 @@ impl DraftAuthority for Scope<'_> {
 	async fn lock_identity(&mut self) -> Result<()> {
 		if let Actor::Subject(identity) = self.actor {
 			identity
-				.lock_native(self.tx, false, self.policy.as_ref())
+				.lock_native(self.tx.checked_actor, self.tx, false, self.policy.as_ref())
 				.await?;
 		}
 		Ok(())
@@ -108,11 +108,8 @@ impl TenantActions {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		pool: &Pool,
-	) -> crate::Result<()> {
-		if let Actor::Subject(identity) = &self.actor {
-			identity.check_binding(outside, pool).await?;
-		}
-		Ok(())
+	) -> crate::Result<Option<Uuid>> {
+		self.actor.checked_source(outside, pool).await
 	}
 
 	pub(crate) fn new(actor: Actor, node_id: String) -> Self {
@@ -128,13 +125,16 @@ impl TenantActions {
 	pub(crate) async fn require(
 		&self,
 		tx: &mut dyn TransactionExecutor,
+		expected: Option<Uuid>,
 		policy: Option<&AccountPolicy>,
 		tenant: &str,
 		action: &str,
 		id: &str,
 	) -> crate::Result<()> {
 		let identity = self.actor.in_tenant(tenant)?;
-		let snapshot = identity.lock_native(&mut *tx, false, policy).await?;
+		let snapshot = identity
+			.lock_native(expected, &mut *tx, false, policy)
+			.await?;
 		let evaluation = Evaluation {
 			subject: identity.subject.clone(),
 			action: action.into(),

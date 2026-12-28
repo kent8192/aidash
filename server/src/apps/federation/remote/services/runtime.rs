@@ -2402,7 +2402,7 @@ impl Home {
 							aidash_domain::ForbiddenReason::WrongScope,
 						));
 					}
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **tx,
 						&task,
 						&owner,

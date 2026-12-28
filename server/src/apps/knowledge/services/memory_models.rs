@@ -13,7 +13,7 @@ use crate::{
 };
 use aidash_application::{OutsideTx, ports::memory::*};
 use aidash_domain::{
-	memory::{synthesis::Sources, *},
+	memory::{pipeline::ModelAttempt, synthesis::Sources, *},
 	model::ModelConfig,
 	provider::{InputFormat, ModelContext, ModelRequest, cache::MemoryRole},
 	registry::EntityRef,
@@ -1243,5 +1243,3 @@ mod replay_tests {
 		assert_eq!(one_day(None, None), None);
 	}
 }
-
-use aidash_domain::memory::pipeline::ModelAttempt;

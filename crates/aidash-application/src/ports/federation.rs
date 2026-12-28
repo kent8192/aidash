@@ -4,6 +4,18 @@ use aidash_domain::federation::route::Route;
 use async_trait::async_trait;
 use serde_json::Value;
 
+/// Check the Home binding in the transaction that already holds the Task lock.
+/// The adapter supplies the native transaction and error types.
+pub trait RemoteGoalGuard<Tx: ?Sized>: Sync {
+	type Error;
+
+	fn pinned(
+		&self,
+		tx: &mut Tx,
+		task_id: uuid::Uuid,
+	) -> impl Future<Output = std::result::Result<bool, Self::Error>> + Send;
+}
+
 /// Whether a peer's status is an answer that refuses a Read dependency check
 /// (#751). `5xx`, `408`, `425` and `429` say the peer could not answer now, and
 /// so does anything that is not a `4xx`; every other `4xx` is a refusal.

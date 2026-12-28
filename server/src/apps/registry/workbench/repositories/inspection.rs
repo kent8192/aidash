@@ -69,8 +69,10 @@ impl InspectionRepository for Repository<'_> {
 					aidash_domain::ForbiddenReason::ActorNotAllowed,
 				));
 			};
+			let checked = actor.checked_source(outside, &store.pool).await?;
 			NativeAccess::scoped_boxed_ordinary(outside, store, &identity, move |lease, _within| {
 				Box::pin(async move {
+					lease.tx.checked_actor = checked;
 					let mut scope = Scope {
 						policy,
 						lease,
@@ -95,7 +97,11 @@ impl InspectionScope for Scope<'_> {
 		let actor = self.actor.clone();
 		let policy = self.policy.clone();
 		aidash_application::registry::workbench::inspection::require(
-			&mut crate::bootstrap::draft_authority_scope(self.tx(), &actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(
+				self.lease.tx.native_mut(),
+				&actor,
+				policy,
+			),
 			reference,
 		)
 		.await
@@ -162,7 +168,11 @@ impl InspectionScope for Scope<'_> {
 		let actor = self.actor.clone();
 		let policy = self.policy.clone();
 		aidash_application::registry::workbench::authorize(
-			&mut crate::bootstrap::draft_authority_scope(self.tx(), &actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(
+				self.lease.tx.native_mut(),
+				&actor,
+				policy,
+			),
 			draft,
 			"agent_draft.read",
 			true,

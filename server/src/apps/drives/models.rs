@@ -459,6 +459,10 @@ pub enum PublicationState {
 	#[model_enum(value = "awaiting_review")]
 	#[serde(rename = "awaiting_review")]
 	AwaitingReview,
+	/// A review asked for changes, so the Run's proposal was withdrawn.
+	#[model_enum(value = "superseded")]
+	#[serde(rename = "superseded")]
+	Superseded,
 	#[model_enum(value = "finished")]
 	#[serde(rename = "finished")]
 	Finished,

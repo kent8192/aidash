@@ -5246,7 +5246,7 @@ mod tests {
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
-		assert_eq!(owner.subjects, [fx.identity.subject.clone()]);
+		assert_eq!(owner.subjects, std::slice::from_ref(&fx.identity.subject));
 		assert_eq!(owner.read_run, None);
 		assert_eq!(run_input_count(&mut **owner.tx, run).await, 1);
 		let error = owner
@@ -5524,7 +5524,13 @@ mod tests {
 			&self,
 			_: Uuid,
 		) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
-			panic!("an automatic retry must keep the saved origin")
+			// A new admission would see different epochs. Delivery must use (3, 2).
+			Ok(aidash_domain::accounts::DurableOrigin {
+				identity_id: self.source,
+				account_id: Some(self.source),
+				suspension_epoch: Some(4),
+				source_disable_epoch: Some(3),
+			})
 		}
 		async fn validate_bound_origin_within_t(
 			&self,
@@ -5547,14 +5553,14 @@ mod tests {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn cancelling_the_online_recipient_check_rolls_back_the_pass_prefix(
+	async fn cancelling_the_online_recipient_check_never_opens_the_pass(
 		#[future] database: DatabaseFixture,
 	) {
 		use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
 		use std::sync::Arc;
 
 		let mut fx = OutboxFixture::new(database.await).await;
-		let (mut saved, run, _, _) = held_result(&fx).await;
+		let (_, run, _, _) = held_result(&fx).await;
 		let source = Uuid::new_v4();
 		let mapping = Uuid::new_v4();
 		let issuer = "https://issuer.example.test";
@@ -5625,30 +5631,35 @@ mod tests {
 				personal_tenants: false,
 				demo_data: false,
 			}));
-		let f = fx._database.federation(fx.store.clone());
-		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
-		notify_run_caused(
-			&fx.store,
-			&mut owner.tx,
-			run,
-			&[aidash_domain::agent_result::NoticeText::agent("prefix")],
-			format!("{TEAM_NOTICE_PREFIX}prefix:{run}"),
-			saved.cause(),
-		)
-		.await
-		.unwrap();
-		assert_eq!(run_input_count(&mut **owner.tx, run).await, 2);
-		let mut retire = BTreeSet::new();
+		let mut pass = std::pin::pin!(Access::begin(&fx.store, &fx.identity));
 		tokio::select! {
-			result = native::borrowed(deliveries::recheck(&mut owner,&f,&mut retire,&mut saved)) => panic!("origin was bypassed: {result:?}"),
-			() = authority.entered.notified() => (),
-			() = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
+		  _ = &mut pass => panic!("origin was bypassed"),
+		  () = authority.entered.notified() => (),
+		  () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
 		}
-		let error = owner.finish(Ok(())).await.unwrap_err();
+		// Keep the suspended future alive while a concurrent revoker takes the row.
+		let mut revoker = fx._database.begin_fixture().await;
+		let query = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_identities"))
+			.and_where(Expr::col("id").eq(Expr::value(source)))
+			.to_owned();
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 		assert!(
-			format!("{error:?}").contains("cancelled before completion"),
-			"{error:?}"
+			lock_order::query_optional(
+				&mut *revoker,
+				LockResource::DashboardIdentities,
+				vec![LockKey::Uuid(source)],
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				query,
+				None,
+			)
+			.await
+			.unwrap()
+			.is_some()
 		);
+		revoker.rollback().await.unwrap();
 		assert_eq!(
 			crate::database::test_root(async |outside| fx
 				.store
@@ -6411,8 +6422,10 @@ mod tests {
 			classify_recipient_admission(&completed, false),
 			Err(BLOCKER_ENDED)
 		);
-		let mut finalizing = ToolCallState::default();
-		finalizing.finalizing = true;
+		let finalizing = ToolCallState {
+			finalizing: true,
+			..Default::default()
+		};
 		let closing = make_run(
 			RunState::ToolCall(Box::new(finalizing)),
 			RunControl::Active,

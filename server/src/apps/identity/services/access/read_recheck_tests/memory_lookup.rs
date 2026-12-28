@@ -94,6 +94,65 @@ impl Fixture {
 
 #[rstest]
 #[tokio::test]
+async fn reopened_worker_includes_another_subject_only_after_grant_binding(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::authorization::identity::OriginChecks;
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_insert_for_mode};
+	use reinhardt::query::{Alias, IntoValue};
+	let f = fixture(database.await, 0).await;
+	let grant = f
+		.memory_remote_grant(&aidash_domain::nodes::NodeName::derived("acme"))
+		.await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let before = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(!before.iter().any(|s| s == "reader"));
+	execute_insert_for_mode(
+		tx.as_mut(),
+		LockResource::AuthorizationRemoteExecution,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"grant_id",
+						"tenant",
+						"admission_id",
+						"task_id",
+						"task_revision",
+						"initial_task",
+						"human_requests",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(grant),
+					"acme".into(),
+					Uuid::new_v4().into(),
+					f.task.into(),
+					1_i64.into(),
+					IntoValue::into_value(json!({})),
+					IntoValue::into_value(json!([])),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let after = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(after.iter().any(|s| s == "reader"));
+	assert!(after.iter().any(|s| s == "worker"));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_filters_and_reauthorizes_every_page(#[future] database: DatabaseFixture) {
 	let f = fixture(database.await, 0).await;
 	f.document(1, "ops/a", "intro\n東京ＡＢＣ").await;
@@ -617,11 +676,8 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 			.unwrap();
 	}
 	let read = json!({"scope":"personal","path":"topics/restricted.md"});
-	assert_eq!(
-		f.lookup("memory_read", read.clone()).await.unwrap()["text"],
-		"text"
-	);
-	f.recheck().await.unwrap();
+	let other = json!({"scope":"personal","path":"topics/other.md"});
+	f.lookup("memory_read", other.clone()).await.unwrap();
 
 	let policy = async || -> (i64, Value) {
 		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
@@ -638,7 +694,8 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 		"actions": ["thread.read"],
 		"resources": {"kinds": ["thread"], "ids": [restricted]},
 	}));
-	f.replace_policy(revision, denied).await;
+	f.replace_policy(revision, denied.clone()).await;
+	// The Run holds nothing from the lost Thread yet, so only that is hidden.
 	assert!(matches!(
 		f.lookup("memory_read", read.clone()).await,
 		Err(Error::ForbiddenBecause(_))
@@ -654,8 +711,29 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 		.map(|entry| entry["path"].as_str().unwrap())
 		.collect();
 	assert_eq!(paths, ["topics/open.md", "topics/other.md"]);
-	// The Run already holds the text, so its Read Recheck stops it.
+	f.recheck().await.unwrap();
+
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed.clone()).await;
+	assert_eq!(
+		f.lookup("memory_read", read.clone()).await.unwrap()["text"],
+		"text"
+	);
+	f.recheck().await.unwrap();
+
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, denied).await;
+	assert!(matches!(
+		f.lookup("memory_read", read.clone()).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	// The Run already holds the text, so its Read Recheck stops it, and it may
+	// look up nothing else.
 	assert!(f.recheck().await.is_err());
+	assert!(matches!(
+		f.lookup("memory_read", other).await,
+		Err(Error::ForbiddenBecause(_))
+	));
 
 	let (revision, _) = policy().await;
 	f.replace_policy(revision, allowed).await;
@@ -816,6 +894,49 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 			"{path} must fail closed"
 		);
 	}
+	// Revoke thread.read without recording any withdrawal fence. The Run holds
+	// nothing from that Thread yet, so only what came from it is hidden.
+	let policy = async || -> (i64, Value) {
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(f.driver())
+			.await
+			.unwrap()
+	};
+	let (revision, allowed) = policy().await;
+	let mut denied = allowed.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "left-legacy-thread",
+		"effect": "deny",
+		"subjects": {"ids": ["reader"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [restricted]},
+	}));
+	f.replace_policy(revision, denied.clone()).await;
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must fail closed after thread.read revocation"
+		);
+	}
+	let list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let paths: Vec<_> = list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["topics/legacy-open.md"]);
+	f.recheck().await.unwrap();
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed.clone()).await;
+
 	let initial_list = f
 		.lookup("memory_list", json!({"scope":"personal"}))
 		.await
@@ -848,24 +969,9 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 	}
 	f.recheck().await.unwrap();
 
-	// Revoke thread.read without recording any withdrawal fence.
-	let policy = async || -> (i64, Value) {
-		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
-			.fetch_one(f.driver())
-			.await
-			.unwrap()
-	};
-	let (revision, allowed) = policy().await;
-	let mut denied = allowed.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({
-		"id": "left-legacy-thread",
-		"effect": "deny",
-		"subjects": {"ids": ["reader"]},
-		"actions": ["thread.read"],
-		"resources": {"kinds": ["thread"], "ids": [restricted]},
-	}));
+	// The Run holds what it read, so losing the Thread now stops the Run too.
+	let (revision, _) = policy().await;
 	f.replace_policy(revision, denied).await;
-
 	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
 		assert!(
 			matches!(
@@ -876,17 +982,6 @@ async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_a
 			"{path} must fail closed after thread.read revocation"
 		);
 	}
-	let list = f
-		.lookup("memory_list", json!({"scope":"personal"}))
-		.await
-		.unwrap();
-	let paths: Vec<_> = list["entries"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.map(|entry| entry["path"].as_str().unwrap())
-		.collect();
-	assert_eq!(paths, ["topics/legacy-open.md"]);
 	assert!(f.recheck().await.is_err());
 
 	// Restoring thread.read restores recoverable sources while keeping unrecoverable closed.
