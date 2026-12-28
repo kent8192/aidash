@@ -588,7 +588,7 @@ async fn closing_extraction_statement_count_is_independent_of_registry_pins(
 			let entry = json!({
 				"id":id, "version":"1.0.0", "kind":"agent",
 				"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+				"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 			});
 			sqlx::query(
 				"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0','agent',$2)",
@@ -2850,7 +2850,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		(
 			"fixture",
 			"agent",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}),
 		),
 	] {
 		sqlx::query(
@@ -3156,7 +3156,7 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	let entry: crate::registry::Entry = serde_json::from_value(json!({
 		"id":"fixture", "version":"1.0.0", "kind":"agent",
 		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"exposure":{"version":"deferred@1"}}
 	})).unwrap();
 	sqlx::query(
 		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,$2,'agent',$3)",

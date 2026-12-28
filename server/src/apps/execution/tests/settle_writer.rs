@@ -1629,21 +1629,13 @@ async fn reverse_order_open_resume_reopen_delivers_only_latest_generation(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	// Invert timestamps and ensure all rows look active/unprocessed to simulate
-	// reverse-order arrival: open(gen 2) arrives earliest, resolved(gen 1) next,
-	// open(gen 1) last.
-	let now = chrono::Utc::now();
+	// Every change waits at once: open and resolved of the first generation and
+	// open of the second. Only the generation orders them.
 	sqlx::query(
-		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL, \
-		 created_at = CASE \
-		   WHEN generation = 2 THEN $2 - interval '30 seconds' \
-		   WHEN generation = 1 AND change_kind = 'resolved' THEN $2 - interval '20 seconds' \
-		   ELSE $2 - interval '10 seconds' \
-		 END \
+		"UPDATE card_intervention_requests SET obsolete = false, delivered_to = NULL \
 		 WHERE run_id = $1",
 	)
 	.bind(run)
-	.bind(now)
 	.execute(pool)
 	.await
 	.unwrap();

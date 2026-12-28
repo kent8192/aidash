@@ -24,7 +24,12 @@ async fn hold(
 		"execution_task_layer_commands" => LockResource::ExecutionTaskLayerCommands,
 		other => panic!("unmapped lock table in test fixture: {other}"),
 	};
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	// The holder is another session, so its transaction begins on a task of its
+	// own: the caller starts roots while it holds the row.
+	let (pool, scope) = (rig.store.control_pool.clone(), rig.scope.clone());
+	let mut tx = tokio::spawn(async move { pool.begin(&scope).await.unwrap() })
+		.await
+		.unwrap();
 	lock_order::query_one(
 		&mut *tx,
 		resource,
