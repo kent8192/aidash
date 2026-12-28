@@ -646,6 +646,8 @@ def app_values(cluster, identity, output, release, sha, settings):
             "runtimeClass": {"create": True, "name": "aidash-gvisor-" + identity},
             "installer": {"enabled": True, "image": control},
             "guard": {"enabled": True, "image": control},
+            # GKE's own CSI class. Task Layers must not share a Node's 50 GB boot disk (ADR 0278).
+            "pods": {"storageClassName": "standard-rwo"},
             "runner": {
                 "enabled": True,
                 "replicas": 2 if identity == PRODUCTION else 1,

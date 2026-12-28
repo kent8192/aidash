@@ -62,6 +62,7 @@ run "isolated_regional_production" {
       length(google_service_account.nodes) == 0 &&
       google_container_node_pool.system.node_config[0].service_account == "aidash-gke-nodes@aidash-production-fixture.iam.gserviceaccount.com" &&
       google_container_node_pool.system.node_count == 1 &&
+      google_container_node_pool.system.node_locations == toset(["us-central1-a", "us-central1-b"]) &&
       google_container_node_pool.system.node_config[0].resource_labels.lifecycle == "production" &&
       output.environments.production.hostname == "aidash.run" &&
       cloudflare_dns_record.environment["production"].name == "aidash.run"

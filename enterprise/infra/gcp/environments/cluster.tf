@@ -153,12 +153,13 @@ resource "google_container_cluster" "aidash" {
   ]
 }
 
-// Untainted cluster add-ons run here only while some Environment runs.
+// Untainted cluster add-ons run here only while some Environment runs: one node
+// in each zone, because no other pool admits kube-dns when a zone is lost.
 resource "google_container_node_pool" "system" {
   name           = "aidash-system"
   location       = google_container_cluster.aidash.location
   cluster        = google_container_cluster.aidash.name
-  node_locations = [local.zone]
+  node_locations = local.node_locations
   node_count     = local.any_running ? 1 : 0
   dynamic "network_config" {
     for_each = length(var.egress_ip_groups) > 0 ? [google_compute_subnetwork.aidash.id] : []

@@ -39,7 +39,8 @@ stateless `Deployment` with zero retained PVCs (ADR 0276). Each Environment owns
   dedicated GCS buckets (`-capabilities` for capability blobs and upload staging,
   and versioned `-memory-ledger` for the independent Home revocation ledger).
 
-A small untainted E2 system pool runs one node only while any Environment runs.
+A small untainted E2 system pool runs one node per zone, two in production, only
+while any Environment runs.
 Boot disks are bounded (system 30 GB `pd-standard`, Environment nodes 50 GB
 `pd-balanced`). Stateless NATS JetStream (`StorageType::Memory`, `R=3` in
 production, `R=1` in nonproduction) and the stateless Caddy edge come from

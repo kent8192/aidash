@@ -647,6 +647,7 @@ class SealAndMigrationTests(unittest.TestCase):
         self.assertEqual(app_vals["memoryRecovery"]["backend"], "gcs")
         self.assertEqual(app_vals["memoryRecovery"]["bucket"], "aidash-production-memory-ledger")
         self.assertEqual(app_vals["execution"]["runner"]["replicas"], 2)
+        self.assertEqual(app_vals["execution"]["pods"]["storageClassName"], "standard-rwo")
         self.assertEqual(env_vals["nats"]["replicas"], 3)
         self.assertEqual(env_vals["edge"]["replicas"], 2)
         self.assertEqual(env_vals["edge"]["tlsSecret"], kube.EDGE_TLS_SECRET)
