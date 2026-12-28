@@ -592,7 +592,7 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(scope["with_coverage"], "false")
         self.assertEqual(
             set(json.loads(scope["required_jobs"])),
-            {"lint", "licensing", "rust-lint", "build-server-release", "build-rust-tests",
+            {"lint", "licensing", "rust-lint", "build-server-release",
              "rust-tests", "collaboration-ui", "browser", "enterprise-web"},
         )
 
