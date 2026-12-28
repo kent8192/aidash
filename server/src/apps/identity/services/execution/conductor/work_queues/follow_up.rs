@@ -458,14 +458,90 @@ async fn spawn_follow_up_task_in(
 	};
 	let creator_run = RunInput::read_run(&mut **access.tx, creator_run_id).await?;
 	let creator_meta = creator_run.metadata();
-	let pinned_model = state
+	let exec_ref = state
 		.runtime
 		.queues
 		.get(&request.queue)
-		.and_then(|q| q.executions.get(&request.item))
-		.and_then(|e| e.pinned())
-		.and_then(|pin| pin.bindings.get(&request.producer.participant))
-		.and_then(|b| b.model.clone());
+		.and_then(|q| q.executions.get(&request.item));
+	let pinned_ref = exec_ref.and_then(|e| e.pinned());
+	let saved_external_seat = exec_ref
+		.and_then(|e| e.participants.get(&request.producer.participant))
+		.and_then(|p| p.external_agent.clone());
+	let external_seat = if let Some(seat) = saved_external_seat {
+		Some(seat)
+	} else {
+		let doc_and_rev = pinned_ref
+			.map(|pin| (&pin.document, pin.revision))
+			.or_else(|| {
+				state
+					.state
+					.topology
+					.as_ref()
+					.map(|t| (&t.document, state.state.revision))
+			});
+		match doc_and_rev.and_then(|(doc, rev)| {
+			doc.participants
+				.iter()
+				.find(|p| p.id() == request.producer.participant)
+				.map(|p| (p, rev))
+		}) {
+			Some((
+				aidash_domain::topology::Participant::ExternalAgent { external_agent, .. },
+				topology_revision,
+			)) => {
+				let reference = aidash_domain::registry::EntityRef::parse_short(external_agent)
+					.filter(|r| !r.is_latest())
+					.ok_or_else(|| {
+						Error::Internal("a pinned Participant reference does not parse".into())
+					})?;
+				let entry = crate::authorization::catalog::resolve(
+					access,
+					&reference,
+					"external_agent",
+					"agent.execute",
+				)
+				.await?;
+				let harness: aidash_domain::external_agent::Harness =
+					serde_json::from_value(entry.config.get("harness").cloned().ok_or_else(
+						|| Error::Internal("a pinned external Agent declares no harness".into()),
+					)?)?;
+				let model = entry
+					.config
+					.get("model")
+					.and_then(Value::as_str)
+					.map(str::to_owned);
+				let guidance = entry
+					.config
+					.get("guidance")
+					.and_then(Value::as_str)
+					.map(str::to_owned);
+				Some(aidash_domain::external_agent::ExternalAgentSnapshot {
+					entry: EntityRef::from(&entry),
+					harness,
+					model,
+					guidance,
+					auth_mode:
+						aidash_domain::external_agent::ExternalAgentAuthMode::for_harness_and_offering(
+							harness,
+							f.store.offering,
+						),
+					authorization:
+						aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+							seat_id: request.producer.participant.clone(),
+							topology_revision,
+						},
+				})
+			}
+			_ => None,
+		}
+	};
+	let pinned_model = if external_seat.is_some() {
+		None
+	} else {
+		pinned_ref
+			.and_then(|pin| pin.bindings.get(&request.producer.participant))
+			.and_then(|b| b.model.clone())
+	};
 
 	let title = format!(
 		"Follow-up: {}/{}/{}",
@@ -499,6 +575,7 @@ async fn spawn_follow_up_task_in(
 			&title,
 			&prompt,
 			pinned_model,
+			external_seat.as_ref(),
 			request.task_id,
 		)
 		.await;

@@ -1986,9 +1986,9 @@ impl State {
 					.and_then(|q| q.executions.get_mut(item))
 					.and_then(|e| e.acceptance_wait.as_mut())
 					.ok_or(Refusal::StaleHolder)?;
-				if now >= wait.deadline {
-					return Err(Refusal::StaleHolder);
-				}
+				// Allow exhausting the remaining wait budget once the deadline
+				// has passed so Conductor referral completes cleanly instead of
+				// aborting reconciliation on every subsequent pass.
 				wait.remaining = wait.remaining.checked_sub(1).ok_or(Refusal::StaleHolder)?;
 			}
 			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => {

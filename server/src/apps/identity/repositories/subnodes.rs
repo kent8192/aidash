@@ -1219,6 +1219,7 @@ impl Management<'_> {
 		title: &str,
 		request: &str,
 		task_model: Option<aidash_domain::TaskModel>,
+		external_seat: Option<&aidash_domain::external_agent::ExternalAgentSnapshot>,
 		task_id: Uuid,
 	) -> Result<(Uuid, EntityRef)> {
 		self.task_for_with_parent(
@@ -1234,7 +1235,7 @@ impl Management<'_> {
 			None,
 			None,
 			None,
-			None,
+			external_seat,
 			Some(task_id),
 			Some(run.id),
 		)

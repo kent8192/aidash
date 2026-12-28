@@ -415,7 +415,7 @@ pub(crate) async fn record_follow_up_additions_in(
 	let graph = load_graph_in(&mut **tx, tenant, root).await?;
 	let task_attempt = AttemptId::for_task(task.id, 0);
 	let run_attempt = AttemptId::for_run(run_id, 0);
-	let mut additions: BTreeSet<DeliverableId> = graph
+	let candidates: BTreeSet<DeliverableId> = graph
 		.produced()
 		.values()
 		.filter(|p| {
@@ -424,24 +424,23 @@ pub(crate) async fn record_follow_up_additions_in(
 		})
 		.map(ProducedDeliverable::id)
 		.collect();
-	for id in handed_over_in(&mut **tx, &graph, task.id).await? {
-		if id != original {
-			additions.insert(id);
-		}
-	}
-	if additions.is_empty() || !graph.produced().contains_key(&original) {
-		return Ok(additions);
+	if candidates.is_empty() || !graph.produced().contains_key(&original) {
+		return Ok(BTreeSet::new());
 	}
 	let defect = super::format_reason_or_default(defect_reason, "Delivery follow-up amendment");
-	for &amendment in &additions {
-		if graph.produced().contains_key(&amendment) {
-			let link = aidash_domain::settlement::CorrectiveLink {
-				original,
-				amendment,
-				defect: defect.clone(),
-			};
-			super::record_corrective_link_in(&mut **tx, tenant, root, &link).await?;
+	let mut validator = graph.clone();
+	let mut additions = BTreeSet::new();
+	for amendment in candidates {
+		let link = aidash_domain::settlement::CorrectiveLink {
+			original,
+			amendment,
+			defect: defect.clone(),
+		};
+		if validator.record_corrective_link(link.clone()).is_err() {
+			continue;
 		}
+		super::record_corrective_link_in(&mut **tx, tenant, root, &link).await?;
+		additions.insert(amendment);
 	}
 	Ok(additions)
 }

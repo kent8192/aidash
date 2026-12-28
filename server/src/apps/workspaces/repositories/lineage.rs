@@ -483,6 +483,8 @@ pub(crate) async fn record_corrective_link_in(
 	root_task_id: Uuid,
 	link: &CorrectiveLink,
 ) -> Result<()> {
+	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
+	graph.record_corrective_link(link.clone())?;
 	let event = LineageEvent::of_content(KIND_CORRECTIVE_LINK, Some(link.amendment), link)?;
 	append_event_in(tx, tenant, root_task_id, event).await?;
 	Ok(())
