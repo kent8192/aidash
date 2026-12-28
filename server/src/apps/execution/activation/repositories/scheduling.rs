@@ -1096,16 +1096,8 @@ async fn read_input_after(
 	seq: i64,
 	filter: InputWakeFilter,
 ) -> Result<bool> {
-	let mut newer = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("run_inputs"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("seq").gt(Expr::value(seq)))
-		.to_owned();
-	let condition = wait_events::inputs(filter);
-	if !condition.is_empty() {
-		newer.cond_where(condition);
-	}
+	let mut newer = wait_events::waking_inputs(run, seq, filter);
+	newer.expr(Expr::value(1_i64));
 	exists(reader, newer).await
 }
 
