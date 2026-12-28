@@ -146,7 +146,7 @@ pub(crate) fn spawn_cloud_sql_token_refresher(
 	}
 	static TOKEN_REFRESH_DRAINS: std::sync::LazyLock<aidash_application::task_group::RunDrains> =
 		std::sync::LazyLock::new(aidash_application::task_group::RunDrains::new);
-	let _ = super::provider_io::spawn_detached_under(
+	if let Err(error) = super::provider_io::spawn_detached_under(
 		TOKEN_REFRESH_DRAINS.service_slot("cloud_sql_token_refresher"),
 		async move {
 			let mut delay = Duration::from_secs(300);
@@ -167,7 +167,9 @@ pub(crate) fn spawn_cloud_sql_token_refresher(
 				}
 			}
 		},
-	);
+	) {
+		tracing::error!(%error, "failed to spawn Cloud SQL IAM token refresher");
+	}
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

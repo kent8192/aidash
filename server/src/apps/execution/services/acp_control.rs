@@ -381,83 +381,264 @@ pub(crate) async fn put_raw_blob_from_reader(
 	.await
 }
 
+/// Delete superseded `core_blob_references` matching `ref_targets` (restricted
+/// to `locked_digests`, never removing `keep_digest` for exact replacement
+/// holders), mark newly unreferenced `core_blobs` rows in `core_blob_deletions`
+/// with `catalogued = false`, remove their `core_blobs` rows, and return the
+/// total quota credit to offset the replacement charge in the same transaction.
+async fn reclaim_superseded_refs_tx(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	keep_digest: &str,
+	ref_targets: &[(&str, &str, bool)],
+	locked_digests: &std::collections::BTreeSet<String>,
+) -> Result<i64> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let mut removed_digests = std::collections::BTreeSet::new();
+	for &(target_kind, target_holder, is_like) in ref_targets {
+		let mut del = Query::delete();
+		del.from_table(Alias::new("core_blob_references"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+			.and_where(Expr::col(Alias::new("holder_kind")).eq(target_kind))
+			.and_where(if is_like {
+				Expr::col(Alias::new("holder_id")).like(target_holder)
+			} else {
+				Expr::col(Alias::new("holder_id")).eq(target_holder)
+			})
+			.and_where(
+				Expr::col(Alias::new("digest")).is_in(locked_digests.iter().map(String::as_str)),
+			);
+		if !is_like {
+			del.and_where(Expr::col(Alias::new("digest")).ne(keep_digest));
+		}
+		// orm-query-exception: consumes superseded ACP holder references atomically with quota conversion.
+		let delete_sql = format!("{} RETURNING digest", del.to_string(PostgresQueryBuilder));
+		let batch: Vec<String> = crate::database::native::query_scalar(&delete_sql)
+			.scalar_all(&mut **tx)
+			.await?;
+		removed_digests.extend(batch);
+	}
+	let mut credit: i64 = 0;
+	for old_digest in removed_digests {
+		if old_digest == keep_digest {
+			continue;
+		}
+		if super::super::repositories::blob_fencing::deleting(tx, tenant, &old_digest).await? {
+			continue;
+		}
+		let blob_row = Query::select()
+			.columns([Alias::new("size"), Alias::new("storage_generation")])
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(old_digest.as_str())))
+			.to_owned();
+		let locked = lock_order::query_optional(
+			tx.as_mut(),
+			LockResource::CoreBlobs,
+			vec![LockKey::Text(format!("{tenant}:{old_digest}"))],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			blob_row,
+			None,
+		)
+		.await?;
+		let Some(locked) = locked else {
+			continue;
+		};
+		let unowned: Option<String> = crate::database::native::query_scalar(
+			&super::super::repositories::reclamation::unreferenced_blobs_query()
+				.column(Alias::new("digest"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(old_digest.as_str())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		if unowned.is_none() {
+			continue;
+		}
+		let old_size: i64 = locked.try_get("size")?;
+		let old_gen: i64 = locked.try_get("storage_generation")?;
+		let parsed_old: Digest = old_digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		// Mark `catalogued = false` because its quota credit is applied
+		// immediately in the caller's net delta; background deletion removes
+		// only the physical object bytes.
+		super::super::repositories::blob_fencing::deletion::mark(
+			tx,
+			tenant,
+			parsed_old,
+			StorageGeneration::from_column(old_gen)?,
+			old_size,
+			false,
+		)
+		.await?;
+		// orm-query-exception: removes the unreferenced superseded blob catalogue row in the same conversion transaction.
+		let drop_blob_sql = Query::delete()
+			.from_table(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(old_digest.as_str())))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&drop_blob_sql)
+			.execute(&mut **tx)
+			.await?;
+		credit = credit
+			.checked_add(old_size)
+			.ok_or_else(|| Error::Invalid("ACP quota credit overflow".into()))?;
+	}
+	Ok(credit)
+}
+
+/// Publish a new ACP blob reference inside `tx`, locking sorted `AdvisoryBlob`
+/// digests (rank 2060), crediting unreferenced superseded references, and
+/// applying only the net retained-byte delta to `core_quotas.used_bytes`.
 #[allow(clippy::too_many_arguments)]
-async fn put_raw_blob_from_reader_inner(
-	outside: &mut OutsideTx,
-	store: &Store,
+async fn publish_acp_blob_tx(
+	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	holder_kind: &str,
 	holder_id: &str,
+	digest_str: &str,
+	size_i64: i64,
+	target_generation: StorageGeneration,
+	reservation_id: Uuid,
+	ref_id: Uuid,
+	ref_targets: &[(&str, &str, bool)],
+	candidate_digests: &std::collections::BTreeSet<String>,
+) -> Result<(StorageGeneration, bool)> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let mut lock_digests = std::collections::BTreeSet::new();
+	lock_digests.insert(digest_str.to_owned());
+	lock_digests.extend(candidate_digests.iter().cloned());
+	for lock_target in &lock_digests {
+		super::super::repositories::blob_fencing::lock_digest(tx, tenant, lock_target).await?;
+	}
+	super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, digest_str).await?;
+	let credit = if !ref_targets.is_empty() && !candidate_digests.is_empty() {
+		reclaim_superseded_refs_tx(tx, tenant, digest_str, ref_targets, &lock_digests).await?
+	} else {
+		0
+	};
+	let (chosen_generation, redundant) =
+		match super::super::repositories::blob_fencing::catalogued(tx, tenant, digest_str).await? {
+			Some((stored_size, generation)) if stored_size == size_i64 => {
+				if credit > 0 {
+					super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+						tx,
+						tenant,
+						-credit,
+						"used_bytes",
+						false,
+						0,
+					)
+					.await?;
+				}
+				(generation, true)
+			}
+			Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+			None => {
+				let net_delta = size_i64
+					.checked_sub(credit)
+					.ok_or_else(|| Error::Invalid("ACP quota delta overflow".into()))?;
+				if net_delta != 0 {
+					super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+						tx,
+						tenant,
+						net_delta,
+						"used_bytes",
+						false,
+						0,
+					)
+					.await?;
+				}
+				// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
+				let blob_sql = Query::insert()
+					.into_table(Alias::new("core_blobs"))
+					.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
+					.values_expr(vec![
+						Expr::value(tenant).into(),
+						Expr::value(digest_str).into(),
+						Expr::value(size_i64).into(),
+						Expr::value(target_generation.get()).into(),
+					])
+					.map_err(Error::Invalid)?
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&blob_sql)
+					.execute(&mut **tx)
+					.await?;
+				// orm-query-exception: consumes the promoted ACP upload reservation row in the same transaction.
+				let drop_res = Query::delete()
+					.from_table(Alias::new("core_blob_uploads"))
+					.and_where(Expr::col(Alias::new("id")).eq(reservation_id))
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&drop_res)
+					.execute(&mut **tx)
+					.await?;
+				(target_generation, false)
+			}
+		};
+	// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
+	let ref_sql = Query::insert()
+		.into_table(Alias::new("core_blob_references"))
+		.columns(["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
+		.values_expr(vec![
+			Expr::value(ref_id).into(),
+			Expr::value(tenant).into(),
+			Expr::value(digest_str).into(),
+			Expr::value(holder_kind).into(),
+			Expr::value(holder_id).into(),
+		])
+		.map_err(Error::Invalid)?
+		.on_conflict(
+			OnConflict::columns(["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
+				.do_nothing()
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&ref_sql)
+		.execute(&mut **tx)
+		.await?;
+	Ok((chosen_generation, redundant))
+}
+
+/// Reserve `target_generation` (unless already catalogued) and upload `reader`
+/// outside any database transaction. Returns `(needs_upload, existing_generation)`.
+#[allow(clippy::too_many_arguments)]
+async fn reserve_and_upload_acp_blob(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
 	digest: Digest,
+	digest_str: &str,
 	size: u64,
+	size_i64: i64,
+	target_generation: StorageGeneration,
+	reservation_id: Uuid,
 	reader: aidash_application::ports::blob_store::BlobReader,
-	chunk_conversion: Option<(&str, &std::collections::BTreeSet<String>)>,
-) -> Result<StoredBlobEntry> {
-	// Register both the object and its live `core_blob_references` row in the
-	// same transaction so `reclamation::unreferenced_blobs_query` and
-	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
-	// inputs, outputs, credentials, and session archives (ADR 0279).
-	// When `chunk_conversion` is supplied (chunked output assembly), temporary
-	// `acp_output_chunk` references are deleted and unreferenced chunk bytes are
-	// credited inside the same publish transaction so only the net retained
-	// delta is checked against quota.
-	let digest_str = digest.to_string();
-	let size_i64 = i64::try_from(size)
-		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
-	let ref_id = Uuid::new_v4();
-	let reservation_id = Uuid::new_v4();
-	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
+) -> Result<(bool, Option<StorageGeneration>)> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let is_conversion = chunk_conversion.is_some();
 	let existing = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
-				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
-			super::super::repositories::blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
-			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
+			super::super::repositories::blob_fencing::lock_digest(tx, tenant, digest_str).await?;
+			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, digest_str)
 				.await?;
-			match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
+			match super::super::repositories::blob_fencing::catalogued(tx, tenant, digest_str)
 				.await?
 			{
-				Some((stored_size, generation)) if stored_size == size_i64 => {
-					if !is_conversion {
-						// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
-						let ref_sql = Query::insert()
-							.into_table(Alias::new("core_blob_references"))
-							.columns(
-								["id", "tenant", "digest", "holder_kind", "holder_id"]
-									.map(Alias::new),
-							)
-							.values_expr(vec![
-								Expr::value(ref_id).into(),
-								Expr::value(tenant).into(),
-								Expr::value(digest_str.as_str()).into(),
-								Expr::value(holder_kind).into(),
-								Expr::value(holder_id).into(),
-							])
-							.map_err(Error::Invalid)?
-							.on_conflict(
-								OnConflict::columns(
-									["tenant", "digest", "holder_kind", "holder_id"]
-										.map(Alias::new),
-								)
-								.do_nothing()
-								.to_owned(),
-							)
-							.to_string(PostgresQueryBuilder);
-						crate::database::native::query(&ref_sql)
-							.execute(&mut **tx)
-							.await?;
-					}
-					Ok(Some(generation))
-				}
+				Some((stored_size, generation)) if stored_size == size_i64 => Ok(Some(generation)),
 				Some(_) => Err(Error::Conflict("OBJECT_INTEGRITY".into())),
 				None => {
-					// Reserve the fresh generation before writing to BlobStore so a
-					// quota refusal, DB error, or crash leaves a recoverable upload
-					// reservation instead of an untracked orphan object.
 					// orm-query-exception: registers a leased staging reservation in core_blob_uploads before external I/O.
 					let reserve_sql = Query::insert()
 						.into_table(Alias::new("core_blob_uploads"))
@@ -477,7 +658,7 @@ async fn put_raw_blob_from_reader_inner(
 							Expr::value(reservation_id).into(),
 							Expr::value(tenant).into(),
 							Expr::value(size_i64).into(),
-							Expr::value(digest_str.as_str()).into(),
+							Expr::value(digest_str).into(),
 							Expr::value("object").into(),
 							Expr::value(target_generation.get()).into(),
 							reinhardt::query::SimpleExpr::Custom(
@@ -494,19 +675,45 @@ async fn put_raw_blob_from_reader_inner(
 			}
 		})
 		.await?;
-	if let Some(generation) = existing
-		&& !is_conversion
-	{
-		return Ok(StoredBlobEntry {
-			digest: digest_str,
-			size,
-			storage_generation: Some(generation.get()),
-		});
-	}
 	let needs_upload = existing.is_none();
+	if needs_upload {
+		let blobs = store.capabilities.blob_store().await?;
+		if let Err(err) = blobs
+			.put_generation(outside, tenant, digest, size, target_generation, reader)
+			.await
+		{
+			cleanup_acp_upload(
+				outside,
+				store,
+				tenant,
+				digest,
+				target_generation,
+				reservation_id,
+			)
+			.await;
+			return Err(err.into());
+		}
+	}
+	Ok((needs_upload, existing))
+}
 
-	let blobs = store.capabilities.blob_store().await?;
-	let delete_reservation = async |outside: &mut OutsideTx| {
+async fn cleanup_acp_upload(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	digest: Digest,
+	target_generation: StorageGeneration,
+	reservation_id: Uuid,
+) {
+	let Ok(blobs) = store.capabilities.blob_store().await else {
+		return;
+	};
+	if blobs
+		.delete_generation(outside, tenant, digest, target_generation)
+		.await
+		.is_ok()
+		&& let Ok(scope) = TenancyScope::tenant(tenant)
+	{
 		let _ = store
 			.pool
 			.atomic_with(outside, &scope, async |tx| {
@@ -524,252 +731,124 @@ async fn put_raw_blob_from_reader_inner(
 				Ok(())
 			})
 			.await;
-	};
-	if needs_upload
-		&& let Err(err) = blobs
-			.put_generation(outside, tenant, digest, size, target_generation, reader)
-			.await
-	{
-		if blobs
-			.delete_generation(outside, tenant, digest, target_generation)
-			.await
-			.is_ok()
-		{
-			delete_reservation(outside).await;
-		}
-		return Err(err.into());
 	}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_raw_blob_from_reader_inner(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	holder_kind: &str,
+	holder_id: &str,
+	digest: Digest,
+	size: u64,
+	reader: aidash_application::ports::blob_store::BlobReader,
+	chunk_conversion: Option<(&str, &std::collections::BTreeSet<String>)>,
+) -> Result<StoredBlobEntry> {
+	// Register both the object and its live `core_blob_references` row in the
+	// same transaction so `reclamation::unreferenced_blobs_query` and
+	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
+	// inputs, outputs, credentials, and session archives (ADR 0279).
+	let digest_str = digest.to_string();
+	let size_i64 = i64::try_from(size)
+		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
+	let ref_id = Uuid::new_v4();
+	let reservation_id = Uuid::new_v4();
+	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
+	let scope = TenancyScope::tenant(tenant)?;
+	let (needs_upload, existing) = reserve_and_upload_acp_blob(
+		outside,
+		store,
+		tenant,
+		digest,
+		&digest_str,
+		size,
+		size_i64,
+		target_generation,
+		reservation_id,
+		reader,
+	)
+	.await?;
+	if existing.is_some() && chunk_conversion.is_none() {
+		let (chosen, _) = store
+			.pool
+			.atomic_with(outside, &scope, async |tx| {
+				publish_acp_blob_tx(
+					tx,
+					tenant,
+					holder_kind,
+					holder_id,
+					&digest_str,
+					size_i64,
+					target_generation,
+					reservation_id,
+					ref_id,
+					&[],
+					&std::collections::BTreeSet::new(),
+				)
+				.await
+			})
+			.await?;
+		return Ok(StoredBlobEntry {
+			digest: digest_str,
+			size,
+			storage_generation: Some(chosen.get()),
+		});
+	}
+	let ref_targets: Vec<(&str, &str, bool)> = chunk_conversion
+		.map(|(prefix, _)| vec![("acp_output_chunk", prefix, true)])
+		.unwrap_or_default();
+	let empty_candidates = std::collections::BTreeSet::new();
+	let candidate_digests = chunk_conversion
+		.map(|(_, digests)| digests)
+		.unwrap_or(&empty_candidates);
 	let publish_result = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
-			use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
-			use reinhardt::query::{
-				Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query,
-				QueryStatementBuilder,
-			};
-			let mut lock_digests = std::collections::BTreeSet::new();
-			lock_digests.insert(digest_str.clone());
-			if let Some((_, chunk_digests)) = chunk_conversion {
-				lock_digests.extend(chunk_digests.iter().cloned());
-			}
-			for lock_target in &lock_digests {
-				super::super::repositories::blob_fencing::lock_digest(tx, tenant, lock_target)
-					.await?;
-			}
-			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
-				.await?;
-			let mut chunk_credit: i64 = 0;
-			if let Some((chunk_prefix, chunk_digests)) = chunk_conversion
-				&& !chunk_digests.is_empty()
-			{
-				// orm-query-exception: consumes this output's temporary chunk references atomically with quota conversion.
-				let delete_chunks_sql = format!(
-					"{} RETURNING digest",
-					Query::delete()
-						.from_table(Alias::new("core_blob_references"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-						.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
-						.and_where(Expr::col(Alias::new("holder_id")).like(chunk_prefix))
-						.and_where(
-							Expr::col(Alias::new("digest"))
-								.is_in(chunk_digests.iter().map(String::as_str)),
-						)
-						.to_string(PostgresQueryBuilder)
-				);
-				let removed_digests: Vec<String> =
-					crate::database::native::query_scalar(&delete_chunks_sql)
-						.scalar_all(&mut **tx)
-						.await?;
-				let unique_removed: std::collections::BTreeSet<String> =
-					removed_digests.into_iter().collect();
-				for chunk_digest in unique_removed {
-					if chunk_digest == digest_str {
-						continue;
-					}
-					if super::super::repositories::blob_fencing::deleting(tx, tenant, &chunk_digest)
-						.await?
-					{
-						continue;
-					}
-					let blob_row = Query::select()
-						.columns([Alias::new("size"), Alias::new("storage_generation")])
-						.from(Alias::new("core_blobs"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-						.and_where(
-							Expr::col(Alias::new("digest")).eq(Expr::value(chunk_digest.as_str())),
-						)
-						.to_owned();
-					let locked = lock_order::query_optional(
-						tx.as_mut(),
-						LockResource::CoreBlobs,
-						vec![LockKey::Text(format!("{tenant}:{chunk_digest}"))],
-						LockMode::Update,
-						Some(NonBlocking::SkipLocked),
-						blob_row,
-						None,
-					)
-					.await?;
-					let Some(locked) = locked else {
-						continue;
-					};
-					let unowned: Option<String> = crate::database::native::query_scalar(
-						&super::super::repositories::reclamation::unreferenced_blobs_query()
-							.column(Alias::new("digest"))
-							.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-							.and_where(
-								Expr::col(Alias::new("digest"))
-									.eq(Expr::value(chunk_digest.as_str())),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?;
-					if unowned.is_none() {
-						continue;
-					}
-					let chunk_size: i64 = locked.try_get("size")?;
-					let chunk_gen: i64 = locked.try_get("storage_generation")?;
-					let parsed_chunk: Digest = chunk_digest
-						.parse()
-						.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-					// Mark `catalogued = false` because its quota credit is
-					// applied immediately below; background deletion removes
-					// only the physical object bytes.
-					super::super::repositories::blob_fencing::deletion::mark(
-						tx,
-						tenant,
-						parsed_chunk,
-						StorageGeneration::from_column(chunk_gen)?,
-						chunk_size,
-						false,
-					)
-					.await?;
-					// orm-query-exception: removes the unreferenced chunk catalogue row in the same conversion transaction.
-					let drop_blob_sql = Query::delete()
-						.from_table(Alias::new("core_blobs"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-						.and_where(
-							Expr::col(Alias::new("digest")).eq(Expr::value(chunk_digest.as_str())),
-						)
-						.to_string(PostgresQueryBuilder);
-					crate::database::native::query(&drop_blob_sql)
-						.execute(&mut **tx)
-						.await?;
-					chunk_credit = chunk_credit
-						.checked_add(chunk_size)
-						.ok_or_else(|| Error::Invalid("ACP chunk quota credit overflow".into()))?;
-				}
-			}
-			let (chosen_generation, redundant) =
-				match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
-					.await?
-				{
-					Some((stored_size, generation)) if stored_size == size_i64 => {
-						if chunk_credit > 0 {
-							super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
-								tx,
-								tenant,
-								-chunk_credit,
-								"used_bytes",
-								false,
-								0,
-							)
-							.await?;
-						}
-						(generation, true)
-					}
-					Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
-					None => {
-						let net_delta = size_i64.checked_sub(chunk_credit).ok_or_else(|| {
-							Error::Invalid("ACP output quota delta overflow".into())
-						})?;
-						if net_delta != 0 {
-							super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
-								tx,
-								tenant,
-								net_delta,
-								"used_bytes",
-								false,
-								0,
-							)
-							.await?;
-						}
-						// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
-						let blob_sql = Query::insert()
-							.into_table(Alias::new("core_blobs"))
-							.columns(
-								["tenant", "digest", "size", "storage_generation"].map(Alias::new),
-							)
-							.values_expr(vec![
-								Expr::value(tenant).into(),
-								Expr::value(digest_str.as_str()).into(),
-								Expr::value(size_i64).into(),
-								Expr::value(target_generation.get()).into(),
-							])
-							.map_err(Error::Invalid)?
-							.to_string(PostgresQueryBuilder);
-						crate::database::native::query(&blob_sql)
-							.execute(&mut **tx)
-							.await?;
-						// orm-query-exception: consumes the promoted ACP upload reservation row in the same transaction.
-						let drop_res = Query::delete()
-							.from_table(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("id")).eq(reservation_id))
-							.to_string(PostgresQueryBuilder);
-						crate::database::native::query(&drop_res)
-							.execute(&mut **tx)
-							.await?;
-						(target_generation, false)
-					}
-				};
-			// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
-			let ref_sql = Query::insert()
-				.into_table(Alias::new("core_blob_references"))
-				.columns(["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
-				.values_expr(vec![
-					Expr::value(ref_id).into(),
-					Expr::value(tenant).into(),
-					Expr::value(digest_str.as_str()).into(),
-					Expr::value(holder_kind).into(),
-					Expr::value(holder_id).into(),
-				])
-				.map_err(Error::Invalid)?
-				.on_conflict(
-					OnConflict::columns(
-						["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
-					)
-					.do_nothing()
-					.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			crate::database::native::query(&ref_sql)
-				.execute(&mut **tx)
-				.await?;
-			Ok((chosen_generation, redundant))
+			publish_acp_blob_tx(
+				tx,
+				tenant,
+				holder_kind,
+				holder_id,
+				&digest_str,
+				size_i64,
+				target_generation,
+				reservation_id,
+				ref_id,
+				&ref_targets,
+				candidate_digests,
+			)
+			.await
 		})
 		.await;
 	let (chosen_generation, redundant) = match publish_result {
 		Ok(outcome) => outcome,
 		Err(err) => {
-			if needs_upload
-				&& blobs
-					.delete_generation(outside, tenant, digest, target_generation)
-					.await
-					.is_ok()
-			{
-				delete_reservation(outside).await;
+			if needs_upload {
+				cleanup_acp_upload(
+					outside,
+					store,
+					tenant,
+					digest,
+					target_generation,
+					reservation_id,
+				)
+				.await;
 			}
 			return Err(err);
 		}
 	};
-	if needs_upload
-		&& redundant
-		&& blobs
-			.delete_generation(outside, tenant, digest, target_generation)
-			.await
-			.is_ok()
-	{
-		delete_reservation(outside).await;
+	if needs_upload && redundant {
+		cleanup_acp_upload(
+			outside,
+			store,
+			tenant,
+			digest,
+			target_generation,
+			reservation_id,
+		)
+		.await;
 	}
 	Ok(StoredBlobEntry {
 		digest: digest_str,
@@ -1326,47 +1405,152 @@ pub(crate) async fn put_profile(
 	} else {
 		claims.credential_generation
 	};
-	let bundle_ref = put_encrypted_blob(
+	let bundle_owner = profile.scope_key();
+	let generation = save_profile_bundle_atomically(
 		outside,
 		&runtime.store,
 		&runtime.config.transaction_seed_key,
-		&claims.tenant,
-		"profile",
-		&profile.scope_key(),
+		&profile,
+		&bundle_owner,
+		claims.operation_id,
 		target_generation,
+		is_sign_in,
 		&plaintext,
 		now,
 	)
 	.await?;
-	let bundle_digest = bundle_ref.digest.clone();
-	let scope = TenancyScope::tenant(&claims.tenant)?;
-	let generation = runtime
-		.store
-		.control_pool
-		.scoped_with(outside, &scope, async |tx| {
-			external_agent_profiles::save_profile_bundle(
-				tx.as_mut(),
-				&profile,
-				claims.operation_id,
+	Ok(json!({ "saved": true, "credential_generation": generation }))
+}
+
+/// Encrypt and atomically replace a profile bundle inside one transaction
+/// (`ExternalAgentProfiles` -> sorted `AdvisoryBlob` -> `CoreBlobs` ->
+/// `core_quotas`), converting unreferenced superseded bundle bytes before
+/// checking the net quota delta while preserving checkout-lease and
+/// `credential_generation` checks (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+async fn save_profile_bundle_atomically(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	profile: &AcpProfileKey,
+	owner: &str,
+	operation_id: Uuid,
+	seal_generation: u64,
+	is_sign_in: bool,
+	plaintext: &[u8],
+	now: DateTime<Utc>,
+) -> Result<u64> {
+	let tenant = profile.tenant.as_str();
+	let (nonce_b64, ciphertext) = seal_bundle(
+		seed_key,
+		tenant,
+		"profile",
+		owner,
+		seal_generation,
+		plaintext,
+	)?;
+	let digest = Digest::from_bytes(Sha256::digest(&ciphertext).into());
+	let digest_str = digest.to_string();
+	let size = ciphertext.len() as u64;
+	let size_i64 = i64::try_from(size)
+		.map_err(|_| Error::Invalid("ACP profile bundle exceeds limit".into()))?;
+	let ref_id = Uuid::new_v4();
+	let reservation_id = Uuid::new_v4();
+	let target_storage_gen = super::super::repositories::blob_fencing::fresh_generation();
+	let (needs_upload, _) = reserve_and_upload_acp_blob(
+		outside,
+		store,
+		tenant,
+		digest,
+		&digest_str,
+		size,
+		size_i64,
+		target_storage_gen,
+		reservation_id,
+		Box::pin(std::io::Cursor::new(ciphertext)),
+	)
+	.await?;
+	let bundle_ref = EncryptedBundleRef {
+		digest: digest_str.clone(),
+		bytes: size,
+		nonce_b64,
+		generation: seal_generation,
+		storage_generation: Some(target_storage_gen.get()),
+		updated_at: now,
+	};
+	let scope = TenancyScope::tenant(tenant)?;
+	let redundant = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let redundant_flag = redundant.clone();
+	let owner_owned = owner.to_owned();
+	let tenant_owned = tenant.to_owned();
+	let publish_result = store
+		.pool
+		.atomic_with(outside, &scope, async |tx| {
+			external_agent_profiles::save_profile_bundle_with(
+				tx,
+				profile,
+				operation_id,
 				bundle_ref,
 				is_sign_in,
 				now,
+				move |tx, previous_digest| {
+					Box::pin(async move {
+						let mut candidates = std::collections::BTreeSet::new();
+						if let Some(prev) = previous_digest {
+							candidates.insert(prev);
+						}
+						let targets = [("acp_profile", owner_owned.as_str(), false)];
+						let (chosen, was_redundant) = publish_acp_blob_tx(
+							tx,
+							&tenant_owned,
+							"acp_profile",
+							&owner_owned,
+							&digest_str,
+							size_i64,
+							target_storage_gen,
+							reservation_id,
+							ref_id,
+							&targets,
+							&candidates,
+						)
+						.await?;
+						redundant_flag.store(was_redundant, std::sync::atomic::Ordering::Release);
+						Ok(Some(chosen.get()))
+					})
+				},
 			)
 			.await
 		})
-		.await?;
-	// Release references to superseded profile bundles only after the new
-	// generation is durably committed in PostgreSQL.
-	release_acp_blob_refs(
-		outside,
-		&runtime.store,
-		&claims.tenant,
-		"acp_profile",
-		&profile.scope_key(),
-		Some(&bundle_digest),
-	)
-	.await?;
-	Ok(json!({ "saved": true, "credential_generation": generation }))
+		.await;
+	let generation = match publish_result {
+		Ok(generation) => generation,
+		Err(err) => {
+			if needs_upload {
+				cleanup_acp_upload(
+					outside,
+					store,
+					tenant,
+					digest,
+					target_storage_gen,
+					reservation_id,
+				)
+				.await;
+			}
+			return Err(err);
+		}
+	};
+	if needs_upload && redundant.load(std::sync::atomic::Ordering::Acquire) {
+		cleanup_acp_upload(
+			outside,
+			store,
+			tenant,
+			digest,
+			target_storage_gen,
+			reservation_id,
+		)
+		.await;
+	}
+	Ok(generation)
 }
 
 pub(crate) async fn get_session(
@@ -1415,72 +1599,123 @@ pub(crate) async fn put_session(
 	let profile = claims.profile_key()?;
 	let owner = format!("{}:{}", claims.run_id, claims.operation_id);
 	let now = Utc::now();
-	let bundle_ref = put_encrypted_blob(
-		outside,
-		&runtime.store,
+	let (nonce_b64, ciphertext) = seal_bundle(
 		&runtime.config.transaction_seed_key,
 		&claims.tenant,
 		"session",
 		&owner,
 		1,
 		&plaintext,
-		now,
-	)
-	.await?;
-	let scope = TenancyScope::tenant(&claims.tenant)?;
-	let saved_digest = bundle_ref.digest.clone();
-	let saved_bytes = bundle_ref.bytes;
-	let mut evicted_owners = Vec::new();
-	runtime
-		.store
-		.control_pool
-		.scoped_with(outside, &scope, async |tx| {
-			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
-				state.session_archives.insert(
-					claims.operation_id,
-					StoredSessionArchive {
-						bundle: bundle_ref,
-						owner: owner.clone(),
-					},
-				);
-				while state.session_archives.len() > MAX_SESSION_ARCHIVES_PER_PROFILE {
-					let oldest = state
-						.session_archives
-						.iter()
-						.min_by_key(|(_, entry)| entry.bundle.updated_at)
-						.map(|(id, _)| *id);
-					let Some(id) = oldest else {
-						break;
-					};
-					if let Some(removed) = state.session_archives.remove(&id) {
-						evicted_owners.push(removed.owner);
-					}
-				}
-				Ok(())
-			})
-			.await
-		})
-		.await?;
-	// Release references to superseded copies for this owner and any evicted session archives.
-	release_acp_blob_refs(
+	)?;
+	let digest = Digest::from_bytes(Sha256::digest(&ciphertext).into());
+	let saved_digest = digest.to_string();
+	let saved_bytes = ciphertext.len() as u64;
+	let size_i64 = i64::try_from(saved_bytes)
+		.map_err(|_| Error::Invalid("ACP session archive exceeds limit".into()))?;
+	let ref_id = Uuid::new_v4();
+	let reservation_id = Uuid::new_v4();
+	let target_storage_gen = super::super::repositories::blob_fencing::fresh_generation();
+	let (needs_upload, _) = reserve_and_upload_acp_blob(
 		outside,
 		&runtime.store,
 		&claims.tenant,
-		"acp_session",
-		&owner,
-		Some(&saved_digest),
+		digest,
+		&saved_digest,
+		saved_bytes,
+		size_i64,
+		target_storage_gen,
+		reservation_id,
+		Box::pin(std::io::Cursor::new(ciphertext)),
 	)
 	.await?;
-	for evicted in evicted_owners {
-		release_acp_blob_refs(
+	let bundle_ref = EncryptedBundleRef {
+		digest: saved_digest.clone(),
+		bytes: saved_bytes,
+		nonce_b64,
+		generation: 1,
+		storage_generation: Some(target_storage_gen.get()),
+		updated_at: now,
+	};
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let redundant = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let redundant_flag = redundant.clone();
+	let owner_owned = owner.clone();
+	let tenant_owned = claims.tenant.clone();
+	let saved_digest_for_tx = saved_digest.clone();
+	let publish_result = runtime
+		.store
+		.pool
+		.atomic_with(outside, &scope, async |tx| {
+			external_agent_profiles::save_session_archive_with(
+				tx,
+				&profile,
+				claims.operation_id,
+				owner_owned.clone(),
+				bundle_ref,
+				MAX_SESSION_ARCHIVES_PER_PROFILE,
+				now,
+				move |tx, previous_digest, evicted| {
+					Box::pin(async move {
+						let mut candidates = std::collections::BTreeSet::new();
+						if let Some(prev) = previous_digest {
+							candidates.insert(prev);
+						}
+						let mut target_owners = Vec::with_capacity(1 + evicted.len());
+						target_owners.push(owner_owned.clone());
+						for (evicted_owner, evicted_digest) in evicted {
+							candidates.insert(evicted_digest);
+							target_owners.push(evicted_owner);
+						}
+						let targets: Vec<(&str, &str, bool)> = target_owners
+							.iter()
+							.map(|h| ("acp_session", h.as_str(), false))
+							.collect();
+						let (chosen, was_redundant) = publish_acp_blob_tx(
+							tx,
+							&tenant_owned,
+							"acp_session",
+							&owner_owned,
+							&saved_digest_for_tx,
+							size_i64,
+							target_storage_gen,
+							reservation_id,
+							ref_id,
+							&targets,
+							&candidates,
+						)
+						.await?;
+						redundant_flag.store(was_redundant, std::sync::atomic::Ordering::Release);
+						Ok(Some(chosen.get()))
+					})
+				},
+			)
+			.await
+		})
+		.await;
+	if let Err(err) = publish_result {
+		if needs_upload {
+			cleanup_acp_upload(
+				outside,
+				&runtime.store,
+				&claims.tenant,
+				digest,
+				target_storage_gen,
+				reservation_id,
+			)
+			.await;
+		}
+		return Err(err);
+	}
+	if needs_upload && redundant.load(std::sync::atomic::Ordering::Acquire) {
+		cleanup_acp_upload(
 			outside,
 			&runtime.store,
 			&claims.tenant,
-			"acp_session",
-			&evicted,
-			None,
+			digest,
+			target_storage_gen,
+			reservation_id,
 		)
-		.await?;
+		.await;
 	}
 	Ok(json!({ "saved": true, "digest": saved_digest, "bytes": saved_bytes }))
 }
@@ -2710,5 +2945,174 @@ mod tests {
 		assert!(failed.is_err());
 		assert_eq!(used_bytes(&store, tenant).await, 160);
 		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix2).await, 2);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn profile_bundle_replacement_converts_quota_atomically_within_tight_limit(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+
+		let db = database.await;
+		let tenant = "acp-profile-quota";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-profile-quota").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut profile_cfg = (*store.capabilities.0).clone();
+		profile_cfg.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(profile_cfg).unwrap().with_blob_store(blobs);
+		// 80-byte plaintext -> 96-byte AES-256-GCM ciphertext (+16-byte tag).
+		// Limit 100 leaves only 4 bytes free after the initial save (< 96).
+		set_retained_limit(&store, tenant, 100).await;
+
+		let seed = [7u8; 32];
+		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let owner = profile.scope_key();
+		let op1 = Uuid::new_v4();
+		let now = Utc::now();
+		let payload1 = vec![b'p'; 80];
+		let payload2 = vec![b'q'; 80];
+
+		let gen1 = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside, &store, &seed, &profile, &owner, op1, 1, true, &payload1, now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(gen1, 1);
+		assert_eq!(used_bytes(&store, tenant).await, 96);
+
+		// Replacing an 80-byte profile when only 4 bytes remain must convert the
+		// old ciphertext quota atomically instead of charging 192 bytes.
+		let gen2 = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside, &store, &seed, &profile, &owner, op1, 1, false, &payload2, now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(gen2, 1);
+		assert_eq!(used_bytes(&store, tenant).await, 96);
+
+		// Retry with another same-sized payload stays idempotent at 96 bytes.
+		let gen3 = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside, &store, &seed, &profile, &owner, op1, 1, false, &payload2, now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(gen3, 1);
+		assert_eq!(used_bytes(&store, tenant).await, 96);
+
+		// Acquire a checkout lease owned by op_owner; another op must be refused
+		// without changing the stored bundle, generation, or quota.
+		let op_owner = Uuid::new_v4();
+		let op_stale = Uuid::new_v4();
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					external_agent_profiles::acquire_profile_checkout_lease(
+						tx.as_mut(),
+						&profile,
+						op_owner,
+						300,
+						now,
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		let stale_err = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside, &store, &seed, &profile, &owner, op_stale, 1, false, &payload1, now,
+			)
+			.await
+		})
+		.await;
+		assert!(stale_err.is_err());
+		assert_eq!(used_bytes(&store, tenant).await, 96);
+
+		// If the existing bundle digest is also referenced by another holder,
+		// it must not be reclaimed or credited, so replacing under limit 100
+		// fails and leaves the old bundle and quota intact.
+		let current_digest: String = crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					let loaded =
+						external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile)
+							.await?
+							.unwrap();
+					let extra_ref_id = Uuid::new_v4();
+					let ref_sql = Query::insert()
+						.into_table(Alias::new("core_blob_references"))
+						.columns(
+							["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
+						)
+						.values_expr(vec![
+							Expr::value(extra_ref_id).into(),
+							Expr::value(tenant).into(),
+							Expr::value(loaded.1.digest.as_str()).into(),
+							Expr::value("acp_input").into(),
+							Expr::value("shared-profile-holder").into(),
+						])
+						.unwrap()
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&ref_sql)
+						.execute(&mut **tx)
+						.await?;
+					Ok(loaded.1.digest)
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		let shared_err = crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside, &store, &seed, &profile, &owner, op_owner, 2, true, &payload1, now,
+			)
+			.await
+		})
+		.await;
+		assert!(shared_err.is_err());
+		assert_eq!(used_bytes(&store, tenant).await, 96);
+		let retained_digest = crate::database::test_root(async |outside| {
+			store
+				.pool
+				.atomic_with(outside, &scope, async |tx| {
+					Ok(
+						external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile)
+							.await?
+							.unwrap()
+							.1
+							.digest,
+					)
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(retained_digest, current_digest);
 	}
 }

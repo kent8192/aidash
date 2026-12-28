@@ -2389,18 +2389,25 @@ pub(crate) async fn load_profile_bundle(
 		.map(|bundle| (generation, bundle)))
 }
 
-/// Persist an updated encrypted `/profile` bundle reference (and optionally
-/// increment `credential_generation` after sign-in), verifying any active
-/// checkout lease belongs to `operation_id` (ADR 0279).
-pub(crate) async fn save_profile_bundle(
-	tx: &mut dyn TransactionExecutor,
+/// Persist an updated encrypted `/profile` bundle reference atomically with
+/// caller-supplied blob/quota conversion while holding the Profile row lock
+/// (`ExternalAgentProfiles`, rank 2005). Preserves checkout-lease ownership
+/// checks and monotonic `credential_generation` bumps (ADR 0279).
+pub(crate) async fn save_profile_bundle_with(
+	tx: &mut crate::database::native::Transaction,
 	profile: &AcpProfileKey,
 	operation_id: Uuid,
 	mut bundle: EncryptedBundleRef,
 	bump_generation: bool,
 	now: DateTime<Utc>,
+	on_replace: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		Option<String>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
 ) -> Result<u64> {
-	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
 	if let Some(existing) = &locked.state.checkout_lease
 		&& existing.operation_id != operation_id
 		&& existing.expires_at > now
@@ -2411,6 +2418,14 @@ pub(crate) async fn save_profile_bundle(
 	if bump_generation {
 		generation = generation.saturating_add(1);
 		locked.row.credential_generation = stored_generation(generation);
+	}
+	let previous_digest = locked
+		.state
+		.profile_bundle
+		.as_ref()
+		.map(|b| b.digest.clone());
+	if let Some(storage_generation) = on_replace(tx, previous_digest).await? {
+		bundle.storage_generation = Some(storage_generation);
 	}
 	bundle.generation = generation;
 	bundle.updated_at = now;
@@ -2423,8 +2438,66 @@ pub(crate) async fn save_profile_bundle(
 	{
 		locked.state.checkout_lease = None;
 	}
-	locked.save(&mut *tx, now).await?;
+	locked.save(tx.as_mut(), now).await?;
 	Ok(generation)
+}
+
+/// Persist an updated encrypted `/session` archive reference (evicting oldest
+/// archives past `max_archives`) atomically with caller-supplied blob/quota
+/// conversion while holding the Profile row lock (`ExternalAgentProfiles`,
+/// rank 2005) (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_session_archive_with(
+	tx: &mut crate::database::native::Transaction,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	owner: String,
+	mut bundle: EncryptedBundleRef,
+	max_archives: usize,
+	now: DateTime<Utc>,
+	on_replace: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		Option<String>,
+		Vec<(String, String)>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
+) -> Result<EncryptedBundleRef> {
+	let mut locked = Locked::load_or_create(tx.as_mut(), profile).await?;
+	let previous_digest = locked
+		.state
+		.session_archives
+		.get(&operation_id)
+		.map(|entry| entry.bundle.digest.clone());
+	let mut evicted = Vec::new();
+	let mut probe_times: Vec<(Uuid, DateTime<Utc>)> = locked
+		.state
+		.session_archives
+		.iter()
+		.filter(|(id, _)| **id != operation_id)
+		.map(|(id, entry)| (*id, entry.bundle.updated_at))
+		.collect();
+	probe_times.sort_by_key(|(_, at)| *at);
+	let total_after = probe_times.len() + 1;
+	if total_after > max_archives {
+		let drop_count = total_after - max_archives;
+		for (old_id, _) in probe_times.into_iter().take(drop_count) {
+			if let Some(removed) = locked.state.session_archives.remove(&old_id) {
+				evicted.push((removed.owner, removed.bundle.digest));
+			}
+		}
+	}
+	if let Some(storage_generation) = on_replace(tx, previous_digest, evicted).await? {
+		bundle.storage_generation = Some(storage_generation);
+	}
+	bundle.updated_at = now;
+	let saved = bundle.clone();
+	locked
+		.state
+		.session_archives
+		.insert(operation_id, StoredSessionArchive { bundle, owner });
+	locked.save(tx.as_mut(), now).await?;
+	Ok(saved)
 }
 
 /// Read the current `ProfileCoordinatorState` and `credential_generation` under
