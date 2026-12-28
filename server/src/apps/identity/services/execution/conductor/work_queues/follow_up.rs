@@ -338,7 +338,7 @@ pub(crate) async fn ask(
 					&mut **access.tx,
 					JournalChange::DeliveryFollowUp(event.clone()),
 					journal_key,
-					Some(run.task_id),
+					None,
 					now,
 				)
 				.await?;
@@ -530,7 +530,7 @@ async fn spawn_follow_up_task_in(
 				run_id,
 			}),
 			format!("delivery-follow-up-started:{}", request.request_id),
-			Some(task_id),
+			None,
 			now,
 		)
 		.await?;
@@ -615,7 +615,7 @@ async fn deliver_private_reply_in(
 				run_id: request.question.origin.run_id,
 			}),
 			format!("delivery-follow-up-delivered:{}", request.request_id),
-			Some(request.question.origin.task_id),
+			None,
 			now,
 		)
 		.await?;
@@ -714,7 +714,7 @@ pub(super) async fn on_task_settled(
 					reason: Closure::Cancelled,
 				}),
 				format!("delivery-follow-up-closed:{}", request.request_id),
-				Some(task.id),
+				None,
 				now,
 			)
 			.await?;
@@ -782,7 +782,7 @@ pub(super) async fn on_task_settled(
 						"delivery-follow-up-closed:{}:{:?}",
 						request.request_id, reason
 					),
-					Some(task.id),
+					None,
 					now,
 				)
 				.await?;
@@ -828,7 +828,7 @@ pub(super) async fn on_task_settled(
 				&mut **tx,
 				JournalChange::DeliveryFollowUp(completed),
 				format!("delivery-follow-up-completed:{}", request.request_id),
-				Some(task.id),
+				None,
 				now,
 			)
 			.await?;
@@ -1020,7 +1020,7 @@ pub(super) async fn reconcile(
 						run_id: req.question.origin.run_id,
 					}),
 					format!("delivery-follow-up-observed:{}", req.request_id),
-					Some(req.question.origin.task_id),
+					None,
 					now,
 				)
 				.await?;
