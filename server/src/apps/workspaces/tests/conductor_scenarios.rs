@@ -1,4 +1,6 @@
 //! Real worker, local scripted provider, and authenticated Card APIs.
+// rstest 0.26.1 drops function-level allows from tests with cases.
+#![allow(clippy::too_many_arguments)]
 use crate::common::tool_receipt as receipt;
 use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;

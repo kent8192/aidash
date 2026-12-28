@@ -2853,6 +2853,7 @@ async fn advance_head_event(
 	}
 }
 
+#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 async fn mark_pending_outcome(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,

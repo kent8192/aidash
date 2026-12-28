@@ -1121,12 +1121,10 @@ async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
 	});
 	for remote in [false, true] {
 		let sources = snapshot(&mut catalog, &config, remote).await.unwrap();
-		for operation in [SKILL_ASSET_READ] {
-			assert_eq!(
-				sources.operation(operation).unwrap().origin,
-				BindingOrigin::SkillSupport,
-			);
-		}
+		assert_eq!(
+			sources.operation(SKILL_ASSET_READ).unwrap().origin,
+			BindingOrigin::SkillSupport,
+		);
 	}
 	config.remove_default.push(SKILL_ASSET_READ.into());
 	for remote in [false, true] {

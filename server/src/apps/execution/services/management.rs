@@ -652,6 +652,7 @@ impl HarnessManagement {
 	}
 
 	/// Display-only Inference Progress of one Run, resumable by `progress_seq`.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn run_inference_stream(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

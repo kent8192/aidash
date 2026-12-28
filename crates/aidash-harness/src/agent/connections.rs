@@ -212,6 +212,7 @@ impl Executor<'_> {
 		Ok(true)
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(super) async fn builtin_connection_wait(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

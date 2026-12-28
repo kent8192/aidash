@@ -100,7 +100,7 @@ pub async fn process(
 					)
 					.await
 					.unwrap_or(false);
-				image = read;
+				image = *read;
 				checked = Some(CheckedPoint { point, present });
 			}
 		}
@@ -168,7 +168,7 @@ enum PreparedIndexOutcome {
 	ReadImage(PlannedImage),
 	/// The entry's point must be looked up before the entry can be prepared.
 	/// Carries back the image read for it, if any.
-	CheckPoint(IndexedPoint, Option<ReadImage>),
+	CheckPoint(IndexedPoint, Box<Option<ReadImage>>),
 	Ready(Box<PreparedIndex>),
 	Handled,
 	Skipped,
@@ -328,7 +328,7 @@ async fn prepare_index(
 						bytes: Ok(image.bytes),
 					}),
 				};
-				return Ok(PreparedIndexOutcome::CheckPoint(point, read));
+				return Ok(PreparedIndexOutcome::CheckPoint(point, Box::new(read)));
 			}
 		}
 	}

@@ -5274,6 +5274,7 @@ impl WorkerAuthority {
 		self.restored(outside, held, result).await
 	}
 
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub async fn assign(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -6059,6 +6060,7 @@ impl WorkerAuthority {
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub async fn delegate_selected(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

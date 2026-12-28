@@ -193,6 +193,7 @@ impl NodeRegistrations {
 	/// The calls waiting for the people who hold the lists of the registration at `node` of
 	/// `source_node`: remote Runs this Node hosts for that Home, and Remote Grants this Node issued
 	/// to that receiving Node. Only holders of `node.federation_tools.manage` read them.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn tool_asks(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

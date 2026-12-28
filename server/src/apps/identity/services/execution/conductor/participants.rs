@@ -236,6 +236,7 @@ pub(super) async fn check(
 }
 
 impl super::WorkerAuthority {
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn ask_participant(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

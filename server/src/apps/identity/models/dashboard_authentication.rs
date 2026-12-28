@@ -483,6 +483,7 @@ impl DashboardSession {
 	}
 
 	#[tracing::instrument(skip_all)]
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn start(
 		outside: &mut aidash_application::OutsideTx,
 		db: &Pool,
