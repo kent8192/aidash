@@ -27,6 +27,11 @@ FROM (VALUES
 ) AS rows (id, key, source);
 INSERT INTO semantic_points (id, tenant, entry_id, collection)
 SELECT gen_random_uuid(), 'acme', id, 'fixture' FROM semantic_entries;
+-- Rows of the retired kind are older than `registry_active_kind`, which is NOT
+-- VALID and so keeps them. Lift it only while this fixture writes them.
+CREATE TEMP TABLE active_kind AS SELECT pg_get_constraintdef(oid) AS def
+    FROM pg_constraint WHERE conname = 'registry_active_kind' AND conrelid = 'public.registry'::regclass;
+ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind;
 INSERT INTO registry (tenant, id, version, kind, metadata)
 VALUES
     ('acme', 'model', '1.0.0', 'model', '{"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Model"},"schema":{"type":"object"},"config":{"provider":"openrouter","model_id":"anthropic/model","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}'),
@@ -144,4 +149,8 @@ VALUES
         "third_party_restricted": true,
         "thread_id": "00000000-0000-0000-0000-000000000105"
     }'::jsonb);
+DO $$ BEGIN
+    EXECUTE (SELECT 'ALTER TABLE public.registry ADD CONSTRAINT registry_active_kind ' || def FROM active_kind);
+END $$;
+DROP TABLE active_kind;
 SET session_replication_role = origin;

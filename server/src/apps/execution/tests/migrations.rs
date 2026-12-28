@@ -2928,13 +2928,17 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 	let installed: aidash_domain::registry::Entry = serde_json::from_value(stored.clone()).unwrap();
 	let _: aidash_domain::registry::bindings::AgentBindings =
 		serde_json::from_value(installed.config).unwrap();
+	// An Agent stored without an exposure policy stays readable, but
+	// registry/0145 no longer admits it. Name one, so only `cluster` decides.
+	let mut current = stored["config"].clone();
+	current["exposure"] = json!({"version": "deferred@1"});
 	let accepts: bool = sqlx::query_scalar("SELECT public.aidash_agent_bindings_is_valid($1)")
-		.bind(&stored["config"])
+		.bind(&current)
 		.fetch_one(&mut *tx)
 		.await
 		.unwrap();
 	assert!(accepts);
-	let mut old = stored["config"].clone();
+	let mut old = current;
 	old["cluster"] = serde_json::Value::Null;
 	let accepts_old: bool = sqlx::query_scalar("SELECT public.aidash_agent_bindings_is_valid($1)")
 		.bind(&old)
@@ -4901,7 +4905,7 @@ async fn agent_default_removals_agree_with_rust(#[future] fresh_database: Migrat
 		(json!(["compaction"]), false, false),
 		(json!(["unknown"]), false, false),
 	] {
-		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","remove_default":removals});
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","exposure":{"version":"deferred@1"},"remove_default":removals});
 		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
 			config.clone(),
 		)
@@ -5012,7 +5016,7 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
+	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","exposure":{"version":"deferred@1"}});
 	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":"accepted-inputs-first@1"});
 	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
 	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
@@ -8203,8 +8207,21 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		&db.owner_url,
 		directory,
 		&[
+			// The whole chain after 0137: a later migration without its
+			// predecessor would run before the schema it changes.
 			("registry", "0138_retire_exposure_budgets_and_unload"),
 			("registry", "0139_prompt_cache_ttl"),
+			("registry", "0140_script_tools_descriptor"),
+			("registry", "0141_script_tools"),
+			("registry", "0142_script_tools_rls"),
+			("registry", "0143_script_tools_state"),
+			("registry", "0144_model_family"),
+			("registry", "0145_deferred_exposure"),
+			("registry", "0146_app_kind_and_tools"),
+			("registry", "0147_app_kind_state"),
+			("registry", "0148_script_tool_flows"),
+			("registry", "0149_script_tool_flows_rls"),
+			("registry", "0150_script_tool_flows_state"),
 		],
 	)
 	.arg("migrate")
@@ -11988,7 +12005,7 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	}
 	let agent = |remove_default| {
 		json!({"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Work","remove_default":remove_default})
+			"instructions":"Work","exposure":{"version":"deferred@1"},"remove_default":remove_default})
 	};
 	let accepts_agent = async |remove_default| {
 		contract_accepts(
@@ -13062,7 +13079,8 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 
 	// Apply just the two invocation migrations. Later Task Layer migrations
 	// remove columns required by the reverse of 0252.
-	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let source =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"));
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
 	let data = source
 		.get_migration("execution", "0250_invocation_unrecorded")
@@ -16487,7 +16505,7 @@ async fn pod_heartbeats_physical_keys_and_rollback_preserve_timestamps(
 			.bind(base).bind(space).bind(format!("sha256:{}", "ab".repeat(32))).execute(&mut *tx).await.unwrap();
 		aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,$5)")
 			.bind(layer).bind(space).bind(task).bind(base).bind(earlier).execute(&mut *tx).await.unwrap();
-		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,$5,$5)")
+		aidash_server::database::native::query("INSERT INTO execution_task_pods (id,tenant,scratch_space_id,layer_id,task_id,generation,state,image,cpu_millis,memory_bytes,storage_bytes,placement_backoff_ms,last_active_at,lease_expires_at) VALUES ($1,'acme',$2,$3,$4,1,'running','runner:test',1000,1073741824,21474836480,0,$5,$5)")
 			.bind(pod).bind(space).bind(layer).bind(task).bind(earlier).execute(&mut *tx).await.unwrap();
 		aidash_server::database::native::query(
 			"UPDATE execution_pod_heartbeats SET observed_at = $2, lease_expires_at = $3 WHERE pod_id = $1",

@@ -1,6 +1,11 @@
 -- Rows present on a database that already applied registry/0136 and
 -- knowledge/0088 (#2003) before upgrading with registry/0137 and knowledge/0090.
 SET session_replication_role = replica;
+-- Rows of the retired kind are older than `registry_active_kind`, which is NOT
+-- VALID and so keeps them. Lift it only while this fixture writes them.
+CREATE TEMP TABLE active_kind AS SELECT pg_get_constraintdef(oid) AS def
+    FROM pg_constraint WHERE conname = 'registry_active_kind' AND conrelid = 'public.registry'::regclass;
+ALTER TABLE public.registry DROP CONSTRAINT registry_active_kind;
 INSERT INTO registry (tenant, id, version, kind, metadata) VALUES
     ('acme', 'model', '1.0.0', 'model', '{"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Model"},"schema":{"type":"object"},"config":{"provider":"openrouter","model_id":"anthropic/model","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}'),
     ('acme', 'custom-memory-provider', '1.0.0', 'memory', '{"id":"custom-memory-provider","version":"1.0.0","kind":"memory","name":{"en":"Legacy"},"description":{"en":"Legacy"},"schema":{"type":"object"},"config":{"endpoint":"http://127.0.0.1:1/memory"}}'),
@@ -48,4 +53,8 @@ INSERT INTO memory_document_sources (id, tenant, document_id, document_revision,
     (gen_random_uuid(), 'acme', '00000000-0000-0000-0000-000000000324'::uuid, 3, '00000000-0000-0000-0000-000000000318'::uuid, 2),
     (gen_random_uuid(), 'acme', '00000000-0000-0000-0000-000000000324'::uuid, 3, '00000000-0000-0000-0000-000000000319'::uuid, 3),
     (gen_random_uuid(), 'acme', '00000000-0000-0000-0000-000000000325'::uuid, 1, '00000000-0000-0000-0000-000000000317'::uuid, 1);
+DO $$ BEGIN
+    EXECUTE (SELECT 'ALTER TABLE public.registry ADD CONSTRAINT registry_active_kind ' || def FROM active_kind);
+END $$;
+DROP TABLE active_kind;
 SET session_replication_role = origin;
