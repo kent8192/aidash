@@ -1521,6 +1521,7 @@ pub(crate) async fn preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(&f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1530,6 +1531,7 @@ pub(crate) async fn preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&tenant,
 					TEST_LIMITS_UPDATE,
@@ -1605,6 +1607,7 @@ pub(crate) async fn set_preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
+	let expected = actions.check_binding(&f.store.pool).await?;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&input.tenant)?;
 	let policy = f.store.pool.dashboard_policy();
 	let result = f
@@ -1614,6 +1617,7 @@ pub(crate) async fn set_preview_limits(
 			actions
 				.require(
 					&mut **tx,
+					expected,
 					policy.as_ref(),
 					&input.tenant,
 					TEST_LIMITS_UPDATE,
