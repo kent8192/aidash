@@ -123,7 +123,7 @@ impl Default for LeaseState {
 	}
 }
 
-enum HydratePage<T> {
+pub(crate) enum HydratePage<T> {
 	Rows(Vec<T>),
 	EpochLost,
 }
@@ -171,7 +171,85 @@ pub struct PostgresJournal {
 	state: Arc<Mutex<LeaseState>>,
 }
 
+#[cfg(test)]
+pub(crate) enum MockLeaseReply {
+	Acquired {
+		epoch: u64,
+		runner_instance: Uuid,
+		ttl: Duration,
+	},
+	NotAcquired,
+	Error(&'static str),
+}
+
 impl PostgresJournal {
+	#[cfg(test)]
+	pub(crate) fn mock_for_test(
+		on_acquire: impl FnMut() -> MockLeaseReply + Send + 'static,
+	) -> Arc<Self> {
+		Self::mock_with_hydrate_for_test(on_acquire, |_| Ok(HydratePage::Rows(Vec::new())))
+	}
+
+	#[cfg(test)]
+	pub(crate) fn mock_with_hydrate_for_test(
+		mut on_acquire: impl FnMut() -> MockLeaseReply + Send + 'static,
+		mut on_hydrate: impl FnMut(u64) -> io::Result<HydratePage<(String, Value)>> + Send + 'static,
+	) -> Arc<Self> {
+		let (tx, rx) = mpsc::channel::<DbCommand>();
+		std::thread::spawn(move || {
+			while let Ok(cmd) = rx.recv() {
+				match cmd {
+					DbCommand::AcquireLease { reply } => {
+						let answer = match on_acquire() {
+							MockLeaseReply::Acquired {
+								epoch,
+								runner_instance,
+								ttl,
+							} => Ok(Some((epoch, runner_instance, ttl))),
+							MockLeaseReply::NotAcquired => Ok(None),
+							MockLeaseReply::Error(msg) => Err(io::Error::other(msg)),
+						};
+						let _ = reply.send(answer);
+					}
+					DbCommand::ReleaseLease { reply, .. } => {
+						let _ = reply.send(Ok(()));
+					}
+					DbCommand::HydrateEntriesPage { epoch, reply, .. } => {
+						let _ = reply.send(on_hydrate(epoch));
+					}
+					DbCommand::HydrateAllocationsPage { reply, .. } => {
+						let _ = reply.send(Ok(HydratePage::Rows(Vec::new())));
+					}
+					DbCommand::PutEntry { reply, .. }
+					| DbCommand::PutAllocation { reply, .. }
+					| DbCommand::DeleteEntry { reply, .. } => {
+						let _ = reply.send(Ok(true));
+					}
+				}
+			}
+		});
+		Arc::new(Self {
+			tx,
+			state: Arc::new(Mutex::new(LeaseState::default())),
+		})
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_lease_for_test(
+		&self,
+		is_leader: bool,
+		epoch: u64,
+		runner_instance: Uuid,
+		ttl: Duration,
+	) {
+		if let Ok(mut state) = self.state.lock() {
+			state.is_leader = is_leader;
+			state.epoch = epoch;
+			state.runner_instance = Some(runner_instance);
+			state.expires_at = Instant::now() + ttl;
+		}
+	}
+
 	pub fn start(config: PostgresJournalConfig) -> io::Result<Arc<Self>> {
 		let (tx, rx) = mpsc::channel::<DbCommand>();
 		let worker_cfg = config.clone();

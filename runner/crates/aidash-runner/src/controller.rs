@@ -53,6 +53,7 @@ pub struct Controller {
 	/// The Task Pod this controller acts for, once `execution_scope` chose one.
 	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+	serving_epoch: Arc<std::sync::Mutex<Option<u64>>>,
 	verified: Arc<std::sync::Mutex<Option<bool>>>,
 	supervised: Arc<std::sync::Mutex<Option<bool>>>,
 	commands: Arc<std::sync::Mutex<Option<bool>>>,
@@ -93,6 +94,7 @@ impl Controller {
 			pool_retired: Default::default(),
 			placement: None,
 			sessions: Default::default(),
+			serving_epoch: Default::default(),
 			verified: Default::default(),
 			supervised: Default::default(),
 			commands: Default::default(),
@@ -114,6 +116,29 @@ impl Controller {
 		self.postgres_journal
 			.as_ref()
 			.is_none_or(|pg| pg.is_leader())
+	}
+
+	/// Whether this replica may serve non-health requests. With a PostgreSQL
+	/// journal, requires the currently held lease epoch to match the epoch
+	/// whose hydration, index reset, and recovery reset have completed.
+	pub fn is_serving_active(&self) -> bool {
+		match &self.postgres_journal {
+			None => true,
+			Some(pg) => {
+				let serving = self.serving_epoch();
+				serving.is_some() && pg.fencing_epoch() == serving
+			}
+		}
+	}
+
+	fn serving_epoch(&self) -> Option<u64> {
+		self.serving_epoch.lock().ok().and_then(|e| *e)
+	}
+
+	fn set_serving_epoch(&self, epoch: u64) {
+		if let Ok(mut e) = self.serving_epoch.lock() {
+			*e = Some(epoch);
+		}
 	}
 	pub(crate) fn image_source(&self) -> Reply<&str> {
 		self.resolved_image_source
@@ -228,7 +253,7 @@ impl Controller {
 		})
 	}
 	pub(crate) fn admitted(&self) -> bool {
-		self.is_leader_active() && self.verified.lock().ok().and_then(|v| *v) == Some(true)
+		self.is_serving_active() && self.verified.lock().ok().and_then(|v| *v) == Some(true)
 	}
 	/// Stand in for the admission proof, which needs a sandbox.
 	#[cfg(test)]
@@ -357,10 +382,9 @@ impl Controller {
 		Ok(())
 	}
 
-	pub async fn monitor(&self) {
+	pub async fn monitor(&self) -> anyhow::Result<()> {
 		if let Some(pg) = &self.postgres_journal {
-			self.monitor_with_postgres(pg).await;
-			return;
+			return self.monitor_with_postgres(pg).await;
 		}
 		let recovery = async {
 			while !self.is_verified_set() {
@@ -371,9 +395,22 @@ impl Controller {
 			}
 		};
 		tokio::join!(recovery, self.monitor_work());
+		Ok(())
 	}
 
-	async fn monitor_with_postgres(&self, pg: &Arc<crate::journal::postgres::PostgresJournal>) {
+	async fn monitor_with_postgres(
+		&self,
+		pg: &Arc<crate::journal::postgres::PostgresJournal>,
+	) -> anyhow::Result<()> {
+		self.monitor_with_postgres_interval(pg, std::time::Duration::from_secs(3))
+			.await
+	}
+
+	async fn monitor_with_postgres_interval(
+		&self,
+		pg: &Arc<crate::journal::postgres::PostgresJournal>,
+		renew_interval: std::time::Duration,
+	) -> anyhow::Result<()> {
 		// Run leader lease renewal independently of activation and supervision so
 		// long Pod operations cannot starve lease heartbeats (ADR 0278).
 		let initial = pg.fencing_epoch();
@@ -381,9 +418,21 @@ impl Controller {
 		let renew_pg = pg.clone();
 		let renew_self = self.clone();
 		let renewal = async move {
-			let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+			let mut interval = tokio::time::interval(renew_interval);
 			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 			let mut hydrated_once = initial.is_some();
+			let step_down = |hydrated_once: &mut bool| {
+				*hydrated_once = false;
+				renew_self.set_leader_ready(false);
+				leader_tx.send_if_modified(|cur| {
+					if cur.is_none() {
+						false
+					} else {
+						*cur = None;
+						true
+					}
+				});
+			};
 			loop {
 				interval.tick().await;
 				let pg_call = renew_pg.clone();
@@ -412,42 +461,27 @@ impl Controller {
 						});
 					}
 					Ok(Ok(_)) => {
-						hydrated_once = false;
-						renew_self.set_leader_ready(false);
-						leader_tx.send_if_modified(|cur| {
-							if cur.is_none() {
-								false
-							} else {
-								*cur = None;
-								true
-							}
-						});
+						// The database explicitly reported someone else holds the lease
+						// or the epoch was fenced.
+						step_down(&mut hydrated_once);
 					}
 					Ok(Err(err)) => {
-						tracing::warn!(%err, "runner leader lease renewal failed; stepping down");
-						hydrated_once = false;
-						renew_self.set_leader_ready(false);
-						leader_tx.send_if_modified(|cur| {
-							if cur.is_none() {
-								false
-							} else {
-								*cur = None;
-								true
-							}
-						});
+						// Keep retrying while the local lease window is still valid so a
+						// single transient DB error never terminates an active leader.
+						if let Some(epoch) = renew_pg.fencing_epoch() {
+							tracing::warn!(%err, epoch, "runner leader lease renewal failed; retrying within lease window");
+						} else {
+							tracing::warn!(%err, "runner leader lease renewal failed and local lease window expired; stepping down");
+							step_down(&mut hydrated_once);
+						}
 					}
 					Err(err) => {
-						tracing::warn!(%err, "runner leader lease renewal task failed; stepping down");
-						hydrated_once = false;
-						renew_self.set_leader_ready(false);
-						leader_tx.send_if_modified(|cur| {
-							if cur.is_none() {
-								false
-							} else {
-								*cur = None;
-								true
-							}
-						});
+						if let Some(epoch) = renew_pg.fencing_epoch() {
+							tracing::warn!(%err, epoch, "runner leader lease renewal task failed; retrying within lease window");
+						} else {
+							tracing::warn!(%err, "runner leader lease renewal task failed and local lease window expired; stepping down");
+							step_down(&mut hydrated_once);
+						}
 					}
 				}
 			}
@@ -458,12 +492,23 @@ impl Controller {
 			const LABEL_STANDBY: u8 = 1;
 			const LABEL_LEADER: u8 = 2;
 			let last_label = AtomicU8::new(LABEL_UNKNOWN);
-			let mut active_epoch: Option<u64> = initial;
-			// Held outside `tokio::select!` so leadership loss never drops a
-			// running `spawn_blocking` hydrator before it terminates.
+			let mut active_epoch: Option<u64> = None;
+			// Held outside `tokio::select!` so leadership loss during hydration
+			// never drops a running `spawn_blocking` hydrator before it exits.
 			let mut in_flight_hydrator: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
 			loop {
 				let current = *leader_rx.borrow_and_update();
+				// Once this process has started serving an epoch, it must exit on
+				// lease loss or epoch change so Kubernetes restarts it cleanly
+				// with no surviving detached tasks from the old epoch (ADR 0278).
+				if let Some(served_epoch) = self.serving_epoch()
+					&& current != Some(served_epoch)
+				{
+					self.set_leader_ready(false);
+					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
+					let _ = self.patch_leader_label_now(false).await;
+					return Err(lease_lost_error(served_epoch));
+				}
 				let Some(epoch) = current else {
 					self.set_leader_ready(false);
 					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
@@ -480,8 +525,7 @@ impl Controller {
 					}
 					continue;
 				};
-				let need_hydrate = active_epoch != Some(epoch);
-				if need_hydrate {
+				if active_epoch != Some(epoch) {
 					self.set_leader_ready(false);
 					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
 					// Wait for any previous epoch's hydrator to exit before touching
@@ -537,15 +581,17 @@ impl Controller {
 							break;
 						}
 					}
+					self.reset_index();
+					self.reset_recovery_state();
+					// Only mark this epoch servable after hydration completed AND
+					// both the allocation index and recovery state were reset.
+					self.set_serving_epoch(epoch);
+					active_epoch = Some(epoch);
 				}
 				let work = async {
-					if need_hydrate {
-						self.reset_index();
-						self.reset_recovery_state();
-						if let Err(err) = self.activate_leader().await {
-							tracing::warn!(%err, "runner leader activation failed");
-							return;
-						}
+					if let Err(err) = self.activate_leader().await {
+						tracing::warn!(%err, "runner leader activation failed");
+						return;
 					}
 					self.set_leader_ready(true);
 					last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
@@ -584,10 +630,10 @@ impl Controller {
 				};
 				tokio::select! {
 					() = work => {
-						// Activation/hydration failed for this epoch; wait for a change.
+						// Activation failed while holding `epoch`; wait until the
+						// lease changes (which exits cleanly because serving began).
 						self.set_leader_ready(false);
 						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-						active_epoch = None;
 						if leader_rx.changed().await.is_err() {
 							break;
 						}
@@ -602,15 +648,18 @@ impl Controller {
 						if next != Some(epoch) {
 							self.set_leader_ready(false);
 							last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-							active_epoch = None;
-						} else {
-							active_epoch = Some(epoch);
+							let _ = self.patch_leader_label_now(false).await;
+							return Err(lease_lost_error(epoch));
 						}
 					}
 				}
 			}
+			Ok(())
 		};
-		tokio::join!(renewal, supervise);
+		tokio::select! {
+			() = renewal => Ok(()),
+			res = supervise => res,
+		}
 	}
 
 	async fn monitor_work(&self) {
@@ -762,8 +811,11 @@ impl ControlPlane for Controller {
 	fn is_leader(&self) -> bool {
 		self.is_leader_active()
 	}
+	fn is_serving(&self) -> bool {
+		self.is_serving_active()
+	}
 	async fn health(&self) -> Reply<RunnerHealth> {
-		let instance = if self.is_leader_active() {
+		let instance = if self.is_serving_active() {
 			self.index()?.instance
 		} else {
 			self.postgres_journal
@@ -856,6 +908,12 @@ impl ControlPlane for Controller {
 	}
 }
 
+fn lease_lost_error(served_epoch: u64) -> anyhow::Error {
+	anyhow::anyhow!(
+		"Runner leader lease lost after serving epoch {served_epoch}; exiting for clean restart"
+	)
+}
+
 enum HydrationWait {
 	Completed(Result<std::io::Result<()>, tokio::task::JoinError>),
 	EpochChanged,
@@ -905,6 +963,7 @@ where
 
 #[cfg(test)]
 mod tests {
+	use super::{HydrationWait, await_hydrator_for_epoch};
 	use std::sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -985,10 +1044,10 @@ mod tests {
 	}
 
 	/// Deterministic (channels/barriers only, no sleeps): when leadership shifts
-	/// while an old `spawn_blocking` hydrator is paused mid-run, the old handle
-	/// is retained and joined to completion before the new epoch's hydrator can
-	/// write to the mirror, and the old hydrator aborts without overwriting the
-	/// new mirror.
+	/// *during hydration* (before `serving_epoch` is set and the replica may
+	/// retry in place), the old `spawn_blocking` hydrator handle is retained and
+	/// joined to completion before the new epoch's hydrator can write to the
+	/// mirror, and the old hydrator aborts without overwriting the new mirror.
 	#[tokio::test]
 	async fn old_hydrator_is_joined_before_new_epoch_hydrates() {
 		let dir = tempfile::tempdir().unwrap();
@@ -1017,14 +1076,14 @@ mod tests {
 				Ok(())
 			})
 			.await;
-			(wait, in_flight)
+			(wait, in_flight, leader_rx)
 		});
 
 		entered_rx.await.unwrap();
 		// Leadership leaves epoch 1, enters standby, then reacquires as epoch 2.
 		*current_epoch.lock().unwrap() = None;
 		leader_tx.send(None).unwrap();
-		let (wait, mut in_flight) = old_wait.await.unwrap();
+		let (wait, mut in_flight, mut leader_rx) = old_wait.await.unwrap();
 		assert!(matches!(wait, HydrationWait::EpochChanged));
 		assert!(
 			in_flight.is_some(),
@@ -1059,5 +1118,303 @@ mod tests {
 			*events.lock().unwrap(),
 			vec!["old-entered", "old-aborted", "new-entered"]
 		);
+	}
+
+	struct IdleKube;
+
+	#[async_trait::async_trait]
+	impl super::KubeTransport for IdleKube {
+		async fn get(&self, _: &str) -> anyhow::Result<Option<k8s_openapi::api::core::v1::Pod>> {
+			Ok(None)
+		}
+		async fn list(&self, _: &str) -> anyhow::Result<Vec<k8s_openapi::api::core::v1::Pod>> {
+			Ok(Vec::new())
+		}
+		async fn create(
+			&self,
+			_: &k8s_openapi::api::core::v1::Pod,
+		) -> anyhow::Result<k8s_openapi::api::core::v1::Pod> {
+			unimplemented!()
+		}
+		async fn delete(&self, _: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+			Ok(())
+		}
+		async fn patch(
+			&self,
+			_: &str,
+			_: serde_json::Value,
+		) -> anyhow::Result<k8s_openapi::api::core::v1::Pod> {
+			unimplemented!()
+		}
+		async fn resize(
+			&self,
+			_: &str,
+			_: serde_json::Value,
+		) -> anyhow::Result<k8s_openapi::api::core::v1::Pod> {
+			unimplemented!()
+		}
+		fn watch(&self, _: &str) -> crate::kube_transport::Watch {
+			unimplemented!()
+		}
+		async fn exec(&self, _: crate::kube_transport::Exec) -> crate::kube_transport::Execution {
+			unimplemented!()
+		}
+	}
+
+	fn test_controller(
+		dir: &tempfile::TempDir,
+		pg: Arc<crate::journal::postgres::PostgresJournal>,
+	) -> Arc<super::Controller> {
+		let controller = super::Controller::new(
+			Arc::new(IdleKube),
+			dir.path().to_owned(),
+			serde_json::json!({
+				"resolved_image_source": "nodeCache",
+				"runtime_class": "runsc",
+				"image": "test",
+				"maximum_seconds": 60,
+			}),
+		)
+		.with_postgres_journal(pg);
+		Arc::new(controller)
+	}
+
+	#[tokio::test]
+	async fn lease_held_without_serving_epoch_blocks_admission_health_index_and_non_health_routes()
+	{
+		use super::ControlPlane as _;
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+		use tower::ServiceExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let pg = PostgresJournal::mock_for_test(|| MockLeaseReply::NotAcquired);
+		let controller = test_controller(&dir, pg.clone());
+
+		// First acquisition: lease held for epoch 1, but hydration has not run.
+		pg.set_lease_for_test(true, 1, instance, Duration::from_secs(30));
+		assert!(controller.is_leader_active());
+		assert!(!controller.is_serving_active());
+		assert!(!controller.admitted());
+		let health = controller.health().await.unwrap();
+		assert_eq!(health.instance, instance);
+		assert!(!health.verified);
+		assert!(
+			controller.index.lock().unwrap().is_none(),
+			"health() must not build an index before serving begins"
+		);
+
+		let app = crate::routes(controller.clone());
+		let req = axum::http::Request::builder()
+			.method("GET")
+			.uri("/v1/activity")
+			.extension(crate::listener::Access::Full)
+			.body(axum::body::Body::empty())
+			.unwrap();
+		let resp = app.oneshot(req).await.unwrap();
+		assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+		// Simulate stale state left from an earlier served epoch 1 after acquiring epoch 2.
+		controller.set_serving_epoch(1);
+		controller.admit_for_test();
+		pg.set_lease_for_test(true, 2, instance, Duration::from_secs(30));
+		assert!(controller.is_leader_active());
+		assert!(!controller.is_serving_active());
+		assert!(!controller.admitted());
+
+		let app = crate::routes(controller);
+		let req = axum::http::Request::builder()
+			.method("GET")
+			.uri("/v1/activity")
+			.extension(crate::listener::Access::Full)
+			.body(axum::body::Body::empty())
+			.unwrap();
+		let resp = app.oneshot(req).await.unwrap();
+		assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+	}
+
+	#[tokio::test]
+	async fn serving_opens_after_hydration_and_activation() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+		use tower::ServiceExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let pg = PostgresJournal::mock_for_test(move || MockLeaseReply::Acquired {
+			epoch: 1,
+			runner_instance: instance,
+			ttl: Duration::from_secs(30),
+		});
+		let controller = test_controller(&dir, pg.clone());
+		let monitor_ctrl = controller.clone();
+		let monitor_pg = pg.clone();
+		let monitor = tokio::spawn(async move {
+			monitor_ctrl
+				.monitor_with_postgres_interval(&monitor_pg, Duration::from_millis(15))
+				.await
+		});
+
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !controller.is_serving_active() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+
+		let app = crate::routes(controller);
+		let req = axum::http::Request::builder()
+			.method("GET")
+			.uri("/v1/activity")
+			.extension(crate::listener::Access::Full)
+			.body(axum::body::Body::empty())
+			.unwrap();
+		let resp = app.oneshot(req).await.unwrap();
+		assert_ne!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+		monitor.abort();
+	}
+
+	#[tokio::test]
+	async fn lease_loss_exits_after_serving_and_retries_before_serving() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+
+		// Case 1: loss during hydration (before serving) retries in place and serves epoch 2.
+		let dir1 = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let phase = Arc::new(AtomicUsize::new(0));
+		let acquire_phase = phase.clone();
+		let hydrated = Arc::new(AtomicUsize::new(0));
+		let hydrate_phase = phase.clone();
+		let hydrate_count = hydrated.clone();
+		let pg1 = PostgresJournal::mock_with_hydrate_for_test(
+			move || match acquire_phase.load(Ordering::Acquire) {
+				0 => MockLeaseReply::Acquired {
+					epoch: 1,
+					runner_instance: instance,
+					ttl: Duration::from_secs(30),
+				},
+				1 => MockLeaseReply::NotAcquired,
+				_ => MockLeaseReply::Acquired {
+					epoch: 2,
+					runner_instance: instance,
+					ttl: Duration::from_secs(30),
+				},
+			},
+			move |epoch| {
+				hydrate_count.fetch_add(1, Ordering::AcqRel);
+				if epoch == 1 {
+					hydrate_phase.store(1, Ordering::Release);
+					return Err(std::io::Error::other("lost before serving"));
+				}
+				Ok(crate::journal::postgres::HydratePage::Rows(Vec::new()))
+			},
+		);
+		let ctrl1 = test_controller(&dir1, pg1.clone());
+		let m1_ctrl = ctrl1.clone();
+		let m1_pg = pg1.clone();
+		let m1 = tokio::spawn(async move {
+			m1_ctrl
+				.monitor_with_postgres_interval(&m1_pg, Duration::from_millis(15))
+				.await
+		});
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while hydrated.load(Ordering::Acquire) == 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+		assert!(!m1.is_finished());
+		assert!(!ctrl1.is_serving_active());
+		phase.store(2, Ordering::Release);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !ctrl1.is_serving_active() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+		assert_eq!(ctrl1.serving_epoch(), Some(2));
+		m1.abort();
+
+		// Case 2: loss after serving returns Err so main exits for a clean restart.
+		let dir2 = tempfile::tempdir().unwrap();
+		let lost = Arc::new(AtomicBool::new(false));
+		let acquire_lost = lost.clone();
+		let pg2 = PostgresJournal::mock_for_test(move || {
+			if acquire_lost.load(Ordering::Acquire) {
+				MockLeaseReply::NotAcquired
+			} else {
+				MockLeaseReply::Acquired {
+					epoch: 5,
+					runner_instance: instance,
+					ttl: Duration::from_secs(30),
+				}
+			}
+		});
+		let ctrl2 = test_controller(&dir2, pg2.clone());
+		let m2_ctrl = ctrl2.clone();
+		let m2_pg = pg2.clone();
+		let m2 = tokio::spawn(async move {
+			m2_ctrl
+				.monitor_with_postgres_interval(&m2_pg, Duration::from_millis(15))
+				.await
+		});
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !ctrl2.is_serving_active() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+		lost.store(true, Ordering::Release);
+		let outcome = tokio::time::timeout(Duration::from_secs(2), m2)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(outcome.is_err(), "loss after serving must return Err");
+	}
+
+	#[tokio::test]
+	async fn single_failed_renewal_inside_lease_window_does_not_end_monitor() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let acquire_calls = calls.clone();
+		let pg = PostgresJournal::mock_for_test(move || {
+			let n = acquire_calls.fetch_add(1, Ordering::AcqRel);
+			if n == 2 {
+				MockLeaseReply::Error("transient network blip")
+			} else {
+				MockLeaseReply::Acquired {
+					epoch: 3,
+					runner_instance: instance,
+					ttl: Duration::from_secs(30),
+				}
+			}
+		});
+		let controller = test_controller(&dir, pg.clone());
+		let m_ctrl = controller.clone();
+		let m_pg = pg.clone();
+		let monitor = tokio::spawn(async move {
+			m_ctrl
+				.monitor_with_postgres_interval(&m_pg, Duration::from_millis(15))
+				.await
+		});
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while calls.load(Ordering::Acquire) < 5 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap();
+		assert!(
+			!monitor.is_finished(),
+			"monitor must survive one failed renewal inside TTL"
+		);
+		assert!(controller.is_serving_active());
+		monitor.abort();
 	}
 }

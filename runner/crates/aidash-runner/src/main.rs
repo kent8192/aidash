@@ -80,13 +80,25 @@ async fn run() -> Result<()> {
 	let controller = Arc::new(controller);
 	controller.initialize().await?;
 	let watcher = controller.clone();
-	tokio::spawn(async move { watcher.monitor().await });
+	let (monitor_tx, mut monitor_rx) = tokio::sync::oneshot::channel();
+	tokio::spawn(async move {
+		let _ = monitor_tx.send(watcher.monitor().await);
+	});
 	let dir = env::var_os("AIDASH_WORKLOAD_DIR").unwrap_or_else(|| "/run/aidash/workload".into());
-	let served = serve(listener, Auth::Workload(dir.into()), controller).await;
+	let outcome = tokio::select! {
+		served = serve(listener, Auth::Workload(dir.into()), controller) => served,
+		res = &mut monitor_rx => match res {
+			Ok(Err(err)) => {
+				tracing::error!(%err, "aidash-runner exiting after losing leader lease");
+				Err(err)
+			}
+			Ok(Ok(())) | Err(_) => Ok(()),
+		},
+	};
 	if let Some(store) = pg_store {
 		store.release_lease();
 	}
-	served
+	outcome
 }
 
 fn main() -> Result<std::process::ExitCode> {

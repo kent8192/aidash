@@ -53,6 +53,11 @@ pub trait ControlPlane: Send + Sync {
 	fn is_leader(&self) -> bool {
 		true
 	}
+	/// Whether this replica may serve non-health requests for the currently
+	/// held lease epoch (hydrated, index/recovery reset, and lease valid).
+	fn is_serving(&self) -> bool {
+		self.is_leader()
+	}
 	async fn health(&self) -> Reply<RunnerHealth>;
 	async fn handshake(&self) -> Reply<Handshake>;
 	async fn activity(&self) -> Reply<Activity>;
@@ -141,11 +146,11 @@ async fn boundary(
 			let health_probe = matches!(path.as_str(), "/v1/health" | "/v3/health");
 			let mut r = match access {
 				Some(a) if a.permits(&method, req.uri(), req.headers()) => {
-					if !health_probe && !plane.is_leader() {
+					if !health_probe && !plane.is_serving() {
 						refusal(
 							StatusCode::SERVICE_UNAVAILABLE,
 							ExecutionPodErrorCode::RunnerUnavailable,
-							"Runner replica is standby; leader lease not held",
+							"Runner replica is standby; leader lease not held or not ready to serve",
 						)
 						.into_response()
 					} else {
