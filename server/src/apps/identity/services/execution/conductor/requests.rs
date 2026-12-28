@@ -15,7 +15,10 @@
 //! before any Run row, recipient FK parents before inbox heads, and the event
 //! sequence last. A caller that holds a Run lock reaches here only when it took
 //! the Card's head before it, as a team tool call does.
-use super::*;
+use super::{
+	work_queues::{awaited_node, queue_outlooks},
+	*,
+};
 use crate::{
 	apps::execution::models::{CardHead, ConductorRequestLedgerRow, RunInput},
 	database::lock_order::LockMode,
@@ -1183,9 +1186,7 @@ fn team_runs(team: &Saved) -> BTreeSet<Uuid> {
 }
 
 /// Map awaited Tasks onto nodes of `graph`. A Task no team names gets its
-/// own node, owned by its Run. A member's seat is awaited only while it holds
-/// unfinished work: an idle seat is no dependency of the wait, and its parked
-/// Run proves nothing either way.
+/// own node, owned by its Run.
 async fn awaited_nodes(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
@@ -1195,47 +1196,7 @@ async fn awaited_nodes(
 ) -> Result<Vec<WaitNode>> {
 	let mut awaits = Vec::new();
 	for task in tasks {
-		let mut found = None;
-		for team in teams {
-			let subnode = team.subnode.map(|subnode| subnode.0);
-			let runtime = &team.runtime;
-			if let Some((name, _)) = runtime
-				.members
-				.iter()
-				.chain(runtime.draining_members.iter())
-				.find(|(_, member)| member.task == *task)
-			{
-				found = Some(
-					runtime
-						.work
-						.unfinished(name)
-						.then(|| WaitNode::TeamParticipant {
-							subnode,
-							participant: name.clone(),
-						}),
-				);
-				break;
-			}
-			for (queue, rt) in &runtime.queues {
-				if let Some(item) = rt
-					.state
-					.items
-					.values()
-					.find(|item| item.child_task_id == Some(*task))
-				{
-					found = Some(Some(WaitNode::QueueItem {
-						subnode,
-						queue: queue.clone(),
-						item_id: item.item_id.clone(),
-					}));
-					break;
-				}
-			}
-			if found.is_some() {
-				break;
-			}
-		}
-		let node = match found {
+		let node = match teams.iter().find_map(|team| awaited_node(team, *task)) {
 			Some(Some(node)) => node,
 			Some(None) => continue,
 			None => {
@@ -1290,17 +1251,17 @@ async fn duty_nodes(
 		.collect())
 }
 
-/// The Card-wide wait graph and what a Conductor wait on `tasks` relies on.
-pub(crate) async fn wait_graph(
+/// The wait graph of a Card with these `teams`, and what a Conductor wait on
+/// `tasks` relies on.
+async fn wait_graph(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
-	card: Uuid,
+	teams: &[Saved],
 	conductor: Uuid,
 	tasks: &[Uuid],
 ) -> Result<(WaitGraph, Vec<WaitNode>)> {
-	let teams = card_teams(tx, card).await?;
 	let mut owners = BTreeMap::new();
-	for team in &teams {
+	for team in teams {
 		for id in team_runs(team) {
 			if owners.contains_key(&id) {
 				continue;
@@ -1314,25 +1275,39 @@ pub(crate) async fn wait_graph(
 		}
 	}
 	let mut graph = super::work_queues::card_liveness_wait_graph(teams.iter(), &owners);
-	let mut awaits = awaited_nodes(store, tx, &mut graph, &teams, tasks).await?;
+	let mut awaits = awaited_nodes(store, tx, &mut graph, teams, tasks).await?;
 	awaits.extend(duty_nodes(tx, &mut graph, conductor).await?);
 	awaits.sort();
 	awaits.dedup();
 	Ok((graph, awaits))
 }
 
-/// Evaluate `intent` for the Card's Conductor in this transaction: the Card's
-/// head is held, so the ledger and graph are one consistent snapshot.
+/// Evaluate the wait or completion of the Card's Conductor in this transaction:
+/// the Card's head is held, so the ledger and graph are one consistent
+/// snapshot. A wait that names no Task relies on the Conductor's unfinished
+/// children.
 async fn evaluate(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	ledger: &ConductorRequestLedger,
-	conductor: Uuid,
+	conductor: &Run,
 	wait: Option<AbandoningWait>,
-	tasks: &[Uuid],
+	named: &[Uuid],
 ) -> Result<std::result::Result<(), Box<ConductorWaitDenial>>> {
-	let (graph, awaits) = wait_graph(store, tx, ledger.card(), conductor, tasks).await?;
-	let snapshot = CardWaitSnapshot::new(ledger, graph);
+	let tasks = if wait.is_some() && named.is_empty() {
+		unfinished_children(tx, conductor.task_id).await?
+	} else {
+		named.to_vec()
+	};
+	let teams = card_teams(tx, ledger.card()).await?;
+	let (graph, awaits) = wait_graph(store, tx, &teams, conductor.id, &tasks).await?;
+	let mut snapshot = CardWaitSnapshot::new(ledger, graph);
+	// A wait for a team names its seats only (ADR 0195), so its Work Queues are
+	// read beside them. A wait for a single hand-over is for no team.
+	let in_a_team = |task: &Uuid| teams.iter().any(|team| awaited_node(team, *task).is_some());
+	if named.is_empty() || named.iter().any(in_a_team) {
+		snapshot = snapshot.with_queues(queue_outlooks(&teams));
+	}
 	let intent = match wait {
 		Some(wait) => ConductorWaitIntent::Abandon { wait, awaits },
 		None => ConductorWaitIntent::Complete,
@@ -1449,12 +1424,8 @@ pub(crate) async fn decide_wait(
 	tasks: &[Uuid],
 ) -> Result<Option<(Box<ConductorWaitDenial>, Value)>> {
 	let current = hold_readers(tx, &ledger.ledger).await?;
-	let tasks = match (wait, tasks.is_empty()) {
-		(Some(_), true) => unfinished_children(tx, conductor.task_id).await?,
-		_ => tasks.to_vec(),
-	};
 	Ok(
-		match evaluate(store, tx, &current, conductor.id, wait, &tasks).await? {
+		match evaluate(store, tx, &current, conductor, wait, tasks).await? {
 			Ok(()) => None,
 			Err(denial) => Some((denial, open_list(&current))),
 		},
@@ -1583,7 +1554,8 @@ pub(crate) async fn sweep(
 			),
 		});
 	}
-	let (mut graph, _) = wait_graph(store, tx, card, conductor.id, &[]).await?;
+	let teams = card_teams(tx, card).await?;
+	let (mut graph, _) = wait_graph(store, tx, &teams, conductor.id, &[]).await?;
 	// A request that waits on a Conductor whose Run is moving, or parked with
 	// an owner of its own, is not a wait without an owner. An ended Run
 	// answers nothing any more.

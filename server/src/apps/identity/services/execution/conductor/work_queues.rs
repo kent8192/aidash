@@ -13,6 +13,7 @@ use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
+pub(crate) use deadlock::{awaited_node, queue_outlooks};
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]

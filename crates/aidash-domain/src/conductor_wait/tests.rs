@@ -13,8 +13,11 @@ use crate::{
 		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolver,
 		WaitResolverSummary,
 	},
-	topology::team::deadlock::{
-		ProgressGap, ProgressOwner, WaitGraph, WaitKind, WaitNode, affected_items,
+	topology::{
+		team::deadlock::{
+			ProgressGap, ProgressOwner, WaitGraph, WaitKind, WaitNode, affected_items,
+		},
+		work_queue::QueueOutlook,
 	},
 };
 use chrono::{DateTime, TimeZone, Utc};
@@ -692,6 +695,132 @@ fn awaiting_nothing_is_woken_only_by_the_ceiling() {
 	}
 	// Completion waits on nothing by definition.
 	assert!(snapshot.evaluate(ConductorWaitIntent::Complete).is_ok());
+}
+
+/// Item `item_id` of the first Subnode, read by a seat of this owner.
+fn queue_item(graph: &mut WaitGraph, item_id: &str, reader: ProgressOwner) -> WaitNode {
+	let item = WaitNode::QueueItem {
+		subnode: Some(FIRST),
+		queue: "pages".into(),
+		item_id: item_id.into(),
+	};
+	let seat = WaitNode::ItemParticipant {
+		subnode: Some(FIRST),
+		queue: "pages".into(),
+		item_id: item_id.into(),
+		attempt: Some(1),
+		participant: "reader".into(),
+	};
+	graph.register_node(item.clone(), ProgressOwner::Runnable);
+	graph.register_node(seat.clone(), reader);
+	graph.add_edge(item.clone(), seat, WaitKind::ItemCompletion, "reading");
+	item
+}
+
+#[test]
+fn a_wait_rests_on_one_item_that_goes_on_without_the_conductor() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	graph.register_node(seat(FIRST, "lost"), ProgressOwner::Missing);
+	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
+	let asking = queue_item(&mut graph, "p2", awaiting_decision());
+	let held = queue_item(&mut graph, "p3", ProgressOwner::Runnable);
+	let judge = |queues: QueueOutlook, awaits: &[WaitNode]| {
+		CardWaitSnapshot::new(&ledger, graph.clone())
+			.with_queues(vec![queues])
+			.evaluate(abandon(AbandoningWait::TeamWait, awaits))
+			.map(|_| ())
+	};
+	let under_way = |items: &[&WaitNode]| QueueOutlook {
+		under_way: items.iter().copied().cloned().collect(),
+		held: vec![held.clone()],
+		..Default::default()
+	};
+
+	assert!(judge(under_way(&[&asking, &reading]), &[]).is_ok());
+	let starts = QueueOutlook {
+		starts: true,
+		..under_way(&[&asking])
+	};
+	assert!(judge(starts, &[]).is_ok());
+
+	// Nothing goes on, so the refusal names each item that stands still.
+	let denial = judge(under_way(&[&asking]), &[]).unwrap_err();
+	let stuck: Vec<_> = denial
+		.missing_progress()
+		.iter()
+		.map(|wait| (&wait.node, wait.gap))
+		.collect();
+	assert_eq!(
+		stuck,
+		[
+			(&asking, ProgressGap::ConductorOnly),
+			(&held, ProgressGap::ConductorOnly)
+		]
+	);
+	assert!(denial.awaits_nothing() && !denial.nothing_out());
+	assert_wait_refusal_without_requests(&denial, "plan_wait_missing_progress_owner");
+
+	// An awaited seat still needs an owner of its own.
+	let denial = judge(under_way(&[&reading]), &[seat(FIRST, "lost")]).unwrap_err();
+	assert_eq!(denial.missing_progress().len(), 1);
+	assert_eq!(denial.missing_progress()[0].gap, ProgressGap::MissingOwner);
+}
+
+#[test]
+fn a_seat_that_waits_for_a_queue_goes_on_with_the_queue() {
+	let ledger = ledger();
+	let mut graph = WaitGraph::default();
+	let sleeps = ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
+		wake_at: at(),
+		team_wait: false,
+	});
+	let seats = ["collector", "feeder", "idle"].map(|name| seat(FIRST, name));
+	for seat in &seats {
+		graph.register_node(seat.clone(), sleeps.clone());
+	}
+	let [collector, feeder, idle] = seats;
+	let reading = queue_item(&mut graph, "p1", ProgressOwner::Runnable);
+	let asking = queue_item(&mut graph, "p2", awaiting_decision());
+	for item in [&reading, &asking] {
+		graph.add_downstream_wait(feeder.clone(), item.clone(), "the feeder's wave");
+	}
+	let judge = |under_way: &[&WaitNode], awaits: &[&WaitNode]| {
+		let queue = QueueOutlook {
+			under_way: under_way.iter().copied().cloned().collect(),
+			behind: vec![collector.clone()],
+			..Default::default()
+		};
+		let awaits: Vec<_> = awaits.iter().copied().cloned().collect();
+		CardWaitSnapshot::new(&ledger, graph.clone())
+			.with_queues(vec![queue])
+			.evaluate(abandon(AbandoningWait::TeamWait, &awaits))
+			.map(|_| ())
+			.map_err(|denial| {
+				let gaps = denial.missing_progress().iter();
+				gaps.map(|wait| (wait.node.clone(), wait.gap))
+					.collect::<Vec<_>>()
+			})
+	};
+	use ProgressGap::{ConductorOnly, NoIndependentProof};
+
+	// The collector holds one result and sleeps until the next, and the feeder
+	// until its whole wave is over.
+	assert_eq!(judge(&[&reading, &asking], &[&collector, &feeder]), Ok(()));
+	// A seat no result reaches sleeps for something else.
+	assert_eq!(
+		judge(&[&reading, &asking], &[&collector, &idle]),
+		Err(vec![(idle.clone(), NoIndependentProof)])
+	);
+	// No result comes any more before the Conductor decides.
+	assert_eq!(
+		judge(&[&asking], &[&collector, &feeder]),
+		Err(vec![
+			(collector.clone(), NoIndependentProof),
+			(feeder.clone(), ConductorOnly),
+			(asking.clone(), ConductorOnly),
+		])
+	);
 }
 
 #[test]

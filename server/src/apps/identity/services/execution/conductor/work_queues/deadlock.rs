@@ -14,7 +14,7 @@ use aidash_domain::topology::team::{
 		format_cycle, format_unresolvable_wait,
 	},
 };
-use aidash_domain::topology::work_queue::{QueueItemRecord, QueueItemStatus};
+use aidash_domain::topology::work_queue::{QueueItemRecord, QueueItemStatus, QueueOutlook};
 use reinhardt::db::backends::TransactionExecutor;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -533,6 +533,53 @@ pub(crate) fn build_card_liveness_wait_graph<'a>(
 	card
 }
 
+/// The node a Conductor's wait on `task` relies on, if the Task is one of
+/// `team`'s. The inner `None`: its seat holds no unfinished work, so the wait
+/// does not depend on it, and its parked Run proves nothing either way.
+pub(crate) fn awaited_node(team: &Saved, task: Uuid) -> Option<Option<WaitNode>> {
+	let scope = Scope::of(team);
+	let runtime = &team.runtime;
+	let seat = runtime
+		.members
+		.iter()
+		.chain(runtime.draining_members.iter())
+		.find(|(_, member)| member.task == task)
+		.map(|(name, _)| name)
+		// A seat on another Node has no Run here, so it is no member.
+		.or_else(|| runtime.node_tasks.get(&task));
+	if let Some(name) = seat {
+		return Some(runtime.work.unfinished(name).then(|| scope.team(name)));
+	}
+	runtime.queues.iter().find_map(|(queue, rt)| {
+		rt.state
+			.items
+			.values()
+			.find(|item| item.child_task_id == Some(task))
+			.map(|item| Some(scope.queue_item(queue, &item.item_id)))
+	})
+}
+
+/// How each Work Queue of a Card's running teams goes on while its Conductor
+/// sleeps. A stopped team starts nothing more.
+pub(crate) fn queue_outlooks(teams: &[Saved]) -> Vec<QueueOutlook> {
+	let now = chrono::Utc::now();
+	teams
+		.iter()
+		.filter(|team| team.state.stopped.is_none() && team.state.orphaned_by.is_none())
+		.flat_map(|team| {
+			team.runtime.queues.values().map(move |queue| {
+				QueueOutlook::new(
+					Scope::of(team).subnode,
+					&team.document,
+					&queue.state,
+					&queue.executions,
+					now,
+				)
+			})
+		})
+		.collect()
+}
+
 /// Tracks `(run_id -> seat_already_returned)` across live seats in `state`.
 fn tracked_run_states(state: &Saved) -> BTreeMap<Uuid, bool> {
 	let mut runs = BTreeMap::new();
@@ -660,6 +707,8 @@ mod tests {
 	use super::super::{ItemExecution, ItemParticipant, ItemParticipantKind, queued_slots, teams};
 	use super::*;
 	use aidash_domain::{
+		conductor_request::{ConductorRequestLedger, ConductorSeat},
+		conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitIntent},
 		registry::EntityRef,
 		topology::{self, journal::UnconfirmedEnd, team::deadlock::ProgressGap},
 	};
@@ -1191,6 +1240,86 @@ mod tests {
 		assert_eq!(graph.owner(&item), Some(&ProgressOwner::ConductorDispatch));
 		let gaps = graph.find_unresolvable_for_conductor_wait(&[item]);
 		assert_eq!(gaps.missing_progress[0].gap, ProgressGap::ConductorOnly);
+	}
+
+	#[test]
+	fn a_wait_on_a_seat_of_another_node_relies_on_its_unfinished_work() {
+		let subnode = Uuid::from_u128(0x51);
+		let mut state = in_subnode(subnode);
+		let task = Uuid::new_v4();
+		state.runtime.node_tasks.insert(task, "feeder".into());
+		assert_eq!(awaited_node(&state, task), Some(None));
+		state
+			.runtime
+			.work
+			.handoff(&state.document, "Start batch")
+			.unwrap();
+		let seat = WaitNode::TeamParticipant {
+			subnode: Some(subnode),
+			participant: "feeder".into(),
+		};
+		assert_eq!(awaited_node(&state, task), Some(Some(seat.clone())));
+		// The Node runs it, although no local Run shows that.
+		let graph = build_liveness_wait_graph(&state, &BTreeMap::new());
+		let gaps = graph.find_unresolvable_for_conductor_wait(&[seat]);
+		assert!(gaps.progress_proven && gaps.missing_progress.is_empty());
+		assert_eq!(awaited_node(&state, Uuid::new_v4()), None);
+	}
+
+	#[test]
+	fn a_team_that_is_over_has_no_queue_to_wait_for() {
+		let mut state = in_subnode(Uuid::from_u128(0x51));
+		reading_item(&mut state, None, 0);
+		let mut stopped = state.clone();
+		stopped.state.stopped = Some("Stopped".into());
+		let mut orphaned = state.clone();
+		orphaned.state.orphaned_by = Some(Uuid::new_v4());
+		let outlooks = queue_outlooks(&[stopped, state, orphaned]);
+		assert!(matches!(&outlooks[..], [running] if running.starts));
+	}
+
+	#[test]
+	fn a_conductor_may_wait_while_its_collector_sleeps_until_the_next_result() {
+		let mut state = in_subnode(Uuid::from_u128(0x51));
+		let (reader, collector) = (Uuid::new_v4(), Uuid::new_v4());
+		let seat = member(Some(collector));
+		let task = seat.task;
+		state.runtime.members.insert("collector".into(), seat);
+		// It holds the first result. The next item is still being read.
+		state.runtime.work = serde_json::from_value(json!({
+			"pieces": [{"holder": "collector", "asker": null, "rounds": {}, "message": []}],
+			"waiting": [], "answers": {}
+		}))
+		.unwrap();
+		reading_item(&mut state, Some(reader), 1);
+		let sleeps = ProgressOwner::Resolver(WaitResolverSummary::ActivationWatch {
+			wake_at: chrono::Utc::now(),
+			team_wait: false,
+		});
+		let owners = BTreeMap::from([(reader, ProgressOwner::Runnable), (collector, sleeps)]);
+		let ledger = ConductorRequestLedger::new(
+			Uuid::new_v4(),
+			ConductorSeat::Accepting {
+				run: Uuid::new_v4(),
+			},
+		);
+		let may_wait = |state: Saved| {
+			let awaits = vec![awaited_node(&state, task).unwrap().unwrap()];
+			let graph = build_card_liveness_wait_graph([&state], &owners);
+			CardWaitSnapshot::new(&ledger, graph)
+				.with_queues(queue_outlooks(&[state]))
+				.evaluate(ConductorWaitIntent::Abandon {
+					wait: AbandoningWait::TeamWait,
+					awaits,
+				})
+				.is_ok()
+		};
+		assert!(may_wait(state.clone()));
+		// The last item is over, so nothing wakes the collector any more.
+		let queue = state.runtime.queues.get_mut("pages").unwrap();
+		queue.state.record_success("p1", None, None);
+		queue.executions.clear();
+		assert!(!may_wait(state));
 	}
 
 	#[test]
