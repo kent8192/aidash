@@ -47,32 +47,6 @@ fn settings() -> Arc<Settings> {
 	Arc::new(Settings::from_value(sandbox_defaults()).unwrap())
 }
 
-/// A Tier change as its own request. One task may issue only one `OutsideTx` root at a time.
-fn tier_change(
-	billing: &Billing,
-	identity: Uuid,
-	account: Uuid,
-	tier: &'static str,
-) -> tokio::task::JoinHandle<aidash_server::Result<()>> {
-	let billing = billing.clone();
-	tokio::spawn(async move { billing.change_tier(identity, account, tier).await })
-}
-
-/// The Account owner's consent as its own request, for the reason [`tier_change`] gives.
-fn owner_consent(
-	billing: &Billing,
-	identity: Uuid,
-	tenant: &str,
-	account: Uuid,
-) -> tokio::task::JoinHandle<aidash_server::Result<Consented>> {
-	let (billing, tenant) = (billing.clone(), tenant.to_owned());
-	tokio::spawn(async move {
-		billing
-			.consent(Party::AccountOwner, identity, &tenant, account)
-			.await
-	})
-}
-
 /// One Cloud Deployment of the Enterprise build with direct Google sign-in.
 struct Cloud {
 	federation: Federation,
@@ -1671,7 +1645,8 @@ async fn a_pending_tier_downgrade_already_limits_node_creation(
 		)),
 	};
 	{
-		let mut change = tier_change(&billing, alice.identity, account, "small");
+		let change = billing.change_tier(alice.identity, account, "small");
+		tokio::pin!(change);
 		tokio::select! {
 			_ = payments.entered.notified() => {},
 			result = &mut change => panic!("processor did not wait: {result:?}"),
@@ -1702,7 +1677,7 @@ async fn a_pending_tier_downgrade_already_limits_node_creation(
 			(409, &json!("tier_change_in_progress"))
 		);
 		payments.release.notify_one();
-		change.await.unwrap().unwrap();
+		change.await.unwrap();
 		assert_eq!(
 			store::subscription(d.control(), account)
 				.await
@@ -1794,7 +1769,8 @@ async fn a_transfer_decides_from_the_state_under_the_capacity_lock(
 		add_node().await;
 	}
 	{
-		let mut transfer = owner_consent(&billing, alice.identity, &tenant, target);
+		let transfer = billing.consent(Party::AccountOwner, alice.identity, &tenant, target);
+		tokio::pin!(transfer);
 		tokio::select! {
 			_ = payments.entered.notified() => {},
 			result = &mut transfer => panic!("the Subscription was not read: {result:?}"),
@@ -1811,7 +1787,7 @@ async fn a_transfer_decides_from_the_state_under_the_capacity_lock(
 			}
 		}
 		payments.release.notify_one();
-		let refused = transfer.await.unwrap();
+		let refused = transfer.await;
 		assert!(
 			matches!(&refused, Err(aidash_server::Error::Conflict(code)) if code == "tier_node_limit"),
 			"{refused:?}"
@@ -3028,11 +3004,7 @@ async fn coverage_concurrent_attachments_respect_account_capacity(
 			Consented::AwaitingOtherParty
 		);
 	}
-	let mut held = d
-		.control()
-		.begin_elsewhere(&TenancyScope::NoTenant)
-		.await
-		.unwrap();
+	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
 	store::lock_account(&mut *held, account)
 		.await
 		.unwrap()
@@ -3042,9 +3014,12 @@ async fn coverage_concurrent_attachments_respect_account_capacity(
 		.await
 		.unwrap();
 	{
-		let one = owner_consent(&billing, bob.identity, &first, account);
-		let other = owner_consent(&billing, bob.identity, &second, account);
-		let requests = async { tokio::join!(one, other) };
+		let requests = async {
+			tokio::join!(
+				billing.consent(Party::AccountOwner, bob.identity, &first, account),
+				billing.consent(Party::AccountOwner, bob.identity, &second, account)
+			)
+		};
 		tokio::pin!(requests);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(), pid, 2) => {},
@@ -3054,7 +3029,7 @@ async fn coverage_concurrent_attachments_respect_account_capacity(
 		let results = requests.await;
 		let mut attached = 0;
 		for result in [results.0, results.1] {
-			match result.unwrap() {
+			match result {
 				Ok(Consented::Attached) => attached += 1,
 				Err(aidash_server::Error::Conflict(code)) if code == "tier_tenant_limit" => {}
 				result => panic!("unexpected capacity outcome: {result:?}"),
@@ -3145,11 +3120,7 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 			}
 		}).await.expect("both real lifecycle and billing requests must wait on capacity");
 		};
-		let mut held = d
-			.control()
-			.begin_elsewhere(&TenancyScope::NoTenant)
-			.await
-			.unwrap();
+		let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
 		aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 			.await
 			.unwrap();
@@ -3162,7 +3133,7 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 					Some(&context),
 					json!({"confirmation":node})
 				),
-				tier_change(&billing, alice.identity, account, "small"),
+				billing.change_tier(alice.identity, account, "small"),
 			)
 		};
 		tokio::pin!(operations);
@@ -3173,7 +3144,7 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		held.commit().await.unwrap();
 		let (deleted, downgrade) = operations.await;
 		assert_eq!(deleted.0, 200, "{deleted:?}");
-		if let Err(error) = downgrade.unwrap() {
+		if let Err(error) = downgrade {
 			assert!(
 				matches!(&error, aidash_server::Error::Conflict(code) if code == "tier_node_limit"),
 				"{error:?}"
@@ -3227,18 +3198,14 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 			.change_tier(alice.identity, smaller, "team")
 			.await
 			.unwrap();
-		let mut held = d
-			.control()
-			.begin_elsewhere(&TenancyScope::NoTenant)
-			.await
-			.unwrap();
+		let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
 		aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 			.await
 			.unwrap();
 		let operations = async {
 			tokio::join!(
 				d.call(&alice, "POST", &restore_path, Some(&context), Value::Null),
-				tier_change(&billing, alice.identity, smaller, "small"),
+				billing.change_tier(alice.identity, smaller, "small"),
 			)
 		};
 		tokio::pin!(operations);
@@ -3248,7 +3215,6 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 		}
 		held.commit().await.unwrap();
 		let (restored, downgraded) = operations.await;
-		let downgraded = downgraded.unwrap();
 		let live = test_root(async |outside| counts.nodes(outside, &tenant).await)
 			.await
 			.unwrap();
@@ -3865,28 +3831,25 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		.await
 		.unwrap();
 	{
-		let mut intake = tokio::spawn({
-			let meter = Meter {
-				pool: d.control().clone(),
-			};
-			let usage = receipt(&tenant, b + Duration::seconds(6), b + Duration::seconds(7));
-			async move { test_root(async |outside| meter.pod_time(outside, usage).await).await }
+		let intake = test_root(async |outside| {
+			meter
+				.pod_time(
+					outside,
+					receipt(&tenant, b + Duration::seconds(6), b + Duration::seconds(7)),
+				)
+				.await
 		});
+		tokio::pin!(intake);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,1)=>{},
 			result = &mut intake=>panic!("usage did not wait for history transition: {result:?}"),
 		}
 		// Intake already holds the real retention SHARE lock while waiting for
 		// capacity. Actual sweep must now queue behind it, not prune its history.
-		let mut sweep = tokio::spawn({
-			let control = d.control().clone();
-			async move {
-				test_root(async |outside| {
-					store::sweep(outside, &control, b + Duration::seconds(5), Utc::now()).await
-				})
-				.await
-			}
+		let sweep = test_root(async |outside| {
+			store::sweep(outside, d.control(), b + Duration::seconds(5), Utc::now()).await
 		});
+		tokio::pin!(sweep);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,2)=>{},
 			result = &mut intake=>panic!("capacity holder was bypassed: {result:?}"),
@@ -3894,8 +3857,8 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		}
 		held.commit().await.unwrap();
 		let (a, z) = tokio::join!(intake, sweep);
-		a.unwrap().unwrap();
-		z.unwrap().unwrap();
+		a.unwrap();
+		z.unwrap();
 	}
 	assert_eq!(
 		d.coverage(&tenant).await.len(),
