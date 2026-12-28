@@ -64,8 +64,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      # Serialize aidash_server builds on 16 GiB hosted runners (ADR 0264, #1865).
-      CARGO_BUILD_JOBS: "1"
+      # The server library is the only large crate here, so its compiler can use every core (ADR 0280).
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

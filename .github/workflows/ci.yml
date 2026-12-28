@@ -234,11 +234,17 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
         run: |
-          # Keep the backend and enterprise server library and test targets from compiling together (ADR 0264).
           if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
-            export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
-            mold -run scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+            # Two compilers of the server exceed the runner's memory. The backend checks its library
+            # and then its library tests on their own, so each can use every core (ADR 0280).
+            targets=(--all-targets)
+            [[ '${{ matrix.workspace }}' == enterprise ]] || targets=("--test page_reading" --lib --all-targets)
+            for target in "${targets[@]}"; do
+              [[ ${#targets[@]} == 1 || "$target" != --all-targets ]] || export CARGO_BUILD_JOBS=2
+              # shellcheck disable=SC2086 # `--test page_reading` is two arguments.
+              mold -run scripts/measure-server-rustc.py cargo clippy --locked --profile test --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace $target ${{ matrix.features }} -- -D warnings
+            done
           else
             cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
           fi
@@ -406,11 +412,9 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
-      # Since #1289 the server crate exhausts hosted Runner memory when its
-      # library, binaries or test targets compile in parallel: the Runner
-      # receives a shutdown signal during the server build (run 49749208949).
-      # Backend Clippy hit the same limit and serializes the same way (0ab99ca745).
-      CARGO_BUILD_JOBS: "1"
+      # Only the server library is large here, and everything else that is large waits for
+      # it, so its compiler can use every core (ADR 0280).
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -579,7 +583,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
+      # The Community server library compiles before every Enterprise crate that is large.
+      CARGO_BUILD_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -455,11 +455,12 @@ else:
             value = value.get(component, {})
         self.assertEqual(value, "feat/parent")
 
-    def test_server_build_jobs_enforce_swap_post_cache_verify_serial_codegen_and_durable_artifacts(self):
+    def test_server_build_jobs_enforce_swap_post_cache_verify_a_memory_limit_and_durable_artifacts(self):
         for name in ("ci.yml", "desktop.yml", "rust-partition.yml"):
             text = (WORKFLOWS / name).read_text()
             self.assertIn("setup-ci-swap.sh", text, name)
-            self.assertIn('CARGO_BUILD_JOBS: "1"', text, name)
+            # It limits the build's memory. How many compilers may overlap differs per job (ADR 0280).
+            self.assertIn("measure-server-rustc.py", text, name)
         group = (WORKFLOWS / "rust-group.yml").read_text()
         self.assertIn("setup-ci-swap.sh", group)
         self.assertLess(group.index("Swatinem/rust-cache@"), group.index("setup-ci-swap.sh --verify"))

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# rustc for the server builds of CI, with four front-end threads for this repository's own crates.
+#
+# Type checking and borrow checking take most of an `aidash_server` build and normally use one
+# core. Four threads cut that build from about 58 to 28 minutes on a hosted runner (ADR 0280).
+# `-Zthreads` is not stable yet, so builds that ship do not use this file, and a compiler that
+# crashes (status 101) runs once more with one thread.
+#
+# scripts/measure-server-rustc.py puts it in place: as RUSTC, or as RUSTC_WRAPPER for Clippy, whose
+# driver is not started through RUSTC. Cargo recognizes neither as a change of compiler, so later
+# steps reuse what these builds made.
+set -uo pipefail
+case "${1:-}" in
+  */rustc | */clippy-driver) compiler=("$1"); shift ;; # Called as a wrapper.
+  *) compiler=(rustc) ;;
+esac
+crate=
+previous=
+for argument in "$@"; do
+  [[ "$previous" == --crate-name ]] && crate=$argument
+  previous=$argument
+done
+if [[ "$crate" != aidash* && -z "${CARGO_PRIMARY_PACKAGE:-}" ]]; then
+  exec "${compiler[@]}" "$@"
+fi
+RUSTC_BOOTSTRAP=1 "${compiler[@]}" "$@" -Zthreads=4
+status=$?
+if ((status == 101)); then
+  echo "The compiler crashed on $crate with four front-end threads. Trying again with one." >&2
+  exec "${compiler[@]}" "$@"
+fi
+exit "$status"

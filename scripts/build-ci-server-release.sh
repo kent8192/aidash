@@ -7,10 +7,13 @@
 set -euo pipefail
 profile=()
 if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
-  export CARGO_PROFILE_RELEASE_LTO=false
-  # Only one crate here needs the runner's whole memory, so jobs cannot stack up. One
-  # job would also give rustc one code generation thread (ADR 0280).
-  export CARGO_BUILD_JOBS=4
+  # `false` still optimizes across the codegen units of a crate.
+  export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64
+  # Two optimizing threads: with one the server took 98 minutes instead of 77, and with four the
+  # runner spent its time swapping and was lost (ADR 0280).
+  export CARGO_BUILD_JOBS=2
   profile=(--config 'profile.release.package.aidash-server.opt-level=1')
+else
+  unset RUSTC # What ships is built without the unstable option of scripts/ci-rustc/rustc.
 fi
 exec cargo build ${profile[@]+"${profile[@]}"} --locked --release -p aidash-server --bin aidash --bin manage

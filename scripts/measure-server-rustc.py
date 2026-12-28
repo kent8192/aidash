@@ -6,13 +6,13 @@
 Reads the high-water mark and the swapped-out memory of each compiler from /proc and prints them
 with the runner's free memory and swap as the build goes on, because a runner that runs out of
 memory is lost before the compiler can report anything itself. Free swap tells the two ways apart:
-none left means the kernel kills processes, some left means the runner is busy swapping. Cargo's
-environment stays as it is, so its fingerprints, caches and coverage wrapper do not change. The
+none left means the kernel kills processes, some left means the runner is busy swapping. The
 command keeps its exit status. Without /proc it only runs the command.
 
 On a GitHub-hosted Linux runner the command also gets a memory limit. The compiler alone takes about
 14.5 GiB of the runner's 16, which left as little as 0.25 GiB for the agent that talks to GitHub.
-Above the limit the kernel swaps out the build's own memory and leaves the agent's alone."""
+Above the limit the kernel swaps out the build's own memory and leaves the agent's alone. There
+Cargo also compiles through scripts/ci-rustc/rustc, which gives the compiler four front-end threads."""
 
 import os
 import pathlib
@@ -22,6 +22,7 @@ import sys
 
 INTERVAL_SECONDS = 15
 RESERVED_KIB = 1536 * 1024  # For the runner agent, Docker and the kernel.
+CI_RUSTC = pathlib.Path(__file__).resolve().with_name("ci-rustc") / "rustc"
 COMPILERS = ("rustc", "clippy-driver")  # Clippy is the compiler with its lints added.
 
 
@@ -83,6 +84,11 @@ def limit_memory(proc=pathlib.Path("/proc"), group=pathlib.Path("/sys/fs/cgroup/
     print(f"server build limited to {limit // 1024} KiB of memory", flush=True)
 
 
+def compiler_environment(command):
+    """What makes Cargo use CI_RUSTC. Clippy's driver never starts RUSTC, so it needs a wrapper."""
+    return {"RUSTC": str(CI_RUSTC), **({"RUSTC_WRAPPER": str(CI_RUSTC)} if "clippy" in command else {})}
+
+
 def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):
     child = subprocess.Popen(command)
     for number in (signal.SIGINT, signal.SIGTERM):
@@ -111,4 +117,5 @@ if __name__ == "__main__":
             limit_memory()
         except (OSError, TypeError, subprocess.CalledProcessError) as error:
             print(f"could not limit the build's memory: {error}", file=sys.stderr)
+        os.environ.update(compiler_environment(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))

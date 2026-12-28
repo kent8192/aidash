@@ -42,6 +42,9 @@ jobs:
       - name: Free runner disk for test archives and test databases
         run: scripts/free-ci-runner-disk.sh
       - name: Add runner swap for fallback rebuilds and test spikes
+        env:
+          # The shards compile nothing, and their databases need the disk.
+          AIDASH_CI_SWAP_GIB: "16"
         run: scripts/setup-ci-swap.sh
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
