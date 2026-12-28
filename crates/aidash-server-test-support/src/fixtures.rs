@@ -27,6 +27,17 @@ fn relax_the_request_budget() {
 	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
 }
 
+/// Name the built-in apps by an absolute path. The server looks for them beside its
+/// working directory, and the tests of the Enterprise build start two levels down.
+#[ctor::ctor]
+fn name_the_builtin_apps() {
+	if std::env::var_os("AIDASH_BUILTIN_APPS_DIR").is_none() {
+		let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/builtin");
+		// Sound because this runs before `main`, so no other thread reads it yet.
+		unsafe { std::env::set_var("AIDASH_BUILTIN_APPS_DIR", directory) };
+	}
+}
+
 /// What a tool itself said in a stored result: the `data` of a success, or the words an
 /// error quotes (an object when a refused receipt was quoted whole, `{"error": …}`
 /// otherwise). An error that quotes nothing is returned as stored.

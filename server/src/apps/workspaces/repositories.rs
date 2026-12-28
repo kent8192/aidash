@@ -16,7 +16,7 @@ pub(crate) mod conducted;
 pub(crate) mod duties;
 pub(crate) mod duty_events;
 pub(crate) mod duty_scripts;
-pub(crate) mod duty_seats;
+pub mod duty_seats;
 pub(crate) mod fold_policy;
 pub(crate) mod goals;
 pub(crate) mod kanban;

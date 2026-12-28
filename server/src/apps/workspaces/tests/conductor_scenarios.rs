@@ -2866,7 +2866,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			"remote Conductor delivery tool exposure parity: {first_tools:?}"
 		);
 		if via_queue {
-			let run_after = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let run_after =
+				test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+					.await
+					.unwrap();
 			let durable = serde_json::to_value(&run_after.context).unwrap();
 			let history = durable["history"].as_array().unwrap();
 			let receipt_for = |tool_name: &str| {
@@ -3028,7 +3031,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		if hidden_home_child {
 			let create = async {
 				completion_fault.entered.notified().await;
-				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				let parent =
+					test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
+						.await
+						.unwrap();
 				let (status, created) = common::post(
 					&aa,
 					&scenario.token,
@@ -3064,16 +3070,24 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			let receiving_thread: Uuid = thread.parse().unwrap();
 			let mut held = None;
 			for _ in 0..35 {
-				let running = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				let running =
+					test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+						.await
+						.unwrap();
 				// The original Home's child is still unresolved. Neither side
 				// may publish a completed result or close its root prematurely.
-				let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
+				let parent =
+					test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
+						.await
+						.unwrap();
 				assert!(!parent.status.is_terminal(), "{parent:?}");
-				let home = a
-					.store
-					.snapshot(&TEST_FIXTURE, parent.thread_id)
-					.await
-					.unwrap();
+				let home = test_root(async |outside| {
+					a.store
+						.snapshot(outside, &TEST_FIXTURE, parent.thread_id)
+						.await
+				})
+				.await
+				.unwrap();
 				assert!(home.messages.iter().all(|message| {
 					message
 						.completion
@@ -3081,14 +3095,19 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 						.is_none_or(|completion| completion.task_id != child)
 				}));
 				assert_eq!(
-					a.store.task(&TEST_FIXTURE, hidden).await.unwrap().status,
+					test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, hidden).await)
+						.await
+						.unwrap()
+						.status,
 					aidash_domain::TaskStatus::Open,
 				);
-				let private = b
-					.store
-					.snapshot(&TEST_FIXTURE, receiving_thread)
-					.await
-					.unwrap();
+				let private = test_root(async |outside| {
+					b.store
+						.snapshot(outside, &TEST_FIXTURE, receiving_thread)
+						.await
+				})
+				.await
+				.unwrap();
 				let root = private
 					.tasks
 					.iter()
@@ -3122,7 +3141,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 					.expect("the receiving worker must finish its federated step");
 			}
 			let intervention = held.expect("unresolved Home child must yield an intervention");
-			let task = a.store.task(&TEST_FIXTURE, hidden).await.unwrap();
+			let task =
+				test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, hidden).await)
+					.await
+					.unwrap();
 			let (status, result) = common::post(
 				&aa,
 				&scenario.token,
@@ -3167,7 +3189,10 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			]);
 			let mut observed_pending = false;
 			for _ in 0..35 {
-				let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+				let run =
+					test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+						.await
+						.unwrap();
 				if !observed_pending
 					&& completion_fault
 						.lost
@@ -3175,17 +3200,25 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				{
 					// A terminal Home is not evidence that its private counterpart committed.
 					assert_eq!(
-						a.store.task(&TEST_FIXTURE, child).await.unwrap().status,
+						test_root(async |outside| a
+							.store
+							.task(outside, &TEST_FIXTURE, child)
+							.await)
+						.await
+						.unwrap()
+						.status,
 						aidash_domain::TaskStatus::Completed
 					);
 					assert!(!run.phase().is_terminal());
 					assert!(run.state.ending_tool().unwrap().finalizing);
 					assert!(run.context.final_settlement.is_some());
-					let private = b
-						.store
-						.snapshot(&TEST_FIXTURE, receiving_thread)
-						.await
-						.unwrap();
+					let private = test_root(async |outside| {
+						b.store
+							.snapshot(outside, &TEST_FIXTURE, receiving_thread)
+							.await
+					})
+					.await
+					.unwrap();
 					let root = private
 						.tasks
 						.iter()
@@ -3215,7 +3248,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				}
 				tick(&worker).await;
 			}
-			let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+			let run = test_root(async |outside| b.store.run(outside, &TEST_FIXTURE, run_id).await)
+				.await
+				.unwrap();
 			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
 			assert!(observed_pending, "the committed Home reply was not lost");
 			let key = run.completion_key();
@@ -3237,17 +3272,24 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				let text = body.to_string();
 				!text.contains("private-home-child-canary") && !text.contains(&hidden.to_string())
 			}));
-			let parent = a.store.task(&TEST_FIXTURE, child).await.unwrap();
-			let home = a
-				.store
-				.snapshot(&TEST_FIXTURE, parent.thread_id)
-				.await
-				.unwrap();
-			let private = b
-				.store
-				.snapshot(&TEST_FIXTURE, receiving_thread)
-				.await
-				.unwrap();
+			let parent =
+				test_root(async |outside| a.store.task(outside, &TEST_FIXTURE, child).await)
+					.await
+					.unwrap();
+			let home = test_root(async |outside| {
+				a.store
+					.snapshot(outside, &TEST_FIXTURE, parent.thread_id)
+					.await
+			})
+			.await
+			.unwrap();
+			let private = test_root(async |outside| {
+				b.store
+					.snapshot(outside, &TEST_FIXTURE, receiving_thread)
+					.await
+			})
+			.await
+			.unwrap();
 			let root = private
 				.tasks
 				.iter()
@@ -5143,7 +5185,9 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 	.execute(driver)
 	.await
 	.unwrap();
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	let outcome: String = sqlx::query_scalar("SELECT outcome FROM duty_events WHERE id = $1")
 		.bind(answered)
 		.fetch_one(driver)
@@ -5236,18 +5280,19 @@ async fn apply_plan(
 	use aidash_server::authorization::services::execution::StepAuthority;
 
 	let change = json!({"revision":revision,"operations":[operation]});
-	let applied = StepAuthority::begin(&scenario.runtime, root)
-		.await
-		.unwrap()
-		.task_plan_call(
-			&scenario.runtime,
-			root,
-			"task_plan_apply",
-			json!({"document":change.to_string()}),
-			key,
-		)
-		.await
-		.unwrap();
+	let applied =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, root).await)
+			.await
+			.unwrap()
+			.task_plan_call(
+				&scenario.runtime,
+				root,
+				"task_plan_apply",
+				json!({"document":change.to_string()}),
+				key,
+			)
+			.await
+			.unwrap();
 	assert_eq!(applied["violations"], json!([]), "{applied}");
 	applied
 }
@@ -5383,7 +5428,9 @@ async fn an_event_delivered_while_its_wait_is_written_wakes_the_conductor_once(
 	let answer = async || scenario.card().await["task_plan"]["observations"][0]["event_id"].clone();
 	assert!(answer().await.is_null(), "nobody saw the wait yet");
 	for _ in 0..2 {
-		pass(&scenario.runtime, Utc::now()).await.unwrap();
+		test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 	}
 
 	// Assert: the event of the race answered, not the one before the document.
@@ -5499,7 +5546,9 @@ async fn the_next_request_keeps_the_result_an_ended_team_owes(
 	)
 	.await;
 	for _ in 0..2 {
-		pass(&scenario.runtime, Utc::now()).await.unwrap();
+		test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 	}
 
 	// Assert: only the completed earlier request published a result; the pre-end
@@ -5659,7 +5708,9 @@ async fn catch_up_enforces_current_authorization_and_visibility(
 			.await
 			.expect("the document writes its wait");
 			let runtime = scenario.runtime.clone();
-			let pass_task = tokio::spawn(async move { pass(&runtime, Utc::now()).await });
+			let pass_task = tokio::spawn(async move {
+				test_root(async |outside| pass(outside, &runtime, Utc::now()).await).await
+			});
 			let event_id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
 				loop {
 					let row: Option<(Uuid, String, bool)> = sqlx::query_as(
@@ -5725,7 +5776,9 @@ async fn catch_up_enforces_current_authorization_and_visibility(
 	}
 
 	for _ in 0..2 {
-		pass(&scenario.runtime, Utc::now()).await.unwrap();
+		test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+			.await
+			.unwrap();
 	}
 
 	// Assert
@@ -5896,7 +5949,9 @@ async fn catch_up_retries_stale_credential_refusal(
 			.await
 			.expect("the document writes its wait");
 			let runtime = scenario.runtime.clone();
-			let pass_task = tokio::spawn(async move { pass(&runtime, Utc::now()).await });
+			let pass_task = tokio::spawn(async move {
+				test_root(async |outside| pass(outside, &runtime, Utc::now()).await).await
+			});
 			let event_id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
 				loop {
 					let row: Option<(Uuid, String, bool)> = sqlx::query_as(
@@ -5936,7 +5991,9 @@ async fn catch_up_retries_stale_credential_refusal(
 		.await
 		.unwrap();
 	let runtime = scenario.runtime.clone();
-	let pass_task = tokio::spawn(async move { pass(&runtime, Utc::now()).await });
+	let pass_task = tokio::spawn(async move {
+		test_root(async |outside| pass(outside, &runtime, Utc::now()).await).await
+	});
 	tokio::time::timeout(std::time::Duration::from_secs(20), async {
 		while sqlx::query_scalar::<_, i64>(
 			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%authorization_credentials%'",
@@ -6070,7 +6127,9 @@ async fn an_explicit_team_stop_keeps_standing_duty_send_result_until_the_task_en
 		"stop-running-team",
 	)
 	.await;
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert 1: Duty Seat ended and wait was released, while standing send_result stays open.
 	let seat_ended: (bool, bool) = sqlx::query_as(
@@ -6106,7 +6165,9 @@ async fn an_explicit_team_stop_keeps_standing_duty_send_result_until_the_task_en
 
 	// Act 2: the team's Task reaches its terminal CANCELLED status.
 	set_task_status_in_fixture(&scenario, team_task, "CANCELLED").await;
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert 2: the standing Duty receives the terminal result once and the seat settles.
 	let results: Vec<(Value, Value)> = sqlx::query_as(
@@ -6159,9 +6220,11 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 			"triggers":[{"kind":"interval","every_seconds":3600,"instruction":"Every hour."}]}})
 	};
 	let apply = async |key: &str, operation: Value, revision: u64| {
-		let authority = StepAuthority::begin(&scenario.runtime, &root)
-			.await
-			.unwrap();
+		let authority = test_root(async |outside| {
+			StepAuthority::begin(outside, &scenario.runtime, &root).await
+		})
+		.await
+		.unwrap();
 		let change = json!({"revision":revision,"operations":[operation]});
 		authority
 			.task_plan_call(
@@ -6236,7 +6299,9 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 	)
 	.await;
 	assert_eq!(stopped["violations"], json!([]), "{stopped}");
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert: it ended for good, whoever asks.
 	let (status, ended) = common::get(
@@ -6339,7 +6404,9 @@ async fn retiring_a_settled_standing_seat_releases_its_wait_without_resending(
 	.await
 	.unwrap();
 	complete_task_in_fixture(&scenario, seat_task).await;
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	let (settled_before, ended_before): (bool, bool) = sqlx::query_as(
 		"SELECT settled_at IS NOT NULL, ended_at IS NOT NULL FROM duty_seats WHERE id = $1",
@@ -6410,7 +6477,9 @@ async fn retiring_a_settled_standing_seat_releases_its_wait_without_resending(
 	assert!(!send_result_after);
 	assert!(wait_released);
 
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 	let events_after: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
 	)
@@ -7488,14 +7557,24 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		fn plan_resource(&self, id: Uuid) -> String {
 			format!("aidash-store/plan-connections/{id}")
 		}
-		async fn create(&self, _: &str, id: Uuid) -> AppResult<()> {
+		async fn create(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			id: Uuid,
+		) -> AppResult<()> {
 			self.versions
 				.lock()
 				.unwrap()
 				.insert(self.resource(id), vec![]);
 			Ok(())
 		}
-		async fn create_plan(&self, _: &str, id: Uuid) -> AppResult<()> {
+		async fn create_plan(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			id: Uuid,
+		) -> AppResult<()> {
 			self.versions
 				.lock()
 				.unwrap()
@@ -7504,6 +7583,7 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		}
 		async fn add_version(
 			&self,
+			_: &mut aidash_application::OutsideTx,
 			_: &str,
 			resource: &str,
 			key: &SecretString,
@@ -7515,7 +7595,12 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 			entry.push(Some(key.expose_secret().to_owned()));
 			Ok(format!("{resource}/versions/{}", entry.len()))
 		}
-		async fn versions(&self, _: &str, resource: &str) -> AppResult<Vec<String>> {
+		async fn versions(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			resource: &str,
+		) -> AppResult<Vec<String>> {
 			let versions = self.versions.lock().unwrap();
 			let entry = versions
 				.get(resource)
@@ -7527,10 +7612,20 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 				.map(|(n, _)| format!("{resource}/versions/{}", n + 1))
 				.collect())
 		}
-		async fn disable(&self, _: &str, _: &str) -> AppResult<()> {
+		async fn disable(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			_: &str,
+		) -> AppResult<()> {
 			Ok(())
 		}
-		async fn destroy(&self, _: &str, version: &str) -> AppResult<()> {
+		async fn destroy(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			version: &str,
+		) -> AppResult<()> {
 			let (resource, n) = version.rsplit_once("/versions/").unwrap();
 			let n: usize = n.parse().unwrap();
 			if let Some(entry) = self.versions.lock().unwrap().get_mut(resource) {
@@ -7538,7 +7633,12 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 			}
 			Ok(())
 		}
-		async fn delete(&self, _: &str, resource: &str) -> AppResult<()> {
+		async fn delete(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			resource: &str,
+		) -> AppResult<()> {
 			self.versions.lock().unwrap().remove(resource);
 			Ok(())
 		}
@@ -7546,7 +7646,21 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 
 	#[async_trait]
 	impl KeyMaterialReader for MemoryPlanSecrets {
-		async fn read(&self, _: &str, resource: &str, version: &str) -> AppResult<SecretString> {
+		async fn read(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			tenant: &str,
+			resource: &str,
+			version: &str,
+		) -> AppResult<SecretString> {
+			self.read_isolated(tenant, resource, version).await
+		}
+		async fn read_isolated(
+			&self,
+			_: &str,
+			resource: &str,
+			version: &str,
+		) -> AppResult<SecretString> {
 			let (pinned, n) = version.rsplit_once("/versions/").unwrap();
 			assert_eq!(pinned, resource);
 			let n: usize = n.parse().unwrap();
@@ -7722,23 +7836,30 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		.unwrap();
 	let connection_id = Uuid::now_v7();
 	let resource = format!("aidash-store/plan-connections/{connection_id}");
-	plan_service
-		.store
-		.create_plan("acme", connection_id)
-		.await
-		.unwrap();
-	let access_ver = plan_service
-		.store
-		.add_version(
-			"acme",
-			&resource,
-			&SecretString::from(
-				json!({"access_token": "plan-access-1", "refresh_token": "plan-refresh-1"})
-					.to_string(),
-			),
-		)
-		.await
-		.unwrap();
+	test_root(async |outside| {
+		plan_service
+			.store
+			.create_plan(outside, "acme", connection_id)
+			.await
+	})
+	.await
+	.unwrap();
+	let access_ver = test_root(async |outside| {
+		plan_service
+			.store
+			.add_version(
+				outside,
+				"acme",
+				&resource,
+				&SecretString::from(
+					json!({"access_token": "plan-access-1", "refresh_token": "plan-refresh-1"})
+						.to_string(),
+				),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	let now = Utc::now();
 	let plan_record = PlanConnection::build()
 		.id(connection_id)
@@ -7826,26 +7947,28 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		aidash_domain::tool::conductor::ID
 	);
 	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
-	let conductor_run_id = runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.thread_id == thread)
-		.unwrap()
-		.id;
+	let conductor_run_id =
+		test_root(async |outside| runtime.store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.thread_id == thread)
+			.unwrap()
+			.id;
 
 	let worker = Harness {
 		federation: runtime.clone(),
 	};
 	let mut dispatched_conductor = None;
 	for _ in 0..60 {
-		let current = runtime
-			.store
-			.run(&TEST_FIXTURE, conductor_run_id)
-			.await
-			.unwrap();
+		let current = test_root(async |outside| {
+			runtime
+				.store
+				.run(outside, &TEST_FIXTURE, conductor_run_id)
+				.await
+		})
+		.await
+		.unwrap();
 		assert!(
 			!current.phase().is_terminal() || current.phase() == RunPhase::Completed,
 			"{:?}: {:?}",
@@ -7975,9 +8098,7 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		);
 	}
 	assert!(
-		runtime
-			.store
-			.runs(&TEST_FIXTURE)
+		test_root(async |outside| runtime.store.runs(outside, &TEST_FIXTURE).await)
 			.await
 			.unwrap()
 			.iter()

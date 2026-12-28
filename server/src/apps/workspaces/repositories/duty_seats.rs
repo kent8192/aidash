@@ -89,7 +89,7 @@ fn owed() -> SimpleExpr {
 /// (for example a standing Duty whose Task finished before its event arrived),
 /// so retirement releases their wait and sets `ended_at` without resending a
 /// result.
-pub(crate) async fn end(
+pub async fn end(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	thread: Uuid,
@@ -202,10 +202,7 @@ pub(crate) async fn waits_for(
 }
 
 /// The document id of a Duty whose event `card` still waits for.
-pub(crate) async fn awaited(
-	tx: &mut dyn TransactionExecutor,
-	card: Uuid,
-) -> Result<Option<String>> {
+pub async fn awaited(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<Option<String>> {
 	native::query_scalar(
 		&Query::select()
 			.column((Alias::new("duty_seats"), Alias::new("name")))

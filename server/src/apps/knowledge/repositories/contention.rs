@@ -6,7 +6,7 @@ use crate::{
 		execution::test_database::{DatabaseFixture, database},
 		knowledge::services::{native_memory as memory, remote_memory},
 	},
-	database::native,
+	database::{fixture::PoolFixture as _, native},
 	store::Store,
 };
 use aidash_application::tenancy::TEST_FIXTURE;

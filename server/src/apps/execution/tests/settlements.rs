@@ -210,7 +210,9 @@ async fn outside_versions_home_scope(
 		.unwrap();
 	let (local_id, _) =
 		insert_running_run(&database, &store, template.clone(), &task, Uuid::new_v4()).await;
-	let local = store.run(&acme, local_id).await.unwrap();
+	let local = test_root(async |outside| store.run(outside, &acme, local_id).await)
+		.await
+		.unwrap();
 	assert!(local.is_local(store.deployment.as_str()));
 	let note = OutsideVersion {
 		system: "Notebook".into(),
@@ -230,7 +232,9 @@ async fn outside_versions_home_scope(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store.outside_versions(&acme, &local).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
 		vec![note.clone()]
 	);
 
@@ -248,14 +252,15 @@ async fn outside_versions_home_scope(
 		.create_with_conn(&mut database.lease.handle(), &remote_record)
 		.await
 		.unwrap();
-	let remote = store.run(&acme, remote_record.id).await.unwrap();
+	let remote = test_root(async |outside| store.run(outside, &acme, remote_record.id).await)
+		.await
+		.unwrap();
 	assert!(!remote.is_local(store.deployment.as_str()));
 	assert_eq!(remote.task_id, local.task_id);
 	assert_ne!(remote.home_node, local.home_node);
 
 	assert!(
-		store
-			.outside_versions(&acme, &remote)
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
 			.await
 			.unwrap()
 			.is_empty(),
@@ -277,11 +282,15 @@ async fn outside_versions_home_scope(
 	.unwrap();
 	tx.commit().await.unwrap();
 	assert_eq!(
-		store.outside_versions(&acme, &remote).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+			.await
+			.unwrap(),
 		vec![foreign.clone()]
 	);
 	assert_eq!(
-		store.outside_versions(&acme, &local).await.unwrap(),
+		test_root(async |outside| store.outside_versions(outside, &acme, &local).await)
+			.await
+			.unwrap(),
 		vec![note]
 	);
 	// Simulate the Home adopting the two frozen records after each freeze.
@@ -325,7 +334,9 @@ async fn outside_versions_home_scope(
 			None,
 		);
 		completion.deliverable.outside_versions =
-			store.outside_versions(&acme, &remote).await.unwrap();
+			test_root(async |outside| store.outside_versions(outside, &acme, &remote).await)
+				.await
+				.unwrap();
 		assert_eq!(
 			completion.deliverable.outside_versions.len(),
 			index as usize + 1
@@ -1141,8 +1152,12 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			verdict_ref: Some(fabricated),
 		}))
 		.unwrap();
-	let (result, events) =
-		capture_warnings(repository.settle(&w.acme, &missing_adopted_transition, &fence)).await;
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &missing_adopted_transition, &fence)
+			.await
+	}))
+	.await;
 	assert!(matches!(
 		result,
 		Err(aidash_application::Error::Conflict(_))
@@ -1199,11 +1214,16 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 	let bad_digest_record = make_record(RunDisposition::Completed {
 		verdict_ref: Some(bad_digest_ref),
 	});
-	let (result, events) = capture_warnings(repository.settle(
-		&w.acme,
-		&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
-		&fence,
-	))
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(bad_digest_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
 	.await;
 	assert!(matches!(
 		result,
@@ -1221,11 +1241,16 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 	let different_verdict_record = make_record(RunDisposition::Completed {
 		verdict_ref: Some(different_ref.clone()),
 	});
-	let (result, events) = capture_warnings(repository.settle(
-		&w.acme,
-		&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
-		&fence,
-	))
+	let (result, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(
+				outside,
+				&w.acme,
+				&TerminalTransition::from_settlement(different_verdict_record).unwrap(),
+				&fence,
+			)
+			.await
+	}))
 	.await;
 	assert!(matches!(
 		result,
@@ -1326,8 +1351,12 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			verdict_ref: Some(adopted.clone()),
 		}))
 		.unwrap();
-	let (settled, events) =
-		capture_warnings(repository.settle(&w.acme, &valid_transition, &fence)).await;
+	let (settled, events) = capture_warnings(test_root(async |outside| {
+		repository
+			.settle(outside, &w.acme, &valid_transition, &fence)
+			.await
+	}))
+	.await;
 	let settled = settled.unwrap();
 	assert!(events.is_empty(), "unexpected refusal warning: {events:?}");
 	assert_eq!(settled.outcome().verdict_ref(), Some(&adopted));
@@ -2097,6 +2126,7 @@ async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
 			id: "judge".into(),
 			version: "1".into(),
 		}),
+		same_family_judge: false,
 		cost_nanocredits: Some(123),
 		judged_at: Utc::now(),
 		input_digest: Some(digest),
@@ -2168,6 +2198,7 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 			correction: None,
 		},
 		model: None,
+		same_family_judge: false,
 		cost_nanocredits: None,
 		judged_at: Utc::now(),
 		input_digest: None,
@@ -3215,22 +3246,36 @@ async fn abandon_across_a_crash(database: DatabaseFixture, run: Record) {
 	.unwrap();
 	let fence = TerminalFence {
 		task_id: parent.id,
-		task_revision: store.task(&acme, parent.id).await.unwrap().revision,
-		run_revision: Some(store.run(&acme, run_id).await.unwrap().revision),
+		task_revision: test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.revision,
+		run_revision: Some(
+			test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap()
+				.revision,
+		),
 	};
 	let repository = SettlementRepository {
 		store: store.clone(),
 	};
 	assert!(matches!(
-		repository.settle(&acme, &transition, &fence).await,
+		test_root(async |outside| repository.settle(outside, &acme, &transition, &fence).await).await,
 		Err(aidash_application::Error::Conflict(reason)) if reason == "task has unresolved children"
 	));
 	assert_eq!(
-		store.task(&acme, parent.id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &acme, parent.id).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Running
 	);
 	assert_eq!(
-		store.task(&acme, late.id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &acme, late.id).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Open
 	);
 
@@ -3402,7 +3447,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 	let mut first_id = None;
 
 	for (index, note) in [first.clone(), second.clone()].into_iter().enumerate() {
-		let run = store.run(&acme, run_id).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+			.await
+			.unwrap();
 		let attempt = AttemptId::for_run(run_id, index as u32);
 		assert_eq!(
 			AttemptId::for_run(run_id, run.context.completion_attempt),
@@ -3434,7 +3481,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 		let mut completion = Completion::new(task.id, &key, "Done.".into(), None);
 		// The production collector uses this Task-wide read.
 		completion.deliverable.outside_versions =
-			store.outside_versions(&acme, &run).await.unwrap();
+			test_root(async |outside| store.outside_versions(outside, &acme, &run).await)
+				.await
+				.unwrap();
 		assert_eq!(
 			completion.deliverable.outside_versions,
 			if index == 0 {
@@ -3457,7 +3506,11 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 			.await
 			.unwrap();
 		assert_eq!(ended.status, TaskStatus::Completed);
-		let settlement = repo.latest_for_task(&acme, task.id).await.unwrap().unwrap();
+		let settlement =
+			test_root(async |outside| repo.latest_for_task(outside, &acme, task.id).await)
+				.await
+				.unwrap()
+				.unwrap();
 		assert_eq!(settlement.outcome().attempt_id(), Some(attempt));
 		let mut tx = store.pool.begin(&acme).await.unwrap();
 		let graph = lineage::load_graph_in(tx.as_mut(), "acme", task.id)
@@ -3504,7 +3557,9 @@ async fn outside_version_origin(database: DatabaseFixture, run: Record) {
 			// End the Run after Home completion, then use the production restart
 			// used by accepted Root continuations. The fixture supplies the
 			// already accepted continuation and reopens its Task, not an HTTP/UI gate.
-			let mut run = store.run(&acme, run_id).await.unwrap();
+			let mut run = test_root(async |outside| store.run(outside, &acme, run_id).await)
+				.await
+				.unwrap();
 			run.state = RunState::Completed(TerminalState {});
 			run.context.final_completion = Some(Box::new(completion));
 			let ended_run = store

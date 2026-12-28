@@ -2817,7 +2817,7 @@ impl WorkerAuthority {
 				bytes: u64,
 				preview_bytes: usize,
 				text: Option<String>,
-				stored: crate::apps::execution::repositories::capability_objects::SealedObject,
+				stored: Box<crate::apps::execution::repositories::capability_objects::SealedObject>,
 			},
 		}
 		let staged: Result<WebStage> = async {
@@ -2946,7 +2946,7 @@ impl WorkerAuthority {
 				bytes,
 				preview_bytes,
 				text,
-				stored,
+				stored: Box::new(stored),
 			})
 		}
 		.await;
@@ -2966,7 +2966,7 @@ impl WorkerAuthority {
 				bytes,
 				preview_bytes,
 				text,
-				stored,
+				*stored,
 			),
 			Ok(WebStage::Receipt(receipt)) => {
 				auth_hold.release().await;
@@ -6453,7 +6453,6 @@ impl Guard {
 	/// Admit the step. One that calls tools keeps the transaction that admitted
 	/// it as the lease of its calls (ADR 0010); any other step ends it here and
 	/// works in phases (ADR 0234).
-
 	pub async fn begin(
 		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
@@ -7465,7 +7464,6 @@ pub(crate) async fn cancel_if_scoped(
 
 /// The authority of a delivery. It is admitted once here and proven again in
 /// every phase that writes, so no transaction waits for the delivery itself.
-
 pub(crate) struct DeliveryGuard {
 	authority: WorkerAuthority,
 }
@@ -7601,7 +7599,7 @@ impl WorkerAuthority {
 			Published(Vec<Uuid>),
 			ForHome {
 				tenant: String,
-				staged: StagedAttachments,
+				staged: Box<StagedAttachments>,
 			},
 		}
 		let mut call = self.call(outside).await?;
@@ -7625,7 +7623,10 @@ impl WorkerAuthority {
 				)
 				.await?;
 				let tenant = call.identity().tenant.clone();
-				return Ok(Attached::ForHome { tenant, staged });
+				return Ok(Attached::ForHome {
+					tenant,
+					staged: Box::new(staged),
+				});
 			}
 			let mut access = Access::under_lease(call.access()?).await?;
 			let result = async {

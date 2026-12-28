@@ -1645,12 +1645,12 @@ async fn remote_attachment_spools_the_first_part_before_fetching_the_second(
 		})
 		.ok()
 		.unwrap();
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let bytes = multipart_png();
 	let upload = common::tus_upload_in_parts(
 		&p.aa,
@@ -4631,8 +4631,9 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 	);
 	assert_ne!(selected, inherited);
 	let home = Home::new(p.b.clone(), run);
-	let child = home
-		.create_task(
+	let child = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"model-race-child",
 			&NewTask {
 				task_model: None,
@@ -4645,7 +4646,9 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 			},
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(child.task_model.is_none());
 	let agent = EntityRef {
 		id: "research".into(),
@@ -4653,7 +4656,10 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 	};
 	let node = third.to_string();
 	let (entered, resume) = aidash_server::onward_model_regression::arm(child.id);
-	let delegate = home.delegate_with_key("model-race", child.id, &node, &agent);
+	let delegate = aidash_server::database::test_root(async |outside| {
+		home.delegate_with_key(outside, "model-race", child.id, &node, &agent)
+			.await
+	});
 	let select = async {
 		tokio::time::timeout(std::time::Duration::from_secs(30), entered)
 			.await
@@ -4693,10 +4699,12 @@ async fn onward_delegation_preserves_a_model_selected_after_the_command_lease(
 	let (delegation, ()) = tokio::join!(delegate, select);
 	assert_eq!(delegation.unwrap().task_id, child.id);
 	assert_eq!(
-		home.delegate_with_key("model-race", child.id, &node, &agent)
-			.await
-			.unwrap()
-			.task_id,
+		aidash_server::database::test_root(async |outside| home
+			.delegate_with_key(outside, "model-race", child.id, &node, &agent)
+			.await)
+		.await
+		.unwrap()
+		.task_id,
 		child.id
 	);
 	let current: Option<Value> = sqlx::query_scalar("SELECT task_model FROM tasks WHERE id = $1")
@@ -5982,7 +5990,11 @@ async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
 	other.rollback().await.unwrap();
 	let (status, body) = busy.expect("the Home must not wait for the child lock");
 	assert_eq!(status, 503, "{body}");
-	let unchanged = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let unchanged = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, child.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(unchanged.status.as_str(), "OPEN");
 	assert!(unchanged.task_model.is_none());
 
@@ -6130,8 +6142,9 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 		.unwrap();
 	assert_ne!(chosen_model, inherited_model);
 	let home = Home::new(p.b.clone(), run);
-	let child = home
-		.create_task(
+	let child = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"local-model-race-create",
 			&NewTask {
 				task_model: None,
@@ -6144,7 +6157,9 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 			},
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	let flexible = EntityRef {
 		id: "flexible".into(),
 		version: "1.0.0".into(),
@@ -6214,17 +6229,21 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 		assert_eq!(delegated["task_id"], child.id.to_string());
 	}
 
-	let assigned = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let assigned = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, child.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(assigned.status.as_str(), "RUNNING");
 	assert_eq!(assigned.task_model, Some(chosen_model.clone()));
-	let child_runs: Vec<_> =
-		p.a.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|r| r.task_id == child.id)
-			.collect();
+	let child_runs: Vec<_> = aidash_server::database::test_root(async |outside| {
+		p.a.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| r.task_id == child.id)
+	.collect();
 	assert_eq!(child_runs.len(), 1);
 	assert_eq!(
 		child_runs[0]
@@ -6281,8 +6300,9 @@ async fn scoped_onward_delegate_preserves_concurrent_person_model_across_lease_b
 		.unwrap();
 	assert_ne!(chosen_model, inherited_model);
 	let home = Home::new(p.b.clone(), run);
-	let child = home
-		.create_task(
+	let child = aidash_server::database::test_root(async |outside| {
+		home.create_task(
+			outside,
 			"onward-model-race-create",
 			&NewTask {
 				task_model: None,
@@ -6295,7 +6315,9 @@ async fn scoped_onward_delegate_preserves_concurrent_person_model_across_lease_b
 			},
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 
 	// Pause the first onward /inspect on Node B so Connection 2 commits the
 	// person's chosen model strictly between the unlocked read and locked_task.
@@ -6387,16 +6409,20 @@ async fn scoped_onward_delegate_preserves_concurrent_person_model_across_lease_b
 	assert_eq!(replay_status, 200, "{replay_body}");
 	assert_eq!(replay_body["task_id"], child.id.to_string());
 
-	let home_task = p.a.store.task(&TEST_FIXTURE, child.id).await.unwrap();
+	let home_task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, child.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(home_task.task_model, Some(chosen_model.clone()));
-	let admitted_runs: Vec<_> =
-		p.b.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.filter(|r| r.task_id == child.id)
-			.collect();
+	let admitted_runs: Vec<_> = aidash_server::database::test_root(async |outside| {
+		p.b.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|r| r.task_id == child.id)
+	.collect();
 	assert_eq!(admitted_runs.len(), 1);
 	assert_eq!(
 		admitted_runs[0]
@@ -8200,13 +8226,19 @@ async fn home_cancel_after_a_declaration_settles_the_receiver_without_a_completi
 	assert_eq!(ended.context.task_outcome, declared.context.task_outcome);
 	assert!(ended.lease_owner.is_none());
 	assert_eq!(p.requests.lock().await.len(), 2);
-	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let task = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(task.status, aidash_domain::TaskStatus::Cancelled);
-	let snapshot =
+	let snapshot = aidash_server::database::test_root(async |outside| {
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.snapshot(outside, &TEST_FIXTURE, task.thread_id)
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	assert!(snapshot.messages.iter().all(|m| m.completion.is_none()));
 	let attempt = aidash_domain::settlement::AttemptId::for_run(
 		p.admission,
@@ -15076,7 +15108,11 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let before = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let before = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(before.status, aidash_domain::TaskStatus::Open);
 	assert!(before.owner.is_none());
 	assert!(before.task_model.is_none());
@@ -15115,7 +15151,11 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 		.await;
 	assert_eq!(status, 409, "{body}");
 
-	let after = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let after = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		after.task_model, before.task_model,
 		"rejected assignment changed the Task Model"
@@ -15135,7 +15175,11 @@ async fn rejected_generation_assignment_keeps_queued_remote_grant_valid(
 		p.step().await;
 	}
 	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
-	let terminal = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let terminal = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(terminal.status, aidash_domain::TaskStatus::Completed);
 	p.close().await;
 }
