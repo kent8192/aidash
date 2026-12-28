@@ -530,43 +530,64 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 		items.push((item, task.id));
 	}
 	let mut state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	let feeder = Uuid::new_v4();
 	let mut changes = vec![
-		JournalChange::ParticipantJoined {
-			participant: "feeder".into(),
-			task: Uuid::new_v4(),
-		},
-		JournalChange::Enqueued {
-			queue: "pages".into(),
-			waiter: Some("feeder".into()),
-			wave: Some("w1".into()),
-			items: items
-				.iter()
-				.map(|(item, _)| QueueItemSpec {
-					item_id: (*item).into(),
-					instruction: "Read page".into(),
-					inputs: vec![],
-					completion_criteria: None,
-					evidence_requirements: vec![],
-				})
-				.collect(),
-		},
+		(
+			None,
+			JournalChange::ParticipantJoined {
+				participant: "feeder".into(),
+				task: feeder,
+			},
+		),
+		// A member enqueues under its own Task.
+		(
+			Some(feeder),
+			JournalChange::Enqueued {
+				queue: "pages".into(),
+				waiter: Some("feeder".into()),
+				wave: Some("w1".into()),
+				items: items
+					.iter()
+					.map(|(item, _)| QueueItemSpec {
+						item_id: (*item).into(),
+						instruction: "Read page".into(),
+						inputs: vec![],
+						completion_criteria: None,
+						evidence_requirements: vec![],
+					})
+					.collect(),
+			},
+		),
 	];
-	changes.extend(
-		items
-			.iter()
-			.map(|(item, task)| JournalChange::ItemDispatched {
+	changes.extend(items.iter().map(|(item, task)| {
+		(
+			None,
+			JournalChange::ItemDispatched {
 				queue: "pages".into(),
 				item: (*item).into(),
 				task: *task,
 				budget_refused: false,
 				thread: None,
-			}),
-	);
-	for (index, change) in changes.into_iter().enumerate() {
-		state
-			.change_in(&env.store, &mut *tx, change, format!("seed-{index}"))
+			},
+		)
+	}));
+	for (index, (sender, change)) in changes.into_iter().enumerate() {
+		let (event, _) = state
+			.append_in(
+				&env.store,
+				&mut *tx,
+				change,
+				format!("seed-{index}"),
+				sender,
+				Utc::now(),
+			)
 			.await
 			.unwrap();
+		assert!(
+			!matches!(event.change, JournalChange::Refused(_)),
+			"{:?}",
+			event.change
+		);
 	}
 
 	// An item whose Task still has a Fold to come completes unsettled, and is
