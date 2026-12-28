@@ -486,14 +486,18 @@ async fn start_plan_worker(fixture: &Fixture, model_id: &str) -> aidash_server::
 			"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
+	let mut agent = json!({
 		"id":"allowance-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"Plan agent"},"description":{"en":"Allowance journey"},
 		"config":{"model":{"id":"allowance-model","version":"1.0.0"},
 			"projection_version":"native","instructions":"Answer","bindings":[],
 			"remove_default":["file_search","file_read"]}
-	}))
-	.unwrap();
+	});
+	common::expose_every_tool(
+		&fixture.f.config.deployment.to_string(),
+		&mut agent["config"],
+	);
+	let agent: aidash_server::registry::Entry = serde_json::from_value(agent).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
 	for entry in [model, agent.clone()] {
 		crate::common::register_entry(&fixture.f.registry, &tenant, entry).await;
