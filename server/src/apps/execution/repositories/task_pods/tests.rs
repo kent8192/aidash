@@ -1,4 +1,5 @@
 use super::*;
+use crate::apps::execution::repositories::operations::pods::capacity_wait_with_live;
 use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::database::fixture::PoolFixture as _;
@@ -243,8 +244,15 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.await
 		.unwrap();
 		let policy = crate::config::ScratchOperatorPolicy::default();
-		let refusal = crate::apps::execution::repositories::operations::pods::capacity_wait(
-			&mut tx, "acme", space, first_task, &settings, &policy, None,
+		let refusal = capacity_wait_with_live(
+			&mut tx,
+			"acme",
+			space,
+			first_task,
+			&settings,
+			&policy,
+			PlacementWait::Budget,
+			&Default::default(),
 		)
 		.await
 		.unwrap();
@@ -545,10 +553,18 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	.await
 	.unwrap();
 	let exhausted = async |tx: &mut crate::database::native::Transaction| {
-		use crate::apps::execution::repositories::operations::pods::capacity_wait;
-		capacity_wait(tx, "acme", space, first_task, &settings, &policy, None)
-			.await
-			.unwrap()
+		capacity_wait_with_live(
+			tx,
+			"acme",
+			space,
+			first_task,
+			&settings,
+			&policy,
+			PlacementWait::Budget,
+			&Default::default(),
+		)
+		.await
+		.unwrap()
 	};
 	assert!(matches!(
 		exhausted(&mut tx).await,
@@ -1687,7 +1703,6 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 	#[future] database: DatabaseFixture,
 ) {
-	use crate::apps::execution::repositories::operations::pods::capacity_wait_with_live;
 	let db = database.await;
 	db.tenant("acme").await;
 	let mut store = Store::from_pool(
@@ -1826,9 +1841,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadline(
 	#[future] database: DatabaseFixture,
 ) {
-	use crate::apps::execution::repositories::{
-		operations::pods::capacity_wait, work_queue_signals,
-	};
+	use crate::apps::execution::repositories::work_queue_signals;
 	let db = database.await;
 	db.tenant("acme").await;
 	let mut store = Store::from_pool(
@@ -1932,9 +1945,18 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	let still_waiting = capacity_wait(&mut tx, "acme", space, worker.id, &settings, &policy, None)
-		.await
-		.unwrap();
+	let still_waiting = capacity_wait_with_live(
+		&mut tx,
+		"acme",
+		space,
+		worker.id,
+		&settings,
+		&policy,
+		PlacementWait::Budget,
+		&Default::default(),
+	)
+	.await
+	.unwrap();
 	assert!(matches!(
 		still_waiting,
 		Error::TaskPodCapacityPending(ref pending) if pending.reason == "node storage pressure"

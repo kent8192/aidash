@@ -183,17 +183,10 @@ async fn check_retained_quota_locked(
 	limit: u64,
 	delta_bytes: i64,
 ) -> Result<Option<String>> {
-	let quota: Option<(i64, i64)> = native::query_as(
-		&Query::select()
-			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
-			.from(Alias::new("core_quotas"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(tenant.to_owned()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["used_bytes", "reserved_bytes"])
-	.fetch_optional(&mut *tx)
-	.await?;
-	let (used, reserved) = quota.unwrap_or((0, 0));
+	let (used, reserved) =
+		crate::apps::execution::repositories::capability_objects::quota_usage(tx, tenant)
+			.await?
+			.unwrap_or_default();
 	let events_bytes = retained_table_bytes(&mut *tx, tenant, "duty_events").await?;
 	let delayed_bytes = retained_table_bytes(&mut *tx, tenant, "duty_delayed_events").await?;
 	let collection_records_bytes =

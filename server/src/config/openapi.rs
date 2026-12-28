@@ -203,6 +203,13 @@ impl Contracts {
 		}
 		Ok(operation)
 	}
+	pub fn json_ok<E: EndpointInfo, T: JsonSchema>(
+		&mut self,
+		document: &mut OpenApiSchema,
+		endpoint: impl FnOnce() -> E,
+	) -> Result<()> {
+		self.response::<E, T>(document, endpoint, 200, "application/json")
+	}
 	pub fn response<E: EndpointInfo, T: JsonSchema>(
 		&mut self,
 		document: &mut OpenApiSchema,
