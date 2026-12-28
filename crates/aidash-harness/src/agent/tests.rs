@@ -276,8 +276,8 @@ struct State {
 	explicit_cache_model_id: Option<&'static str>,
 	plan_connection: bool,
 	goal_replies: Mutex<VecDeque<String>>,
-	/// The next Goal judge request meets this shared outage after it was sent.
-	goal_outage: Mutex<Option<aidash_application::recovery::DependencyWait>>,
+	/// How the next Goal judge requests fail after they were sent.
+	goal_failures: Mutex<VecDeque<Error>>,
 	edits_during_judgment: Mutex<Vec<String>>,
 	edits_after_record: Mutex<Vec<String>>,
 	legacy_judgment_reply: Mutex<bool>,
@@ -2429,9 +2429,9 @@ impl ModelProvider for Backend {
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
 			self.apply_goal_edits(&self.0.edits_during_judgment);
-			if let Some(wait) = self.0.goal_outage.lock().unwrap().take() {
+			if let Some(failure) = self.0.goal_failures.lock().unwrap().pop_front() {
 				self.0.requests.lock().unwrap().push(request);
-				return Err(Error::Port(Box::new(wait)));
+				return Err(failure);
 			}
 			let text = self
 				.0
@@ -2806,7 +2806,7 @@ fn fixture() -> Fixture {
 		explicit_cache_model_id: None,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
-		goal_outage: Mutex::new(None),
+		goal_failures: Mutex::new(VecDeque::new()),
 		edits_during_judgment: Mutex::new(Vec::new()),
 		edits_after_record: Mutex::new(Vec::new()),
 		legacy_judgment_reply: Mutex::new(false),
