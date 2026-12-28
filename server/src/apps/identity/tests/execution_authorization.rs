@@ -11077,19 +11077,42 @@ async fn a_dependency_that_needs_no_approval_does_not_stop_the_carry(
 		)
 		.await;
 	assert_eq!(status, 200, "{body}");
-	agent.version = "1.2.0".into();
-	agent.config["instructions"] = json!("updated instructions");
-	let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
-	assert_eq!(status, 200, "{body}");
-	let carry = body["carry_results"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|result| result["node"] == node.as_str())
-		.unwrap();
+	let mut register = async |version: &str| {
+		agent.version = version.into();
+		agent.config["instructions"] = json!(format!("instructions of {version}"));
+		let (status, body) = app.post_as(&token, "/api/registry", json!(agent)).await;
+		assert_eq!(status, 200, "{body}");
+		body["carry_results"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|result| result["node"] == node.as_str())
+			.unwrap()
+			.clone()
+	};
+	let carry = register("1.2.0").await;
 	assert_eq!(carry["source_version"], "1.1.0", "{carry}");
 	assert_eq!(carry["unapproved_dependencies"], json!([]), "{carry}");
 	assert_eq!(carry["carried"], true, "{carry}");
+	// The Tenant's own tool does need an approval, and without it the carry stops.
+	let (status, body) = app
+		.post_as(
+			&token,
+			"/api/authorization/acme/catalog",
+			json!({
+				"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":false,
+				"expected_revision":1,"scope":"node"
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let carry = register("1.3.0").await;
+	assert_eq!(
+		carry["unapproved_dependencies"],
+		json!([{"id":"http","version":"1.0.0"}]),
+		"{carry}"
+	);
+	assert_eq!(carry["carried"], false, "{carry}");
 	cleanup(f, &url, &schema).await;
 }
 
