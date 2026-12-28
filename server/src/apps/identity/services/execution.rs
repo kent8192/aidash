@@ -7342,9 +7342,7 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 							.await
 							.map_err(reinhardt::core::exception::Error::from)?
 							.into_iter()
-							.filter(|run| {
-								run.pending.0["recovery"]["account_suspension_epoch"].is_u64()
-							})
+							.filter(|run| run.suspension_epoch().is_some())
 							.map(|run| run.id)
 							.collect()
 					};

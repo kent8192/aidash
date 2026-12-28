@@ -281,14 +281,8 @@ impl StatusRecovery for Recovery {
 								.map_err(reinhardt::core::exception::Error::from)
 								.map_err(crate::Error::from)?
 								.pop()
-				.filter(|paused| paused.pending.0["recovery"]["account_suspension_epoch"].is_u64());
-							if let Some(paused_run) = paused_run {
-								let Some(epoch) = paused_run.pending.0["recovery"]
-									["account_suspension_epoch"]
-									.as_u64()
-								else {
-									return Ok(false);
-								};
+				.and_then(|paused| paused.suspension_epoch().map(|epoch| (paused, epoch)));
+							if let Some((paused_run, epoch)) = paused_run {
 								let revision = paused_run.revision;
 								let Some(checked) = checked.as_ref().filter(|answer| answer.matches(epoch, revision)) else {
 									return Ok(false);
