@@ -9,6 +9,7 @@ use aidash_server::database::scope::begin_fixture_deployment;
 use aidash_server::database::test_root;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
+use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use reinhardt::{
 	Injectable,
@@ -608,14 +609,12 @@ impl Scenario {
 				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
 					"context_window":262144,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			test_root(async |outside| {
-				runtime
-					.registry
-					.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-					.await
-			})
-			.await
-			.unwrap();
+			crate::common::register_entry(
+				&runtime.registry,
+				&tenant,
+				serde_json::from_value(entry).unwrap(),
+			)
+			.await;
 			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
 				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
 			assert_eq!(status, 200, "{result}");
@@ -928,9 +927,7 @@ impl Scenario {
 #[rstest::rstest]
 #[tokio::test]
 async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::registry::rules::digest;
@@ -976,9 +973,7 @@ async fn rolling_update_pins_the_local_conducting_guide_for_a_new_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1101,9 +1096,7 @@ async fn load_agent_discovery(scenario: &Scenario) {
 #[rstest::rstest]
 #[tokio::test]
 async fn conductor_discovery_searches_siblings_without_blocking_work(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 
@@ -1301,9 +1294,7 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 #[rstest::rstest]
 #[tokio::test]
 async fn no_handoff_before_goal_and_question_goes_to_the_requester(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1355,9 +1346,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 #[rstest::rstest]
 #[tokio::test]
 async fn applied_team_derives_agent_bindings_and_answers_participant_questions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = document();
 	let mut bad = document();
@@ -1623,9 +1612,7 @@ async fn participant_result(scenario: &Scenario, name: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_conducted_author_can_read_its_bound_skill_asset(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = document();
 	team["participants"][0]["agent"] = json!("skill-author@1.0.0");
@@ -1656,11 +1643,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut author = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut author = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	author.id = "skill-author".into();
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -1733,9 +1716,7 @@ async fn a_conducted_author_can_read_its_bound_skill_asset(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = document();
 	let scenario = Scenario::open(
@@ -1814,9 +1795,7 @@ async fn the_conducted_goal_uses_the_delegated_runs_shell_result(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_archived_card_refuses_a_message_before_the_judge(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -1881,9 +1860,7 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 #[rstest::rstest]
 #[tokio::test]
 async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut team = document();
 	team["participants"]
@@ -3409,9 +3386,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_workers_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (runtime, _, _) = fixture.runtime.parts();
 	let mut team = document();
@@ -3557,9 +3532,7 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 #[rstest::rstest]
 #[tokio::test]
 async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_points(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = document();
 	let mut second = doc["participants"][0].clone();
@@ -3614,9 +3587,7 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 #[rstest::rstest]
 #[tokio::test]
 async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Two entry points, so the Conductor waits on its team rather than on a
 	// single handoff.
@@ -3680,9 +3651,7 @@ async fn a_requester_message_reaches_and_wakes_a_conductor_waiting_on_its_team(
 #[rstest::rstest]
 #[tokio::test]
 async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_draft(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = document();
 	let scenario = Scenario::start(
@@ -3750,9 +3719,7 @@ async fn saved_team_runs_without_a_design_turn_and_saves_a_one_task_playbook_dra
 #[rstest::rstest]
 #[tokio::test]
 async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administrator(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut scenario = Scenario::start(
 		&fixture,
@@ -3829,9 +3796,7 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 #[tokio::test]
 async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 	#[case] version: Option<&str>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut chosen = json!({"id":"report-team"});
 	if let Some(version) = version {
@@ -3876,9 +3841,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 #[tokio::test]
 async fn three_participants_return_a_single_handoff(
 	#[case] star: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let ids = ["lead", "writer", "reviewer"];
 	let mut doc = document();
@@ -3983,9 +3946,7 @@ async fn three_participants_return_a_single_handoff(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = document();
 	let member = doc["participants"][0].clone();
@@ -4024,9 +3985,7 @@ async fn a_request_in_a_named_space_keeps_its_team_threads_in_that_space(
 #[rstest::rstest]
 #[tokio::test]
 async fn graph_edit_is_a_request_and_history_starts_before_the_team(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let base = format!("/api/threads/{}/topology", scenario.thread);
@@ -4137,9 +4096,7 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 #[tokio::test]
 async fn requester_confirms_only_the_exact_graph_edit(
 	#[case] alter: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -4239,9 +4196,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 #[tokio::test]
 async fn written_thread_graph_returns_to_the_conductor(
 	#[case] name: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
@@ -4302,9 +4257,7 @@ async fn written_thread_graph_returns_to_the_conductor(
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair_are_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
 		env!("CARGO_MANIFEST_DIR"),
@@ -4397,9 +4350,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 #[rstest::rstest]
 #[tokio::test]
 async fn work_queue_executes_inline_items_and_reports_summary_on_card(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = json!({
 		"participants": [
@@ -4737,9 +4688,7 @@ async fn ring_rounds_are_capped_by_the_tenants_person_set_limit(
 	#[case] cap: u32,
 	#[case] rounds: u64,
 	#[case] accepted: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(
 		&fixture,
@@ -4800,9 +4749,7 @@ async fn ring_rounds_are_capped_by_the_tenants_person_set_limit(
 #[tokio::test]
 async fn a_threads_writers_widen_only_with_the_requesters_approval(
 	#[case] decision: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (first, changed) = if decision.is_empty() {
 		// Removing the spoke removes its writing right on its Thread.
@@ -4933,9 +4880,7 @@ async fn a_threads_writers_widen_only_with_the_requesters_approval(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_host_commits_and_replays_only_the_next_executable_task_group(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
@@ -5176,9 +5121,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_planned_local_participant_receives_only_the_confirmed_result(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let task = |id: &str, deliverable: &str, dependencies: Value| {
 		json!({
@@ -5269,9 +5212,7 @@ async fn a_planned_local_participant_receives_only_the_confirmed_result(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_writing_during_a_handoff_wakes_the_conductor_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = document();
 	let scenario = Scenario::open(
@@ -5451,9 +5392,7 @@ fn parallel_without_link() -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let linked = star_with_link();
 	let unlinked = parallel_without_link();
@@ -5607,9 +5546,7 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_update_from_a_stale_revision_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let document = document();
 	let scenario = Scenario::open(
@@ -5647,9 +5584,7 @@ async fn an_update_from_a_stale_revision_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn topology_migration_records_one_revision_across_retries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut next = document();
 	next["participants"][0]["why"] = json!("Review the revised source.");
@@ -5892,9 +5827,7 @@ impl SavedTeam {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let (runtime, origin) = (&team.runtime, team.origin);
@@ -5943,9 +5876,7 @@ async fn a_duty_trigger_opens_its_playbook_without_a_start_conductor_call(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_duty_sets_its_approval_mode_on_every_member_thread_of_a_saved_team(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = saved_team(&fixture).await;
 	let moded = team
@@ -6032,9 +5963,7 @@ async fn send_event(
 #[tokio::test]
 async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	#[case] role: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	if role == "router" {
 		enable_duty_webhooks(&fixture.application).await;
@@ -6134,9 +6063,7 @@ async fn scripts_of(team: &SavedTeam, duty: Uuid, role: &str) -> Vec<Uuid> {
 #[rstest::rstest]
 #[tokio::test]
 async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_still_dispatches(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let nil = "00000000-0000-0000-0000-000000000000";
 	let id = || Uuid::new_v4().to_string();
@@ -6227,9 +6154,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 #[rstest::rstest]
 #[tokio::test]
 async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::{
 		Error as AppError, Result as AppResult,
@@ -6566,11 +6491,12 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 		}
 	});
 	let tenant_name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	runtime
-		.registry
-		.register(&tenant_name, serde_json::from_value(model_entry).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&runtime.registry,
+		&tenant_name,
+		serde_json::from_value(model_entry).unwrap(),
+	)
+	.await;
 	let (status, approved) = common::post(
 		&app,
 		&token,
@@ -6764,9 +6690,7 @@ async fn chatgpt_responses_work_handoff_recovers_from_placeholder_and_dispatches
 #[rstest::rstest]
 #[tokio::test]
 async fn a_queued_task_plan_entry_runs_until_its_items_settle(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
@@ -6923,9 +6847,7 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 #[rstest::rstest]
 #[tokio::test]
 async fn team_stop_lists_the_running_work_it_discards(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
 
@@ -6970,9 +6892,7 @@ async fn team_stop_lists_the_running_work_it_discards(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_settled_team_completes_the_members_that_returned_their_work(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let plan = json!({"revision":0,"operations":[{
 		"operation":"append",
@@ -7042,9 +6962,7 @@ async fn a_settled_team_completes_the_members_that_returned_their_work(
 #[tokio::test]
 async fn a_one_participant_topology_restarts_its_stopped_worker(
 	#[case] pinned: Option<&str>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let team = document();
 	let mut script = vec![call("goal_propose", json!({"goal":"Check the report."}))];
@@ -7130,9 +7048,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// The `research` fixture binds no Shell, so the worker is an Agent version
 	// that binds it, registered as the Skill-author scenario does.
@@ -7167,14 +7083,6 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true,"timeout_seconds":600}),
 			),
 			call("work_return", json!({"content":"The file is ready."})),
-			call(
-				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"cat carried.txt"}),
-			),
-			call(
-				"work_return",
-				json!({"content":"The file was still there."}),
-			),
 		]),
 	);
 	let store = &scenario.runtime.store;
@@ -7286,6 +7194,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 	}
+	stop_recovery::wait_for_return(&scenario, old_task).await;
 	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	let layer: Uuid = sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
 		.bind(old_task)
@@ -7318,18 +7227,52 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			tokio::time::Instant::now() < deadline,
 			"the stopped worker's Pod never stopped: {state:?}"
 		);
-		tick(&worker).await;
+		// The worker must settle cancellation before operations can stop the
+		// Pod. Further ticks can consume the restart script before the follow-up.
+		if !aidash_server::database::test_root(async |outside| {
+			store.run(outside, &TEST_FIXTURE, old_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
+		{
+			tick(&worker).await;
+		}
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}
+	// Each replacement starts in its own Thread directory (ADR 0162).
+	// Read the original file at the location the first worker wrote.
+	let read_command = format!("cat /work/threads/{}/carried.txt", old_run.thread_id);
+	stop_recovery::script_member_replies(
+		&scenario,
+		VecDeque::from([
+			call(
+				"shell",
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":read_command}),
+			),
+			call(
+				"work_return",
+				json!({"content":"The file was still there."}),
+			),
+		]),
+	);
 	scenario
 		.followup("The worker stopped. Start it again.")
 		.await;
+	let mut successor = None;
 	loop {
 		let run = aidash_server::database::test_root(async |outside| {
 			store.run(outside, &TEST_FIXTURE, scenario.run).await
 		})
 		.await
 		.unwrap();
+		if run.recovery.team_wait
+			&& let [task] = run.recovery.team_tasks.as_slice()
+			&& *task != old_task
+		{
+			successor = Some(*task);
+		}
 		if run.phase() == RunPhase::Completed {
 			break;
 		}
@@ -7346,12 +7289,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	}
-	let owner: Uuid = sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
-		.bind(layer)
-		.fetch_one(pool)
-		.await
-		.unwrap();
-	assert_ne!(owner, old_task, "the Layer stayed with the stopped Task");
+	let successor = successor.expect("the Conductor handed work to a replacement Task");
 	let old = aidash_server::database::test_root(async |outside| {
 		store.task(outside, &TEST_FIXTURE, old_task).await
 	})
@@ -7362,12 +7300,24 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 	// the new Task's Pod is placed on the handed-over Layer.
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	let read = loop {
-		let (state, result): (String, serde_json::Value) = sqlx::query_as(
-			"SELECT state, result FROM core_operations WHERE kind = 'shell' AND input->>'command' = 'cat carried.txt'",
-		)
-		.fetch_one(pool)
-		.await
-		.unwrap();
+		let (state, input, result): (String, serde_json::Value, serde_json::Value) =
+			aidash_server::database::native::query_as(
+				&Query::select()
+					.columns([("op", "state"), ("op", "input"), ("op", "result")])
+					.from_as("core_operations", "op")
+					.inner_join(
+						"task_executions",
+						Expr::col(("task_executions", "id")).equals(("op", "run_id")),
+					)
+					.and_where(Expr::col(("task_executions", "task_id")).eq(Expr::value(successor)))
+					.and_where(Expr::col(("op", "kind")).eq("shell"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["state", "input", "result"])
+			.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		assert_eq!(input["command"], read_command);
 		if matches!(
 			state.as_str(),
 			"completed" | "failed" | "cancelled" | "uncertain"
@@ -7391,10 +7341,47 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		tick(&worker).await;
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	};
-	assert!(
-		read.to_string().contains("kept"),
-		"the restarted worker did not find the carried file: {read}"
+	assert_eq!(read["exit_code"], 0, "{read}");
+	let captured = base64::Engine::decode(
+		&base64::engine::general_purpose::STANDARD,
+		read["preview_bytes"].as_str().expect("retained Pod output"),
+	)
+	.unwrap();
+	assert_eq!(
+		captured, b"kept",
+		"the restarted worker must read the original file"
 	);
+	// ADR 0217 §7. Before release the successor owns the original Layer.
+	// After release its new Layer must refer to the stopped Task's saved tree.
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let inherited: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(("current", "id"))
+			.from_as("execution_task_layers", "current")
+			.left_join(
+				reinhardt::query::TableRef::table_alias("execution_task_layer_sources", "source"),
+				Expr::col(("source", "task_id")).equals(("current", "task_id")),
+			)
+			.left_join(
+				reinhardt::query::TableRef::table_alias("execution_task_layers", "previous"),
+				Expr::col(("previous", "task_id")).equals(("source", "source_task_id")),
+			)
+			.and_where(Expr::col(("current", "task_id")).eq(Expr::value(successor)))
+			.and_where(
+				Expr::col(("current", "id"))
+					.eq(Expr::value(layer))
+					.or(Expr::col(("previous", "id"))
+						.eq(Expr::value(layer))
+						.and(Expr::col(("previous", "task_id")).eq(Expr::value(old_task)))
+						.and(Expr::col(("previous", "state")).eq("released"))
+						.and(Expr::col(("previous", "discarded")).eq(false))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.expect("the replacement worker must own the original Layer or inherit its saved tree");
+	eprintln!("restarted worker's Layer: {inherited}, original Layer: {layer}");
 	stop.send(true).unwrap();
 	operations.await.unwrap().unwrap();
 }
@@ -7412,11 +7399,7 @@ async fn register_shell_worker(scenario: &Scenario) {
 		json!({"kind":"agent","node":address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut worker = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut worker = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	worker.id = "shell-worker".into();
 	worker.binding_normalization = None;
 	// Shell comes with its poll and control operations: approve and bind the
@@ -7472,9 +7455,7 @@ async fn register_shell_worker(scenario: &Scenario) {
 #[case::conductor_cancel(true)]
 #[tokio::test]
 async fn stopping_a_queued_task_closes_its_work_queue(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] cancel_conductor: bool,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
@@ -7616,9 +7597,7 @@ async fn stopping_a_queued_task_closes_its_work_queue(
 #[rstest::rstest]
 #[tokio::test]
 async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
 	let ready = scenario.until(RunPhase::Thinking).await;

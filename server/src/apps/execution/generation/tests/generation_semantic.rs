@@ -31,7 +31,6 @@ struct Fixture {
 	app: common::TestApplication,
 	token: String,
 	thread: Uuid,
-	index: Value,
 	job: Value,
 	embeddings: Arc<AtomicUsize>,
 	inference: Arc<AtomicUsize>,
@@ -762,7 +761,7 @@ let embedding_calls = embeddings.clone();
                     reinhardt::Response::ok().with_json(&json!({"model":"fixture-embedding","data":[{"index":0,"embedding":[1.0,0.0,0.0]}],"usage":(if before == 0 { Some(1) } else { usage }).map(|tokens| json!({"prompt_tokens":tokens,"total_tokens":tokens}))})).unwrap()
                 }
             }))
-.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {let input = request.json::<Value>().unwrap();
+.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {request.json::<Value>().unwrap();
                 let calls = model_calls.clone();
                 let query_turns = query_turns.clone();
                 async move {
@@ -922,7 +921,6 @@ mod semantic_fixture_composition {
 			app,
 			token,
 			thread,
-			index,
 			job: assignment["generation"].clone(),
 			embeddings,
 			inference,

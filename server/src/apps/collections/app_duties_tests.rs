@@ -105,11 +105,14 @@ async fn a_duty_from_an_app_hears_every_change_committed_after_it(
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
-	env.federation
-		.registry
-		.seed(&TenantName::new(TENANT).unwrap())
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		env.federation
+			.registry
+			.seed(outside, &TenantName::new(TENANT).unwrap())
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	register_checker(&env, &auth, &alice, &node).await;
 	set_approval(&env, &alice, &node, "checker", true).await;

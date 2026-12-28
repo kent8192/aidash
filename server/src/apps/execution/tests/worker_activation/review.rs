@@ -1010,10 +1010,12 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 			"remove_default": ["file_search", "file_read"]
 		}
 	});
-	f.registry
-		.register(&tenant, serde_json::from_value(ordinary_entry).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&tenant,
+		serde_json::from_value(ordinary_entry).unwrap(),
+	)
+	.await;
 	let set_catalog_approval = async |agent_id: &str, rev: i64, approved: bool| {
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			aidash_server::authorization::Authorization {

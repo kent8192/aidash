@@ -10,6 +10,8 @@ use crate::{
 use aidash_application::{
 	ports::capabilities::pod_operations::PodOperation, tenancy::TenancyScope,
 };
+use aidash_domain::capabilities::operations::OperationState;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::{RunControl, run_state::PlacementWait};
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -48,13 +50,14 @@ pub(super) async fn unsent(
 					"worker lease lost before placement journal".into(),
 				));
 			}
+			// orm-query-exception: CAS update checks `rows_affected()` on `TransactionExecutor`
 			let changed = query(
 				&Query::update()
 					.table("invocations")
 					.value(Alias::new("delivery_pending"), true)
 					.and_where(Expr::col("run_id").eq(Expr::value(run)))
 					.and_where(Expr::col("idempotency_key").eq(Expr::value(key.to_owned())))
-					.and_where(Expr::col("status").eq("STARTED"))
+					.and_where(Expr::col("status").eq(InvocationState::Started.as_str()))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
@@ -182,7 +185,7 @@ pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 		.add(Expr::col("generation").eq(Expr::value(op.generation)))
 		.add(Expr::col("kind").eq(op.kind.clone()))
 		.add(Expr::col("input").eq(Expr::value(op.input.clone())))
-		.add(Expr::col("state").eq("prepared"))
+		.add(Expr::col("state").eq(OperationState::Prepared.as_str()))
 		.add(Expr::col("result").eq(Expr::value(op.result.clone())))
 }
 
@@ -195,7 +198,7 @@ pub(crate) async fn defer_command(
 	space: Uuid,
 ) -> Result<()> {
 	let previous = command_wait(&op.result)?;
-	if op.state != "prepared" || op.input["scratch_space_id"] != space.to_string() {
+	if op.state != OperationState::Prepared || op.input["scratch_space_id"] != space.to_string() {
 		return Err(Error::Conflict(
 			"placement no longer matches the prepared command".into(),
 		));

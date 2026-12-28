@@ -951,6 +951,7 @@ fn a_step_save_never_pauses_a_run_without_an_owner() {
 		RunEventKind::MediaRouteBlocked,
 		RunEventKind::ServiceUnavailable,
 		RunEventKind::PlanAllowanceExhausted,
+		RunEventKind::ThrottleExhausted,
 		RunEventKind::NodeUnreachable,
 		RunEventKind::SemanticBlocked,
 		RunEventKind::ContextBlocked,

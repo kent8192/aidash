@@ -11,6 +11,7 @@ use super::work_queue_items::{
 use super::*;
 use aidash_domain::RunPhase;
 use aidash_server::database::native::query_scalar;
+use common::native_application as fixture;
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use std::collections::BTreeSet;
 
@@ -122,9 +123,7 @@ async fn assert_runs_finished_without_recheck_pause(s: &Scenario, runs: &[Run]) 
 #[rstest::rstest]
 #[tokio::test]
 async fn item_participant_reads_delivered_notice_and_item_post_without_missing_input_or_recheck_pause(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = RouterPlan::new(
@@ -319,9 +318,7 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 #[rstest::rstest]
 #[tokio::test]
 async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_causes_no_refusal(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	const SIBLING_UPDATE: &str = "Sibling page-2 ordinary update must stay isolated.";
 

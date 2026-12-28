@@ -18,13 +18,8 @@ async fn a_rolling_update_pins_the_local_shell_only_with_catalog_approval(#[futu
 
 	let p = pod.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let shell = aidash_server::database::test_root(async |outside| {
-		p.f.registry
-			.get(outside, &tenant, "aidash.shell", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let shell =
+		crate::common::registry_entry(&p.f.registry, &tenant, "aidash.shell", "1.1.0").await;
 	let mut other = shell.clone();
 	other
 		.description
@@ -812,11 +807,8 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		id: "research".into(),
 		version: "1.2.0".into(),
 	};
-	let mut author = aidash_server::database::test_root(async |outside| {
-		p.f.registry.get(outside, &tenant, &agent.id, "1.1.0").await
-	})
-	.await
-	.unwrap();
+	let mut author =
+		crate::common::registry_entry(&p.f.registry, &tenant, &agent.id, "1.1.0").await;
 	author.version.clone_from(&agent.version);
 	author.binding_normalization = None;
 	author.config["bindings"] = json!([{
@@ -1153,13 +1145,8 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 
 	let p = pod.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut bound = aidash_server::database::test_root(async |outside| {
-		p.f.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut bound =
+		crate::common::registry_entry(&p.f.registry, &tenant, "research", "1.1.0").await;
 	bound.version = "1.2.0".into();
 	bound.binding_normalization = None;
 	let mut bindings = bound.config["bindings"]
@@ -1190,13 +1177,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 	.await;
 	assert_eq!(status, 200, "{approved}");
 	// Verify explicit binding preserves `aidash.skill-creator@1.0.0`.
-	let saved = aidash_server::database::test_root(async |outside| {
-		p.f.registry
-			.get(outside, &tenant, "research", "1.2.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let saved = crate::common::registry_entry(&p.f.registry, &tenant, "research", "1.2.0").await;
 	assert!(
 		saved.config["bindings"]
 			.as_array()

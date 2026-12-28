@@ -13,6 +13,7 @@ use aidash_server::{
 	authorization::Authorization, domain::Run, federation::Federation, harness::Harness,
 	registry::EntityRef,
 };
+use common::native_application as fixture;
 use common::*;
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
@@ -320,13 +321,8 @@ async fn world(fixture: ApplicationFixture, approval: bool) -> World {
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 		approve(id, "1.0.0").await;
 	}
 	let token = subject_credential(&f.store, "acme", "alice").await;
@@ -443,9 +439,7 @@ fn error_code(result: &Value) -> &str {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, true).await;
@@ -527,9 +521,7 @@ async fn a_preinstalled_page_read_loads_and_runs_without_approvals(
 #[rstest::rstest]
 #[tokio::test]
 async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_address(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, true).await;
@@ -589,9 +581,7 @@ async fn url_intents_are_refused_without_page_reading_or_with_an_unusable_addres
 #[case("POST", true)]
 #[tokio::test]
 async fn web_request_uses_method_approval_and_stores_the_response(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] method: &str,
 	#[case] effect: bool,
 ) {
@@ -782,9 +772,7 @@ async fn read<const N: usize>(world: &World, inputs: [Value; N]) -> [Value; N] {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -877,9 +865,7 @@ async fn a_page_read_follows_a_same_host_redirect_and_refuses_the_others(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_page_read_is_bounded_by_size_media_type_and_parts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -1031,9 +1017,7 @@ fn pdf_response(body: impl Into<String>) -> MockResponse {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_ones_fail(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Arrange
 	let world = world(fixture, false).await;
@@ -1089,9 +1073,7 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 #[rstest::rstest]
 #[tokio::test]
 async fn web_request_truncates_multibyte_utf8_preview_at_character_boundary(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, true).await;
 	*world.model.web_request.lock().unwrap() = true;

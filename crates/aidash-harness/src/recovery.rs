@@ -25,11 +25,34 @@ const DECIDER: &str = "Decider";
 const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 /// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
 const BUDGET: &str = "Budget";
-/// How long a queue item's Run waits after a Throttle that names no `Retry-After`.
-const THROTTLE_WAIT_SECONDS: i64 = 30;
 /// How often a Run that waits for something else looks again at a shared Outage.
 const UNNAMED_OUTAGE_POLL_SECONDS: i64 = 30;
 
+/// Check at worker entry too. A Retry-After beyond the bound wakes only
+/// to pause, never to send an early request.
+pub async fn pause_exhausted_item(
+	store: &dyn ExecutionRecoveryStore,
+	run: &Run,
+	token: Uuid,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	if run.control != RunControl::Cancelled
+		&& !run.state.failure_delivery()
+		&& run.recovery.item_throttle_exhausted(now)
+	{
+		store
+			.pause(
+				run,
+				token,
+				"Work Queue item throttled for 24 hours",
+				aidash_application::recovery::Pause::ThrottleExhausted,
+				None,
+			)
+			.await?;
+		return Ok(true);
+	}
+	Ok(false)
+}
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
 	if let RunState::Waiting(wait) = &run.state
@@ -166,6 +189,9 @@ pub async fn recover(
 			.await?;
 		}
 		return Ok(false);
+	}
+	if !matches!(failure, ExecutionFailure::Throttle { .. }) {
+		current.recovery.clear_item_throttle();
 	}
 	// A saved outcome must not re-enter generic step or inference recovery.
 	// Authority still has its own pause, preserving the underlying wait.
@@ -663,19 +689,24 @@ pub async fn recover(
 		&& !current.state.failure_delivery()
 		&& store.work_queue_item(&current).await?
 	{
-		let delay = retry_after
-			.and_then(|delay| chrono::Duration::from_std(delay).ok())
-			.filter(|delay| *delay > chrono::Duration::zero())
-			.unwrap_or_else(|| chrono::Duration::seconds(THROTTLE_WAIT_SECONDS));
+		current.recovery.throttle_item(now, retry_after);
+		if pause_exhausted_item(store, &current, token, now).await? {
+			return Ok(false);
+		}
+		let retry = current
+			.recovery
+			.retry
+			.clone()
+			.expect("throttle_item schedules retry");
 		apply_and_save(
 			store,
 			&mut current,
 			token,
 			StepObservation::RetryScheduled {
 				retry_kind: RetryKind::Generic,
-				count: attempts - 1,
-				at: now + delay,
-				waits: 0,
+				count: retry.count,
+				at: retry.at,
+				waits: retry.waits,
 				wait_kind: WaitKind::Provider,
 				detail: message.clone(),
 				transient: Some(TransientError::ProviderThrottle),

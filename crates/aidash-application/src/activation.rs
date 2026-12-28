@@ -1,5 +1,6 @@
 //! Database-owned execution responsibility is independent of transport delivery.
 use crate::{OutsideTx, Result, TaskGroup, ports::activation::*};
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunMetadata, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
@@ -398,12 +399,14 @@ pub async fn due_read_only(
 				approval_id: Some(approval_id),
 				..
 			} => match scope.approval(approval_id).await? {
-				Some(Approval { state, expires_at }) if state == "pending" => expires_at,
-				Some(Approval { state, .. })
-					if state == crate::capabilities::approvals::AWAITING_HOME =>
-				{
-					Some(m.updated_at + slot.recovery.home_poll.delay())
-				}
+				Some(Approval {
+					state: ApprovalState::Pending,
+					expires_at,
+				}) => expires_at,
+				Some(Approval {
+					state: ApprovalState::AwaitingHome,
+					..
+				}) => Some(m.updated_at + slot.recovery.home_poll.delay()),
 				_ => Some(now),
 			},
 			aidash_domain::run_state::ActivationTrigger::Approval { .. } => Some(now),

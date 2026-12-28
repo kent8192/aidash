@@ -200,13 +200,7 @@ fn workbench(
 				json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"http","endpoint":format!("{endpoint}/effect"),"replay":"read_only"}}),
 			),
 		] {
-			test_root(async |outside| f.registry
-				.register(outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap();
+			crate::common::register_entry(&f.registry, &aidash_domain::tenancy::TenantName::new("acme").unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"config":config})).unwrap()).await;
 		}
 		assert_eq!(request(&app, &common::administrator_token(&f.store.pool).await, "POST", "/api/authorization/acme", json!({"expected_revision":0,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0, 200);
 		let token = common::subject_credential(&f.store, "acme", "alice").await;
@@ -812,21 +806,13 @@ async fn hidden_incident_backlog(
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let other = aidash_domain::tenancy::TenantName::new("other").unwrap();
 		for id in ["fixture-model", "fixture-tool"] {
-			let entry = aidash_server::database::test_root(async |outside| {
-				wb.f.registry.get(outside, &acme, id, "1.0.0").await
-			})
-			.await
-			.unwrap();
-			test_root(async |outside| wb.f.registry.register(outside, &other, entry).await)
-				.await
-				.unwrap();
+			let entry = crate::common::registry_entry(&wb.f.registry, &acme, id, "1.0.0").await;
+			crate::common::register_entry(&wb.f.registry, &other, entry).await;
 		}
 		let mut agent: aidash_server::registry::Entry =
 			serde_json::from_value(registered["entry"].clone()).unwrap();
 		agent.binding_normalization = None;
-		test_root(async |outside| wb.f.registry.register(outside, &other, agent).await)
-			.await
-			.unwrap();
+		crate::common::register_entry(&wb.f.registry, &other, agent).await;
 	}
 	let mut hidden = Vec::new();
 	// Bob files the incidents in his own Tenant: a Deployment Administrator

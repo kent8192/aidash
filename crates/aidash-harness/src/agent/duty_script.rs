@@ -8,6 +8,7 @@
 use super::*;
 use aidash_domain::capabilities::operations::projection::CommandPage;
 use aidash_domain::duties::scripts::{self, Invocation, Language, TaskScript};
+use aidash_domain::invocation::InvocationState;
 use std::sync::Arc;
 
 enum ScriptOutput {
@@ -224,7 +225,7 @@ impl Executor<'_> {
 				contract.replay_safe(),
 			)
 			.await?;
-		if journaled.status == "UNCERTAIN" {
+		if journaled.status == InvocationState::Uncertain {
 			return Err(Error::Invalid(
 				"the script may have run before the worker stopped, so it is not run again".into(),
 			));
@@ -234,7 +235,7 @@ impl Executor<'_> {
 		let output = match waited {
 			Some(output) => output,
 			// The receipt of a stored success; a stored error is read as it is.
-			None if journaled.status == "COMPLETED" => {
+			None if journaled.status == InvocationState::Completed => {
 				let stored = Outcome::stored(journaled.result.clone())?;
 				match (stored.data(), &stored) {
 					(Some(data), _) => data.clone(),
@@ -303,7 +304,7 @@ impl Executor<'_> {
 				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
 				.await;
 		}
-		if journaled.status != "COMPLETED" {
+		if journaled.status != InvocationState::Completed {
 			let envelope = Outcome::Receipt(output.clone()).envelope(
 				tool.as_ref(),
 				contract.replay_safe(),
