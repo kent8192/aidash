@@ -421,7 +421,7 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 		.version(drive.head)
 		.requester("alice")
 		.estimated_micros(None)
-		.state("ready")
+		.state(aidash_server::apps::drives::models::IndexState::Ready)
 		.attempts(0)
 		.retry_at(None)
 		.finish();
