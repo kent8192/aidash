@@ -40,7 +40,32 @@ use super::{archive, files, sign_in};
 
 const PROFILE_ARCHIVE_MAX_BYTES: u64 = 128 << 20;
 const SESSION_ARCHIVE_MAX_BYTES: u64 = 256 << 20;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+const TOLERATED_PROMPT_PROFILE_CONFLICTS: &[&str] =
+	&["PROFILE_GENERATION_STALE", "PROFILE_CHECKOUT_LEASE_HELD"];
 const PERMISSION_RESERVE: Duration = Duration::from_secs(30);
+
+/// Extract only allowlisted profile conflict codes returned by `Error::Conflict`
+/// (`{"error": "<code>"}`), without exposing raw body text or credentials.
+fn tolerated_prompt_profile_conflict(body: &[u8]) -> Option<&'static str> {
+	let parsed: Value = serde_json::from_slice(body).ok()?;
+	let code = parsed.get("error")?.as_str()?;
+	TOLERATED_PROMPT_PROFILE_CONFLICTS
+		.iter()
+		.copied()
+		.find(|allowed| *allowed == code)
+}
+
+async fn read_bounded_body(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+	let mut out = Vec::new();
+	while let Some(chunk) = response.chunk().await.ok()? {
+		if out.len().saturating_add(chunk.len()) > limit {
+			return None;
+		}
+		out.extend_from_slice(&chunk);
+	}
+	Some(out)
+}
 
 #[derive(Deserialize)]
 struct ControlManifest {
@@ -213,21 +238,6 @@ impl ControlClient {
 		bytes: Vec<u8>,
 		content_type: &str,
 	) -> Result<(), Box<dyn Error>> {
-		let status = self
-			.upload_bytes_status(suffix, bytes, content_type)
-			.await?;
-		if !status.is_success() {
-			return Err(format!("upload {suffix} failed with {status}").into());
-		}
-		Ok(())
-	}
-
-	async fn upload_bytes_status(
-		&self,
-		suffix: &str,
-		bytes: Vec<u8>,
-		content_type: &str,
-	) -> Result<StatusCode, Box<dyn Error>> {
 		let response = self
 			.client
 			.put(self.url(suffix))
@@ -237,7 +247,34 @@ impl ControlClient {
 			.timeout(Duration::from_secs(180))
 			.send()
 			.await?;
-		Ok(response.status())
+		let status = response.status();
+		if !status.is_success() {
+			return Err(format!("upload {suffix} failed with {status}").into());
+		}
+		Ok(())
+	}
+
+	async fn upload_profile_bytes(
+		&self,
+		bytes: Vec<u8>,
+		read_conflict_body: bool,
+	) -> Result<(StatusCode, Option<Vec<u8>>), Box<dyn Error>> {
+		let response = self
+			.client
+			.put(self.url("/profile"))
+			.bearer_auth(&self.token)
+			.header("content-type", "application/gzip")
+			.body(bytes)
+			.timeout(Duration::from_secs(180))
+			.send()
+			.await?;
+		let status = response.status();
+		let body = if read_conflict_body && status == StatusCode::CONFLICT {
+			read_bounded_body(response, MAX_ERROR_BODY_BYTES).await
+		} else {
+			None
+		};
+		Ok((status, body))
 	}
 
 	async fn post_json(
@@ -724,13 +761,17 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	{
 		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
-		let status = control
-			.upload_bytes_status("/profile", packed, "application/gzip")
-			.await?;
-		if !is_auth && status == StatusCode::CONFLICT {
-			// A newer credential generation superseded this prompt job while it
-			// ran; keep the newer credentials and still commit the job outputs.
-			eprintln!("ignoring stale profile write-back conflict on prompt job");
+		let (status, conflict_body) = control.upload_profile_bytes(packed, !is_auth).await?;
+		if !is_auth
+			&& status == StatusCode::CONFLICT
+			&& let Some(code) = conflict_body
+				.as_deref()
+				.and_then(tolerated_prompt_profile_conflict)
+		{
+			// A newer credential generation or checkout lease superseded this
+			// prompt job while it ran; keep the newer credentials and still
+			// commit the job outputs.
+			eprintln!("ignoring stale profile write-back conflict on prompt job: {code}");
 		} else if !status.is_success() {
 			return Err(format!("upload /profile failed with {status}").into());
 		}
@@ -881,4 +922,108 @@ async fn upload_changed_outputs(
 		uploaded.push(entry);
 	}
 	(uploaded, "collected")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	#[test]
+	fn tolerated_prompt_profile_conflict_allows_only_stale_or_lease_held_codes() {
+		assert_eq!(
+			tolerated_prompt_profile_conflict(br#"{"error":"PROFILE_GENERATION_STALE"}"#),
+			Some("PROFILE_GENERATION_STALE")
+		);
+		assert_eq!(
+			tolerated_prompt_profile_conflict(br#"{"error":"PROFILE_CHECKOUT_LEASE_HELD"}"#),
+			Some("PROFILE_CHECKOUT_LEASE_HELD")
+		);
+		assert_eq!(
+			tolerated_prompt_profile_conflict(br#"{"error":"PROFILE_GENERATION_MISMATCH"}"#),
+			None
+		);
+		assert_eq!(
+			tolerated_prompt_profile_conflict(br#"{"code":"PROFILE_GENERATION_STALE"}"#),
+			None
+		);
+		assert_eq!(tolerated_prompt_profile_conflict(b"not-json"), None);
+		assert_eq!(tolerated_prompt_profile_conflict(b""), None);
+	}
+
+	async fn serve_once(status: &str, body: Vec<u8>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut buf = [0u8; 4096];
+			let _ = stream.read(&mut buf).await;
+			let header = format!(
+				"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				body.len()
+			);
+			let _ = stream.write_all(header.as_bytes()).await;
+			let _ = stream.write_all(&body).await;
+		});
+		format!("http://{addr}")
+	}
+
+	#[tokio::test]
+	async fn upload_profile_bytes_reads_bounded_conflict_body() {
+		let base = serve_once(
+			"409 Conflict",
+			br#"{"error":"PROFILE_GENERATION_STALE"}"#.to_vec(),
+		)
+		.await;
+		let client = ControlClient {
+			client: Client::new(),
+			base_url: base,
+			token: "test-token".into(),
+		};
+		let (status, body) = client
+			.upload_profile_bytes(b"gz".to_vec(), true)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::CONFLICT);
+		assert_eq!(
+			body.as_deref().and_then(tolerated_prompt_profile_conflict),
+			Some("PROFILE_GENERATION_STALE")
+		);
+
+		let mismatch_base = serve_once(
+			"409 Conflict",
+			br#"{"error":"PROFILE_GENERATION_MISMATCH"}"#.to_vec(),
+		)
+		.await;
+		let mismatch_client = ControlClient {
+			client: Client::new(),
+			base_url: mismatch_base,
+			token: "test-token".into(),
+		};
+		let (status, body) = mismatch_client
+			.upload_profile_bytes(b"gz".to_vec(), true)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::CONFLICT);
+		assert_eq!(
+			body.as_deref().and_then(tolerated_prompt_profile_conflict),
+			None
+		);
+
+		let oversized_base = serve_once("409 Conflict", vec![b'x'; MAX_ERROR_BODY_BYTES + 1]).await;
+		let oversized_client = ControlClient {
+			client: Client::new(),
+			base_url: oversized_base,
+			token: "test-token".into(),
+		};
+		let (status, body) = oversized_client
+			.upload_profile_bytes(b"gz".to_vec(), true)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::CONFLICT);
+		assert!(body.is_none());
+	}
 }

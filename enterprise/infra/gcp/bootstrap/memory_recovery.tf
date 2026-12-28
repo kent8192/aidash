@@ -71,7 +71,7 @@ resource "google_project_iam_member" "external_storage_bucket_delete" {
   member  = "serviceAccount:${google_service_account.automation["deploy"].email}"
   condition {
     title      = "only-nonprod-external-storage-teardown"
-    expression = "resource.name.matches('^projects/_/buckets/${substr(var.project_id, 0, 20)}-aidash-[0-9a-f]{16}-(capabilities|memory-ledger)(/objects/.*)?$')"
+    expression = "resource.name.startsWith('projects/_/buckets/${substr(var.project_id, 0, 20)}-aidash-') && ((resource.type == 'storage.googleapis.com/Bucket' && (resource.name.endsWith('-capabilities') || resource.name.endsWith('-memory-ledger'))) || (resource.type == 'storage.googleapis.com/Object' && (resource.name.extract('projects/_/buckets/{bucket}/objects/').endsWith('-capabilities') || resource.name.extract('projects/_/buckets/{bucket}/objects/').endsWith('-memory-ledger'))))"
   }
 }
 resource "google_project_iam_member" "memory_bucket_configure" {

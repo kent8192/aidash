@@ -206,6 +206,50 @@ class LifecycleTests(unittest.TestCase):
         entry = self.apply(state, update | {"force": False})["environments"]["develop"]
         self.assertEqual((entry["desired"], entry["force"]), ("running", False))
 
+    def test_iam_conditions_use_only_documented_functions_and_operator_limit(self):
+        import re
+
+        # Functions documented in Google Cloud IAM Conditions attribute reference
+        # and resource/tag/api condition helpers used in this repository.
+        allowed_functions = {
+            "startsWith",
+            "endsWith",
+            "extract",
+            "getAttribute",
+            "hasOnly",
+            "matchTag",
+        }
+        # Pattern for HCL string assignment: expression = "..."
+        expr_pattern = re.compile(r'^\s*expression\s*=\s*"((?:\\.|[^"\\])*)"\s*$', re.M)
+        # Strip single-quoted CEL literals and Terraform ${...} interpolations before
+        # scanning for `.func(` calls and logical operators.
+        interp_pattern = re.compile(r"\$\{[^}]*\}")
+        single_str_pattern = re.compile(r"'(?:\\.|[^'\\])*'")
+        double_str_pattern = re.compile(r'"(?:\\.|[^"\\])*"')
+        func_pattern = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        logic_pattern = re.compile(r"&&|\|\||!(?!=)")
+
+        gcp_root = Path(__file__).resolve().parents[1]
+        found = 0
+        violations = []
+        for path in sorted(gcp_root.rglob("*.tf")):
+            text = path.read_text()
+            for match in expr_pattern.finditer(text):
+                found += 1
+                raw = match.group(1).replace(r"\"", '"').replace(r"\\", "\\")
+                cleaned = interp_pattern.sub("", raw)
+                cleaned = single_str_pattern.sub("''", cleaned)
+                cleaned = double_str_pattern.sub('""', cleaned)
+                for fn in func_pattern.findall(cleaned):
+                    if fn not in allowed_functions:
+                        violations.append(f"{path.relative_to(gcp_root)}: undocumented function .{fn}()")
+                op_count = len(logic_pattern.findall(cleaned))
+                if op_count > 12:
+                    violations.append(f"{path.relative_to(gcp_root)}: {op_count} logical operators (max 12)")
+
+        self.assertGreater(found, 0, "expected to inspect IAM condition expressions")
+        self.assertEqual(violations, [], "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()

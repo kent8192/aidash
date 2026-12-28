@@ -32,7 +32,11 @@ run "external_storage_permissions_apply_without_memory_recovery" {
       !strcontains(google_project_iam_member.external_storage_bucket_configure.condition[0].expression, "-memory-history") &&
       !strcontains(google_project_iam_member.external_storage_bucket_configure.condition[0].expression, "-memory-archives") &&
       toset(google_project_iam_custom_role.external_storage_bucket_delete[0].permissions) == toset(["storage.buckets.delete", "storage.objects.list", "storage.objects.delete"]) &&
-      strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "(capabilities|memory-ledger)") &&
+      strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "resource.type == 'storage.googleapis.com/Bucket'") &&
+      strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "resource.type == 'storage.googleapis.com/Object'") &&
+      strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "resource.name.extract('projects/_/buckets/{bucket}/objects/').endsWith('-capabilities')") &&
+      strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "resource.name.extract('projects/_/buckets/{bucket}/objects/').endsWith('-memory-ledger')") &&
+      !strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, ".matches(") &&
       !strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "memory-history") &&
       !strcontains(google_project_iam_member.external_storage_bucket_delete[0].condition[0].expression, "memory-archives")
     )
