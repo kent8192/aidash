@@ -478,11 +478,11 @@ async fn a_trial_calls_the_reading_tools_of_its_unapproved_version(
 		format!("{APP}@1.0.0"),
 		"{info}"
 	);
-	// The call is accepted and recorded. It ends without an output, because no
-	// App Pod runs here.
+	// The call is accepted and recorded. It is refused before the tool starts,
+	// because no App Pod runs here.
 	let called = ask(&format!("{APP}.count@1.0.0")).await;
 	assert_eq!(
-		called["data"]["callScriptTool"]["status"], "failed",
+		called["data"]["callScriptTool"]["status"], "refused",
 		"{called}"
 	);
 	let calls = async || -> Vec<(String, String)> {

@@ -481,7 +481,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	// Only a judgment of the Goal the Task has now is served.
 	let verdict = |goal: &str, verdict: &str| {
 		json!({
-			"run_id": run_alpha,
+			"run_id": run_alpha.id,
 			"response_epoch": 0,
 			"goal": goal,
 			"judgment": { "verdict": verdict, "reason": "checked" },
@@ -1224,8 +1224,9 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.execute(env.driver())
 		.await
 		.unwrap();
+	let own_token = script_token(&env, &bob, &run_beta, &beta);
 	for (offset, path, version) in [(0, "secret.txt", 201), (1, "z-002", 200)] {
-		let (status, page)=graphql_token(&env,&run_token,
+		let (status, page)=graphql_token(&env,&own_token,
 			r#"query($n:String!,$start:Int!){ drive(node:$n,limit:1,offset:$start){files{path} versions{version} total} }"#,
 			json!({"n":beta,"start":offset})).await;
 		assert_eq!(status, 200);
