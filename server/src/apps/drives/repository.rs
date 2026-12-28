@@ -1466,10 +1466,11 @@ pub(crate) async fn publish_test_files_of(
 		insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
+			["tenant", "digest", "size", "storage_generation"],
 			[
 				grant.tenant.clone().into(),
 				digest.clone().into(),
+				1_i64.into(),
 				1_i64.into(),
 			],
 		)
