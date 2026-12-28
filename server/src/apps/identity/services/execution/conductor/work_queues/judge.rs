@@ -6099,7 +6099,14 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 				.from(Alias::new("card_judge_requests"))
 				.and_where(Expr::col("id").eq(Expr::value(request_id)))
 				.and_where(Expr::col("card_id").eq(Expr::value(card)))
-				.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+				.and_where(
+					Expr::col("is_paid")
+						.eq(Expr::value(true))
+						.or(Expr::col("delivery").gte(Expr::value(3_i64)))
+						.or(Expr::cust(
+							"CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes'",
+						)),
+				)
 				.and_where(Expr::col("failed_at").is_not_null())
 				.and_where(Expr::col("intervention_routed_at").is_null())
 				.to_string(PostgresQueryBuilder),

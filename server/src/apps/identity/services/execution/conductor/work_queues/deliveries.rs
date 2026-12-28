@@ -1047,6 +1047,12 @@ pub(super) async fn recheck(
 					let mut ended = false;
 					let mut hold_unresolvable = false;
 					for (did, d) in deliveries_for_seat {
+						if matches!(d.destination, Destination::Node { .. }) {
+							// Remote recipients run on another Node and cannot be
+							// probed via local `current_run`; keep them live until
+							// a remote decision arrives or the acceptance wait expires.
+							continue;
+						}
 						let Some(run_id) = current_run(&state.runtime, d) else {
 							ended = true;
 							break;

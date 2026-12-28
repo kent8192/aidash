@@ -1124,8 +1124,8 @@ async fn run_turn_with_start(
 						)
 						.await
 						{
-							Ok(true) if is_paid => scheduler.wake(QueueKind::Intervention),
-							Ok(_) => {}
+							Ok(true) => scheduler.wake(QueueKind::Intervention),
+							Ok(false) => {}
 							Err(record) => {
 								if !outside.is_usable() {
 									return Err(record);
@@ -1229,7 +1229,14 @@ async fn next_judge_intervention(
 		.column(Alias::new("id"))
 		.from(Alias::new("card_judge_requests"))
 		.and_where(Expr::col("card_id").eq(Expr::value(card)))
-		.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+		.and_where(
+			Expr::col("is_paid")
+				.eq(Expr::value(true))
+				.or(Expr::col("delivery").gte(Expr::value(3_i64)))
+				.or(Expr::cust(
+					"CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes'",
+				)),
+		)
 		.and_where(Expr::col("failed_at").is_not_null())
 		.and_where(Expr::col("intervention_routed_at").is_null())
 		.order_by(Alias::new("failed_at"), Order::Asc)
@@ -2424,7 +2431,14 @@ async fn waiting_after(
 	let mut failed_judges = Query::select();
 	failed_judges
 		.from(Alias::new("card_judge_requests"))
-		.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+		.and_where(
+			Expr::col("is_paid")
+				.eq(Expr::value(true))
+				.or(Expr::col("delivery").gte(Expr::value(3_i64)))
+				.or(Expr::cust(
+					"CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes'",
+				)),
+		)
 		.and_where(Expr::col("failed_at").is_not_null())
 		.and_where(Expr::col("intervention_routed_at").is_null());
 	let mut judges = Query::select();
