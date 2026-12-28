@@ -480,6 +480,7 @@ struct RequestRow {
 	applied: bool,
 	failed: bool,
 	routed: bool,
+	attempts: i32,
 }
 
 async fn only_request(
@@ -488,7 +489,7 @@ async fn only_request(
 	item_task: Uuid,
 ) -> Option<RequestRow> {
 	let mut tx = store.pool.begin(scope).await.unwrap();
-	let rows: Vec<(bool, bool, bool, bool)> = native::query_as(
+	let rows: Vec<(bool, bool, bool, bool, i32)> = native::query_as(
 		&Query::select()
 			.column(Alias::new("is_paid"))
 			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
@@ -497,11 +498,12 @@ async fn only_request(
 				Expr::col("intervention_routed_at").is_not_null(),
 				Alias::new("routed"),
 			)
+			.column(Alias::new("attempts"))
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("item_task_id").eq(Expr::value(item_task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["is_paid", "applied", "failed", "routed"])
+	.columns(&["is_paid", "applied", "failed", "routed", "attempts"])
 	.fetch_all(&mut *tx)
 	.await
 	.unwrap();
@@ -509,11 +511,12 @@ async fn only_request(
 	assert!(rows.len() <= 1);
 	rows.into_iter()
 		.next()
-		.map(|(is_paid, applied, failed, routed)| RequestRow {
+		.map(|(is_paid, applied, failed, routed, attempts)| RequestRow {
 			is_paid,
 			applied,
 			failed,
 			routed,
+			attempts,
 		})
 }
 
@@ -698,11 +701,21 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 
 /// Put a Run into its settle wait, where it takes no more input, or back.
 async fn set_ending(store: &crate::store::Store, scope: &TenancyScope, run: Uuid, ending: bool) {
-	let causes = if ending {
-		r#"jsonb_set(causes, '{current_wait}', '{"kind":"settle","detail":"Ending"}'::jsonb)"#
+	let (state, causes) = if ending {
+		(
+			aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
+				request_id: Uuid::new_v4(),
+				resume: aidash_domain::ResumeState::Ready(Default::default()),
+			})),
+			r#"jsonb_set(causes, '{current_wait}', '{"kind":"settle","detail":"Ending"}'::jsonb)"#,
+		)
 	} else {
-		"causes - 'current_wait'"
+		(
+			aidash_domain::RunState::default(),
+			"causes - 'current_wait'",
+		)
 	};
+	let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
 	let mut tx = store.pool.begin(scope).await.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		tx.as_mut(),
@@ -712,6 +725,8 @@ async fn set_ending(store: &crate::store::Store, scope: &TenancyScope, run: Uuid
 		true,
 		|update| {
 			update
+				.value(Alias::new("phase"), state.phase().as_str())
+				.value(Alias::new("pending"), pending)
 				.value_expr(Alias::new("causes"), Expr::cust(causes))
 				.and_where(Expr::col("id").eq(Expr::value(run)));
 		},
@@ -867,15 +882,8 @@ async fn cancel_task_for_test(store: &crate::store::Store, scope: &TenancyScope,
 }
 
 async fn reservation_wave(database: &DatabaseFixture, items: usize) -> JudgePair {
-	let mut pair = judge_wave(database, Some("Verify the page."), vec![], items).await;
+	let mut pair = judge_wave(database, Some("Verify the page."), items).await;
 	seed_creator_stint(&mut pair.access, pair.creator).await;
-	crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
-		pair.access.tx.native_mut(),
-		"acme",
-		pair.first,
-	)
-	.await
-	.unwrap();
 	pair
 }
 
@@ -1087,11 +1095,14 @@ async fn judge_reservation_survives_repeated_unconfirmed_rollbacks(
 	}
 }
 
+/// The Journal mirror of a dispatch is optional and runs on a root of its own.
+/// Neither a refused write nor the loss of its session keeps the judge from
+/// calling the provider once.
 #[rstest::rstest]
-#[case::confirmed_rollback(false)]
-#[case::unconfirmed_rollback(true)]
+#[case::refused(false)]
+#[case::session_lost(true)]
 #[tokio::test]
-async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
+async fn a_failed_dispatch_mirror_does_not_stop_the_judge(
 	#[future] database: DatabaseFixture,
 	#[case] disconnect: bool,
 ) {
@@ -1149,21 +1160,9 @@ async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
 		(result, outside.is_usable())
 	})
 	.await;
-	if disconnect {
-		assert!(!usable);
-		assert!(result.unwrap_err().is_database());
-		assert_eq!(stub.0.load(Ordering::SeqCst), 0);
-		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
-		assert_eq!(
-			candidate.classify_attempt_state(&mut *tx).await.unwrap(),
-			AttemptState::DispatchedOutcomeUnknown
-		);
-		tx.rollback().await.unwrap();
-	} else {
-		assert!(usable);
-		assert!(matches!(result.unwrap(), Decision::Verdict(_)));
-		assert_eq!(stub.0.load(Ordering::SeqCst), 1);
-	}
+	assert!(usable);
+	assert!(matches!(result.unwrap(), Decision::Verdict(_)));
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 }
 
 #[rstest::rstest]
@@ -1185,7 +1184,11 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 		..
 	} = judge_pair(&database, Some(goal)).await;
 	seed_creator_stint(&mut access, creator).await;
-	let creator_task_id = saved.runtime.links["feeder"];
+	let creator_task_id =
+		crate::apps::execution::models::RunInput::read_run(&mut **access.tx, creator)
+			.await
+			.unwrap()
+			.task_id;
 	let (appended, _) = saved
 		.append_in(
 			&fed.store,
@@ -1587,11 +1590,21 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		test_root(async |outside| fed.store.task(outside, &scope, settle_task.id).await)
 			.await
 			.unwrap();
-	assert_eq!(settle_task.status, TaskStatus::Running);
 	let settle_owner = settle_task
 		.owner
 		.clone()
 		.expect("local_run claims the OPEN task under the qualified worker owner");
+	let settle_task = fed
+		.store
+		.transition(
+			&scope,
+			settle_task.id,
+			settle_task.revision,
+			&settle_owner,
+			TaskStatus::Running,
+		)
+		.await
+		.unwrap();
 	let request_id = Uuid::new_v4();
 	let settle_state =
 		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
@@ -2025,73 +2038,6 @@ async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixt
 			.await
 			.unwrap();
 	assert_eq!(item_task.status, TaskStatus::Completed);
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: DatabaseFixture) {
-	let database = database.await;
-	let JudgePair {
-		fed,
-		scope,
-		card,
-		creator,
-		first,
-		second_task,
-		mut access,
-		mut saved,
-		..
-	} = judge_pair_requiring(
-		&database,
-		Some("Produce missing.txt"),
-		vec![aidash_domain::topology::EvidenceRequirement::File {
-			path: "missing.txt".into(),
-			participant: None,
-		}],
-	)
-	.await;
-	persist_state_in_tx(&mut **access.tx, card, &mut saved)
-		.await
-		.unwrap();
-	access.finish(Ok(())).await.unwrap();
-	cancel_task_for_test(&fed.store, &scope, second_task).await;
-	test_root(async |outside| {
-		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
-	})
-	.await;
-
-	let stub = Arc::new(Stub(AtomicUsize::new(0)));
-	rooted(async |outside| {
-		drive_settlement_with_provider(outside, &fed, &scope, card, false, None, &|_| {
-			Ok(stub.clone())
-		})
-		.await
-	})
-	.await
-	.unwrap();
-
-	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
-	let mut check = fed.store.pool.begin(&scope).await.unwrap();
-	let state = super::super::super::super::journal::read(&mut *check, card)
-		.await
-		.unwrap()
-		.unwrap();
-	let exec = &state.runtime.queues["pages"].executions["p1"];
-	assert!(exec.judge_until.is_none());
-	assert_eq!(exec.judge_generation, 0);
-	assert_eq!(exec.judge_not_yet_attempts, 1);
-	let remaining: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COUNT(*)"))
-			.from(Alias::new("card_judge_requests"))
-			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *check)
-	.await
-	.unwrap();
-	assert_eq!(remaining, 0);
-	check.rollback().await.unwrap();
 }
 
 #[rstest::rstest]
@@ -3056,6 +3002,13 @@ async fn seed_sibling_card_ready_for_judgment(
 		.unwrap();
 
 	let mut access = Access::begin(store, identity).await.unwrap();
+	crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
+		access.tx.native_mut(),
+		"acme",
+		t1.id,
+	)
+	.await
+	.unwrap();
 
 	let doc = queue_doc();
 	let stream = crate::apps::execution::models::subnode_journal::Stream {
@@ -3090,7 +3043,7 @@ async fn seed_sibling_card_ready_for_judgment(
 			&mut **access.tx,
 			JournalChange::TopologyApplied(Box::new(
 				aidash_domain::topology::journal::AppliedTopology {
-					document: doc,
+					document: doc.clone(),
 					conductor: creator_run.id,
 					links: BTreeMap::from([
 						("feeder".into(), creator_task.id),
@@ -3183,6 +3136,7 @@ async fn seed_sibling_card_ready_for_judgment(
 		)
 		.await
 		.unwrap();
+	sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 	sync_queue(&mut saved, "pages").unwrap();
 	insert_conductor_stint(access.tx.native_mut(), creator_run.id).await;
 	let candidate =
@@ -4417,7 +4371,17 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	verify_tx.rollback().await.unwrap();
 }
 
-/// The Layer of `p1`'s only participant, holding the file the item requires.
+/// `file` in the item's output folder, from the root of the Layer. The judge
+/// looks at no other file a Participant read.
+fn output_file(candidate: &JudgeCandidate, file: &str) -> String {
+	format!(
+		"{}{file}",
+		candidate.output_dir.trim_start_matches("/work/")
+	)
+}
+
+/// The Layer of `p1`'s only participant, holding the `out.txt` it wrote and
+/// read back.
 struct ReaderLayer {
 	fed: Federation,
 	candidate: JudgeCandidate,
@@ -4426,21 +4390,8 @@ struct ReaderLayer {
 }
 
 impl ReaderLayer {
-	/// `p1` of this team owes the reader's `out.txt`.
-	async fn team(database: &DatabaseFixture) -> JudgePair {
-		judge_pair_requiring(
-			database,
-			Some("Verify output."),
-			vec![aidash_domain::topology::EvidenceRequirement::File {
-				path: "/work/out.txt".into(),
-				participant: None,
-			}],
-		)
-		.await
-	}
-
-	/// Bind a reader to `p1` and store the `out.txt` it owes as what its
-	/// Layer keeps. The candidate holds a lease.
+	/// Bind a reader to `p1` whose Layer keeps its `out.txt`. The candidate
+	/// holds a lease.
 	async fn bind(
 		fed: &Federation,
 		scope: &TenancyScope,
@@ -4463,7 +4414,7 @@ impl ReaderLayer {
 				.unwrap()
 				.scratch_space_id;
 		let digests = fixtures::store_blobs(&store, "acme", [b"done".to_vec()]).await;
-		let files = BTreeMap::from([("out.txt".to_owned(), digests[0])]);
+		let files = BTreeMap::from([(output_file(&candidate, "out.txt"), digests[0])]);
 		let base = fixtures::store_version(&store, "acme", space, files, true).await;
 		let source = candidate.exec.participants["reader"].source().unwrap();
 		let id = Uuid::new_v4();
@@ -4506,12 +4457,49 @@ impl ReaderLayer {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		Self {
+		let layer = Self {
 			fed: Federation::fixture(store),
 			candidate,
 			id,
 			_blobs: blobs,
-		}
+		};
+		layer.read_back(scope, "out.txt").await;
+		layer
+	}
+
+	/// Record that the reader read `file`, "done", from its own Layer.
+	async fn read_back(&self, scope: &TenancyScope, file: &str) {
+		let run = self.candidate.exec.participants["reader"].run.unwrap();
+		let path = output_file(&self.candidate, file);
+		let context = test_root(async |outside| {
+			crate::apps::identity::services::execution::testing::seed_read_back_event(
+				outside,
+				&self.fed.store,
+				"acme",
+				run,
+				&path,
+				"done",
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let mut tx = self.fed.store.pool.begin(scope).await.unwrap();
+		lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("context"), json!(context))
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// Whether the Layer's ended Task still waits for its files to be saved.
@@ -4546,7 +4534,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 		access,
 		mut saved,
 		..
-	} = ReaderLayer::team(&database).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	access.finish(Ok(())).await.unwrap();
 	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
 	let candidate = &layer.candidate;
@@ -4559,7 +4547,13 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	})
 	.await
 	.unwrap();
-	assert!(snapshot.data["aidash_item_evidence"]["checks"].is_array());
+	assert_eq!(
+		snapshot.data["aidash_item_evidence"]["verified_read_backs"]
+			.as_array()
+			.map(Vec::len),
+		Some(1),
+		"the verdict rests on the reader's file"
+	);
 	let met = RecordedOutcome::Verdict(Judgment {
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
@@ -4630,7 +4624,7 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 		mut access,
 		mut saved,
 		..
-	} = ReaderLayer::team(&database).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	seed_creator_stint(&mut access, creator).await;
 	access.finish(Ok(())).await.unwrap();
 	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
@@ -4714,7 +4708,7 @@ async fn a_file_the_creator_never_received_hides_nothing_else_from_the_judge(
 		access,
 		mut saved,
 		..
-	} = ReaderLayer::team(&database).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	access.finish(Ok(())).await.unwrap();
 	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
 	let source = layer.candidate.exec.participants["reader"]
@@ -4816,4 +4810,134 @@ async fn a_file_the_creator_never_received_hides_nothing_else_from_the_judge(
 	);
 	let omitted = |data: &Value| data["aidash_item_evidence"]["omitted"].as_u64().unwrap();
 	assert_eq!(omitted(&after), omitted(&before) + 1);
+}
+
+/// A file the reader named but does not have is one more observation. The judge
+/// still decides, and the host spends no correction round on it (ADR 0274).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_missing_file_is_left_to_the_judge(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Produce missing.txt")).await;
+	seed_creator_stint(&mut access, creator).await;
+	access.finish(Ok(())).await.unwrap();
+	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
+	layer.read_back(&scope, "missing.txt").await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &layer.fed, &scope, &layer.candidate, true, true).await
+	})
+	.await;
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	rooted(async |outside| {
+		drive_settlement_with_provider(outside, &layer.fed, &scope, card, false, None, &|_| {
+			Ok(stub.clone())
+		})
+		.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+	assert_eq!(
+		first_execution(&fed.store, &scope, card)
+			.await
+			.judge_not_yet_attempts,
+		0
+	);
+	assert_eq!(
+		test_root(async |outside| fed.store.task(outside, &scope, first).await)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Completed
+	);
+}
+
+/// The Card Writer never waits for the creator's Run, which its own worker
+/// holds from time to time. It refuses at once, tries again within its turn,
+/// and applies the paid judgment unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_creator_run_delays_a_paid_judgment_without_losing_it(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	access.finish(Ok(())).await.unwrap();
+	let candidate =
+		bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, true).await)
+			.await
+			.unwrap();
+	let not_yet = RecordedOutcome::Verdict(Judgment {
+		verdict: Verdict::NotYet,
+		reason: "Retry verification.".into(),
+		unmet_criterion: Some("Complete verification".into()),
+		correction: Some("Re-verify output".into()),
+	});
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();
+	record_outcome_in_tx(&mut *tx, &candidate, &snapshot, &not_yet, None, false)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let holder = lock_creator_run_nowait(&fed.store, &scope, creator).await;
+	let release = tokio::spawn({
+		let (store, scope) = (fed.store.clone(), scope.clone());
+		async move {
+			let refused = tokio::time::timeout(Duration::from_secs(20), async {
+				loop {
+					let request = only_request(&store, &scope, first).await.unwrap();
+					if request.attempts > 0 {
+						break request;
+					}
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await;
+			holder.rollback().await.unwrap();
+			refused.expect("the Card Writer refuses a busy creator Run")
+		}
+	});
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await
+	.unwrap();
+	let refused = release.await.unwrap();
+	assert!(!refused.applied && !refused.failed);
+
+	let used = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(used.is_paid && used.applied && !used.failed);
+	let exec = first_execution(&fed.store, &scope, card).await;
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_not_yet_attempts, 1);
+	assert_eq!(exec.phase, ItemPhase::Running);
 }
