@@ -47,7 +47,10 @@ pub(crate) async fn provision_requested_role(
 	Ok(())
 }
 
-use super::super::repositories::memory_enrollment::{self, Enrollment};
+use super::super::repositories::{
+	engine_jobs,
+	memory_enrollment::{self, Enrollment},
+};
 use crate::{
 	apps::{
 		identity::{repositories as identity, services::catalog},
@@ -166,6 +169,13 @@ pub(crate) async fn enrollment(
 				dreaming::ensure(access, store, &response.node, &current).await?;
 			}
 			response.dreaming = dreaming::view(access, &response.node, store).await?;
+			if update
+				.as_ref()
+				.is_some_and(|update| update.dreaming.is_some())
+			{
+				let tenant = access.identity.tenant.clone();
+				engine_jobs::retry_refused(access.tx.as_mut(), &tenant).await?;
+			}
 			Ok(response)
 		})
 		.await;

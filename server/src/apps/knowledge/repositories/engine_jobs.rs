@@ -16,7 +16,8 @@ use crate::{
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
@@ -35,6 +36,8 @@ mod tests;
 pub(crate) use managed::{credential, queue_drive_revision};
 const MAX_VERSIONED_SOURCE_BYTES: usize = 1024 * 1024;
 const DUTY_AUTHORITY_UNAVAILABLE: &str = "memory_duty_authority_unavailable";
+/// The error of a job that waits for the daily allowance of its route.
+const ALLOWANCE_EXHAUSTED: &str = "allowance_exhausted";
 pub(super) const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
 use offloads::OffloadVersion;
 
@@ -57,7 +60,7 @@ pub(super) async fn lock_thread_with_deadline(
 }
 
 pub(super) async fn lock_job_with_deadline(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &mut dyn TransactionExecutor,
 	deadline: Option<&SettlementDeadline>,
 	stage: &'static str,
 	id: Uuid,
@@ -504,15 +507,18 @@ async fn process(
 	};
 	let claimed_until =
 		started + std::time::Duration::from_secs(u64::try_from(timeout).unwrap_or_default());
-	let personal = input
+	let route = input
 		.episode()
-		.filter(|source| source.scope() == "personal")
-		.map(|_| {
-			serde_json::from_value::<crate::apps::knowledge::serializers::service::SavedAuthority>(
-				authority.clone(),
-			)
+		.map(|source| -> Result<_> {
+			let saved: crate::apps::knowledge::serializers::service::SavedAuthority =
+				serde_json::from_value(authority.clone())?;
+			let owner = source.route_owner(&saved.subject);
+			Ok((saved.tenant, owner))
 		})
 		.transpose()?;
+	let personal = input
+		.episode()
+		.is_some_and(|source| source.scope() == "personal");
 	let outcome = crate::database::labels::work(
 		input.work(),
 		execute(
@@ -534,9 +540,6 @@ async fn process(
 		} else {
 			settled(&outcome, attempts + 1 >= limit)
 		};
-	let deferred_route = personal
-		.zip(error.and_then(deferral))
-		.map(|(saved, reason)| (saved.tenant, format!("subject:{}", saved.subject), reason));
 	let settlement = std::sync::Arc::new(Settlement {
 		id,
 		claim,
@@ -548,7 +551,8 @@ async fn process(
 			Input::ClosingRun { run, .. } => Some(*run),
 			_ => None,
 		},
-		deferred_route,
+		route,
+		deferral: error.filter(|_| personal).and_then(deferral),
 	});
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Outages wait in bounded LeasedSettlement passes while
@@ -599,8 +603,10 @@ struct Settlement {
 	attempts: i32,
 	/// The closing Run whose kept prefix goes once the job is no longer pending.
 	closing: Option<Uuid>,
-	/// Tenant, owner and reason of the personal route that could not serve the job.
-	deferred_route: Option<(String, String, &'static str)>,
+	/// Tenant and owner of the Dreaming route that the job uses.
+	route: Option<(String, String)>,
+	/// Why the personal route could not serve the job.
+	deferral: Option<&'static str>,
 }
 
 /// Why a personal episode waits, as its route shows it.
@@ -652,6 +658,16 @@ impl Settlement {
 		{
 			return Ok(());
 		}
+		let next_attempt = match (self.error, &self.route) {
+			(Some(ALLOWANCE_EXHAUSTED), Some((tenant, owner))) => {
+				memory_learning::dreaming::renewal(tx.as_mut(), tenant, owner).await?
+			}
+			// Nobody tells the job when a Budget has room again. A Run that waits
+			// for one asks every hour as well (ADR 0143).
+			(Some("budget_exhausted"), _) => Some(Utc::now() + Duration::hours(1)),
+			_ => None,
+		}
+		.unwrap_or_else(|| Utc::now() + Duration::seconds(30));
 		// orm-query-exception: Claim-fenced conditional UPDATE returning rows_affected() for engine job settlement.
 		let written = native::query(
 			&Query::update()
@@ -660,10 +676,7 @@ impl Settlement {
 				.value(Alias::new("last_error"), self.error)
 				.value(Alias::new("last_error_detail"), self.detail.clone())
 				.value(Alias::new("attempts"), self.attempts)
-				.value(
-					Alias::new("next_attempt"),
-					Utc::now() + Duration::seconds(30),
-				)
+				.value(Alias::new("next_attempt"), next_attempt)
 				.value(Alias::new("updated_at"), Utc::now())
 				.and_where(Expr::col("id").eq(Expr::value(self.id)))
 				.and_where(Expr::col("claim").eq(Expr::value(self.claim)))
@@ -674,7 +687,7 @@ impl Settlement {
 		.await?
 		.rows_affected();
 		if written == 1
-			&& let Some((tenant, owner, reason)) = &self.deferred_route
+			&& let (Some((tenant, owner)), Some(reason)) = (&self.route, &self.deferral)
 		{
 			// The job row is held already, so a busy route is refused and the
 			// settlement runs again (ADR 0256 section 1.8).
@@ -710,6 +723,45 @@ impl Settlement {
 		}
 		Ok(())
 	}
+}
+
+/// Let the jobs of a Tenant ask again that wait for a daily allowance to renew.
+/// The caller changed a route in this transaction and takes no lock after this.
+pub(crate) async fn retry_refused(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+	let waiting = lock_order::late::query_all(
+		&mut *tx,
+		LockResource::MemoryEngineJobs,
+		vec![LockKey::All],
+		LockMode::Update,
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("state").eq(pipeline::EngineState::Pending.as_str()))
+			.and_where(Expr::col("last_error").eq(ALLOWANCE_EXHAUSTED))
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
+	.iter()
+	.map(|row| row.try_get::<Uuid>("id"))
+	.collect::<Result<Vec<_>>>()?;
+	if waiting.is_empty() {
+		return Ok(());
+	}
+	// orm-query-exception: One column of the rows locked above, without reading their input.
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("next_attempt"), Utc::now())
+			.and_where(Expr::col("id").is_in(waiting.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
 }
 
 fn is_outage_error(error: &Error) -> bool {
@@ -824,6 +876,12 @@ fn settled(
 		// for it makes no provider call, so it does not consume one either.
 		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::Pending)) => {
 			(Outcome::Waiting, Some("model_call_pending"), false)
+		}
+		// The route has no call left today. The allowance renews by itself.
+		Err(Error::BudgetExhausted { message, .. })
+			if message == memory_learning::dreaming::ALLOWANCE_EXHAUSTED =>
+		{
+			(Outcome::Waiting, Some(ALLOWANCE_EXHAUSTED), false)
 		}
 		// A Budget at its Hard Limit refused the model call before it was
 		// sent (#1012): the job waits for the Budget without using an attempt.
