@@ -25,6 +25,11 @@ class MeasureTest(unittest.TestCase):
         self.process(11, ["/toolchain/bin/rustc", "--crate-name", "aidash_domain"], 5000)
         self.process(12, ["cargo-llvm-cov", "rustc", "--crate-name", "aidash_server"], 100)
 
+    def test_reports_clippy_which_replaces_the_compiler(self):
+        self.process(13, ["/toolchain/bin/clippy-driver", "rustc", "--crate-name", "aidash_server"], 6000)
+        _, output = self.run_command("import time; time.sleep(0.5)")
+        self.assertIn("pid=13 peak_rss_kib=6000 ", output)
+
     def process(self, pid, argv, peak):
         entry = self.proc / str(pid)
         entry.mkdir()

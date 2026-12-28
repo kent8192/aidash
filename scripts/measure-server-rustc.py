@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 INTERVAL_SECONDS = 15
+COMPILERS = ("rustc", "clippy-driver")  # Clippy is the compiler with its lints added.
 
 
 def kib(path, key):
@@ -28,14 +29,14 @@ def kib(path, key):
 
 
 def compilers(proc):
-    """(pid, peak RSS, swapped-out memory) in KiB of each running rustc on the server's crate."""
+    """(pid, peak RSS, swapped-out memory) in KiB of each running compiler of the server's crate."""
     found = []
     for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             argv = (entry / "cmdline").read_bytes().split(b"\0")
-            if pathlib.PurePosixPath(argv[0].decode(errors="replace")).name != "rustc":
+            if pathlib.PurePosixPath(argv[0].decode(errors="replace")).name not in COMPILERS:
                 continue
             if (b"--crate-name", b"aidash_server") not in zip(argv, argv[1:]):
                 continue

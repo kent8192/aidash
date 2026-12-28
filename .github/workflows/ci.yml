@@ -236,7 +236,7 @@ jobs:
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
           fi
-          cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+          scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
         run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
