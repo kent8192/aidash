@@ -1,11 +1,11 @@
 //! Durable event delivery through native PostgreSQL, real JetStream and HTTP replay.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/endpoint.rs"]
-mod endpoint;
-#[path = "support/event_bus.rs"]
-mod fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint;
+#[allow(unused_imports)]
+use aidash_server_test_support::event_bus as fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_application::tenancy::TenancyScope;
 use aidash_server::apps::execution::models::{Event, Inbox};

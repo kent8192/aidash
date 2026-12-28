@@ -255,7 +255,7 @@ impl WeakHold {
 
 tokio::task_local! {
 	static ACTIVE_HOLD: Option<DisposalHold>;
-	static ACTIVE_SUPERVISOR: DrainSupervisor;
+	static ACTIVE_SUPERVISOR: Option<DrainSupervisor>;
 }
 
 pub(super) async fn with_active_context<F: std::future::Future>(
@@ -263,16 +263,9 @@ pub(super) async fn with_active_context<F: std::future::Future>(
 	hold: Option<DisposalHold>,
 	work: F,
 ) -> F::Output {
-	let work = async move {
-		match hold {
-			Some(hold) => held_by(Some(hold), work).await,
-			None => work.await,
-		}
-	};
-	match supervisor {
-		Some(supervisor) => ACTIVE_SUPERVISOR.scope(supervisor, work).await,
-		None => work.await,
-	}
+	ACTIVE_SUPERVISOR
+		.scope(supervisor, held_by(hold, work))
+		.await
 }
 
 /// Run `work` with `hold` as the current one, or with none.
@@ -298,7 +291,7 @@ pub fn current_disposal_hold() -> Option<DisposalHold> {
 /// nested bridges register with the enclosing worker/step owner instead of
 /// creating throwaway local supervisors (ADR 0234, #1967, #1992).
 pub fn current_drain_supervisor() -> Option<DrainSupervisor> {
-	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok()
+	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok().flatten()
 }
 
 /// Run `work` while `supervisor` is visible to [`current_drain_supervisor`].

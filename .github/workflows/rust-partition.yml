@@ -64,7 +64,9 @@ jobs:
           pattern: rust-test-postgres
           merge-multiple: true
           path: ${{ runner.temp }}/test-postgres
-      - name: Test the selected partition with disposable services
+      - name: Verify swap and disk reserve after archive downloads
+        run: scripts/setup-ci-swap.sh --verify
+      - name: Test the selected partition with shared disposable services
         env:
           AIDASH_TEST_POSTGRES_ARCHIVE: ${{ runner.temp }}/test-postgres
         # A retry whose archive expired builds here.

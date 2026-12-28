@@ -805,14 +805,15 @@ async fn run_turn_with_start(
 		match kind {
 			QueueKind::Settle => {
 				let mut selected = None;
-				let result =
+				let result = Box::pin(
 					crate::apps::execution::models::subnode_journal::batch::transaction_with!(
 						outside,
 						&store.pool,
 						scope,
 						async |tx| step(store, tx, card, &mut selected).await,
-					)
-					.await;
+					),
+				)
+				.await;
 				crate::database::sweep::record("settle_card", card, &result);
 				match result {
 					Ok(Step::Idle) => {
@@ -848,7 +849,8 @@ async fn run_turn_with_start(
 								{
 									Ok(true) => {
 										if let Err(error) =
-											give_up(outside, store, scope, card, attempt).await
+											Box::pin(give_up(outside, store, scope, card, attempt))
+												.await
 										{
 											if !outside.is_usable() {
 												return Err(error);
@@ -891,7 +893,7 @@ async fn run_turn_with_start(
 				}
 			}
 			QueueKind::Effect => {
-				let (result, attempted) = try_effect(outside, store, scope, card).await;
+				let (result, attempted) = Box::pin(try_effect(outside, store, scope, card)).await;
 				crate::database::sweep::record("settle_card_effect", card, &result);
 				match result {
 					Ok(false) => {
@@ -948,7 +950,7 @@ async fn run_turn_with_start(
 				}
 			}
 			QueueKind::Intervention if notices_due => {
-				match interventions::turn(outside, store, scope, card).await {
+				match Box::pin(interventions::turn(outside, store, scope, card)).await {
 					outcome @ (Ok(_) | Err(Error::TenantDeleted)) => {
 						outside
 							.require_disposed("Card Writer intervention notices")
@@ -1004,9 +1006,10 @@ async fn run_turn_with_start(
 							continue;
 						}
 					};
-				let routed =
-					route_paid_judge_failure_to_intervention(outside, fed, scope, card, request)
-						.await;
+				let routed = Box::pin(route_paid_judge_failure_to_intervention(
+					outside, fed, scope, card, request,
+				))
+				.await;
 				let error = match routed {
 					Ok(InterventionRoute::Unreceived) => {
 						outside
@@ -1049,8 +1052,14 @@ async fn run_turn_with_start(
 				use crate::authorization::execution::conductor::work_queues::judge::{
 					JudgeStepOutcome, apply_next_card_judge_request,
 				};
-				match apply_next_card_judge_request(outside, fed, scope, card, &awaiting_slot.ids)
-					.await
+				match Box::pin(apply_next_card_judge_request(
+					outside,
+					fed,
+					scope,
+					card,
+					&awaiting_slot.ids,
+				))
+				.await
 				{
 					Ok(JudgeStepOutcome::Idle) => {
 						outside

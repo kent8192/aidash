@@ -3,8 +3,8 @@
 //! wake obligations on `dependency_outages` transitions, and safe recovery across
 //! worker restarts, dropped publications, and representative cancellation.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::{
 	Error, Result,

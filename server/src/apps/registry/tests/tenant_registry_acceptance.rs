@@ -1,10 +1,10 @@
 #![allow(clippy::disallowed_methods)]
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
-#[path = "../../execution/tests/support/upstream.rs"]
-mod upstream;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::upstream;
 
 use aidash_application::{
 	ports::registry::{AgentPluginSource, FetchedPlugin, PluginFetch, PluginImportRequest},

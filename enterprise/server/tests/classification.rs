@@ -8,8 +8,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../../server/src/database/classification/comparison.rs"]
 mod comparison;
-#[path = "../../../server/src/apps/execution/tests/support/native_database.rs"]
-mod native_database;
+use aidash_server_test_support::native_database;
 #[path = "../../../server/src/database/policy/checks.rs"]
 mod policy_checks;
 

@@ -96,9 +96,10 @@ impl CoreTool {
 		// through the Home, not through this Node's own people and Areas (ADR 0139). Neither
 		// call holds a transaction across its Federation requests.
 		if self.name == "outbound_get" && !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return authority
-				.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key)
-				.await;
+			return Box::pin(
+				authority.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key),
+			)
+			.await;
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
@@ -106,23 +107,23 @@ impl CoreTool {
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
-			return authority
-				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
-				.await;
+			return Box::pin(
+				authority.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key),
+			)
+			.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
-		authority
-			.core_tool(
-				outside,
-				&ctx.store,
-				&ctx.run,
-				self.name,
-				input,
-				key,
-				shared_read,
-			)
-			.await
+		Box::pin(authority.core_tool(
+			outside,
+			&ctx.store,
+			&ctx.run,
+			self.name,
+			input,
+			key,
+			shared_read,
+		))
+		.await
 	}
 }
 /// The model and HTTP APIs share the exact deserialization types. Inline local

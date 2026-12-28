@@ -6,12 +6,12 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::harness::Harness;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 /// The `registry.read` decisions written so far, one count per resource.
 async fn registry_reads(f: &aidash_server::federation::Federation) -> Vec<(String, i64)> {

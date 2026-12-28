@@ -16,6 +16,10 @@ use aidash_server::{
 	harness::Harness,
 	registry::EntityRef,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::mcp;
 use common::native_application as fixture;
 use common::*;
 use http::Method;
@@ -29,10 +33,6 @@ use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicBool, Ordering::SeqCst},
 };
-#[path = "support/fixtures.rs"]
-mod common;
-#[path = "support/mcp.rs"]
-mod mcp;
 
 const PLUGIN: &str = "acme-tools";
 const SERVER: &str = "docs";
