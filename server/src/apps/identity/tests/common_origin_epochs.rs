@@ -561,8 +561,33 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	assert!(pass.has_origin(terminal) && pass.has_origin(outage));
 	assert!(!pass.has_origin(cancelled));
 	pass.require_mapping(source, mapping, 1).unwrap();
+	// The copied origins hold the issuer epoch from before its retirement, so
+	// they are current only until that epoch moves.
+	let mut retired = pool.begin(&scope).await.unwrap();
+	retired.origins = Some(pass);
+	assert!(matches!(
+		DashboardExecutionOrigin::require_current(&mut retired, terminal).await,
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged
+		))
+	));
+	retired.rollback().await.unwrap();
+	online.current.lock().unwrap().source_disable_epoch = Some(0);
+	let pass = opened(async |opening| {
+		OriginChecks::for_run(
+			opening,
+			&pool,
+			&scope,
+			"unrelated",
+			terminal,
+			Some(shared_thread),
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let mut proof = pool.begin(&scope).await.unwrap();
-	proof.origins = Some(pass);
+	proof.origins = pass;
 	DashboardExecutionOrigin::require_current(&mut proof, terminal)
 		.await
 		.unwrap();
@@ -570,6 +595,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.await
 		.unwrap();
 	proof.rollback().await.unwrap();
+	online.current.lock().unwrap().source_disable_epoch = Some(1);
 	database
 		.fixture(async |tx| {
 			DashboardIdentity::objects()
