@@ -163,12 +163,9 @@ impl World {
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
-	#[future(awt)] fixture: common::ApplicationFixture,
-) {
-	let w = world(fixture).await;
+/// Three Subnodes, each made by the member Run of the one above it. Returns the
+/// Runs from the root down, and the Subnodes.
+async fn nested_subnodes(w: &World) -> (Vec<Uuid>, Vec<Uuid>) {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let agent = crate::common::registry_entry(
 		&w.f.registry,
@@ -248,6 +245,16 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 		runs.push(member.id);
 		subnodes.push(subnode);
 	}
+	(runs, subnodes)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let (runs, subnodes) = nested_subnodes(&w).await;
 	let expect = async |runs: &[Uuid], control: &str, source: &str, revision: i64| {
 		for run in runs {
 			let facts = w.facts(*run).await;
@@ -292,6 +299,39 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 		.await
 		.unwrap();
 	assert_eq!(ended, 3);
+}
+
+/// A Tenant user's pause is weaker than a Safety Stop, so it does not keep a
+/// member Run from the cancellation (#2729).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_safety_stop_cancels_a_subnode_member_that_a_person_paused(
+	#[future(awt)] fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let (runs, _) = nested_subnodes(&w).await;
+	let (status, body) = common::request(
+		&w.app,
+		&w.subject,
+		"POST",
+		&format!("/api/executions/{}/control", runs[2]),
+		json!({"action":"pause"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let paused = w.facts(runs[2]).await;
+	assert_eq!(paused["control"], "PAUSED", "{paused}");
+	assert_eq!(paused["control_source"], "tenant", "{paused}");
+	let (status, body) = w.stop(w.run, Uuid::new_v4(), "cancel", 0).await;
+	assert_eq!(status, 200, "{body}");
+	for run in runs {
+		let facts = w.facts(run).await;
+		assert_eq!(facts["control"], "CANCELLED", "{facts}");
+		assert_eq!(
+			facts["control_source"], "deployment_administrator",
+			"{facts}"
+		);
+	}
 }
 
 #[rstest::rstest]
