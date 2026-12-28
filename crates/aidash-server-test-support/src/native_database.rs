@@ -3,6 +3,7 @@ pub use crate::postgres::{
 	self, ADMIN, OWNER, PostgresFuture, PostgresInstance, SERVER, admin_pool,
 	durable_postgres_container, owner_pool, postgres_container, wait_for_pgroonga, with_login,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
