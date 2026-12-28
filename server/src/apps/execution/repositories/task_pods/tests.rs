@@ -1313,6 +1313,12 @@ async fn stow(
 		.unwrap()
 		.unwrap()
 		.step;
+	// The outbox records what the copy was made from, or nothing can derive it.
+	let mut rows = lifecycle::load(tx, layer).await.unwrap().unwrap();
+	let capture = lifecycle::Capture::of(&rows.layer, gone.step.slot.layer.task_generation);
+	lifecycle::record_capture(&mut **tx, &mut rows, checkpoint, &capture, copy.size)
+		.await
+		.unwrap();
 	if step.slot.layer.state != LayerState::Stowed {
 		let claim_uid = step.slot.layer.claim_uid.clone();
 		let deleted = observe(

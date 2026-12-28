@@ -1104,6 +1104,7 @@ async fn ask(
 	thread: Uuid,
 	run: Uuid,
 ) {
+	use aidash_domain::run_state::{ResumeState, RunState, WaitingState};
 	let id = Uuid::new_v4();
 	native::query(
 		&Query::insert()
@@ -1134,6 +1135,16 @@ async fn ask(
 	.execute(&mut **tx)
 	.await
 	.unwrap();
+	// The database derives the Run's human request from what it waits on.
+	let pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: id,
+			answer_by: None,
+			resume: ResumeState::Ready(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		&mut **tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1142,7 +1153,8 @@ async fn ask(
 		true,
 		|update| {
 			update
-				.value(Alias::new("pending_human_request_id"), id)
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), pending)
 				.and_where(Expr::col("id").eq(Expr::value(run)));
 		},
 	)
