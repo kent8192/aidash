@@ -483,7 +483,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		run.context.events().find_map(|event| match event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.id == "read-guide" =>
-				Some(&aidash_domain::agent_result::payload(result)["text"]),
+				Some(&aidash_domain::agent_result::payload(result)["content"]),
 			_ => None,
 		}),
 		Some(&json!("Approved guide"))
@@ -3118,7 +3118,7 @@ struct ToolCallApprovals {
 	script: Arc<AtomicUsize>,
 	/// When set, the model's first call is `human_request`, a question for a person.
 	question: Arc<AtomicBool>,
-	/// When set, the model's first call is `duty_create` (#557).
+	/// When set, the model loads `duty_create` and then calls it (#557).
 	schedule: Arc<AtomicBool>,
 	/// The model's calls in order, by tool name and arguments, instead of the above.
 	calls: Arc<std::sync::Mutex<Vec<(&'static str, Value)>>>,
@@ -3252,9 +3252,11 @@ fn tool_call_router(
 									.any(|tool| tool["function"]["name"] == "plugin_1")
 							});
 						let asks = called == 0 && question.load(Ordering::SeqCst);
-						let schedules = called == 0 && schedule.load(Ordering::SeqCst);
+						let schedules = schedule.load(Ordering::SeqCst);
 						let name = if asks {
 							"human_request"
+						} else if schedules && called == 0 {
+							"capability_load"
 						} else if schedules {
 							"duty_create"
 						} else if reads_first {
@@ -3264,6 +3266,8 @@ fn tool_call_router(
 						};
 						let arguments = if asks {
 							json!({"kind":"QUESTION","prompt":"Which one?"})
+						} else if schedules && called == 0 {
+							json!({"alias":"duty_create"})
 						} else if schedules {
 							json!({"title":"Weekly digest","mission":"Summarize the week.","trigger":{"kind":"cron","expression":"0 9 * * 1","time_zone":"UTC"}})
 						} else {
@@ -5825,7 +5829,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 		json!({"id":"delegated-model","version":"1.0.0","kind":"model","name":{"en":"Delegated model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
 		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
 		json!({"id":"delegation","version":"1.0.0","kind":"tool","name":{"en":"Delegation"},"description":{"en":"fixture"},"config":{"registry_deployment":deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate_peer","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":deployment,"agent":{"id":"delegate","version":"1.0.0"}}}}),
-		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","narrow":{}}],"remove_default":["file_search","file_read"]}}),
+		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","exposure":"eager","narrow":{}}],"remove_default":["file_search","file_read"]}}),
 	];
 	for definition in definitions {
 		let (status, body) = app.post_as(&alice, "/api/registry", definition).await;
@@ -6982,7 +6986,7 @@ async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
 	let unreviewable = json!({"id":"unreviewable","version":"1.0.0","kind":"agent",
 		"name":{"en":"Unreviewable"},"description":{"en":"Invalid bindings"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[twice.clone(),twice],"remove_default":[]}});
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[twice.clone(),twice],"remove_default":[]}});
 	{
 		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
 		sqlx::query(
@@ -7062,7 +7066,7 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 	let broken = json!({"id":"broken","version":"1.0.0","kind":"agent",
 		"name":{"en":"Broken"},"description":{"en":"Missing dependency"},
 		"config":{"model":{"id":"model","version":"1.0.0"},
-			"instructions":"Wait","bindings":[{"kind":"tool","target":{
+			"instructions":"Wait","exposure":{"version":"deferred@1"},"bindings":[{"kind":"tool","target":{
 				"registry_deployment":deployment,"id":"later","version":"1.0.0"},
 				"narrow":{}}],"remove_default":[]}});
 	let metadata = serde_json::to_string(&broken).unwrap();
@@ -11208,10 +11212,10 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 async fn an_agent_registers_a_schedule_only_once_its_person_approves(
 	#[future(awt)] tool_call_approvals: ToolCallApprovals,
 ) {
-	// Arrange: the model's one call registers a Schedule.
+	// Arrange: the model loads the tool, then registers a Schedule.
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {
@@ -11302,6 +11306,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 		.await;
 	assert_eq!(status, 200, "{trigger}");
 	let calls = vec![
+		("capability_load", json!({"alias":"duty_list"})),
 		("duty_list", json!({})),
 		(
 			"deliverable_note",
@@ -11343,7 +11348,7 @@ async fn calls_that_begin_their_own_transaction_run_from_a_step_that_holds_its_l
 			.map(|(name, _)| *name)
 			.collect::<Vec<_>>()
 	);
-	assert!(made[0].1.to_string().contains("CI watcher"), "{made:?}");
+	assert!(made[1].1.to_string().contains("CI watcher"), "{made:?}");
 	let driver = f.store.pool.fixture_driver();
 	let noted: Value =
 		sqlx::query_scalar("SELECT outside_versions FROM task_executions WHERE id = $1")
@@ -11510,7 +11515,7 @@ async fn a_denied_schedule_tool_call_registers_nothing(
 	// Arrange
 	let t = tool_call_approvals;
 	t.schedule.store(true, Ordering::SeqCst);
-	t.script.store(1, Ordering::SeqCst);
+	t.script.store(2, Ordering::SeqCst);
 	let (f, url, schema) = t.application.runtime.parts();
 	let (token, run) = claimed_run(&t, &f, |_| {}).await;
 	let harness = Harness {

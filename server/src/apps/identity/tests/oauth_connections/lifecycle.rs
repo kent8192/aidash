@@ -838,7 +838,7 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 		"id":"research-mcp","version":"1.0.0","kind":"agent",
 		"name":{"en":"MCP agent"},"description":{"en":"connection fixture"},
 		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Use the MCP server",
-			"bindings":[{"kind":"tool","target":{"registry_deployment":t.f.config.deployment,"id":"personal-mcp","version":"1.0.0"},"alias":"personal_mcp","narrow":{}}],
+			"bindings":[{"kind":"tool","target":{"registry_deployment":t.f.config.deployment,"id":"personal-mcp","version":"1.0.0"},"alias":"personal_mcp","exposure":"eager","narrow":{}}],
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();

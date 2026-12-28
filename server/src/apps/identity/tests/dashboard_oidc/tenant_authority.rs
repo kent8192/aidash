@@ -2779,7 +2779,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 				update
 					.value(Alias::new("phase"), "TOOL_CALL")
 					.value(Alias::new("pending"), pending)
-					.value(
+					.value_expr(
 						Alias::new("context"),
 						Expr::cust_with_values(
 							"jsonb_set(context, '{exposure}', ?)",

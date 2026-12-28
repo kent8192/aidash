@@ -1218,13 +1218,35 @@ const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 /// Put every tool of an Agent in the Exposure set of its Runs. A model loads a
 /// deferred tool in an earlier request, and a scripted tool call has none.
 pub fn expose_every_tool(deployment: &str, config: &mut Value) {
-	use aidash_domain::registry::bindings::{Binding, DEFAULT_TOOLS, QualifiedRef};
+	expose_tools(
+		deployment,
+		config,
+		aidash_domain::registry::bindings::DEFAULT_TOOLS,
+	);
+}
+
+/// [`expose_every_tool`] without the default tools another Node never runs. An
+/// Agent that names one of those itself cannot be delegated to another Node.
+fn expose_remote_tools(deployment: &str, config: &mut Value) {
+	use aidash_domain::tool::{ToolReach, builtin_contract};
+	let remote: Vec<_> = aidash_domain::registry::bindings::DEFAULT_TOOLS
+		.iter()
+		.copied()
+		.filter(|name| {
+			builtin_contract(name).is_some_and(|contract| contract.reach != ToolReach::Never)
+		})
+		.collect();
+	expose_tools(deployment, config, &remote);
+}
+
+fn expose_tools(deployment: &str, config: &mut Value, names: &[&str]) {
+	use aidash_domain::registry::bindings::{Binding, QualifiedRef};
 	let removed = config["remove_default"].as_array().cloned();
 	let removed = removed.unwrap_or_default();
 	let bindings = config["bindings"]
 		.as_array_mut()
 		.expect("a test Agent lists its Bindings");
-	for name in DEFAULT_TOOLS {
+	for name in names {
 		let target = QualifiedRef::builtin(deployment, name);
 		if !removed.contains(&json!(name))
 			&& !bindings
@@ -1288,7 +1310,7 @@ async fn bootstrap_environment(
 		agent_bindings.push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"fixture-thread-retrieval","version":"1.0.0"},"narrow":{}}));
 	}
 	let mut agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} });
-	expose_every_tool(f.config.deployment.as_str(), &mut agent);
+	expose_remote_tools(f.config.deployment.as_str(), &mut agent);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
