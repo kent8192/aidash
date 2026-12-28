@@ -2340,7 +2340,7 @@ async fn open_reader_queue(
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
 	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
+	let mut holder = s.runtime.store.pool.begin_elsewhere(&scope).await.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::TaskExecutions,
