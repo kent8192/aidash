@@ -14,7 +14,7 @@ use std::{
 
 use aes_gcm::{
 	Aes256Gcm, KeyInit, Nonce,
-	aead::{Aead, AeadCore, OsRng, Payload},
+	aead::{AeadCore, AeadInPlace, OsRng},
 };
 use aidash_application::{
 	OutsideTx,
@@ -58,6 +58,8 @@ const MAX_PROFILE_BYTES: usize = 128 << 20;
 const MAX_SESSION_BYTES: usize = 256 << 20;
 const MAX_OUTPUT_BYTES: u64 = 1 << 30;
 const MAX_OUTPUT_CHUNK_BYTES: usize = 16 << 20;
+const BUNDLE_STREAM_CHUNK_BYTES: usize = 128 * 1024;
+const BUNDLE_MEMORY_WAIT: Duration = Duration::from_secs(5);
 /// Envelope headroom on `POST /internal/acp/v1/jobs/{id}/complete` beyond the
 /// 4 MiB history report budget for reply metadata and artifact receipts.
 const COMPLETE_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
@@ -221,6 +223,28 @@ fn bundle_aad(tenant: &str, kind: &str, owner: &str, generation: u64) -> Vec<u8>
 	aad
 }
 
+/// Encrypt `buffer` in place with AES-256-GCM bound to `(tenant, kind, owner,
+/// generation)`, avoiding a full second allocation for large profile/session
+/// archives (only the 16-byte authentication tag is appended).
+pub(crate) fn seal_bundle_in_place(
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	generation: u64,
+	buffer: &mut Vec<u8>,
+) -> Result<String> {
+	let key = bundle_aead_key(seed_key);
+	let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit key");
+	let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+	let aad = bundle_aad(tenant, kind, owner, generation);
+	buffer.reserve(16);
+	cipher
+		.encrypt_in_place(&nonce, &aad, buffer)
+		.map_err(|_| Error::Invalid("ACP bundle encryption failed".into()))?;
+	Ok(URL_SAFE_NO_PAD.encode(nonce.as_slice()))
+}
+
 /// Encrypt a `/profile` bundle, `/session` archive, or job manifest with
 /// AES-256-GCM bound to `(tenant, kind, owner, generation)`.
 pub(crate) fn seal_bundle(
@@ -231,31 +255,23 @@ pub(crate) fn seal_bundle(
 	generation: u64,
 	plaintext: &[u8],
 ) -> Result<(String, Vec<u8>)> {
-	let key = bundle_aead_key(seed_key);
-	let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit key");
-	let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-	let aad = bundle_aad(tenant, kind, owner, generation);
-	let ciphertext = cipher
-		.encrypt(
-			&nonce,
-			Payload {
-				msg: plaintext,
-				aad: &aad,
-			},
-		)
-		.map_err(|_| Error::Invalid("ACP bundle encryption failed".into()))?;
-	Ok((URL_SAFE_NO_PAD.encode(nonce.as_slice()), ciphertext))
+	let mut buffer = Vec::with_capacity(plaintext.len().saturating_add(16));
+	buffer.extend_from_slice(plaintext);
+	let nonce_b64 = seal_bundle_in_place(seed_key, tenant, kind, owner, generation, &mut buffer)?;
+	Ok((nonce_b64, buffer))
 }
 
-/// Decrypt an AES-256-GCM bundle after verifying its AAD.
-pub(crate) fn open_bundle(
+/// Decrypt an AES-256-GCM bundle in place after verifying its AAD. Wrapping
+/// `ciphertext` in `Zeroizing` guarantees plaintext secrets are wiped on error
+/// or drop without allocating a second full buffer.
+pub(crate) fn open_bundle_in_place(
 	seed_key: &[u8; 32],
 	tenant: &str,
 	kind: &str,
 	owner: &str,
 	generation: u64,
 	nonce_b64: &str,
-	ciphertext: &[u8],
+	ciphertext: Vec<u8>,
 ) -> Result<Zeroizing<Vec<u8>>> {
 	let nonce = URL_SAFE_NO_PAD
 		.decode(nonce_b64)
@@ -266,16 +282,65 @@ pub(crate) fn open_bundle(
 	let key = bundle_aead_key(seed_key);
 	let cipher = Aes256Gcm::new_from_slice(key.as_ref()).expect("256-bit key");
 	let aad = bundle_aad(tenant, kind, owner, generation);
+	let mut buffer = Zeroizing::new(ciphertext);
 	cipher
-		.decrypt(
-			Nonce::from_slice(&nonce),
-			Payload {
-				msg: ciphertext,
-				aad: &aad,
-			},
-		)
-		.map(Zeroizing::new)
-		.map_err(|_| Error::Invalid("ACP bundle decryption failed".into()))
+		.decrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut *buffer)
+		.map_err(|_| Error::Invalid("ACP bundle decryption failed".into()))?;
+	Ok(buffer)
+}
+
+/// Decrypt an AES-256-GCM bundle after verifying its AAD.
+#[cfg(test)]
+pub(crate) fn open_bundle(
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	generation: u64,
+	nonce_b64: &str,
+	ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+	open_bundle_in_place(
+		seed_key,
+		tenant,
+		kind,
+		owner,
+		generation,
+		nonce_b64,
+		ciphertext.to_vec(),
+	)
+}
+
+/// Streams decrypted bundle bytes in bounded 128 KiB chunks.
+///
+/// Rust drops struct fields in declaration order: `data` is declared before
+/// `_permit` so plaintext secrets are zeroized and freed before the memory
+/// permit returns its bytes to `WorkingMemoryBudget`.
+pub(crate) struct ZeroizingBodyStream {
+	data: Zeroizing<Vec<u8>>,
+	offset: usize,
+	_permit: aidash_application::worker_budget::MemoryPermit,
+}
+
+impl futures_util::Stream for ZeroizingBodyStream {
+	type Item = std::result::Result<bytes::Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+	fn poll_next(
+		mut self: std::pin::Pin<&mut Self>,
+		_cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Option<Self::Item>> {
+		if self.offset >= self.data.len() {
+			return std::task::Poll::Ready(None);
+		}
+		let start = self.offset;
+		let end = start
+			.saturating_add(BUNDLE_STREAM_CHUNK_BYTES)
+			.min(self.data.len());
+		let chunk = bytes::Bytes::copy_from_slice(&self.data[start..end]);
+		zeroize::Zeroize::zeroize(&mut self.data[start..end]);
+		self.offset = end;
+		std::task::Poll::Ready(Some(Ok(chunk)))
+	}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,7 +378,7 @@ async fn get_encrypted_blob(
 	kind: &str,
 	owner: &str,
 	reference: &EncryptedBundleRef,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
 	let entry = StoredBlobEntry {
 		digest: reference.digest.clone(),
 		size: reference.bytes,
@@ -322,16 +387,64 @@ async fn get_encrypted_blob(
 	let Some(ciphertext) = read_blob_optional(outside, store, tenant, &entry).await? else {
 		return Ok(None);
 	};
-	let plaintext = open_bundle(
+	let plaintext = open_bundle_in_place(
 		seed_key,
 		tenant,
 		kind,
 		owner,
 		reference.generation,
 		&reference.nonce_b64,
-		&ciphertext,
+		ciphertext,
 	)?;
-	Ok(Some(plaintext.to_vec()))
+	Ok(Some(plaintext))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_encrypted_blob_stream(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	tenant: &str,
+	kind: &str,
+	owner: &str,
+	reference: &EncryptedBundleRef,
+	wait: Duration,
+) -> Result<Option<(u64, ZeroizingBodyStream)>> {
+	// Peak memory is 1x the ciphertext decrypted in place into `Zeroizing<Vec<u8>>`
+	// plus the 128 KiB streaming chunk. Acquire before reading the blob and hold
+	// the permit inside the returned stream until sent or dropped.
+	let permit = match tokio::time::timeout(
+		wait,
+		store
+			.step_admission
+			.memory()
+			.acquire(tenant, reference.bytes, "acp_bundle_get"),
+	)
+	.await
+	{
+		Ok(Ok(permit)) => permit,
+		Ok(Err(refusal)) => return Err(Error::from(aidash_application::Error::from(refusal))),
+		Err(_) => {
+			return Err(Error::Unavailable(format!(
+				"ACP {kind} download busy: memory budget exhausted for {} bytes",
+				reference.bytes
+			)));
+		}
+	};
+	let Some(plaintext) =
+		get_encrypted_blob(outside, store, seed_key, tenant, kind, owner, reference).await?
+	else {
+		return Ok(None);
+	};
+	let len = plaintext.len() as u64;
+	Ok(Some((
+		len,
+		ZeroizingBodyStream {
+			data: plaintext,
+			offset: 0,
+			_permit: permit,
+		},
+	)))
 }
 
 async fn put_raw_blob(
@@ -1392,26 +1505,57 @@ pub(crate) async fn manifest(
 	}))
 }
 
-pub(crate) async fn get_profile(
+pub(crate) async fn get_profile_stream(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
-) -> Result<Option<Vec<u8>>> {
-	get_profile_for_store(
+) -> Result<Option<(u64, ZeroizingBodyStream)>> {
+	let profile = claims.profile_key()?;
+	let stored = load_manifest(
 		outside,
 		&runtime.store,
 		&runtime.config.transaction_seed_key,
-		claims,
+		&profile,
+		claims.operation_id,
+	)
+	.await?;
+	if !stored.job["gateway"].is_null() {
+		// Subscription OAuth bundles must never be handed to API-key Gateway jobs.
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let loaded = runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
+		})
+		.await?;
+	let Some((_, bundle_ref)) = loaded else {
+		return Ok(None);
+	};
+	open_encrypted_blob_stream(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		&claims.tenant,
+		"profile",
+		&profile.scope_key(),
+		&bundle_ref,
+		BUNDLE_MEMORY_WAIT,
 	)
 	.await
 }
 
+#[cfg(test)]
 async fn get_profile_for_store(
 	outside: &mut OutsideTx,
 	store: &Store,
 	seed_key: &[u8; 32],
 	claims: &AcpOperationClaims,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
 	let profile = claims.profile_key()?;
 	let stored = load_manifest(outside, store, seed_key, &profile, claims.operation_id).await?;
 	if !stored.job["gateway"].is_null() {
@@ -1446,7 +1590,7 @@ pub(crate) async fn put_profile(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
-	plaintext: Vec<u8>,
+	plaintext: Zeroizing<Vec<u8>>,
 ) -> Result<Value> {
 	if !claims.allow_profile_write {
 		return Err(Error::ForbiddenBecause(
@@ -1473,7 +1617,7 @@ pub(crate) async fn put_profile(
 		claims.credential_generation
 	};
 	let bundle_owner = profile.scope_key();
-	let generation = save_profile_bundle_atomically(
+	let generation = save_profile_bundle_in_place_atomically(
 		outside,
 		&runtime.store,
 		&runtime.config.transaction_seed_key,
@@ -1483,7 +1627,7 @@ pub(crate) async fn put_profile(
 		claims.credential_generation,
 		target_generation,
 		is_sign_in,
-		&plaintext,
+		plaintext,
 		now,
 	)
 	.await?;
@@ -1495,6 +1639,7 @@ pub(crate) async fn put_profile(
 /// `core_quotas`), converting unreferenced superseded bundle bytes before
 /// checking the net quota delta while preserving checkout-lease and
 /// `credential_generation` checks (ADR 0279).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn save_profile_bundle_atomically(
 	outside: &mut OutsideTx,
@@ -1509,15 +1654,50 @@ async fn save_profile_bundle_atomically(
 	plaintext: &[u8],
 	now: DateTime<Utc>,
 ) -> Result<u64> {
+	let mut buffer = Zeroizing::new(Vec::with_capacity(plaintext.len().saturating_add(16)));
+	buffer.extend_from_slice(plaintext);
+	save_profile_bundle_in_place_atomically(
+		outside,
+		store,
+		seed_key,
+		profile,
+		owner,
+		operation_id,
+		expected_generation,
+		seal_generation,
+		is_sign_in,
+		buffer,
+		now,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_profile_bundle_in_place_atomically(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	profile: &AcpProfileKey,
+	owner: &str,
+	operation_id: Uuid,
+	expected_generation: u64,
+	seal_generation: u64,
+	is_sign_in: bool,
+	mut plaintext: Zeroizing<Vec<u8>>,
+	now: DateTime<Utc>,
+) -> Result<u64> {
 	let tenant = profile.tenant.as_str();
-	let (nonce_b64, ciphertext) = seal_bundle(
+	let nonce_b64 = seal_bundle_in_place(
 		seed_key,
 		tenant,
 		"profile",
 		owner,
 		seal_generation,
-		plaintext,
+		&mut plaintext,
 	)?;
+	// Every byte in `plaintext` was overwritten with ciphertext in place; move
+	// it out without copying. On any error before this line, `Zeroizing` wipes it.
+	let ciphertext = std::mem::take(&mut *plaintext);
 	let digest = Digest::from_bytes(Sha256::digest(&ciphertext).into());
 	let digest_str = digest.to_string();
 	let size = ciphertext.len() as u64;
@@ -1612,11 +1792,11 @@ async fn save_profile_bundle_atomically(
 	Ok(generation)
 }
 
-pub(crate) async fn get_session(
+pub(crate) async fn get_session_stream(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<(u64, ZeroizingBodyStream)>> {
 	let profile = claims.profile_key()?;
 	let stored = load_manifest(
 		outside,
@@ -1629,7 +1809,7 @@ pub(crate) async fn get_session(
 	let Some(prior) = stored.prior_session else {
 		return Ok(None);
 	};
-	get_encrypted_blob(
+	open_encrypted_blob_stream(
 		outside,
 		&runtime.store,
 		&runtime.config.transaction_seed_key,
@@ -1637,6 +1817,7 @@ pub(crate) async fn get_session(
 		"session",
 		&prior.owner,
 		&prior.bundle,
+		BUNDLE_MEMORY_WAIT,
 	)
 	.await
 }
@@ -1645,7 +1826,7 @@ pub(crate) async fn put_session(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
-	plaintext: Vec<u8>,
+	mut plaintext: Vec<u8>,
 ) -> Result<Value> {
 	if !claims.allow_session_write {
 		return Err(Error::ForbiddenBecause(
@@ -1658,14 +1839,15 @@ pub(crate) async fn put_session(
 	let profile = claims.profile_key()?;
 	let owner = format!("{}:{}", claims.run_id, claims.operation_id);
 	let now = Utc::now();
-	let (nonce_b64, ciphertext) = seal_bundle(
+	let nonce_b64 = seal_bundle_in_place(
 		&runtime.config.transaction_seed_key,
 		&claims.tenant,
 		"session",
 		&owner,
 		1,
-		&plaintext,
+		&mut plaintext,
 	)?;
+	let ciphertext = plaintext;
 	let digest = Digest::from_bytes(Sha256::digest(&ciphertext).into());
 	let saved_digest = digest.to_string();
 	let saved_bytes = ciphertext.len() as u64;
@@ -3776,7 +3958,130 @@ mod tests {
 		.await
 		.unwrap()
 		.unwrap();
-		assert_eq!(decrypted, b"login-v2");
+		assert_eq!(decrypted.as_slice(), b"login-v2");
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn get_encrypted_blob_stream_holds_memory_permit_until_consumed_or_dropped(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use futures_util::StreamExt as _;
+
+		let db = database.await;
+		let _scope = db.tenant("acme").await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-stream-permit").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut cfg = (*store.capabilities.0).clone();
+		cfg.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(cfg).unwrap().with_blob_store(blobs);
+		let budget = aidash_application::worker_budget::WorkingMemoryBudget::new(200_000);
+		store.step_admission = Arc::new(crate::database::admission::StepAdmission::with_budgets(
+			8,
+			1,
+			budget.clone(),
+			aidash_application::worker_budget::WorkerSpool::disabled(),
+		));
+		let seed = [3u8; 32];
+		let payload = vec![0x42u8; 150_000];
+		let bundle_ref = crate::database::test_root(async |outside| {
+			put_encrypted_blob(
+				outside,
+				&store,
+				&seed,
+				"acme",
+				"session",
+				"owner-1",
+				1,
+				&payload,
+				Utc::now(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+
+		// Stream holds the permit across partial reads until EOF.
+		let (len, mut stream) = crate::database::test_root(async |outside| {
+			open_encrypted_blob_stream(
+				outside,
+				&store,
+				&seed,
+				"acme",
+				"session",
+				"owner-1",
+				&bundle_ref,
+				Duration::from_millis(50),
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(len, payload.len() as u64);
+		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+
+		let mut collected = Vec::new();
+		let first = stream.next().await.unwrap().unwrap();
+		collected.extend_from_slice(&first);
+		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+		while let Some(chunk) = stream.next().await {
+			collected.extend_from_slice(&chunk.unwrap());
+		}
+		assert_eq!(collected, payload);
+		drop(stream);
+		assert_eq!(budget.snapshot().used_bytes, 0);
+
+		// Permit also returns when dropped mid-stream (client disconnect).
+		let (_, mut stream2) = crate::database::test_root(async |outside| {
+			open_encrypted_blob_stream(
+				outside,
+				&store,
+				&seed,
+				"acme",
+				"session",
+				"owner-1",
+				&bundle_ref,
+				Duration::from_millis(50),
+			)
+			.await
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		let _ = stream2.next().await.unwrap().unwrap();
+		assert_eq!(budget.snapshot().used_bytes, bundle_ref.bytes);
+		drop(stream2);
+		assert_eq!(budget.snapshot().used_bytes, 0);
+
+		// Missing blob returns Ok(None) and immediately releases the permit.
+		let missing = EncryptedBundleRef {
+			digest: "0".repeat(64),
+			..bundle_ref
+		};
+		let result = crate::database::test_root(async |outside| {
+			open_encrypted_blob_stream(
+				outside,
+				&store,
+				&seed,
+				"acme",
+				"session",
+				"owner-1",
+				&missing,
+				Duration::from_millis(50),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert!(result.is_none());
+		assert_eq!(budget.snapshot().used_bytes, 0);
 	}
 
 	#[rstest::rstest]

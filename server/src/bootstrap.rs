@@ -330,7 +330,10 @@ async fn initialize_as(
 	context.set_singleton(reinhardt::di::KeyedFactoryOutput::<
 		reinhardt::di::SelfKey<crate::http::Protection>,
 		crate::http::Protection,
-	>::new(crate::http::Protection::new(http_settings)));
+	>::new(crate::http::Protection::with_memory_budget(
+		http_settings,
+		federation.store.step_admission.memory().clone(),
+	)));
 	Ok(federation)
 }
 

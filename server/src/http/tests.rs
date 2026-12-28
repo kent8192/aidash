@@ -378,3 +378,67 @@ fn only_peers_inside_a_trusted_network_supply_the_client_address(
 fn malformed_trusted_proxy_entries_are_rejected(#[case] raw: &str) {
 	assert!(raw.parse::<ProxyNetwork>().is_err());
 }
+
+#[tokio::test]
+async fn large_acp_put_admits_by_memory_budget_before_body_and_releases_on_drop() {
+	use aidash_application::worker_budget::WorkingMemoryBudget;
+	use http::{Method, StatusCode, Uri};
+
+	let budget = WorkingMemoryBudget::new(40 * 1024 * 1024);
+	let protection = Protection::with_memory_budget(Settings::default(), budget.clone())
+		.with_memory_wait(Duration::from_millis(30));
+	let uri: Uri = "/internal/acp/v1/jobs/00000000-0000-0000-0000-000000000001/session"
+		.parse()
+		.unwrap();
+	let mut headers = http::HeaderMap::new();
+	headers.insert(
+		header::CONTENT_LENGTH,
+		HeaderValue::from_static("31457280"), // 30 MiB
+	);
+	let head = RequestHead {
+		method: &Method::PUT,
+		uri: &uri,
+		headers: &headers,
+		remote_addr: None,
+	};
+
+	let first = protection.admit(head).await.expect("first 30 MiB PUT fits");
+	assert_eq!(budget.snapshot().used_bytes, 30 * 1024 * 1024 + 16);
+
+	let head2 = RequestHead {
+		method: &Method::PUT,
+		uri: &uri,
+		headers: &headers,
+		remote_addr: None,
+	};
+	let refused = protection
+		.admit(head2)
+		.await
+		.err()
+		.expect("second 30 MiB PUT must be refused before body collection");
+	assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(
+		refused
+			.headers
+			.get("retry-after")
+			.and_then(|v| v.to_str().ok()),
+		Some("1")
+	);
+
+	// Dropping the first guard (completed, errored, or disconnected) frees budget.
+	drop(first);
+	assert_eq!(budget.snapshot().used_bytes, 0);
+
+	let head3 = RequestHead {
+		method: &Method::PUT,
+		uri: &uri,
+		headers: &headers,
+		remote_addr: None,
+	};
+	let third = protection
+		.admit(head3)
+		.await
+		.expect("third 30 MiB PUT fits after first drops");
+	drop(third);
+	assert_eq!(budget.snapshot().used_bytes, 0);
+}

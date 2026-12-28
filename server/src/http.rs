@@ -282,6 +282,10 @@ use tokio::sync::Semaphore;
 
 // Protect API memory: 128 concurrent requests × 16 MiB largest override = the 2 GiB API memory limit.
 pub const BODY_LIMIT: usize = 1024 * 1024;
+const LARGE_BODY_BASIS: usize = 16 * 1024 * 1024;
+/// AES-256-GCM tag overhead added by in-place encryption on large ACP PUT bodies.
+const LARGE_BODY_AEAD_OVERHEAD: u64 = 16;
+const LARGE_BODY_WAIT: Duration = Duration::from_secs(5);
 
 fn request_body_limit(method: &http::Method, path: &str) -> usize {
 	let draft = path
@@ -369,6 +373,8 @@ pub struct Protection {
 	waiting: waiting::Places,
 	sse: SseSlots,
 	buckets: Arc<Mutex<RateBuckets>>,
+	memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	memory_wait: Duration,
 }
 struct RateBucket {
 	tokens: f64,
@@ -383,13 +389,29 @@ struct RateBuckets {
 }
 impl Protection {
 	pub fn new(settings: Settings) -> Self {
+		let memory = aidash_application::worker_budget::WorkingMemoryBudget::new(
+			aidash_application::worker_budget::DEFAULT_WORKING_MEMORY_BYTES,
+		);
+		Self::with_memory_budget(settings, memory)
+	}
+	pub fn with_memory_budget(
+		settings: Settings,
+		memory: Arc<aidash_application::worker_budget::WorkingMemoryBudget>,
+	) -> Self {
 		Self {
 			permits: Arc::new(Semaphore::new(settings.concurrency)),
 			waiting: waiting::Places::new(settings.concurrency),
 			sse: SseSlots(Arc::new(Semaphore::new(settings.sse_connections))),
 			settings,
 			buckets: Arc::new(Mutex::new(RateBuckets::default())),
+			memory,
+			memory_wait: LARGE_BODY_WAIT,
 		}
+	}
+	#[cfg(test)]
+	pub(crate) fn with_memory_wait(mut self, wait: Duration) -> Self {
+		self.memory_wait = wait;
+		self
 	}
 	fn admit(&self, key: String, burst: u32, period: Duration) -> bool {
 		let now = Instant::now();
@@ -490,18 +512,65 @@ impl RequestAdmission for Protection {
 				&id,
 			));
 		};
+		// Reserve from the process-wide `WorkingMemoryBudget` before buffering
+		// any route whose limit exceeds the 16 MiB basis. After dropping
+		// `to_vec()` and encrypting in place with `AeadInPlace`, peak RAM is
+		// 1x the body plus the 16-byte GCM tag.
+		let memory_permit = if limit > LARGE_BODY_BASIS {
+			let content_length = head
+				.headers
+				.get(header::CONTENT_LENGTH)
+				.and_then(|v| v.to_str().ok())
+				.and_then(|v| v.trim().parse::<u64>().ok());
+			if content_length.is_some_and(|len| len > limit as u64) {
+				// Let the server return 413 without consuming memory budget.
+				None
+			} else {
+				let expected = content_length.unwrap_or(limit as u64);
+				let cost = expected.saturating_add(LARGE_BODY_AEAD_OVERHEAD);
+				match tokio::time::timeout(
+					self.memory_wait,
+					self.memory
+						.acquire("http_large_body", cost, "acp_large_body"),
+				)
+				.await
+				{
+					Ok(Ok(mem)) => Some(mem),
+					Ok(Err(_)) | Err(_) => {
+						drop(permit);
+						let id = request_id(head.headers);
+						let observation = observability::Observation::start(head.method, head.uri);
+						return Err(observation.finish(
+							private_response(
+								rejection(
+									StatusCode::SERVICE_UNAVAILABLE,
+									"server memory budget busy",
+								),
+								&id,
+								private_route(path),
+							),
+							&id,
+						));
+					}
+				}
+			}
+		} else {
+			None
+		};
 		Ok(AdmittedRequest::new(
 			limit as u64,
 			self.settings.timeout,
-			permit,
+			(permit, memory_permit),
 		))
 	}
 }
 #[injectable(scope = "singleton")]
 pub async fn provide_protection() -> DiResult<Protection> {
-	Settings::from_env()
-		.map(Protection::new)
-		.map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))
+	let settings =
+		Settings::from_env().map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))?;
+	let memory = aidash_application::worker_budget::WorkingMemoryBudget::from_env()
+		.map_err(|e| reinhardt::di::DiError::ProviderError(e.to_string()))?;
+	Ok(Protection::with_memory_budget(settings, memory))
 }
 fn rejection(status: StatusCode, text: &str) -> Response {
 	Response::new(status)

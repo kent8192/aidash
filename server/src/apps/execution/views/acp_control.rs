@@ -60,14 +60,15 @@ pub async fn profile_get(
 ) -> ViewResult<Response> {
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::get_profile(outside, &runtime, &claims).await
+		acp_control::get_profile_stream(outside, &runtime, &claims).await
 	})
 	.await;
 	match result {
-		Ok(Some(bytes)) => Ok(Response::new(StatusCode::OK)
+		Ok(Some((size, stream))) => Ok(Response::new(StatusCode::OK)
+			.with_stream(stream)
 			.with_header("Content-Type", "application/gzip")
-			.with_header("Cache-Control", "no-store")
-			.with_body(bytes)),
+			.with_header("Content-Length", &size.to_string())
+			.with_header("Cache-Control", "no-store")),
 		Ok(None) => {
 			Ok(Response::new(StatusCode::NO_CONTENT).with_header("Cache-Control", "no-store"))
 		}
@@ -87,7 +88,11 @@ pub async fn profile_put(
 ) -> ViewResult<Response> {
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		let bytes = request.body().to_vec();
+		// Drop `request` before converting `Bytes` -> `Vec<u8>` so a uniquely
+		// owned body buffer is reused without copying.
+		let body = request.body().clone();
+		drop(request);
+		let bytes = zeroize::Zeroizing::new(Vec::from(body));
 		acp_control::put_profile(outside, &runtime, &claims, bytes).await
 	})
 	.await;
@@ -106,14 +111,15 @@ pub async fn session_get(
 ) -> ViewResult<Response> {
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::get_session(outside, &runtime, &claims).await
+		acp_control::get_session_stream(outside, &runtime, &claims).await
 	})
 	.await;
 	match result {
-		Ok(Some(bytes)) => Ok(Response::new(StatusCode::OK)
+		Ok(Some((size, stream))) => Ok(Response::new(StatusCode::OK)
+			.with_stream(stream)
 			.with_header("Content-Type", "application/gzip")
-			.with_header("Cache-Control", "no-store")
-			.with_body(bytes)),
+			.with_header("Content-Length", &size.to_string())
+			.with_header("Cache-Control", "no-store")),
 		Ok(None) => {
 			Ok(Response::new(StatusCode::NO_CONTENT).with_header("Cache-Control", "no-store"))
 		}
@@ -133,8 +139,9 @@ pub async fn session_put(
 ) -> ViewResult<Response> {
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		let bytes = request.body().to_vec();
-		acp_control::put_session(outside, &runtime, &claims, bytes).await
+		let body = request.body().clone();
+		drop(request);
+		acp_control::put_session(outside, &runtime, &claims, Vec::from(body)).await
 	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
@@ -231,8 +238,9 @@ pub async fn output_put(
 ) -> ViewResult<Response> {
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		let bytes = request.body().to_vec();
-		acp_control::put_output(outside, &runtime, &claims, file_id, bytes).await
+		let body = request.body().clone();
+		drop(request);
+		acp_control::put_output(outside, &runtime, &claims, file_id, Vec::from(body)).await
 	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
@@ -276,8 +284,10 @@ pub async fn output_chunk_put(
 		})?;
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		let bytes = request.body().to_vec();
-		acp_control::put_output_chunk(outside, &runtime, &claims, file_id, offset, bytes).await
+		let body = request.body().clone();
+		drop(request);
+		acp_control::put_output_chunk(outside, &runtime, &claims, file_id, offset, Vec::from(body))
+			.await
 	})
 	.await;
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))

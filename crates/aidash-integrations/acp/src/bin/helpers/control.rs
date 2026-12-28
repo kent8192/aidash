@@ -101,6 +101,32 @@ struct CompletePayload<'a> {
 	exit_code: i64,
 }
 
+/// Compute retry delay for 503/429 responses within `deadline`, honoring a
+/// numeric `Retry-After` header when present.
+fn retry_delay(
+	retry_after: Option<&reqwest::header::HeaderValue>,
+	attempt: u32,
+	deadline: Instant,
+) -> Option<Duration> {
+	let remaining = deadline.checked_duration_since(Instant::now())?;
+	if remaining.is_zero() {
+		return None;
+	}
+	let header_delay = retry_after
+		.and_then(|v| v.to_str().ok())
+		.and_then(|s| s.trim().parse::<u64>().ok())
+		.map(Duration::from_secs);
+	let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt.min(5)).min(5_000);
+	let delay = header_delay
+		.unwrap_or_else(|| Duration::from_millis(backoff_ms))
+		.min(Duration::from_secs(10));
+	Some(delay.min(remaining))
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+	status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::TOO_MANY_REQUESTS
+}
+
 struct ControlClient {
 	client: Client,
 	base_url: String,
@@ -173,14 +199,28 @@ impl ControlClient {
 		&self,
 		suffix: &str,
 		max_bytes: u64,
+		deadline: Instant,
 	) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-		let mut response = self
-			.client
-			.get(self.url(suffix))
-			.bearer_auth(&self.token)
-			.timeout(Duration::from_secs(120))
-			.send()
-			.await?;
+		let mut attempt: u32 = 0;
+		let mut response = loop {
+			let resp = self
+				.client
+				.get(self.url(suffix))
+				.bearer_auth(&self.token)
+				.timeout(Duration::from_secs(120))
+				.send()
+				.await?;
+			let status = resp.status();
+			if is_retryable_status(status)
+				&& let Some(delay) =
+					retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+			{
+				attempt = attempt.saturating_add(1);
+				tokio::time::sleep(delay).await;
+				continue;
+			}
+			break resp;
+		};
 		if response.status() == StatusCode::NO_CONTENT || response.status() == StatusCode::NOT_FOUND
 		{
 			return Ok(None);
@@ -237,37 +277,73 @@ impl ControlClient {
 		suffix: &str,
 		bytes: Vec<u8>,
 		content_type: &str,
+		deadline: Instant,
 	) -> Result<(), Box<dyn Error>> {
-		let response = self
-			.client
-			.put(self.url(suffix))
-			.bearer_auth(&self.token)
-			.header("content-type", content_type)
-			.body(bytes)
-			.timeout(Duration::from_secs(180))
-			.send()
-			.await?;
-		let status = response.status();
-		if !status.is_success() {
-			return Err(format!("upload {suffix} failed with {status}").into());
+		// Wrap once in `reqwest::Body` (backed by refcounted `Bytes`) so 503
+		// retries never duplicate large session/output buffers in memory.
+		let body = reqwest::Body::from(bytes);
+		let mut attempt: u32 = 0;
+		loop {
+			let payload = body
+				.try_clone()
+				.ok_or("in-memory upload body is not cloneable")?;
+			let response = self
+				.client
+				.put(self.url(suffix))
+				.bearer_auth(&self.token)
+				.header("content-type", content_type)
+				.body(payload)
+				.timeout(Duration::from_secs(180))
+				.send()
+				.await?;
+			let status = response.status();
+			if is_retryable_status(status)
+				&& let Some(delay) =
+					retry_delay(response.headers().get("retry-after"), attempt, deadline)
+			{
+				attempt = attempt.saturating_add(1);
+				tokio::time::sleep(delay).await;
+				continue;
+			}
+			if !status.is_success() {
+				return Err(format!("upload {suffix} failed with {status}").into());
+			}
+			return Ok(());
 		}
-		Ok(())
 	}
 
 	async fn upload_profile_bytes(
 		&self,
 		bytes: Vec<u8>,
 		read_conflict_body: bool,
+		deadline: Instant,
 	) -> Result<(StatusCode, Option<Vec<u8>>), Box<dyn Error>> {
-		let response = self
-			.client
-			.put(self.url("/profile"))
-			.bearer_auth(&self.token)
-			.header("content-type", "application/gzip")
-			.body(bytes)
-			.timeout(Duration::from_secs(180))
-			.send()
-			.await?;
+		let body = reqwest::Body::from(bytes);
+		let mut attempt: u32 = 0;
+		let response = loop {
+			let payload = body
+				.try_clone()
+				.ok_or("in-memory profile body is not cloneable")?;
+			let resp = self
+				.client
+				.put(self.url("/profile"))
+				.bearer_auth(&self.token)
+				.header("content-type", "application/gzip")
+				.body(payload)
+				.timeout(Duration::from_secs(180))
+				.send()
+				.await?;
+			let status = resp.status();
+			if is_retryable_status(status)
+				&& let Some(delay) =
+					retry_delay(resp.headers().get("retry-after"), attempt, deadline)
+			{
+				attempt = attempt.saturating_add(1);
+				tokio::time::sleep(delay).await;
+				continue;
+			}
+			break resp;
+		};
 		let status = response.status();
 		let body = if read_conflict_body && status == StatusCode::CONFLICT {
 			read_bounded_body(response, MAX_ERROR_BODY_BYTES).await
@@ -528,16 +604,17 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	}
 
 	let manifest = control.fetch_manifest().await?;
+	let deadline = Instant::now() + Duration::from_secs(manifest.job.timeout_seconds);
 	if manifest.has_profile
 		&& let Some(bytes) = control
-			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES)
+			.download_optional("/profile", PROFILE_ARCHIVE_MAX_BYTES, deadline)
 			.await?
 	{
 		archive::unpack_directory(&profile, &bytes, PROFILE_ARCHIVE_MAX_BYTES)?;
 	}
 	if manifest.has_session
 		&& let Some(bytes) = control
-			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES)
+			.download_optional("/session", SESSION_ARCHIVE_MAX_BYTES, deadline)
 			.await?
 	{
 		archive::unpack_directory(&session, &bytes, SESSION_ARCHIVE_MAX_BYTES)?;
@@ -551,7 +628,6 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 
 	let is_auth = matches!(manifest.job.request, JobRequest::Authenticate);
 	let is_prompt = matches!(manifest.job.request, JobRequest::Prompt { .. });
-	let deadline = Instant::now() + Duration::from_secs(manifest.job.timeout_seconds);
 	let permission_wait = manifest.job.permission_wait();
 	let cancel = CancellationToken::new();
 
@@ -743,7 +819,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	}
 
 	let (artifacts, artifacts_state) = if is_prompt {
-		upload_changed_outputs(&control, &work, &manifest.files, &reply).await
+		upload_changed_outputs(&control, &work, &manifest.files, &reply, deadline).await
 	} else {
 		(Vec::new(), "absent")
 	};
@@ -752,7 +828,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		stage_home_sessions(harness, &profile, &session)?;
 		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
 		control
-			.upload_bytes("/session", packed, "application/gzip")
+			.upload_bytes("/session", packed, "application/gzip", deadline)
 			.await?;
 	}
 	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
@@ -761,7 +837,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	{
 		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
-		let (status, conflict_body) = control.upload_profile_bytes(packed, !is_auth).await?;
+		let (status, conflict_body) = control
+			.upload_profile_bytes(packed, !is_auth, deadline)
+			.await?;
 		if !is_auth
 			&& status == StatusCode::CONFLICT
 			&& let Some(code) = conflict_body
@@ -795,6 +873,7 @@ async fn upload_changed_outputs(
 	work: &Path,
 	inputs: &[Material],
 	reply: &Reply,
+	deadline: Instant,
 ) -> (Vec<Material>, &'static str) {
 	let answered = matches!(
 		reply.outcome,
@@ -834,6 +913,7 @@ async fn upload_changed_outputs(
 					&format!("/outputs/{}", entry.id),
 					bytes,
 					"application/octet-stream",
+					deadline,
 				)
 				.await
 				.is_err()
@@ -878,6 +958,7 @@ async fn upload_changed_outputs(
 						&format!("/outputs/{}/chunks/{offset}", entry.id),
 						buf[..n].to_vec(),
 						"application/octet-stream",
+						deadline,
 					)
 					.await
 					.is_err()
@@ -984,7 +1065,11 @@ mod tests {
 			token: "test-token".into(),
 		};
 		let (status, body) = client
-			.upload_profile_bytes(b"gz".to_vec(), true)
+			.upload_profile_bytes(
+				b"gz".to_vec(),
+				true,
+				Instant::now() + Duration::from_secs(5),
+			)
 			.await
 			.unwrap();
 		assert_eq!(status, StatusCode::CONFLICT);
@@ -1004,7 +1089,11 @@ mod tests {
 			token: "test-token".into(),
 		};
 		let (status, body) = mismatch_client
-			.upload_profile_bytes(b"gz".to_vec(), true)
+			.upload_profile_bytes(
+				b"gz".to_vec(),
+				true,
+				Instant::now() + Duration::from_secs(5),
+			)
 			.await
 			.unwrap();
 		assert_eq!(status, StatusCode::CONFLICT);
@@ -1020,10 +1109,90 @@ mod tests {
 			token: "test-token".into(),
 		};
 		let (status, body) = oversized_client
-			.upload_profile_bytes(b"gz".to_vec(), true)
+			.upload_profile_bytes(
+				b"gz".to_vec(),
+				true,
+				Instant::now() + Duration::from_secs(5),
+			)
 			.await
 			.unwrap();
 		assert_eq!(status, StatusCode::CONFLICT);
 		assert!(body.is_none());
+	}
+
+	async fn serve_sequence(responses: Vec<(&'static str, Vec<u8>)>) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			for (status, body) in responses {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut buf = [0u8; 4096];
+				let _ = stream.read(&mut buf).await;
+				let header = format!(
+					"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					body.len()
+				);
+				let _ = stream.write_all(header.as_bytes()).await;
+				let _ = stream.write_all(&body).await;
+			}
+		});
+		format!("http://{addr}")
+	}
+
+	#[tokio::test]
+	async fn session_and_profile_transfers_retry_503_then_succeed() {
+		let deadline = Instant::now() + Duration::from_secs(5);
+
+		let dl_base = serve_sequence(vec![
+			("503 Service Unavailable", b"busy".to_vec()),
+			("200 OK", b"bundle-bytes".to_vec()),
+		])
+		.await;
+		let dl_client = ControlClient {
+			client: Client::new(),
+			base_url: dl_base,
+			token: "test-token".into(),
+		};
+		let downloaded = dl_client
+			.download_optional("/session", 1024, deadline)
+			.await
+			.unwrap();
+		assert_eq!(downloaded.as_deref(), Some(b"bundle-bytes".as_slice()));
+
+		let ul_base = serve_sequence(vec![
+			("503 Service Unavailable", b"busy".to_vec()),
+			("200 OK", b"{}".to_vec()),
+		])
+		.await;
+		let ul_client = ControlClient {
+			client: Client::new(),
+			base_url: ul_base,
+			token: "test-token".into(),
+		};
+		ul_client
+			.upload_bytes(
+				"/session",
+				b"session-gz".to_vec(),
+				"application/gzip",
+				deadline,
+			)
+			.await
+			.unwrap();
+
+		let prof_base = serve_sequence(vec![
+			("503 Service Unavailable", b"busy".to_vec()),
+			("200 OK", b"{\"saved\":true}".to_vec()),
+		])
+		.await;
+		let prof_client = ControlClient {
+			client: Client::new(),
+			base_url: prof_base,
+			token: "test-token".into(),
+		};
+		let (status, _) = prof_client
+			.upload_profile_bytes(b"profile-gz".to_vec(), true, deadline)
+			.await
+			.unwrap();
+		assert_eq!(status, StatusCode::OK);
 	}
 }
