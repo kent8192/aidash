@@ -238,7 +238,7 @@ jobs:
           if [[ '${{ matrix.workspace }}' == backend || '${{ matrix.workspace }}' == enterprise ]]; then
             export CARGO_BUILD_JOBS=1
             export CARGO_HTTP_TIMEOUT=120
-            mold -run cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+            mold -run scripts/measure-server-rustc.py cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
           else
             cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
           fi
@@ -467,7 +467,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
-        run: mold -run scripts/test-capability-cluster.sh --core-capabilities
+        run: mold -run scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
@@ -625,7 +625,7 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          mold -run cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
+          mold -run scripts/measure-server-rustc.py cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
     needs: scope
@@ -663,7 +663,7 @@ jobs:
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Export the Enterprise API contract and generate its client
-        run: mold -run npm run generate:api --prefix enterprise/web
+        run: mold -run scripts/measure-server-rustc.py npm run generate:api --prefix enterprise/web
       - name: Build the Enterprise dashboard with source maps
         run: npm run build --prefix enterprise/web -- --sourcemap
       - run: scripts/install-browser.sh
