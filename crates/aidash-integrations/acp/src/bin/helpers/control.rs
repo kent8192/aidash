@@ -598,14 +598,16 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 			let payload = json!({ "records": batch });
 			let mut attempt: u32 = 0;
 			loop {
-				match history_control.post_json("/history", &payload).await {
-					Ok(status) if status.is_success() => break,
-					Ok(status)
+				// Drop the non-Send `Box<dyn Error>` before the retry sleep below.
+				let status = history_control.post_json("/history", &payload).await.ok();
+				match status {
+					Some(status) if status.is_success() => break,
+					Some(status)
 						if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS =>
 					{
 						return Err(format!("history batch rejected with {status}"));
 					}
-					Ok(_) | Err(_) => {
+					Some(_) | None => {
 						attempt = attempt.saturating_add(1);
 						if attempt >= 12 {
 							return Err("history batch acknowledgement timed out".to_owned());
