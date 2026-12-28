@@ -6284,7 +6284,7 @@ async function routeOnce(
   const quiet = lines.length === 0;
   // Save the updated baseline even when nothing is announced (for example,
   // when a cleared Duty halt disappears) so a recurring condition notifies.
-  const seenChanged = before === null || !sameSeen(before.seen, compared.seen);
+  const seenChanged = before == null || !sameSeen(before.seen, compared.seen);
   if (
     quiet &&
     before &&

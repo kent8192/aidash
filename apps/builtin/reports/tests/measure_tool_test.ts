@@ -598,7 +598,7 @@ Deno.test(
 
 Deno.test("only Reports' own Collection is written or expired", async () => {
   const api = tenant();
-  const kgi = kgiOf(api, "bob");
+  const kgi = kgiOf(api, "bob", { aggregation: "latest" });
   const year = 60 * 24 * 365;
   const old = addMeasurement(
     api,
