@@ -116,6 +116,20 @@ impl OriginChecks {
 		Self::load(opening, pool, scope, Some(subject), Boundary::Ordinary).await
 	}
 
+	/// [`Self::prepare`] on the copy that serves a moved Node, for a caller that
+	/// holds the token and has checked the Binding at home.
+	pub(crate) async fn on_copy(
+		outside: &mut OutsideTx,
+		pool: &Pool,
+		identity: &SubjectIdentity,
+	) -> Result<Option<Arc<Self>>> {
+		let scope = identity.tenancy()?;
+		with_disposal_fence(outside, "OriginChecks::on_copy", async |opening| {
+			ended(Self::prepare(&opening, pool, &scope, &identity.subject).await)
+		})
+		.await
+	}
+
 	/// [`Self::for_run`] with the Binding of `identity`, for a caller that holds
 	/// the token.
 	pub(crate) async fn for_run_with(

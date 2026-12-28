@@ -851,3 +851,160 @@ async fn a_node_owned_bearer_reads_without_its_home_cell(#[future] database: Dat
 	assert!(matches!(refused, Err(Error::Unavailable(_))));
 	tx.rollback().await.unwrap();
 }
+
+/// Confirms every identity as it was when its Mapping was made.
+struct Confirmed;
+
+#[async_trait::async_trait]
+impl aidash_application::ports::accounts::Authority for Confirmed {
+	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+		Ok(())
+	}
+	async fn validate_origin(&self, _: Uuid) -> aidash_application::Result<()> {
+		Ok(())
+	}
+	async fn origin_binding(
+		&self,
+		identity_id: Uuid,
+	) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+		Ok(aidash_domain::accounts::DurableOrigin {
+			identity_id,
+			account_id: Some(identity_id),
+			suspension_epoch: Some(3),
+			source_disable_epoch: Some(2),
+		})
+	}
+	async fn validate_bound_origin(
+		&self,
+		_: &aidash_domain::accounts::DurableOrigin,
+	) -> aidash_application::Result<()> {
+		Ok(())
+	}
+}
+
+/// A message on a moved Node can continue a Root Task, and the new Run saves
+/// the identity behind it. The serving transaction must hold that answer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_post_on_a_moved_node_can_admit_a_run(#[future] database: DatabaseFixture) {
+	use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Actor::Subject(identity) = &upload.channels.actor else {
+		unreachable!()
+	};
+	let (person, mapping) = (Uuid::new_v4(), Uuid::new_v4());
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	// One database stands for both Cells: the Node moved to `second`, and the
+	// Tenant's home stayed on `default`.
+	let mut tx = db.begin_fixture().await;
+	for change in [
+		Query::insert()
+			.into_table(Alias::new("dashboard_identities"))
+			.columns(["id", "issuer", "subject", "last_valid_at"].map(Alias::new))
+			.values_panic([
+				Expr::value(person),
+				Expr::value("upstream"),
+				Expr::value("alice"),
+				Expr::value(chrono::Utc::now()),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("dashboard_mappings"))
+			.columns(
+				[
+					"id",
+					"identity_id",
+					"tenant",
+					"subject",
+					"credential_id",
+					"enabled",
+					"revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(mapping),
+				Expr::value(person),
+				Expr::value("acme"),
+				Expr::value("alice"),
+				Expr::value(identity.credential_id),
+				Expr::value(true),
+				Expr::value(1_i64),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("cell_directory_cells"))
+			.columns([Alias::new("name")])
+			.values_panic([Expr::value("second")])
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table(Alias::new("node_names"))
+			.value(Alias::new("cell"), "second")
+			.value(Alias::new("cell_generation"), 1_i64)
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(
+				[
+					"node",
+					"tenant",
+					"move_key",
+					"phase",
+					"home_seen_at",
+					"shared_revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(node.as_str()),
+				Expr::value("acme"),
+				Expr::value("moved-to-second"),
+				Expr::value("active"),
+				Expr::value(chrono::Utc::now()),
+				Expr::value(Uuid::new_v4()),
+			])
+			.to_string(PostgresQueryBuilder),
+	] {
+		native::query(&change).execute(&mut *tx).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let store = &mut upload.channels.runtime.store;
+	store.cells = Arc::new(crate::database::cells::Cells::new([(
+		"second".to_owned(),
+		db.url.clone(),
+	)]));
+	store.pool = store
+		.pool
+		.clone()
+		.with_dashboard_policy(Some(AccountPolicy {
+			issuers: Arc::new(Issuer("upstream".into())),
+			authority: Some(Arc::new(Confirmed)),
+			personal_tenants: false,
+			demo_data: false,
+		}));
+
+	let admitted = test_root(async |outside| {
+		upload
+			.channels
+			.with_open(
+				outside,
+				upload.thread,
+				"message.create",
+				false,
+				async |_, lease, _| {
+					let origins = lease.access_mut().tx.origins.clone();
+					origins
+						.expect("the serving transaction carries the checks")
+						.source(person, mapping, 1)
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(admitted.identity_id, person);
+	assert_eq!(admitted.suspension_epoch, Some(3));
+}

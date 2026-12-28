@@ -104,12 +104,21 @@ impl Channels {
 			let binding = identity
 				.check_home_binding(outside, directory, &store.pool, home, read)
 				.await?;
+			// The home transaction only proves the caller. What this one starts,
+			// such as a continued Root Task, needs its own answers.
+			let checks = crate::authorization::identity::OriginChecks::on_copy(
+				outside,
+				&store.pool,
+				identity,
+			)
+			.await?;
 			let scope = identity.tenancy()?;
 			Access::scoped_with_opened_tx(
 				outside,
 				&store.pool,
 				&scope,
 				async |mut tx| {
+					tx.origins = checks;
 					if let Err(error) = location
 						.placement
 						.lock_serving(&mut *tx, &identity.tenant, &location.node)
