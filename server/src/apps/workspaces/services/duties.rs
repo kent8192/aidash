@@ -737,10 +737,21 @@ async fn views(
 ) -> Result<Vec<DutyView>> {
 	let tenant = tenant(scope.access);
 	let threads: Vec<Uuid> = duties.iter().map(|duty| duty.thread_id).collect();
+	let ids: Vec<Uuid> = duties.iter().map(|duty| duty.id).collect();
 	let deleted = repository::deleted_threads(&mut *scope.access.tx, &tenant, &threads).await?;
+	let seats = crate::apps::workspaces::repositories::duty_seats::created_among(
+		&mut *scope.access.tx,
+		&tenant,
+		&ids,
+	)
+	.await?;
 	Ok(duties
 		.into_iter()
-		.map(|duty| DutyView::new(duty, viewer, administers).with_deleted(&deleted))
+		.map(|duty| {
+			DutyView::new(duty, viewer, administers)
+				.with_deleted(&deleted)
+				.with_document_seats(&seats)
+		})
 		.collect())
 }
 
@@ -753,7 +764,15 @@ pub(crate) async fn view(
 	let tenant = tenant(scope.access);
 	let deleted =
 		repository::deleted_threads(&mut *scope.access.tx, &tenant, &[duty.thread_id]).await?;
-	Ok(DutyView::new(duty, viewer, administers).with_deleted(&deleted))
+	let seats = crate::apps::workspaces::repositories::duty_seats::created_among(
+		&mut *scope.access.tx,
+		&tenant,
+		&[duty.id],
+	)
+	.await?;
+	Ok(DutyView::new(duty, viewer, administers)
+		.with_deleted(&deleted)
+		.with_document_seats(&seats))
 }
 
 async fn one(
@@ -838,6 +857,13 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							&[detail.duty.thread_id],
 						)
 						.await?;
+						let seats =
+							crate::apps::workspaces::repositories::duty_seats::created_among(
+								&mut *scope.access.tx,
+								&tenant,
+								&[detail.duty.id],
+							)
+							.await?;
 						let versions =
 							crate::apps::workspaces::repositories::duty_scripts::versions(
 								&mut *scope.access.tx,
@@ -868,7 +894,10 @@ async fn execute_inner(f: &Federation, actor: Actor, op: Operation) -> Result<Va
 							.await?;
 						let mut shown = DetailView::new(detail, &mine, versions, template_update)
 							.with_waiting(waiting);
-						shown.duty = shown.duty.with_deleted(&deleted);
+						shown.duty = shown
+							.duty
+							.with_deleted(&deleted)
+							.with_document_seats(&seats);
 						serde_json::to_value(shown)?
 					}
 					Operation::Update(id, patch) => {

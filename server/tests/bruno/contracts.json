@@ -219,7 +219,7 @@
     "DutyTemplateInstalled": "0cee5b1ac11501051b8568869219f3ae14a245cc8218c0f7825df301762b81b4",
     "DutyTemplateSource": "39502ba10854572cc6e58827936cbb7b1855ad4c867bba5c26cf0819935dd881",
     "DutyTemplateTrigger": "b1c1c8528289b1b51bf31bfc3fb88b6844acfab2d1eb322773def0a87d86f52b",
-    "DutyView": "7ad0c5b75631f68422f488f74491bb5a5e0747b652215ed2b08488aafa054569",
+    "DutyView": "61ee54476dc1bdea7accea161144a6ab27aed41c034c067f6f7fe9e57a3a1dfa",
     "Edit": "3d28356c919e2ab4ba3dd4a0ecabbb70af02710f606dc1fed368855a16c1720d",
     "Effect": "4094de294376f2fa8a7cd5ad4639b0a4c3475e3b848a4fb72368a11cb2f538ef",
     "EffectivePodCapacity": "120cbae915556c324ffe5b01f16950fc65a10d1b8b4df18b8b0eee32445c0d1e",
@@ -11718,6 +11718,294 @@
       "required": ["authorization_url"],
       "type": "object"
     },
+    "61ee54476dc1bdea7accea161144a6ab27aed41c034c067f6f7fe9e57a3a1dfa": {
+      "description": "A Duty as its list and page show it.",
+      "properties": {
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/EntityRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allowed_script_tools": {
+          "description": "The exact Script tool versions its inline scripts may call.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "approval_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/ApprovalMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "None follows the Requester's own default mode."
+        },
+        "completion_review": {
+          "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
+          "type": ["boolean", "null"]
+        },
+        "conductor": {
+          "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
+          "type": "boolean"
+        },
+        "consecutive_failures": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "created_by_run_id": {
+          "description": "The Run whose Agent registered it, if an Agent did.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "document_seat": {
+          "description": "Created by a Topology document (a Duty Seat); ends with its Thread and\ncannot be chosen as a standing Duty (#1659, ADR 0266).",
+          "type": "boolean"
+        },
+        "goal": {
+          "type": ["string", "null"]
+        },
+        "halt": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Halt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "halt_reason": {
+          "description": "Why it stopped, in words, when the halt alone does not say it all.",
+          "type": ["string", "null"]
+        },
+        "halted_at": {
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "max_lateness_seconds": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "may_edit": {
+          "description": "What the viewer may do with it.",
+          "type": "boolean"
+        },
+        "may_manage": {
+          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
+          "type": "boolean"
+        },
+        "may_resume": {
+          "description": "Resume it: its Requester.",
+          "type": "boolean"
+        },
+        "may_take_over": {
+          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
+          "type": "boolean"
+        },
+        "mine": {
+          "description": "The viewer is its Requester.",
+          "type": "boolean"
+        },
+        "mission": {
+          "description": "What the Duty is for.",
+          "type": "string"
+        },
+        "next_scheduled_at": {
+          "description": "The next scheduled time; the viewer's time zone renders it.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "origin_thread_id": {
+          "description": "The Thread it was registered from; None for a Duty from before #1008.",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "pause_after_failures": {
+          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "playbook": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/EntityRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "procedure": {
+          "description": "The checklist its Agent follows on every Task.",
+          "type": "string"
+        },
+        "requester": {
+          "description": "The person every Run of the Duty acts as.",
+          "type": "string"
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "router": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Script"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The script that decides what each event no Task booked does (#1011)."
+        },
+        "router_tool": {
+          "description": "The exact Script tool version that is its Router (#1657).",
+          "type": ["string", "null"]
+        },
+        "scratch_space_id": {
+          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
+          "format": "uuid",
+          "type": ["string", "null"]
+        },
+        "status": {
+          "description": "`active`, `paused` or `stopped`.",
+          "type": "string"
+        },
+        "successor": {
+          "type": ["string", "null"]
+        },
+        "task_model": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/TaskModel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/DutyTemplateSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Marketplace template version it was installed from (#1011 D4)."
+        },
+        "thread_deleted": {
+          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
+          "type": "boolean"
+        },
+        "thread_id": {
+          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Trigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it wakes by the clock, if it does."
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "watcher": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Watcher"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The script that polls an outside service on its own interval."
+        },
+        "watcher_next_at": {
+          "description": "When the Watcher runs next.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "watcher_tool": {
+          "description": "The exact Script tool version its Watcher runs.",
+          "type": ["string", "null"]
+        }
+      },
+      "required": [
+        "id",
+        "thread_id",
+        "thread_deleted",
+        "document_seat",
+        "origin_thread_id",
+        "requester",
+        "mine",
+        "title",
+        "mission",
+        "procedure",
+        "goal",
+        "agent",
+        "playbook",
+        "conductor",
+        "task_model",
+        "trigger",
+        "approval_mode",
+        "max_lateness_seconds",
+        "pause_after_failures",
+        "router",
+        "watcher",
+        "router_tool",
+        "watcher_tool",
+        "allowed_script_tools",
+        "scratch_space_id",
+        "watcher_next_at",
+        "status",
+        "halt",
+        "halted_at",
+        "halt_reason",
+        "successor",
+        "next_scheduled_at",
+        "consecutive_failures",
+        "created_by_run_id",
+        "template",
+        "revision",
+        "created_at",
+        "updated_at",
+        "may_edit",
+        "may_manage",
+        "may_resume",
+        "may_take_over"
+      ],
+      "type": "object"
+    },
     "621883df0ddde0984168de55b3504dbe1e1f0886bd0f3ac3ff7bfe21b72f93c5": {
       "properties": {
         "created_at": {
@@ -15075,289 +15363,6 @@
           "type": "object"
         }
       ]
-    },
-    "7ad0c5b75631f68422f488f74491bb5a5e0747b652215ed2b08488aafa054569": {
-      "description": "A Duty as its list and page show it.",
-      "properties": {
-        "agent": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/EntityRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "allowed_script_tools": {
-          "description": "The exact Script tool versions its inline scripts may call.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "approval_mode": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/ApprovalMode"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "None follows the Requester's own default mode."
-        },
-        "completion_review": {
-          "description": "Optional override for Completion Review on Cards started by this Duty\n(ADR 0271). None inherits the Scratch Space setting.",
-          "type": ["boolean", "null"]
-        },
-        "conductor": {
-          "description": "The Conductor carries it out, in place of an Agent or a Playbook (#1659).",
-          "type": "boolean"
-        },
-        "consecutive_failures": {
-          "format": "int32",
-          "type": "integer"
-        },
-        "created_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "created_by_run_id": {
-          "description": "The Run whose Agent registered it, if an Agent did.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "goal": {
-          "type": ["string", "null"]
-        },
-        "halt": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/Halt"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "halt_reason": {
-          "description": "Why it stopped, in words, when the halt alone does not say it all.",
-          "type": ["string", "null"]
-        },
-        "halted_at": {
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "id": {
-          "format": "uuid",
-          "type": "string"
-        },
-        "max_lateness_seconds": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "may_edit": {
-          "description": "What the viewer may do with it.",
-          "type": "boolean"
-        },
-        "may_manage": {
-          "description": "Pause and delete: its Requester or a holder of `duty.administer`.",
-          "type": "boolean"
-        },
-        "may_resume": {
-          "description": "Resume it: its Requester.",
-          "type": "boolean"
-        },
-        "may_take_over": {
-          "description": "Take it over: the successor named for a Duty whose Requester left\n(ADR 0145).",
-          "type": "boolean"
-        },
-        "mine": {
-          "description": "The viewer is its Requester.",
-          "type": "boolean"
-        },
-        "mission": {
-          "description": "What the Duty is for.",
-          "type": "string"
-        },
-        "next_scheduled_at": {
-          "description": "The next scheduled time; the viewer's time zone renders it.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "origin_thread_id": {
-          "description": "The Thread it was registered from; None for a Duty from before #1008.",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "pause_after_failures": {
-          "description": "Failed Tasks in a row after which it pauses itself; 0 never does.",
-          "format": "int32",
-          "type": "integer"
-        },
-        "playbook": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/EntityRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "procedure": {
-          "description": "The checklist its Agent follows on every Task.",
-          "type": "string"
-        },
-        "requester": {
-          "description": "The person every Run of the Duty acts as.",
-          "type": "string"
-        },
-        "revision": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "router": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/Script"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The script that decides what each event no Task booked does (#1011)."
-        },
-        "router_tool": {
-          "description": "The exact Script tool version that is its Router (#1657).",
-          "type": ["string", "null"]
-        },
-        "scratch_space_id": {
-          "description": "The named Scratch Space its Tasks work in; None for the Node's default\nspace (#1274).",
-          "format": "uuid",
-          "type": ["string", "null"]
-        },
-        "status": {
-          "description": "`active`, `paused` or `stopped`.",
-          "type": "string"
-        },
-        "successor": {
-          "type": ["string", "null"]
-        },
-        "task_model": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/TaskModel"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "template": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/DutyTemplateSource"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The Marketplace template version it was installed from (#1011 D4)."
-        },
-        "thread_deleted": {
-          "description": "Its own Thread was deleted: its Requester's next edit or resume opens\na new one, without the old Thread's memory (#991, ADR 0145).",
-          "type": "boolean"
-        },
-        "thread_id": {
-          "description": "The registration Thread for access and history. Each invocation opens a separate Card.",
-          "format": "uuid",
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "trigger": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/Trigger"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "When it wakes by the clock, if it does."
-        },
-        "updated_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "watcher": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/Watcher"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The script that polls an outside service on its own interval."
-        },
-        "watcher_next_at": {
-          "description": "When the Watcher runs next.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "watcher_tool": {
-          "description": "The exact Script tool version its Watcher runs.",
-          "type": ["string", "null"]
-        }
-      },
-      "required": [
-        "id",
-        "thread_id",
-        "thread_deleted",
-        "origin_thread_id",
-        "requester",
-        "mine",
-        "title",
-        "mission",
-        "procedure",
-        "goal",
-        "agent",
-        "playbook",
-        "conductor",
-        "task_model",
-        "trigger",
-        "approval_mode",
-        "max_lateness_seconds",
-        "pause_after_failures",
-        "router",
-        "watcher",
-        "router_tool",
-        "watcher_tool",
-        "allowed_script_tools",
-        "scratch_space_id",
-        "watcher_next_at",
-        "status",
-        "halt",
-        "halted_at",
-        "halt_reason",
-        "successor",
-        "next_scheduled_at",
-        "consecutive_failures",
-        "created_by_run_id",
-        "template",
-        "revision",
-        "created_at",
-        "updated_at",
-        "may_edit",
-        "may_manage",
-        "may_resume",
-        "may_take_over"
-      ],
-      "type": "object"
     },
     "7bc1d9c8376596bf2a4a008833d5dad643292408ebfa91d4315ef804a1b46eb5": {
       "anyOf": [

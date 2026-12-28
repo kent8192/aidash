@@ -23,6 +23,9 @@ pub(crate) struct DutyView {
 	/// Its own Thread was deleted: its Requester's next edit or resume opens
 	/// a new one, without the old Thread's memory (#991, ADR 0145).
 	pub thread_deleted: bool,
+	/// Created by a Topology document (a Duty Seat); ends with its Thread and
+	/// cannot be chosen as a standing Duty (#1659, ADR 0266).
+	pub document_seat: bool,
 	/// The Thread it was registered from; None for a Duty from before #1008.
 	pub origin_thread_id: Option<Uuid>,
 	/// The person every Run of the Duty acts as.
@@ -110,6 +113,7 @@ impl DutyView {
 			id: duty.id,
 			thread_id: duty.thread_id,
 			thread_deleted: false,
+			document_seat: false,
 			origin_thread_id: duty.origin_thread_id,
 			mine: duty.requester == viewer,
 			requester: duty.requester,
@@ -155,6 +159,12 @@ impl DutyView {
 	/// Marks whether its own Thread is among the deleted ones.
 	pub fn with_deleted(mut self, deleted: &std::collections::HashSet<Uuid>) -> Self {
 		self.thread_deleted = deleted.contains(&self.thread_id);
+		self
+	}
+
+	/// Marks whether a Topology document created this Duty (a Duty Seat).
+	pub fn with_document_seats(mut self, seats: &std::collections::HashSet<Uuid>) -> Self {
+		self.document_seat = seats.contains(&self.id);
 		self
 	}
 }

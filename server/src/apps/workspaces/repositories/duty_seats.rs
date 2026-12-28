@@ -74,16 +74,21 @@ pub(crate) async fn rewrite(
 	Ok(())
 }
 
-/// Whether a seat that ends now still has to send its team's result: the Task that
-/// reached it is done, and the scheduler has yet to tell the Duty.
+/// Whether a seat that ends now still has to send its team's result: it is not
+/// settled yet, the Task that reached it is done, and the scheduler has yet to
+/// tell the Duty.
 fn owed() -> SimpleExpr {
 	Expr::col("send_result")
 		.eq(true)
+		.and(Expr::col("settled_at").is_null())
 		.and(Expr::col("task_id").not_in_subquery(open_tasks()))
 }
 
 /// Marks seats of `thread` as ended and stops waiting for their events: those
-/// in `seats`, or all of them.
+/// in `seats`, or all of them. Settled rows may still hold an unanswered wait
+/// (for example a standing Duty whose Task finished before its event arrived),
+/// so retirement releases their wait and sets `ended_at` without resending a
+/// result.
 pub(crate) async fn end(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -101,8 +106,7 @@ pub(crate) async fn end(
 			.from(Alias::new("duty_seats"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.and_where(Expr::col("ended_at").is_null())
-			.and_where(Expr::col("settled_at").is_null());
+			.and_where(Expr::col("ended_at").is_null());
 		if let Some(seats) = seats {
 			select.and_where(Expr::col("id").is_in(seats.iter().copied().map(Expr::value)));
 		}
@@ -122,7 +126,6 @@ pub(crate) async fn end(
 			.value(Alias::new("ended_at"), Utc::now())
 			.value_expr(Alias::new("send_result"), owed())
 			.and_where(Expr::col("id").in_subquery(ending("id")))
-			.and_where(Expr::col("settled_at").is_null())
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
@@ -245,6 +248,27 @@ pub(crate) async fn created(
 		.map_err(framework)?
 		.pop()
 		.is_some())
+}
+
+/// Which of `duties` were created by a Topology document (Duty Seats).
+pub(crate) async fn created_among(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	duties: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>> {
+	if duties.is_empty() {
+		return Ok(Default::default());
+	}
+	Ok(DutySeat::objects()
+		.filter(DutySeat::field_tenant().eq(tenant.to_owned()))
+		.filter(DutySeat::field_standing().eq(false))
+		.filter(DutySeat::field_duty_id().is_in(duties.to_vec()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(|seat| seat.duty_id)
+		.collect())
 }
 
 /// The Tasks that are not done, as a subquery.

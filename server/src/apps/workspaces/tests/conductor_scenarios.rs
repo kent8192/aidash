@@ -6209,6 +6209,7 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 	};
 	assert_eq!(duty["title"], "Nightly check");
 	assert_eq!(duty["status"], "active");
+	assert_eq!(duty["document_seat"], true);
 	let duty_id = duty["id"].as_str().unwrap().to_owned();
 
 	// Assert: it takes no trigger but its own, since it ends without its person.
@@ -6253,6 +6254,169 @@ async fn a_duty_seat_lives_as_long_as_the_document_that_holds_it(
 	)
 	.await;
 	assert_eq!(status, 409, "{resumed}");
+}
+
+/// Retiring a standing-Duty seat whose Task already finished (so `settled_at`
+/// is set) while its `wait` is still unanswered releases the wait and sets
+/// `ended_at` without resending its result (#1659, ADR 0266).
+#[rstest::rstest]
+#[tokio::test]
+async fn retiring_a_settled_standing_seat_releases_its_wait_without_resending(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Verify the balances from authoritative sources."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition will be published?"}),
+			),
+		],
+	)
+	.await;
+	let root = scenario.until(RunPhase::Waiting).await;
+	let (status, standing) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/duties", scenario.thread),
+		json!({"title":"Archive receipt","mission":"Collect the unique receipt.",
+			"agent":{"id":"research","version":"1.0.0"},
+			"trigger":{"kind":"interval","every_seconds":3600}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{standing}");
+	assert_eq!(standing["document_seat"], false, "{standing}");
+	let duty_id: Uuid = serde_json::from_value(standing["id"].clone()).unwrap();
+	let (status, listed) =
+		common::get(&scenario.app, &scenario.token, "/api/duties?scope=mine").await;
+	assert_eq!(status, 200, "{listed}");
+	assert!(
+		listed
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["id"] == json!(duty_id) && row["document_seat"] == false),
+		"{listed}"
+	);
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{duty_id}/triggers"),
+		json!({"kind":"webhook","while_busy":"skip"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+
+	let waited = json!({"kind":"standing","id":"archive","why":"It watches and records results.",
+		"duty":duty_id,"send_result":true,
+		"wait":{"condition":"The archive receipt arrived.","matches":{"state":"published"}}});
+	let applied = apply_plan(
+		&scenario,
+		&root,
+		0,
+		json!({"operation":"append","task":receipts_task(waited)}),
+		"standing-wait-and-result",
+	)
+	.await;
+	assert_eq!(applied["violations"], json!([]), "{applied}");
+
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	let (seat_id, seat_thread, seat_task, wait_id): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+		"SELECT id, thread_id, task_id, wait_id FROM duty_seats WHERE duty_id = $1 AND standing = true",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	complete_task_in_fixture(&scenario, seat_task).await;
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+
+	let (settled_before, ended_before): (bool, bool) = sqlx::query_as(
+		"SELECT settled_at IS NOT NULL, ended_at IS NOT NULL FROM duty_seats WHERE id = $1",
+	)
+	.bind(seat_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert!(settled_before);
+	assert!(!ended_before);
+	let events_before: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert_eq!(events_before, 1);
+
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	aidash_server::database::test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				assert_eq!(
+					aidash_server::apps::workspaces::repositories::duty_seats::awaited(
+						&mut *tx,
+						scenario.thread,
+					)
+					.await?
+					.as_deref(),
+					Some("archive")
+				);
+				aidash_server::apps::workspaces::repositories::duty_seats::end(
+					&mut *tx,
+					"acme",
+					seat_thread,
+					Some(&[seat_id]),
+				)
+				.await?;
+				assert_eq!(
+					aidash_server::apps::workspaces::repositories::duty_seats::awaited(
+						&mut *tx,
+						scenario.thread,
+					)
+					.await?,
+					None
+				);
+				Ok(())
+			})
+			.await
+	})
+	.await
+	.unwrap();
+
+	let (ended_after, send_result_after, wait_released): (bool, bool, bool) = sqlx::query_as(
+		"SELECT s.ended_at IS NOT NULL, s.send_result, w.released_at IS NOT NULL \
+		 FROM duty_seats s JOIN duty_plan_waits w ON w.id = s.wait_id WHERE s.id = $1 AND w.id = $2",
+	)
+	.bind(seat_id)
+	.bind(wait_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert!(ended_after);
+	assert!(!send_result_after);
+	assert!(wait_released);
+
+	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	let events_after: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_events WHERE duty_id = $1 AND source = 'thread_result'",
+	)
+	.bind(duty_id)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	assert_eq!(events_after, 1);
 }
 
 #[rstest::rstest]

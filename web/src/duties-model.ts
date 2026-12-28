@@ -165,6 +165,9 @@ export type Duty = DutyTarget & {
   /** Its own Thread was deleted; its Requester's next edit or resume
    *  opens a new one, without the old Thread's memory (#991). */
   thread_deleted?: boolean;
+  /** Created by a Topology document (a Duty Seat); ends with its Thread and
+   *  cannot be chosen as a standing Duty (#1659, ADR 0266). */
+  document_seat?: boolean;
   /** What the viewer may do: edit, pause or delete, resume, and take over
    *  as the named successor (#991). */
   may_edit: boolean;

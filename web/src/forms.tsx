@@ -347,7 +347,9 @@ export function RequestForm({
               >
                 <option value="">{t("playbookDutyLater")}</option>
                 {(ownDuties.data ?? [])
-                  .filter((own) => own.status === "active")
+                  .filter(
+                    (own) => own.status === "active" && !own.document_seat,
+                  )
                   .map((own) => (
                     <option key={own.id} value={own.id}>
                       {own.title}
