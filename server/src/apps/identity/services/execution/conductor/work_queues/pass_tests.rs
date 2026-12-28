@@ -304,10 +304,14 @@ async fn reload_pass(database: DatabaseFixture, entries: &[&str], carried: bool)
 		exec.source_link.as_ref().unwrap().member.as_deref(),
 		Some("feeder")
 	);
-	assert_eq!(exec.history[0].operation, "pass");
+	// The history names each entry that received the Pass on its own line.
+	assert!(exec.history.iter().all(|event| event.operation == "pass"));
 	assert_eq!(
-		exec.history[0].to.as_deref(),
-		Some(expected.into_iter().collect::<Vec<_>>().join(",").as_str())
+		exec.history
+			.iter()
+			.map(|event| event.to.clone().unwrap())
+			.collect::<Vec<_>>(),
+		expected.into_iter().collect::<Vec<_>>()
 	);
 	assert_eq!(exec.initial_work.is_some(), carried);
 	for entry in entries {
@@ -345,6 +349,21 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		.await
 		.unwrap();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
+	// Every Card is conducted, which decides how a Task write locks its Thread.
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(card)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("conducted"), true)
+				.and_where(Expr::col("id").eq(Expr::value(card)));
+		},
+	)
+	.await
+	.unwrap();
 	work_queue_signals::mark_work_queue_item(&mut tx, "acme", task.id)
 		.await
 		.unwrap();
@@ -1391,6 +1410,39 @@ async fn conductor_card(
 	else {
 		panic!("expected subject credential")
 	};
+	if matches!(&playbooks, StartPlaybooks::Configurator) {
+		// Only a person who signed in to the dashboard may start the Configurator.
+		let person = Uuid::new_v4();
+		let mut tx = database.begin_fixture().await;
+		for insert in [
+			Query::insert()
+				.into_table(Alias::new("dashboard_identities"))
+				.columns(["id", "issuer", "subject", "last_valid_at"].map(Alias::new))
+				.values_panic([
+					Expr::value(person),
+					Expr::value("https://issuer.example.test"),
+					Expr::value("alice"),
+					Expr::value(Utc::now()),
+				])
+				.to_string(PostgresQueryBuilder),
+			Query::insert()
+				.into_table(Alias::new("dashboard_mappings"))
+				.columns(
+					["id", "identity_id", "tenant", "subject", "credential_id"].map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(Uuid::new_v4()),
+					Expr::value(person),
+					Expr::value("acme"),
+					Expr::value("alice"),
+					Expr::value(identity.credential_id),
+				])
+				.to_string(PostgresQueryBuilder),
+		] {
+			native::query(&insert).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
 	let opened = crate::database::run_owner(crate::database::run_root(async |outside| {
 		Box::pin(interaction::conducted(
 			outside,
@@ -1656,12 +1708,19 @@ async fn hand_off_to_a_seat_and_a_queue(database: DatabaseFixture) {
 				{"id": "collector", "agent": "collector@1.0.0", "why": "Collect what was read"}
 			],
 			"threads": [{
-				"id": "collect",
-				"participants": ["feeder", "reader", "collector"],
-				"writers": ["feeder", "reader", "collector"],
-				"pass": [["feeder", "collector"], ["reader", "collector"]],
+				"id": "feed",
+				"participants": ["feeder", "reader"],
+				"writers": ["feeder", "reader"],
+				"pass": [["feeder", "reader"]],
 				"ask": [],
-				"why": "Bring the preface and the pages together"
+				"why": "Hand over what the preface adds"
+			}, {
+				"id": "collect",
+				"participants": ["reader", "collector"],
+				"writers": ["reader", "collector"],
+				"pass": [["reader", "collector"]],
+				"ask": [],
+				"why": "Bring the pages together"
 			}],
 			"entry_points": ["feeder", "reader"],
 			"exit_points": ["collector"],
