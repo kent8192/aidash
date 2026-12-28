@@ -1,7 +1,7 @@
 //! Exercise the same attachment service the HTTP route calls, including
 //! credential checks, policy locks, real PNG decoding and durable publication.
 use super::*;
-use crate::database::test_root;
+use crate::database::{fixture::PoolFixture as _, test_root};
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::Authorization,
