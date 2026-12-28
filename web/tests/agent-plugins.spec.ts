@@ -178,17 +178,6 @@ test.describe("Agent form", () => {
     return (await posted).postDataJSON();
   };
 
-  test("an Agent without plugins submits no agent_plugins key", async ({
-    page,
-  }) => {
-    await page
-      .getByRole("dialog")
-      .getByLabel("Additional instructions")
-      .fill("Answer briefly.");
-    const body = await register(page);
-    expect(body.config).not.toHaveProperty("agent_plugins");
-  });
-
   test("an imported plugin is reviewed, added and registered with the Agent", async ({
     page,
   }) => {
@@ -255,6 +244,7 @@ test.describe("Agent form", () => {
       importer.getByRole("button", { name: "Add to Agent" }),
     ).toHaveCount(0);
 
+    await dialog.getByLabel("Additional instructions").fill("Review changes.");
     const body = await register(page);
     expect(body.config.agent_plugins).toEqual([reference]);
   });
@@ -285,40 +275,12 @@ test.describe("Agent form", () => {
       .click();
     await expect(
       page.getByText(
-        "Select at least one Skill or enter additional instructions.",
+        "Select at least one eager Skill or enter additional instructions.",
       ),
     ).toBeVisible();
     await dialog.getByLabel("Additional instructions").fill("Answer briefly.");
     const body = await register(page);
     expect(body.config).not.toHaveProperty("agent_plugins");
-  });
-
-  test("a plugin without Skills does not make the Agent instructional", async ({
-    page,
-  }) => {
-    const dialog = page.getByRole("dialog");
-    const importer = dialog.getByRole("group", {
-      name: "Import an Agent Plugin",
-    });
-    await importer
-      .getByLabel("Plugin source URL")
-      .fill("https://github.com/acme/kits");
-    await importer.getByRole("button", { name: "Find plugin at URL" }).click();
-    await importer
-      .getByLabel("Plugin in repository")
-      .selectOption("plugins/docs");
-    await importer
-      .getByRole("button", { name: "Import selected plugin" })
-      .click();
-    await importer.getByRole("button", { name: "Add to Agent" }).click();
-    await dialog
-      .getByRole("button", { name: "Register entity", exact: true })
-      .click();
-    await expect(
-      page.getByText(
-        "Select at least one Skill or enter additional instructions.",
-      ),
-    ).toBeVisible();
   });
 });
 

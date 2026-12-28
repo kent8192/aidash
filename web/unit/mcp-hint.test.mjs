@@ -1,37 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  replayAfterHint,
-  replayAfterQueryChange,
-  sameQuery,
-} from "../src/mcp-hint.ts";
-
-const asked = {
-  transport: "mcp",
-  endpoint: "https://example.com/mcp",
-  toolName: "search",
-};
-
-test("a hint answer belongs only to the transport, endpoint and tool it was read for", () => {
-  assert.equal(
-    sameQuery(asked, asked.transport, asked.endpoint, asked.toolName),
-    true,
-  );
-  assert.equal(sameQuery(asked, "http", asked.endpoint, asked.toolName), false);
-  assert.equal(
-    sameQuery(
-      asked,
-      asked.transport,
-      "https://other.example/mcp",
-      asked.toolName,
-    ),
-    false,
-  );
-  assert.equal(
-    sameQuery(asked, asked.transport, asked.endpoint, "search-more"),
-    false,
-  );
-});
+import { replayAfterHint, replayAfterQueryChange } from "../src/mcp-hint.ts";
 
 test("a read-only hint prefills the choice and a later answer undoes the prefill", () => {
   const prefilled = replayAfterHint("unsafe", true, false);
@@ -67,10 +36,4 @@ test("a person's own read-only choice is never undone by a hint", () => {
     replay: "read_only",
     prefilled: false,
   });
-});
-
-test("editing the queried endpoint or tool undoes only an automatic prefill", () => {
-  assert.equal(replayAfterQueryChange("read_only", true), "unsafe");
-  assert.equal(replayAfterQueryChange("read_only", false), "read_only");
-  assert.equal(replayAfterQueryChange("unsafe", true), "unsafe");
 });

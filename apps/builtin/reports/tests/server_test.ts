@@ -6,7 +6,6 @@
 import { builtinVersionId } from "./support/builtin_version.ts";
 import { REPORTS_APP_VERSION_IDS } from "../domain/history.ts";
 import {
-  buildReport,
   DEFAULT_PLACEMENT_SETTINGS,
   REPORT_SECTION_ORDER,
 } from "../domain/logic.ts";

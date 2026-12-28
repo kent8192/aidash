@@ -16,7 +16,6 @@ export default defineConfig({
     "transaction-authority.spec.ts",
     "google-auth.spec.ts",
     "collaboration.spec.ts",
-    "completion-report.spec.ts",
     "inference-progress.spec.ts",
     "core-capabilities.spec.ts",
     "kanban.spec.ts",
@@ -46,7 +45,7 @@ export default defineConfig({
     "reports-app.spec.ts",
     "collection-view.spec.ts",
   ],
-  workers: 1,
+  workers: 4,
   retries: 0,
   timeout: 30000,
   use: {

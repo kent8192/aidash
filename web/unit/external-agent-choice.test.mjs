@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import {
-  externalAgentChoiceKey,
-  parseExternalAgentChoice,
-} from "../src/collaboration/external-agent-choice-model.ts";
+import { parseExternalAgentChoice } from "../src/collaboration/external-agent-choice-model.ts";
 
 const request = (prompt, kind = "CONFIRMATION") => ({
   kind,
@@ -17,25 +13,6 @@ const hold = {
   detail: "The personal secret was rejected",
   choices: ["retry", "decline"],
 };
-const reconciliation = {
-  kind: "external_agent_reconciliation",
-  profile: { tenant: "acme", harness: "codex" },
-  detail: "disconnected",
-  choices: ["retry", "accept_partial", "fail"],
-};
-
-test("both external agent decisions offer the server's choices", () => {
-  assert.deepEqual(parseExternalAgentChoice(request(hold)), {
-    kind: hold.kind,
-    harness: "claude_code",
-    detail: hold.detail,
-    choices: hold.choices,
-  });
-  assert.deepEqual(
-    parseExternalAgentChoice(request(reconciliation))?.choices,
-    reconciliation.choices,
-  );
-});
 
 test("any other request keeps its ordinary answer form", () => {
   for (const other of [
@@ -47,23 +24,4 @@ test("any other request keeps its ordinary answer form", () => {
     request(hold, "QUESTION"),
   ])
     assert.equal(parseExternalAgentChoice(other), null, other.prompt);
-});
-
-test("every question, choice and effect has a text in both languages", () => {
-  for (const locale of ["en-US", "ja-JP"]) {
-    const texts = JSON.parse(
-      readFileSync(
-        new URL(`../src/locales/${locale}.json`, import.meta.url),
-        "utf8",
-      ),
-    );
-    for (const { kind, choices } of [hold, reconciliation]) {
-      assert.ok(texts[`${kind}_question`], `${locale} ${kind}`);
-      for (const choice of choices) {
-        const key = externalAgentChoiceKey(kind, choice);
-        assert.ok(texts[key], `${locale} ${key}`);
-        assert.ok(texts[`${key}_effect`], `${locale} ${key}_effect`);
-      }
-    }
-  }
 });

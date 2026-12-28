@@ -16,8 +16,6 @@ export function renderCollectionsBanner(
   viewer: ViewerContext,
 ): SafeHtml {
   const m = messages(viewer.locale);
-  const administers = (node: string) =>
-    viewer.isTenantAdmin || viewer.administeredNodes.includes(node);
   const needed = neededCollections(collections, viewer.defaultNode);
   const banners: SafeHtml[] = [];
   const own: string[] = [];
@@ -27,7 +25,7 @@ export function renderCollectionsBanner(
       (c) => c.node === node && c.state === "missing",
     );
     if (missing.length === 0) continue;
-    (administers(node) ? own : others).push(node);
+    (administers(viewer, node) ? own : others).push(node);
   }
   if (own.length > 0) {
     banners.push(
@@ -87,7 +85,7 @@ export function renderCollectionsBanner(
           >${icon("alert")}<span
             >${m.foreign(c.node, c.kind, c.id ?? "")}</span
           ></span
-        >${administers(c.node)
+        >${administers(viewer, c.node)
           ? html` <details class="rp-confirm rp-confirm-inline">
               <summary class="rp-btn rp-btn-sm">${m.adopt}</summary>
               <p class="rp-note">

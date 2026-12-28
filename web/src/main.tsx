@@ -1102,8 +1102,24 @@ function Dashboard({
     if (ownerThread?.node && ownerThread.node !== remembered.selected?.name) {
       nodes.select(ownerThread.node);
     }
-    go("collaboration", { channel: targetRun.thread_id, focus: "" });
-    open({ kind: "run", run: targetRun, node: runNode });
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      void navigate({
+        to: "/$section",
+        params: { section: "collaboration" },
+        search: {
+          channel: targetRun.thread_id,
+          focus: "",
+          view: undefined,
+        },
+      });
+      setError("");
+      setSelection({ kind: "run", run: targetRun, node: runNode });
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [
     connected,
     administratorContext,
@@ -1114,6 +1130,7 @@ function Dashboard({
     everything,
     nodes,
     remembered.selected?.name,
+    navigate,
   ]);
   if (!connected)
     return (

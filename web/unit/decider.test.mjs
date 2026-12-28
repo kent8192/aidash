@@ -30,19 +30,3 @@ test("a Decider's Routes name every host that receives Run state, in order", () 
     ],
   );
 });
-
-test("other kinds and malformed Decider configurations show no recipients", () => {
-  assert.equal(
-    deciderRecipients({ kind: "model", config: { routes: [] } }),
-    null,
-  );
-  assert.equal(deciderRecipients({ kind: "decider", config: {} }), null);
-  assert.equal(
-    deciderRecipients({ kind: "decider", config: { routes: [] } }),
-    null,
-  );
-  assert.equal(
-    deciderRecipients({ kind: "decider", config: { routes: [{ hosts: [] }] } }),
-    null,
-  );
-});

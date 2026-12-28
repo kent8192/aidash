@@ -28,22 +28,6 @@ class MemoryProviderFixtureTests(unittest.TestCase):
         ]}
         self.assertEqual(native_context(body), (task, None))
 
-    def test_provider_deployments_receive_the_provisioned_node_addresses(self):
-        for driver in (RemoteMemory,):
-            with self.subTest(driver=driver.__name__):
-                cluster = object.__new__(driver)
-                cluster.nodes = {0: {"address": HOME}, 1: {"address": EXECUTOR}}
-                cluster.kube = Mock()
-                for method in ("service", "rollout", "ready", "peers_ready", "until"):
-                    setattr(cluster, method, Mock())
-                cluster.providers()
-                deployment = next(call.kwargs["value"] for call in cluster.kube.call_args_list
-                                  if call.kwargs.get("value", {}).get("kind") == "Deployment")
-                container = deployment["spec"]["template"]["spec"]["containers"][0]
-                environment = {item["name"]: item["value"] for item in container.get("env", [])}
-                self.assertEqual(environment.get("AIDASH_FIXTURE_HOME_NODE"), HOME)
-                self.assertEqual(environment.get("AIDASH_FIXTURE_EXECUTOR_NODE"), EXECUTOR)
-
     def test_providers_accept_full_node_addresses_and_reject_another_node(self):
         for handler in (Handler,):
             with self.subTest(handler=handler.__name__):

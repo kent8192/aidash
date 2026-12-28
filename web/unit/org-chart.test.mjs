@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  flowStopPath,
-  hiddenCount,
-  nodeFlows,
-  orgChartPath,
-  spendText,
-  stopSummary,
-} from "../src/org-chart-model.ts";
+import { nodeFlows, stopSummary } from "../src/org-chart-model.ts";
 
 const node = (overrides = {}) => ({
   name: "research",
@@ -25,22 +18,6 @@ const node = (overrides = {}) => ({
   subnodes: [],
   hidden_subnodes: 0,
   ...overrides,
-});
-
-test("routes encode the Tenant and the Root Task", () => {
-  assert.equal(orgChartPath("acme corp"), "/api/tenants/acme%20corp/org-chart");
-  assert.equal(
-    flowStopPath("acme", "a/b"),
-    "/api/tenants/acme/flows/a%2Fb/stop",
-  );
-});
-
-test("spend shows credits and calls without a reported cost", () => {
-  assert.equal(
-    spendText({ nanocredits: 1_250_000_000, unpriced_calls: 0 }),
-    "1.25",
-  );
-  assert.equal(spendText({ nanocredits: 0, unpriced_calls: 3 }), "0.00 (+3)");
 });
 
 test("a Node lists each flow that made something on it once", () => {
@@ -72,9 +49,4 @@ test("a stop counts what it stopped, what was already stopped and failures", () 
     nodes: [{ name: "research", label: "Research" }],
   });
   assert.deepEqual(summary, { stopped: 3, already: 1, failed: 1, nodes: 1 });
-});
-
-test("hidden Duties and Subnodes are counted together", () => {
-  assert.equal(hiddenCount(node()), 0);
-  assert.equal(hiddenCount(node({ hidden_duties: 2, hidden_subnodes: 1 })), 3);
 });

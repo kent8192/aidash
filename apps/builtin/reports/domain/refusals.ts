@@ -1,7 +1,6 @@
 /** Refusals of this app's own, worded in the reader's language. */
 
 import { AppApiError } from "../lib/app_api.ts";
-import { status } from "../views/components.ts";
 import { type Messages, messages } from "./i18n.ts";
 
 /** Wording that waits until the viewer's language is known. */

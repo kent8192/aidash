@@ -229,7 +229,9 @@ export function addKpi(
   by: FakeCaller = viaReports("dave"),
   at = LONG_AGO,
 ): string {
-  const { scope: _, paceThreshold: __, ...shared } = KGI;
+  const shared: Record<string, unknown> = { ...KGI };
+  delete shared.scope;
+  delete shared.paceThreshold;
   return api.insert(node, "kpi", { ...shared, name: "Reviews", ...data }, by, {
     at,
   });

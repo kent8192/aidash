@@ -379,6 +379,10 @@ for (const locale of ["en-US", "ja-JP"]) {
       "/api/discover",
       "/api/events/stream",
       "/api/capabilities/approvals",
+      "/api/completion-reviews",
+      "/api/duties/notices",
+      "/api/suspended-executions",
+      "/api/app-placements/warm",
       // Original references poll while their extraction runs.
       "/api/references",
     ]);
