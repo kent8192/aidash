@@ -1251,12 +1251,12 @@ pub(crate) async fn put_session(
 	Ok(json!({ "saved": true, "digest": saved_digest, "bytes": saved_bytes }))
 }
 
-pub(crate) async fn get_input(
+pub(crate) async fn resolve_input_blob(
 	outside: &mut OutsideTx,
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 	file_id: Uuid,
-) -> Result<Vec<u8>> {
+) -> Result<(u64, StoredBlobEntry)> {
 	let profile = claims.profile_key()?;
 	let scope = TenancyScope::tenant(&claims.tenant)?;
 	let entry = runtime
@@ -1274,7 +1274,46 @@ pub(crate) async fn get_input(
 		.await?
 		.flatten()
 		.ok_or_else(|| Error::NotFound("unknown admitted input file".into()))?;
-	read_blob(outside, &runtime.store, &claims.tenant, &entry).await
+	let digest: Digest = entry
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid blob digest".into()))?;
+	let generation = entry
+		.storage_generation
+		.map(StorageGeneration::from_column)
+		.transpose()?
+		.unwrap_or(StorageGeneration::UNFENCED);
+	let blobs = runtime.store.capabilities.blob_store().await?;
+	if !blobs
+		.exists_generation(outside, &claims.tenant, digest, generation)
+		.await?
+	{
+		return Err(Error::NotFound("staged ACP blob unavailable".into()));
+	}
+	Ok((entry.size, entry))
+}
+
+pub(crate) async fn stream_blob_entry(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	entry: &StoredBlobEntry,
+	sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+) -> Result<u64> {
+	let digest: Digest = entry
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid blob digest".into()))?;
+	let generation = entry
+		.storage_generation
+		.map(StorageGeneration::from_column)
+		.transpose()?
+		.unwrap_or(StorageGeneration::UNFENCED);
+	let blobs = store.capabilities.blob_store().await?;
+	blobs
+		.read_generation(outside, tenant, digest, generation, None, sink)
+		.await?
+		.ok_or_else(|| Error::NotFound("staged ACP blob unavailable".into()))
 }
 
 pub(crate) async fn put_output(

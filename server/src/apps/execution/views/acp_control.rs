@@ -2,8 +2,10 @@
 //! short-lived, single-Operation bearer token (ADR 0269).
 
 use aidash_domain::external_agent::sign_in::Challenge;
+use bytes::Bytes;
 use reinhardt::{Path, Request, Response, StatusCode, get, http::ViewResult, post, put};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 use super::super::services::acp_control::{self, AcpOperationClaims, PermissionAskInput};
@@ -148,18 +150,68 @@ pub async fn input_get(
 	Path((id, file_id)): Path<(Uuid, Uuid)>,
 	request: Request,
 ) -> ViewResult<Response> {
-	let result = run_outside(async |outside| {
+	let resolved = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
-		acp_control::get_input(outside, &runtime, &claims, file_id).await
+		let (size, entry) =
+			acp_control::resolve_input_blob(outside, &runtime, &claims, file_id).await?;
+		Ok((claims.tenant, size, entry))
 	})
 	.await;
-	match result {
-		Ok(bytes) => Ok(Response::new(StatusCode::OK)
-			.with_header("Content-Type", "application/octet-stream")
-			.with_header("Cache-Control", "no-store")
-			.with_body(bytes)),
-		Err(error) => crate::http::json::<Value>(Err(error)),
-	}
+	let (tenant, size, entry) = match resolved {
+		Ok(found) => found,
+		Err(error) => return crate::http::json::<Value>(Err(error)),
+	};
+	let (mut writer, reader) = tokio::io::duplex(128 * 1024);
+	let (status_tx, status_rx) = tokio::sync::oneshot::channel::<crate::Result<u64>>();
+	let stream_runtime = runtime.clone();
+	tokio::spawn(async move {
+		let result = run_outside(async move |outside| {
+			acp_control::stream_blob_entry(
+				outside,
+				&stream_runtime.store,
+				&tenant,
+				&entry,
+				&mut writer,
+			)
+			.await
+		})
+		.await;
+		let _ = status_tx.send(result);
+	});
+	let stream = futures_util::stream::try_unfold(
+		(reader, Some(status_rx), false),
+		|(mut reader, mut status_rx, done)| async move {
+			if done {
+				return Ok(None);
+			}
+			let mut data = vec![0; 128 * 1024];
+			let count = reader
+				.read(&mut data)
+				.await
+				.map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+			if count > 0 {
+				data.truncate(count);
+				return Ok(Some((Bytes::from(data), (reader, status_rx, false))));
+			}
+			if let Some(rx) = status_rx.take() {
+				match rx.await {
+					Ok(Ok(_)) => Ok(None),
+					Ok(Err(err)) => Err(Box::new(std::io::Error::other(err.to_string()))
+						as Box<dyn std::error::Error + Send + Sync>),
+					Err(_) => Err(Box::new(std::io::Error::other(
+						"ACP input stream task terminated unexpectedly",
+					)) as Box<dyn std::error::Error + Send + Sync>),
+				}
+			} else {
+				Ok(None)
+			}
+		},
+	);
+	Ok(Response::new(StatusCode::OK)
+		.with_stream(stream)
+		.with_header("Content-Type", "application/octet-stream")
+		.with_header("Content-Length", &size.to_string())
+		.with_header("Cache-Control", "no-store"))
 }
 
 #[put(
