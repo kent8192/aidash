@@ -96,7 +96,7 @@ fn root_completion_refusals_stand_alone_without_disclosing_the_quote() {
 			.refused(),
 			"plan_task_owes_observation",
 			"reader",
-			"A planned Task still needs its declared Duty observation.",
+			"The Topology waits for an event of the Duty quoted here, and none has come.",
 		),
 	] {
 		let result = serde_json::to_value(refusal.nothing_ran()).unwrap();

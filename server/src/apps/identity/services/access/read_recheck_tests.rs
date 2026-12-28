@@ -6589,7 +6589,8 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.execute(f.driver())
 		.await
 		.unwrap();
-	let binding = json!({"binding_snapshot": {
+	let mut context = serde_json::to_value(aidash_domain::context::Context::default()).unwrap();
+	context["binding_snapshot"] = json!({
 		"schema_version": 1,
 		"agent": {
 			"registry_deployment": DEPLOYMENT,
@@ -6600,7 +6601,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		"bindings": [],
 		"definitions": [],
 		"agent_plugins": []
-	}});
+	});
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	crate::database::lock_order::execute_update_for_mode(
 		tx.as_mut(),
@@ -6610,7 +6611,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		true,
 		|update| {
 			update
-				.value(Alias::new("context"), binding)
+				.value(Alias::new("context"), context)
 				.and_where(Expr::col("id").eq(Expr::value(f.run)));
 		},
 	)

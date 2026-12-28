@@ -971,12 +971,19 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		)
 		.await
 		.unwrap();
+	// A lease change on a Run with inputs is a worker's write.
+	let mut tx = rig.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.input_ledger_worker = 'true'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	sqlx::query("UPDATE task_executions SET lease_owner=$2 WHERE id=$1")
 		.bind(run.id)
 		.bind(owner)
-		.execute(rig.store.pool.fixture_driver())
+		.execute(&mut *tx)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
 	let mut resumed = crate::database::test_root(async |outside| {
 		rig.store.run(outside, &rig.scope, run.id).await
 	})
@@ -1702,7 +1709,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		del_tx.as_mut(),
 		"acme",
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 		7,
@@ -1768,7 +1775,7 @@ async fn tenant_deletion_sets_explicit_provenance_and_blocks_intervention_delive
 		restore_tx.as_mut(),
 		&deletion,
 		DeletionActor {
-			kind: Actor::TenantAdministrator,
+			kind: Actor::DeploymentAdministrator,
 			identity: None,
 		},
 	)
@@ -2202,8 +2209,14 @@ impl Readers {
 	) {
 		let before = self.persisted_run(run.id).await;
 		let result = self.store.save_run(&self.scope, run, worker, event).await;
+		// The Run row references its human request, so the database refuses a
+		// missing one before the resolver check reads it.
 		assert!(
-			matches!(&result,Err(crate::Error::Conflict(message)) if message.contains(expected)),
+			match &result {
+				Err(crate::Error::Conflict(message)) => message.contains(expected),
+				Err(error) => expected == "HumanRequest" && error.has_database_code("23503"),
+				Ok(_) => false,
+			},
 			"expected {expected} conflict, got {result:?}"
 		);
 		assert_eq!(self.persisted_run(run.id).await, before);
