@@ -3503,7 +3503,8 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 			"usage.complete",
 			"reservation.settle",
 			"authority.resume",
-			"save"
+			"save",
+			"authority.release"
 		]
 	);
 	assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
