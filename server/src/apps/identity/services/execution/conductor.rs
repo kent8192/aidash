@@ -160,12 +160,6 @@ impl Saved {
 			.map(|req| req.producer.participant.as_str())
 	}
 
-	/// The number of the last event in this team's journal.
-	#[cfg(test)]
-	pub(crate) fn sequence(&self) -> u64 {
-		self.state.sequence
-	}
-
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations

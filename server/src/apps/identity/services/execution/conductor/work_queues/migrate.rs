@@ -1530,9 +1530,7 @@ pub(super) async fn deliver_carried_text(
 mod tests {
 	use super::*;
 	use aidash_domain::{
-		conductor_request::{
-			ConductorRequestId, ConductorRequestKind, JournalLink, OpenRequest, RequestOrigin,
-		},
+		conductor_request::{ConductorRequestKind, JournalLink, OpenRequest, RequestOrigin},
 		topology::work_queue::execution::ItemSource,
 	};
 

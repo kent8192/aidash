@@ -2,7 +2,6 @@ use super::{generate, show};
 use crate::Error;
 use crate::apps::operations::serializers::deployment::DeploymentKeySettings;
 use crate::bootstrap::configure_deployment_key;
-use std::path::Path;
 
 fn file(name: &str) -> DeploymentKeySettings {
 	serde_json::from_value(serde_json::json!({ "file": name })).unwrap()
