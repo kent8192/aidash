@@ -162,7 +162,8 @@ pub(super) fn migration() -> Migration {
 						ModelEnumValue::String("awaiting_review".to_string()),
 						ModelEnumValue::String("failed".to_string()),
 						ModelEnumValue::String("finished".to_string()),
-						ModelEnumValue::String("pending".to_string())
+						ModelEnumValue::String("pending".to_string()),
+						ModelEnumValue::String("superseded".to_string())
 					],
 				},
 			},
