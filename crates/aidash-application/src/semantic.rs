@@ -256,15 +256,15 @@ async fn prepare_index(
 						None
 					}
 					Err(_) => {
-						let (attempts, delay) = indexing::retry(entry.attempts);
-						scope.failed(id, attempts, delay).await?;
+						let failure = indexing::IndexFailure::after(entry.attempts);
+						scope.failed(id, failure).await?;
 						scope
 							.history(
 								thread,
 								id,
 								entry.revision,
 								"ERROR",
-								"image source unavailable; durable retry scheduled",
+								failure.detail("image source unavailable; durable retry scheduled"),
 							)
 							.await?;
 						return Ok(PreparedIndexOutcome::Handled);
@@ -288,7 +288,7 @@ async fn prepare_index(
 			)
 			.await?;
 		scope.retire_points(id).await?;
-		if entry.state != "REVOKED" {
+		if entry.state != indexing::EntryState::Revoked {
 			scope
 				.history(
 					thread,
@@ -453,15 +453,15 @@ async fn publish_index(
 				.await?;
 		}
 		Err(_) => {
-			let (attempts, delay) = indexing::retry(entry.attempts);
-			scope.failed(id, attempts, delay).await?;
+			let failure = indexing::IndexFailure::after(entry.attempts);
+			scope.failed(id, failure).await?;
 			scope
 				.history(
 					thread,
 					id,
 					entry.revision,
 					"ERROR",
-					"indexing failed; durable retry scheduled",
+					failure.detail("indexing failed; durable retry scheduled"),
 				)
 				.await?;
 		}

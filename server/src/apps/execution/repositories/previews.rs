@@ -366,7 +366,7 @@ impl application::Scope for Scope<'_> {
 			.pop()
 			.ok_or_else(|| NativeError::NotFound("live preview unavailable".into()))?;
 		let live = super::live_previews::domain(row)?;
-		if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+		if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 			return Err(NativeError::NotFound("live preview unavailable".into()).into());
 		}
 		authorize_live(self.access, live.run_id)
@@ -1058,13 +1058,12 @@ impl Gateway {
 							aidash_domain::ForbiddenReason::NotVisible,
 						))?;
 					let mut live = super::live_previews::domain(row)?;
-					if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+					if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 						return Err(NativeError::ForbiddenBecause(
 							aidash_domain::ForbiddenReason::AuthorityChanged,
 						));
 					}
-					if let Some(reason) = live.expired(now) {
-						live.stopping(reason);
+					if live.tick(now) {
 						CoreLivePreviews::objects()
 							.save_with_executor(
 								&mut **access.tx,
@@ -1105,7 +1104,7 @@ impl Gateway {
 						Err(error) => return Err(error),
 					}
 					if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
-						live.last_request_at = now;
+						live.touched(now);
 						CoreLivePreviews::objects()
 							.save_with_executor(
 								&mut **access.tx,

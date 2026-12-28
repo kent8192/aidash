@@ -93,8 +93,8 @@ pub struct MemoryModelAttempt {
 	pub cycle: i32,
 	#[field(field_type = "text")]
 	pub digest: String,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::ModelAttempt,
 	#[field]
 	pub tokens: i64,
 	#[field]
@@ -152,8 +152,8 @@ pub struct MemoryEngineJob {
 	pub input: Json<Value>,
 	#[field]
 	pub authority: Json<Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::EngineState,
 	#[field]
 	pub attempts: i32,
 	#[field(null = true)]

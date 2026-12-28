@@ -27,7 +27,7 @@ pub trait JournalScope: Send {
 		id: Uuid,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: aidash_domain::semantic::remote::journal::OperationState,
 		error: &str,
 	) -> Result<()>;
 	async fn activate(&mut self, id: Uuid, attempt: &Attempt, record: &Record) -> Result<()>;
@@ -41,7 +41,7 @@ pub trait JournalScope: Send {
 		record: &Record,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: aidash_domain::semantic::remote::journal::OperationState,
 		error: &str,
 	) -> Result<()>;
 	async fn fail_attempt(&mut self, attempt: &Attempt, error: &str) -> Result<()>;

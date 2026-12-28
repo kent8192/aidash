@@ -1,6 +1,7 @@
 //! Duty Triggers other than the clock, the events they bring and the bookings
 //! a Task makes for the next event of a trigger (#1011, ADR 0142).
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::duties::delivery;
 use aidash_domain::duties::events::{
 	DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy,
 };
@@ -1234,16 +1235,19 @@ pub(crate) async fn deliver_to(
 	event: &TopicEvent<'_>,
 	cause: &EventCause,
 ) -> Result<Delivered> {
-	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+	use aidash_domain::duties::delivery::Intake;
 	let mut delivered = Delivered::default();
 	for (sub, duty) in receivers {
 		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 			continue;
 		}
 		delivered.receivers += 1;
-		if has_event_id(tx, tenant, duty.id, event.event_id).await? {
+		let Intake::Record { outcome, reason } = Intake::observe(
+			has_event_id(tx, tenant, duty.id, event.event_id).await?,
+			cause.chain_depth,
+		) else {
 			continue;
-		}
+		};
 		let row = DutyEvent {
 			id: Uuid::now_v7(),
 			duty_id: duty.id,
@@ -1262,18 +1266,14 @@ pub(crate) async fn deliver_to(
 			received_at: event.received_at,
 			payload: event.payload.clone(),
 			payload_visible: false,
-			outcome: if too_deep {
-				EventOutcome::Skipped
-			} else {
-				EventOutcome::Pending
-			},
-			reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+			outcome,
+			reason,
 			task_id: None,
 			router: None,
 		};
 		insert_event(tx, tenant, duty.thread_id, &row, None, event.storage).await?;
 		delivered.recorded += 1;
-		if !too_deep {
+		if outcome == EventOutcome::Pending {
 			delivered.wake.push(duty.id);
 		}
 	}
@@ -1340,7 +1340,7 @@ pub(crate) async fn enqueue(
 	let id = Uuid::now_v7();
 	let event_id = event_id.unwrap_or(id);
 	let chain_depth = cause.map_or(0, |c| c.chain_depth);
-	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+	let (outcome, reason) = delivery::initial_outcome(chain_depth);
 	let event = DutyEvent {
 		id,
 		duty_id: duty,
@@ -1359,12 +1359,8 @@ pub(crate) async fn enqueue(
 		received_at,
 		payload,
 		payload_visible: true,
-		outcome: if too_deep {
-			EventOutcome::Skipped
-		} else {
-			EventOutcome::Pending
-		},
-		reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+		outcome,
+		reason,
 		task_id: None,
 		router: None,
 	};
@@ -1481,10 +1477,13 @@ pub(crate) async fn reschedule_retry(
 	else {
 		return Ok(());
 	};
-	row.attempts = row.attempts.saturating_add(1);
-	let shift = (row.attempts - 1).clamp(0, 9) as u32;
-	let delay_secs = (1_i64 << shift).min(300);
-	row.next_retry_at = Some(now + chrono::Duration::seconds(delay_secs));
+	let Some((attempts, retry)) =
+		delivery::missed_start(EventOutcome::parse(&row.outcome)?, row.attempts, now)
+	else {
+		return Ok(());
+	};
+	row.attempts = attempts;
+	row.next_retry_at = Some(retry);
 	DutyEventRecord::objects()
 		.save_with_executor(tx, &row)
 		.await
@@ -1519,7 +1518,13 @@ pub(crate) async fn mark_task_failed(
 	)
 	.await?;
 	for mut row in rows {
-		row.outcome = EventOutcome::Failed.as_str().to_owned();
+		row.outcome = delivery::transition(
+			EventOutcome::parse(&row.outcome)?,
+			EventOutcome::Failed,
+			Some(task_id),
+		)?
+		.as_str()
+		.to_owned();
 		if row.reason.is_none() {
 			row.reason = Some("the started Task failed".into());
 		}
@@ -2283,7 +2288,12 @@ pub(crate) async fn update_event(
 	else {
 		return Ok(());
 	};
-	set_outcome(&mut row, event.outcome);
+	let next_outcome = delivery::transition(
+		EventOutcome::parse(&row.outcome)?,
+		event.outcome,
+		event.task_id,
+	)?;
+	set_outcome(&mut row, next_outcome);
 	row.reason = event.reason.clone();
 	row.task_id = event.task_id;
 	row.run_id = run;
@@ -2488,11 +2498,12 @@ pub(crate) async fn conclude(
 	else {
 		return Ok(());
 	};
-	if outcome == EventOutcome::Pending {
+	let next_outcome = delivery::transition(EventOutcome::parse(&row.outcome)?, outcome, task)?;
+	if next_outcome == EventOutcome::Pending {
 		// It waits again, so its next Requester is checked again.
 		row.payload_visible = EventSource::parse(&row.source)?.readable_on_arrival();
 	}
-	set_outcome(&mut row, outcome);
+	set_outcome(&mut row, next_outcome);
 	row.reason = reason;
 	row.task_id = task;
 	row.run_id = run;

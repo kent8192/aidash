@@ -613,8 +613,8 @@ impl Models {
 					"memory model request changed during replay".into(),
 				));
 			}
-			let state = attempt.try_get::<String>("state")?;
-			if state == "purged"
+			let state = attempt.try_get::<ModelAttempt>("state")?;
+			if state == ModelAttempt::Purged
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::days(i64::from(self.policy.retention.model_result_days))
 					<= now
@@ -623,7 +623,11 @@ impl Models {
 					"memory model result expired or was purged; use a new operation".into(),
 				));
 			}
-			if state == "pending"
+			// At most one live call. An expired attempt remains fully charged.
+			// Until its deadline passes the attempt may still answer, so a Run
+			// replaying it waits as `Pending`, which spends none of its outage
+			// retries (#233); only the next failed attempt counts as one.
+			if state == ModelAttempt::Pending
 				&& attempt.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
 					> now
@@ -632,13 +636,13 @@ impl Models {
 					crate::semantic::remote::Failure::Pending,
 				));
 			}
-			if withdrawn && state == "complete" {
+			if withdrawn && state == ModelAttempt::Complete {
 				withdrawn_answers.push(attempt.try_get::<Uuid>("id")?);
 			}
 			if !withdrawn {
 				// Only the same request can reopen its logical model call or reuse its answer.
 				prior_attempts.push(attempt.try_get("id")?);
-				if state == "complete" && cached.is_none() {
+				if state == ModelAttempt::Complete && cached.is_none() {
 					cached = Some((attempt.try_get::<Value>("output")?, saw));
 				}
 			}
@@ -801,13 +805,13 @@ impl Models {
 		)
 		.await?;
 		let encoded = serde_json::to_value(output)?;
-		if attempt.try_get::<String>("state")? == "complete" {
+		if attempt.try_get::<ModelAttempt>("state")? == ModelAttempt::Complete {
 			if attempt.try_get::<Value>("output")? != encoded {
 				return Err(Error::Conflict("memory attempt settlement changed".into()));
 			}
 			return tx.commit().await;
 		}
-		if attempt.try_get::<String>("state")? != "pending" {
+		if !attempt.try_get::<ModelAttempt>("state")?.accepts_receipt() {
 			return Err(Error::Conflict("memory attempt reservation changed".into()));
 		}
 		let tokens = op
@@ -1239,3 +1243,5 @@ mod replay_tests {
 		assert_eq!(one_day(None, None), None);
 	}
 }
+
+use aidash_domain::memory::pipeline::ModelAttempt;

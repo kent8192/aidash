@@ -7,6 +7,7 @@ use crate::{
 	registry::DefinitionValidation,
 };
 use aidash_domain::ForbiddenReason;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task, TaskStatus,
 	approval_rules::{
@@ -665,9 +666,9 @@ pub async fn create_for(
 		Resolution::Approve(_) | Resolution::Ask | Resolution::Judge | Resolution::Proceed => None,
 	};
 	let status = if !policy.spec.approval_required || given.is_some() {
-		"QUEUED"
+		GenerationStatus::Queued
 	} else {
-		"PENDING_APPROVAL"
+		GenerationStatus::PendingApproval
 	};
 	let lifetime_seconds = foreign.map_or(policy.spec.limits.lifetime(), |intent| {
 		(intent.expires_at - scope.now())
@@ -694,7 +695,9 @@ pub async fn create_for(
 		// The request is recorded as asked, then as approved by the person whose
 		// rule or mode gave the approval.
 		Some(by) => {
-			scope.history(id, "PENDING_APPROVAL", reason).await?;
+			scope
+				.history(id, GenerationStatus::PendingApproval, reason)
+				.await?;
 			scope
 				.history(id, status, &format!("approved in advance through {by}"))
 				.await?;
