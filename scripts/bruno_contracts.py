@@ -54,6 +54,8 @@ PEER = {
     "Authorization": "Bearer not-a-federation-token",
     "X-Aidash-Protocol": "0.6",
 }
+# The token prefix with a payload no server signed.
+ACP_OPERATION = {"Authorization": "Bearer aidash-acp-op-v1.e30.e30"}
 COOKIE = {
     "Cookie": "{{session_cookie}}",
     "Origin": "{{browser_origin}}",
@@ -939,6 +941,18 @@ def render():
                 headers=PEER,
                 immutable=method != "GET",
             )
+            continue
+        if path.startswith("/internal/acp/"):
+            # Only the token minted for one Operation opens these routes (ADR
+            # 0279). No public response carries that token, so these scenarios
+            # prove that nothing else is admitted.
+            for label, headers in [
+                ("Require the Operation token", {}),
+                ("Refuse an Operation token that does not verify", ACP_OPERATION),
+                ("Refuse a Subject Credential", SUBJECT),
+                ("Refuse a Deployment Administrator", DEPLOYMENT_ADMINISTRATOR),
+            ]:
+                add(endpoint, label, 401, headers=headers, immutable=method != "GET")
             continue
         if path == "/api/tenants" and method == "POST":
             # The creation API authenticates itself, after parsing the body.
