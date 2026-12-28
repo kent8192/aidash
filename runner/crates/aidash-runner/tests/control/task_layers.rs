@@ -376,6 +376,104 @@ async fn a_copy_that_breaks_off_is_no_whole_archive() {
 	assert!(whole.complete && whole.body == archive);
 }
 
+/// Non-final `SnapshotRequest::Layer` checkpoints (`Checkpoint::Stint` /
+/// `Copy`, as emitted by `ports::capabilities::runner::layer_snapshot`) must
+/// leave active commands running and command admission open; only
+/// `Checkpoint::Final` closes admission and quiesces active commands before
+/// streaming the first byte (ADR 0278).
+#[tokio::test]
+async fn a_non_final_layer_checkpoint_keeps_commands_running_and_admission_open() {
+	let rig = Rig::new().await;
+	let (pod, claim) = rig.running().await;
+	let first = accepted(&rig.server, &request("command_submit")).await;
+	let first_id = first["operation_id"].as_str().unwrap().to_owned();
+	*rig.cluster.layer.lock().unwrap() = Some(cluster::archive_of(&vec![3; 64 << 10]));
+
+	let mut stint_layer = rig.checkpoint("layer_checkpoint_final", &claim);
+	stint_layer["body"]["checkpoint"] = json!({"of": "stint", "id": Uuid::from_u128(99)});
+	let (mut conn, mut raw, gate) = rig.start_copy(&stint_layer).await;
+	gate.notify_one();
+	timeout(Duration::from_secs(10), conn.read_to_end(&mut raw))
+		.await
+		.unwrap()
+		.unwrap();
+	let answer = Answer::read(&raw);
+	assert_eq!(answer.status, 200);
+	assert!(answer.complete);
+
+	// No helper `stop` call was sent for the active command, and the Pod's
+	// command-admission annotation was never flipped to "0".
+	let commands = rig.cluster.commands.lock().unwrap().clone();
+	assert!(
+		!commands
+			.iter()
+			.any(|cmd| cmd.iter().any(|s| s == "stop") && cmd.iter().any(|s| s == &first_id)),
+		"non-final Layer checkpoint must not stop active commands: {commands:?}"
+	);
+	let admission = rig
+		.cluster
+		.pod(&pod)
+		.unwrap()
+		.metadata
+		.annotations
+		.unwrap_or_default()
+		.get("aidash.run/command-admission")
+		.cloned();
+	assert_ne!(
+		admission.as_deref(),
+		Some("0"),
+		"non-final Layer checkpoint must not close command admission"
+	);
+
+	// A new command is still accepted afterwards.
+	let mut second_req = request("command_submit");
+	second_req["body"]["operation_id"] = json!(Uuid::from_u128(100));
+	let second = accepted(&rig.server, &second_req).await;
+	assert_eq!(second["status"], "accepted");
+}
+
+#[tokio::test]
+async fn a_final_layer_checkpoint_closes_admission_and_quiesces_before_first_byte() {
+	let rig = Rig::new().await;
+	let (pod, claim) = rig.running().await;
+	let first = accepted(&rig.server, &request("command_submit")).await;
+	let first_id = first["operation_id"].as_str().unwrap().to_owned();
+	*rig.cluster.layer.lock().unwrap() = Some(cluster::archive_of(&vec![5; 64 << 10]));
+
+	let final_layer = rig.checkpoint("layer_checkpoint_final", &claim);
+	let (mut conn, mut raw, gate) = rig.start_copy(&final_layer).await;
+	// Already closed and quiesced before releasing the rest of the stream.
+	let commands = rig.cluster.commands.lock().unwrap().clone();
+	assert!(
+		commands
+			.iter()
+			.any(|cmd| cmd.iter().any(|s| s == "stop") && cmd.iter().any(|s| s == &first_id)),
+		"final Layer checkpoint must quiesce active commands before first byte: {commands:?}"
+	);
+	let admission = rig
+		.cluster
+		.pod(&pod)
+		.unwrap()
+		.metadata
+		.annotations
+		.unwrap_or_default()
+		.get("aidash.run/command-admission")
+		.cloned();
+	assert_eq!(admission.as_deref(), Some("0"));
+	let mut second_req = request("command_submit");
+	second_req["body"]["operation_id"] = json!(Uuid::from_u128(101));
+	assert_eq!(send(&rig.server, &second_req).await.0, 409);
+
+	gate.notify_one();
+	timeout(Duration::from_secs(10), conn.read_to_end(&mut raw))
+		.await
+		.unwrap()
+		.unwrap();
+	let answer = Answer::read(&raw);
+	assert_eq!(answer.status, 200);
+	assert!(answer.complete);
+}
+
 #[tokio::test]
 async fn a_checkpoint_needs_the_layer_and_the_current_generation() {
 	let rig = Rig::new().await;

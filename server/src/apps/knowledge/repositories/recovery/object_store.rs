@@ -328,6 +328,7 @@ impl MemoryRecovery for ObjectStorageRecovery {
 			.await
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
 		if ledger.restoring {
+			super::history::notify_closed("restoring");
 			return Err(aidash_application::Error::MemoryClosed);
 		}
 		Ok(())
@@ -339,6 +340,7 @@ impl MemoryRecovery for ObjectStorageRecovery {
 	) -> aidash_application::Result<BTreeMap<Uuid, Vec<SourceRevocationKind>>> {
 		let ledger = self.load_fresh().await?;
 		if ledger.restoring {
+			super::history::notify_closed("restoring");
 			return Err(aidash_application::Error::MemoryClosed);
 		}
 		Ok(sources

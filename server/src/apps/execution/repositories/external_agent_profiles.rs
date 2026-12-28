@@ -2529,6 +2529,66 @@ pub(crate) async fn save_session_archive_with(
 	Ok(saved)
 }
 
+pub(crate) enum CommitStagedOutputResult {
+	Committed(StoredBlobEntry),
+	AlreadyCommitted(StoredBlobEntry),
+}
+
+/// Atomically publish an assembled ACP output blob, convert its chunk
+/// references, record `staged_outputs[file_id]`, and remove
+/// `staged_output_chunks[file_id]` while holding the Profile row lock
+/// (`ExternalAgentProfiles`, rank 2005) before blob/quota conversion (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_staged_output_with(
+	tx: &mut crate::database::native::Transaction,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	file_id: Uuid,
+	expected_chunks: &std::collections::BTreeMap<u64, StoredBlobEntry>,
+	mut entry: StoredBlobEntry,
+	now: DateTime<Utc>,
+	on_publish: impl for<'a> FnOnce(
+		&'a mut crate::database::native::Transaction,
+		String,
+		std::collections::BTreeSet<String>,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<Option<i64>>> + Send + 'a>,
+	>,
+) -> Result<CommitStagedOutputResult> {
+	let Some(mut locked) = Locked::load(tx.as_mut(), profile).await? else {
+		return Err(Error::NotFound("ACP control job not registered".into()));
+	};
+	let job = locked
+		.state
+		.direct_control_jobs
+		.get_mut(&operation_id)
+		.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+	let Some(current_chunks) = job.staged_output_chunks.get(&file_id) else {
+		if let Some(existing) = job.staged_outputs.get(&file_id)
+			&& existing.size == entry.size
+			&& existing.digest == entry.digest
+		{
+			return Ok(CommitStagedOutputResult::AlreadyCommitted(existing.clone()));
+		}
+		return Err(Error::NotFound("no staged chunks for ACP output".into()));
+	};
+	if current_chunks != expected_chunks {
+		return Err(Error::Conflict("ACP_OUTPUT_CHUNKS_CHANGED".into()));
+	}
+	let chunk_prefix = format!("{operation_id}/{file_id}/%");
+	let chunk_digests: std::collections::BTreeSet<String> =
+		current_chunks.values().map(|c| c.digest.clone()).collect();
+	if let Some(storage_generation) = on_publish(tx, chunk_prefix, chunk_digests).await? {
+		entry.storage_generation = Some(storage_generation);
+	}
+	let saved = entry.clone();
+	job.staged_outputs.insert(file_id, entry);
+	job.staged_output_chunks.remove(&file_id);
+	job.updated_at = now;
+	locked.save(tx.as_mut(), now).await?;
+	Ok(CommitStagedOutputResult::Committed(saved))
+}
+
 /// Read the current `ProfileCoordinatorState` and `credential_generation` under
 /// the Profile row lock without creating a row if none exists.
 pub(crate) async fn read_profile_state<T>(

@@ -98,22 +98,26 @@ pub struct PruneReport {
 	pub stale: Vec<Uuid>,
 }
 
-pub async fn prune_remote(
-	_store: &Store,
-	_remote: Arc<dyn RecoveryObjects>,
-) -> Result<PruneReport> {
+pub fn emit_prune_succeeded() -> PruneReport {
 	tracing::info!(
 		event = "memory_recovery_prune_succeeded",
 		"memory recovery remote pruning succeeded"
 	);
-	Ok(PruneReport {
+	PruneReport {
 		event: "memory_recovery_prune_succeeded",
 		stale_count: 0,
 		complete: true,
 		deleted: 0,
 		failed: 0,
 		stale: Vec::new(),
-	})
+	}
+}
+
+pub async fn prune_remote(
+	_store: &Store,
+	_remote: Arc<dyn RecoveryObjects>,
+) -> Result<PruneReport> {
+	Ok(emit_prune_succeeded())
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -47,7 +47,13 @@ impl Controller {
 		request: TaskRequest<SnapshotRequest>,
 	) -> Reply<Body> {
 		let p = accept(task, &request)?;
-		let is_final = matches!(&request.request, SnapshotRequest::Layer { .. });
+		let is_final = matches!(
+			&request.request,
+			SnapshotRequest::Layer {
+				checkpoint: aidash_runner_protocol::task::Checkpoint::Final(_),
+				..
+			}
+		);
 		if let SnapshotRequest::Layer {
 			task_generation, ..
 		} = &request.request

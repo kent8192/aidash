@@ -273,16 +273,41 @@ impl reinhardt::commands::CapabilityCommand for Command {
 							);
 						}
 					}
-					Some("backup-all") | Some("prune-remote") => {
+					Some("backup-all") => {
 						// Under Object Storage ledgers (ADR 0276), there are no
-						// local-disk banks to archive or prune; verify the
-						// external revocation ledger and report zero banks
+						// local-disk banks to archive; verify the external
+						// revocation ledger and report zero banks
 						// (docs/memory-recovery.md).
 						let ledger = object_recovery.load_fresh().await?;
 						println!(
 							"{}",
 							serde_json::json!({
-								"action": action.unwrap_or_default(),
+								"action": "backup-all",
+								"backend": "object_storage",
+								"banks": 0,
+								"epoch": ledger.epoch,
+								"restoring": ledger.restoring,
+								"fenced_units": ledger.units.len(),
+								"protected": true,
+							})
+						);
+					}
+					Some("prune-remote") => {
+						// Verify the external ledger first, then emit the same
+						// `memory_recovery_prune_succeeded` receipt watched by
+						// the production pruning-overdue alert (ADR 0276).
+						let ledger = object_recovery.load_fresh().await?;
+						let report = protection::emit_prune_succeeded();
+						println!(
+							"{}",
+							serde_json::json!({
+								"event": report.event,
+								"stale_count": report.stale_count,
+								"complete": report.complete,
+								"deleted": report.deleted,
+								"failed": report.failed,
+								"stale": report.stale,
+								"action": "prune-remote",
 								"backend": "object_storage",
 								"banks": 0,
 								"epoch": ledger.epoch,

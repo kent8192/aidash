@@ -2068,43 +2068,124 @@ pub(crate) async fn commit_output(
 		.seek(std::io::SeekFrom::Start(0))
 		.await
 		.map_err(map_spool_io)?;
-	let holder_id = format!("{}/{file_id}", claims.operation_id);
-	let chunk_prefix = format!("{}/{file_id}/%", claims.operation_id);
-	let chunk_digests: std::collections::BTreeSet<String> =
-		chunks.values().map(|c| c.digest.clone()).collect();
-	let entry = put_raw_blob_from_reader_inner(
+	let entry = commit_assembled_output_atomically(
 		outside,
 		&runtime.store,
-		&claims.tenant,
-		"acp_output",
-		&holder_id,
+		&profile,
+		claims.operation_id,
+		file_id,
+		&chunks,
 		actual_digest,
 		expected_size,
 		Box::pin(temp_file),
-		Some((&chunk_prefix, &chunk_digests)),
+		Utc::now(),
+		|| Ok(()),
 	)
 	.await?;
-	let now = Utc::now();
-	let digest = entry.digest.clone();
-	let size = entry.size;
-	runtime
-		.store
-		.control_pool
+	Ok(json!({ "stored": true, "digest": entry.digest, "size": entry.size }))
+}
+
+/// Upload an assembled ACP output object and publish its blob, chunk-reference
+/// conversion, and `direct_control_jobs` metadata inside one transaction
+/// (`ExternalAgentProfiles` -> sorted `AdvisoryBlob` -> `CoreBlobs` ->
+/// `core_quotas`). Any failure rolls back the entire transaction and cleans up
+/// the uploaded blob and reservation (ADR 0279).
+#[allow(clippy::too_many_arguments)]
+async fn commit_assembled_output_atomically(
+	outside: &mut OutsideTx,
+	store: &Store,
+	profile: &AcpProfileKey,
+	operation_id: Uuid,
+	file_id: Uuid,
+	expected_chunks: &std::collections::BTreeMap<u64, StoredBlobEntry>,
+	actual_digest: Digest,
+	expected_size: u64,
+	reader: aidash_application::ports::blob_store::BlobReader,
+	now: DateTime<Utc>,
+	before_save: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<StoredBlobEntry> {
+	let tenant = profile.tenant.as_str();
+	let digest_str = actual_digest.to_string();
+	let size_i64 = i64::try_from(expected_size)
+		.map_err(|_| Error::Invalid("ACP output file exceeds limit".into()))?;
+	let ref_id = Uuid::new_v4();
+	let reservation_id = Uuid::new_v4();
+	let target_storage_gen = super::super::repositories::blob_fencing::fresh_generation();
+	let reservation = reserve_and_upload_acp_blob(
+		outside,
+		store,
+		tenant,
+		actual_digest,
+		&digest_str,
+		expected_size,
+		size_i64,
+		target_storage_gen,
+		reservation_id,
+		reader,
+	)
+	.await?;
+	let candidate = StoredBlobEntry {
+		digest: digest_str.clone(),
+		size: expected_size,
+		storage_generation: Some(target_storage_gen.get()),
+	};
+	let scope = TenancyScope::tenant(tenant)?;
+	let redundant = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let redundant_flag = redundant.clone();
+	let holder_id = format!("{operation_id}/{file_id}");
+	let tenant_owned = tenant.to_owned();
+	let publish_result = store
+		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
-				let job = state
-					.direct_control_jobs
-					.get_mut(&claims.operation_id)
-					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
-				job.staged_outputs.insert(file_id, entry);
-				job.staged_output_chunks.remove(&file_id);
-				job.updated_at = now;
-				Ok(())
-			})
+			external_agent_profiles::commit_staged_output_with(
+				tx,
+				profile,
+				operation_id,
+				file_id,
+				expected_chunks,
+				candidate,
+				now,
+				move |tx, chunk_prefix, chunk_digests| {
+					Box::pin(async move {
+						let targets = [("acp_output_chunk", chunk_prefix.as_str(), true)];
+						let (chosen, was_redundant) = publish_acp_blob_tx(
+							tx,
+							&tenant_owned,
+							"acp_output",
+							&holder_id,
+							&digest_str,
+							size_i64,
+							reservation,
+							ref_id,
+							&targets,
+							&chunk_digests,
+						)
+						.await?;
+						before_save()?;
+						redundant_flag.store(was_redundant, std::sync::atomic::Ordering::Release);
+						Ok(Some(chosen.get()))
+					})
+				},
+			)
 			.await
 		})
-		.await?;
-	Ok(json!({ "stored": true, "digest": digest, "size": size }))
+		.await;
+	let (saved, already_committed) = match publish_result {
+		Ok(external_agent_profiles::CommitStagedOutputResult::Committed(entry)) => (entry, false),
+		Ok(external_agent_profiles::CommitStagedOutputResult::AlreadyCommitted(entry)) => {
+			(entry, true)
+		}
+		Err(err) => {
+			cleanup_acp_upload(outside, store, tenant, actual_digest, reservation).await;
+			return Err(err);
+		}
+	};
+	if already_committed
+		|| (reservation.is_uploaded() && redundant.load(std::sync::atomic::Ordering::Acquire))
+	{
+		cleanup_acp_upload(outside, store, tenant, actual_digest, reservation).await;
+	}
+	Ok(saved)
 }
 
 /// Stream an output file previously uploaded by `aidash-acp control` directly
@@ -3696,5 +3777,186 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		assert_eq!(decrypted, b"login-v2");
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn commit_output_rolls_back_chunks_and_quota_on_metadata_failure_and_retries_idempotently(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-atomic-commit-output";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-atomic-commit-output").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut cfg = (*store.capabilities.0).clone();
+		cfg.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(cfg).unwrap().with_blob_store(blobs);
+		set_retained_limit(&store, tenant, 4096).await;
+
+		let profile = AcpProfileKey::new(tenant.into(), "alice".into(), Harness::Codex).unwrap();
+		let scope = TenancyScope::tenant(tenant).unwrap();
+		let now = Utc::now();
+		let job_id = Uuid::new_v4();
+		let file_id = Uuid::new_v4();
+		let chunk0 = vec![b'a'; 30];
+		let chunk1 = vec![b'b'; 30];
+		let mut assembled = Vec::with_capacity(60);
+		assembled.extend_from_slice(&chunk0);
+		assembled.extend_from_slice(&chunk1);
+		let assembled_digest = Digest::from_bytes(Sha256::digest(&assembled).into());
+		let chunk_prefix = format!("{job_id}/{file_id}/%");
+
+		let c0 = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{job_id}/{file_id}/0"),
+				chunk0,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let c1 = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_output_chunk",
+				&format!("{job_id}/{file_id}/30"),
+				chunk1,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let mut chunks = BTreeMap::new();
+		chunks.insert(0, c0);
+		chunks.insert(30, c1);
+		let job_state = DirectControlJobState {
+			manifest: EncryptedBundleRef {
+				digest: "m".repeat(64),
+				bytes: 16,
+				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+				generation: 1,
+				storage_generation: None,
+				saved_by_operation_id: None,
+				updated_at: now,
+			},
+			input_blobs: BTreeMap::new(),
+			staged_outputs: BTreeMap::new(),
+			staged_output_chunks: BTreeMap::from([(file_id, chunks.clone())]),
+			permissions: BTreeMap::new(),
+			sign_in_challenge: None,
+			sign_in_callback: None,
+			sign_in_callback_delivered: false,
+			completion: None,
+			updated_at: now,
+		};
+		crate::database::test_root(async |outside| {
+			store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					external_agent_profiles::mutate_profile_state(
+						tx.as_mut(),
+						&profile,
+						now,
+						|state, _| {
+							state.direct_control_jobs.insert(job_id, job_state);
+							Ok(())
+						},
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap();
+		let used_before = used_bytes(&store, tenant).await;
+		assert_eq!(used_before, 60);
+		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix).await, 2);
+
+		// A failure injected after publish_acp_blob_tx must roll back chunk
+		// reference conversion, quota, and metadata together.
+		let err = crate::database::test_root(async |outside| {
+			commit_assembled_output_atomically(
+				outside,
+				&store,
+				&profile,
+				job_id,
+				file_id,
+				&chunks,
+				assembled_digest,
+				60,
+				Box::pin(std::io::Cursor::new(assembled.clone())),
+				now,
+				|| Err(Error::Internal("injected metadata failure".into())),
+			)
+			.await
+		})
+		.await
+		.unwrap_err();
+		assert!(err.to_string().contains("injected metadata failure"));
+		assert_eq!(used_bytes(&store, tenant).await, 60);
+		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix).await, 2);
+
+		// Retry succeeds cleanly and releases both chunk references.
+		let committed = crate::database::test_root(async |outside| {
+			commit_assembled_output_atomically(
+				outside,
+				&store,
+				&profile,
+				job_id,
+				file_id,
+				&chunks,
+				assembled_digest,
+				60,
+				Box::pin(std::io::Cursor::new(assembled.clone())),
+				now,
+				|| Ok(()),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(committed.digest, assembled_digest.to_string());
+		assert_eq!(committed.size, 60);
+		assert_eq!(count_chunk_refs(&store, tenant, &chunk_prefix).await, 0);
+		assert_eq!(used_bytes(&store, tenant).await, 60);
+
+		// Repeating the commit after success returns the same entry with quota unchanged.
+		let repeated = crate::database::test_root(async |outside| {
+			commit_assembled_output_atomically(
+				outside,
+				&store,
+				&profile,
+				job_id,
+				file_id,
+				&chunks,
+				assembled_digest,
+				60,
+				Box::pin(std::io::Cursor::new(assembled)),
+				now,
+				|| Ok(()),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		assert_eq!(repeated, committed);
+		assert_eq!(used_bytes(&store, tenant).await, 60);
 	}
 }

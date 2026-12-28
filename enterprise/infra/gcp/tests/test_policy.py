@@ -250,6 +250,32 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreater(found, 0, "expected to inspect IAM condition expressions")
         self.assertEqual(violations, [], "\n".join(violations))
 
+    def test_memory_recovery_alert_events_are_emitted_by_server(self):
+        import re
+
+        repo_root = Path(__file__).resolve().parents[4]
+        tf = (repo_root / "enterprise" / "infra" / "gcp" / "bootstrap" / "memory_recovery.tf").read_text()
+        events = set(re.findall(r'jsonPayload\.event=\\"(memory_recovery_[a-z_]+)\\"', tf))
+        self.assertTrue(events, "expected memory_recovery alert events in bootstrap/memory_recovery.tf")
+
+        # Pre-existing on develop: `memory_archives` alert ORs this legacy name
+        # with `memory_recovery_command_failed` + `action="backup-all"`.
+        legacy_absent_on_develop = {"memory_recovery_archive_failed"}
+        sources = "\n".join(
+            path.read_text()
+            for path in (repo_root / "server" / "src" / "apps" / "knowledge").rglob("*.rs")
+        )
+        missing = sorted(
+            event
+            for event in events - legacy_absent_on_develop
+            if f'"{event}"' not in sources
+        )
+        self.assertEqual(
+            missing,
+            [],
+            f"Terraform alert events missing from server knowledge sources: {missing}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
