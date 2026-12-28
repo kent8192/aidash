@@ -462,11 +462,7 @@ impl Harness {
 			Command::TakeSnapshot {
 				checkpoint,
 				task_generation,
-			} => match (
-				self.pods.iter().any(|pod| pod.alive),
-				&self.volume,
-				self.fail_next.take(),
-			) {
+			} => match (!self.volume_orphaned(), &self.volume, self.fail_next.take()) {
 				(false, _, _) | (_, None, _) => {
 					// Under ADR 0278, checkpoints stream only from a live Pod.
 					// If the Pod is gone, its Pod-owned ephemeral volume is gone too.
@@ -562,6 +558,14 @@ impl Harness {
 		}
 	}
 
+	/// Whether no Pod that owns the volume runs any more. Another Pod of the
+	/// slot, such as a handed-over predecessor, does not keep it (ADR 0278).
+	fn volume_orphaned(&self) -> bool {
+		self.volume
+			.as_ref()
+			.is_some_and(|(claim, _)| !self.pods.iter().any(|pod| pod.alive && pod.claim == *claim))
+	}
+
 	/// What a freshly started Runner reports from its full listing.
 	fn listing(&mut self) {
 		let mut reactions = Vec::new();
@@ -614,7 +618,7 @@ impl Harness {
 					let uid = pod.uid.clone();
 					// Deleting the Pod garbage-collects its Pod-owned ephemeral
 					// volume (ADR 0278).
-					if !self.pods.iter().any(|other| other.alive)
+					if self.volume_orphaned()
 						&& let Some((_, content)) = self.volume.take()
 					{
 						assert!(
@@ -712,8 +716,15 @@ impl Harness {
 				stop_at: self.now + Duration::seconds(*stop_after),
 			}),
 			Transition::HandOver => {
+				// The successor resumes from the newest copy the server recorded
+				// (ADR 0278). An upload whose report has not arrived is not one.
+				let recorded = self
+					.slot
+					.newest_saved()
+					.and_then(|copy| copy.digest.as_ref())
+					.map_or(0, |digest| self.blob[digest]);
 				if let Some((_, content)) = self.volume.take()
-					&& content != 0 && !self.blob.values().any(|v| *v == content)
+					&& content != recorded
 				{
 					self.lossy = true;
 				}
@@ -756,7 +767,7 @@ impl Harness {
 				if let Some(pod) = self.pods.iter_mut().rev().find(|pod| pod.alive) {
 					pod.alive = false;
 					let (generation, uid) = (pod.generation, pod.uid.clone());
-					if !self.pods.iter().any(|p| p.alive)
+					if self.volume_orphaned()
 						&& self.volume.take().is_some()
 						&& self.slot.layer.state != LayerState::Releasing
 					{
@@ -784,7 +795,7 @@ impl Harness {
 					}
 				}
 				if killed
-					&& !self.pods.iter().any(|p| p.alive)
+					&& self.volume_orphaned()
 					&& self.volume.take().is_some()
 					&& self.slot.layer.state != LayerState::Releasing
 				{
