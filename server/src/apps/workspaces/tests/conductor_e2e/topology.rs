@@ -1190,15 +1190,13 @@ async fn pre_start_image_capability_loss_cancels_affected_item_while_text_siblin
 			.expect("reviewer run_id in judge evidence")
 	};
 
-	let reviewer_run = scenario
-		.runtime
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.id == reviewer_run_id)
-		.expect("recovered reviewer Run");
+	let reviewer_run =
+		test_root(async |outside| scenario.runtime.store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.id == reviewer_run_id)
+			.expect("recovered reviewer Run");
 	let expected_selection = PageImageSelection {
 		visual: None,
 		origin: PageImageOrigin::Drive {
@@ -1723,7 +1721,9 @@ async fn a_planned_workers_approval_moves_the_owning_card_to_your_turn(
 	let store = &scenario.runtime.store;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	loop {
-		let runs = store.runs(&TEST_FIXTURE).await.unwrap();
+		let runs = test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap();
 		if runs.iter().any(|run| {
 			run.id != scenario.run
 				&& common::awaited_tool_call(run).is_some_and(|(_, call)| call.name == "plugin_0")
@@ -2263,7 +2263,9 @@ async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run)
 	let id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let request = loop {
-		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, sender.id).await)
+			.await
+			.unwrap();
 		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		if let aidash_domain::RunState::Waiting(wait) = &run.state
 			&& let aidash_domain::WaitingState::Human {
@@ -2285,15 +2287,17 @@ async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run)
 		"finished"
 	);
 	assert_eq!(
-		store
-			.task(&TEST_FIXTURE, sender.task_id)
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, sender.task_id).await)
 			.await
 			.unwrap()
 			.status,
 		aidash_domain::TaskStatus::Running
 	);
 	assert_eq!(
-		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, id).await)
+			.await
+			.unwrap()
+			.status,
 		aidash_domain::TaskStatus::Open
 	);
 	let (status, page) = common::get(
@@ -2317,7 +2321,10 @@ async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run)
 	.await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
-		store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, id).await)
+			.await
+			.unwrap()
+			.status,
 		aidash_domain::TaskStatus::Abandoned
 	);
 	let (status, result) = common::post(
@@ -2329,7 +2336,9 @@ async fn resolve_pass_child(scenario: &Scenario, worker: &Harness, sender: &Run)
 	.await;
 	assert_eq!(status, 200, "{result}");
 	loop {
-		let run = store.run(&TEST_FIXTURE, sender.id).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, sender.id).await)
+			.await
+			.unwrap();
 		if run.phase().is_terminal() {
 			assert_eq!(run.phase(), RunPhase::Completed, "{:?}", run.causes);
 			break;
@@ -2408,7 +2417,10 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	let sender = loop {
 		let mut parked = None;
-		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
 			if run.recovery.team_wait
 				&& let aidash_domain::RunState::Waiting(wait) = &run.state
 				&& let aidash_domain::WaitingState::TaskWait {
@@ -2420,7 +2432,10 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 					.tool_calls
 					.get(tool.cursor)
 					.is_some_and(|call| call.name == "pass")
-				&& store.task(&TEST_FIXTURE, run.task_id).await.unwrap().title == "b"
+				&& test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap()
+					.title == "b"
 			{
 				parked = Some(run);
 				break;
@@ -2448,11 +2463,17 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 	);
 	let mut completed = BTreeSet::new();
 	for _ in 0..50 {
-		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
 			if run.id == scenario.run || !run.phase().is_terminal() {
 				continue;
 			}
-			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+			let task =
+				test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap();
 			assert_eq!(
 				task.status,
 				aidash_domain::TaskStatus::Completed,
@@ -2464,7 +2485,11 @@ async fn a_settled_plan_ends_members_that_passed_their_work(
 					assert_eq!(run.phase(), RunPhase::Completed);
 					assert!(root_tool_result(&run, "pass").is_some());
 				}
-				let snapshot = store.snapshot(&TEST_FIXTURE, run.thread_id).await.unwrap();
+				let snapshot = test_root(async |outside| {
+					store.snapshot(outside, &TEST_FIXTURE, run.thread_id).await
+				})
+				.await
+				.unwrap();
 				assert_eq!(
 					snapshot
 						.messages
@@ -2552,11 +2577,17 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	};
 	let root_run = scenario.run;
 	let member = |name: &'static str| async move {
-		for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		for run in test_root(async |outside| store.runs(outside, &TEST_FIXTURE).await)
+			.await
+			.unwrap()
+		{
 			if run.id == root_run {
 				continue;
 			}
-			let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+			let task =
+				test_root(async |outside| store.task(outside, &TEST_FIXTURE, run.task_id).await)
+					.await
+					.unwrap();
 			if task.title == name || task.description.contains(&seat_marker(name)) {
 				return Some((run, task));
 			}
@@ -2598,11 +2629,12 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	let child_id: Uuid = serde_json::from_value(child["id"].clone()).unwrap();
 	let mut intervention = None;
 	for _ in 0..50 {
-		let run = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+		let run = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+			.await
+			.unwrap();
 		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		assert!(
-			!store
-				.task(&TEST_FIXTURE, task.id)
+			!test_root(async |outside| store.task(outside, &TEST_FIXTURE, task.id).await)
 				.await
 				.unwrap()
 				.status
@@ -2631,7 +2663,10 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	};
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	loop {
-		let current_lead = store.run(&TEST_FIXTURE, lead.id).await.unwrap();
+		let current_lead =
+			test_root(async |outside| store.run(outside, &TEST_FIXTURE, lead.id).await)
+				.await
+				.unwrap();
 		if current_lead.phase().is_terminal() {
 			assert_eq!(
 				current_lead.phase(),
@@ -2649,8 +2684,7 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 		tick(&worker).await;
 	}
 	assert_eq!(
-		store
-			.task(&TEST_FIXTURE, lead.task_id)
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, lead.task_id).await)
 			.await
 			.unwrap()
 			.status,
@@ -2670,7 +2704,10 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	assert!(prompt.contains("subtasks"));
 	assert!(!prompt.contains("private-child-canary") && !prompt.contains(&child_id.to_string()));
 	assert_eq!(
-		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, child_id).await)
+			.await
+			.unwrap()
+			.status,
 		aidash_domain::TaskStatus::Open,
 		"{current}"
 	);
@@ -2683,10 +2720,15 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	.await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
-		store.task(&TEST_FIXTURE, child_id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, child_id).await)
+			.await
+			.unwrap()
+			.status,
 		aidash_domain::TaskStatus::Abandoned
 	);
-	let held = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+	let held = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+		.await
+		.unwrap();
 	assert!(
 		matches!(&held.state, aidash_domain::RunState::Waiting(w) if w.request_id() == Some(request_id))
 	);
@@ -2700,7 +2742,9 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 	assert_eq!(status, 200, "{result}");
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
 	loop {
-		let reader = store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+		let reader = test_root(async |outside| store.run(outside, &TEST_FIXTURE, reader.id).await)
+			.await
+			.unwrap();
 		if reader.phase().is_terminal() {
 			assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.causes);
 			break;
@@ -2712,10 +2756,16 @@ async fn a_returned_plan_member_with_a_hidden_child_requires_intervention(
 		tick(&worker).await;
 	}
 	assert_eq!(
-		store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, task.id).await)
+			.await
+			.unwrap()
+			.status,
 		aidash_domain::TaskStatus::Completed
 	);
-	let snapshot = store.snapshot(&TEST_FIXTURE, task.thread_id).await.unwrap();
+	let snapshot =
+		test_root(async |outside| store.snapshot(outside, &TEST_FIXTURE, task.thread_id).await)
+			.await
+			.unwrap();
 	assert_eq!(
 		snapshot
 			.messages
@@ -5130,12 +5180,15 @@ async fn wave_manifests(scenario: &Scenario, card: &str) -> Vec<Value> {
 	let mut after = 0;
 	let mut manifests = Vec::new();
 	loop {
-		let events = scenario
-			.runtime
-			.store
-			.events(&TEST_FIXTURE, after, thread, 200)
-			.await
-			.unwrap();
+		let events = test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.events(outside, &TEST_FIXTURE, after, thread, 200)
+				.await
+		})
+		.await
+		.unwrap();
 		let more = events.len() == 200;
 		for event in events {
 			after = event.sequence;

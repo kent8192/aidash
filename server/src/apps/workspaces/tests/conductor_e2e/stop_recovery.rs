@@ -75,10 +75,9 @@ where
 
 /// A transaction that reads every Tenant's rows.
 async fn deployment(s: &Scenario) -> sqlx::Transaction<'static, sqlx::Postgres> {
-	let mut tx = begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
+	begin_fixture_deployment(s.runtime.store.pool.fixture_driver())
 		.await
-		.unwrap();
-	tx
+		.unwrap()
 }
 
 /// `run_activations` rows of `run`: one per wake or recovery claim.
@@ -1850,18 +1849,19 @@ async fn a_team_that_loses_its_holder_ends_its_duty_seats(
 			"watcher":{"script":{"language":"python","source":"print('{}')"},"every_seconds":3600}},
 		"wait":{"condition":"The report arrived.","matches":{"state":"arrived"}},
 	}]);
-	let applied = StepAuthority::begin(&scenario.runtime, &root)
-		.await
-		.unwrap()
-		.task_plan_call(
-			&scenario.runtime,
-			&root,
-			"task_plan_apply",
-			json!({"document":plan.to_string()}),
-			"plan-with-a-duty",
-		)
-		.await
-		.unwrap();
+	let applied =
+		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
+			.await
+			.unwrap()
+			.task_plan_call(
+				&scenario.runtime,
+				&root,
+				"task_plan_apply",
+				json!({"document":plan.to_string()}),
+				"plan-with-a-duty",
+			)
+			.await
+			.unwrap();
 	assert_eq!(applied["violations"], json!([]), "{applied}");
 	let card = scenario.card().await;
 	let wait = &card["task_plan"]["observations"][0];
@@ -1887,7 +1887,9 @@ async fn a_team_that_loses_its_holder_ends_its_duty_seats(
 		}
 		tick(&harness).await;
 	}
-	pass(&scenario.runtime, Utc::now()).await.unwrap();
+	test_root(async |outside| pass(outside, &scenario.runtime, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert
 	let card = scenario.card().await;
@@ -1907,12 +1909,15 @@ async fn a_team_that_loses_its_holder_ends_its_duty_seats(
 	.await;
 	assert_eq!(status, 200, "{ended}");
 	assert_eq!(ended["duty"]["halt"], "thread_ended", "{ended}");
-	let task = scenario
-		.runtime
-		.store
-		.task(&TEST_FIXTURE, root.task_id)
-		.await
-		.unwrap();
+	let task = test_root(async |outside| {
+		scenario
+			.runtime
+			.store
+			.task(outside, &TEST_FIXTURE, root.task_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(!task.status.is_terminal(), "{:?}", task.status);
 }
 

@@ -950,7 +950,7 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		let entry = aidash_server::apps::registry::models::Definition::build()
 			.tenant(team.tenant.clone()).id("private-model").version("1.0.0")
 			.kind(serde_json::from_value(json!("model"))?)
-			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}}}))).finish();
+			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text"],"cost":{}}}))).pre_0138_metadata(None).finish();
 		aidash_server::apps::registry::models::Definition::objects().insert_with_executor(tx, &entry).await.map_err(reinhardt::core::exception::Error::from)?;
 		Ok(())
 	}).await.unwrap();
@@ -3728,7 +3728,7 @@ async fn configurator_on_non_home_cell_refuses_replica_tenant_writes_and_keeps_h
 		worker_raw.config.database_url = worker_url;
 		worker_raw.store = worker_store;
 		worker_raw.registry = worker_registry;
-		crate::personal_credentials::configure(&mut worker_raw).await;
+		super::super::personal_credentials::configure(&mut worker_raw).await;
 		let oauth = Arc::new(aidash_integrations::oauth::McpOAuth::for_test().unwrap());
 		aidash_server::bootstrap::configure_oauth_connections(
 			&mut worker_raw.store,

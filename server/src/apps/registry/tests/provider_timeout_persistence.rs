@@ -151,6 +151,7 @@ async fn invalid_timeouts_and_unknown_fields_leave_no_registration(
 			.version(&entry.version)
 			.kind(DefinitionKind::Model)
 			.metadata(json!(entry).into())
+			.pre_0138_metadata(None)
 			.finish();
 		let error = Definition::objects()
 			.create_with_conn(&mut connection, &draft)
@@ -271,3 +272,4 @@ fn agent_on(id: &str, model: &str, version: &str) -> Value {
 			"instructions":"Use the pinned projection","bindings":[],"remove_default":[],
 			"projection_version":version}})
 }
+
