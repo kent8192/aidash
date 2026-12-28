@@ -2337,9 +2337,16 @@ async fn only_the_continuously_throttled_item_pauses_at_the_bound(
 	let deadline = now + chrono::Duration::hours(24);
 	for time in [now, deadline - chrono::Duration::seconds(1)] {
 		assert!(
-			recover(&repository, repository.token, throttle(), time)
-				.await
-				.unwrap()
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				throttle(),
+				time
+			)
+			.await)
+			.await
+			.unwrap()
 		);
 		let run = repository.run.lock().unwrap().clone().unwrap();
 		assert_eq!(run.recovery.retry.as_ref().unwrap().at, deadline);
@@ -2375,7 +2382,8 @@ async fn a_throttle_report_at_the_deadline_pauses_instead_of_retrying(
 	repository.queue_item = true;
 	for (hours, retry) in [(0, true), (24, false)] {
 		assert_eq!(
-			recover(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
 				&repository,
 				repository.token,
 				ExecutionFailure::Throttle {
@@ -2385,6 +2393,7 @@ async fn a_throttle_report_at_the_deadline_pauses_instead_of_retrying(
 				},
 				now + chrono::Duration::hours(hours)
 			)
+			.await)
 			.await
 			.unwrap(),
 			retry
