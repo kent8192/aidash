@@ -211,12 +211,9 @@ impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 	}
 	async fn required_grant(&mut self, run: Uuid) -> Result<ExecutionGrant> {
 		let result: NativeResult<Grant> = async {
-			let policy = self.access.tx.pool().dashboard_policy();
 			crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-				&mut **self.access.tx,
+				&mut self.access.tx,
 				run,
-				policy.as_ref(),
-				aidash_application::ports::accounts::Recheck::Online,
 			)
 			.await?;
 			let select = Grant::select(run);

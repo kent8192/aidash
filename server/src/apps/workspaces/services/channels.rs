@@ -100,12 +100,25 @@ impl Channels {
 			work(runtime.clone(), &mut lease, guard).await
 		};
 		if let Some(home) = &location.placement.home {
+			let read = action == "thread.read";
+			let binding = identity
+				.check_home_binding(outside, directory, &store.pool, home, read)
+				.await?;
+			// The home transaction only proves the caller. What this one starts,
+			// such as a continued Root Task, needs its own answers.
+			let checks = crate::authorization::identity::OriginChecks::on_copy(
+				outside,
+				&store.pool,
+				identity,
+			)
+			.await?;
 			let scope = identity.tenancy()?;
 			Access::scoped_with_opened_tx(
 				outside,
 				&store.pool,
 				&scope,
 				async |mut tx| {
+					tx.origins = checks;
 					if let Err(error) = location
 						.placement
 						.lock_serving(&mut *tx, &identity.tenant, &location.node)
@@ -114,13 +127,7 @@ impl Channels {
 						return Err(tx.abandon(error).await);
 					}
 					let locked = identity
-						.lock_on_copy(
-							directory,
-							&mut *tx,
-							&location.node,
-							home,
-							action == "thread.read",
-						)
+						.lock_on_copy(binding, directory, &mut *tx, &location.node, home)
 						.await;
 					let (snapshot, guard) = match locked {
 						Ok(locked) => locked,

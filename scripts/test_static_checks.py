@@ -2708,6 +2708,16 @@ class RunInputWritesTests(unittest.TestCase):
         self.assertIn("authorization_run_outputs", error)
         self.assertIn("ADR 0221", error)
 
+    def test_drive_reads_have_one_writer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        insert = 'Query::insert().into_table(Alias::new("drive_run_reads"));\n'
+        tree.write(static_checks.DRIVE_READS_WRITER, insert)
+        tree.write("server/src/apps/collections/aidash_data.rs", insert)
+        [error] = static_checks.check_run_input_writes(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/collections/aidash_data.rs:1:"), error)
+        self.assertIn(static_checks.DRIVE_READS_WRITER, error)
+
     def test_writer_and_tests_and_selects_pass(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
@@ -3178,6 +3188,134 @@ class OutsideTxRootsTests(unittest.TestCase):
             ],
             errors,
         )
+
+    def test_a_test_root_beside_the_open_transaction_of_its_task_is_refused(self):
+        root = "test_root(async |outside| read(outside).await).await;"
+        opened = "let mut tx = pool.begin(&scope).await.unwrap();"
+        refused = (
+            f"{opened} {root} tx.commit().await.unwrap();",
+            f"{opened} {{ {root} }} tx.commit().await.unwrap();",
+            f"let mut tx = db.begin_in(&scope).await; {root}",
+            f"let access = Access::begin(&store, &reader).await?; {root} access.finish(Ok(())).await?;",
+            f"let held = hold(&pool).await; {root} drop(held);",
+            f"let result = pool.begin(&scope).await; {root} result.unwrap().commit().await.unwrap();",
+            f"{opened} tokio::spawn({{ {root} async move {{}} }}); tx.commit().await.unwrap();",
+        )
+        allowed = (
+            f"{opened} tx.commit().await.unwrap(); {root}",
+            f"{{ {opened} }} {root}",
+            f"{opened} let rival = Rival {{ tx: tx }}; drop(rival); {root}",
+            f"{opened} let owner = tx.into_owner().unwrap(); owner.finish().await.unwrap(); {root}",
+            f"let tx = pool.begin_elsewhere(&scope).await.unwrap(); {root} tx.commit().await.unwrap();",
+            f"let tx = driver.begin().await.unwrap(); {root} tx.commit().await.unwrap();",
+            f"{opened} tokio::spawn(async move {{ {root} }}); tx.commit().await.unwrap();",
+            f"{opened} tokio::spawn({{ let id = id; async move {{ {root} }} }}); tx.commit().await.unwrap();",
+            f"let stale = Access::begin_change(&store, &reader).await; {root} assert!(matches!(stale, Err(_)));",
+            f"let error = pool.begin(&scope).await.unwrap_err(); {root}",
+        )
+        for body in refused + allowed:
+            with self.subTest(body=body):
+                tree = self.base_tree()
+                tree.write(
+                    "server/src/apps/worker/tests.rs",
+                    "async fn hold(pool: &Pool) -> Transaction { pool.begin(&SCOPE).await.unwrap() }\n"
+                    f"async fn case() {{ {body} }}\n",
+                )
+                errors = static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+                self.assertEqual(len(errors), int(body in refused), errors)
+                if errors:
+                    self.assertIn("tests.rs:2: this task still holds the transaction of line 2", errors[0])
+
+    def test_a_helper_that_enters_a_root_is_refused_like_the_root_itself(self):
+        opened = "let mut tx = pool.begin(&scope).await.unwrap();"
+        refused = {
+            "lent(async |outside| tenant_roots::local_run(&store).await).await;": "local_run",
+            "test_root(async |outside| { crate::tenant_roots::approve_agent(&f).await }).await;": "approve_agent",
+            "test_root(async |outside| other::seed(&store).await).await;": "seed",
+            f"{opened} queue.status().await; tx.commit().await.unwrap();": "status",
+            f"{opened} approve_agent(&f).await; tx.commit().await.unwrap();": "approve_agent",
+        }
+        allowed = (
+            "tenant_roots::local_run(&store).await; queue.status().await;",
+            f"{opened} tx.commit().await.unwrap(); queue.status().await;",
+            "test_root(async |outside| tenant_roots::on_its_own_task(&store).await).await;",
+            "test_root(async |outside| tenant_roots::read_with(outside, &store).await).await;",
+            "test_root(async |outside| { tokio::spawn(async move { local_run(&store).await }).await }).await;",
+            # Two functions share the name, and the call does not tell which one it means.
+            "test_root(async |outside| seed(&store).await).await;",
+            # The helper is a method, and this is a function of another crate.
+            f"{opened} status().await; tx.commit().await.unwrap();",
+        )
+        for body in (*refused, *allowed):
+            with self.subTest(body=body):
+                tree = self.base_tree()
+                tree.write(
+                    "crates/aidash-server-test-support/src/tenant_roots.rs",
+                    "pub async fn local_run(store: &Store) { test_root(async |o| store.run(o).await).await }\n"
+                    "pub async fn approve_agent(f: &Federation) { local_run(&f.store).await }\n"
+                    "pub async fn on_its_own_task(store: &Store) { tokio::spawn(test_root(read)).await }\n"
+                    "pub async fn read_with(outside: &mut OutsideTx, store: &Store) { test_root(read).await }\n"
+                    "pub async fn seed(store: &Store) {}\n",
+                )
+                tree.write(
+                    "crates/aidash-server-test-support/src/other.rs",
+                    "pub async fn seed(store: &Store) { test_root(async |o| store.seed(o).await).await }\n",
+                )
+                tree.write(
+                    "server/src/apps/worker/tests.rs",
+                    "impl Queue {\n"
+                    "    async fn status(&self) { test_root(async |o| self.read(o).await).await }\n"
+                    "}\n"
+                    "async fn lent(work: impl AsyncFnOnce(&mut OutsideTx)) { test_root(work).await }\n"
+                    f"async fn case() {{ {body} }}\n",
+                )
+                errors = [
+                    error
+                    for error in static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+                    if error.startswith("server/src/apps/worker/tests.rs:5: ")
+                ]
+                self.assertEqual(len(errors), int(body in refused), errors)
+                if errors:
+                    self.assertIn(f"the root that `{refused[body]}` enters panics", errors[0])
+
+    def test_a_spawned_task_that_enters_a_root_needs_an_owner(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/wakes.rs",
+            "fn refused() {\n"
+            "    tokio::spawn(async move {\n"
+            "        run_root(async |outside| deliver(outside).await).await;\n"
+            "    });\n"
+            "    set.spawn(run_root(async |_| {}));\n"
+            "    tokio::spawn(traced(async { OutsideTx::with_root(|_| {}, async |_| {}).await }));\n"
+            "}\n"
+            "async fn owned(outside: &mut OutsideTx) {\n"
+            "    run_owner(async { tokio::spawn(async { run_root(async |_| {}).await }) }).await;\n"
+            "    tokio::spawn(async move { run_owner(run_root(async |_| {})).await });\n"
+            "    tokio::spawn(run_owner(async move { run_root(async |_| {}).await }));\n"
+            "    group.spawn(outside, async move { run_root(async |_| {}).await });\n"
+            "    tokio::spawn(async move { group.try_spawn_root(async { run_root(async |_| {}).await }) });\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    async fn panics() { tokio::spawn(run_root(async |_| {})).await.unwrap_err(); }\n"
+            "}\n",
+        )
+        refused = [
+            error.split(":")[1]
+            for error in static_checks.check_outside_tx_roots(
+                tree.root,
+                run_root_sites={
+                    ("server/src/apps/wakes.rs", "refused"): 2,
+                    ("server/src/apps/wakes.rs", "owned"): 5,
+                },
+                with_root_sites={("server/src/apps/wakes.rs", "refused"): 1},
+                check_stale=False,
+            )
+            if "has no owner" in error
+        ]
+        # An owner around the `spawn` itself does not reach the new task.
+        self.assertEqual(refused, ["3", "5", "6", "9"])
 
     def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
         tree = self.base_tree()

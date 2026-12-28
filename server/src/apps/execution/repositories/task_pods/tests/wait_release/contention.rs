@@ -361,14 +361,17 @@ impl Queue {
 		.unwrap()
 	}
 
+	/// Read on a task of its own, as another session would: a caller may hold
+	/// the Tool's transaction.
 	async fn sibling_status(&self) -> TaskStatus {
-		crate::database::test_root(async |outside| {
-			self.rig
-				.store
-				.task(outside, &self.rig.scope, self.sibling)
+		let (store, scope) = (self.rig.store.clone(), self.rig.scope.clone());
+		let sibling = self.sibling;
+		tokio::spawn(async move {
+			crate::database::test_root(async |outside| store.task(outside, &scope, sibling).await)
 				.await
 		})
 		.await
+		.unwrap()
 		.unwrap()
 		.status
 	}

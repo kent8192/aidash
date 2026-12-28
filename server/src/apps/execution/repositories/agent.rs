@@ -3733,7 +3733,22 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 		}
 		// A Node executor acts as a recipient only for results in its own
 		// authenticated admission. The Home checks the Task and route on use.
-		for name in providers.remote_delivery_tools(outside, run).await? {
+		let delivery = if run.is_local(self.federation.store.deployment.as_str()) {
+			&[][..]
+		} else {
+			let (providers, run) = (providers.clone(), run.clone());
+			self.run_store
+				.beside(outside, move |_, _, outside| {
+					Box::pin(async move {
+						providers
+							.remote_delivery_tools(outside, &run)
+							.await
+							.map_err(Into::into)
+					})
+				})
+				.await?
+		};
+		for name in delivery {
 			if tools.contains_key(*name) {
 				return Err(aidash_application::Error::Conflict(format!(
 					"Delivery tool alias is already bound: {name}"

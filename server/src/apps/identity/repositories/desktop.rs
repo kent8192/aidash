@@ -376,8 +376,45 @@ pub(crate) async fn exchange(
 	let identity_id = browser.identity_id();
 	// Provider validation may perform pooled reads and writes. Finish it before
 	// reserving a transaction connection, even when the pool has only one slot.
-	oidc::validate_session_identity(outside, f, browser).await?;
-	f.store
+	let browser = oidc::validate_session_identity(outside, f, browser).await?;
+	let checked_sid = browser.provider_sid.clone();
+	let session_id = Uuid::new_v4();
+	let provider_sid = if let Some(authority) = &f.config.common_auth {
+		let browser_session = browser
+			.provider_sid
+			.as_deref()
+			.and_then(|sid| Uuid::parse_str(sid).ok())
+			.ok_or(Error::Unauthorized)?;
+		Some(
+			outside
+				.exclusive(async || {
+					Ok::<_, Error>(
+						authority
+							.desktop_session(
+								browser_session,
+								identity_id,
+								session_id,
+								u32::try_from(policy.absolute).map_err(|_| {
+									Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+								})?,
+								u32::try_from(policy.idle).map_err(|_| {
+									Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
+								})?,
+							)
+							.await?,
+					)
+				})
+				.await?
+				.to_string(),
+		)
+	} else {
+		browser.provider_sid.clone()
+	};
+	let issued = provider_sid
+		.as_deref()
+		.and_then(|sid| Uuid::parse_str(sid).ok());
+	let result = f
+		.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 			lock_identity(tx, identity_id, LockMode::Share).await?;
@@ -412,6 +449,7 @@ pub(crate) async fn exchange(
 			.ok_or(Error::Unauthorized)?;
 			if browser.desktop
 				|| browser.identity_id() != identity_id
+				|| browser.provider_sid != checked_sid
 				|| browser.revoked_at.is_some()
 				|| browser.expires_at <= Utc::now()
 				|| browser.last_activity_at
@@ -419,32 +457,6 @@ pub(crate) async fn exchange(
 			{
 				return Err(Error::Unauthorized);
 			}
-			let session_id = Uuid::new_v4();
-			let provider_sid = if let Some(authority) = &f.config.common_auth {
-				let browser_session = browser
-					.provider_sid
-					.as_deref()
-					.and_then(|sid| Uuid::parse_str(sid).ok())
-					.ok_or(Error::Unauthorized)?;
-				Some(
-					authority
-						.desktop_session(
-							browser_session,
-							identity_id,
-							session_id,
-							u32::try_from(policy.absolute).map_err(|_| {
-								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
-							})?,
-							u32::try_from(policy.idle).map_err(|_| {
-								Error::Internal("the sign-in lifetime of the account policy does not fit 32 bits".into())
-							})?,
-						)
-						.await?
-						.to_string(),
-				)
-			} else {
-				browser.provider_sid.clone()
-			};
 			let tokens = Tokens {
 				access_token: format!("{ACCESS_PREFIX}{}", random_secret()),
 				refresh_token: format!("{REFRESH_PREFIX}{}", random_secret()),
@@ -462,7 +474,18 @@ pub(crate) async fn exchange(
 			insert_refresh(tx, session_id, &tokens.refresh_token).await?;
 			Ok(tokens)
 		})
-		.await
+		.await;
+	// A losing exchange must not leave its independent product session active.
+	if result.is_err()
+		&& outside.is_usable()
+		&& let (Some(authority), Some(id)) = (&f.config.common_auth, issued)
+		&& let Err(error) = outside
+			.exclusive(async || authority.revoke_product_session(id).await)
+			.await
+	{
+		tracing::warn!(%error,"could not withdraw unused desktop session");
+	}
+	result
 }
 // Identity-before-session is the shared order with revocation. In particular,
 // all-device logout must finish after a concurrent handoff or prevent its issue.
@@ -597,7 +620,7 @@ pub(crate) async fn refresh(
 		.await?
 		.ok_or(Error::Unauthorized)?;
 	let identity_id = candidate.identity_id();
-	oidc::validate_session_identity(outside, f, candidate).await?;
+	let checked = oidc::validate_session_identity(outside, f, candidate).await?;
 	let tokens = f
 		.store
 		.pool
@@ -618,7 +641,8 @@ pub(crate) async fn refresh(
 			)
 			.await?
 			.ok_or(Error::Unauthorized)?;
-			if session.identity_id() != identity_id {
+			if session.identity_id() != identity_id || session.provider_sid != checked.provider_sid
+			{
 				return Err(Error::Unauthorized);
 			}
 			valid_session(&session, false)?;
