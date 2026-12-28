@@ -873,7 +873,7 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 				entry["config"]["model_id"] = json!(content);
 			} else {
 				entry["config"] = if kind == "agent" {
-					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"bindings":[],"remove_default":[]})
+					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]})
 				} else {
 					json!({"instructions":content})
 				};
@@ -2240,14 +2240,11 @@ async fn semantic_specs_and_sources_reject_undecodable_records(
 	cleanup(f, &url, &schema).await;
 }
 
-fn uuid_array(ids: Vec<uuid::Uuid>) -> reinhardt::query::Value {
-	reinhardt::query::Value::Array(
-		reinhardt::query::ArrayType::Uuid,
-		Some(Box::new(
-			ids.into_iter()
-				.map(reinhardt::query::IntoValue::into_value)
-				.collect(),
-		)),
+/// The cast gives an empty array a type, and lets text parameters reach `uuid[]`.
+fn uuid_array(ids: Vec<uuid::Uuid>) -> SimpleExpr {
+	SimpleExpr::CustomWithExpr(
+		format!("ARRAY[{}]::uuid[]", vec!["?"; ids.len()].join(",")),
+		ids.into_iter().map(|id| Expr::value(id).into()).collect(),
 	)
 }
 
@@ -2264,10 +2261,7 @@ async fn set_task_dependencies_in(
 		true,
 		|update| {
 			update
-				.value_expr(
-					Alias::new("dependencies"),
-					Expr::value(uuid_array(dependencies)),
-				)
+				.value_expr(Alias::new("dependencies"), uuid_array(dependencies))
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
 		},
 	)
@@ -2665,7 +2659,7 @@ async fn retired_kinds_and_registry_identity_constraints_match_application_bound
 	agent["kind"] = json!("agent");
 	agent["config"] = json!({
 		"model":{"id":"test-model","version":"1.0.0"},
-		"instructions":"Work","bindings":[],"remove_default":[]
+		"instructions":"Work","exposure":{"version":"deferred@1"},"bindings":[],"remove_default":[]
 	});
 	check_rejected(
 		insert_entry(f.store.pool.fixture_driver(), &agent).await,
@@ -2750,7 +2744,7 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 						.expr(Expr::value("Direct"))
 						.expr(Expr::value("human"))
 						.expr(Expr::value("Work"))
-						.expr(Expr::value(uuid_array(vec![foreign.id])))
+						.expr(uuid_array(vec![foreign.id]))
 						.to_owned(),
 				);
 		},

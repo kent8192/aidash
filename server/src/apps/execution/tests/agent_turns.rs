@@ -39,11 +39,14 @@ fn answer(text: &str) -> MockResponse {
 }
 
 /// The judge's JSON verdict in a code fence, as a model may return it.
+/// A `not_yet` verdict also names what is missing and how to correct it.
 fn verdict(verdict: &str, reason: &str) -> MockResponse {
-	answer(&format!(
-		"```json\n{}\n```",
-		json!({"verdict":verdict,"reason":reason})
-	))
+	let mut body = json!({"verdict":verdict,"reason":reason});
+	if verdict == "not_yet" {
+		body["unmet_criterion"] = json!("The report is published");
+		body["correction"] = json!("Publish the report");
+	}
+	answer(&format!("```json\n{body}\n```"))
 }
 
 /// One fake provider that answers the working model and the judge from one

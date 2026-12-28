@@ -288,6 +288,8 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 			.await
 			.unwrap();
 		saved.phase = RunPhase::Waiting;
+		// Every change of control names its revision (ADR 0226).
+		saved.control_revision += i64::from(control != saved.control);
 		saved.control = control;
 		saved.pending = human_pending(request_id).into();
 		let saved = super::run_fixtures::try_update_run(&store.pool, &saved)
