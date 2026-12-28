@@ -839,7 +839,7 @@ mod tests {
 		));
 		let renewals = Arc::new(AtomicUsize::new(0));
 		let done = Arc::new(AtomicBool::new(false));
-		let (lost_tx, mut lost_rx) = tokio::sync::watch::channel(false);
+		let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
 
 		let renew_exp = expires_at.clone();
 		let renew_cnt = renewals.clone();

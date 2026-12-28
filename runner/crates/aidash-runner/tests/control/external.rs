@@ -29,7 +29,12 @@ fn job(call: Value, mode: Option<&str>) -> (Value, String) {
 	let id = Uuid::new_v4().to_string();
 	let mut body = request("external_agent_job")["body"].clone();
 	body["operation_id"] = json!(id);
+	body["tenant"] = json!("acme");
 	body["job"]["request"] = call;
+	body["control"] = json!({
+		"url": format!("http://192.0.2.30:8080/internal/acp/v1/jobs/{id}"),
+		"token": "test-control-token",
+	});
 	if let Some(mode) = mode {
 		body["profile_mode"] = json!(mode);
 	}
@@ -84,6 +89,7 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 	let path = format!("{JOBS}/{id}");
 	let control_secret = "aidash-acp-op-v1.never-persist-control-token";
 	let gateway_secret = "private-gateway-test-token";
+	req["tenant"] = json!("acme");
 	req["job"]["harness"] = json!("claude_code");
 	req["job"]["gateway"] = json!({
 		"base_url": "https://gateway.example.test/api",

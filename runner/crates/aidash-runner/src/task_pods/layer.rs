@@ -261,15 +261,29 @@ impl Controller {
 			.await
 			.map_err(|_| unavailable())?;
 		if let Some(expected) = named {
-			let current_uid = claim
-				.as_ref()
-				.and_then(|c| c.metadata.uid.clone())
-				.or_else(|| {
-					pod.as_ref()
-						.and_then(|p| live::ephemeral_claim_uid(p, None))
-				});
-			if current_uid.as_deref() != Some(expected) {
-				return Ok((false, None));
+			match &claim {
+				Some(c) => {
+					let current_uid = c.metadata.uid.as_deref().filter(|u| !u.is_empty());
+					let Some(current_uid) = current_uid else {
+						// Never treat a claim with a missing/empty UID as gone.
+						return if c.metadata.deletion_timestamp.is_some() {
+							Err(deletion_pending())
+						} else {
+							Err(unavailable())
+						};
+					};
+					if current_uid != expected {
+						return Ok((false, None));
+					}
+				}
+				None => {
+					let current_uid = pod
+						.as_ref()
+						.and_then(|p| live::ephemeral_claim_uid(p, None));
+					if current_uid.as_deref() != Some(expected) {
+						return Ok((false, None));
+					}
+				}
 			}
 		}
 		let mut deleted_pod = false;
