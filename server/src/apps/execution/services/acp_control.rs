@@ -877,12 +877,16 @@ pub(crate) async fn refresh_job_token(
 	let found = store
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
-			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, generation| {
-				Ok(state
-					.direct_control_jobs
-					.get(&job_id)
-					.map(|job| (job.manifest.clone(), generation)))
-			})
+			external_agent_profiles::read_profile_state(
+				tx.as_mut(),
+				profile,
+				|state, generation| {
+					Ok(state
+						.direct_control_jobs
+						.get(&job_id)
+						.map(|job| (job.manifest.clone(), generation)))
+				},
+			)
 			.await
 		})
 		.await?

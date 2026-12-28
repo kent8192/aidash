@@ -1,8 +1,7 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
 use super::{
 	RunnerCapabilities, State, acknowledge, authorize_scope, merge_direct_control_completion,
-	reattach_control_if_awaiting,
-	persist, state_matches, verify_observation,
+	persist, reattach_control_if_awaiting, state_matches, verify_observation,
 };
 use crate::{
 	Error, Result,
