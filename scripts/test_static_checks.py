@@ -5502,6 +5502,27 @@ class GatewayGrantsTests(unittest.TestCase):
         self.assertTrue(any("default_time_zone" in e for e in check("('label', true)")))
         self.assertTrue(any("server-only" in e for e in check("('home_cell', false)")))
 
+        # The Preview gateway runs the read check of a Run under its own role.
+        tree.write("server/src/apps/identity/models/reads.rs", """
+            #[model(app_label = "identity", table_name = "run_facts")]
+            pub struct RunFact { pub id: Uuid }
+            #[model(app_label = "identity", table_name = "run_marks")]
+            pub struct RunMark { pub id: Uuid }
+        """)
+        tree.write("server/src/apps/identity/services/access.rs", """
+            // "run_marks" in a comment is no query
+            fn facts() { Query::select().from(Alias::new("run_facts")); }
+        """)
+        columns = "('default_time_zone', true)"
+        self.assertTrue(any("`run_facts`" in e for e in check(columns)))
+        tree.write("server/src/apps/identity/repositories/visibility/marks.rs", """
+            fn marks() { RunMark::objects(); }
+        """)
+        grant = "), ('aidash_preview', 'SELECT', ARRAY['run_facts']), ("
+        errors = check(columns + ") AS tenant_columns(name, writable" + grant + "1")
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("`run_marks`", errors[0])
+
 
 class EgressScopeForwardingTests(unittest.TestCase):
     def test_missing_defaulted_trait_method_on_durable_scopes_is_caught(self):
