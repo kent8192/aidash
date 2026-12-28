@@ -3737,7 +3737,7 @@ impl<'a> Executor<'a> {
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
 									&& !context.recovery.permits(&planning.shape)
-									&& !(deferred && !run.context.exposure.loaded.is_empty()) =>
+									&& (!deferred || run.context.exposure.loaded.is_empty()) =>
 							{
 								return Err( Error::Context(
 									context::recovery::Failure::SummaryInvalid,
