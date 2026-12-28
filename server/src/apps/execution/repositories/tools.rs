@@ -31,7 +31,6 @@ impl Operations {
 			})
 		})
 		.await?
-		.map_err(Into::into)
 	}
 	/// Run work of a tool [beside the step](super::agent::beside_step), which can
 	/// hold its authority lease while the tool runs. A tool that gives the lease

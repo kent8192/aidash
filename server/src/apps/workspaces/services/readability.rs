@@ -229,6 +229,7 @@ mod tests {
 			identity::services::access::Access,
 			workspaces::repositories::topology::test_fixtures::FixtureEnv,
 		},
+		database::fixture::AccessFixture as _,
 		egress_tests::statements::recorded,
 	};
 	use chrono::{Duration, Utc};

@@ -1916,26 +1916,34 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			} = wait.as_ref()
 		{
 			assert!(
-				!c.f.store
-					.task(&TEST_FIXTURE, task)
-					.await
-					.unwrap()
-					.status
-					.is_terminal()
+				!aidash_server::database::test_root(async |outside| c
+					.f
+					.store
+					.task(outside, &TEST_FIXTURE, task)
+					.await)
+				.await
+				.unwrap()
+				.status
+				.is_terminal()
 			);
 			assert_eq!(
-				c.f.store
-					.task(&TEST_FIXTURE, *child_id)
-					.await
-					.unwrap()
-					.status,
+				aidash_server::database::test_root(async |outside| c
+					.f
+					.store
+					.task(outside, &TEST_FIXTURE, *child_id)
+					.await)
+				.await
+				.unwrap()
+				.status,
 				aidash_domain::TaskStatus::Open
 			);
-			let snapshot =
+			let snapshot = aidash_server::database::test_root(async |outside| {
 				c.f.store
-					.snapshot(&TEST_FIXTURE, run.thread_id)
+					.snapshot(outside, &TEST_FIXTURE, run.thread_id)
 					.await
-					.unwrap();
+			})
+			.await
+			.unwrap();
 			assert!(snapshot.messages.iter().all(|message| {
 				message
 					.completion
@@ -2270,11 +2278,13 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 /// A Duty for the Conductor with `goal`, on the model the test Agent uses.
 async fn conductor_duty(c: &CoreFixture, title: &str, goal: &str) -> Value {
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent =
+	let agent = aidash_server::database::test_root(async |outside| {
 		c.f.registry
-			.get(&tenant, "research", "1.1.0")
+			.get(outside, &tenant, "research", "1.1.0")
 			.await
-			.unwrap();
+	})
+	.await
+	.unwrap();
 	json!({
 		"title": title,
 		"mission": "Keep every shelf stocked.",
@@ -2286,8 +2296,7 @@ async fn conductor_duty(c: &CoreFixture, title: &str, goal: &str) -> Value {
 
 /// The one Run of a Task, by the Agent that does it.
 async fn run_of(c: &CoreFixture, task: Uuid) -> aidash_domain::Run {
-	c.f.store
-		.runs(&TEST_FIXTURE)
+	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
 		.unwrap()
 		.into_iter()
@@ -2337,7 +2346,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 		assert_eq!(receipt["outcome"], "routing", "{receipt}");
 		let (router, _) = script_task(&c, id, "router").await;
 		finish_script(&c, router, &decision.to_string()).await;
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 		let event = events_of(&c, id)
 			.await
 			.into_iter()
@@ -2355,7 +2366,11 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 		"a Duty without an Agent runs its scripts in Script Runner"
 	);
 	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
-	let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let root = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(root.goal.as_deref(), Some(goal));
 	assert!(
 		root.description.contains("Shelf 7 is empty."),
@@ -2408,7 +2423,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let (router, _) = script_task(&c, id, "router").await;
 	finish_task(&c, task).await;
 	finish_script(&c, router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let events = events_of(&c, id).await;
 	let of = |id: &Value| events.iter().find(|event| event["id"] == *id).unwrap();
 	for waiting in [&receipt["event_id"], &changed["id"]] {
@@ -2431,7 +2448,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	assert_eq!(stdin["event"]["status"], "completed");
 	assert_eq!(stdin["open_tasks"], json!([]));
 	finish_script(&c, router, r#"{"action":"act"}"#).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let result = events_of(&c, id)
 		.await
 		.into_iter()
@@ -2445,7 +2464,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	assert_eq!(stdin["event"], json!({"shelf":7,"count":2}), "{stdin}");
 	finish_script(&c, router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let again = events_of(&c, id)
 		.await
 		.into_iter()
@@ -2460,7 +2481,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let (router, _) = script_task(&c, id, "router").await;
 	finish_task(&c, second).await;
 	finish_script(&c, router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let (status, replay) = request(
 		&c.app,
 		&c.token,
@@ -2478,7 +2501,9 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	assert_eq!(stdin["event"]["task_id"], json!(second), "{stdin}");
 	finish_script(&c, router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let events = events_of(&c, id).await;
 	let follow_up = events
 		.iter()
@@ -2492,18 +2517,25 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	assert_eq!(stdin["event"]["task_id"], json!(task), "{stdin}");
 	finish_script(&c, router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let run = run_of(&c, third).await;
 	let store = c.f.store.for_run(TEST_FIXTURE);
 	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery);
 	let woken = async || -> Vec<Value> {
-		aidash_application::ports::execution::ExecutionStore::wait_events(&store, &run, 0, &filter)
+		aidash_server::database::test_root(async |outside| {
+			aidash_application::ports::execution::ExecutionStore::wait_events(
+				&store, outside, &run, 0, &filter,
+			)
 			.await
-			.unwrap()
-			.events
-			.into_iter()
-			.filter_map(|event| event.duty_event)
-			.collect()
+		})
+		.await
+		.unwrap()
+		.events
+		.into_iter()
+		.filter_map(|event| event.duty_event)
+		.collect()
 	};
 	let read = woken().await;
 	assert_eq!(read.len(), 1, "{read:?}");
@@ -2569,7 +2601,9 @@ async fn an_older_observation_routed_after_a_result_is_the_last_the_open_work_re
 	let route = async || {
 		let (router, stdin) = script_task(&c, id, "router").await;
 		finish_script(&c, router, &decision.to_string()).await;
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 		serde_json::from_str::<Value>(&stdin).unwrap()
 	};
 	let first = send(r#"{"shelf":7,"count":0}"#, "first").await;
@@ -2646,7 +2680,9 @@ async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
 		.unwrap();
 		let (router, _) = script_task(&c, id, "router").await;
 		finish_script(&c, router, &decision.to_string()).await;
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 		let event = events_of(&c, id)
 			.await
 			.into_iter()
@@ -2668,7 +2704,9 @@ async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
 	}));
 	common::replace_policy(&c.f.store, "acme", no_read).await;
 	finish_task(&c, serde_json::from_value(task).unwrap()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let waiting = events_of(&c, id).await;
 	let waiting = waiting.iter().find(|event| event["id"] == unread).unwrap();
 	assert_eq!(waiting["payload_visible"], false, "{waiting}");
@@ -2676,7 +2714,9 @@ async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
 	finish_script(&c, router, r#"{"action":"act"}"#).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	// Assert: no Router read it again.
 	let refused = events_of(&c, id).await;
 	let refused = refused.iter().find(|event| event["id"] == unread).unwrap();
@@ -2715,7 +2755,9 @@ async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
 		assert_eq!(receipt["outcome"], "routing", "{receipt}");
 		let (router, stdin) = script_task(&c, id, "router").await;
 		finish_script(&c, router, &decision.to_string()).await;
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 		let event = events_of(&c, id)
 			.await
 			.into_iter()
@@ -2753,12 +2795,16 @@ async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
 	// Act: her Router ends, his decides about the same event, and then about one
 	// that says something new.
 	finish_script(&c, her_router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let (his_router, stdin) = script_task(&c, id, "router").await;
 	assert_ne!(his_router, her_router, "her decision is not used for him");
 	let stdin: Value = serde_json::from_str(&stdin).unwrap();
 	finish_script(&c, his_router, &decision.to_string()).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let his = events_of(&c, id)
 		.await
 		.into_iter()
@@ -2805,7 +2851,9 @@ async fn a_router_hands_one_case_to_the_conductor(#[future] capability_fixture: 
 			decision["conductor"] = json!({"goal": goal});
 		}
 		finish_script(&c, router, &decision.to_string()).await;
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 		let started = events_of(&c, id)
 			.await
 			.into_iter()
@@ -2817,7 +2865,11 @@ async fn a_router_hands_one_case_to_the_conductor(#[future] capability_fixture: 
 		match conductor {
 			Some(goal) => {
 				assert!(team.is_empty(), "the Conductor chooses the team");
-				let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+				let root = aidash_server::database::test_root(async |outside| {
+					c.f.store.task(outside, &TEST_FIXTURE, task).await
+				})
+				.await
+				.unwrap();
 				assert_eq!(root.goal.as_deref(), Some(goal));
 			}
 			None => assert_eq!(entry_run(&c, task).await.agent_id, "research"),
@@ -2861,11 +2913,18 @@ async fn a_router_reads_no_result_the_requester_may_not_read(
 	assert_eq!(receipt["outcome"], "routing", "{receipt}");
 	let (router, _) = script_task(&c, id, "router").await;
 	finish_script(&c, router, r#"{"action":"task","title":"Restock"}"#).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let started = events_of(&c, id).await.remove(0);
 	assert_eq!(started["outcome"], "started", "{started}");
 	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
-	let worked_in = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let worked_in = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 
 	// Act: the work ends after the Requester lost the Thread it was done in.
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
@@ -2874,7 +2933,9 @@ async fn a_router_reads_no_result_the_requester_may_not_read(
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	finish_task(&c, task).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert: no script was given it.
 	let result = events_of(&c, id)
@@ -2961,7 +3022,9 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 		finish_task(&c, task).await;
 		teams.push(task);
 	}
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let of = |events: &[Value], team: usize| {
 		events
 			.iter()
@@ -2982,7 +3045,9 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 		.execute(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let events = events_of(&c, id).await;
 	assert_eq!(of(&events, 0)["outcome"], "pending", "{events:?}");
 	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
@@ -3014,7 +3079,9 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	)
 	.await;
 	assert_eq!(status, 200, "{resumed}");
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	let events = events_of(&c, id).await;
 	let first = of(&events, 0);
 	assert_eq!(first["outcome"], "started", "{first}");
@@ -3029,9 +3096,12 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	let store = c.f.store.for_run(TEST_FIXTURE);
 	let filter = aidash_domain::WaitFilter::from_recovery(&observer.recovery);
 	let woken = async || -> Vec<Value> {
-		aidash_application::ports::execution::ExecutionStore::wait_events(
-			&store, &observer, 0, &filter,
-		)
+		aidash_server::database::test_root(async |outside| {
+			aidash_application::ports::execution::ExecutionStore::wait_events(
+				&store, outside, &observer, 0, &filter,
+			)
+			.await
+		})
 		.await
 		.unwrap()
 		.events
@@ -3043,12 +3113,12 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	assert_eq!(read.len(), 1, "{read:?}");
 	assert_eq!(read[0]["trigger"], "thread_result");
 	assert_eq!(read[0]["payload"]["task_id"], json!(teams[0]));
-	let first_thread =
-		c.f.store
-			.task(&TEST_FIXTURE, teams[0])
-			.await
-			.unwrap()
-			.thread_id;
+	let first_thread = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, teams[0]).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "cannot-read-the-first-team", "effect": "deny", "subjects": {"ids": ["alice"]},
@@ -3070,19 +3140,21 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	assert_eq!(kept["outcome"], "started", "{kept}");
 
 	// Act: the Requester loses the second team's Thread before its result's turn.
-	let worked_in =
-		c.f.store
-			.task(&TEST_FIXTURE, teams[1])
-			.await
-			.unwrap()
-			.thread_id;
+	let worked_in = aidash_server::database::test_root(async |outside| {
+		c.f.store.task(outside, &TEST_FIXTURE, teams[1]).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "cannot-read-the-team", "effect": "deny", "subjects": {"ids": ["alice"]},
 		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	finish_task(&c, work).await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert: the first was delivered once, the second started nothing.
 	let events = events_of(&c, id).await;
@@ -3132,7 +3204,9 @@ async fn a_seat_that_ends_while_it_is_settled_sends_only_a_result_it_owes(
 		.unwrap();
 
 	// Act: the seat ends after the scheduler read it and before it has the row.
-	let (settled, ()) = tokio::join!(pass(&c.f, Utc::now()), async {
+	let settling =
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await);
+	let (settled, ()) = tokio::join!(settling, async {
 		tokio::time::timeout(std::time::Duration::from_secs(20), async {
 			while !sqlx::query_scalar::<_, bool>(
 				"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
@@ -3156,7 +3230,9 @@ async fn a_seat_that_ends_while_it_is_settled_sends_only_a_result_it_owes(
 		holder.commit().await.unwrap();
 	});
 	settled.unwrap();
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 
 	// Assert
 	let results = events_of(&c, id)
@@ -3254,7 +3330,10 @@ async fn an_ended_duty_seat_starts_nothing_though_others_fail_to_end(
 
 	// Act: its time comes, in the pass that ends it.
 	make_due(&c, id).await;
-	let report = pass(&c.f, Utc::now()).await.unwrap();
+	let report =
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 
 	// Assert
 	assert!(report.started.is_empty(), "{:?}", report.started);
@@ -3311,15 +3390,26 @@ async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
 		serde_json::from_value(manual["task_id"].clone()).unwrap(),
 	)
 	.await;
-	pass(&c.f, Utc::now()).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+		.await
+		.unwrap();
 	assert!(events_of(&c, id).await.is_empty(), "a person started it");
 
 	make_due(&c, id).await;
-	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().started.len(), 1);
+	assert_eq!(
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap()
+			.started
+			.len(),
+		1
+	);
 	let task = ticks(&c, id).await[1].2.unwrap();
 	finish_task(&c, task).await;
 	for _ in 0..3 {
-		pass(&c.f, Utc::now()).await.unwrap();
+		aidash_server::database::test_root(async |outside| pass(outside, &c.f, Utc::now()).await)
+			.await
+			.unwrap();
 	}
 	let events = events_of(&c, id).await;
 	assert_eq!(events.len(), 1, "{events:?}");
@@ -9168,7 +9258,9 @@ async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
 
 	// Act and assert: one byte short of two copies.
 	intake_fixtures::set_retained_bytes_limit(&c, Some(pending + size - 1)).await;
-	pass(&c.f, due).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, due).await)
+		.await
+		.unwrap();
 	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 1);
 	for duty in &duties[..2] {
 		assert!(events_of(&c, *duty).await.is_empty());
@@ -9177,8 +9269,16 @@ async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
 	// Room for two copies, or for one and what the webhook brings.
 	let limit = pending + size;
 	intake_fixtures::set_retained_bytes_limit(&c, Some(limit)).await;
+	// The scheduler has a task of its own: the webhook's request opens
+	// transactions on this one (ADR 0224).
+	let federation = c.f.clone();
+	let firing = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			pass(outside, &federation, due).await
+		}),
+	));
 	let (fired, (status, receipt)) = tokio::join!(
-		pass(&c.f, due),
+		firing,
 		send_event(
 			&c,
 			webhook["url"].as_str().unwrap(),
@@ -9186,7 +9286,7 @@ async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
 			br#"{"msg":"another sender"}"#,
 		),
 	);
-	fired.unwrap();
+	fired.unwrap().unwrap();
 	let waiting = intake_fixtures::delayed_event_count(&c).await;
 	assert_eq!(
 		(status, waiting),
@@ -9197,8 +9297,12 @@ async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
 
 	// With room again each Duty has the event once.
 	intake_fixtures::set_retained_bytes_limit(&c, None).await;
-	pass(&c.f, due).await.unwrap();
-	pass(&c.f, due).await.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, due).await)
+		.await
+		.unwrap();
+	aidash_server::database::test_root(async |outside| pass(outside, &c.f, due).await)
+		.await
+		.unwrap();
 	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 0);
 	for duty in &duties[..2] {
 		let events = events_of(&c, *duty).await;

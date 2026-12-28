@@ -1532,7 +1532,7 @@ async fn for_update_vs_run_inbox_heads_fk_respects_leaf_rule(
 		.unwrap();
 
 	// Hold row lock on recipient row (simulating Decline / Activation claim).
-	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut holder = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		holder.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,
@@ -1863,7 +1863,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		.unwrap();
 
 	// Block Intervention delivery by holding an exclusive row lock on the Conductor row.
-	let mut blocker = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut blocker = rig.store.pool.begin_elsewhere(&rig.scope).await.unwrap();
 	crate::database::lock_order::scalar_one::<Uuid>(
 		blocker.as_mut(),
 		crate::database::lock_order::LockResource::TaskExecutions,

@@ -1147,7 +1147,7 @@ async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	#[future] database: DatabaseFixture,
 ) {
-	use crate::apps::execution::capabilities::models::CoreLivePreviews;
+	use crate::apps::execution::capabilities::models::{CoreLivePreviews, LivePreviewState};
 	use reinhardt::db::orm::Model;
 
 	let fixture = fixture(database.await, 1).await;
@@ -1157,17 +1157,27 @@ async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	let now = chrono::Utc::now();
 	let mut tx = fixture._database.begin_fixture().await;
 	for (id, run, state, reason) in [
-		(stale, stale_run, "stale", None),
-		(Uuid::new_v4(), fixture.run, "stopped", Some("replaced")),
-		(running, fixture.run, "running", None),
-		(Uuid::new_v4(), starting_run, "starting", None),
+		(stale, stale_run, LivePreviewState::Stale, None),
+		(
+			Uuid::new_v4(),
+			fixture.run,
+			LivePreviewState::Stopped,
+			Some("replaced"),
+		),
+		(running, fixture.run, LivePreviewState::Running, None),
+		(
+			Uuid::new_v4(),
+			starting_run,
+			LivePreviewState::Starting,
+			None,
+		),
 	] {
 		let row = CoreLivePreviews::build()
 			.id(id)
 			.tenant("acme".to_owned())
 			.run(run)
 			.port(3000)
-			.state(state.to_owned())
+			.state(state)
 			.stop_reason(reason.map(str::to_owned))
 			.idle_seconds(900)
 			.absolute_seconds(7200)
@@ -1186,7 +1196,8 @@ async fn preview_targets_use_one_read_and_keep_legacy_previews_last(
 	}
 	tx.commit().await.unwrap();
 	let repository = fixture.read_repository();
-	let (targets, statements) = recorded(repository.targets()).await;
+	let (targets, statements) =
+		recorded(test_root(async |outside| repository.targets(outside).await)).await;
 	assert_eq!(
 		targets.unwrap(),
 		[Target::LivePreview(running), Target::LivePreview(stale)]
@@ -2560,9 +2571,19 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 async fn sign_in_under_lease(mut fixture: Fixture) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
 	use aidash_domain::identity::dashboard::SignIn;
+	use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 	let identity = bind_common_account(&mut fixture, false).await;
-	let mut access = fixture.access().await;
+	// A step of the Run holds its lease on a task of its own, so this one is free
+	// to sign in. The trace still reports the lease's lock.
+	let (store, reader) = (fixture.store.clone(), fixture.identity.clone());
+	let mut access = tokio::spawn(
+		async move { Access::begin(&store, &reader).await.unwrap() }
+			.in_current_span()
+			.with_current_subscriber(),
+	)
+	.await
+	.unwrap();
 	let run: Uuid = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))

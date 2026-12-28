@@ -1339,18 +1339,14 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		// The durable fence is in place and the worker still owns the lease.
 		// Inject the transient failure at the same recovery boundary used
 		// after a lost publication acknowledgement.
-		aidash_server::database::test_root(async |outside| {
-			f.store
-				.control(
-					outside,
-					&TEST_FIXTURE,
-					run.id,
-					aidash_server::domain::RunControlAction::Cancel,
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		f.store
+			.control(
+				&TEST_FIXTURE,
+				run.id,
+				aidash_server::domain::RunControlAction::Cancel,
+			)
+			.await
+			.unwrap();
 		let recovery = aidash_server::bootstrap::recovery_store(&f.store);
 		aidash_server::database::test_root(async |outside| {
 			aidash_harness::recovery::recover(
@@ -1448,12 +1444,16 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.as_str(),
 		terminal_status
 	);
-	let journal = ExecutionStore::context_journal(
-		&f.store.for_run(TEST_FIXTURE),
-		run.id,
-		reply_seq,
-		reply_seq + 1,
-	)
+	let journal = aidash_server::database::test_root(async |outside| {
+		ExecutionStore::context_journal(
+			&f.store.for_run(TEST_FIXTURE),
+			outside,
+			run.id,
+			reply_seq,
+			reply_seq + 1,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(journal.len(), 1);
@@ -2927,7 +2927,11 @@ async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
 	let mut mixed_epoch = None;
 	for _ in 0..8 {
 		worker.worker_once().await.unwrap();
-		let current = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, leaf.id).await
+		})
+		.await
+		.unwrap();
 		if let Ok(call) = current.state.tool() {
 			mixed_epoch.get_or_insert(call.response_epoch);
 		}
@@ -2935,7 +2939,11 @@ async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
 			break;
 		}
 	}
-	let finished_leaf = f.store.run(&TEST_FIXTURE, leaf.id).await.unwrap();
+	let finished_leaf = aidash_server::database::test_root(async |outside| {
+		f.store.run(outside, &TEST_FIXTURE, leaf.id).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		finished_leaf.phase(),
 		aidash_server::domain::RunPhase::Completed,
@@ -3073,7 +3081,13 @@ async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_l
 	// Advance from READY/THINKING until mixed text + tool call are saved in `RunState::ToolCall`.
 	for _ in 0..3 {
 		if matches!(
-			f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state,
+			aidash_server::database::test_root(async |outside| f
+				.store
+				.run(outside, &TEST_FIXTURE, run.id)
+				.await)
+			.await
+			.unwrap()
+			.state,
 			aidash_server::domain::RunState::ToolCall(_)
 		) {
 			break;
@@ -3081,7 +3095,13 @@ async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_l
 		assert!(harness.worker_once().await.unwrap());
 	}
 	assert!(matches!(
-		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().state,
+		aidash_server::database::test_root(async |outside| f
+			.store
+			.run(outside, &TEST_FIXTURE, run.id)
+			.await)
+		.await
+		.unwrap()
+		.state,
 		aidash_server::domain::RunState::ToolCall(_)
 	));
 
@@ -3192,18 +3212,26 @@ async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_l
 	// Admit newer human input; verify a revoked worker token cannot bypass the lease fence,
 	// and the worker's next step fences out the stale ToolCall output & tool invocation.
 	let newer_key = format!("human:{}:{}", run.id, Uuid::new_v4());
-	let limit = f.run_message_limit(&run).await.unwrap();
-	f.store
-		.accept_run_message(
-			&TEST_FIXTURE,
-			run.id,
-			"human",
-			"newer human correction",
-			&newer_key,
-			limit,
-		)
-		.await
-		.unwrap();
+	let limit = aidash_server::database::test_root(async |outside| {
+		f.run_message_limit(outside, &run).await
+	})
+	.await
+	.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		f.store
+			.accept_run_message(
+				outside,
+				&TEST_FIXTURE,
+				run.id,
+				"human",
+				"newer human correction",
+				&newer_key,
+				limit,
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	let bypassed =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
@@ -3222,12 +3250,13 @@ async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_l
 
 	for _ in 0..8 {
 		let _ = harness.worker_once().await.unwrap();
-		if f.store
-			.run(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.phase()
-			.is_terminal()
+		if aidash_server::database::test_root(async |outside| {
+			f.store.run(outside, &TEST_FIXTURE, run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
 		{
 			break;
 		}
@@ -3237,11 +3266,13 @@ async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_l
 		0,
 		"stale ToolCall epoch must be discarded without invoking plugin_0 after newer input"
 	);
-	let snapshot = f
-		.store
-		.snapshot(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let snapshot = aidash_server::database::test_root(async |outside| {
+		f.store
+			.snapshot(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		!snapshot.messages.iter().any(|m| {
 			m.content.contains("cancelled while paused")
@@ -3410,14 +3441,14 @@ async fn outbound_remote_home_publication_requires_current_authority(
 	)
 	.await;
 	assert_eq!(status, 200, "{activated}");
-	let remote_run = b
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.expect("admitted Run on Node B");
+	let remote_run = aidash_server::database::test_root(async |outside| {
+		b.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|r| r.task_id == task)
+	.expect("admitted Run on Node B");
 
 	let worker_b = Harness {
 		federation: b.clone(),
@@ -3425,11 +3456,13 @@ async fn outbound_remote_home_publication_requires_current_authority(
 	// Advance READY -> THINKING -> TOOL_CALL on Node B so mixed text + tool call are staged.
 	for _ in 0..3 {
 		if matches!(
-			b.store
-				.run(&TEST_FIXTURE, remote_run.id)
-				.await
-				.unwrap()
-				.state,
+			aidash_server::database::test_root(async |outside| b
+				.store
+				.run(outside, &TEST_FIXTURE, remote_run.id)
+				.await)
+			.await
+			.unwrap()
+			.state,
 			aidash_server::domain::RunState::ToolCall(_)
 		) {
 			break;
@@ -3437,23 +3470,30 @@ async fn outbound_remote_home_publication_requires_current_authority(
 		assert!(worker_b.worker_once().await.unwrap());
 	}
 	assert!(matches!(
-		b.store
-			.run(&TEST_FIXTURE, remote_run.id)
-			.await
-			.unwrap()
-			.state,
-		aidash_server::domain::RunState::ToolCall(_)
-	));
-	let response_epoch = b
-		.store
-		.run(&TEST_FIXTURE, remote_run.id)
+		aidash_server::database::test_root(async |outside| b
+			.store
+			.run(outside, &TEST_FIXTURE, remote_run.id)
+			.await)
 		.await
 		.unwrap()
-		.state
-		.tool()
-		.unwrap()
-		.response_epoch;
-	let home_thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+		.state,
+		aidash_server::domain::RunState::ToolCall(_)
+	));
+	let response_epoch = aidash_server::database::test_root(async |outside| {
+		b.store.run(outside, &TEST_FIXTURE, remote_run.id).await
+	})
+	.await
+	.unwrap()
+	.state
+	.tool()
+	.unwrap()
+	.response_epoch;
+	let home_thread = aidash_server::database::test_root(async |outside| {
+		a.store.task(outside, &TEST_FIXTURE, task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 
 	// Unauthorized lease check: disable the peer mapping on Node B before the ToolCall
 	// step so worker authority is refused; assert zero messages reach Home A.
@@ -3523,22 +3563,25 @@ async fn outbound_remote_home_publication_requires_current_authority(
 
 	for _ in 0..10 {
 		let _ = worker_b.worker_once().await.unwrap();
-		if b.store
-			.run(&TEST_FIXTURE, remote_run.id)
-			.await
-			.unwrap()
-			.phase()
-			.is_terminal()
+		if aidash_server::database::test_root(async |outside| {
+			b.store.run(outside, &TEST_FIXTURE, remote_run.id).await
+		})
+		.await
+		.unwrap()
+		.phase()
+		.is_terminal()
 		{
 			break;
 		}
 	}
 	assert_eq!(
-		b.store
-			.run(&TEST_FIXTURE, remote_run.id)
-			.await
-			.unwrap()
-			.phase(),
+		aidash_server::database::test_root(async |outside| b
+			.store
+			.run(outside, &TEST_FIXTURE, remote_run.id)
+			.await)
+		.await
+		.unwrap()
+		.phase(),
 		aidash_server::domain::RunPhase::Completed
 	);
 	let home_mixed: Vec<(Uuid, Option<String>)> = sqlx::query_as(

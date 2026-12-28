@@ -889,7 +889,7 @@ mod tests {
 	use crate::apps::identity::repositories::standing_instructions::{
 		self as instructions, Target,
 	};
-	use crate::database::fixture::PoolFixture as _;
+	use crate::database::{fixture::PoolFixture as _, test_root};
 	use aidash_domain::nodes::NodeName;
 
 	#[rstest::rstest]
@@ -1516,7 +1516,9 @@ mod tests {
 			"label update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			let replicated: Option<String> =
@@ -1544,7 +1546,9 @@ mod tests {
 			"default_time_zone update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1578,7 +1582,9 @@ mod tests {
 			"goal_judge_model update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1605,7 +1611,9 @@ mod tests {
 			"conductor_model update must advance cell_home_revisions"
 		);
 		last_rev = rev;
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -1630,7 +1638,9 @@ mod tests {
 			rev, last_rev,
 			"credential_max_seconds update must advance cell_home_revisions"
 		);
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = second.begin_in(&scope).await;
 			assert_eq!(
@@ -2024,7 +2034,9 @@ mod tests {
 		}
 		let directory = default_db.pool().await;
 		let cells = Cells::new([("second".to_owned(), second_db.url.clone())]);
-		cells.refresh(&directory).await.unwrap();
+		test_root(async |outside| cells.refresh(outside, &directory).await)
+			.await
+			.unwrap();
 		{
 			let mut tx = default_db.begin_in(&scope).await;
 			let replicated_label: Option<String> =

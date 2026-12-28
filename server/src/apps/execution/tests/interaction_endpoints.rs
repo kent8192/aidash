@@ -1468,12 +1468,14 @@ async fn only_a_person_decides_a_parked_completion_and_queues_one_wake(
 	let execution = Box::pin(execution).await;
 	let run = claim(&execution).await;
 	let app = &execution.app;
-	let thread = app
-		.runtime
-		.store
-		.thread(&TEST_FIXTURE, run.thread_id)
-		.await
-		.unwrap();
+	let thread = aidash_server::database::test_root(async |outside| {
+		app.runtime
+			.store
+			.thread(outside, &TEST_FIXTURE, run.thread_id)
+			.await
+	})
+	.await
+	.unwrap();
 	let id = Uuid::new_v4();
 	let now = chrono::Utc::now();
 	let review = Review {
