@@ -273,7 +273,7 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: server-release
-          key: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/tags/'))) && 'pr' || 'shipping' }}
+          key: ${{ github.event_name == 'pull_request' && 'pr' || 'shipping' }}
       - name: Verify swap and disk reserve after cache restore
         run: scripts/setup-ci-swap.sh --verify
       - name: Build release aidash and manage binaries once for browser, federation, and Bruno jobs
