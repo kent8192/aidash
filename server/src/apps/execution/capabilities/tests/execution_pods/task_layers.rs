@@ -961,6 +961,26 @@ async fn delegate_task_in_new_thread(p: &Pod, title: &str) -> aidash_server::dom
 		.unwrap()
 }
 
+/// Submit `input` until the server can place the Task's Pod, as the retryable
+/// capacity refusal tells an Agent to.
+async fn shell_once_placed(p: &Pod, run: Uuid, input: Value) -> Value {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
+		let (status, reply) = p.shell(run, input.clone()).await;
+		if status == 200 {
+			return reply;
+		}
+		assert_eq!(status, 503, "{reply}");
+		assert_eq!(reply["error"]["code"], "TASK_POD_CAPACITY_PENDING");
+		assert_eq!(reply["error"]["retryable"], true, "{reply}");
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Task's Pod was never placed: {reply}"
+		);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+}
+
 fn ready_pending_state() -> Value {
 	use aidash_domain::run_state::{ReadyState, encode};
 	use aidash_server::domain::RunState;
@@ -1072,22 +1092,12 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	// the copy and frees the volume after the request (#1731), so the
 	// reviewer retries as the capacity wait says until the room is free.
 	let second_run = delegate_task_in_new_thread(&p, "Reviewer").await;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-	let admitted = loop {
-		let (status, admitted) = p.shell(second_run.id, input.clone()).await;
-		if status == 200 {
-			break admitted;
-		}
-		assert_eq!(status, 503, "{admitted}");
-		assert_eq!(admitted["error"]["code"], "TASK_POD_CAPACITY_PENDING");
-		assert_eq!(admitted["error"]["retryable"], true, "{admitted}");
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the reader's Layer never freed its room: {admitted}"
-		);
-		tokio::time::sleep(Duration::from_millis(200)).await;
-	};
+	let admitted = shell_once_placed(
+		&p,
+		second_run.id,
+		json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30}),
+	)
+	.await;
 	let done = p
 		.poll_until(second_run.id, &admitted["operation_id"], &["completed"])
 		.await;
@@ -1182,13 +1192,14 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, resumed) = p
-		.shell(
-			first_run.id,
-			json!({"idempotency_key":Uuid::new_v4(),"command":"echo resumed","expected_revision":rev,"timeout_seconds":30}),
-		)
-		.await;
-	assert_eq!(status, 200, "{resumed}");
+	// The new volume starts from the tree of the saved copy, which the worker
+	// builds after this asks for it (ADR 0255 §3b).
+	let resumed = shell_once_placed(
+		&p,
+		first_run.id,
+		json!({"idempotency_key":Uuid::new_v4(),"command":"echo resumed","expected_revision":rev,"timeout_seconds":30}),
+	)
+	.await;
 	let done = p
 		.poll_until(first_run.id, &resumed["operation_id"], &["completed"])
 		.await;
@@ -1207,14 +1218,35 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 		resumed_generation >= generation && resumed_generation > running_generation,
 		"the reader resumed in a later incarnation of its Pod row"
 	);
-	assert!(
-		p.runner
-			.bodies("/v2/pods/ensure")
-			.iter()
-			.any(|body| body["restore"] == restore.as_str()),
-		"the new incarnation restored the saved copy"
-	);
+	let ensured = p
+		.runner
+		.bodies("/v2/pods/ensure")
+		.into_iter()
+		.find(|body| body["restore"] == restore.as_str())
+		.expect("the new incarnation names the saved copy");
 	assert!(active);
+	// Its placement brings the files (#2713): the Runner itself restores none.
+	let blobs = aidash_integrations::blob_store::LocalBlobStore::new(p._storage.path()).unwrap();
+	let manifest = async |version: &Value| {
+		aidash_application::scratch::space_base::read_manifest(
+			&blobs,
+			"acme",
+			version["digest"].as_str().unwrap().parse().unwrap(),
+			version["manifest_bytes"].as_u64().unwrap(),
+		)
+		.await
+		.unwrap()
+	};
+	let holds = |files: &aidash_domain::scratch::space_base::SpaceBaseManifest, bytes: &[u8]| {
+		use sha2::Digest as _;
+		let digest =
+			aidash_domain::capabilities::Digest::from_bytes(sha2::Sha256::digest(bytes).into());
+		files.files().any(|(_, file)| file == digest)
+	};
+	let own = manifest(&ensured["placement"]["patch"]).await;
+	assert!(holds(&own, b"reader draft\n"), "the Task's own file");
+	let below = manifest(&ensured["placement"]["inherited"]).await;
+	assert!(holds(&below, b"tool state\n"), "its private state");
 
 	worker.stop().await;
 	p.close().await;

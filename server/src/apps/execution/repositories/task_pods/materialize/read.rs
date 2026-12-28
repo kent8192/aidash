@@ -4,6 +4,7 @@
 //! semantics on top.
 use super::super::{
 	SpaceAncestor,
+	boot_patch::BootPatch,
 	fold::{self, Files, UNSUPPORTED_KIND, cannot_represent},
 };
 use super::derive::{LAYOUT_JSON, UPPER_JSON};
@@ -32,6 +33,8 @@ pub(in super::super) struct ReadyTree {
 	pub space_ancestor: Option<SpaceAncestor>,
 	/// The Layer's own base when the copy was captured, under the same rule.
 	pub captured_base: Option<Uuid>,
+	/// The boot patch the Layer had then, and whether its volume held it.
+	pub patch: Option<BootPatch>,
 	pub upper_manifest: SpaceBaseVersion,
 	pub effective_work: SpaceBaseVersion,
 	pub inherited_layout: SpaceBaseVersion,
@@ -113,6 +116,7 @@ pub(in super::super) async fn tree_of(
 						seq: row.space_ancestor_seq,
 					}),
 				captured_base: row.input_base_version_id,
+				patch: BootPatch::captured(&row)?,
 				upper_manifest: version(&mut *tx, upper).await?,
 				effective_work: version(&mut *tx, work).await?,
 				inherited_layout: version(&mut *tx, layout).await?,

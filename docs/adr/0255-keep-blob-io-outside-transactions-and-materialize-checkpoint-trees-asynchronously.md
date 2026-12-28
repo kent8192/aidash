@@ -259,10 +259,10 @@ consumption**: the Materializer derives only the physical capture inputs and
 never bakes a live Layer's current `uninstalled_patch` into the Checkpoint Tree;
 each consumer applies its existing patch semantics on read.
 
-#### 2c. Unify all seven archive consumers (keeping live inspection independent)
+#### 2c. Unify all eight archive consumers (keeping live inspection independent)
 
 The Materializer becomes the sole production site that opens a saved checkpoint
-archive across all seven consumers:
+archive across all eight consumers:
 
 1. **Child Task inheritance (`fold::snapshot_of`)**: Pins the chosen saved
    checkpoint ID on first wait (clarifying ADR 0219's "newest saved copy" so a
@@ -270,7 +270,8 @@ archive across all seven consumers:
    Queue logical Item Layer input sharing (`fold.rs:941–974`).
 2. **Retry inheritance (`fold::RetrySource::Layer`)**: Preserves
    `require_complete`, previous-attempt provenance and retained/result fallback.
-3. **Fold (`fold.rs`)**: Reads Upper manifest + consumer patch semantics to
+3. **Fold (`fold.rs`)**: Reads the copy its Task's completion asked for, or a
+   later one (ADR 0219 decision 4): Upper manifest + consumer patch semantics to
    preserve upper-only filtering, ignore rules, plugin validation, child merges
    and cleanup receipts. Defers via `TaskLayer.fold_pending` and updates
    `events.rs` selection predicates so `Pending` materializations do not spin
@@ -300,6 +301,25 @@ archive across all seven consumers:
    archive's own length includes tar headers and padding and could refuse a
    Layer that fits. Until the tree is ready it may only ask for a larger
    volume; when it exceeds the ceiling, placement asks for the tree and waits.
+8. **Resuming a Layer on a new volume (`inherit.rs::resume`, #2713)**: A Stowed
+   Layer, one handed over without its volume and one whose volume vanished all
+   start from the copy `layer.restore` names. The server turns that copy into
+   files and the Runner restores none, so the placement asks for the tree and
+   waits for it. The copy's inherited layout becomes the Layer's inherited
+   version. The Layer's own work files become its boot patch: every file the
+   copy's upper holds and every other path that differs from the Layer's Space
+   Base. The next Pod writes that patch before the first command, so the new
+   volume holds these files as the Task's own changes and a Fold publishes them.
+
+**Which copies hold the Layer's boot patch.** A Pod writes the whole patch before
+it reports ready, and the server marks the patch installed once it sees that Pod
+running. A copy taken under that mark holds the patch, and any other copy lacks
+some of it. Where such a copy stands for the Layer's current files, every
+consumer lays the whole patch over it, as the next Pod will. Only a copy that
+is older than the patch of a volume in use is read as it was taken. A patch
+never removes a folder or a link: where another member took the place of a file
+it deletes, that member stays. `boot_patch.rs` holds this rule for all
+consumers.
 
 ### 3. Orthogonal state machine transitions, dedicated outbox execution, wake & failure contracts
 
@@ -395,6 +415,8 @@ Enforce structural invariants with PostgreSQL constraints:
   saved checkpoint to ADR 0217 `Unsaved`):
   - **Child / Retry**: Explicit inheritance failure; never silently fall back to
     an empty Space Base.
+  - **Resume**: The placement fails with the tree's reason. The copy stays
+    saved, and no volume is made from an older copy or an empty base.
   - **Fold**: Folds run on workers of their own, so a slow upload holds
     neither the Materializer nor the Layer outbox. The Fold's transaction also
     settles the Work Queue item that waited for it and the item's attempt (ADR
@@ -522,7 +544,7 @@ Enforce structural invariants with PostgreSQL constraints:
 - Deleting blobs and publishing blobs outside DB transactions are mutually
   excluded across metadata and physical storage generations.
 - Multi-gigabyte parent checkpoints are unpacked by a dedicated, bounded
-  background Materializer and reused across all seven consumers without
+  background Materializer and reused across all eight consumers without
   re-reading the tar archive.
 - `bases::store_content_with` (#1903) is retired cleanly only after all callers
   move to the fenced protocol, avoiding circular PR dependencies.

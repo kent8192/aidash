@@ -1,5 +1,6 @@
 //! Incorporate newer Space and completed child versions only at Stint boundaries.
 use super::{
+	boot_patch::BootPatch,
 	fold::{Files, Loaded, RestoreSource},
 	materialize::read::{self, ReadyTree, TreeStatus},
 	publication::{Draft, NewVersion, Staged, contended},
@@ -263,14 +264,27 @@ async fn patch(
 	if changes.is_empty() {
 		return Ok(None);
 	}
-	let sizes = fold::blob_sizes(
-		outside,
-		draft,
-		changes.values().flatten().copied().collect(),
-	)
-	.await?;
+	patch_beyond(outside, draft, changes, &Files::new())
+		.await
+		.map(Some)
+}
+
+/// The patch that carries `changes` to a new volume. The files it finds in
+/// `restored` are in the size of the copy that volume is made for already.
+pub(super) async fn patch_beyond(
+	outside: &mut aidash_application::OutsideTx,
+	draft: &mut Draft,
+	changes: BTreeMap<String, Option<Digest>>,
+	restored: &Files,
+) -> Result<NewPatch> {
+	let written: Vec<Digest> = changes
+		.iter()
+		.filter(|(path, digest)| restored.get(*path) != digest.as_ref())
+		.filter_map(|(_, digest)| *digest)
+		.collect();
+	let sizes = fold::blob_sizes(outside, draft, written.iter().copied().collect()).await?;
 	let mut restore_bytes = 0u64;
-	for digest in changes.values().flatten() {
+	for digest in &written {
 		let size = sizes
 			.get(digest)
 			.ok_or_else(|| Error::NotFound(format!("missing patch object {digest} size")))?;
@@ -287,27 +301,27 @@ async fn patch(
 		.map(|d| (format!("files/{d}"), d))
 		.collect();
 	manifest.insert("paths.json".into(), digest);
-	Ok(Some(NewPatch {
+	Ok(NewPatch {
 		version: draft.version(manifest)?,
 		restore_bytes: i64::try_from(restore_bytes)
 			.map_err(|_| Error::Invalid("patch size overflow".into()))?,
-	}))
+	})
 }
 
-/// Give `layer` a promoted patch to install before its next command.
-async fn set_patch(tx: &mut Transaction, layer: &mut TaskLayer, patch: &NewPatch) -> Result<()> {
+/// Give `layer` a promoted patch to install before its next command, which
+/// `resumes` a checkpoint when it gives back the files of that copy.
+pub(super) async fn set_patch(
+	tx: &mut Transaction,
+	layer: &mut TaskLayer,
+	patch: &NewPatch,
+	resumes: Option<Uuid>,
+) -> Result<()> {
 	let row = patch
 		.version
 		.record(tx, &layer.tenant, layer.scratch_space_id)
 		.await?;
 	layer.patch_version_id = Some(row.id);
-	layer.boot_patch = Some(reinhardt::db::orm::Json(serde_json::json!({
-		"id": Uuid::new_v4(),
-		"digest": row.digest,
-		"manifest_bytes": row.manifest_bytes,
-		"restore_bytes": patch.restore_bytes,
-	})));
-	Ok(())
+	BootPatch::new(&row, patch.restore_bytes, resumes).save(layer)
 }
 
 /// A completed child's result and the base it was written over.
@@ -565,7 +579,7 @@ pub(super) async fn apply_first(
 		.collect();
 	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
 	if let Some(patch) = &first.patch {
-		set_patch(tx, layer, patch).await?;
+		set_patch(tx, layer, patch, None).await?;
 	}
 	Ok(())
 }
@@ -703,6 +717,9 @@ struct Inputs {
 	children: Vec<ChildInput>,
 	/// What a Layer without a volume restores once nothing lies over its base.
 	restore: Option<RestoreSource>,
+	/// A Pod that never got ready may have written some of the patch the upper
+	/// lacks to the volume.
+	begun: bool,
 }
 
 /// The Layer's and its Pod's generations and the Space's wipe generation.
@@ -721,7 +738,11 @@ enum Upper {
 		uninstalled: Option<LayerPatch>,
 	},
 	/// No upper was kept: the Layer mounts its lowers and the whole patch.
-	Unkept { patch: Option<SpaceBaseVersion> },
+	Unkept {
+		patch: Option<SpaceBaseVersion>,
+		/// That patch, when it gives back the files of a copy.
+		resuming: Option<BootPatch>,
+	},
 }
 
 impl Upper {
@@ -738,9 +759,13 @@ impl Upper {
 					&& tree.upper_manifest.id == other.upper_manifest.id
 					&& uninstalled == installed
 			}
-			(Self::Unkept { patch }, Self::Unkept { patch: other }) => {
-				patch.as_ref().map(|v| v.id) == other.as_ref().map(|v| v.id)
-			}
+			(
+				Self::Unkept { patch, resuming },
+				Self::Unkept {
+					patch: other,
+					resuming: resumed,
+				},
+			) => patch.as_ref().map(|v| v.id) == other.as_ref().map(|v| v.id) && resuming == resumed,
 			_ => false,
 		}
 	}
@@ -757,6 +782,7 @@ impl Inputs {
 			&& self.inherited.as_ref().map(|v| v.id) == other.inherited.as_ref().map(|v| v.id)
 			&& same_children(&self.children, &other.children)
 			&& self.restore == other.restore
+			&& self.begun == other.begun
 	}
 }
 
@@ -930,6 +956,8 @@ async fn start_locked(
 				} else {
 					None
 				};
+				let begun = layer.has_volume
+					&& BootPatch::of(&layer)?.is_some_and(|patch| !patch.installed);
 				let inputs = Inputs {
 					layer: layer.id,
 					generations: Generations {
@@ -944,6 +972,7 @@ async fn start_locked(
 					inherited,
 					children: child_inputs(tx, &waiting).await?,
 					restore,
+					begun,
 				};
 				let Some(rebased) = rebased.filter(|rebased| rebased.inputs.same(&inputs)) else {
 					return Ok(Step::Rebase(Box::new(inputs)));
@@ -982,10 +1011,15 @@ async fn observe(
 		inherit::request_copy(tx, layer).await?;
 		return Ok(Observed::Pinned(PodNotice::RunnerPin));
 	}
+	let resuming = BootPatch::of(layer)?.filter(|patch| patch.resumes.is_some());
+	let made_from = resuming.as_ref().and_then(|patch| patch.resumes);
 	let saved = if layer.discarded {
 		None
 	} else {
-		inherit::choose(tx, None, layer).await?
+		// The volume may hold more than the copy it was made from.
+		inherit::choose(tx, None, layer)
+			.await?
+			.filter(|copy| !layer.has_volume || made_from != Some(copy.id))
 	};
 	if let Some(checkpoint) = saved {
 		let status = read::tree_of(&mut **tx, checkpoint.id)
@@ -993,8 +1027,8 @@ async fn observe(
 			.ok_or(Error::TransactionPending)?;
 		return Ok(match status {
 			TreeStatus::Ready(tree) => Observed::Upper(Upper::Kept {
+				uninstalled: boot_patch::uninstalled(layer, &tree)?,
 				tree: Box::new(tree),
-				uninstalled: fold::uninstalled_patch(layer)?,
 			}),
 			TreeStatus::NotRequested => {
 				inherit::request(tx, layer.id, checkpoint.id).await?;
@@ -1016,7 +1050,7 @@ async fn observe(
 		Some(id) => Some(version(tx, id).await?),
 		None => None,
 	};
-	Ok(Observed::Upper(Upper::Unkept { patch }))
+	Ok(Observed::Upper(Upper::Unkept { patch, resuming }))
 }
 
 /// Merge the new Space Base and the children outside any transaction and
@@ -1044,7 +1078,7 @@ async fn rebase(
 			.await?;
 			(work.files, Some((work.kept, work.patched)), work.special)
 		}
-		Upper::Unkept { patch } => {
+		Upper::Unkept { patch, .. } => {
 			let (work, special) = fold::recovered_work(
 				&draft,
 				lower.clone(),
@@ -1054,6 +1088,31 @@ async fn rebase(
 			.await?;
 			(work, None, special)
 		}
+	};
+	// A patch that takes the place of one a Pod began to write, or of one that
+	// gives back a copy, writes each path of it: nothing else would undo what
+	// is on the volume or in that copy.
+	let again: BTreeSet<String> = match &inputs.upper {
+		Upper::Kept {
+			uninstalled: Some(patch),
+			..
+		} if inputs.begun => fold::uninstalled_changes(&draft, patch).await?,
+		Upper::Unkept {
+			patch: Some(patch),
+			resuming,
+		} if inputs.begun || resuming.is_some() => fold::patch_changes(&draft, patch).await?,
+		_ => BTreeMap::new(),
+	}
+	.into_keys()
+	.collect();
+	let changed = |from: &Files, next: &Files| {
+		let mut changes = diff(from, next);
+		for path in &again {
+			changes
+				.entry(path.clone())
+				.or_insert_with(|| next.get(path).copied());
+		}
+		changes
 	};
 	let old = draft.files(&inputs.old).await?;
 	let new = draft.files(&inputs.new).await?;
@@ -1071,7 +1130,7 @@ async fn rebase(
 				.map(|(path, kind)| format!("{path} ({kind})"))
 				.collect(),
 		});
-		next = observed;
+		next = observed.clone();
 		next_lower = lower.clone();
 		None
 	} else {
@@ -1092,7 +1151,7 @@ async fn rebase(
 				projected.remove(&p);
 			}
 		}
-		match patch(outside, &mut draft, diff(&projected, &next)).await? {
+		match patch(outside, &mut draft, changed(&projected, &next)).await? {
 			Some(patch) => PatchChange::Set(patch),
 			// The new lower already shows what the old patch changed;
 			// installing that patch later would undo a newer base.
@@ -1100,7 +1159,7 @@ async fn rebase(
 			None => PatchChange::Keep,
 		}
 	} else {
-		let changes = diff(&next_lower, &next);
+		let changes = changed(&next_lower, &next);
 		if let Some(source) = &inputs.restore {
 			restore_bytes = Some(
 				fold::restore_bytes(
@@ -1114,9 +1173,19 @@ async fn rebase(
 				.await?,
 			);
 		}
-		patch(outside, &mut draft, changes)
-			.await?
-			.map_or(PatchChange::Clear, PatchChange::Set)
+		match &inputs.upper {
+			Upper::Unkept {
+				resuming: Some(given),
+				..
+			} => {
+				let mut patch = patch_beyond(outside, &mut draft, changes, &observed).await?;
+				patch.restore_bytes = patch.restore_bytes.saturating_add(given.restore_bytes()?);
+				PatchChange::Set(patch)
+			}
+			_ => patch(outside, &mut draft, changes)
+				.await?
+				.map_or(PatchChange::Clear, PatchChange::Set),
+		}
 	};
 	let staged = if draft.is_empty() {
 		None
@@ -1169,7 +1238,13 @@ async fn apply(
 			layer.patch_version_id = None;
 			layer.boot_patch = None;
 		}
-		PatchChange::Set(patch) => set_patch(tx, layer, patch).await?,
+		PatchChange::Set(patch) => {
+			let resumes = match &rebased.inputs.upper {
+				Upper::Unkept { resuming, .. } => resuming.as_ref().and_then(|patch| patch.resumes),
+				Upper::Kept { .. } => None,
+			};
+			set_patch(tx, layer, patch, resumes).await?
+		}
 	}
 	if let Some(bytes) = rebased.restore_bytes {
 		layer.restore_bytes = bytes;
@@ -1186,7 +1261,8 @@ fn notices(layer: &TaskLayer) -> Result<Vec<PodNotice>> {
 }
 
 /// A child freezes its parent's view on admission, even if its first tool never opens a Pod.
-/// A committed patch must be installed before a second Stint or a completion snapshot.
+/// A committed patch must be installed before a second Stint or a completion snapshot. One that
+/// only gives back a copy waits for the next command: until then that copy shows the same files.
 pub(crate) async fn needs_mount(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -1210,7 +1286,9 @@ pub(crate) async fn needs_mount(
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(layer) = layer {
-		return Ok(layer.boot_patch.is_some_and(|v| v.0["installed"] != true));
+		return Ok(
+			BootPatch::of(&layer)?.is_some_and(|patch| !patch.installed && patch.resumes.is_none())
+		);
 	}
 	if !first {
 		return Ok(false);
@@ -1286,12 +1364,11 @@ pub(crate) async fn mounted(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Internal("a Task Layer is missing".into()))?;
-	if let Some(p) = &mut layer.boot_patch {
-		let current: LayerPatch = serde_json::from_value(p.0.clone())?;
-		if layer.id != placement.layer_id || placement.patch.as_ref() != Some(&current) {
+	if let Some(current) = BootPatch::of(&layer)? {
+		if layer.id != placement.layer_id || placement.patch.as_ref() != Some(&current.patch) {
 			return Err(Error::Conflict("stale Task Layer patch".into()));
 		}
-		p.0["installed"] = true.into();
+		boot_patch::mark(&mut layer, true)?;
 		TaskLayer::objects()
 			.save_with_executor(&mut **tx, &layer)
 			.await

@@ -61,6 +61,22 @@ struct Person {
 	identity: Uuid,
 }
 
+/// Records what the payment processor says. It does so on a task of its own, as
+/// the processor's own request would: the caller may be inside an `OutsideTx`
+/// root already, and a task has only one.
+async fn record_elsewhere(
+	pool: &aidash_server::database::native::Pool,
+	account: Uuid,
+	subscription: Subscription,
+) -> aidash_server::Result<()> {
+	let pool = pool.clone();
+	tokio::spawn(test_root(async move |outside| {
+		store::record_subscription(outside, &pool, account, &subscription).await
+	}))
+	.await
+	.unwrap()
+}
+
 impl Cloud {
 	async fn new(runtime: common::RuntimeFuture) -> Self {
 		aidash_server::bootstrap::build::install(&aidash_enterprise_server::BUILD);
@@ -242,20 +258,15 @@ impl Cloud {
 	}
 
 	async fn subscribe(&self, account: Uuid, tier: &str, status: Status) {
-		test_root(async |outside| {
-			store::record_subscription(
-				outside,
-				self.control(),
-				account,
-				&Subscription {
-					tier: tier.into(),
-					status,
-					grace_ends_at: (status == Status::PastDue)
-						.then(|| Utc::now() + Duration::days(14)),
-				},
-			)
-			.await
-		})
+		record_elsewhere(
+			self.control(),
+			account,
+			Subscription {
+				tier: tier.into(),
+				status,
+				grace_ends_at: (status == Status::PastDue).then(|| Utc::now() + Duration::days(14)),
+			},
+		)
 		.await
 		.unwrap();
 	}
@@ -1592,19 +1603,15 @@ impl PaymentState for DelayedTier {
 	async fn change_tier(&self, account: Uuid, tier: &str) -> aidash_server::Result<()> {
 		self.entered.notify_one();
 		self.release.notified().await;
-		test_root(async |outside| {
-			store::record_subscription(
-				outside,
-				&self.pool,
-				account,
-				&Subscription {
-					tier: tier.into(),
-					status: Status::Active,
-					grace_ends_at: None,
-				},
-			)
-			.await
-		})
+		record_elsewhere(
+			&self.pool,
+			account,
+			Subscription {
+				tier: tier.into(),
+				status: Status::Active,
+				grace_ends_at: None,
+			},
+		)
 		.await
 	}
 }
@@ -3004,7 +3011,11 @@ async fn coverage_concurrent_attachments_respect_account_capacity(
 			Consented::AwaitingOtherParty
 		);
 	}
-	let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+	let mut held = d
+		.control()
+		.begin_elsewhere(&TenancyScope::NoTenant)
+		.await
+		.unwrap();
 	store::lock_account(&mut *held, account)
 		.await
 		.unwrap()
@@ -3014,11 +3025,19 @@ async fn coverage_concurrent_attachments_respect_account_capacity(
 		.await
 		.unwrap();
 	{
+		// Each request has a task of its own, as two HTTP requests would.
+		let consent = |tenant: &String| {
+			let (billing, tenant, owner) = (billing.clone(), tenant.clone(), bob.identity);
+			tokio::spawn(async move {
+				billing
+					.consent(Party::AccountOwner, owner, &tenant, account)
+					.await
+			})
+		};
+		let (first, second) = (consent(&first), consent(&second));
 		let requests = async {
-			tokio::join!(
-				billing.consent(Party::AccountOwner, bob.identity, &first, account),
-				billing.consent(Party::AccountOwner, bob.identity, &second, account)
-			)
+			let (first, second) = tokio::join!(first, second);
+			(first.unwrap(), second.unwrap())
 		};
 		tokio::pin!(requests);
 		tokio::select! {
@@ -3120,7 +3139,11 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 			}
 		}).await.expect("both real lifecycle and billing requests must wait on capacity");
 		};
-		let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+		let mut held = d
+			.control()
+			.begin_elsewhere(&TenancyScope::NoTenant)
+			.await
+			.unwrap();
 		aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 			.await
 			.unwrap();
@@ -3198,7 +3221,11 @@ async fn deleted_nodes_release_billing_capacity_and_restore_serializes_with_down
 			.change_tier(alice.identity, smaller, "team")
 			.await
 			.unwrap();
-		let mut held = d.control().begin(&TenancyScope::NoTenant).await.unwrap();
+		let mut held = d
+			.control()
+			.begin_elsewhere(&TenancyScope::NoTenant)
+			.await
+			.unwrap();
 		aidash_server::authorization::services::nodes::lock_capacity(&mut *held, &tenant)
 			.await
 			.unwrap();
@@ -3831,15 +3858,13 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		.await
 		.unwrap();
 	{
-		let intake = test_root(async |outside| {
-			meter
-				.pod_time(
-					outside,
-					receipt(&tenant, b + Duration::seconds(6), b + Duration::seconds(7)),
-				)
-				.await
+		let mut intake = tokio::spawn({
+			let meter = Meter {
+				pool: d.control().clone(),
+			};
+			let usage = receipt(&tenant, b + Duration::seconds(6), b + Duration::seconds(7));
+			test_root(async move |outside| meter.pod_time(outside, usage).await)
 		});
-		tokio::pin!(intake);
 		tokio::select! {
 			_ = common::wait_for_blocked(d.control(),pid,1)=>{},
 			result = &mut intake=>panic!("usage did not wait for history transition: {result:?}"),
@@ -3857,7 +3882,7 @@ async fn attribution_retention_waits_for_intake_and_rejects_unknown_old_history(
 		}
 		held.commit().await.unwrap();
 		let (a, z) = tokio::join!(intake, sweep);
-		a.unwrap();
+		a.unwrap().unwrap();
 		z.unwrap();
 	}
 	assert_eq!(
