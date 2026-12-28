@@ -3509,7 +3509,16 @@ async fn outbound_remote_home_publication_requires_current_authority(
 		200
 	);
 	update_test_run(&b.store.pool, remote_run.id, |update| {
-		update.value(Alias::new("control"), "ACTIVE");
+		update
+			.value(Alias::new("control"), "ACTIVE")
+			.value_expr(
+				Alias::new("control_source"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				Alias::new("control_revision"),
+				reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+			);
 	})
 	.await;
 

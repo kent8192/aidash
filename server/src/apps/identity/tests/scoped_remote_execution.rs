@@ -7000,6 +7000,10 @@ impl Pair {
 					.value(Alias::new("phase"), phase_value)
 					.value(Alias::new("control"), "PAUSED")
 					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.value_expr(
 						Alias::new("causes"),
@@ -7813,6 +7817,14 @@ impl Pair {
 					.value(Alias::new("pending"), encoded)
 					.value(Alias::new("phase"), phase_value)
 					.value(Alias::new("control"), "PAUSED")
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.value_expr(
 						Alias::new("causes"),

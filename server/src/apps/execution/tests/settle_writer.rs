@@ -2509,8 +2509,12 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 				update
 					.value(reinhardt::query::Alias::new("control"), "PAUSED")
 					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
 						reinhardt::query::Alias::new("control_revision"),
-						reinhardt::query::Expr::cust("control_revision + 1"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
 					)
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))

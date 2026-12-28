@@ -144,10 +144,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "PAUSED").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "PAUSED")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await
@@ -185,10 +195,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "ACTIVE").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "ACTIVE")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await

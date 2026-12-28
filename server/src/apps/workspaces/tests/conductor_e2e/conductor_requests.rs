@@ -3896,6 +3896,13 @@ async fn set_run_control(s: &Scenario, run_id: Uuid, control: &str, source: &str
 			update
 				.value(Alias::new("control"), control)
 				.value(Alias::new("control_source"), source)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+						[Expr::value(control)],
+					),
+				)
 				.value(Alias::new("lease_owner"), Option::<Uuid>::None)
 				.and_where(Expr::col("id").eq(Expr::value(run_id)));
 		},

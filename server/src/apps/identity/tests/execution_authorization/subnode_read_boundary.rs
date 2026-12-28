@@ -70,6 +70,20 @@ impl SubnodeRig {
 							[reinhardt::query::Expr::value(run)],
 						),
 					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM (CASE WHEN id = ? THEN 'ACTIVE' ELSE 'PAUSED' END) THEN 'system' ELSE control_source END",
+							[reinhardt::query::Expr::value(run)],
+						),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust_with_values(
+							"CASE WHEN control IS DISTINCT FROM (CASE WHEN id = ? THEN 'ACTIVE' ELSE 'PAUSED' END) THEN control_revision + 1 ELSE control_revision END",
+							[reinhardt::query::Expr::value(run)],
+						),
+					)
 					.and_where(reinhardt::query::Expr::col("control").is_in(["ACTIVE", "PAUSED"]));
 			},
 		)
@@ -555,6 +569,20 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 						[reinhardt::query::Expr::value(member)],
 					),
 				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM (CASE WHEN id = ? THEN 'ACTIVE' ELSE 'PAUSED' END) THEN 'system' ELSE control_source END",
+						[reinhardt::query::Expr::value(member)],
+					),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM (CASE WHEN id = ? THEN 'ACTIVE' ELSE 'PAUSED' END) THEN control_revision + 1 ELSE control_revision END",
+						[reinhardt::query::Expr::value(member)],
+					),
+				)
 				.and_where(reinhardt::query::Expr::col("control").is_in(["ACTIVE", "PAUSED"]));
 		},
 	)
@@ -697,6 +725,14 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 			|update| {
 				update
 					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(
 						reinhardt::query::Expr::col("id")
 							.ne(reinhardt::query::Expr::value(rig.creator_run)),

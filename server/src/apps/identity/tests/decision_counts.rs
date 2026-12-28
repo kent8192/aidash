@@ -68,6 +68,14 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 			update
 				.value(reinhardt::query::Alias::new("control"), "PAUSED")
 				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
+				.value_expr(
 					reinhardt::query::Alias::new("updated_at"),
 					reinhardt::query::Expr::cust("now() - interval '30 days'"),
 				)

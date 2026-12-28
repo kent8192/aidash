@@ -1095,6 +1095,14 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		|update| {
 			update
 				.value(Alias::new("control"), "PAUSED")
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.value(
 					Alias::new("causes"),
 					json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
@@ -1419,6 +1427,14 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 					.value_expr(
 						reinhardt::query::Alias::new("control"),
 						reinhardt::query::Expr::cust("'PAUSED'"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
 					)
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(task_id = ?)".to_owned(),
