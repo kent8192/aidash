@@ -124,7 +124,7 @@ pub(super) async fn collect_without_attachments(
 		Some(crate::apps::execution::repositories::task_pods::view::PlannedLayerDiff::Request(
 			request,
 		)) => {
-			request.ask(store).await?;
+			request.ask(outside, store).await?;
 		}
 		None => {}
 	}

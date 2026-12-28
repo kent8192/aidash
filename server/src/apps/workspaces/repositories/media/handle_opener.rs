@@ -160,6 +160,7 @@ impl StoreMediaOpener {
 
 	async fn spool_remote(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		handle: &MediaHandle,
 		reservation: Option<&mut SpoolReservation>,
 	) -> Result<Option<OpenedMedia>> {
@@ -184,6 +185,7 @@ impl StoreMediaOpener {
 			.map_err(|e| spool.map_io_error(e))?;
 		if home
 			.write_thread_attachment(
+				outside,
 				selection.attachment_id,
 				selection.message_id,
 				&selection.expected_digest,

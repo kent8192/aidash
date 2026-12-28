@@ -370,11 +370,11 @@ impl BrowserHost for Host {
 			browser_credential: self.credential.clone(),
 		}))
 	}
-	async fn admit_call(&self, _: &mut crate::OutsideTx, tool: &str) -> Result<()> {
+	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()> {
 		self.admitted.lock().unwrap().push(tool.into());
-		self.recheck_call(tool).await
+		self.recheck_call(outside, tool).await
 	}
-	async fn recheck_call(&self, _: &str) -> Result<()> {
+	async fn recheck_call(&self, _: &mut crate::OutsideTx, _: &str) -> Result<()> {
 		if *self.pod.withdrawn.lock().unwrap() {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
@@ -382,7 +382,7 @@ impl BrowserHost for Host {
 		}
 		Ok(())
 	}
-	async fn acting_person(&self) -> Result<Option<ActingPerson>> {
+	async fn acting_person(&self, _: &mut crate::OutsideTx) -> Result<Option<ActingPerson>> {
 		Ok(self.person.clone())
 	}
 	fn site_signins(&self) -> Option<Arc<dyn SiteSignins>> {

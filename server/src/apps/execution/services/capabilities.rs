@@ -81,7 +81,7 @@ impl ToolTransport for AdmittedTransport<'_> {
 				.await;
 		}
 		let scope = crate::database::task_scope::CapturedTaskScope::capture();
-		let lease = self.authority.share_lease().await;
+		let lease = self.authority.lend().await;
 		let mut context = ChildContext::new().under_lease(&lease);
 		context.expected_visibility_epoch = crate::database::visibility::inherited();
 		if let Some(supervisor) = task_group::current_drain_supervisor() {

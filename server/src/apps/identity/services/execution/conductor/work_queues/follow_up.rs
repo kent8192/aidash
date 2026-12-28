@@ -27,6 +27,31 @@ use aidash_domain::topology::{
 
 const MAX_QUESTION_CHARS: usize = 4000;
 
+fn admitted_receipt(
+	request_id: String,
+	delivery_ref: Uuid,
+	deadline: chrono::DateTime<Utc>,
+	now: chrono::DateTime<Utc>,
+	open: bool,
+) -> Result<Value> {
+	let remaining = if open && deadline > now {
+		Some(aidash_domain::BoundedWaitSeconds::try_new(
+			(deadline - now).num_seconds().max(1) as u64,
+		).map_err(|e| Error::Internal(e.to_string()))?)
+	} else {
+		None
+	};
+	let mut receipt = json!({
+		"status": "admitted",
+		"request_id": request_id,
+		"delivery_ref": delivery_ref,
+		"deadline": deadline,
+	});
+	ToolOutcome::TeamAction(TeamActionOutcome::DeliveryFollowUp { remaining })
+		.write_receipt(&mut receipt);
+	Ok(receipt)
+}
+
 fn refusal_receipt(delivery_ref: Uuid, cause: CallRefusal, notified_conductor: bool) -> Value {
 	let explained = serde_json::to_value(aidash_domain::agent_result::Explain::explain(&cause))
 		.unwrap_or_default();
@@ -333,19 +358,7 @@ pub(crate) async fn ask(
 				.map(|r| r.deadline)
 				.unwrap_or(now);
 			let open = state.state.follow_ups.is_open(&request_id);
-			let wait_seconds = if open {
-				(deadline - now).num_seconds().max(1)
-			} else {
-				0
-			};
-			Ok(json!({
-				"status": "admitted",
-				"request_id": request_id,
-				"delivery_ref": delivery_ref,
-				"deadline": deadline,
-				"wait_seconds": wait_seconds,
-				"team_wait": open,
-			}))
+			admitted_receipt(request_id, delivery_ref, deadline, now, open)
 		}
 		Decision::Replay(Err(cause)) => Ok(refusal_receipt(delivery_ref, cause, false)),
 		Decision::Record(event) => {
@@ -401,15 +414,13 @@ pub(crate) async fn ask(
 					// Spawn the fresh short-lived follow-up Task immediately when possible;
 					// if deferred, `reconcile` drains `pending_wakes` on the next pass.
 					let _ = spawn_follow_up_task_in(access, f, root, state, &request, now).await;
-					let wait_seconds = (request.deadline - now).num_seconds().max(1);
-					Ok(json!({
-						"status": "admitted",
-						"request_id": request.request_id,
-						"delivery_ref": delivery_ref,
-						"deadline": request.deadline,
-						"wait_seconds": wait_seconds,
-						"team_wait": true,
-					}))
+					admitted_receipt(
+						request.request_id,
+						delivery_ref,
+						request.deadline,
+						now,
+						true,
+					)
 				}
 				_ => Err(Error::Internal(
 					"unexpected DeliveryFollowUp decision event".into(),

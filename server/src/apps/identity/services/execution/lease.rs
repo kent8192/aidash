@@ -80,7 +80,6 @@ impl AuthorityMeta {
 pub(crate) struct ToolBatchLease {
 	held: Option<Access>,
 	meta: AuthorityMeta,
-	shared_meta: Arc<std::sync::RwLock<AuthorityMeta>>,
 	uses: LeaseUse,
 	/// Whose the lease's transaction is, whichever child takes it again.
 	owner: crate::database::provider_io::LeaseOwner,
@@ -98,7 +97,6 @@ impl ToolBatchLease {
 	pub(crate) fn of_calls(access: Access) -> Self {
 		let meta = AuthorityMeta::from_access(&access);
 		Self {
-			shared_meta: Arc::new(std::sync::RwLock::new(meta.clone())),
 			meta,
 			held: Some(access),
 			uses: Default::default(),
@@ -111,7 +109,6 @@ impl ToolBatchLease {
 	/// No lease: the step works in phases.
 	pub(crate) fn none(meta: AuthorityMeta) -> Self {
 		Self {
-			shared_meta: Arc::new(std::sync::RwLock::new(meta.clone())),
 			held: None,
 			meta,
 			uses: Default::default(),
@@ -119,10 +116,6 @@ impl ToolBatchLease {
 			calls: false,
 			in_flight: None,
 		}
-	}
-
-	pub(super) fn shared_meta(&self) -> Arc<std::sync::RwLock<AuthorityMeta>> {
-		self.shared_meta.clone()
 	}
 
 	pub(crate) fn is_held(&self) -> bool {
@@ -170,10 +163,6 @@ impl ToolBatchLease {
 			"end the previous transaction before taking the lease again"
 		);
 		self.meta = AuthorityMeta::from_access(&access);
-		*self
-			.shared_meta
-			.write()
-			.unwrap_or_else(std::sync::PoisonError::into_inner) = self.meta.clone();
 		self.held = Some(access);
 	}
 
@@ -185,10 +174,6 @@ impl ToolBatchLease {
 		}
 		let access = self.held.take()?;
 		self.meta = AuthorityMeta::from_access(&access);
-		*self
-			.shared_meta
-			.write()
-			.unwrap_or_else(std::sync::PoisonError::into_inner) = self.meta.clone();
 		Some(access)
 	}
 
@@ -246,7 +231,6 @@ impl ToolBatchLease {
 #[derive(Clone)]
 pub(crate) struct WorkerAuthority {
 	lease: Arc<RwLock<ToolBatchLease>>,
-	shared_meta: Arc<std::sync::RwLock<AuthorityMeta>>,
 	store: Store,
 	run: Arc<RunMetadata>,
 	/// Set for a Run that executes here for another Home.
@@ -260,10 +244,8 @@ impl WorkerAuthority {
 		remote: Option<Federation>,
 		lease: ToolBatchLease,
 	) -> Self {
-		let shared_meta = lease.shared_meta();
 		Self {
 			lease: Arc::new(RwLock::new(lease)),
-			shared_meta,
 			store,
 			run: Arc::new(run),
 			remote,
@@ -297,31 +279,12 @@ impl WorkerAuthority {
 	pub(super) async fn apart(&self, calls: bool) -> Self {
 		let mut lease = ToolBatchLease::none(self.meta().await);
 		lease.calls = calls;
-		let shared_meta = lease.shared_meta();
 		Self {
 			lease: Arc::new(RwLock::new(lease)),
-			shared_meta,
 			store: self.store.clone(),
 			run: self.run.clone(),
 			remote: self.remote.clone(),
 		}
-	}
-
-	/// Like [`Self::apart`] with `calls = false`, without awaiting the lease lock:
-	/// for process-cached session hosts (`StdioHost`, `browser::Host`) that outlive
-	/// one step and must never retain the step's `Arc<RwLock<ToolBatchLease>>`.
-	pub(crate) fn detached(&self) -> Self {
-		let meta = self
-			.shared_meta
-			.read()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.clone();
-		Self::new(
-			self.store.clone(),
-			(*self.run).clone(),
-			self.remote.clone(),
-			ToolBatchLease::none(meta),
-		)
 	}
 
 	pub(crate) fn remote(&self) -> Option<&Federation> {
@@ -345,7 +308,7 @@ impl WorkerAuthority {
 	/// Lend the lease to children that work under it. The lease itself is what a
 	/// child keeps alive, so a cancelled step does not end it while a child's
 	/// transaction is still rolling back.
-	pub(super) async fn lend(&self) -> aidash_application::task_group::LentLease {
+	pub(crate) async fn lend(&self) -> aidash_application::task_group::LentLease {
 		use aidash_application::task_group::{LentLease, SharedLease};
 		let lease = self.lease.read().await;
 		LentLease::new(
@@ -542,10 +505,7 @@ impl WorkerAuthority {
 
 	/// Children under a lease may use only definitions the lease itself read. The
 	/// Run's own Agent is always one.
-	pub(in crate::apps::identity::services::execution) async fn remember_agent(
-		access: &mut Access,
-		run: &RunMetadata,
-	) -> Result<()> {
+	pub(super) async fn remember_agent(access: &mut Access, run: &RunMetadata) -> Result<()> {
 		catalog::entry(
 			access,
 			&aidash_domain::registry::EntityRef {
@@ -693,6 +653,16 @@ impl WorkerAuthority {
 		} else {
 			lease.finish(result).await
 		}
+	}
+
+	pub(crate) async fn independent_page_origins(
+		&self,
+		f: &Federation,
+		run: &crate::domain::Run,
+	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
+		let mut slot = self.lease.write().await;
+		super::conductor::work_queues::judge::independent_page_origins(slot.access_mut()?, f, run)
+			.await
 	}
 
 	/// Run `work`, which may call a model or embedding provider, with no

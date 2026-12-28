@@ -999,12 +999,13 @@ impl Home {
 	/// opener still fetches every byte under fresh authority (ADR 0108, 0246).
 	pub(crate) async fn thread_attachment_available(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 		media_type: &str,
 		size: u64,
 	) -> Result<bool> {
 		let Some(fetch) = self
-			.attachment_fetch(selection.attachment_id, selection.message_id)
+			.attachment_fetch(outside, selection.attachment_id, selection.message_id)
 			.await?
 		else {
 			return Ok(false);
@@ -1024,18 +1025,20 @@ impl Home {
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		let mut bytes = Vec::new();
 		let result = self
-			.write_thread_attachment(id, message_id, expected_digest, None, &mut bytes)
+			.write_thread_attachment(outside, id, message_id, expected_digest, None, &mut bytes)
 			.await?;
 		Ok(result.map(|(filename, kind)| (filename, kind, bytes)))
 	}
 	pub(crate) async fn write_thread_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
@@ -1043,7 +1046,7 @@ impl Home {
 		writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
 	) -> Result<Option<(String, String)>> {
 		use tokio::io::AsyncWriteExt as _;
-		let Some(fetch) = self.attachment_fetch(id, message_id).await? else {
+		let Some(fetch) = self.attachment_fetch(outside, id, message_id).await? else {
 			return Ok(None);
 		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
@@ -2097,7 +2100,7 @@ impl Home {
 			// local completion transaction so a concurrent revocation cannot commit
 			// between the earlier authorization phase and `complete_from_worker`.
 			let completion_call = if let Some(authority) = &self.authority {
-				let mut call = authority.hold_for_adoption().await?;
+				let mut call = authority.hold_for_adoption(outside).await?;
 				let checked = async {
 					let access = call.access_mut()?;
 					let task = access.task_read(self.run.task_id).await?;
@@ -2237,7 +2240,6 @@ impl Home {
 		// A completion names its version even when the Home settles alone.
 		data["settlement_version"] = json!(frozen.version);
 		frozen.attach(&mut data)?;
-		let deliver = self.command(outside, "run_message_complete", data);
 		if receiving {
 			crate::authorization::execution::WorkerAuthority::complete_receiving_card(
 				outside,
@@ -2247,11 +2249,11 @@ impl Home {
 				key,
 				completion,
 				abandon,
-				deliver,
+				async |outside| self.command(outside, "run_message_complete", data).await,
 			)
 			.await
 		} else {
-			deliver.await
+			self.command(outside, "run_message_complete", data).await
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.

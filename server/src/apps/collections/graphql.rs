@@ -33,7 +33,6 @@ use crate::{
 	federation::Federation,
 	store::Store,
 };
-use aidash_application::collections::RecordWriteOp;
 use aidash_domain::app_api::{AppApiErrorCode, AppCallerScope, DeclaredEffect};
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,

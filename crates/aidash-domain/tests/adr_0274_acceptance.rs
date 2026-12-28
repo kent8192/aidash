@@ -63,7 +63,7 @@ fn digest(ch: char) -> Sha256Digest {
 }
 
 fn validity(ch: char) -> JudgmentValidityFingerprint {
-	JudgmentValidityFingerprint::parse(&ch.to_string().repeat(64)).unwrap()
+	JudgmentValidityFingerprint::parse(ch.to_string().repeat(64)).unwrap()
 }
 
 fn progress_fp() -> ProgressEvidenceFingerprint {
@@ -143,7 +143,6 @@ fn apply_change(state: &mut State, key: &str, change: Change, now: DateTime<Utc>
 		conductor_requests: true,
 		image_hold_recovery: true,
 		journal_outer_edges: true,
-		..AdmissionPolicy::default()
 	};
 	let JournalDecision::Accepted { event, .. } = decide_with(state, cmd, policy).unwrap() else {
 		panic!("expected accepted journal change for {key}");

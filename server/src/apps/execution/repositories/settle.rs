@@ -1936,11 +1936,13 @@ async fn claim(
 	} else {
 		aidash_domain::run_state::SettlementContract::None
 	};
-	let settle_slot = SettleRequestSlot::from_persisted(
+	let settle_slot = SettleRequestSlot::new(
 		request.run_id,
 		request.request_id,
 		request.card_id,
 		request.control_revision,
+	)
+	.with_history(
 		request.attempts.max(0) as u32,
 		request.failures.max(0) as u32,
 		request.last_error.clone(),
@@ -2203,11 +2205,13 @@ async fn abandon_request_in(
 		return Ok(None);
 	}
 	let now = chrono::Utc::now();
-	let slot = SettleRequestSlot::from_persisted(
+	let slot = SettleRequestSlot::new(
 		request.run_id,
 		request.request_id,
 		request.card_id,
 		request.control_revision,
+	)
+	.with_history(
 		request.attempts.max(0) as u32,
 		(request.failures - 1).max(0) as u32,
 		request.last_error.clone(),

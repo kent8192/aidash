@@ -49,7 +49,7 @@ pub(super) async fn hold(
 	owner
 		.finish(
 			access.tx.as_mut(),
-			HELD,
+			PublicationState::AwaitingReview,
 			&serde_json::to_value(prepared)?,
 			false,
 		)
@@ -69,14 +69,14 @@ async fn has_state(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: Uuid,
-	state: &str,
+	state: crate::apps::drives::models::PublicationState,
 ) -> Result<bool> {
 	use crate::apps::drives::models::DriveJobsRow;
 	use reinhardt::db::orm::Model;
 	Ok(!DriveJobsRow::objects()
 		.filter(DriveJobsRow::field_tenant().eq(tenant.to_owned()))
 		.filter(DriveJobsRow::field_run_id().eq(run))
-		.filter(DriveJobsRow::field_state().eq(state.to_owned()))
+		.filter(DriveJobsRow::field_state().eq(state))
 		.all_with_executor(tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
@@ -88,13 +88,26 @@ pub(crate) async fn has_held(
 	tenant: &str,
 	run: Uuid,
 ) -> Result<bool> {
-	has_state(tx, tenant, run, HELD).await
+	has_state(
+		tx,
+		tenant,
+		run,
+		crate::apps::drives::models::PublicationState::AwaitingReview,
+	)
+	.await
 }
 
 /// A review may only open once every transfer selected by the Run has
 /// finished staging. In particular a live Task Pod must not be stopped yet.
 pub(crate) async fn ready(tx: &mut dyn TransactionExecutor, tenant: &str, run: Uuid) -> Result<()> {
-	if !has_state(tx, tenant, run, "pending").await? {
+	if !has_state(
+		tx,
+		tenant,
+		run,
+		crate::apps::drives::models::PublicationState::Pending,
+	)
+	.await?
+	{
 		Ok(())
 	} else {
 		Err(Error::TransactionPending)

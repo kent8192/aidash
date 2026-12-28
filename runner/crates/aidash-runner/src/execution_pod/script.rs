@@ -412,6 +412,7 @@ impl Bound {
 				payload.digest
 			),
 			expected_session_id: None,
+			duty_thread_id: None,
 			cwd: None,
 			timeout_seconds: Some(run.seconds.get()),
 			background: false,

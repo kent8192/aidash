@@ -491,7 +491,8 @@ impl InFlightLocks {
 		self: &Arc<Self>,
 		tenant: &str,
 	) -> Result<Option<InFlightHoldGuard>> {
-		self.request(InFlightKey::Authority(tenant.to_owned())).await
+		self.request(InFlightKey::Authority(tenant.to_owned()))
+			.await
 	}
 
 	/// Only one reconciler may stream a completed job's output into the Run.

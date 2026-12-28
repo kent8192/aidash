@@ -79,17 +79,15 @@ impl CoreTool {
 					aidash_domain::ForbiddenReason::LocalRunOnly,
 				));
 			}
-			let call = ctx.store.browser_sessions.invoke(
-				outside,
-				ctx.run.id,
-				authority.browser_host(&ctx.store, &ctx.run, &ctx.scope),
-				self.name,
-				input,
-				key,
-			);
+			let host = authority.browser_host(&ctx.store, &ctx.run, &ctx.scope);
 			return authority
-				.with_lease_released(&ctx.store, &ctx.run, Box::pin(call))
-				.await
+				.outside_transaction(outside, async |outside| {
+					ctx.store
+						.browser_sessions
+						.invoke(outside, ctx.run.id, host, self.name, input, key)
+						.await
+				})
+				.await?
 				.map_err(Into::into);
 		}
 		// A Run executing here for another Home reaches the Home's person and the Home's Run

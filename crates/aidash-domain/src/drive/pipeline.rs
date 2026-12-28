@@ -16,6 +16,8 @@ use crate::{Error, Result, retry};
 pub enum PublicationState {
 	#[serde(rename = "pending")]
 	Pending,
+	#[serde(rename = "awaiting_review")]
+	AwaitingReview,
 	#[serde(rename = "finished")]
 	Finished,
 	#[serde(rename = "failed")]
@@ -25,6 +27,7 @@ impl PublicationState {
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::Pending => "pending",
+			Self::AwaitingReview => "awaiting_review",
 			Self::Finished => "finished",
 			Self::Failed => "failed",
 		}
