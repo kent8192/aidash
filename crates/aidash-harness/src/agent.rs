@@ -12,6 +12,7 @@ use aidash_application::{
 	tools::check_call_arguments,
 };
 use aidash_domain::capabilities::operations::projection::OperationHeader;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
 	agent_result::{AgentResult, Explain, GoalNotice, Recorded},
@@ -189,7 +190,7 @@ fn team_action_receipt(
 	let ToolIdentity::Builtin(name) = identity else {
 		return None;
 	};
-	if invocation.status != "COMPLETED" || invocation.agent_refusal {
+	if invocation.status != InvocationState::Completed || invocation.agent_refusal {
 		return None;
 	}
 	let receipt = participant_receipt(invocation.result.as_ref()?)?;
@@ -792,7 +793,7 @@ impl<'a> Executor<'a> {
 			.iter()
 			.zip(&calls[cursor..end])
 			.map(|(outcome, call)| -> Result<bool> {
-				let nothing_ran = outcome.status == "COMPLETED"
+				let nothing_ran = outcome.status == InvocationState::Completed
 					&& outcome
 						.result
 						.as_ref()
@@ -813,14 +814,14 @@ impl<'a> Executor<'a> {
 		for (offset, outcome) in outcomes.iter().enumerate() {
 			let call = &calls[cursor + offset];
 			let denial = denied[offset].take();
-			match outcome.status.as_str() {
-				"COMPLETED" => {
+			match outcome.status {
+				InvocationState::Completed => {
 					let stored = Outcome::stored(outcome.result.clone())?;
 					outputs[offset] = Some(denial.map_or(stored, Outcome::Refused));
 					continue;
 				}
 				// A refused call is reopened by the store; it never ran, so it runs now.
-				"STARTED" | "REFUSED" => {}
+				InvocationState::Started | InvocationState::Refused => {}
 				_ => {
 					return Err(Error::Conflict(
 						"batched invocation is not replay-safe".into(),
@@ -5587,7 +5588,14 @@ impl<'a> Executor<'a> {
 						return Ok(());
 					}
 				}
-				let completed = |result: Option<Value>| InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result, uncertain_reason: None, retrying: false, unexecuted: false };
+				let completed = |result: Option<Value>| InvocationOutcome {
+					agent_refusal: false,
+					status: InvocationState::Completed,
+					result,
+					uncertain_reason: None,
+					retrying: false,
+					unexecuted: false,
+				};
 				// Set when the outcome is not the journal row's own.
 				let mut adopted = None;
 				let invocation = if run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some()) {
@@ -5616,7 +5624,7 @@ impl<'a> Executor<'a> {
 				};
 				// Aidash's record settles an unknown outcome first, then the Agent with the
 				// tool that reads what is in question, then a person (ADR 0258).
-				let mut ask_person = invocation.status == "UNCERTAIN";
+				let mut ask_person = invocation.status == InvocationState::Uncertain;
 				if ask_person {
 					match contract.behavior.effect.settles() {
 						Some(Settles::Reading(reading)) => {
@@ -5682,7 +5690,7 @@ impl<'a> Executor<'a> {
 					store.save_run(run, token, RunEventKind::Waiting).await?;
 					return Ok(());
 				}
-				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
+				let unfinished_key = (invocation.status != InvocationState::Completed).then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
 				// Whether this attempt got its receipt from the tool itself, not from a
@@ -5697,7 +5705,7 @@ impl<'a> Executor<'a> {
 					Outcome::Receipt(output)
 				} else if let Some(outcome) = adopted {
 					outcome
-				} else if invocation.status == "COMPLETED" {
+				} else if invocation.status == InvocationState::Completed {
 					Outcome::stored(invocation.result)?
 				} else if let Some(output) = prepared_result {
 					Outcome::Receipt(output)
@@ -5706,7 +5714,7 @@ impl<'a> Executor<'a> {
 						outside, tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
 					// An unknown outcome gets this far only when the record settles it.
-					invoked_again = invocation.status != "UNCERTAIN";
+					invoked_again = invocation.status != InvocationState::Uncertain;
 					match invoked {
 						Ok(output) => {
 							if contract.behavior.tenant_tool_call()
@@ -5946,7 +5954,7 @@ impl<'a> Executor<'a> {
 				// an answer nothing on this Node gives: the Home's person's, for a Run executing for
 				// another Home (ADR 0139). Its invocation stays open, so the next wake asks again
 				// instead of replaying this wait for good. Only a replay-safe call may run again.
-				let reraised = invocation.status != "COMPLETED"
+				let reraised = invocation.status != InvocationState::Completed
 					&& contract.replay_safe()
 					&& !contract.behavior.tenant_tool_call()
 					&& !resumed_operation
@@ -5956,7 +5964,7 @@ impl<'a> Executor<'a> {
 							Ok(ToolContinuation::AwaitApproval { approval_id }) if approval_id == approval
 						))
 					});
-				if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
+				if !reraised && invocation.status != InvocationState::Completed && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
 					let stored = store.finish_tool_result(run, token, &key, &output, boundary::counted(&output)).await?;
 					if boundary::is_journal_query(&stored) {
 						store.acknowledge_journal_query(outside, run).await?;

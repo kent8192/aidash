@@ -882,7 +882,7 @@ impl ExecutionStore for Backend {
 			.clone();
 		Ok(InvocationOutcome {
 			agent_refusal: self.0.agent_refusals.lock().unwrap().contains(key),
-			status,
+			status: status.parse().unwrap(),
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
 			unexecuted,
@@ -7766,7 +7766,7 @@ fn queue_wake_keeps_only_a_committed_final_wave() {
 	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued { final_wave: true })
 		.write_receipt(&mut data);
 	let mut invocation = InvocationOutcome {
-		status: "COMPLETED".into(),
+		status: InvocationState::Completed,
 		agent_refusal: false,
 		result: Some(json!({"status":"waiting","data":data})),
 		uncertain_reason: None,
@@ -7780,9 +7780,9 @@ fn queue_wake_keeps_only_a_committed_final_wave() {
 	invocation.agent_refusal = true;
 	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
 	invocation.agent_refusal = false;
-	invocation.status = "STARTED".into();
+	invocation.status = InvocationState::Started;
 	assert_eq!(super::team_action_receipt(&identity, &invocation), None);
-	invocation.status = "COMPLETED".into();
+	invocation.status = InvocationState::Completed;
 	for (field, value) in [
 		("wave", json!("display name")),
 		("wave", Value::Null),
@@ -7812,7 +7812,7 @@ fn team_wait_never_infers_acceptance(
 ) {
 	let invocation = InvocationOutcome {
 		agent_refusal,
-		status: status.into(),
+		status: status.parse().unwrap(),
 		result: action.map(
 			|a| json!({"status":"waiting","data":{"team_wait":true, "wait_seconds":3600, "status":a}}),
 		),
@@ -11194,6 +11194,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			MediaRouteBlocked,
 			ServiceUnavailable,
 			PlanAllowanceExhausted,
+			ThrottleExhausted,
 			NodeUnreachable,
 			SemanticBlocked,
 			ContextBlocked,

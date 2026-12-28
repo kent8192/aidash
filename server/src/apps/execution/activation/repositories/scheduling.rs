@@ -10,6 +10,7 @@ use aidash_application::ports::activation::{
 	Approval, AuditCursor, DiscoveryScope, OutageTurn, RecoveryCursor, SchedulingScope,
 	WakeDeadlines,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus, WaitFilter,
 	run_input::{InputWakeFilter, RunInputKind},
@@ -87,7 +88,10 @@ pub(crate) fn raw(row: Row) -> Result<RawRun> {
 
 fn approval(row: Row) -> Result<Approval> {
 	Ok(Approval {
-		state: row.get("state").map_err(FrameworkError::from)?,
+		state: row
+			.get::<String>("state")
+			.map_err(FrameworkError::from)?
+			.parse()?,
 		expires_at: if matches!(row.data.get("expires_at"), Some(QueryValue::Null)) {
 			None
 		} else {
@@ -1153,16 +1157,13 @@ async fn read_allowance_released(
 }
 
 async fn read_operation_finished(reader: Reader<'_>, run: Uuid, operation: Uuid) -> Result<bool> {
-	let active =
-		Query::select()
-			.expr(Expr::value(1_i64))
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col("id").eq(Expr::value(operation)))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("state").is_in(
-				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
-			))
-			.to_owned();
+	let active = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("core_operations"))
+		.and_where(Expr::col("id").eq(Expr::value(operation)))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
+		.to_owned();
 	Ok(!exists(reader, active).await?)
 }
 

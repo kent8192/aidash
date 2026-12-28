@@ -357,6 +357,7 @@ async fn has_pending_external_operation(
 		])
 	};
 	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
+	// orm-query-exception: checks JSON result proof fields alongside typed OperationState
 	let found: Option<i32> = crate::database::native::query_scalar(
 		&Query::select()
 			.expr(Expr::value(1_i32))
@@ -364,13 +365,25 @@ async fn has_pending_external_operation(
 			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
 			.cond_where(
 				Cond::any()
-					.add(Expr::col("state").is_in([
-						"prepared",
-						"submitted",
-						"running",
-						"cancelling",
-					]))
-					.add(Expr::col("state").eq("uncertain").and(stopped.not())),
+					.add(
+						Expr::col("state").is_in(
+							[
+								aidash_domain::capabilities::operations::OperationState::Prepared,
+								aidash_domain::capabilities::operations::OperationState::Submitted,
+								aidash_domain::capabilities::operations::OperationState::Running,
+								aidash_domain::capabilities::operations::OperationState::Cancelling,
+							]
+							.map(aidash_domain::capabilities::operations::OperationState::as_str),
+						),
+					)
+					.add(
+						Expr::col("state")
+							.eq(
+								aidash_domain::capabilities::operations::OperationState::Uncertain
+									.as_str(),
+							)
+							.and(stopped.not()),
+					),
 			)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
