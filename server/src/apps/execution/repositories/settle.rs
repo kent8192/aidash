@@ -15,7 +15,7 @@ use crate::domain::{Run, TaskStatus};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::card_settlement::{
-	FIRST_BACKOFF_MS, GIVE_UP_AFTER as DOMAIN_GIVE_UP_AFTER, MAX_BACKOFF_MS, SettleRequestEffect,
+	FIRST_BACKOFF_MS, GIVE_UP_AFTER as DOMAIN_GIVE_UP_AFTER, SettleRequestEffect,
 	SettleRequestEvent, SettleRequestSlot, settle_next, truncate_error,
 };
 use aidash_domain::deliverable::Completion;
