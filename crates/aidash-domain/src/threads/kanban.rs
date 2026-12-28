@@ -160,7 +160,7 @@ pub struct CardOutcomeSummary {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fold_verification: Option<CardFoldVerificationSummary>,
 	/// 5. Viewer-authorized flow spend against applicable Budget (`None` when
-	/// the viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).
+	///    the viewer lacks Budget visibility per `budgets.md` / `org-chart.md`).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub flow_spend_nanocredits: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

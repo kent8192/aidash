@@ -446,7 +446,7 @@ async fn subnode_intrinsics_are_present_and_mandatory_in_tool_catalog(mut fixtur
 #[rstest]
 #[tokio::test]
 async fn load_returns_updates_without_mutating_the_run(mut fixture: Fixture) {
-	let beta = fixture.capability("beta_report").await;
+	fixture.capability("beta_report").await;
 	assert!(matches!(
 		fixture
 			.call("capability_load", json!({"alias":"beta_report","digest":"stale"}))

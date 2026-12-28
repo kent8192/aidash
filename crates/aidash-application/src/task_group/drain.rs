@@ -299,7 +299,7 @@ pub async fn scope_drain_supervisor<T>(
 	supervisor: DrainSupervisor,
 	work: impl std::future::Future<Output = T>,
 ) -> T {
-	ACTIVE_SUPERVISOR.scope(supervisor, work).await
+	ACTIVE_SUPERVISOR.scope(Some(supervisor), work).await
 }
 
 /// Monotonic committed-claim state for one Run.

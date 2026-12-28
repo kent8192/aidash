@@ -184,7 +184,7 @@ impl ForeignGenerationMaintenance for Repository {
 async fn terminate(
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},

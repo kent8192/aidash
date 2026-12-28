@@ -168,7 +168,7 @@ pub async fn complete(
 				Err(Error::RemoteSemantic(Failure::Pending)) => {
 					// A save whose commit reply was lost finds its own attempt stored.
 					let stored = scope.locked(attempt.operation_id).await?;
-					if stored.state == "READY"
+					if stored.state == JournalState::Ready
 						&& stored.attempt_id == Some(attempt.id)
 						&& stored.fence == attempt.fence
 					{

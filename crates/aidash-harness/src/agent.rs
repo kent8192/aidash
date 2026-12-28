@@ -156,6 +156,12 @@ fn committed_wait(contract: WaitReceipt, operation: &str, stored: &Value) -> Opt
 		) => Some(CommittedWait {
 			receipt_field: None,
 		}),
+		(
+			WaitReceipt::TeamAction,
+			ToolContinuation::AwaitTeam(TeamWaitCause::DeliveryFollowUp { .. }),
+		) if operation == "queue_delivery_ask" => Some(CommittedWait {
+			receipt_field: Some(("request_id", receipt.get("request_id")?.clone())),
+		}),
 		(WaitReceipt::TeamAction, ToolContinuation::AwaitTeam(TeamWaitCause::Participant)) => {
 			let receipt_field = match operation {
 				"queue_enqueue" => Some(("wave", json!(final_queue_wave(receipt)?))),

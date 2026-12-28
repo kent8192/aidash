@@ -40,7 +40,7 @@ use crate::{
 };
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
-	RunMetadata, Task, TaskStatus,
+	RunMetadata, Task,
 	app_api::{
 		AidashDataKind, AppCallerKind, AppCallerScope, DeclaredEffect, flows::FlowDestination,
 		validate_notification_link, validate_notification_text,
@@ -1104,7 +1104,10 @@ pub async fn list_tasks(
 				// worked at another Deployment or is hidden from this person.
 				let completed: Vec<Uuid> = tasks
 					.iter()
-					.filter(|task| task.status == TaskStatus::Completed.as_str())
+					.filter(|task| {
+						task.status
+							== crate::apps::workspaces::models::states::TaskStatus::Completed
+					})
 					.map(|task| task.id)
 					.collect();
 				let settled =
@@ -3772,46 +3775,56 @@ pub async fn load_run_for_version(
 	}
 }
 
-pub(super) async fn require_drive_scope(
-	outside: &mut aidash_application::OutsideTx,
+pub(super) async fn require_drive_scope<'a>(
+	outside: &'a mut aidash_application::OutsideTx,
 	store: &Store,
-	access: crate::database::native::Open<'_, Access>,
+	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	node: &NodeName,
-) -> Result<crate::database::native::Open<'_, Access>> {
+) -> Result<crate::database::native::Open<'a, Access>> {
 	let reason = if scope.require_aidash(AidashDataKind::Drive).is_err() {
-		"undeclared_effect"
+		Some("undeclared_effect")
 	} else if scope
 		.require_node_read(node, &DeclaredEffect::Aidash(AidashDataKind::Drive))
 		.is_err()
 	{
-		"placement_scope"
+		Some("placement_scope")
 	} else {
-		return Ok(access);
+		None
 	};
-	let tenant = access.identity.tenant.clone();
-	let subject = access.identity.subject.clone();
-	let policy_revision = access.snapshot.revision;
-	let _ = access
-		.finish::<()>(Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotGranted,
-		)))
+	if let Some(reason) = reason {
+		let access = crate::database::native::Open::with(outside, async |opening| {
+			open_app_access(&opening, store, identity, scope).await
+		})
+		.await?;
+		let tenant = access.identity.tenant.clone();
+		let subject = access.identity.subject.clone();
+		let policy_revision = access.snapshot.revision;
+		let _ = access
+			.finish::<()>(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			)))
+			.await;
+		audit_denial(
+			outside,
+			store,
+			&tenant,
+			policy_revision,
+			&subject,
+			scope.app_version_id,
+			AidashDataKind::Drive.as_str(),
+			node.as_str(),
+			reason,
+		)
 		.await;
-	audit_denial(
-		outside,
-		store,
-		&tenant,
-		policy_revision,
-		&subject,
-		scope.app_version_id,
-		AidashDataKind::Drive.as_str(),
-		node.as_str(),
-		reason,
-	)
-	.await;
-	Err(Error::ForbiddenBecause(
-		aidash_domain::ForbiddenReason::NotGranted,
-	))
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
+	}
+	crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, store, identity, scope).await
+	})
+	.await
 }
 
 /// Resolves exact Drive Versions referenced in a Record Version's evidence list (#1866 d11).
@@ -3827,11 +3840,7 @@ pub async fn load_evidence_drive_versions(
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let node_name = NodeName::parse(node)?;
 	let caller_run_id = scope.run_id;
-	let access = crate::database::native::Open::with(outside, async |opening| {
-		open_app_access(&opening, &f.store, identity, scope).await
-	})
-	.await?;
-	let mut access = require_drive_scope(outside, &f.store, access, scope, &node_name).await?;
+	let mut access = require_drive_scope(outside, &f.store, identity, scope, &node_name).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let policy_revision = access.snapshot.revision;

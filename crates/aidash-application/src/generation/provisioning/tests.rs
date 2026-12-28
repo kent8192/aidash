@@ -318,7 +318,7 @@ async fn activate(
 async fn terminal(
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 	reason: &str,
 ) -> Result<()> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(

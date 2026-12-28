@@ -5,7 +5,6 @@
 //! directly from the BlobStore with HTTP `Range` support and no 16 MiB cap.
 use super::aidash_audit::{record_app_read, record_run_aidash_read};
 use super::aidash_data::{audit_denial, record_drive_entry_read, require_drive_scope};
-use super::service::open_app_access;
 use crate::{
 	Error,
 	apps::drives::{repository as drive_repo, transfer},
@@ -13,7 +12,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_domain::{
-	app_api::{AidashDataKind, AppCallerScope, DeclaredEffect},
+	app_api::{AidashDataKind, AppCallerScope},
 	nodes::NodeName,
 };
 use bytes::Bytes;
@@ -55,12 +54,8 @@ pub async fn drive_content(
 				.get::<AppCallerScope>()
 				.unwrap_or_else(AppCallerScope::browser_session);
 			let node_name = NodeName::parse(&input.node)?;
-			let access = crate::database::native::Open::with(outside, async |opening| {
-				open_app_access(&opening, &f.store, &identity, &scope).await
-			})
-			.await?;
 			let mut access =
-				require_drive_scope(outside, &f.store, access, &scope, &node_name).await?;
+				require_drive_scope(outside, &f.store, &identity, &scope, &node_name).await?;
 			let tenant = access.identity.tenant.clone();
 			let subject = access.identity.subject.clone();
 			let policy_revision = access.snapshot.revision;

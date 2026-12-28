@@ -972,7 +972,7 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 	use super::models::DriveJobBlobsRow;
 	use reinhardt::db::orm::Model;
 
-	if job.state == review::HELD {
+	if job.state == PublicationState::AwaitingReview {
 		return Ok(review::receipt(job));
 	}
 	if let Some(result) = &job.result {
@@ -1785,7 +1785,7 @@ pub(crate) async fn publication_attempts(
 				at,
 				failure: match result["status"].as_str() {
 					Some("published") => None,
-					_ if attempt.state == review::HELD => None,
+					_ if attempt.state == PublicationState::AwaitingReview => None,
 					Some("conflict") => Some(PublishFailure {
 						code: "conflict".into(),
 						message: format!("Drive base version conflicts at {}", result["paths"])

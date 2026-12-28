@@ -193,8 +193,7 @@ export function openRequests(html: string): OpenRequest[] {
   }));
 }
 
-export const KGI = {
-  scope: "node",
+const sharedIndicator = {
   name: "Throughput",
   unit: "tasks",
   direction: "higher_is_better",
@@ -204,9 +203,10 @@ export const KGI = {
   timeZone: "UTC",
   measurementMethod: "certified_script",
   scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
-  paceThreshold: 0.2,
   status: "active",
 };
+
+export const KGI = { ...sharedIndicator, scope: "node", paceThreshold: 0.2 };
 
 const LONG_AGO = "2026-12-01T00:00:00.000Z";
 
@@ -229,10 +229,15 @@ export function addKpi(
   by: FakeCaller = viaReports("dave"),
   at = LONG_AGO,
 ): string {
-  const { scope: _, paceThreshold: __, ...shared } = KGI;
-  return api.insert(node, "kpi", { ...shared, name: "Reviews", ...data }, by, {
-    at,
-  });
+  return api.insert(
+    node,
+    "kpi",
+    { ...sharedIndicator, name: "Reviews", ...data },
+    by,
+    {
+      at,
+    },
+  );
 }
 
 export function addMeasurement(

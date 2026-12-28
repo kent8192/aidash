@@ -456,6 +456,9 @@ pub enum PublicationState {
 	#[model_enum(value = "pending")]
 	#[serde(rename = "pending")]
 	Pending,
+	#[model_enum(value = "awaiting_review")]
+	#[serde(rename = "awaiting_review")]
+	AwaitingReview,
 	#[model_enum(value = "finished")]
 	#[serde(rename = "finished")]
 	Finished,

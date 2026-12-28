@@ -5567,6 +5567,36 @@ class GraphqlSerialResolversTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
 
+    def test_request_turn_must_hold_the_mutex_across_the_resolver(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        gql = "server/src/apps/collections/graphql.rs"
+        source = """
+            #[Object(serial)]
+            impl QueryRoot {}
+            impl GraphqlContext {
+                async fn turn<T>(&self, work: impl AsyncFnOnce() -> T) -> T {
+                    let _turn = self.turn.lock().await;
+                    work().await
+                }
+            }
+            #[ComplexObject]
+            impl CollectionObject {
+                async fn rules(&self, ctx: &Context<'_>) -> Result<()> {
+                    ctx.data::<GraphqlContext>()?.turn(async |outside| {
+                        load(outside).await
+                    }).await
+                }
+            }
+        """
+        tree.write(gql, source)
+        self.assertEqual(static_checks.check_graphql_serial_resolvers(tree.root), [])
+        for change in ("", "self.turn.lock().await;", "let _turn = self.turn.lock();"):
+            with self.subTest(change=change):
+                tree.write(gql, source.replace("let _turn = self.turn.lock().await;", change))
+                errors = static_checks.check_graphql_serial_resolvers(tree.root)
+                self.assertTrue(any("CollectionObject::rules" in e for e in errors))
+
 
 class CommandTests(unittest.TestCase):
     def test_parallel_command_keeps_the_failure_status_and_diagnostics(self):

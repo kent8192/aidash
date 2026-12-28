@@ -323,19 +323,22 @@ pub async fn generate_with_model(
 	// The answer is paid for even when the caller hangs up, so asking and
 	// charging do not end with the request.
 	let f = f.clone();
-	let response = tokio::spawn(crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async move |outside| {
-			ask(
-				outside,
-				f,
-				(config, provider),
-				request,
-				(attempt, once),
-				charge,
-			)
-			.await
-		}),
-	))
+	let response = tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				ask(
+					outside,
+					f,
+					(config, provider),
+					request,
+					(attempt, once),
+					charge,
+				)
+				.await
+			},
+		))
+		.await
+	})
 	.await
 	.map_err(|error| Error::Internal(format!("the model request stopped: {error}")))??;
 	result(call, model, Answer::from(&response), schema.as_ref())

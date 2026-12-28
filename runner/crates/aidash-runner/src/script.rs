@@ -136,6 +136,7 @@ pub(crate) struct Launch<'a> {
 	pub artifacts: &'a [ScriptArtifact],
 }
 
+#[derive(Clone)]
 pub(crate) struct Payload {
 	pub bytes: Vec<u8>,
 	pub digest: String,

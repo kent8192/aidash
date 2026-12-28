@@ -5822,9 +5822,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 		assert_eq!(progress["failed"], 5, "{progress}");
 		assert_eq!(progress["cancelled"], 1, "{progress}");
 	}
-	let received = test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, feeder).await)
-		.await
-		.unwrap();
+	let received =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, feeder).await)
+			.await
+			.unwrap();
 	let (seq, manifest) = review_manifest(&received, feeder, wave);
 	assert_eq!(manifest["queue"], "reviews");
 	assert_eq!(manifest["wave"], wave);
@@ -5843,9 +5844,10 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 	for field in ["completed", "failed", "cancelled"] {
 		assert_eq!(manifest[field], progress[field], "{manifest}");
 	}
-	let exits = test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, collector).await)
-		.await
-		.unwrap();
+	let exits =
+		test_root(async |outside| store.run_inputs(outside, &TEST_FIXTURE, collector).await)
+			.await
+			.unwrap();
 	let deliveries: Vec<_> = exits
 		.iter()
 		.filter(|input| input.idempotency_key.starts_with(delivery_prefix))
@@ -5869,7 +5871,11 @@ async fn a_person_settles_one_enqueued_wave_after_a_breaker_hold(
 			assert_eq!(refs.len(), 1, "{item}: {delivered:?}");
 			assert!(references.insert(refs[0]), "reused delivery for {item}");
 			let review = "Reviewed against the source.";
-			assert_eq!(delivered.content.matches(review).count(), 1, "{item}: {delivered:?}");
+			assert_eq!(
+				delivered.content.matches(review).count(),
+				1,
+				"{item}: {delivered:?}"
+			);
 		}
 	} else {
 		assert!(deliveries.is_empty(), "{deliveries:?}");

@@ -92,7 +92,9 @@ async function expireMeasurements(
   const keepFromById = new Map<string, number | null>();
   for (const indicator of [
     ...page.state.report.kgis,
-    ...page.state.report.kpis,
+    ...page.state.report.proposedKgis,
+    ...page.state.report.certifiedKpis,
+    ...page.state.report.uncertifiedKpis,
   ]) {
     if (indicator.node !== node || indicator.aggregation === "latest") continue;
     if (indicator.period === "cumulative") {
