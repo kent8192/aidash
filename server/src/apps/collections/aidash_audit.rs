@@ -164,6 +164,10 @@ pub(super) async fn record_source(
 
 /// Re-checks every Aidash data read recorded under `run` against the current reader (#1866 d4, d14).
 pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Result<bool> {
+	// A page of Runs has already learned which of them read any.
+	if access.state_app_reads(run_id) == Some(false) {
+		return Ok(true);
+	}
 	let tenant = access.identity.tenant.clone();
 	let (sql, values) = Query::select()
 		.columns(["node", "source"].map(Alias::new))

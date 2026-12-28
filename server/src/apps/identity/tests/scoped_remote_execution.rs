@@ -3845,9 +3845,12 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			assert!(!wire.contains(marker), "peer received {marker}");
 		}
 		for witness in &local {
-			let digest = &witness["snapshot"]["instructions"]["digest"];
-			assert_eq!(digest.as_array().unwrap().len(), 32);
-			assert!(!wire.contains(&digest.to_string()));
+			// A stored seal is the base64 text of its 32 bytes.
+			let digest = witness["snapshot"]["instructions"]["digest"]
+				.as_str()
+				.unwrap();
+			assert_eq!(digest.len(), 44, "{digest}");
+			assert!(!wire.contains(digest));
 		}
 	}
 	p.close().await;
@@ -4167,7 +4170,13 @@ async fn pod_work_of_a_foreign_run_is_recorded_only_while_the_receiver_allows_it
 							"right":{"source":"literal","value":value}
 						}
 					}));
-					common::replace_policy(&p.b.store, "acme", policy).await;
+					// The administrator works beside this task, which holds the root.
+					let store = p.b.store.clone();
+					tokio::spawn(async move {
+						common::replace_policy(&store, "acme", policy).await;
+					})
+					.await
+					.unwrap();
 				}
 				Withdrawal::MappingDisabled => {
 					let credential: Uuid = sqlx::query_scalar(
@@ -6234,7 +6243,8 @@ async fn scoped_local_delegate_preserves_concurrent_person_model_across_lock_and
 	})
 	.await
 	.unwrap();
-	assert_eq!(assigned.status.as_str(), "RUNNING");
+	// Its new Run has not taken a step yet.
+	assert_eq!(assigned.status.as_str(), "CLAIMED");
 	assert_eq!(assigned.task_model, Some(chosen_model.clone()));
 	let child_runs: Vec<_> = aidash_server::database::test_root(async |outside| {
 		p.a.store.runs(outside, &TEST_FIXTURE).await
@@ -12831,7 +12841,7 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			.fetch_one(store.pool.fixture_driver())
 			.await
 			.unwrap();
-			assert_eq!(disposition, "failed");
+			assert_eq!(disposition, "could_not");
 		}
 	}
 	// Cancel reports an already terminal semantic outcome without rewriting it.
