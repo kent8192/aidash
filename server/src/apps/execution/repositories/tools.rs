@@ -1132,10 +1132,21 @@ impl ToolOperations for Operations {
 		}
 		// Remote delivery tools apply to every eligible receiving Run, including
 		// remote Conductors, matching live dispatch injection in `agent.rs` (ADR 0272).
-		for name in providers
-			.remote_delivery_tools(outside, &self.0.run)
-			.await?
-		{
+		let remote_delivery = if self.0.run.is_local(self.0.store.deployment.as_str()) {
+			&[][..]
+		} else {
+			let remote_providers = super::bindings::Providers {
+				federation: self.0.home.federation.clone(),
+				home: self.0.home.clone(),
+				scope: self.0.scope.clone(),
+			};
+			let run = self.0.run.clone();
+			super::agent::output_beside_step(move |outside| {
+				Box::pin(async move { remote_providers.remote_delivery_tools(outside, &run).await })
+			})
+			.await??
+		};
+		for name in remote_delivery {
 			if self
 				.0
 				.run

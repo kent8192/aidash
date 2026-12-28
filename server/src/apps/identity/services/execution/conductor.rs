@@ -1088,41 +1088,45 @@ impl WorkerAuthority {
 		id: Uuid,
 		paths: &[String],
 	) -> Result<ExchangeFiles> {
-		let mut outer = self.access.write().await;
-		let access = outer.active_mut()?;
-		let thread = access.thread(run.thread_id).await?;
-		access.require(&thread, "message.create").await?;
+		let mut call = self.call(outside).await?;
+		let outcome = async {
+			let access = call.access_mut()?;
+			let thread = access.thread(run.thread_id).await?;
+			access.require(&thread, "message.create").await?;
 
-		// A replay or an exchange staged by an earlier server can finish from
-		// its original bytes even if the Pod is no longer available.
-		let ids: Vec<_> = paths
-			.iter()
-			.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-			.collect();
-		// orm-query-exception: fetch just the matching IDs, without inline file contents.
-		let existing: Vec<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("channel_attachments"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
-				.and_where(Expr::col("uploaded_by").eq(Expr::value(
-					run.executor_subject(f.store.deployment.as_str()),
-				)))
-				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **access.tx)
-		.await?;
-		let staged = if existing.len() == ids.len() {
-			None
-		} else {
-			Some(Box::new(
-				self.stage_attachments_for(outside, &f.store, &mut outer, run, id, paths)
-					.await?,
-			))
-		};
-		Ok(ExchangeFiles { id, ids, staged })
+			// A replay or an exchange staged by an earlier server can finish from
+			// its original bytes even if the Pod is no longer available.
+			let ids: Vec<_> = paths
+				.iter()
+				.map(|path| Uuid::new_v5(&id, path.as_bytes()))
+				.collect();
+			// orm-query-exception: fetch just the matching IDs, without inline file contents.
+			let existing: Vec<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
+					.and_where(Expr::col("uploaded_by").eq(Expr::value(
+						run.executor_subject(f.store.deployment.as_str()),
+					)))
+					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **access.tx)
+			.await?;
+			let staged = if existing.len() == ids.len() {
+				None
+			} else {
+				Some(Box::new(
+					self.stage_attachments_for(outside, &f.store, &mut call, run, id, paths)
+						.await?,
+				))
+			};
+			Ok(ExchangeFiles { id, ids, staged })
+		}
+		.await;
+		call.end(outcome).await
 	}
 }
 
@@ -1194,7 +1198,9 @@ impl WorkerAuthority {
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-		deliver: impl Future<Output = Result<aidash_domain::deliverable::Completion>>,
+		deliver: impl AsyncFnOnce(
+			&mut aidash_application::OutsideTx,
+		) -> Result<aidash_domain::deliverable::Completion>,
 	) -> Result<aidash_domain::deliverable::Completion> {
 		// A recovery lease is local to this delivery. Never return an expired
 		// grant's authority to a step or refresh it through Home describe.
@@ -1214,7 +1220,7 @@ impl WorkerAuthority {
 			replay.call(outside).await?
 		};
 		use crate::apps::execution::models::subnode_journal::batch;
-		let completed = batch::retry!(async {
+		let _completed = batch::retry!(async {
 			let access = call.access_mut()?;
 			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
@@ -1273,7 +1279,7 @@ impl WorkerAuthority {
 		// cancellation cannot leave a result for the step finisher to commit.
 		// Only a successful Home receipt authorizes the private publication.
 		let staged = call.take().await.ok_or(Error::TransactionPending)?;
-		let result = match deliver.await {
+		let result = match deliver(outside).await {
 			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
 				// The Home committed. Never treat a local commit failure as a
 				// refusal that permits the harness to discard this answer.

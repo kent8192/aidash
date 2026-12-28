@@ -1370,8 +1370,10 @@ impl Work {
 			}
 		}
 		if returning
-			&& let Some(NoticeText::Words(said)) =
-				self.answers.get_mut(seat).and_then(|texts| texts.last_mut())
+			&& let Some(NoticeText::Words(said)) = self
+				.answers
+				.get_mut(seat)
+				.and_then(|texts| texts.last_mut())
 		{
 			said.exchange = Some(Box::new(exchange.clone()));
 			held = true;
@@ -1918,11 +1920,10 @@ impl Work {
 			let keep = matches!(p, super::Participant::ExternalAgent { .. })
 				|| self.pieces.iter().any(|piece| {
 					piece.holder == id && piece.message.iter().any(|text| text.exchange().is_some())
-				})
-				|| doc
-					.load_balancing
-					.iter()
-					.any(|q| q.members.iter().any(|m| m == id));
+				}) || doc
+				.load_balancing
+				.iter()
+				.any(|q| q.members.iter().any(|m| m == id));
 			let mut messages = vec![];
 			let mut pieces = vec![];
 			for piece in self

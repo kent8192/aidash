@@ -5222,6 +5222,7 @@ STEP_TOOL_CALLS = frozenset(
         "direct_skills",
         "message_files_to_home",
         "message_with_files",
+        "note_receiver_version",
         "thread_search",
         "without_lease",
         # Run after the step gave the lease up (`dispatches_without_lease`):
@@ -5240,8 +5241,10 @@ STEP_FILE_CALLS = frozenset(
     {
         "call",
         "outside_lease",
+        "retake",
         "run_without_pod_file_authority",
         "without_pod_file_authority",
+        "write_stream",
         "yield_for_authority_change",
     }
 )
@@ -5258,12 +5261,15 @@ STEP_LEASE_SITES = (
             {
                 "ask",
                 "complete",
+                "complete_prepared",
                 "conductor_context",
                 "handoff_answer",
+                "judgment_target",
                 "observation",
                 "observation_fitted",
                 "pending_playbook_omissions",
                 "plan_wake",
+                "task",
             }
         ),
     ),
@@ -7437,6 +7443,12 @@ SCRIPT_DESCRIPTOR_BASE = "0140_script_tools_descriptor.sql"
 SCRIPT_DESCRIPTOR_WRAPPER = "0146_app_kind_and_tools.sql"
 SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
 SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
+# Later migrations that preserve the Script descriptor validator chain unchanged
+# (0144 alters only registry_model_config; 0145 delegates all transport descriptors).
+SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES = {
+    "0144_model_family.sql": "1a19eddc83b4f9e5ef2a9e033c3c3ec4ca1ec7a7ab73f50c98d477488bfe3c21",
+    "0145_deferred_exposure.sql": "c96e999b5a18562540c18d42bd1ca590b274c41ca20faae3f345c9e2d413932c",
+}
 _SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
 _SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
 _SCRIPT_GUARD = re.compile(
@@ -7525,11 +7537,14 @@ def check_script_descriptor(root):
             failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
         elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
             if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
-                # 0141 checks that data_flows is an array, strips that key, and
+                # 0146 checks that data_flows is an array, strips that key, and
                 # delegates to a backup of the preceding validator.
                 known.add("data_flows")
             else:
                 failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
+        elif sql.name in SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES:
+            if _descriptor_shape(tokens) != SCRIPT_DESCRIPTOR_PASSTHROUGH_SHAPES[sql.name]:
+                failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
         elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
             # Later changes to the validator or opaque dynamic SQL may override
             # or bypass the checked chain. Do not credit any older allowlist.
@@ -8139,6 +8154,12 @@ def check_graphql_serial_resolvers(root):
             f"{rel_path}: `impl QueryRoot` must use `#[Object(serial)]` so multi-alias queries "
             "cannot nest database transactions on one Tokio task (#1853)"
         )
+    has_serial_turn = False
+    for ctx_match in re.finditer(r"\bimpl\s+GraphqlContext\s*\{", lexed):
+        ctx_body = _brace_block(lexed, ctx_match.end() - 1)
+        if ctx_body and re.search(r"\basync\s+fn\s+turn\b[^{]*\{[^}]*\bself\s*\.\s*turn\s*\.\s*lock\s*\(\s*\)", ctx_body):
+            has_serial_turn = True
+            break
     for match in re.finditer(r"#\[\s*ComplexObject(?:\s*\([^]]*\))?\s*\]\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", lexed):
         struct_name = match.group(1)
         body = _brace_block(lexed, match.end() - 1)
@@ -8151,7 +8172,9 @@ def check_graphql_serial_resolvers(root):
             fn_body = _brace_block(body, brace)
             if fn_body is None:
                 continue
-            if not re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body):
+            uses_serial_lock = bool(re.search(r"\bdb_serial\s*\.\s*lock\s*\(\s*\)", fn_body))
+            uses_serial_turn = has_serial_turn and bool(re.search(r"\.\s*turn\s*\(", fn_body))
+            if not (uses_serial_lock or uses_serial_turn):
                 errors.append(
                     f"{rel_path}: `#[ComplexObject] impl {struct_name}::{fn_name}` must acquire "
                     "`gql.db_serial.lock().await` before database I/O (#1853)"

@@ -69,7 +69,7 @@ impl LocalStatus {
 	/// Neither a prepared vote nor a durable application expires on restart.
 	pub fn activity(&self) -> Result<Participant2pcActivity> {
 		use ParticipantPhase::*;
-		Ok(match self.participant_phase()? {
+		Ok(match self.phase {
 			phase @ (Reserved | Prepared | Applied) => Participant2pcActivity::Suspended(
 				Participant2pcWaitResolver::CoordinatorDecisionPoll {
 					coordinator: self.coordinator.clone(),

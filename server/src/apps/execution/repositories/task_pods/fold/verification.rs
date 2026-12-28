@@ -10,7 +10,7 @@ use crate::{
 		},
 		identity::repositories::{budgets, goal_judge},
 	},
-	authorization::{access::Access, execution::access_for_run},
+	authorization::execution::access_for_run,
 	federation::Federation,
 	store::Store,
 };
@@ -238,10 +238,12 @@ async fn judge(
 		hasher.update(&bytes);
 		format!("{:x}", hasher.finalize())
 	};
-	let (scope, request, provider, mut receipt, attribution) = Access::scoped_with_setup(
-		outside,
-		async || access_for_run(store, &metadata, true).await,
-		async |access| {
+	let (scope, request, provider, mut receipt, attribution) = {
+		let mut open = access_for_run(outside, store, &metadata, true)
+			.await?
+			.ok_or_else(denied)?;
+		let result: Result<_> = async {
+			let access: &mut crate::authorization::access::Access = &mut open;
 			if access.identity.tenant != tenant {
 				return Err(denied());
 			}
@@ -323,6 +325,7 @@ async fn judge(
 				content_parts: vec![],
 				media_anchors: Default::default(),
 				cache_scope: cache::model_call_scope(store, run.context.cache_pin, tenant)?,
+				cache_ttl: None,
 				cache_breakpoints: false,
 				tool_choice_none: false,
 				in_history_exposure: false,
@@ -381,10 +384,10 @@ async fn judge(
 				receipt,
 				attribution,
 			))
-		},
-	)
-	.await?
-	.ok_or_else(denied)?;
+		}
+		.await;
+		open.finish(result).await?
+	};
 	let mut observation = cache::Observation::new(
 		store,
 		&scope,

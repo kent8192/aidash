@@ -303,11 +303,17 @@ Deno.test(
   "expiry preserves incremental measurements of cumulative sum indicators",
   async () => {
     const api = createFakeTenant();
-    const kgi = addKgi(api, "eng", {
-      period: "cumulative",
-      aggregation: "sum",
-      deadline: "2027-12-31T00:00:00.000Z",
-    });
+    const kgi = addKgi(
+      api,
+      "eng",
+      {
+        period: "cumulative",
+        aggregation: "sum",
+        deadline: "2027-12-31T00:00:00.000Z",
+      },
+      undefined,
+      "2024-01-01T00:00:00.000Z",
+    );
     const older = addMeasurement(
       api,
       "eng",
@@ -401,10 +407,16 @@ Deno.test(
     const api = createFakeTenant({
       settings: { measurement_retention_months: 1 },
     });
-    const kgi = addKgi(api, "eng", {
-      period: "quarter",
-      aggregation: "sum",
-    });
+    const kgi = addKgi(
+      api,
+      "eng",
+      {
+        period: "quarter",
+        aggregation: "sum",
+      },
+      undefined,
+      "2026-09-01T00:00:00.000Z",
+    );
     const oct = addMeasurement(
       api,
       "eng",

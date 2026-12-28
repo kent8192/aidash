@@ -1371,6 +1371,7 @@ async fn finish(
 /// Ends the calls of screens that began before `before` and never ended, because
 /// their process did. They have no Run whose end would settle them.
 pub(crate) async fn end_lost_screen_calls(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &native::Pool,
 	before: DateTime<Utc>,
 ) -> Result<()> {
@@ -1402,7 +1403,7 @@ pub(crate) async fn end_lost_screen_calls(
 		lost(InvocationStatus::Failed, false),
 	] {
 		native::query(&statement)
-			.execute(pool.in_scope(&scope))
+			.execute(pool.in_scope_with(outside, &scope))
 			.await?;
 	}
 	Ok(())

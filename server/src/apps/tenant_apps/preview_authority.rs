@@ -167,6 +167,7 @@ fn resolve_stored_version(
 }
 
 async fn resolve_app_host(
+	outside: &mut OutsideTx,
 	store: &Store,
 	domain: &str,
 	host: &str,
@@ -177,7 +178,7 @@ async fn resolve_app_host(
 	let Ok(label) = PreviewLabel::parse(raw_label) else {
 		return Ok(None);
 	};
-	repository::resolve_app_preview_by_label(&store.pool, &label).await
+	repository::resolve_app_preview_by_label(outside, &store.pool, &label).await
 }
 
 /// A version, and the Nodes where this person uses it through the Placement.
@@ -209,6 +210,7 @@ async fn authorize_session_and_placement(
 ) -> Result<VerifiedViewerContext> {
 	let secret = PreviewSecret::parse(cookie).map_err(|_| NOT_THE_VIEWER)?;
 	let session = repository::get_active_app_preview_session(
+		outside,
 		&store.pool,
 		&preview.tenant,
 		preview.preview_id,
@@ -328,7 +330,7 @@ pub async fn handle_app(
 	method: &str,
 	path: &str,
 ) -> aidash_application::Result<Option<AppProxyTarget>> {
-	let Some(preview) = resolve_app_host(store, domain, host).await? else {
+	let Some(preview) = resolve_app_host(outside, store, domain, host).await? else {
 		return Ok(None);
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;
@@ -465,7 +467,7 @@ pub async fn handle_app_events(
 	host: &str,
 	cookie: &str,
 ) -> aidash_application::Result<Option<AppEventStream>> {
-	let Some(preview) = resolve_app_host(store, domain, host).await? else {
+	let Some(preview) = resolve_app_host(outside, store, domain, host).await? else {
 		return Ok(None);
 	};
 	let ctx = authorize_session_and_placement(outside, store, builtins, preview, cookie).await?;

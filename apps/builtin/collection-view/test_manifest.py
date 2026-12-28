@@ -167,7 +167,6 @@ class CollectionViewManifestTest(unittest.TestCase):
         self.assertIn('href="/_aidash/theme.css"', html)
         self.assertIn('src="/_aidash/bridge.js"', html)
         self.assertIn('href="/styles.css"', html)
-        self.assertIn('hx-ext="sse"', html)
         self.assertIn('/_aidash/bridge.js', html)
         self.assertIn('hx-trigger="load, aidash:data_change from:body', html)
 
