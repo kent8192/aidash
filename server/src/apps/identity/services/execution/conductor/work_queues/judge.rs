@@ -5008,7 +5008,7 @@ async fn record_judge_failure_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		Ok(super::with_pass_access(
+		super::with_pass_access(
 			outside,
 			&f.store,
 			&creator_run,
@@ -5044,8 +5044,8 @@ async fn record_judge_failure_once(
 				batch::finish(&mut **access.tx, result).await
 			},
 		)
-		.await?
-		.unwrap_or(()))
+		.await?;
+		Ok(())
 	})
 	.await
 }
@@ -5232,7 +5232,7 @@ async fn apply_judgment_once(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		Ok(super::with_pass_access(
+		super::with_pass_access(
 			outside,
 			&f.store,
 			&creator_run,
@@ -5277,8 +5277,8 @@ async fn apply_judgment_once(
 				batch::finish(&mut **access.tx, result).await
 			},
 		)
-		.await?
-		.unwrap_or(()))
+		.await?;
+		Ok(())
 	})
 	.await
 }

@@ -656,6 +656,7 @@ fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
 		),
 	];
 
+	let delegate = json!({"operation": "delegate"});
 	for (wire, expected) in cases {
 		let mut response = reply(400);
 		response.body = Ok(serde_json::to_vec(&json!({
@@ -665,7 +666,7 @@ fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
 			"delegation_refusal": wire,
 		}))
 		.unwrap());
-		let err = classify_request("/scoped/execution/commands", &json!({}), response).unwrap_err();
+		let err = classify_request("/scoped/execution/commands", &delegate, response).unwrap_err();
 		match err {
 			Error::ToolRefused(boxed) => assert_eq!(
 				*boxed,
@@ -673,6 +674,41 @@ fn onward_delegation_refusal_keeps_its_type_and_discards_peer_text() {
 			),
 			other => panic!("expected typed ToolRefused, got {other:?}"),
 		}
+	}
+
+	// Old workers decode only delegation_refusal. Keep the old closed wire
+	// shape, including the reason, and refine it only on the matching code.
+	use aidash_domain::agent_result::Explain;
+	use aidash_domain::federation::execution::ReceiverRefusal;
+	let child_goal = json!({"operation": "child_goal"});
+	let pinned = TaskRefusal::RemoteGoalPinned;
+	let wire = RemoteDelegationRefusal::from_task_refusal(&pinned).unwrap();
+	assert_eq!(
+		serde_json::to_value(&wire).unwrap(),
+		json!({"kind":"target_refused","reason":{"receiver_refused":{"code":"unclassified"}}})
+	);
+	let generic =
+		TaskRefusal::TargetRefused(Refusal::ReceiverRefused(ReceiverRefusal::Unclassified));
+	assert_eq!(wire.clone().into_task_refusal(), generic);
+	for (code, refusal, expected) in [
+		(pinned.explain().code().as_str(), wire.clone(), pinned),
+		("target_refused", wire, generic),
+		(
+			"remote_goal_pinned",
+			RemoteDelegationRefusal::OriginDiffers,
+			TaskRefusal::OriginDiffers,
+		),
+	] {
+		let mut response = reply(400);
+		response.body = Ok(serde_json::to_vec(&json!({
+			"code": code, "tool_refusal": true, "delegation_refusal": refusal,
+			"error": "private home detail",
+		}))
+		.unwrap());
+		assert!(matches!(
+			classify_request("/scoped/execution/commands", &child_goal, response),
+			Err(Error::ToolRefused(actual)) if actual == expected.refused()
+		));
 	}
 
 	// Sanitization check: arbitrary internal text inside DelegationUnrecorded

@@ -190,7 +190,7 @@ impl Fixture {
 			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
 			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
 			vec![
-				Expr::value(71003202_i32).cast_as("int4").into(),
+				Expr::value(71003202_i32).cast_as("int4"),
 				reinhardt::query::SimpleExpr::FunctionCall(
 					reinhardt::query::IntoIden::into_iden("hashtext"),
 					vec![Expr::value(tenant).into()],
@@ -2435,11 +2435,18 @@ struct SuspensionAuthority {
 
 #[async_trait::async_trait]
 impl aidash_application::ports::accounts::Authority for SuspensionAuthority {
-	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
-		panic!("a Task execution uses its original credential")
+	async fn validate_interactive(
+		&self,
+		source: Uuid,
+		session: Uuid,
+	) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("mapped browser session");
+		assert_eq!(session, Uuid::from_u128(2215));
+		self.validate_origin(source).await
 	}
 
 	async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("durable authority");
 		assert_eq!(source, self.source);
 		if self.suspended {
 			return Err(aidash_application::Error::AccountSuspended { epoch: 1 });
@@ -2673,8 +2680,11 @@ async fn sign_in_under_lease(mut fixture: Fixture) {
 /// sign-out between two of them refuses the next one. A durable job outlives
 /// the sign-in that started it.
 #[rstest]
+#[case::local(false)]
+#[case::common(true)]
 #[tokio::test]
 async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
+	#[case] common: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
@@ -2682,7 +2692,11 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 	use crate::semantic::native_memory::SavedLease;
 
 	// Arrange
-	let fixture = fixture(database.await, 1).await;
+	let mut fixture = fixture(database.await, 1).await;
+	let remote = common.then_some(Uuid::from_u128(2215));
+	if common {
+		bind_common_account(&mut fixture, false).await;
+	}
 	let now = chrono::Utc::now();
 	let pool = &fixture.store.pool;
 	let registered = test_root(async |outside| {
@@ -2707,7 +2721,7 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 			pool,
 			registered.id,
 			(vec![1; 32], vec![2; 32]),
-			None,
+			remote.map(|id| id.to_string()),
 			now,
 			3_600,
 			None,
@@ -2726,8 +2740,8 @@ async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
 	identity.http_session = Some(crate::authorization::identity::HttpSession {
 		id: session,
 		recheck: aidash_application::ports::accounts::Recheck::Online,
-		provider_session: None,
-		common_authority: None,
+		provider_session: remote,
+		common_authority: pool.dashboard_policy().and_then(|policy| policy.authority),
 		identity_id: registered.id,
 		idle_seconds: 1_800,
 		access_expires_at: None,

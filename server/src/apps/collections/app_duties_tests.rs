@@ -228,13 +228,24 @@ async fn a_duty_from_an_app_hears_every_change_committed_after_it(
 	assert_eq!(heard(env, duty).await, [1]);
 
 	// Templates that name the same Collections in opposite orders do not block
-	// each other or a writer.
+	// each other or a writer. The server takes each request on a task of its own.
+	let write = async |collection: &str| {
+		let written = env
+			.graphql(
+				alice,
+				"mutation($node: String!, $name: String!) { \
+				 insertRecord(node: $node, collectionName: $name, data: {paid: true}) { version } }",
+				json!({ "node": node, "name": collection }),
+			)
+			.await;
+		assert_eq!(written["data"]["insertRecord"]["version"], 1, "{written}");
+	};
 	let (one, two, ..) = tokio::time::timeout(limit, async {
 		tokio::join!(
 			create_duty(env, alice, placement, node, ["invoices", "orders"]),
 			create_duty(env, alice, placement, node, ["orders", "invoices"]),
-			insert(collections[0]),
-			insert(collections[1]),
+			write("invoices"),
+			write("orders"),
 		)
 	})
 	.await

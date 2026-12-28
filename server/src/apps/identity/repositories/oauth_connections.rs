@@ -298,8 +298,10 @@ impl NativeRepository {
 		let owner = owner.clone();
 		let resource = resource.to_owned();
 		let candidate = candidate.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthConnection (430) ->
 				// DashboardIdentities (510) -> OauthConnections (730).
 				if authority.is_some() {
@@ -347,8 +349,10 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
 		let row = row.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -390,8 +394,10 @@ impl NativeRepository {
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730) ->
 				// OauthConnectionRefreshClaims (735).
 				if let Some(authority) = &authority {
@@ -432,8 +438,10 @@ impl NativeRepository {
 	) -> Result<OAuthConnection> {
 		let scope = validate_owner(owner)?;
 		let owner = owner.clone();
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: DashboardIdentities (510) -> OauthConnections (730).
 				if let Some(authority) = &authority {
 					authority.require(tx).await?;
@@ -512,8 +520,10 @@ impl NativeRepository {
 	) -> Result<DynamicClient> {
 		let c = c.clone();
 		let scope = TenancyScope::tenant(&c.tenant)?;
+		let checked = Authority::preflight(authority.as_ref()).await?;
 		run_scoped(&self.pool, scope, move |tx| {
 			Box::pin(async move {
+				tx.checked_actor = checked;
 				// Lock order: AuthorizationBundles (140) -> AdvisoryOauthDynamic (440) ->
 				// DashboardIdentities (510) -> OauthDynamicClients (710).
 				if authority.is_some() {

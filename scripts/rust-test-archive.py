@@ -199,8 +199,14 @@ def run_extracted():
     manifest = json.loads((TARGET / "tests.json").read_text())
     if manifest["root"] != str(ROOT) or manifest["target"] != str(TARGET):
         raise SystemExit("Cargo embeds absolute paths. Restore at the original workspace path.")
-    for directory, binary in manifest["tests"]:
-        subprocess.run([sys.executable, RUNNER, TARGET / binary], cwd=ROOT / directory, check=True)
+    # Run every binary: stopping at the first failure hides what the others found.
+    failed = [
+        binary
+        for directory, binary in manifest["tests"]
+        if subprocess.run([sys.executable, RUNNER, TARGET / binary], cwd=ROOT / directory).returncode
+    ]
+    if failed:
+        raise SystemExit("Failed test binaries: " + ", ".join(failed))
 
 
 def run(archive):

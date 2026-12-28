@@ -1311,33 +1311,33 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 	// No failure accounting on the paid handoff, no sibling processing, and no
 	// wake (`continue_pending` dispatching p3) may run under the poisoned owner.
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
-	let first_rows: Vec<(bool, Option<String>, bool, bool, i32, i32, Option<String>)> =
-		native::query_as(
-			&Query::select()
-				.columns([Alias::new("is_paid"), Alias::new("receipt_key")])
-				.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
-				.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("failed"))
-				.columns([
-					Alias::new("attempts"),
-					Alias::new("failures"),
-					Alias::new("last_error"),
-				])
-				.from(Alias::new("card_judge_requests"))
-				.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&[
-			"is_paid",
-			"receipt_key",
-			"applied",
-			"failed",
-			"attempts",
-			"failures",
-			"last_error",
-		])
-		.fetch_all(&mut *tx)
-		.await
-		.unwrap();
+	type FirstRow = (bool, Option<String>, bool, bool, i32, i32, Option<String>);
+	let first_rows: Vec<FirstRow> = native::query_as(
+		&Query::select()
+			.columns([Alias::new("is_paid"), Alias::new("receipt_key")])
+			.expr_as(Expr::col("applied_at").is_not_null(), Alias::new("applied"))
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("failed"))
+			.columns([
+				Alias::new("attempts"),
+				Alias::new("failures"),
+				Alias::new("last_error"),
+			])
+			.from(Alias::new("card_judge_requests"))
+			.and_where(Expr::col("item_task_id").eq(Expr::value(first)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&[
+		"is_paid",
+		"receipt_key",
+		"applied",
+		"failed",
+		"attempts",
+		"failures",
+		"last_error",
+	])
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
 	assert_eq!(first_rows.len(), 1);
 	assert!(
 		first_rows[0].0

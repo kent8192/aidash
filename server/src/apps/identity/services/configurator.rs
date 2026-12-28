@@ -52,21 +52,16 @@ impl Caller {
 			tenant: grant.tenant,
 			subject: grant.root_subject,
 		};
-		identity.check_binding(outside, &f.store.pool).await?;
+		let checks =
+			super::identity::OriginChecks::for_run_with(outside, &f.store.pool, &identity, run.id)
+				.await?;
 		let (identity_id, mapping) = f
 			.store
 			.pool
-			.atomic_with(outside, &identity.tenancy()?, async |tx| {
-				DashboardExecutionOrigin::require_current(
-					tx,
-					run.id,
-					f.config.dashboard_policy().as_ref(),
-					aidash_application::ports::accounts::Recheck::Online,
-				)
-				.await?;
-				let snapshot = identity
-					.lock_native(tx, false, f.config.dashboard_policy().as_ref())
-					.await?;
+			.scoped_with(outside, &identity.tenancy()?, async |tx| {
+				tx.origins = checks;
+				let snapshot = identity.lock_with_mode(tx, false).await?;
+				DashboardExecutionOrigin::require_current(tx, run.id).await?;
 				if !aidash_domain::identity::tenant_administration::configurator_administrator(
 					&snapshot.bundle,
 					&identity.subject,
