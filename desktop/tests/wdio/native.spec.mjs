@@ -115,6 +115,51 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       assert.equal((await status(0)).streams[0], "-1");
     });
 
+    it("renders the five Kanban columns and the completed Product Lab Card inside the window", async () => {
+      await $('button[aria-label="Kanban"]').click();
+      await $("#column-ended").waitForDisplayed();
+      const headings = await browser.execute(() =>
+        [
+          ...document.querySelectorAll(
+            "section[aria-labelledby^='column-'] h2",
+          ),
+        ].map((heading) => heading.textContent),
+      );
+      assert.deepEqual(headings, [
+        "Planning",
+        "Your turn",
+        "Doing",
+        "Stuck",
+        "Ended",
+      ]);
+      const card = await $("section[aria-labelledby='column-ended'] li");
+      await card.waitForDisplayed();
+      const facts = await card.getText();
+      for (const label of [
+        "T-1",
+        "Product Lab",
+        "Completed",
+        "Requester · Ryota",
+      ])
+        assert(facts.includes(label), facts);
+      const geometry = await browser.execute(
+        (bar) => ({
+          bottom: document
+            .querySelector(bar)
+            .parentElement.getBoundingClientRect().bottom,
+          viewport: innerHeight,
+        }),
+        connections,
+      );
+      assert(
+        geometry.bottom <= geometry.viewport + 1,
+        JSON.stringify(geometry),
+      );
+      await browser.saveScreenshot(
+        resolve("artifacts/wdio", process.platform, "kanban.png"),
+      );
+    });
+
     it("switches connection authority, resets SSE cursors and requires another HTTP login", async () => {
       await add("Second", origins[1]);
       await authorize();
@@ -191,6 +236,21 @@ describe(`Native desktop ${phase} (${process.platform})`, () => {
       await textContains("Sign in with Google");
     });
   } else if (phase === "logged-out") {
+    it("still requires interactive HTTP login after another native process restart", async () => {
+      await textContains("Sign in with Google");
+      assert.deepEqual(await invoke("desktop_access"), { value: null });
+      await select(`Second · ${origins[1]}`);
+      await textContains("Sign in with Google");
+      assert.deepEqual(await invoke("desktop_access"), { value: null });
+      for (const index of [0, 1]) {
+        const fixture = await status(index);
+        assert.equal(fixture.logins, index === 0 ? 3 : 2);
+        assert.equal(fixture.renewals, 0);
+        assert.equal(fixture.revocations, 0);
+        assert.equal(fixture.refreshRequests, 0);
+        assert.equal(fixture.revokeRequests, 0);
+      }
+    });
   } else {
     throw new Error(`Unknown acceptance phase: ${phase}`);
   }
