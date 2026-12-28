@@ -571,6 +571,7 @@ struct AttachmentWrite {
 	call: crate::apps::execution::capabilities::sessions::CopyCall,
 	/// The result to keep, without the size the Runner reports.
 	receipt: Value,
+	exchange: bool,
 }
 
 /// Fresh authority of `run` for a call that released its lease, which must still act as
@@ -614,12 +615,15 @@ async fn attachment_audience_allows(
 		Error::Internal("a Pod names a Scratch Space that is not an identifier".into())
 	})?;
 	let tenant = access.identity.tenant.clone();
-	let space = scratch::read(&mut **access.tx, &tenant, space_id)
-		.await?
-		.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotVisible,
-		))?;
-	let Some(readers) = scratch::copy_audience(access, &space).await? else {
+	let space =
+		crate::apps::workspaces::repositories::scratch::read(&mut **access.tx, &tenant, space_id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
+	let Some(readers) =
+		crate::apps::workspaces::repositories::scratch::copy_audience(access, &space).await?
+	else {
 		return Ok(false);
 	};
 	for subject in readers {
@@ -642,7 +646,11 @@ async fn attachment_audience_allows(
 		access.audit = audit;
 		match readable {
 			Ok(_) => {}
-			Err(error) if hides_record(&error) => {
+			Err(error)
+				if crate::apps::identity::repositories::visibility::records::hides_record(
+					&error,
+				) =>
+			{
 				return Ok(false);
 			}
 			Err(error) => return Err(error),
@@ -1543,18 +1551,19 @@ impl WorkerAuthority {
 	/// second transaction or Home call may overlap it (#2269).
 	pub(crate) async fn note_receiver_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
-		let mut call = self.call().await?;
+		let mut call = self.call(outside).await?;
 		let mut access = call.take().await.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::NotGranted,
 		))?;
 		let result = record_version(store, &mut access, run, key, input).await;
 		let result = access.finish(result).await;
-		self.retake(&mut call)
+		self.retake(outside, &mut call)
 			.await
 			.map_err(authority_gone_after_effect)?;
 		// Remember the Agent through the already-held `call` instead of
@@ -2195,12 +2204,9 @@ impl WorkerAuthority {
 		home: &Home,
 		input: Value,
 	) -> Result<Value> {
-		use crate::apps::{
-			execution::{
-				capabilities::sessions,
-				repositories::{operations::pods, subnodes},
-			},
-			workspaces::repositories::scratch,
+		use crate::apps::execution::{
+			capabilities::sessions,
+			repositories::{operations::pods, subnodes},
 		};
 		use aidash_application::{capabilities::pod::files, scratch::copy_would_disclose};
 		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
@@ -2411,6 +2417,7 @@ impl WorkerAuthority {
 						digest,
 						call,
 						receipt,
+						exchange,
 					})))
 				}
 				.await;
@@ -2468,6 +2475,7 @@ impl WorkerAuthority {
 				digest,
 				call: copied,
 				mut receipt,
+				exchange,
 			} = *copy;
 			drop(visibility);
 			let tenant = call.identity().tenant.clone();
@@ -2550,7 +2558,7 @@ impl WorkerAuthority {
 						tracing::warn!(%error, run = %run.id, path = %path, "a refused attachment copy could not be emptied");
 					}
 					if !call.opened() {
-						self.retake(&mut call)
+						self.retake(outside, &mut call)
 							.await
 							.map_err(authority_gone_after_effect)?;
 					}
@@ -4188,6 +4196,7 @@ impl WorkerAuthority {
 				// A Drive copy or publication may already have committed. Loss
 				// of the step's authority must leave the invocation STARTED
 				// and withhold its receipt, never report a rejected call.
+				before_restore.await;
 				self.retake(outside, &mut call)
 					.await
 					.map_err(authority_gone_after_effect)?;

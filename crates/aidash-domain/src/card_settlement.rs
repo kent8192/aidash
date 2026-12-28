@@ -99,11 +99,9 @@ impl SettleRequestSlot {
 		}
 	}
 
-	pub fn from_persisted(
-		run_id: Uuid,
-		request_id: Uuid,
-		card_id: Uuid,
-		control_revision: i64,
+	/// Restore the stored attempt history of a request built by [`Self::new`].
+	pub fn with_history(
+		self,
 		attempts: u32,
 		failures: u32,
 		last_error: Option<String>,
@@ -117,15 +115,11 @@ impl SettleRequestSlot {
 			SettleRequestState::Queued
 		};
 		Self {
-			run_id,
-			request_id,
-			card_id,
-			control_revision,
 			attempts,
 			failures,
 			last_error,
-			backoff_ms: FIRST_BACKOFF_MS,
 			state,
+			..self
 		}
 	}
 }

@@ -1244,7 +1244,7 @@ impl Controller {
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup && !(lost && v["writer_stopped"] == true) {
+		if !(cleanup || lost && v["writer_stopped"] == true) {
 			return Ok(());
 		}
 		if !draining {

@@ -323,7 +323,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		outside: &mut aidash_application::OutsideTx,
 		job: Uuid,
 	) -> Result<Option<ExternalArtifactWriter>> {
-		outside.assert_current_task("try_acquire_external_artifact_writer");
+		outside.require_disposed("try_acquire_external_artifact_writer")?;
 		let writer = self
 			.store
 			.pool

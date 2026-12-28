@@ -246,7 +246,7 @@ impl OperationReconciliationRepository for Repository {
 		assert_eq!(trace.scopes, 0);
 		assert_eq!(job, trace.operation.id);
 		if trace.peer_settles_before_acquire {
-			trace.operation.state = "completed".into();
+			trace.operation.state = OperationState::Completed;
 		}
 		Ok(trace
 			.artifact_writer
@@ -699,7 +699,7 @@ async fn external_artifact_writer_rechecks_the_job_and_allows_retry_after_failed
 		let mut trace = repository.0.lock().unwrap();
 		trace.capabilities.external_agent = true;
 		trace.operation.kind = TOOL.into();
-		trace.operation.state = "running".into();
+		trace.operation.state = OperationState::Running;
 		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
 			"request":{"operation":"prompt","text":"Write a report"}}});
 		trace.observed = json!({"operation_id":trace.operation.id,"status":"completed",
@@ -735,7 +735,7 @@ async fn external_artifact_writer_rechecks_the_job_and_allows_retry_after_failed
 	run(&repository).await.unwrap();
 	assert!(writer.try_lock().is_ok());
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.operation.state, "completed");
+	assert_eq!(trace.operation.state, OperationState::Completed);
 	assert_eq!(
 		trace.operation.result["artifacts"],
 		trace.observed["artifacts"]

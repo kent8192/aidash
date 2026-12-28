@@ -23,11 +23,12 @@ pub(crate) async fn decision(
 	run: &Run,
 	id: Uuid,
 ) -> Result<Decision> {
+	let scope = home.tenancy(outside).await?;
 	let row = home
 		.federation
 		.store
 		.control_pool
-		.scoped_with(outside, &home.tenancy().await?, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			reviews::lookup(tx, run, id).await
 		})
 		.await?;
@@ -821,7 +822,7 @@ pub(crate) async fn prepare(
 		return Ok((Outcome::Proceed, None));
 	}
 	let store = &home.federation.store;
-	let scope = home.tenancy().await?;
+	let scope = home.tenancy(outside).await?;
 	let ((review, policy, thread), approved, prior) = store
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
@@ -889,7 +890,7 @@ pub(crate) async fn prepare(
 			.await?;
 	}
 	let space = thread.scratch_space_id;
-	let task = home.task().await?;
+	let task = home.task(outside).await?;
 	let mut candidate = build(outside, store, &scope, tenant, space, &task).await?;
 	candidate.review = approved.as_ref().map(|r| r.id);
 	let gate = Gate {
@@ -920,10 +921,10 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 	task: &Task,
 ) -> Result<Prepared> {
 	let parent_task = match task.parent_id {
-		Some(id) => Some(store.task(scope, id).await?),
+		Some(id) => Some(store.task(outside, scope, id).await?),
 		None => None,
 	};
-	bases::ensure(store, tenant, space).await?;
+	bases::ensure(outside, store, tenant, space).await?;
 	let captured = store
 		.control_pool
 		.scoped_with(outside, scope, async |tx| {
@@ -944,7 +945,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 	let folded = match source {
 		Some(mut inputs) => {
 			inputs.strict_merge = true;
-			Some(compute(store, tenant, inputs).await?)
+			Some(compute(outside, store, tenant, inputs).await?)
 		}
 		None => None,
 	};

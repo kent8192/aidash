@@ -713,6 +713,7 @@ pub(super) fn hold_volume_gone_after_load(
 }
 
 /// Apply `report` to the slot of `layer`, or to the Warm Pod `pod`, in `tx`.
+#[cfg(test)]
 pub(super) async fn ingest(
 	tx: &mut crate::database::native::Transaction,
 	layer: Option<Uuid>,

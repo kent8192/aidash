@@ -454,7 +454,7 @@ impl Controller {
 					return Err(error);
 				}
 			};
-			if let Some(slot) = attempt_slot.as_deref_mut() {
+			if let Some(slot) = attempt_slot {
 				slot.pod_uid = created.metadata.uid.clone();
 			}
 			self.register_allocation(&created).await?;

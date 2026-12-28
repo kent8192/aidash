@@ -2009,7 +2009,7 @@ impl Controller {
 		&self,
 		pod: &str,
 		uid: &str,
-		mut current_state: Option<&mut Value>,
+		current_state: Option<&mut Value>,
 	) -> Reply<()> {
 		let Some((guard_binding, already_terminated)) = self.read_pod_guard(pod, uid)? else {
 			return Err(fail("termination_unconfirmed"));
@@ -2018,7 +2018,7 @@ impl Controller {
 			self.confirm_guard_proof(uid, &guard_binding).await?;
 			self.save_pod_guard(uid, &guard_binding, true)?;
 		}
-		if let Some(state) = current_state.as_deref_mut() {
+		if let Some(state) = current_state {
 			if state["pod_uid"] == uid {
 				state["guard_terminated"] = json!(true);
 			}
@@ -2828,10 +2828,12 @@ mod tests {
 		// Replacement-UID command never acquires old-UID's proof, even once
 		// the replacement Pod itself is gone from Kubernetes.
 		pod_present.store(false, Ordering::SeqCst);
-		assert!(matches!(
-			restarted_scope.read_pod_guard(&pname, "new-uid").unwrap(),
-			None
-		));
+		assert!(
+			restarted_scope
+				.read_pod_guard(&pname, "new-uid")
+				.unwrap()
+				.is_none()
+		);
 		assert!(matches!(
 			restarted_scope.look(op_new_1, false).await.unwrap(),
 			Look::Unconfirmed(_)

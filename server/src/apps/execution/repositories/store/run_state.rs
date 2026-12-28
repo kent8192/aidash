@@ -398,6 +398,7 @@ impl Store {
 		// existing delivery owner responsible for sending or persisting a retry.
 		if !matches!(
 			home.command::<bool>(
+				outside,
 				"run_message_cancelled_attempt",
 				json!({"attempt_id":attempt})
 			)

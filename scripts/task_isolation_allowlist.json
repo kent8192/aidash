@@ -691,6 +691,14 @@
       "reason": "Takes the lease of a step's tool calls again; ToolBatchLease owns it to its end (ADR 0010, ADR 0234)."
     },
     {
+      "path": "server/src/apps/identity/services/execution/session_host.rs",
+      "site": "impl SessionHost::session_pod",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Hands the short session-placement access lease to ToolBatchLease, which ends it in authority.finish (ADR 0010, ADR 0234)."
+    },
+    {
       "path": "server/src/apps/identity/services/execution/testing.rs",
       "site": "binding_waits",
       "kind": "tx-owner",

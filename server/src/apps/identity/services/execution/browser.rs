@@ -24,7 +24,7 @@ impl WorkerAuthority {
 	) -> Arc<dyn BrowserHost> {
 		Arc::new(SessionHost {
 			store: store.clone(),
-			remote: self.remote.clone(),
+			remote: self.remote().cloned(),
 			run: run.clone(),
 			tenancy: tenancy.clone(),
 		})
@@ -93,7 +93,7 @@ impl BrowserHost for SessionHost {
 		if !self.store.capabilities.0.admission {
 			return Err(Error::Refused("CAPABILITIES_DISABLED".into()));
 		}
-		let mut access = self.access().await?;
+		let mut access = self.access(outside).await?;
 		let result = self.browser_gate(&mut access, tool).await;
 		let tenant = access.identity.tenant.clone();
 		access.finish(result).await?;
@@ -105,8 +105,12 @@ impl BrowserHost for SessionHost {
 		.await
 	}
 
-	async fn recheck_call(&self, tool: &str) -> Result<()> {
-		let mut access = self.access().await?;
+	async fn recheck_call(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tool: &str,
+	) -> Result<()> {
+		let mut access = self.access(outside).await?;
 		let result = async {
 			super::invoke_run_tool(&mut access, &self.run, tool).await?;
 			self.browser_gate(&mut access, tool).await?;
@@ -116,11 +120,14 @@ impl BrowserHost for SessionHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn acting_person(&self) -> Result<Option<ActingPerson>> {
+	async fn acting_person(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<ActingPerson>> {
 		if self.remote.is_some() || !self.run.is_local(self.store.deployment.as_str()) {
 			return Ok(None);
 		}
-		let access = self.access().await?;
+		let access = self.access(outside).await?;
 		let person = access.subjects.first().map(|person| ActingPerson {
 			tenant: access.identity.tenant.clone(),
 			person: person.clone(),

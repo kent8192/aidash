@@ -142,15 +142,17 @@ pub async fn activate(
 	actor: &str,
 	reason: &str,
 ) -> Result<()> {
-	scope.update_status(job, "ACTIVE").await?;
-	scope.history(job, "ACTIVE", actor, reason).await
+	scope.update_status(job, GenerationStatus::Active).await?;
+	scope
+		.history(job, GenerationStatus::Active, actor, reason)
+		.await
 }
 
 /// Sends the event of a status that a request has reached.
 pub async fn announce(
 	scope: &mut dyn GenerationLifecycleScope,
 	job: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	if job.is_local() {
 		scope

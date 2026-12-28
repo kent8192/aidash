@@ -6,7 +6,6 @@
 import { builtinVersionId } from "./support/builtin_version.ts";
 import { REPORTS_APP_VERSION_IDS } from "../domain/history.ts";
 import {
-  buildReport,
   DEFAULT_PLACEMENT_SETTINGS,
   REPORT_SECTION_ORDER,
 } from "../domain/logic.ts";
@@ -303,11 +302,17 @@ Deno.test(
   "expiry preserves incremental measurements of cumulative sum indicators",
   async () => {
     const api = createFakeTenant();
-    const kgi = addKgi(api, "eng", {
-      period: "cumulative",
-      aggregation: "sum",
-      deadline: "2027-12-31T00:00:00.000Z",
-    });
+    const kgi = addKgi(
+      api,
+      "eng",
+      {
+        period: "cumulative",
+        aggregation: "sum",
+        deadline: "2027-12-31T00:00:00.000Z",
+      },
+      viaReports("alice"),
+      "2024-12-01T00:00:00.000Z",
+    );
     const older = addMeasurement(
       api,
       "eng",
@@ -401,10 +406,16 @@ Deno.test(
     const api = createFakeTenant({
       settings: { measurement_retention_months: 1 },
     });
-    const kgi = addKgi(api, "eng", {
-      period: "quarter",
-      aggregation: "sum",
-    });
+    const kgi = addKgi(
+      api,
+      "eng",
+      {
+        period: "quarter",
+        aggregation: "sum",
+      },
+      viaReports("alice"),
+      "2024-12-01T00:00:00.000Z",
+    );
     const oct = addMeasurement(
       api,
       "eng",

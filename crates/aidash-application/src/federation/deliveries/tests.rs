@@ -3,7 +3,7 @@ use aidash_domain::ForbiddenReason;
 use aidash_domain::{identity::commands::Binding, policy::Resource};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 struct Scope {
 	binding: Option<Binding>,
