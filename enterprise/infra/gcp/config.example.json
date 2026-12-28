@@ -31,5 +31,6 @@
   "notification_service_account": "aidash-notification-reader@your-aidash-project.iam.gserviceaccount.com",
   "release_flow_enabled": true,
   "release_app_bot_login": "your-release-app[bot]",
-  "preview_tls_secret": "aidash-preview-wildcard-tls"
+  "preview_tls_secret": "aidash-preview-wildcard-tls",
+  "edge_tls_secret": "aidash-edge-tls"
 }

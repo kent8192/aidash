@@ -136,6 +136,7 @@ variable "delivery_configuration" {
     trusted_branch        = optional(string, "main")
     release_app_bot_login = string
     preview_tls_secret    = optional(string, "")
+    edge_tls_secret       = optional(string, "")
     production_origin     = optional(string, "https://aidash.run")
     release_flow_enabled  = optional(bool, false)
   })
@@ -148,8 +149,10 @@ variable "delivery_configuration" {
       var.delivery_configuration.develop_branch == var.automation_branch &&
       can(regex("^[a-zA-Z0-9-]+\\[bot\\]$", var.delivery_configuration.release_app_bot_login)) &&
       (var.deployment_tier == "production" ? var.delivery_configuration.preview_tls_secret == "" : can(regex("^[a-zA-Z0-9_-]{1,255}$", var.delivery_configuration.preview_tls_secret))) &&
+      can(regex("^[a-zA-Z0-9_-]{1,255}$", var.delivery_configuration.edge_tls_secret)) &&
+      var.delivery_configuration.edge_tls_secret != var.delivery_configuration.preview_tls_secret &&
       var.delivery_configuration.production_origin == "https://${var.production_monitoring_hostname}"
     )
-    error_message = "Delivery configuration requires the protected branch/main controller, exact Cloudflare zone, named App bot, tier-matching TLS secret, and the same fixed production origin used by monitoring."
+    error_message = "Delivery configuration requires the protected branch/main controller, exact Cloudflare zone, named App bot, tier-matching preview and distinct fixed-host edge TLS secrets, and the same fixed production origin used by monitoring."
   }
 }

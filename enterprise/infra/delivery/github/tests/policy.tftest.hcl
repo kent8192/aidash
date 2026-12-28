@@ -64,6 +64,7 @@ variables {
     release_flow_enabled         = true
     cloudflare_zone_id           = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     preview_tls_secret           = "aidash-preview-wildcard-tls"
+    edge_tls_secret              = "aidash-edge-tls"
   })
   production_config_json = jsonencode({
     project_id                   = "aidash-production"
@@ -83,6 +84,7 @@ variables {
     cloudflare_zone_id           = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     production_origin            = "https://aidash.run"
     nonproduction_project_id     = "aidash-nonproduction"
+    edge_tls_secret              = "aidash-edge-tls"
     nonproduction_state_bucket   = "aidash-nonproduction-state"
     staging_project_id           = "aidash-nonproduction"
     staging_release_bucket       = "aidash-nonproduction-releases"

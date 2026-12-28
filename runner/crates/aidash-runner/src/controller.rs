@@ -413,8 +413,6 @@ impl Controller {
 		let renew_pg = pg.clone();
 		let renew_self = self.clone();
 		let renewal = async move {
-			let mut interval = tokio::time::interval(renew_interval);
-			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 			let mut hydrated_once = initial.is_some();
 			let step_down = |hydrated_once: &mut bool| {
 				*hydrated_once = false;
@@ -428,54 +426,101 @@ impl Controller {
 					}
 				});
 			};
+			// Keep any stalled blocking renewal handle alive so we never spawn
+			// a second concurrent renewal while one DB call is still hanging.
+			let mut in_flight: Option<
+				tokio::task::JoinHandle<
+					std::io::Result<crate::journal::postgres::LeaseAcquisition>,
+				>,
+			> = None;
+			let mut next_tick = tokio::time::Instant::now();
+			let expiry_sleep = |pg: &crate::journal::postgres::PostgresJournal| {
+				let deadline = pg
+					.lease_expires_at()
+					.filter(|_| leader_tx.borrow().is_some())
+					.map(tokio::time::Instant::from_std);
+				async move {
+					match deadline {
+						Some(deadline) => tokio::time::sleep_until(deadline).await,
+						None => std::future::pending::<()>().await,
+					}
+				}
+			};
 			loop {
-				interval.tick().await;
-				let pg_call = renew_pg.clone();
-				let result =
-					tokio::task::spawn_blocking(move || pg_call.acquire_or_renew_lease()).await;
-				match result {
-					Ok(Ok(lease)) if lease.acquired => {
-						if lease.newly_acquired || !hydrated_once {
-							hydrated_once = true;
-							tracing::info!(
-								epoch = lease.epoch,
-								instance = %lease.runner_instance,
-								"aidash-runner acquired leader lease"
-							);
-						}
-						// Only notify the supervisor when leadership actually transitions
-						// so steady-state renewals never cancel in-flight supervision ticks.
-						let next = Some(lease.epoch);
-						leader_tx.send_if_modified(|cur| {
-							if *cur == next {
-								false
-							} else {
-								*cur = next;
-								true
+				if let Some(pending) = in_flight.as_mut() {
+					tokio::select! {
+						result = pending => {
+							in_flight = None;
+							match result {
+								Ok(Ok(lease)) if lease.acquired => {
+									if lease.newly_acquired || !hydrated_once {
+										hydrated_once = true;
+										tracing::info!(
+											epoch = lease.epoch,
+											instance = %lease.runner_instance,
+											"aidash-runner acquired leader lease"
+										);
+									}
+									// Only notify the supervisor when leadership actually transitions
+									// so steady-state renewals never cancel in-flight supervision ticks.
+									let next = Some(lease.epoch);
+									leader_tx.send_if_modified(|cur| {
+										if *cur == next {
+											false
+										} else {
+											*cur = next;
+											true
+										}
+									});
+								}
+								Ok(Ok(_)) => {
+									// The database explicitly reported someone else holds the lease
+									// or the epoch was fenced.
+									step_down(&mut hydrated_once);
+								}
+								Ok(Err(err)) => {
+									// Keep retrying while the local lease window is still valid so a
+									// single transient DB error never terminates an active leader.
+									if let Some(epoch) = renew_pg.fencing_epoch() {
+										tracing::warn!(%err, epoch, "runner leader lease renewal failed; retrying within lease window");
+									} else {
+										tracing::warn!(%err, "runner leader lease renewal failed and local lease window expired; stepping down");
+										step_down(&mut hydrated_once);
+									}
+								}
+								Err(err) => {
+									if let Some(epoch) = renew_pg.fencing_epoch() {
+										tracing::warn!(%err, epoch, "runner leader lease renewal task failed; retrying within lease window");
+									} else {
+										tracing::warn!(%err, "runner leader lease renewal task failed and local lease window expired; stepping down");
+										step_down(&mut hydrated_once);
+									}
+								}
 							}
-						});
-					}
-					Ok(Ok(_)) => {
-						// The database explicitly reported someone else holds the lease
-						// or the epoch was fenced.
-						step_down(&mut hydrated_once);
-					}
-					Ok(Err(err)) => {
-						// Keep retrying while the local lease window is still valid so a
-						// single transient DB error never terminates an active leader.
-						if let Some(epoch) = renew_pg.fencing_epoch() {
-							tracing::warn!(%err, epoch, "runner leader lease renewal failed; retrying within lease window");
-						} else {
-							tracing::warn!(%err, "runner leader lease renewal failed and local lease window expired; stepping down");
-							step_down(&mut hydrated_once);
+							next_tick = tokio::time::Instant::now() + renew_interval;
+						}
+						() = expiry_sleep(&renew_pg) => {
+							if renew_pg.fencing_epoch().is_none() {
+								tracing::warn!("runner leader lease expired while renewal was stalled; stepping down");
+								step_down(&mut hydrated_once);
+							} else {
+								tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+							}
 						}
 					}
-					Err(err) => {
-						if let Some(epoch) = renew_pg.fencing_epoch() {
-							tracing::warn!(%err, epoch, "runner leader lease renewal task failed; retrying within lease window");
-						} else {
-							tracing::warn!(%err, "runner leader lease renewal task failed and local lease window expired; stepping down");
-							step_down(&mut hydrated_once);
+				} else {
+					tokio::select! {
+						() = tokio::time::sleep_until(next_tick) => {
+							let pg_call = renew_pg.clone();
+							in_flight = Some(tokio::task::spawn_blocking(move || pg_call.acquire_or_renew_lease()));
+						}
+						() = expiry_sleep(&renew_pg) => {
+							if renew_pg.fencing_epoch().is_none() {
+								tracing::warn!("runner leader lease expired; stepping down");
+								step_down(&mut hydrated_once);
+							} else {
+								tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+							}
 						}
 					}
 				}
@@ -1492,5 +1537,85 @@ mod tests {
 				.is_err(),
 			"put_relative must refuse writes once epoch 11 was rejected"
 		);
+	}
+
+	#[tokio::test]
+	async fn stalled_renewal_expires_leader_and_cancels_supervision_without_waiting() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let calls = Arc::new(AtomicUsize::new(0));
+		let stall = Arc::new(AtomicBool::new(false));
+		let stalled = Arc::new(AtomicBool::new(false));
+		let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+		let gate = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+		let acquire_calls = calls.clone();
+		let acquire_stall = stall.clone();
+		let acquire_stalled = stalled.clone();
+		let acquire_gate = gate.clone();
+		let pg = PostgresJournal::mock_for_test(move || {
+			acquire_calls.fetch_add(1, Ordering::AcqRel);
+			if acquire_stall.load(Ordering::Acquire) {
+				// Simulate a stalled database renewal that outlives the local TTL.
+				acquire_stalled.store(true, Ordering::Release);
+				if let Some(rx) = acquire_gate.lock().unwrap().take() {
+					let _ = rx.recv_timeout(Duration::from_secs(5));
+				}
+				return MockLeaseReply::Acquired {
+					epoch: 7,
+					runner_instance: instance,
+					ttl: Duration::from_secs(30),
+				};
+			}
+			MockLeaseReply::Acquired {
+				epoch: 7,
+				runner_instance: instance,
+				ttl: Duration::from_millis(250),
+			}
+		});
+		let controller = test_controller(&dir, pg.clone());
+		let m_ctrl = controller.clone();
+		let m_pg = pg.clone();
+		let monitor = tokio::spawn(async move {
+			m_ctrl
+				.monitor_with_postgres_interval(&m_pg, Duration::from_millis(20))
+				.await
+		});
+		// Wait until hydration completes and the monitor is actively serving epoch 7
+		// before stalling the single-threaded mock DB worker.
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !controller.is_serving_active() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
+
+		stall.store(true, Ordering::Release);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !stalled.load(Ordering::Acquire) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
+		let calls_when_stalled = calls.load(Ordering::Acquire);
+
+		// Even while the renewal remains blocked, expiry must cancel
+		// supervision and exit the monitor promptly at the local TTL.
+		let outcome = tokio::time::timeout(Duration::from_secs(2), monitor)
+			.await
+			.expect("monitor must step down at TTL without waiting for stalled renewal")
+			.unwrap();
+		assert!(outcome.is_err(), "serving leader must exit on TTL expiry");
+		assert!(!controller.is_serving_active());
+		assert_eq!(
+			calls.load(Ordering::Acquire),
+			calls_when_stalled,
+			"must never spawn a second concurrent renewal while one is pending"
+		);
+
+		let _ = release_tx.send(());
 	}
 }

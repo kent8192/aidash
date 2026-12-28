@@ -390,10 +390,8 @@ def install_tls(config, cluster, identity, output):
                               "--project", config["project_id"]))
         return kube.install_preview_tls(cluster, identity, data["certificate_pem"], data["private_key_pem"])
     secret = config.get("edge_tls_secret", "")
-    if not secret:
-        return False
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret):
-        raise Refused("Configure a valid edge TLS secret name")
+        raise Refused("Configure the trusted edge TLS secret before fixed-host deployment")
     data = json.loads(run("gcloud", "secrets", "versions", "access", "latest", "--secret", secret,
                           "--project", config["project_id"]))
     return kube.install_edge_tls(cluster, identity, hostname_value, data["certificate_pem"], data["private_key_pem"])

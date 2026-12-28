@@ -20,6 +20,47 @@ class Refused(ValueError):
     """Invalid, stale, or unauthorized lifecycle request."""
 
 
+def application_scope(backup, namespace="aidash-production"):
+    """The completed Backup selected exactly the protected application."""
+    return (
+        backup.get("selectedApplications", {}).get("namespacedNames")
+        == [{"namespace": namespace, "name": "aidash"}]
+        and not any(
+            field in backup
+            for field in ("selectedNamespaces", "excludedNamespaces", "allNamespaces")
+        )
+    )
+
+
+def validate_backup_metadata(backup, *, namespace="aidash-production", cluster, error_cls=ValueError):
+    """Shared validation rule for Pre-update Backups and restore drill baselines.
+
+    Accepts stateless zero-volume backups (`volumeCount == 0`) while keeping
+    strict checks on resource counts, Secrets, permissive mode, application
+    scope, cluster identity, and volume-flag consistency. Returns the validated
+    non-negative integer `volumeCount`.
+    """
+    if backup.get("state") != "SUCCEEDED":
+        raise error_cls("The Pre-update Backup has not succeeded")
+    resource_count = backup.get("resourceCount", 0)
+    if type(resource_count) is not int or resource_count <= 0:
+        raise error_cls("The Pre-update Backup contains no resources")
+    if backup.get("permissiveMode", False):
+        raise error_cls("The Pre-update Backup was created in permissive mode")
+    if not backup.get("containsSecrets"):
+        raise error_cls("The Pre-update Backup contains no Secrets")
+    volume_count = backup.get("volumeCount", 0)
+    if type(volume_count) is not int or volume_count < 0:
+        raise error_cls("The Pre-update Backup reports an invalid volumeCount")
+    if volume_count > 0 and not backup.get("containsVolumeData"):
+        raise error_cls("The Pre-update Backup reports inconsistent volume metadata")
+    if not application_scope(backup, namespace=namespace):
+        raise error_cls("The Pre-update Backup does not select the protected application")
+    if backup.get("clusterMetadata", {}).get("cluster") != cluster:
+        raise error_cls("The Pre-update Backup came from another cluster")
+    return volume_count
+
+
 def preview_command(body):
     match = PREVIEW.fullmatch(body.strip())
     if not match:

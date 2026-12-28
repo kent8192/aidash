@@ -260,6 +260,8 @@ class ReconcileFixture:
             return real_seal(cluster, identity, force=force)
 
         self.context.enter_context(patch.object(controller.kube, "seal", side_effect=conditional_seal))
+        self._real_install_tls = controller.delivery.install_tls
+        self.context.enter_context(patch.object(controller.delivery, "install_tls", return_value=False))
 
     @property
     def busy(self):
@@ -518,7 +520,7 @@ class ReconcileTests(ReconcileFixture, unittest.TestCase):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             bundle = {"certificate_pem": (root / "cert").read_text(), "private_key_pem": (root / "key").read_text()}
             self.calls.clear()
-            with patch.object(self.cloud, "outputs", return_value=output), patch.object(controller.delivery, "run", return_value=json.dumps(bundle).encode()):
+            with patch.object(self.cloud, "outputs", return_value=output), patch.object(controller.delivery, "install_tls", self._real_install_tls), patch.object(controller.delivery, "run", return_value=json.dumps(bundle).encode()):
                 self.reconcile()
                 self.assertEqual(self.kube.secret("aidash-develop", "aidash-preview-tls")["tls.crt"], bundle["certificate_pem"])
                 self.reconcile()
@@ -2519,6 +2521,45 @@ class BackupTests(unittest.TestCase):
         with patch.object(backup, "call", side_effect=AssertionError("no request")):
             with self.assertRaisesRegex(controller.Refused, "invalid"):
                 backup.take("projects/other/backupPlans/x/../y", 2, UPDATE, EXPECTED_CLUSTER)
+
+
+class DeliveryConfigurationContractTests(unittest.TestCase):
+    def test_fixed_host_install_tls_refuses_missing_or_invalid_secret(self):
+        cluster = FakeCluster([])
+        for secret in ("", None, "../bad"):
+            cfg = {"project_id": PROJECT}
+            if secret is not None:
+                cfg["edge_tls_secret"] = secret
+            with self.subTest(secret=secret), self.assertRaisesRegex(Refused, "edge TLS secret"):
+                controller.delivery.install_tls(cfg, cluster, "production", {"hostname": "aidash.run"})
+
+    def test_config_keys_read_by_control_scripts_are_in_allowlist_and_bootstrap(self):
+        import re
+        infra = Path(__file__).resolve().parents[2]
+        allow_text = (infra / "delivery/github/main.tf").read_text()
+        match = re.search(r"config_keys\s*=\s*toset\(\[(.*?)\]\)", allow_text, re.S)
+        self.assertIsNotNone(match)
+        allow = set(re.findall(r'"([a-z0-9_]+)"', match.group(1)))
+        out_text = (infra / "gcp/bootstrap/operations_outputs.tf").read_text()
+        bm = re.search(r'output "delivery_configuration".*?merge\(var\.delivery_configuration,\s*\{(.*?)\n  \}\)', out_text, re.S)
+        var_text = (infra / "gcp/bootstrap/operations_variables.tf").read_text()
+        vm = re.search(r'variable "delivery_configuration".*?object\(\{(.*?)\n  \}\)', var_text, re.S)
+        bootstrap = set(re.findall(r"^\s+([a-z0-9_]+)\s*=", bm.group(1), re.M)) | set(
+            re.findall(r"^\s+([a-z0-9_]+)\s*=", vm.group(1), re.M)
+        )
+        read_keys = set()
+        for rel in ("gcp/control/delivery.py", "gcp/control/kube.py", "gcp/control/backup.py"):
+            text = (infra / rel).read_text()
+            read_keys |= set(re.findall(r'config\["([a-z0-9_]+)"\]', text))
+            read_keys |= set(re.findall(r'config\.get\("([a-z0-9_]+)"', text))
+        self.assertEqual(sorted(read_keys - allow), [], "control config keys missing from GitHub allowlist")
+        # Operator-supplied optional override outside bootstrap outputs.
+        operator_only = {"staging_max_age_seconds"}
+        self.assertEqual(
+            sorted((read_keys - operator_only) - bootstrap),
+            [],
+            "control config keys missing from bootstrap delivery_configuration",
+        )
 
 
 class PlanConfigurationTests(unittest.TestCase):

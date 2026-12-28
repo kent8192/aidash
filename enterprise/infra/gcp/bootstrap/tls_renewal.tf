@@ -24,9 +24,50 @@ variable "preview_acme_state_secret_id" {
   }
 }
 
+variable "edge_tls_secret_id" {
+  description = "Retained fixed-host edge TLS Secret metadata (test.aidash.run in nonproduction, aidash.run in production). Import an existing Secret before applying; certificate/key JSON versions are added out-of-band."
+  type        = string
+  default     = "aidash-edge-tls"
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]{1,255}$", var.edge_tls_secret_id)) && var.edge_tls_secret_id != var.preview_tls_secret_id && var.edge_tls_secret_id != var.preview_acme_state_secret_id
+    error_message = "Use an explicit fixed-host edge TLS Secret ID distinct from the preview TLS and ACME state Secrets."
+  }
+}
+
 locals {
   tls_renewal_enabled      = var.deployment_tier == "nonproduction"
+  edge_tls_enabled         = var.delivery_configuration != null
   tls_renewal_workflow_ref = "${var.repository}/.github/workflows/deployment-certificate.yml@refs/heads/${var.automation_branch}"
+}
+
+// Terraform owns Secret metadata only; operators populate certificate/key JSON
+// versions (`{"certificate_pem": ..., "private_key_pem": ...}`) out-of-band so
+// private keys never enter Terraform configuration or state.
+resource "google_secret_manager_secret" "edge_tls" {
+  count     = local.edge_tls_enabled ? 1 : 0
+  project   = var.project_id
+  secret_id = var.edge_tls_secret_id
+  replication {
+    auto {}
+  }
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition     = var.delivery_configuration == null ? true : var.edge_tls_secret_id == var.delivery_configuration.edge_tls_secret
+      error_message = "Delivery configuration must point to the bootstrap-managed fixed-host edge TLS Secret."
+    }
+  }
+  depends_on = [google_project_service.required]
+}
+
+// Explicit secret-scoped read access for the deploy identity (mirrors the
+// preview TLS secret scoping so fixed-host deploys read only this Secret).
+resource "google_secret_manager_secret_iam_member" "deploy_edge_tls" {
+  count     = local.edge_tls_enabled ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.edge_tls[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.automation["deploy"].email}"
 }
 
 resource "google_secret_manager_secret" "preview_tls" {

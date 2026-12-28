@@ -308,6 +308,15 @@ impl PostgresJournal {
 		.then_some(state.epoch)
 	}
 
+	/// Local expiry instant of the currently held, unpinned-mismatch lease.
+	/// Does not block on in-flight database calls because `self.state` is only
+	/// locked briefly before/after SQL I/O.
+	pub fn lease_expires_at(&self) -> Option<Instant> {
+		let state = self.state.lock().ok()?;
+		(state.is_leader && state.pinned_epoch.is_none_or(|p| state.epoch == p))
+			.then_some(state.expires_at)
+	}
+
 	pub fn runner_instance(&self) -> Option<Uuid> {
 		self.state.lock().ok()?.runner_instance
 	}
