@@ -1307,7 +1307,6 @@ pub(crate) async fn prepare_job(
 		expected_prior_session
 			.as_ref()
 			.map(|(id, digest)| (*id, digest.as_str())),
-		needs_exclusive_lease,
 		now,
 	)
 	.await?;
@@ -1337,7 +1336,6 @@ async fn register_direct_control_job(
 	manifest_ref: EncryptedBundleRef,
 	input_blobs: BTreeMap<Uuid, StoredBlobEntry>,
 	expected_prior_session: Option<(Uuid, &str)>,
-	release_lease_on_error: bool,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let scope = TenancyScope::tenant(&profile.tenant)?;
@@ -1395,37 +1393,43 @@ async fn register_direct_control_job(
 		})
 		.await;
 	if let Err(err) = register_result {
-		if release_lease_on_error {
-			let _ = store
-				.control_pool
-				.scoped_with(outside, &scope, async |tx| {
-					external_agent_profiles::mutate_profile_state(
-						tx.as_mut(),
-						profile,
-						now,
-						|state, _| {
-							if state
-								.checkout_lease
-								.as_ref()
-								.is_some_and(|lease| lease.operation_id == job_id)
-							{
-								state.checkout_lease = None;
-							}
-							Ok(())
-						},
-					)
-					.await
-				})
-				.await;
+		// Preparation repeats under the same job ID after a failed dispatch, and
+		// a commit can succeed although its reply was lost. A registered job may
+		// already be running, so it keeps its lease and references.
+		let unregistered = store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				external_agent_profiles::mutate_profile_state(
+					tx.as_mut(),
+					profile,
+					now,
+					|state, _| {
+						if state.direct_control_jobs.contains_key(&job_id) {
+							return Ok(false);
+						}
+						if state
+							.checkout_lease
+							.as_ref()
+							.is_some_and(|lease| lease.operation_id == job_id)
+						{
+							state.checkout_lease = None;
+						}
+						Ok(true)
+					},
+				)
+				.await
+			})
+			.await;
+		if matches!(unregistered, Ok(true)) {
+			let _ = release_acp_job_refs(
+				outside,
+				store,
+				&profile.tenant,
+				&profile.scope_key(),
+				job_id,
+			)
+			.await;
 		}
-		let _ = release_acp_job_refs(
-			outside,
-			store,
-			&profile.tenant,
-			&profile.scope_key(),
-			job_id,
-		)
-		.await;
 		return Err(err);
 	}
 	Ok(())
@@ -4593,7 +4597,6 @@ mod tests {
 				make_ref('m', base),
 				BTreeMap::new(),
 				Some((ex_pinned, digest_a.as_str())),
-				false,
 				base,
 			)
 			.await
@@ -4638,7 +4641,6 @@ mod tests {
 				make_ref('n', base),
 				BTreeMap::new(),
 				Some((ex_new, digest_c.as_str())),
-				false,
 				base,
 			)
 			.await
@@ -4803,6 +4805,7 @@ mod tests {
 		.await
 		.unwrap();
 
+		let repeated_manifest = manifest_ref.clone();
 		let missing_digest = "f".repeat(64);
 		let err = crate::database::test_root(async |outside| {
 			register_direct_control_job(
@@ -4813,7 +4816,6 @@ mod tests {
 				manifest_ref,
 				BTreeMap::from([(file_id, input_entry)]),
 				Some((missing_exchange, missing_digest.as_str())),
-				true,
 				now,
 			)
 			.await
@@ -4848,31 +4850,88 @@ mod tests {
 		assert!(!lease_present);
 
 		// Uploaded manifest and input blob references are cleaned up.
-		let remaining_refs: i64 = crate::database::test_root(async |outside| {
+		let count_refs = || async {
 			use reinhardt::query::{
-				Alias, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
+			crate::database::test_root(async |outside| {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// orm-query-exception: aggregate count of remaining ACP manifest/input blob references in test.
+						let sql = Query::select()
+							.expr(Expr::col(Alias::new("id")).count())
+							.from(Alias::new("core_blob_references"))
+							.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+							.and_where(
+								Expr::col(Alias::new("holder_kind"))
+									.is_in(["acp_manifest", "acp_input"]),
+							)
+							.to_string(PostgresQueryBuilder);
+						let count: i64 = crate::database::native::query_scalar(&sql)
+							.scalar_one(&mut **tx)
+							.await?;
+						Ok(count)
+					})
+					.await
+			})
+			.await
+			.unwrap()
+		};
+		assert_eq!(count_refs().await, 0);
+
+		// A failed repeat of an already registered job leaves the job intact.
+		let running = Uuid::new_v4();
+		let running_input = crate::database::test_root(async |outside| {
+			put_raw_blob(
+				outside,
+				&store,
+				tenant,
+				"acp_input",
+				&format!("{running}/{file_id}"),
+				b"running".to_vec(),
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		for (prior, succeeds) in [
+			(None, true),
+			(Some((missing_exchange, missing_digest.as_str())), false),
+		] {
+			let outcome = crate::database::test_root(async |outside| {
+				register_direct_control_job(
+					outside,
+					&store,
+					&profile,
+					running,
+					repeated_manifest.clone(),
+					BTreeMap::from([(file_id, running_input.clone())]),
+					prior,
+					now,
+				)
+				.await
+			})
+			.await;
+			assert_eq!(outcome.is_ok(), succeeds);
+		}
+		let still_registered = crate::database::test_root(async |outside| {
 			store
-				.pool
+				.control_pool
 				.scoped_with(outside, &scope, async |tx| {
-					// orm-query-exception: aggregate count of remaining ACP manifest/input blob references in test.
-					let sql = Query::select()
-						.expr(Func::count(Expr::col(Alias::new("id"))))
-						.from(Alias::new("core_blob_references"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-						.and_where(
-							Expr::col(Alias::new("holder_kind"))
-								.is_in(["acp_manifest", "acp_input"]),
-						)
-						.to_string(PostgresQueryBuilder);
-					Ok(crate::database::native::query_scalar(&sql)
-						.fetch_one(&mut **tx)
-						.await?)
+					external_agent_profiles::read_profile_state(
+						tx.as_mut(),
+						&profile,
+						|state, _| Ok(state.direct_control_jobs.contains_key(&running)),
+					)
+					.await
 				})
 				.await
 		})
 		.await
+		.unwrap()
 		.unwrap();
-		assert_eq!(remaining_refs, 0);
+		assert!(still_registered);
+		assert_eq!(count_refs().await, 1);
 	}
 }
