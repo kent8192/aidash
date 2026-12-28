@@ -180,7 +180,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $dir
           Add-Content -Path $env:GITHUB_ENV -Value "AIDASH_E2E_NATIVE_DRIVER=$driver"
       - name: Check normal build and native unit tests
-        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --no-fail-fast --manifest-path desktop/src-tauri/Cargo.toml
       - name: Build instrumented debug app with shared production assets
         run: npm run build:e2e --prefix desktop
       - name: Native WebdriverIO acceptance (Linux)
