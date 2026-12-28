@@ -548,7 +548,7 @@ jobs:
           import runpy
           contract = runpy.run_path("scripts/rust-test-partitions.py")
           directory = Path("coverage/parts")
-          expected = {f"rust-{partition}-{shard}.lcov" for partition in contract["PARTITIONS"] for shard in contract["SHARDS"]}
+          expected = {f"rust-{partition}-{shard}.lcov" for partition in contract["PARTITIONS"] for shard in contract["shards"](partition)}
           actual = {path.name for path in directory.glob("*.lcov") if path.stat().st_size}
           assert actual == expected, (expected - actual, actual - expected)
           with open("coverage/files.txt", "w") as output:

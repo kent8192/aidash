@@ -17,7 +17,10 @@ PARTITIONS = (
     "collaboration", "federation", "knowledge-marketplace",
 )
 SERVER_PARTITIONS = tuple(p for p in PARTITIONS if p != "foundation")
-SHARDS = (1, 2)
+# Shards per partition, two unless listed here. The `collaboration` scenarios mostly wait for
+# workers: two shards took over 97 minutes each, while no other shard took more than 33 (ADR 0280).
+# `.github/workflows/rust-partition.yml` lists the same numbers, and its unit test compares them.
+SHARD_COUNTS = {"collaboration": 6}
 PERSISTENCE = {
     "migrations", "postgres", "reinhardt_persistence", "record_constraints",
     "composite_keys", "startup", "providers", "provider_timeout_persistence",
@@ -69,6 +72,11 @@ _DIRECT_PATH_RE = re.compile(
 _MANIFEST_CONCAT_RE = re.compile(
     r'\binclude(?:_str|_bytes)?!\s*\(\s*concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"]+)"\s*\)\s*\)'
 )
+
+
+def shards(partition):
+    """The shard numbers of a partition, starting at 1."""
+    return range(1, SHARD_COUNTS.get(partition, 2) + 1)
 
 
 def server_test_partition(source, target):
@@ -275,9 +283,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--partition", choices=PARTITIONS)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--shard-count", action="store_true", help="print how many shards --partition has")
     parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--server-all", action="store_true")
     args = parser.parse_args()
+    if args.shard_count:
+        if args.partition is None:
+            parser.error("--shard-count needs --partition")
+        print(len(shards(args.partition)))
+        return
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
     ))

@@ -59,8 +59,9 @@ Integration tests are consolidated into six partition binaries under
 process-global state. `scripts/rust-test-partitions.py` inventories the actual
 Cargo targets; unmapped targets fail the inventory instead of silently losing
 coverage.
-Each partition has two shards. Cargo's target runner lists each test binary,
-sorts its exact test names and selects alternating names for shards 1 and 2.
+Each partition has two shards, except `collaboration`, which has six
+(`SHARD_COUNTS` in `scripts/rust-test-partitions.py`). Cargo's target runner lists
+each test binary, sorts its exact test names and deals them out to the shards in turn.
 This splits large unit-test and consolidated integration binaries without
 running each test in a separate process. Parameterized cases retain their full
 identities, and default concurrency is `RUST_TEST_THREADS=4`.
@@ -69,7 +70,7 @@ extension-enabled PostgreSQL image, starts one shared PostgreSQL and NATS
 container pair via `aidash-test-env` for non-`foundation` partitions, injects
 their URLs so every test binary clones an on-demand migrated template database
 (`STRATEGY FILE_COPY`), and writes `coverage/rust-NAME-1.lcov`; shard 2 writes
-`-2.lcov`. Omitting `--shard` runs the complete partition.
+`-2.lcov`, and so on. Omitting `--shard` runs the complete partition.
 In CI, `build-test-postgres` builds the disposable image once alongside the
 Rust archive producer (using GHA layer caching via `docker/build-push-action`)
 whenever any partition other than foundation is selected. The database shards
@@ -82,7 +83,7 @@ removes preinstalled toolchains no Rust test uses, and activates runner swap
 with `scripts/setup-ci-swap.sh` (re-verifying active swap and the root disk
 reserve after cache restore and archive downloads).
 
-The uploader waits for all sixteen jobs and checks the exact set of nonempty LCOV
+The uploader waits for all shards and checks the exact set of nonempty LCOV
 artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
@@ -91,8 +92,8 @@ In CI, `rust-tests` runs up to three groups in parallel: `foundation`,
 `server-unit`, and `integration` for the other six partitions (see
 [ADR 0280](../adr/0280-rust-test-archives-build-in-independent-groups.md)). Each
 group has its own build job, and its test shards start as soon as that job ends.
-The two groups that compile `aidash_server` use `CARGO_BUILD_JOBS=1`, `mold`
-linking, and runner swap (ADR 0269 and ADR 0264). A build job streams each
+The two groups that compile `aidash_server` use `mold` linking and runner swap, and
+one Cargo job wherever two server compilers could overlap (ADR 0280, ADR 0264). A build job streams each
 selected partition with `--build-archive --clean-test-binaries`,
 bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
 alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs
@@ -100,7 +101,7 @@ alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs
 bundle `cargo-llvm-cov`, and enforce the E2E-only coverage floor plus Codecov
 upload. App-local PRs running a subset of partitions build plain uninstrumented
 test archives and skip the coverage upload because the E2E floor requires all
-six E2E partitions together. Both shards download that partition's archive from
+six E2E partitions together. All shards download that partition's archive from
 the same run; `scripts/restore-rust-partition.sh` verifies `BUILD_SHA` and
 streams exact SHA-256 checks (`hashlib.file_digest`) before restoring the
 archive and optional `cargo-llvm-cov` binary. Each shard runs
@@ -138,7 +139,7 @@ available, but they are not prerequisites of `CI Success`.
 
 The isolated capability gate prepares the same extension-enabled PostgreSQL
 fixture before running its library and integration targets. Its Cargo cache is
-outside the sixteen instrumented coverage shards.
+outside the instrumented coverage shards.
 
 Before creating the isolated cluster, the gate compiles these exact Cargo targets
 and lists their tests. Every acceptance identifier must resolve to a listed test

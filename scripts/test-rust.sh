@@ -51,7 +51,7 @@ while (($#)); do
       test_filter=$2
       shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-library|--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2] [--filter NAME]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-library|--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard NUMBER] [--filter NAME]' >&2; exit 2 ;;
   esac
 done
 # Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0269).
@@ -105,8 +105,13 @@ if [[ "$partition" != foundation ]]; then
   printf 'Server partition (%s) compiler jobs: %s\n' "$partition" "$CARGO_BUILD_JOBS"
 fi
 if [[ -n "$shard" ]]; then
-  [[ "$shard" == 1 || "$shard" == 2 ]] || { echo 'Rust test shard must be 1 or 2' >&2; exit 2; }
-  export AIDASH_RUST_TEST_SHARD="$shard"
+  [[ "$partition" != all ]] || { echo 'A shard needs a named partition' >&2; exit 2; }
+  shard_count=$(python3 scripts/rust-test-partitions.py --partition "$partition" --shard-count)
+  [[ "$shard" =~ ^[1-9][0-9]*$ && "$shard" -le "$shard_count" ]] || {
+    echo "Rust test shard of $partition must be between 1 and $shard_count" >&2
+    exit 2
+  }
+  export AIDASH_RUST_TEST_SHARD="$shard" AIDASH_RUST_TEST_SHARD_COUNT="$shard_count"
 fi
 if [[ -n "$shard" && -z "$archive_mode" ]]; then
   export AIDASH_RUST_TEST_SHARD_RUNNER="$PWD/scripts/rust-test-shard.py"
