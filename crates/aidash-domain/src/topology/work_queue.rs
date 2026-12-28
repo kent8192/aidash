@@ -4,9 +4,11 @@
 pub mod delivery;
 pub mod execution;
 pub mod follow_up;
+mod outlook;
 mod pilot;
 pub mod resolver;
 
+pub use outlook::QueueOutlook;
 pub use pilot::PilotOccasion;
 pub use resolver::{
 	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
@@ -2480,6 +2482,7 @@ mod tests {
 		PilotGateStatus, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
 		UnverifiableReason, VerificationAuthority,
 	};
+	use crate::topology::team::deadlock::WaitNode;
 
 	fn spec(id: &str) -> QueueItemSpec {
 		QueueItemSpec {
@@ -4432,6 +4435,60 @@ mod tests {
 		assert!(q.is_pilot_item("w3-3"), "a new configuration samples again");
 		assert_eq!(q.pilot_admission("w3-4", late), WAITS_FOR_PILOT);
 		assert_eq!(q.next_dispatch_batch(admit(late)), vec!["w3-3"]);
+	}
+
+	#[test]
+	fn a_wave_behind_its_pilot_goes_on_until_somebody_has_to_decide() {
+		let mut q = WorkQueueState::new("wave", Some(4));
+		activate(
+			&mut q,
+			PilotGateConfig {
+				bulk_threshold: 1,
+				max_repair_attempts: 2,
+				unverifiable_deadline_secs: 60,
+			},
+		);
+		accept_wave(&mut q, &["a", "b", "c"].map(String::from), t(0));
+		let doc = serde_json::from_value(serde_json::json!({
+			"participants": [], "threads": [], "entry_points": [], "exit_points": [],
+			"why_entry_exit": "Nobody takes the results"
+		}))
+		.unwrap();
+		let outlook =
+			|q: &WorkQueueState, now| QueueOutlook::new(None, &doc, q, &BTreeMap::new(), now);
+		let starts = QueueOutlook {
+			starts: true,
+			..Default::default()
+		};
+		assert_eq!(outlook(&q, t(0)), starts);
+		// While the sample runs, the rest of the wave waits for it alone.
+		let attempt_id = start_attempt(&mut q, "a", t(0));
+		q.items.get_mut("a").unwrap().status = QueueItemStatus::Running;
+		assert_eq!(
+			outlook(&q, t(0)),
+			QueueOutlook {
+				under_way: vec![WaitNode::queue_item("wave", "a")],
+				..Default::default()
+			}
+		);
+		// The host checks a settled sample, and again while nobody can read it.
+		end_attempt(&mut q, "a", attempt_id, AttemptEnd::Succeeded, t(0));
+		assert_eq!(outlook(&q, t(0)), starts);
+		conclude(
+			&mut q,
+			CheckFinding::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+			},
+			t(0),
+		);
+		assert_eq!(outlook(&q, t(59)), starts);
+		assert_eq!(
+			outlook(&q, t(60)),
+			QueueOutlook {
+				held: vec![WaitNode::queue_item("wave", "b")],
+				..Default::default()
+			}
+		);
 	}
 
 	#[test]

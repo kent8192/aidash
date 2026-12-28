@@ -8135,6 +8135,8 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		],
 	)
 	.await;
+	// The Card Writer judges the plan wait below, which rests on the items alone.
+	scenario.runtime.store.set_conductor_requests(true);
 	let root = scenario.until(RunPhase::Waiting).await;
 	let authority =
 		test_root(async |outside| StepAuthority::begin(outside, &scenario.runtime, &root).await)
