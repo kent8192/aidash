@@ -17,6 +17,7 @@ One job built all eight partition archives in sequence, and no test shard could 
 - Partitions in `integration` still share one build. Splitting them would compile the server library up to six times.
 - `CARGO_BUILD_JOBS` is 4 in every step that compiles at most one server crate at a time, and 1 in the others. One server compiler peaks at about 15 GiB on a 16 GiB runner, so two must not overlap. One job also hands rustc one job token, which limits it to one code generation thread. `scripts/test-rust.sh --build-library` compiles the server library alone, so that step and the `server-unit` harness after it can both use four jobs.
 - The shared release binaries of a pull request follow the same rule, without LTO and with `aidash-server` itself at `opt-level = 1`. In run 52254134951 the previous settings reached the job's 180-minute limit, with the server crate alone compiling for more than 130 minutes.
+- `scripts/measure-server-rustc.py`, which runs every server build in CI, limits that build to the runner's memory minus 1.5 GiB. The server compiler peaks at about 14.5 GiB and had left as little as 0.25 GiB for everything else. On 2026-12-27 and 2026-12-28, 10 of 88 finished server build jobs ended because the runner lost contact with GitHub. That the missing memory caused this is likely but not proven. Above the limit the kernel swaps out the build itself, so the runner agent keeps its memory.
 
 ## Consequences
 
