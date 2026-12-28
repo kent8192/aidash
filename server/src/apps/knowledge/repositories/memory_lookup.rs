@@ -201,13 +201,13 @@ pub(crate) async fn candidates(
 				let mut matches = Condition::any();
 				if patterns.is_empty() {
 					matches = matches.add(Expr::cust_with_values(
-						r"body ILIKE ? ESCAPE '\'",
+						r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
 						[Expr::value(escape_ilike_contains(&p.query))],
 					));
 				} else {
 					for pattern in patterns {
 						matches = matches.add(Expr::cust_with_values(
-							r"body ILIKE ? ESCAPE '\'",
+							r"normalize(body, NFKC) ILIKE ? ESCAPE '\'",
 							[Expr::value(escape_ilike_contains(pattern))],
 						));
 					}

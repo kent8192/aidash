@@ -56,7 +56,8 @@ const TOKEN_HKDF_SALT: &[u8] = b"aidash-acp-control-token/v1";
 const BUNDLE_HKDF_SALT: &[u8] = b"aidash-acp-external-bundle/v1";
 const MAX_PROFILE_BYTES: usize = 64 << 20;
 const MAX_SESSION_BYTES: usize = 64 << 20;
-const MAX_OUTPUT_BYTES: usize = 64 << 20;
+const MAX_OUTPUT_BYTES: u64 = 1 << 30;
+const MAX_OUTPUT_CHUNK_BYTES: usize = 16 << 20;
 const MAX_SESSION_ARCHIVES_PER_PROFILE: usize = 64;
 const PERMISSION_POLL_SLICE: Duration = Duration::from_secs(15);
 const CALLBACK_POLL_SLICE: Duration = Duration::from_secs(10);
@@ -292,6 +293,7 @@ async fn put_encrypted_blob(
 		bytes: entry.size,
 		nonce_b64,
 		generation,
+		storage_generation: entry.storage_generation,
 		updated_at: now,
 	})
 }
@@ -308,6 +310,7 @@ async fn get_encrypted_blob(
 	let entry = StoredBlobEntry {
 		digest: reference.digest.clone(),
 		size: reference.bytes,
+		storage_generation: reference.storage_generation,
 	};
 	let Some(ciphertext) = read_blob_optional(outside, store, tenant, &entry).await? else {
 		return Ok(None);
@@ -358,27 +361,18 @@ pub(crate) async fn put_raw_blob_from_reader(
 	size: u64,
 	reader: aidash_application::ports::blob_store::BlobReader,
 ) -> Result<StoredBlobEntry> {
-	let blobs = store.capabilities.blob_store().await?;
-	blobs
-		.put_generation(
-			outside,
-			tenant,
-			digest,
-			size,
-			StorageGeneration::UNFENCED,
-			reader,
-		)
-		.await?;
 	// Register both the object and its live `core_blob_references` row in the
 	// same transaction so `reclamation::unreferenced_blobs_query` and
 	// `blob_fencing::deletion::mark_unreferenced` retain active ACP manifests,
 	// inputs, outputs, credentials, and session archives (ADR 0269).
+	// Reuse the existing catalogued storage generation when this digest is
+	// already present so no duplicate `UNFENCED` object is orphaned.
 	let digest_str = digest.to_string();
 	let size_i64 = i64::try_from(size)
 		.map_err(|_| Error::Invalid("ACP blob exceeds maximum supported size".into()))?;
 	let ref_id = Uuid::new_v4();
 	let scope = TenancyScope::tenant(tenant)?;
-	store
+	let existing = store
 		.pool
 		.atomic_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
@@ -390,10 +384,71 @@ pub(crate) async fn put_raw_blob_from_reader(
 			match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
 				.await?
 			{
-				Some((stored_size, _)) if stored_size == size_i64 => {}
-				Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
-				None => {
-					super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+				Some((stored_size, generation)) if stored_size == size_i64 => {
+					// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
+					let ref_sql = Query::insert()
+						.into_table(Alias::new("core_blob_references"))
+						.columns(
+							["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
+						)
+						.values_expr(vec![
+							Expr::value(ref_id).into(),
+							Expr::value(tenant).into(),
+							Expr::value(digest_str.as_str()).into(),
+							Expr::value(holder_kind).into(),
+							Expr::value(holder_id).into(),
+						])
+						.map_err(Error::Invalid)?
+						.on_conflict(
+							OnConflict::columns(
+								["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
+							)
+							.do_nothing()
+							.to_owned(),
+						)
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&ref_sql)
+						.execute(&mut **tx)
+						.await?;
+					Ok(Some(generation))
+				}
+				Some(_) => Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+				None => Ok(None),
+			}
+		})
+		.await?;
+	if let Some(generation) = existing {
+		return Ok(StoredBlobEntry {
+			digest: digest_str,
+			size,
+			storage_generation: Some(generation.get()),
+		});
+	}
+
+	let blobs = store.capabilities.blob_store().await?;
+	let target_generation = super::super::repositories::blob_fencing::fresh_generation();
+	blobs
+		.put_generation(outside, tenant, digest, size, target_generation, reader)
+		.await?;
+	let (chosen_generation, redundant) = store
+		.pool
+		.atomic_with(outside, &scope, async |tx| {
+			use reinhardt::query::{
+				Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			super::super::repositories::blob_fencing::lock_digest(tx, tenant, &digest_str).await?;
+			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, &digest_str)
+				.await?;
+			let (chosen_generation, redundant) =
+				match super::super::repositories::blob_fencing::catalogued(tx, tenant, &digest_str)
+					.await?
+				{
+					Some((stored_size, generation)) if stored_size == size_i64 => {
+						(generation, true)
+					}
+					Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+					None => {
+						super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
 						tx,
 						tenant,
 						size_i64,
@@ -402,23 +457,26 @@ pub(crate) async fn put_raw_blob_from_reader(
 						0,
 					)
 					.await?;
-					// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
-					let blob_sql = Query::insert()
-						.into_table(Alias::new("core_blobs"))
-						.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
-						.values_expr(vec![
-							Expr::value(tenant).into(),
-							Expr::value(digest_str.as_str()).into(),
-							Expr::value(size_i64).into(),
-							Expr::value(StorageGeneration::UNFENCED.get()).into(),
-						])
-						.map_err(Error::Invalid)?
-						.to_string(PostgresQueryBuilder);
-					crate::database::native::query(&blob_sql)
-						.execute(&mut **tx)
-						.await?;
-				}
-			}
+						// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
+						let blob_sql = Query::insert()
+							.into_table(Alias::new("core_blobs"))
+							.columns(
+								["tenant", "digest", "size", "storage_generation"].map(Alias::new),
+							)
+							.values_expr(vec![
+								Expr::value(tenant).into(),
+								Expr::value(digest_str.as_str()).into(),
+								Expr::value(size_i64).into(),
+								Expr::value(target_generation.get()).into(),
+							])
+							.map_err(Error::Invalid)?
+							.to_string(PostgresQueryBuilder);
+						crate::database::native::query(&blob_sql)
+							.execute(&mut **tx)
+							.await?;
+						(target_generation, false)
+					}
+				};
 			// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
 			let ref_sql = Query::insert()
 				.into_table(Alias::new("core_blob_references"))
@@ -442,12 +500,18 @@ pub(crate) async fn put_raw_blob_from_reader(
 			crate::database::native::query(&ref_sql)
 				.execute(&mut **tx)
 				.await?;
-			Ok(())
+			Ok((chosen_generation, redundant))
 		})
 		.await?;
+	if redundant {
+		let _ = blobs
+			.delete_generation(outside, tenant, digest, target_generation)
+			.await;
+	}
 	Ok(StoredBlobEntry {
 		digest: digest_str,
 		size,
+		storage_generation: Some(chosen_generation.get()),
 	})
 }
 
@@ -513,7 +577,11 @@ async fn release_acp_job_refs(
 			let sql = Query::delete()
 				.from_table(Alias::new("core_blob_references"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
-				.and_where(Expr::col(Alias::new("holder_kind")).is_in(["acp_input", "acp_output"]))
+				.and_where(Expr::col(Alias::new("holder_kind")).is_in([
+					"acp_input",
+					"acp_output",
+					"acp_output_chunk",
+				]))
 				.and_where(Expr::col(Alias::new("holder_id")).like(job_prefix.as_str()))
 				.to_string(PostgresQueryBuilder);
 			crate::database::native::query(&sql)
@@ -534,17 +602,15 @@ async fn read_blob_optional(
 		.digest
 		.parse()
 		.map_err(|_| Error::Invalid("invalid blob digest".into()))?;
+	let generation = entry
+		.storage_generation
+		.map(StorageGeneration::from_column)
+		.transpose()?
+		.unwrap_or(StorageGeneration::UNFENCED);
 	let blobs = store.capabilities.blob_store().await?;
 	let mut bytes = Vec::with_capacity(entry.size as usize);
 	let Some(_) = blobs
-		.read_generation(
-			outside,
-			tenant,
-			digest,
-			StorageGeneration::UNFENCED,
-			None,
-			&mut bytes,
-		)
+		.read_generation(outside, tenant, digest, generation, None, &mut bytes)
 		.await?
 	else {
 		return Ok(None);
@@ -676,6 +742,7 @@ pub(crate) async fn prepare_job(
 						manifest: manifest_ref,
 						input_blobs,
 						staged_outputs: BTreeMap::new(),
+						staged_output_chunks: BTreeMap::new(),
 						permissions: BTreeMap::new(),
 						sign_in_challenge: None,
 						sign_in_callback: None,
@@ -1054,7 +1121,7 @@ pub(crate) async fn put_output(
 	file_id: Uuid,
 	bytes: Vec<u8>,
 ) -> Result<Value> {
-	if bytes.len() > MAX_OUTPUT_BYTES {
+	if bytes.len() as u64 > MAX_OUTPUT_BYTES {
 		return Err(Error::Invalid("ACP output file exceeds limit".into()));
 	}
 	let profile = claims.profile_key()?;
@@ -1082,10 +1149,189 @@ pub(crate) async fn put_output(
 					.get_mut(&claims.operation_id)
 					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
 				job.staged_outputs.insert(file_id, entry);
+				job.staged_output_chunks.remove(&file_id);
 				job.updated_at = now;
 				Ok(())
 			})
 			.await
+		})
+		.await?;
+	Ok(json!({ "stored": true, "digest": digest, "size": size }))
+}
+
+/// Stage one bounded chunk of a large ACP output file in `BlobStore` and
+/// record its metadata in PostgreSQL so chunked uploads remain stateless across
+/// server replicas and support the full 1 GiB workspace budget (ADR 0269).
+pub(crate) async fn put_output_chunk(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	file_id: Uuid,
+	offset: u64,
+	bytes: Vec<u8>,
+) -> Result<Value> {
+	if bytes.is_empty() || bytes.len() > MAX_OUTPUT_CHUNK_BYTES {
+		return Err(Error::Invalid("ACP output chunk size out of bounds".into()));
+	}
+	let end = offset
+		.checked_add(bytes.len() as u64)
+		.ok_or_else(|| Error::Invalid("ACP output chunk offset overflow".into()))?;
+	if end > MAX_OUTPUT_BYTES {
+		return Err(Error::Invalid("ACP output file exceeds limit".into()));
+	}
+	let profile = claims.profile_key()?;
+	let holder_id = format!("{}/{file_id}/{offset}", claims.operation_id);
+	let entry = put_raw_blob(
+		outside,
+		&runtime.store,
+		&claims.tenant,
+		"acp_output_chunk",
+		&holder_id,
+		bytes,
+	)
+	.await?;
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let chunk_size = entry.size;
+	runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.staged_output_chunks
+					.entry(file_id)
+					.or_default()
+					.insert(offset, entry);
+				job.updated_at = now;
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	Ok(json!({ "stored": true, "offset": offset, "size": chunk_size }))
+}
+
+/// Assemble staged ACP output chunks into one verified `BlobStore` object via
+/// the worker spool (keeping server RAM bounded to one chunk), then release the
+/// temporary chunk references.
+pub(crate) async fn commit_output(
+	outside: &mut OutsideTx,
+	runtime: &Federation,
+	claims: &AcpOperationClaims,
+	file_id: Uuid,
+	expected_size: u64,
+	expected_digest: &str,
+) -> Result<Value> {
+	if expected_size > MAX_OUTPUT_BYTES {
+		return Err(Error::Invalid("ACP output file exceeds limit".into()));
+	}
+	let parsed_digest: Digest = expected_digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid ACP output digest".into()))?;
+	let profile = claims.profile_key()?;
+	let scope = TenancyScope::tenant(&claims.tenant)?;
+	let chunks = runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), &profile, |state, _| {
+				Ok(state
+					.direct_control_jobs
+					.get(&claims.operation_id)
+					.and_then(|job| job.staged_output_chunks.get(&file_id).cloned()))
+			})
+			.await
+		})
+		.await?
+		.flatten()
+		.ok_or_else(|| Error::NotFound("no staged chunks for ACP output".into()))?;
+
+	let spool_dir = std::env::var_os("AIDASH_WORKER_SPOOL_DIR").map(std::path::PathBuf::from);
+	let temp = match &spool_dir {
+		Some(dir) => tempfile::tempfile_in(dir)?,
+		None => tempfile::tempfile()?,
+	};
+	let mut temp_file = tokio::fs::File::from_std(temp);
+	let mut hasher = Sha256::new();
+	let mut cursor = 0u64;
+	use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+	for (offset, chunk_entry) in &chunks {
+		if *offset != cursor {
+			return Err(Error::Conflict("ACP_OUTPUT_CHUNK_GAP".into()));
+		}
+		let chunk_bytes = read_blob(outside, &runtime.store, &claims.tenant, chunk_entry).await?;
+		if chunk_bytes.len() as u64 != chunk_entry.size {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		hasher.update(&chunk_bytes);
+		temp_file.write_all(&chunk_bytes).await?;
+		cursor = cursor
+			.checked_add(chunk_entry.size)
+			.ok_or_else(|| Error::Invalid("ACP output size overflow".into()))?;
+	}
+	if cursor != expected_size {
+		return Err(Error::Conflict("ACP_OUTPUT_SIZE_MISMATCH".into()));
+	}
+	let actual_digest = Digest::from_bytes(hasher.finalize().into());
+	if actual_digest != parsed_digest {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	temp_file.seek(std::io::SeekFrom::Start(0)).await?;
+	let holder_id = format!("{}/{file_id}", claims.operation_id);
+	let entry = put_raw_blob_from_reader(
+		outside,
+		&runtime.store,
+		&claims.tenant,
+		"acp_output",
+		&holder_id,
+		actual_digest,
+		expected_size,
+		Box::pin(temp_file),
+	)
+	.await?;
+	let now = Utc::now();
+	let digest = entry.digest.clone();
+	let size = entry.size;
+	runtime
+		.store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::mutate_profile_state(tx.as_mut(), &profile, now, |state, _| {
+				let job = state
+					.direct_control_jobs
+					.get_mut(&claims.operation_id)
+					.ok_or_else(|| Error::NotFound("ACP control job not registered".into()))?;
+				job.staged_outputs.insert(file_id, entry);
+				job.staged_output_chunks.remove(&file_id);
+				job.updated_at = now;
+				Ok(())
+			})
+			.await
+		})
+		.await?;
+	let chunk_prefix = format!("{}/{file_id}/%", claims.operation_id);
+	runtime
+		.store
+		.pool
+		.atomic_with(outside, &scope, async |tx| {
+			use reinhardt::query::{
+				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			// orm-query-exception: Deletes committed ACP output chunk blob references under explicit tenant scope.
+			let sql = Query::delete()
+				.from_table(Alias::new("core_blob_references"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(claims.tenant.as_str()))
+				.and_where(Expr::col(Alias::new("holder_kind")).eq("acp_output_chunk"))
+				.and_where(Expr::col(Alias::new("holder_id")).like(chunk_prefix.as_str()))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **tx)
+				.await?;
+			Ok(())
 		})
 		.await?;
 	Ok(json!({ "stored": true, "digest": digest, "size": size }))
@@ -1702,6 +1948,7 @@ mod tests {
 				bytes: 256,
 				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
 				generation: 1,
+				storage_generation: None,
 				updated_at: now,
 			},
 			input_blobs: BTreeMap::from([(
@@ -1709,6 +1956,7 @@ mod tests {
 				StoredBlobEntry {
 					digest: "c".repeat(64),
 					size: 12,
+					storage_generation: None,
 				},
 			)]),
 			staged_outputs: BTreeMap::from([(
@@ -1716,8 +1964,10 @@ mod tests {
 				StoredBlobEntry {
 					digest: "d".repeat(64),
 					size: 34,
+					storage_generation: None,
 				},
 			)]),
+			staged_output_chunks: BTreeMap::new(),
 			permissions: BTreeMap::from([(
 				"p1".into(),
 				StoredControlPermission {

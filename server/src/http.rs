@@ -324,6 +324,14 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 					.is_some_and(|file_id| uuid::Uuid::parse_str(file_id).is_ok()))
 		{
 			64 * 1024 * 1024
+		} else if method == http::Method::PUT
+			&& suffix.strip_prefix("outputs/").is_some_and(|rest| {
+				rest.split_once("/chunks/")
+					.is_some_and(|(file_id, offset)| {
+						uuid::Uuid::parse_str(file_id).is_ok() && offset.parse::<u64>().is_ok()
+					})
+			}) {
+			16 * 1024 * 1024
 		} else if method == http::Method::POST && matches!(suffix, "history" | "complete") {
 			crate::apps::execution::serializers::external_agent_history::MAX_REPORT_BYTES
 		} else {

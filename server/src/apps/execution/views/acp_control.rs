@@ -181,6 +181,51 @@ pub async fn output_put(
 	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
 }
 
+#[derive(serde::Deserialize)]
+pub struct OutputCommitBody {
+	size: u64,
+	digest: String,
+}
+
+#[put(
+	"/internal/acp/v1/jobs/{id}/outputs/{file_id}/chunks/{offset}",
+	name = "acp-control-output-chunk-put",
+	auth = "protected"
+)]
+pub async fn output_chunk_put(
+	#[inject] runtime: Federation,
+	Path((id, file_id, offset)): Path<(Uuid, Uuid, u64)>,
+	request: Request,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		let bytes = request.body().to_vec();
+		acp_control::put_output_chunk(outside, &runtime, &claims, file_id, offset, bytes).await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
+#[post(
+	"/internal/acp/v1/jobs/{id}/outputs/{file_id}/commit",
+	name = "acp-control-output-commit",
+	auth = "protected"
+)]
+pub async fn output_commit_post(
+	#[inject] runtime: Federation,
+	Path((id, file_id)): Path<(Uuid, Uuid)>,
+	request: Request,
+	Json(body): Json<OutputCommitBody>,
+) -> ViewResult<Response> {
+	let result = run_outside(async |outside| {
+		let claims = claims_of(&request, id)?;
+		acp_control::commit_output(outside, &runtime, &claims, file_id, body.size, &body.digest)
+			.await
+	})
+	.await;
+	crate::http::json(result).map(|r| r.with_header("Cache-Control", "no-store"))
+}
+
 #[post(
 	"/internal/acp/v1/jobs/{id}/history",
 	name = "acp-control-history",

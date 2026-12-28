@@ -694,20 +694,87 @@ async fn upload_changed_outputs(
 		return (Vec::new(), "not_collected");
 	}
 	let mut uploaded = Vec::with_capacity(changed.len());
+	const SINGLE_OUTPUT_UPLOAD_MAX_BYTES: u64 = 64 << 20;
+	const OUTPUT_CHUNK_BYTES: usize = 16 << 20;
 	for entry in changed {
-		let Ok(bytes) = files::read_verified(work, &entry.path, entry.size, &entry.digest) else {
-			return (Vec::new(), "not_collected");
-		};
-		if control
-			.upload_bytes(
-				&format!("/outputs/{}", entry.id),
-				bytes,
-				"application/octet-stream",
-			)
-			.await
-			.is_err()
-		{
-			return (Vec::new(), "not_collected");
+		if entry.size <= SINGLE_OUTPUT_UPLOAD_MAX_BYTES {
+			let Ok(bytes) = files::read_verified(work, &entry.path, entry.size, &entry.digest)
+			else {
+				return (Vec::new(), "not_collected");
+			};
+			if control
+				.upload_bytes(
+					&format!("/outputs/{}", entry.id),
+					bytes,
+					"application/octet-stream",
+				)
+				.await
+				.is_err()
+			{
+				return (Vec::new(), "not_collected");
+			}
+		} else {
+			use sha2::{Digest as _, Sha256};
+			use std::io::Read as _;
+			let full_path = work.join(&entry.path);
+			let Ok(link_meta) = fs::symlink_metadata(&full_path) else {
+				return (Vec::new(), "not_collected");
+			};
+			if !aidash_runner_protocol::job::valid_path(&entry.path)
+				|| !link_meta.file_type().is_file()
+				|| link_meta.len() != entry.size
+			{
+				return (Vec::new(), "not_collected");
+			}
+			let Ok(mut file) = fs::File::open(&full_path) else {
+				return (Vec::new(), "not_collected");
+			};
+			let Ok(meta) = file.metadata() else {
+				return (Vec::new(), "not_collected");
+			};
+			if !meta.is_file() || meta.len() != entry.size {
+				return (Vec::new(), "not_collected");
+			}
+			let mut buf = vec![0u8; OUTPUT_CHUNK_BYTES];
+			let mut hasher = Sha256::new();
+			let mut offset = 0u64;
+			loop {
+				let Ok(n) = file.read(&mut buf) else {
+					return (Vec::new(), "not_collected");
+				};
+				if n == 0 {
+					break;
+				}
+				hasher.update(&buf[..n]);
+				if control
+					.upload_bytes(
+						&format!("/outputs/{}/chunks/{offset}", entry.id),
+						buf[..n].to_vec(),
+						"application/octet-stream",
+					)
+					.await
+					.is_err()
+				{
+					return (Vec::new(), "not_collected");
+				}
+				offset += n as u64;
+			}
+			let actual_digest: String = hasher
+				.finalize()
+				.iter()
+				.map(|byte| format!("{byte:02x}"))
+				.collect();
+			if offset != entry.size || actual_digest != entry.digest {
+				return (Vec::new(), "not_collected");
+			}
+			let commit = json!({ "size": entry.size, "digest": entry.digest });
+			if !control
+				.post_json(&format!("/outputs/{}/commit", entry.id), &commit)
+				.await
+				.is_ok_and(|s| s.is_success())
+			{
+				return (Vec::new(), "not_collected");
+			}
 		}
 		uploaded.push(entry);
 	}

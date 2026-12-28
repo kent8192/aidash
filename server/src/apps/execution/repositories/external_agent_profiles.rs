@@ -294,6 +294,8 @@ pub(crate) struct EncryptedBundleRef {
 	pub bytes: u64,
 	pub nonce_b64: String,
 	pub generation: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub storage_generation: Option<i64>,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -320,6 +322,8 @@ pub(crate) struct StoredSessionArchive {
 pub(crate) struct StoredBlobEntry {
 	pub digest: String,
 	pub size: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub storage_generation: Option<i64>,
 }
 
 /// One bidirectional `session/request_permission` request raised by a live
@@ -349,6 +353,9 @@ pub(crate) struct DirectControlJobState {
 	pub input_blobs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub staged_outputs: std::collections::BTreeMap<Uuid, StoredBlobEntry>,
+	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+	pub staged_output_chunks:
+		std::collections::BTreeMap<Uuid, std::collections::BTreeMap<u64, StoredBlobEntry>>,
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub permissions: std::collections::BTreeMap<String, StoredControlPermission>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2525,6 +2532,7 @@ mod tests {
 				bytes: 128,
 				nonce_b64: "AAAAAAAAAAAAAAAA".into(),
 				generation: 3,
+				storage_generation: None,
 				updated_at: at(10),
 			}),
 			checkout_lease: Some(ProfileCheckoutLease {
