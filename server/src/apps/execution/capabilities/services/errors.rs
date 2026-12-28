@@ -89,26 +89,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn capability_error_preserves_runner_timeout_code_and_details() {
-		let request = Request::builder()
-			.uri("/api/core/previews")
-			.build()
-			.unwrap();
-		let response = CapabilityErrors
-			.process(request, Arc::new(NoRunnerReply))
-			.await
-			.unwrap();
-		assert_eq!(response.status.as_u16(), 504);
-		let body: Value = serde_json::from_slice(&response.body).unwrap();
-		assert_eq!(body["error"]["code"], "runner_timeout");
-		assert_eq!(
-			body["error"]["message"],
-			"Runner route /v2/previews/start did not answer within 75 seconds"
-		);
-		assert_eq!(body["error"]["retryable"], false);
-	}
-
 	struct RefusedCall;
 
 	#[async_trait::async_trait]

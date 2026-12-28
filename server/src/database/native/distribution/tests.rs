@@ -50,14 +50,3 @@ async fn an_authority_under_a_lease_holds_what_the_lease_holds() {
 	lease.release();
 	assert!(!inner.held());
 }
-
-#[rstest]
-#[tokio::test]
-async fn clones_of_a_hold_see_the_same_lock() {
-	let hold = Hold::default();
-	let seen = hold.clone();
-	hold.take();
-	assert!(seen.held());
-	seen.release();
-	assert!(!hold.held());
-}

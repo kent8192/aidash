@@ -99,6 +99,7 @@ impl SettleRequestSlot {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub fn from_persisted(
 		run_id: Uuid,
 		request_id: Uuid,

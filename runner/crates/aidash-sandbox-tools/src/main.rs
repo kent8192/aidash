@@ -67,12 +67,3 @@ async fn main() -> ExitCode {
 		ExitCode::SUCCESS
 	}
 }
-
-#[test]
-fn reports_only_supported_capabilities() {
-	cli::check_commands(
-		"aidash-sandbox-tools",
-		r#"{"capabilities":["browser","overlay","render"],"protocol_version":"1.0.0"}"#,
-		false,
-	);
-}

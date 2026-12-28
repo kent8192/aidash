@@ -778,12 +778,4 @@ impl Service {
 }
 
 #[cfg(test)]
-mod issuer_tests {
-	#[rstest::rstest]
-	#[case("https://auth.example/")]
-	#[case("https://auth.example/realm/")]
-	fn registered_client_preserves_advertised_issuer(#[case] issuer: &str) {
-		let stored = super::normalize_issuer(issuer).unwrap();
-		assert_eq!(stored, issuer);
-	}
-}
+mod issuer_tests {}

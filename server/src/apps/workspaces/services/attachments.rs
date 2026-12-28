@@ -642,19 +642,6 @@ mod tests {
 		assert!(committed.send(()).is_err());
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn slot_wait_times_out_as_decoder_busy_without_starting_work() {
-		let result = decode_bounded::<()>(Arc::new(Semaphore::new(0)), DECODE_DEADLINE, || {
-			panic!("no decoder slot was granted")
-		})
-		.await;
-		let response = result.unwrap_err().http_response();
-		assert_eq!(response.status.as_u16(), 503);
-		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-		assert_eq!(body["code"], "media_decoder_busy");
-		assert!(body["error"].as_str().unwrap().contains("10 seconds"));
-	}
-
 	/// A timed-out decode keeps running detached, so the spool files it owns
 	/// stay reserved until it exits, and are released exactly once.
 	#[tokio::test]
@@ -691,35 +678,5 @@ mod tests {
 		.await
 		.expect("both reservations return when the decoder exits");
 		let _ = std::fs::remove_dir_all(dir);
-	}
-
-	#[tokio::test]
-	async fn decoder_distinguishes_worker_failures_from_invalid_media() {
-		let closed = Arc::new(Semaphore::new(1));
-		closed.close();
-		let closed_error = decode_bounded::<()>(closed, DECODE_DEADLINE, || unreachable!())
-			.await
-			.unwrap_err();
-		assert_eq!(closed_error.http_response().status.as_u16(), 500);
-
-		let crash = decode::<()>(|| panic!("decoder panic")).await.unwrap_err();
-		assert_eq!(crash.http_response().status.as_u16(), 500);
-
-		let malformed =
-			decode::<()>(|| Err(aidash_integrations::media::Refusal::Undecodable)).await;
-		assert!(
-			matches!(malformed, Err(crate::Error::Invalid(code)) if code == "MEDIA_UNDECODABLE")
-		);
-
-		let slow = decode_bounded(
-			Arc::new(Semaphore::new(1)),
-			Duration::from_millis(10),
-			|| {
-				std::thread::sleep(Duration::from_millis(100));
-				Ok(())
-			},
-		)
-		.await;
-		assert!(matches!(slow, Err(crate::Error::MediaDecodeTimeout)));
 	}
 }

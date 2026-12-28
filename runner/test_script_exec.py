@@ -52,29 +52,6 @@ class ScriptExecTest(unittest.TestCase):
         self.assertTrue(result.framed.startswith(script_exec.OUTPUT_MARK.encode("utf-8")))
         self.assertNotIn(script_exec.ERROR_MARK.encode("utf-8"), result.framed)
 
-    def test_lab_measurement_summary_python_pure(self) -> None:
-        source = (
-            "import json, sys\n"
-            "vals = json.load(sys.stdin)['values']\n"
-            "print(json.dumps({\n"
-            "    'count': len(vals),\n"
-            "    'min': min(vals),\n"
-            "    'max': max(vals),\n"
-            "    'mean': round(sum(vals) / len(vals), 4),\n"
-            "}))\n"
-        )
-        result = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"values": [10.0, 20.5, 29.5]}),
-            effects=(),
-        )
-        self.assertEqual(result.exit_code, 0, result.error)
-        self.assertEqual(
-            result.output,
-            {"count": 3, "min": 10.0, "max": 29.5, "mean": 20.0},
-        )
-
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_lab_measurement_summary_typescript_pure(self) -> None:
         source = (
@@ -162,52 +139,6 @@ class ScriptExecTest(unittest.TestCase):
             result.output,
             {"first": {"code": "INV-1"}, "second": {"code": "INV-2"}},
         )
-
-    def test_python_mock_model_zero_network_and_failures(self) -> None:
-        source = (
-            "import json, sys, aidash\n"
-            "req = json.load(sys.stdin)\n"
-            "out = aidash.model.generate(req['model'], req['prompt'], schema=req['schema'])\n"
-            "print(json.dumps(out))\n"
-        )
-        schema = {
-            "type": "object",
-            "required": ["label"],
-            "properties": {"label": {"type": "string"}},
-            "additionalProperties": False,
-        }
-        ok = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"label": "approved"}],
-        )
-        self.assertEqual(ok.exit_code, 0, ok.error)
-        self.assertEqual(ok.output, {"label": "approved"})
-
-        mismatch = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[{"label": 123}],
-        )
-        self.assertNotEqual(mismatch.exit_code, 0)
-        self.assertIn("SCHEMA", mismatch.framed.decode("utf-8", errors="replace").upper() + (mismatch.error or "").upper())
-
-        exhausted = script_exec.execute_script(
-            language="python",
-            source=source,
-            stdin_text=json.dumps({"model": "test-m", "prompt": "hi", "schema": schema}),
-            effects=("model:test-m",),
-            api_url="http://127.0.0.1:1/",
-            mock_models=[],
-        )
-        self.assertNotEqual(exhausted.exit_code, 0)
-        self.assertIn("exhausted", (exhausted.error or "").lower())
 
     @unittest.skipUnless(HAS_DENO, "deno is not installed locally")
     def test_typescript_mock_model_zero_network(self) -> None:

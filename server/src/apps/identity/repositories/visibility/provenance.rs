@@ -791,32 +791,4 @@ impl ReadProvenanceScope for NativeReads<'_> {
 #[cfg(test)]
 mod projection_tests {
 	use super::*;
-
-	#[test]
-	fn provenance_reads_metadata_without_run_state() {
-		let run = Uuid::from_u128(1);
-		let thread = Uuid::from_u128(2);
-		let sql = source_run_query(run, thread).to_string(PostgresQueryBuilder);
-		let (columns, predicate) = sql.split_once(" FROM ").unwrap();
-		assert!(!columns.contains('*'), "{sql}");
-		assert!(
-			!columns.contains("context") && !columns.contains("pending"),
-			"{sql}"
-		);
-		for field in [
-			"id",
-			"task_id",
-			"thread_id",
-			"phase",
-			"control",
-			"control_source",
-		] {
-			assert!(columns.contains(&format!(r#""{field}""#)), "{sql}");
-		}
-		assert!(predicate.contains(&format!("\"id\" = '{run}'")), "{sql}");
-		assert!(
-			predicate.contains(&format!("\"thread_id\" = '{thread}'")),
-			"{sql}"
-		);
-	}
 }

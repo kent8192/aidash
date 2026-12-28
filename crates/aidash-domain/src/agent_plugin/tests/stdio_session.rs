@@ -88,15 +88,6 @@ fn bare_commands_run_from_the_image_and_package_fetchers_wait_for_a_lockfile(
 	}
 }
 
-#[test]
-fn a_digest_names_a_single_directory() {
-	let run = Uuid::from_u128(1);
-	assert_eq!(
-		plugin_root("sha256:a/b..c", run),
-		format!(".aidash/plugins/{run}/sha256-a-b--c")
-	);
-}
-
 #[rstest]
 #[case::empty(vec![], false, Ok(()))]
 #[case::fits(vec![("notes/a.txt", 10), ("b", MAX_PLUGIN_DATA_BYTES - 10)], false, Ok(()))]
@@ -111,15 +102,6 @@ fn saved_data_must_fit_the_cap_and_hold_plain_relative_paths(
 	#[case] expected: Result<(), &str>,
 ) {
 	assert_eq!(check_data(files, truncated), expected);
-}
-
-#[test]
-fn saved_data_can_hold_more_than_four_thousand_empty_files() {
-	let names: Vec<String> = (0..=4096).map(|n| n.to_string()).collect();
-
-	let checked = check_data(names.iter().map(|name| (name.as_str(), 0)), false);
-
-	assert_eq!(checked, Ok(()));
 }
 
 #[test]

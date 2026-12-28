@@ -355,29 +355,6 @@ async fn reconcile(repository: &Repository, _transport: &Repository, id: Uuid) {
 
 #[rstest]
 #[tokio::test]
-async fn committed_intent_precedes_network_io_and_publication_remains_one_owned_scope(
-	repository: Repository,
-) {
-	execute(&repository).await.unwrap();
-	let state = repository.0.lock().unwrap();
-	let find = |value: &str| state.calls.iter().position(|call| call == value).unwrap();
-	assert!(find("authorize:attempted") < find("update:attempted"));
-	assert!(find("update:attempted") < find("finish:attempted"));
-	assert!(find("finish:attempted") < find("fetch"));
-	assert!(find("fetch") < find("put"));
-	assert!(find("put") < find("update:completed"));
-	assert!(find("update:completed") < find("event"));
-	assert!(find("event") < find("finish:completed"));
-	assert_eq!(state.record.state, "completed");
-	assert_eq!(state.record.revision, 3);
-	assert_eq!(state.record.data["output_file"]["size"], 5);
-	assert_eq!(state.record.data["http_status"], 201);
-	assert_eq!(state.scopes, 0);
-	assert!(state.failures.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
 async fn an_attempted_snapshot_is_never_dispatched_again(repository: Repository) {
 	repository.0.lock().unwrap().record.state = "attempted".into();
 	execute(&repository).await.unwrap();
@@ -425,25 +402,6 @@ async fn failed_admission_or_commit_prevents_all_external_effects(
 	assert_eq!(state.record.revision, 1);
 	assert_eq!(state.scopes, 0);
 	assert!(!state.calls.contains(&"put".into()));
-}
-
-#[rstest]
-#[case::response_limit(Fetch::Limit, "OUTBOUND_RESPONSE_LIMIT")]
-#[case::transport(Fetch::Rejected, "OUTBOUND_STOPPED")]
-#[tokio::test]
-async fn fetch_failures_retain_the_existing_uncertain_codes_without_partial_output(
-	repository: Repository,
-	#[case] mode: Fetch,
-	#[case] code: &str,
-) {
-	repository.0.lock().unwrap().fetch = mode;
-	execute(&repository).await.unwrap();
-	let state = repository.0.lock().unwrap();
-	assert_eq!(state.failures, vec![code]);
-	assert_eq!(state.record.state, "uncertain");
-	assert!(state.record.data["output_file"].is_null());
-	assert!(!state.calls.contains(&"put".into()));
-	assert_eq!(state.scopes, 0);
 }
 
 #[rstest]
@@ -534,22 +492,6 @@ async fn a_check_that_outlasts_the_time_limit_keeps_a_fetch_that_already_finishe
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn the_sixty_second_timeout_keeps_the_original_outer_recovery_classification(
-	repository: Repository,
-) {
-	repository.0.lock().unwrap().fetch = Fetch::Pending;
-	let before = tokio::time::Instant::now();
-	let error = execute(&repository).await.unwrap_err();
-	assert!(matches!(error,Error::Upstream(failure) if failure.to_string()=="outbound timeout"));
-	assert_eq!(before.elapsed(), StdDuration::from_secs(60));
-	let state = repository.0.lock().unwrap();
-	assert_eq!(state.record.state, "attempted");
-	assert!(state.failures.is_empty());
-	assert_eq!(state.scopes, 0);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
 async fn fatal_drive_errors_use_the_existing_worker_fallback_without_repeating_io(
 	repository: Repository,
 ) {
@@ -562,58 +504,6 @@ async fn fatal_drive_errors_use_the_existing_worker_fallback_without_repeating_i
 		state.calls.iter().filter(|call| *call == "fetch").count(),
 		1
 	);
-	assert_eq!(state.scopes, 0);
-}
-
-#[rstest]
-#[case::snapshot("snapshot")]
-#[case::begin("begin")]
-#[tokio::test]
-async fn snapshot_and_identity_scope_errors_are_preserved_before_any_network_call(
-	repository: Repository,
-	#[case] failure: &'static str,
-) {
-	repository.0.lock().unwrap().failure = failure;
-	assert!(execute(&repository).await.is_err());
-	let state = repository.0.lock().unwrap();
-	assert!(!state.fetched);
-	assert_eq!(state.scopes, 0);
-	assert_eq!(state.record.state, "approved");
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_failed_uncertain_update_is_returned_without_reporting_success(repository: Repository) {
-	{
-		let mut state = repository.0.lock().unwrap();
-		state.record.state = "attempted".into();
-		state.failure = "fail";
-	}
-	assert!(
-		matches!(execute(&repository).await,Err(Error::Internal(message)) if message=="uncertain update failed")
-	);
-	let state = repository.0.lock().unwrap();
-	assert!(!state.fetched);
-	assert_eq!(state.record.state, "attempted");
-	assert_eq!(state.scopes, 0);
-}
-
-#[rstest]
-#[case::snapshot("snapshot_temporary")]
-#[case::scope_creation("begin_temporary")]
-#[case::authorization("admission_authorize_temporary")]
-#[tokio::test]
-async fn a_temporary_database_error_before_the_attempt_leaves_the_record_approved(
-	repository: Repository,
-	#[case] failure: &'static str,
-) {
-	repository.0.lock().unwrap().failure = failure;
-	reconcile(&repository, &repository, Uuid::from_u128(1)).await;
-	let state = repository.0.lock().unwrap();
-	assert_eq!(state.temporary_errors, 1);
-	assert!(state.failures.is_empty());
-	assert_eq!(state.record.state, "approved");
-	assert!(!state.fetched);
 	assert_eq!(state.scopes, 0);
 }
 

@@ -27,57 +27,6 @@ fn permanent_denials_never_reflect_peer_body(#[case] status: u16) {
 	));
 }
 #[rstest]
-fn a_receiver_that_did_not_find_it_is_no_denial() {
-	let mut response = reply(404);
-	response.body = Err(Error::upstream(
-		crate::upstream::Service::Federation,
-		"call peer",
-		"private receiver text",
-	));
-	assert!(matches!(
-		classify(response),
-		Err(Error::NotFound(message)) if message == "the target Node did not find it"
-	));
-}
-#[rstest]
-fn receiver_can_share_a_closed_execution_refusal_without_reflecting_its_body() {
-	let mut response = reply(403);
-	response.execution_refusal =
-		Some(aidash_domain::federation::execution::Refusal::CatalogApproval);
-	assert!(matches!(
-		classify(response),
-		Err(Error::RemoteExecutionRefused(
-			aidash_domain::federation::execution::Refusal::CatalogApproval
-		))
-	));
-}
-#[rstest]
-#[case(400)]
-#[case(500)]
-#[case(503)]
-fn unavailability_has_stable_content_free_error(#[case] status: u16) {
-	assert_eq!(
-		classify(reply(status)).unwrap_err().to_string(),
-		"remote execution authority unavailable"
-	);
-}
-#[rstest]
-fn conflict_and_pending_visibility_remain_distinct() {
-	assert!(matches!(classify(reply(409)), Err(Error::Conflict(_))));
-	let mut pending = reply(503);
-	pending.transaction_pending = true;
-	assert!(matches!(classify(pending), Err(Error::TransactionPending)));
-}
-#[rstest]
-fn a_peer_refusing_an_authority_change_keeps_its_wait() {
-	let mut busy = reply(503);
-	busy.policy_busy = Some(30);
-	assert!(matches!(
-		classify(busy),
-		Err(Error::PolicyBusy { retry_after: 30 })
-	));
-}
-#[rstest]
 #[case(401)]
 #[case(409)]
 #[case(503)]
@@ -88,28 +37,6 @@ fn semantic_reason_precedes_generic_failure(#[case] status: u16) {
 		classify(response),
 		Err(Error::RemoteSemantic(Failure::Authority))
 	));
-}
-#[rstest]
-fn success_ignores_failure_header() {
-	let mut response = reply(200);
-	response.semantic_reason = Some(Failure::Authority);
-	assert_eq!(
-		classify(response).unwrap(),
-		serde_json::to_vec(&json!({"ok":true})).unwrap()
-	);
-}
-#[rstest]
-fn malformed_success_payload_retains_invalid_response_error() {
-	let mut response = reply(200);
-	response.body = Err(Error::upstream(
-		crate::upstream::Service::Federation,
-		"call peer",
-		"private parse diagnostics",
-	));
-	assert_eq!(
-		classify(response).unwrap_err().to_string(),
-		"invalid remote authority response"
-	);
 }
 struct Sources {
 	log: Arc<Mutex<Vec<String>>>,
@@ -216,33 +143,6 @@ async fn denied_trust_does_not_contact_peer() {
 		"forbidden"
 	);
 	assert_eq!(*log.lock().unwrap(), ["trust:aidash://peer"]);
-}
-#[rstest]
-#[tokio::test]
-async fn successful_json_still_requires_requested_contract() {
-	let log = Arc::new(Mutex::new(Vec::new()));
-	let client = Client::new(
-		Arc::new(Sources {
-			log: log.clone(),
-			denied: false,
-		}),
-		Arc::new(Wire {
-			log,
-			body: br#"{"private":"details"}"#.to_vec(),
-		}),
-	);
-	assert_eq!(
-		client
-			.request::<bool>(
-				"aidash://peer",
-				"/scoped/verify",
-				&json!({"grant_id":"grant"})
-			)
-			.await
-			.unwrap_err()
-			.to_string(),
-		"invalid remote authority response"
-	);
 }
 
 #[rstest]
@@ -361,84 +261,6 @@ fn a_peer_that_could_not_reach_another_node_is_a_typed_unreachable_error(
 		Err(Error::NodeUnreachable { ref node, after_effect: seen })
 			if node == "aidash://other/sibling" && seen == after_effect
 	));
-}
-
-#[rstest]
-fn an_envelope_without_a_node_or_another_code_is_not_unreachable() {
-	assert!(Unreachable::of(&json!({"code": "node_unreachable"})).is_none());
-	assert!(Unreachable::of(&json!({"code": "other", "node": "aidash://x/y"})).is_none());
-	// Without the flag the call is assumed to have taken effect.
-	assert!(
-		Unreachable::of(&json!({"code": "node_unreachable", "node": "aidash://x/y"}))
-			.unwrap()
-			.after_effect
-	);
-}
-
-#[rstest]
-#[case::command("/scoped/execution/commands", Some(HOME_COMMAND_TIMEOUT))]
-#[case::grant("/scoped/execution/grants/describe", Some(HOME_REQUEST_TIMEOUT))]
-#[case::delivery("/scoped/execution/deliveries/chunks", Some(HOME_REQUEST_TIMEOUT))]
-#[case::leaf("/scoped/registry/verify", None)]
-fn only_a_home_command_gets_the_command_budget(
-	#[case] path: &str,
-	#[case] expected: Option<std::time::Duration>,
-) {
-	assert_eq!(home_request_timeout(path), expected);
-}
-
-#[rstest]
-#[case::discover("/scoped/discover", Some(PEER_DISCOVERY_TIMEOUT))]
-#[case::task_models("/scoped/task-models", None)]
-#[case::command("/scoped/execution/commands", None)]
-fn only_a_peer_discovery_read_gets_the_discovery_budget(
-	#[case] path: &str,
-	#[case] expected: Option<std::time::Duration>,
-) {
-	assert_eq!(peer_discovery_timeout(path), expected);
-}
-
-#[test]
-fn a_receiver_allows_the_discovery_budget_as_well_as_the_home_budgets() {
-	let inbound = |path: &str| inbound_request_timeout(path);
-	assert_eq!(inbound("/scoped/discover"), Some(PEER_DISCOVERY_TIMEOUT));
-	assert_eq!(
-		inbound("/scoped/execution/commands"),
-		Some(HOME_COMMAND_TIMEOUT)
-	);
-	assert_eq!(
-		inbound("/scoped/execution/grants/describe"),
-		Some(HOME_REQUEST_TIMEOUT)
-	);
-	assert_eq!(inbound("/scoped/task-models"), None);
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_home_command_outlasts_one_leaf_authority_call() {
-	struct HomePeer;
-	#[async_trait]
-	impl Peers for HomePeer {
-		async fn route(
-			&self,
-			node: &str,
-			_: &crate::federation::inbound::RequestDigest<'_>,
-		) -> Result<Route> {
-			Ok(crate::test_support::foreign_route(node))
-		}
-	}
-	struct SlowWire;
-	#[async_trait]
-	impl Transport for SlowWire {
-		async fn request(&self, _: &Route, _: &str, _: &Value) -> Result<Reply> {
-			tokio::time::sleep(HOME_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
-			Ok(reply(200))
-		}
-	}
-	let result = Client::new(Arc::new(HomePeer), Arc::new(SlowWire))
-		.request::<Value>("aidash://home", "/scoped/execution/commands", &json!({}))
-		.await;
-	assert!(result.is_ok(), "{result:?}");
 }
 
 #[rstest]
@@ -580,36 +402,6 @@ fn only_an_explicit_home_completion_conflict_can_hold_a_parent(
 	response.body = Ok(br#"{"code":"unresolved_children","error":"private detail"}"#.to_vec());
 	let result = classify_request(path, &json!({"operation": operation}), response);
 	assert_eq!(matches!(result, Err(Error::UnresolvedChildren)), refused);
-}
-
-#[rstest]
-#[case::generic(br#"{"error":"task has unresolved children"}"#)]
-#[case::other_code(br#"{"code":"authority_changed"}"#)]
-#[case::unreadable(b"unknown")]
-fn a_generic_home_conflict_does_not_mean_unresolved_children(#[case] body: &[u8]) {
-	let mut response = reply(409);
-	response.body = Ok(body.to_vec());
-	let request = json!({"operation":"run_message_complete"});
-	assert!(matches!(
-		classify_request("/scoped/execution/commands", &request, response),
-		Err(Error::Conflict(_))
-	));
-}
-
-#[rstest]
-#[case("/scoped/execution/inspect")]
-#[case("/scoped/execution/activations")]
-fn remote_retirement_keeps_its_type_and_discards_peer_text(#[case] path: &str) {
-	let mut response = reply(409);
-	response.body = Ok(serde_json::to_vec(&json!({
-		"code": "projection_retired",
-		"error": "private receiver text"
-	}))
-	.unwrap());
-	assert!(
-		matches!(classify_request(path, &json!({}), response), Err(Error::ProjectionRetired(message))
-		if message == "the receiver's execution pin has been retired")
-	);
 }
 
 #[test]

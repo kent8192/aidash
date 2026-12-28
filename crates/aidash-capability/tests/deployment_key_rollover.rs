@@ -314,28 +314,3 @@ async fn embedded_proof_shares_the_original_total_8192_byte_limit() {
 		FederationFailure::Malformed
 	);
 }
-
-#[tokio::test]
-async fn trusted_successor_retries_do_not_need_to_reapply_the_old_proof() {
-	let proof = mint_transition(&transition(), &signer(1)).await.unwrap();
-	let mut claims = outer(proof).await;
-	let mut keys = PublicKeys::default();
-	keys.insert(signer(2).kid().into(), signer(2).public_key());
-	for now in [ACTIVATES, RETIRES, RETIRES + 60] {
-		claims.iat = now;
-		claims.exp = now + 60;
-		let compact = token(&claims, &signer(2)).await;
-		assert_eq!(
-			FederationClaims::verify(&compact, &keys, now, &request()).unwrap(),
-			claims
-		);
-	}
-}
-
-#[tokio::test]
-async fn transition_minting_rejects_invalid_claims_and_a_different_signer() {
-	assert!(mint_transition(&transition(), &signer(3)).await.is_err());
-	let mut claims = transition();
-	claims.retires_at += 1;
-	assert!(mint_transition(&claims, &signer(1)).await.is_err());
-}

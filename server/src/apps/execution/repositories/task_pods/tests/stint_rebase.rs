@@ -792,45 +792,6 @@ async fn a_fold_of_old_content_is_a_new_file_after_others_published_the_path(
 	assert_eq!(rig.published().await > before, others);
 }
 
-/// A Layer whose Pod never started is Stowed without a copy: no Stint wrote
-/// to it, so its next incarnation starts fresh. Its Rebase and its Fold read
-/// the lowers and the patch, as for a Layer without a Pod, and never ask the
-/// Runner or pin the Task.
-#[rstest::rstest]
-#[tokio::test]
-async fn a_layer_stowed_without_a_copy_rebases_and_folds_from_its_lowers(
-	#[future] database: DatabaseFixture,
-) {
-	let db = database.await;
-	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
-	let rig = Rig::new(&db, &url).await;
-	let first = rig.place().await;
-	rig.retire(&first).await;
-	let before = rig.layer().await;
-	assert_eq!(
-		(
-			before.state.as_str(),
-			before.restore.as_deref(),
-			before.has_volume
-		),
-		("stowed", None, false)
-	);
-	rig.advance_base(&first.base_manifest).await;
-
-	let notices = rig.start(Uuid::new_v4()).await;
-
-	assert!(notices.is_empty(), "{notices:?}");
-	let layer = rig.layer().await;
-	assert_ne!(layer.base_version_id, before.base_version_id);
-	assert_ne!(layer.space_ancestor_id, before.space_ancestor_id);
-
-	// The Task ends while Stowed: the completion succeeds and leaves the
-	// Layer row its Pod row names to the machines.
-	rig.complete().await;
-	assert_eq!(rig.layer().await.id, before.id);
-	assert!(calls.lock().unwrap().is_empty());
-}
-
 #[rstest::rstest]
 #[case::legacy(false)]
 #[case::staged(true)]

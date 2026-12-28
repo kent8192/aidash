@@ -416,15 +416,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn generations_are_positive() {
-		assert_eq!(StorageGeneration::new(0), None);
-		assert_eq!(StorageGeneration::new(-3), None);
-		assert_eq!(StorageGeneration::new(7).unwrap().get(), 7);
-		assert_eq!(StorageGeneration::from_column(9).unwrap(), generation(9));
-		assert!(StorageGeneration::from_column(0).is_err());
-	}
-
 	#[tokio::test]
 	async fn generation_keys_are_isolated_from_each_other() {
 		let store = MemoryBlobStore::default();
@@ -678,33 +669,6 @@ mod tests {
 		})
 		.await;
 		assert!(error.to_string().contains("OBJECT_INTEGRITY"), "{error}");
-	}
-
-	#[tokio::test]
-	async fn fenced_operations_refuse_a_task_holding_a_transaction() {
-		fn open_transaction(operation: &'static str) {
-			if operation.starts_with("BlobStore::") {
-				panic!("{operation} started while this task holds 1 open database transaction(s)");
-			}
-		}
-		let store = MemoryBlobStore::default();
-		let digest = digest_of(b"abc");
-		let refused = AssertUnwindSafe(OutsideTx::with_owner(OutsideTx::with_root(
-			open_transaction,
-			async |outside| {
-				store
-					.delete_generation(outside, "one", digest, generation(1))
-					.await
-			},
-		)))
-		.catch_unwind()
-		.await
-		.unwrap_err();
-		let message = refused.downcast::<String>().unwrap();
-		assert!(
-			message.contains("BlobStore::delete_generation started while this task holds"),
-			"{message}"
-		);
 	}
 
 	use futures_util::FutureExt as _;

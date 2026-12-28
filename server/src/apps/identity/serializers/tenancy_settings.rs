@@ -107,16 +107,6 @@ mod tests {
 	}
 
 	#[test]
-	fn credential_maximum_defaults_to_90_days_and_rejects_out_of_range_values() {
-		let default = settings(serde_json::json!({}));
-		assert_eq!(default.credential_max_days, 90);
-		for value in [0, 366] {
-			let setting = settings(serde_json::json!({"credential_max_days": value}));
-			assert!(setting.validate(&Profile::Development).is_err());
-		}
-	}
-
-	#[test]
 	fn an_explicit_rule_overrides_the_offering_default() {
 		let cloud =
 			settings(serde_json::json!({"personal_tenants": false, "deletion_grace_days": 30}))

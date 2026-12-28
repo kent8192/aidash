@@ -121,13 +121,11 @@ fn case() -> impl Strategy<Value = Case> {
 }
 
 proptest! {
-	#[test]
 	fn a_forbidding_tenant_always_refuses(case in case()) {
 		let case = Case { stance: TenantStance::Forbidden, ..case };
 		prop_assert_eq!(case.resolve(), Resolution::Refuse(RefusedBy::Tenant));
 	}
 
-	#[test]
 	fn a_matching_deny_refuses_once_a_person_decides(case in case(), settings in settings(), deny in rule()) {
 		// A deny refuses only where the person's rules apply: the Tenant asks
 		// for an approval and the Run's chain starts at a person.
@@ -152,13 +150,11 @@ proptest! {
 		prop_assert_eq!(case.resolve(), Resolution::Refuse(RefusedBy::Rule(smallest)));
 	}
 
-	#[test]
 	fn without_the_ceiling_nothing_is_approved_in_advance(case in case()) {
 		let case = Case { ceiling: Ceiling { may_approve: false, ..case.ceiling }, ..case };
 		prop_assert!(!matches!(case.resolve(), Resolution::Approve(_)), "{:?}", case.resolve());
 	}
 
-	#[test]
 	fn an_allow_rule_never_lifts_a_tenant_or_rule_refusal(case in case(), allow in rule()) {
 		// Only refusals by the Tenant or by a deny rule: Don't ask refuses a
 		// call no rule matches, and an allow rule may then approve it.

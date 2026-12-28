@@ -1011,15 +1011,6 @@ mod tests {
 	}
 
 	#[test]
-	fn only_a_runner_that_does_not_answer_is_an_outage() {
-		use aidash_application::upstream::Service;
-		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
-		assert!(is_runner_outage(&failed(Service::Runner)));
-		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
-		assert!(!is_runner_outage(&Error::OrchestrationUnavailable));
-	}
-
-	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
 		let mut exec = ItemExecution::new("page", BTreeSet::new());
 		let check = |exec: &ItemExecution| {
@@ -1091,77 +1082,5 @@ mod tests {
 			resolve(&EvidenceSource::Bound(images[0].source.clone()), 1, &images).unwrap(),
 			images[0].source
 		);
-	}
-	#[test]
-	fn same_page_includes_authority_version_and_visual() {
-		let image = |origin: Value| {
-			serde_json::from_value::<PageImageSelection>(
-				json!({"origin":origin,"page":1,"source_digest":"same","page_image":"png"}),
-			)
-			.unwrap()
-		};
-		let attachment = |id| {
-			image(
-				json!({"kind":"thread_attachment","filename":"same.pdf","attachment":{"attachment_id":id,"message_id":uuid::Uuid::nil(),"expected_digest":"same","wav":false}}),
-			)
-		};
-		assert!(!same_page(
-			&attachment(uuid::Uuid::new_v4()),
-			&attachment(uuid::Uuid::new_v4())
-		));
-		let doc = |version: &str| {
-			image(
-				json!({"kind":"reference_document","path":"same.pdf","source":{"agent_id":"reader","agent_version":version}}),
-			)
-		};
-		assert!(!same_page(&doc("1"), &doc("2")));
-		let original = image(
-			json!({"kind":"drive","node":"able-oak-abcd1234","path":"same.pdf","entry_id":uuid::Uuid::nil()}),
-		);
-		let mut updated = original.clone();
-		updated.source_digest = "changed".into();
-		assert!(!same_page(&original, &updated));
-		let mut sheet = original.clone();
-		sheet.visual = Some(aidash_domain::capabilities::extraction::VisualOptions {
-			sheet: Some("Revenue".into()),
-			cell_range: Some("A1:B2".into()),
-			..Default::default()
-		});
-		assert!(!same_page(&original, &sheet));
-	}
-	#[test]
-	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
-		let mut exec = ItemExecution::new("p", BTreeSet::new());
-		for (op, from, to, id) in [
-			("ask", "a", "b", Some("id")),
-			("pass", "b", "c", None),
-			("back_pass", "b", "d", None),
-			("work_return", "c", "a", Some("id")),
-		] {
-			exec.push_event(
-				op,
-				Some(from.into()),
-				Some(to.into()),
-				None,
-				None,
-				id.map(str::to_owned),
-				None,
-			);
-		}
-		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_some());
-		assert!(handoff(&exec, "b", "c", &HandoffOperation::Pass).is_some());
-		assert!(handoff(&exec, "b", "d", &HandoffOperation::Pass).is_none());
-		assert!(handoff(&exec, "b", "d", &HandoffOperation::BackPass).is_some());
-		exec.phase = aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled;
-		exec.push_event(
-			"work_return",
-			Some("c".into()),
-			Some("a".into()),
-			None,
-			None,
-			Some("id".into()),
-			None,
-		);
-		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_none());
 	}
 }

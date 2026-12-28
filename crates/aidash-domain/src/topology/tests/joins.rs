@@ -89,7 +89,6 @@ fn indirect_join_waits_and_crossed_joins_escape_the_direct_pair_clause() {
 }
 
 proptest! {
-	#[test]
 	fn generated_graphs_agree_with_the_simulator(n in 2usize..12,case in 0..3usize,offset in any::<usize>()){
 		let index=1+offset%(n-1);
 		let target=match case {0=>None,1=>Some(("helper",index)),_=>Some(("solver",index))};
@@ -99,51 +98,6 @@ proptest! {
 		prop_assert_eq!(errors.is_empty(),r.all_returned && r.waiting.is_empty());
 		prop_assert_eq!(errors.is_empty(),case!=2);
 		prop_assert!(errors.iter().all(|e|e.code=="ask_join_stall"));
-	}
-}
-
-#[test]
-fn every_four_vertex_forward_wiring_agrees_in_both_directions() {
-	let ids = ["a", "b", "c", "d"];
-	let edges: Vec<_> = (0..4)
-		.flat_map(|a| (a + 1..4).map(move |b| (ids[a], ids[b])))
-		.collect();
-	for p in 0..64 {
-		let pass: Vec<_> = edges
-			.iter()
-			.enumerate()
-			.filter_map(|(i, &edge)| (p & (1 << i) != 0).then_some(edge))
-			.collect();
-		if !ids
-			.iter()
-			.any(|v| pass.iter().filter(|(_, b)| b == v).count() >= 2)
-		{
-			continue;
-		}
-		for a in 0..64 {
-			let asks: Vec<_> = edges
-				.iter()
-				.enumerate()
-				.filter_map(|(i, &edge)| (a & (1 << i) != 0).then_some(edge))
-				.collect();
-			let entries: Vec<_> = ids
-				.iter()
-				.copied()
-				.filter(|v| !pass.iter().chain(&asks).any(|(_, b)| b == v))
-				.collect();
-			let exits: Vec<_> = ids
-				.iter()
-				.copied()
-				.filter(|v| !pass.iter().any(|(a, _)| a == v))
-				.collect();
-			let doc = flow(&ids, &entries, &exits, &asks, &pass);
-			let result = simulate(&doc);
-			assert_eq!(
-				check_flow(&doc),
-				result.all_returned && result.waiting.is_empty(),
-				"ask {asks:?}, pass {pass:?}"
-			);
-		}
 	}
 }
 

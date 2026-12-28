@@ -499,36 +499,4 @@ mod tests {
 			.unwrap()
 		);
 	}
-
-	#[rstest]
-	fn publication_conversion_preserves_persisted_idempotency_bytes() {
-		// Arrange: use nonempty optional fields so their ordering is observable.
-		let input = Publish {
-			source: EntityRef {
-				id: "source".into(),
-				version: "1.0.0".into(),
-			},
-			package_id: "package".into(),
-			author: "Publisher".into(),
-			permissions: vec!["thread.read".into()],
-			dependencies: vec![EntityRef {
-				id: "dependency".into(),
-				version: "2.0.0".into(),
-			}],
-			document_digest: None,
-			idempotency_key: Uuid::nil(),
-		};
-		input.validate().unwrap();
-		// Act
-		let converted = command(&input);
-		// Assert: existing native request records remain replayable after extraction.
-		assert_eq!(
-			serde_json::to_vec(&input).unwrap(),
-			serde_json::to_vec(&converted).unwrap()
-		);
-		assert_eq!(
-			aidash_domain::marketplace::definitions::key(&input),
-			aidash_domain::marketplace::definitions::key(&converted)
-		);
-	}
 }

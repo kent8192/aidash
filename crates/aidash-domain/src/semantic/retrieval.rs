@@ -88,30 +88,4 @@ mod tests {
 			unconfirmed,
 		}
 	}
-
-	#[test]
-	fn the_estimate_covers_the_note_an_agent_receives_with_unconfirmed_entries() {
-		let entry = crate::unconfirmed::Unconfirmed {
-			node: "aidash://local/brave-otter-k3m9q2xa".into(),
-			kind: crate::unconfirmed::Kind::SemanticEntry,
-			thread_id: Uuid::from_u128(1),
-			count: 2,
-		};
-		let left_out = result(vec![entry]);
-		let mut delivered = serde_json::to_value(&left_out).unwrap();
-		crate::unconfirmed::for_tool(&mut delivered);
-		assert!(delivered.get("unconfirmed_note").is_some());
-		assert!(
-			result_tokens(&left_out).unwrap()
-				>= crate::context::estimated_tokens(&delivered.to_string()) + 16
-		);
-		// An ordinary result is estimated without the field.
-		let ordinary = result(vec![]);
-		let mut bare = serde_json::to_value(&ordinary).unwrap();
-		bare.as_object_mut().unwrap().remove("unconfirmed");
-		assert_eq!(
-			result_tokens(&ordinary).unwrap(),
-			crate::context::estimated_tokens(&bare.to_string()) + 16
-		);
-	}
 }

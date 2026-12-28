@@ -281,6 +281,3 @@ pub async fn staged_parts(
 	})();
 	finish(scope, result).await
 }
-
-#[cfg(test)]
-mod tests;

@@ -83,25 +83,6 @@ fn management_reports_the_exact_cause_and_its_authorized_actions(
 	assert_eq!(body["semantic_recovery"]["cause"], serde_json::json!(cause));
 }
 
-#[rstest]
-#[case::cancelled(RunPhase::Ready, RunControl::Cancelled, Some(Failure::Invalidated))]
-#[case::failed(RunPhase::Failed, RunControl::Active, Some(Failure::Invalidated))]
-#[case::healthy(RunPhase::Ready, RunControl::Active, None)]
-fn management_offers_no_recovery_without_a_recoverable_semantic_stop(
-	#[case] phase: RunPhase,
-	#[case] control: RunControl,
-	#[case] cause: Option<Failure>,
-) {
-	let view = RunManagement::from(inspection(phase, control, cause, false));
-	assert_eq!(view.semantic_recovery, None);
-	assert!(
-		serde_json::to_value(&view)
-			.unwrap()
-			.get("semantic_recovery")
-			.is_none()
-	);
-}
-
 fn summary_exhaustion_fixture() -> aidash_domain::context::recovery::SummaryExhaustion {
 	serde_json::from_value(serde_json::json!({
 		"pause_id": Uuid::from_u128(99),

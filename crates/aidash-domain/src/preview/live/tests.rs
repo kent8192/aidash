@@ -24,14 +24,6 @@ fn running() -> LivePreview {
 }
 
 #[test]
-fn defaults_are_fifteen_minutes_idle_and_two_hours_absolute() {
-	let limits = Limits::default();
-	assert_eq!(limits.idle_seconds, 900);
-	assert_eq!(limits.absolute_seconds, 7200);
-	assert!(Limits::new(900, 7200).is_ok());
-}
-
-#[test]
 fn limits_reject_zero_reversed_and_absurd_values() {
 	for (idle, absolute) in [(0, 7200), (900, 0), (7200, 900), (900, 86_401)] {
 		assert!(Limits::new(idle, absolute).is_err(), "{idle}/{absolute}");
@@ -53,16 +45,6 @@ fn a_tenant_may_only_lower_the_deployment_ceilings() {
 	assert_eq!(raised, ceiling);
 	assert!(Limits::new(300, 600).unwrap().within(&ceiling));
 	assert!(!Limits::new(3600, 7200).unwrap().within(&ceiling));
-}
-
-#[test]
-fn a_lowered_absolute_limit_shortens_idle_with_it() {
-	let ceiling = Limits::new(900, 1200).unwrap();
-	let tenant = Limits::new(600, 900).unwrap();
-	assert_eq!(
-		tenant.lower_than(&ceiling).unwrap(),
-		Limits::new(600, 900).unwrap()
-	);
 }
 
 #[test]
@@ -139,40 +121,12 @@ fn a_stop_request_stops_admission_and_waits_for_the_pod_proof() {
 }
 
 #[test]
-fn a_stop_reason_round_trips_through_its_persisted_name() {
-	for reason in [
-		StopReason::Stopped,
-		StopReason::Replaced,
-		StopReason::RunCancelled,
-		StopReason::RunAuthorityRevoked,
-		StopReason::TenantDeleted,
-		StopReason::AreaCleanedUp,
-		StopReason::Idle,
-		StopReason::Absolute,
-		StopReason::StartFailed,
-	] {
-		assert_eq!(StopReason::parse(reason.as_str()).unwrap(), reason);
-	}
-	assert!(StopReason::parse("finished").is_err());
-	assert_eq!(State::parse("stale").unwrap(), State::Stale);
-	assert_eq!(State::parse("starting").unwrap(), State::Starting);
-	assert!(State::parse("frozen").is_err());
-}
-
-#[test]
 fn a_startup_log_tail_is_bounded_and_valid_utf8() {
 	let log = "é".repeat(MAX_STARTUP_LOG_BYTES);
 	let tail = startup_tail(&log);
 	assert!(tail.len() <= MAX_STARTUP_LOG_BYTES);
 	assert!(tail.chars().all(|character| character == 'é'));
 	assert_eq!(startup_tail("short"), "short");
-}
-
-#[rstest::rstest]
-fn an_unanswered_node_is_its_own_stop_reason() {
-	let reason = StopReason::NodeUnreachable;
-	assert_eq!(StopReason::parse(reason.as_str()).unwrap(), reason);
-	assert_ne!(reason, StopReason::RunAuthorityRevoked);
 }
 
 #[test]

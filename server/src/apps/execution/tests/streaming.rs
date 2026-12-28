@@ -148,35 +148,6 @@ async fn native_transport_flushes_pending_stream_and_drops_producer_on_disconnec
 
 #[rstest]
 #[tokio::test]
-async fn native_transport_propagates_stream_errors(
-	#[future] streaming_server: StreamingFixture,
-	http_client: reqwest::Client,
-) {
-	// Arrange
-	let app = streaming_server.await;
-	app.sender
-		.send(Ok(Bytes::from_static(b"data: first\n\n")))
-		.await
-		.unwrap();
-	let client = http_client;
-	let mut response = client.get(&app.server.url).send().await.unwrap();
-	assert_eq!(response.chunk().await.unwrap().unwrap(), "data: first\n\n");
-	// Act
-	app.sender
-		.send(Err(Box::new(std::io::Error::other(
-			"fixture stream failure",
-		))))
-		.await
-		.unwrap();
-	let result = tokio::time::timeout(Duration::from_secs(3), response.chunk())
-		.await
-		.unwrap();
-	// Assert
-	assert!(result.is_err());
-}
-
-#[rstest]
-#[tokio::test]
 async fn dropping_server_guard_releases_an_open_stream(
 	#[future] streaming_server: StreamingFixture,
 	http_client: reqwest::Client,

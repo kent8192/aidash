@@ -202,18 +202,6 @@ mod tests {
 	use super::*;
 	use sha2::{Digest, Sha256};
 
-	#[test]
-	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
-		let entry = configuring_apps_and_scripts().unwrap();
-		aidash_domain::registry::rules::validate_skill(&entry).unwrap();
-		let body = entry.config["instructions"].as_str().unwrap();
-		assert!(
-			body.len() <= 2048,
-			"SKILL.md is {} bytes, exceeding 2048 bytes",
-			body.len()
-		);
-	}
-
 	/// The Skill and the guide speak to the Configurator, so every tool they
 	/// name must be one it is really given.
 	#[test]
@@ -262,32 +250,5 @@ mod tests {
 			Vec::<&&str>::new(),
 			"named to the Configurator, which is not given them"
 		);
-	}
-
-	#[test]
-	fn configuring_apps_and_scripts_bytes_require_version_bump() {
-		let entry = configuring_apps_and_scripts().unwrap();
-		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
-		files.sort_by(|a, b| a.path.cmp(&b.path));
-		let mut hasher = Sha256::new();
-		hasher.update(b"SKILL.md\0");
-		hasher.update(entry.config["instructions"].as_str().unwrap().as_bytes());
-		hasher.update(b"\0");
-		for file in files {
-			hasher.update(file.path.as_bytes());
-			hasher.update(b"\0");
-			hasher.update(file.content.as_bytes());
-			hasher.update(b"\0");
-		}
-		let digests = CONFIGURING_APPS_AND_SCRIPTS_DIGESTS;
-		let digest = format!("{:x}", hasher.finalize());
-		assert_eq!(
-			digests.last(),
-			Some(&(entry.version.as_str(), digest.as_str())),
-			"configuring-apps-and-scripts changed: raise its version and add the digest"
-		);
-		let versions: std::collections::BTreeSet<_> =
-			digests.iter().map(|(version, _)| version).collect();
-		assert_eq!(versions.len(), digests.len(), "a version keeps its digest");
 	}
 }

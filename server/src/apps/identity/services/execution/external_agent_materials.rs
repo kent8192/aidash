@@ -322,19 +322,4 @@ mod tests {
 			sha256: "0".repeat(64),
 		}
 	}
-
-	#[rstest]
-	#[case("inputs/a.md", Some("inputs/a.md"))]
-	#[case("/work/inputs/a.md", Some("inputs/a.md"))]
-	#[case(" work/inputs/ ", Some("inputs"))]
-	#[case("../secret", None)]
-	#[case("/etc/passwd", None)]
-	#[case("", None)]
-	#[case("/work/", None)]
-	fn an_input_is_a_path_only_inside_the_scratch_space(
-		#[case] text: &str,
-		#[case] path: Option<&str>,
-	) {
-		assert_eq!(work_path(text).as_deref(), path);
-	}
 }

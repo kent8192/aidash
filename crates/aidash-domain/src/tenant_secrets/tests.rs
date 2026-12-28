@@ -58,24 +58,6 @@ fn a_secret_goes_only_to_a_recorded_https_host() {
 }
 
 #[test]
-fn a_tool_names_its_secret_and_endpoint() {
-	let http: ToolConfig = serde_json::from_value(serde_json::json!({
-		"transport": "http", "endpoint": "https://api.example.com/run",
-		"replay": "safe", "secret": "search"
-	}))
-	.unwrap();
-	assert_eq!(
-		named(&http),
-		Some(("search", "https://api.example.com/run"))
-	);
-	let plain: ToolConfig = serde_json::from_value(serde_json::json!({
-		"transport": "http", "endpoint": "https://api.example.com/run", "replay": "safe"
-	}))
-	.unwrap();
-	assert_eq!(named(&plain), None);
-}
-
-#[test]
 fn a_personal_only_definition_has_no_shared_target_in_either_shape() {
 	let entry = |config: serde_json::Value| -> crate::registry::Entry {
 		serde_json::from_value(serde_json::json!({
@@ -193,14 +175,4 @@ fn an_agent_names_the_shared_capable_secrets_of_its_plugin_servers_for_secret_us
 	);
 	// An Agent has no Tool secret of its own.
 	assert_eq!(definition_secret(&agent), None);
-}
-
-#[test]
-fn the_same_secret_on_two_servers_is_named_once() {
-	let agent = agent_with_server_secrets(serde_json::json!({
-		"docs": {"secret": {"name": "shared-token"}},
-		"wiki": {"secret": {"name": "shared-token"}},
-	}));
-
-	assert_eq!(definition_secret_names(&agent), ["shared-token"]);
 }

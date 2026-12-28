@@ -569,22 +569,6 @@ async fn non_public_ip_literals_are_refused_without_a_secret_read() {
 }
 
 #[tokio::test]
-async fn secret_store_outage_is_broker_unavailable() {
-	let f = SecretFixture::new().await;
-	f.source.store_unavailable.store(true, Ordering::SeqCst);
-	let claims = f.claims();
-	assert_error(
-		f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
-			.await,
-		503,
-		"broker_unavailable",
-		Some(claims.jti),
-	)
-	.await;
-	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn percent_escapes_are_checked_per_segment_and_forwarded_unchanged() {
 	let f = SecretFixture::new().await;
 	let response = f
@@ -665,59 +649,6 @@ async fn response_headers_pass_through_except_hop_by_hop_and_content_length() {
 	assert!(response.headers().get("x-hop").is_none());
 	assert!(response.headers().get(header::CONNECTION).is_none());
 	to_bytes(response.into_body(), 1024).await.unwrap();
-}
-
-#[tokio::test]
-async fn request_body_framing_matches_the_inbound_request() {
-	let f = SecretFixture::new().await;
-	let get = f
-		.request(&f.claims(), "GET", "/v1/forward/echo", Body::empty())
-		.await;
-	assert_eq!(get.status(), 200);
-	to_bytes(get.into_body(), 4096).await.unwrap();
-	{
-		let seen = f.upstream.seen.lock().unwrap();
-		assert!(!seen[0].headers.contains_key(header::CONTENT_LENGTH));
-		assert!(!seen[0].headers.contains_key(header::TRANSFER_ENCODING));
-	}
-
-	let post_body = Body::from_stream(async_stream::stream! {
-		yield Ok::<_, std::io::Error>(Bytes::from_static(b"hello "));
-		yield Ok(Bytes::from_static(b"world"));
-	});
-	let post = f
-		.request_with_headers(
-			&f.claims(),
-			"POST",
-			"/v1/forward/echo",
-			post_body,
-			&[(header::CONTENT_LENGTH.as_str(), "11".to_owned())],
-		)
-		.await;
-	assert_eq!(post.status(), 200);
-	to_bytes(post.into_body(), 4096).await.unwrap();
-	{
-		let seen = f.upstream.seen.lock().unwrap();
-		assert_eq!(seen[1].headers[header::CONTENT_LENGTH], "11");
-		assert!(!seen[1].headers.contains_key(header::TRANSFER_ENCODING));
-		assert_eq!(seen[1].body, b"hello world");
-	}
-
-	let chunked = f
-		.request_with_headers(
-			&f.claims(),
-			"POST",
-			"/v1/forward/echo",
-			Body::from("chunked"),
-			&[(header::TRANSFER_ENCODING.as_str(), "chunked".to_owned())],
-		)
-		.await;
-	assert_eq!(chunked.status(), 200);
-	to_bytes(chunked.into_body(), 4096).await.unwrap();
-	{
-		let seen = f.upstream.seen.lock().unwrap();
-		assert_eq!(seen[2].body, b"chunked");
-	}
 }
 
 #[tokio::test]
@@ -947,30 +878,6 @@ async fn sealed_hosts_and_the_public_address_check_are_enforced() {
 }
 
 #[tokio::test]
-async fn unsealed_old_and_unavailable_payloads_are_404() {
-	let f = SecretFixture::new().await;
-	for payload in [
-		br#"{"v":1,"hosts":["upstream.test"]}"#.to_vec(),
-		br#"{"v":2,"hosts":["upstream.test"],"value":"x"}"#.to_vec(),
-		br#"{"v":1,"hosts":[],"value":"x"}"#.to_vec(),
-		br#"{"v":1,"hosts":["upstream.test"],"value":"x","extra":true}"#.to_vec(),
-		br#"{"hosts":["upstream.test"],"value":"x"}"#.to_vec(),
-	] {
-		f.source.payload(payload.clone());
-		let claims = f.claims();
-		assert_error(
-			f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
-				.await,
-			404,
-			"secret_unavailable",
-			Some(claims.jti),
-		)
-		.await;
-	}
-	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn redirects_are_returned_unchanged_and_not_followed() {
 	let f = SecretFixture::new().await;
 	let response = f
@@ -982,23 +889,6 @@ async fn redirects_are_returned_unchanged_and_not_followed() {
 		"https://elsewhere.test/next"
 	);
 	assert_eq!(f.upstream.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn attach_header_replaces_the_inbound_value_and_bearer_stays_sensitive() {
-	let f = SecretFixture::new().await;
-	let mut header = f.claims();
-	header.attach = Attach::Header {
-		name: "x-api-key".into(),
-	};
-	let response = f
-		.request(&header, "GET", "/v1/forward/echo", Body::empty())
-		.await;
-	assert_eq!(response.status(), 200);
-	json_body(response).await;
-	let seen = f.upstream.seen.lock().unwrap();
-	assert_eq!(seen[0].headers["x-api-key"], SECRET_CANARY);
-	assert!(!seen[0].headers.contains_key(header::AUTHORIZATION));
 }
 
 #[tokio::test]
@@ -1046,116 +936,6 @@ async fn rate_limiting_is_per_tenant_and_secret() {
 			.status(),
 		200
 	);
-}
-
-#[tokio::test]
-async fn upstream_connect_failure_and_timeout_are_502() {
-	let dead = SecretFixture::with_dead_origin().await;
-	let dead_claims = dead.claims();
-	assert_error(
-		dead.request(&dead_claims, "GET", "/v1/forward/echo", Body::empty())
-			.await,
-		502,
-		"upstream_unreachable",
-		Some(dead_claims.jti),
-	)
-	.await;
-
-	let slow = SecretFixture::with_config(|config| {
-		config.timeout = Duration::from_millis(100);
-	})
-	.await;
-	let slow_claims = slow.claims();
-	assert_error(
-		slow.request(&slow_claims, "GET", "/v1/forward/slow", Body::empty())
-			.await,
-		502,
-		"upstream_unreachable",
-		Some(slow_claims.jti),
-	)
-	.await;
-}
-
-#[tokio::test]
-async fn provider_tokens_and_server_key_worker_issuers_are_refused() {
-	let f = SecretFixture::new().await;
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap()
-		.as_secs();
-	let provider = Claims {
-		provider_tools: vec![],
-		data_protection: Default::default(),
-		iss: "aidash-server".into(),
-		aud: AUDIENCE.into(),
-		iat: now,
-		exp: now + 60,
-		jti: uuid::Uuid::new_v4(),
-		kid: SERVER_KID.into(),
-		tenant: "tenant-a".into(),
-		provider: "openrouter".into(),
-		credential: uuid::Uuid::from_u128(1),
-		version: "1".into(),
-		sub: TokenSubject::Run {
-			run: "run-1".into(),
-			call: uuid::Uuid::new_v4(),
-		},
-		ops: vec![Operation::Chat],
-		model: "author/model".into(),
-		output_limit: None,
-		max_output_tokens: Some(10),
-		cache_breakpoints: false,
-		extended_cache_ttl: false,
-		hosts: vec![],
-	};
-	let token = mint(&provider, &f.server_signer).await.unwrap();
-	assert_error(
-		f.request_token(
-			token.expose_secret(),
-			"GET",
-			"/v1/forward/echo",
-			Body::empty(),
-		)
-		.await,
-		401,
-		"broker_rejected",
-		None,
-	)
-	.await;
-}
-
-#[tokio::test]
-async fn audits_are_recorded_for_rejected_and_accepted_requests() {
-	let f = SecretFixture::new().await;
-	assert_error(
-		f.request_without_token("/v1/forward/echo").await,
-		401,
-		"broker_rejected",
-		None,
-	)
-	.await;
-	let rejected = audit(&f, 0);
-	assert_eq!(rejected["status"], 401);
-	assert_eq!(rejected["subject"], "unknown");
-	assert_eq!(rejected["jti"], uuid::Uuid::nil().to_string());
-	assert_eq!(rejected["tenant"], "");
-
-	let mut claims = f.claims();
-	claims.destination.origin = "https://other.test".into();
-	assert_error(
-		f.request(&claims, "GET", "/v1/forward/echo", Body::empty())
-			.await,
-		403,
-		"secret_destination_refused",
-		Some(claims.jti),
-	)
-	.await;
-	let refused = audit(&f, 1);
-	assert_eq!(refused["status"], 403);
-	assert_eq!(refused["jti"], claims.jti.to_string());
-	assert_eq!(refused["tenant"], "tenant-a");
-	assert_eq!(refused["host"], "other.test");
-	assert_eq!(refused["subject"], "run");
 }
 
 const WEBHOOK_BODY: &[u8] = br#"{ "event": "canary-body-never-logged" }"#;

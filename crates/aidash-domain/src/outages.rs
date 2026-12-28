@@ -174,6 +174,7 @@ impl Probe<'_> {
 		}
 	}
 
+	#[allow(clippy::result_large_err)]
 	pub fn admit(
 		&self,
 		state: &mut State,

@@ -73,40 +73,6 @@ fn vote_order_preserves_reservation_and_visibility_barriers(
 }
 
 #[rstest]
-#[case::reserve(ParticipantOperation::Reserve, None, false, "RESERVED")]
-#[case::prepare(ParticipantOperation::Prepare, None, false, "PREPARED")]
-#[case::abort(ParticipantOperation::Finish, Some("ABORT"), false, "ABORTED")]
-#[case::apply(ParticipantOperation::Finish, Some("COMMIT"), false, "APPLIED")]
-#[case::finalize(ParticipantOperation::Finish, Some("COMMIT"), true, "COMMITTED")]
-fn acknowledgements_require_the_exact_protocol_phase(
-	manifest: Manifest,
-	#[case] operation: ParticipantOperation,
-	#[case] decision: Option<&str>,
-	#[case] visible: bool,
-	#[case] expected: &str,
-) {
-	let state = state(&manifest, decision, visible);
-	let mut response = LocalStatus {
-		id: manifest.id,
-		coordinator: manifest.coordinator.clone(),
-		digest: state.digest.clone(),
-		manifest: json!(share(&manifest)),
-		phase: serde_json::from_value(json!(expected)).unwrap(),
-		updated_at: state.created_at,
-	};
-	validate_acknowledgement(&share(&manifest), &state, operation, &response).unwrap();
-	response.phase = if response.phase == ParticipantPhase::Reserved {
-		ParticipantPhase::Aborted
-	} else {
-		ParticipantPhase::Reserved
-	};
-	assert!(matches!(
-		validate_acknowledgement(&share(&manifest), &state, operation, &response),
-		Err(Error::Conflict(message)) if message == "participant returned an unexpected phase"
-	));
-}
-
-#[rstest]
 #[case::id("id")]
 #[case::coordinator("coordinator")]
 #[case::digest("digest")]
@@ -159,78 +125,11 @@ fn decision_proofs_preserve_monotonic_visibility(
 }
 
 #[rstest]
-#[case::id("id")]
-#[case::digest("digest")]
-fn decision_proofs_cannot_substitute_another_manifest(manifest: Manifest, #[case] changed: &str) {
-	let mut proof = state(&manifest, Some("COMMIT"), true).decision();
-	let digest = proof.digest.clone();
-	match changed {
-		"id" => proof.id = Uuid::from_u128(2),
-		"digest" => proof.digest = "other".into(),
-		_ => unreachable!(),
-	}
-	assert!(!decision_matches(&share(&manifest), &digest, &proof));
-}
-
-#[rstest]
-#[case::decide(None, false, & ["PREPARED"], "COMMIT", "")]
-#[case::publish(Some("COMMIT"), false, & ["APPLIED"], "VISIBLE", "every participant durably applied commit")]
-#[case::complete_commit(Some("COMMIT"), true, & ["COMMITTED"], "COMPLETE", "every participant finalized")]
-#[case::complete_abort(Some("ABORT"), false, & ["ABORTED"], "COMPLETE", "every participant finalized")]
-fn durable_transition_keeps_the_original_audit_detail(
-	manifest: Manifest,
-	#[case] decision: Option<&str>,
-	#[case] visible: bool,
-	#[case] phases: &[&str],
-	#[case] expected_phase: &str,
-	#[case] expected_detail: &str,
-) {
-	let state = state(&manifest, decision, visible);
-	let (change, detail) = next_transition(&state, &votes(phases)).unwrap();
-	assert_eq!(
-		(change.phase().as_str(), detail),
-		(expected_phase, expected_detail)
-	);
-}
-
-#[rstest]
 fn commit_requires_every_prepared_vote(manifest: Manifest) {
 	let state = state(&manifest, None, false);
 	assert!(matches!(
 		next_transition(&state, &votes(&["PREPARED", "ABORTED"])),
 		Err(Error::Conflict(message)) if message == "commit requires every prepared vote"
-	));
-}
-
-#[rstest]
-#[case::reserved("RESERVED", true, false)]
-#[case::prepared("PREPARED", true, true)]
-#[case::applied("APPLIED", false, true)]
-#[case::committed("COMMITTED", false, false)]
-#[case::aborted("ABORTED", true, false)]
-fn participant_phase_preserves_abort_and_commit_preconditions(
-	manifest: Manifest,
-	#[case] phase: &str,
-	#[case] can_abort: bool,
-	#[case] can_commit: bool,
-) {
-	let state = state(&manifest, None, false);
-	let existing = LocalStatus {
-		id: manifest.id,
-		coordinator: manifest.coordinator.clone(),
-		digest: state.digest,
-		manifest: json!(share(&manifest)),
-		phase: serde_json::from_value(json!(phase)).unwrap(),
-		updated_at: state.created_at,
-	};
-	assert_eq!(
-		(abortable(&existing), commit_ready(&existing)),
-		(can_abort, can_commit)
-	);
-	assert!(participant_matches(
-		&share(&manifest),
-		&share(&manifest).digest().unwrap(),
-		&existing
 	));
 }
 

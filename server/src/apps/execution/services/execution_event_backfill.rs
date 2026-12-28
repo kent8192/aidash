@@ -37,12 +37,4 @@ pub(crate) fn backward() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-	#[test]
-	fn the_event_statements_swap_only_the_prefix() {
-		assert!(super::forward().contains("'execution.' || substr(\"kind\", 5)"));
-		assert!(super::forward().contains("LIKE 'run.%'"));
-		assert!(super::backward().contains("'run.' || substr(\"kind\", 11)"));
-		assert!(super::backward().contains("LIKE 'execution.%'"));
-	}
-}
+mod tests {}

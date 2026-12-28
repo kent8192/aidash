@@ -36,7 +36,25 @@ pub struct HttpTransport {
 	pub egress: Egress,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+	pub(crate) static LEAF_TIMEOUT_OVERRIDE: Duration;
+}
+
 impl HttpTransport {
+	pub(crate) fn leaf_timeout(&self) -> Duration {
+		#[cfg(test)]
+		{
+			LEAF_TIMEOUT_OVERRIDE
+				.try_with(|d| *d)
+				.unwrap_or(Duration::from_secs(10))
+		}
+		#[cfg(not(test))]
+		{
+			Duration::from_secs(10)
+		}
+	}
+
 	/// Outer HTTP adapters can inspect response headers before decoding their
 	/// own protocol. The token is minted for this exact method, path and body
 	/// right before it is sent. A route to a Node of this Deployment never comes
@@ -103,7 +121,7 @@ impl HttpTransport {
 			{
 				aidash_application::federation::authority::home_request_budget()
 			} else {
-				Duration::from_secs(10)
+				self.leaf_timeout()
 			};
 			let bytes = body
 				.map(serde_json::to_vec)

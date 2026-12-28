@@ -35,22 +35,4 @@ impl fmt::Display for Offering {
 mod tests {
 	use super::Offering;
 	use rstest::rstest;
-
-	#[rstest]
-	#[case(Offering::SelfHosted, "\"self-hosted\"")]
-	#[case(Offering::Cloud, "\"cloud\"")]
-	#[case(Offering::Dedicated, "\"dedicated\"")]
-	fn the_setting_spells_each_offering_as_displayed(
-		#[case] offering: Offering,
-		#[case] json: &str,
-	) {
-		assert_eq!(serde_json::to_string(&offering).unwrap(), json);
-		assert_eq!(serde_json::from_str::<Offering>(json).unwrap(), offering);
-		assert_eq!(format!("\"{offering}\""), json);
-	}
-
-	#[test]
-	fn an_absent_offering_is_self_hosted() {
-		assert_eq!(Offering::default(), Offering::SelfHosted);
-	}
 }

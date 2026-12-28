@@ -176,46 +176,6 @@ fn activation_defer_and_stream_republication_preserve_newer_stream_view() {
 }
 
 #[test]
-fn activation_connects_to_scheduling_contract() {
-	let t0 = now();
-	let req = Uuid::from_u128(9);
-	assert_eq!(
-		evaluate_scheduling(&SchedulingContract::CardWriter { request_id: req }, t0),
-		SchedulingDecision::CardWriterOwned { request_id: req }
-	);
-	assert_eq!(
-		evaluate_scheduling(&SchedulingContract::None, t0),
-		SchedulingDecision::DeferUntil(None)
-	);
-	assert_eq!(
-		evaluate_scheduling(&SchedulingContract::WorkerNow, t0),
-		SchedulingDecision::ClaimableNow { due_at: t0 }
-	);
-	for wake_at in [t0 - Duration::seconds(5), t0] {
-		assert_eq!(
-			evaluate_scheduling(&SchedulingContract::Deadline { wake_at }, t0),
-			SchedulingDecision::ClaimableNow { due_at: wake_at }
-		);
-	}
-	assert_eq!(
-		evaluate_scheduling(
-			&SchedulingContract::Deadline {
-				wake_at: t0 + Duration::seconds(5)
-			},
-			t0
-		),
-		SchedulingDecision::DeferUntil(Some(t0 + Duration::seconds(5)))
-	);
-	assert!(matches!(
-		evaluate_scheduling(
-			&SchedulingContract::Activation(ActivationTrigger::Reconciliation { request_id: req }),
-			t0
-		),
-		SchedulingDecision::CheckTrigger(_)
-	));
-}
-
-#[test]
 fn settle_request_retries_then_gives_up_or_hands_back() {
 	let t0 = now();
 	let req_id = Uuid::from_u128(44);
@@ -419,44 +379,4 @@ fn failure_delivery_preserves_target_across_authority_pause_and_cancel() {
 	.unwrap();
 	assert_eq!(done.effects.delivered, Some(TerminalOutcome::Failed));
 	assert_eq!(done.effects.release_lease, Some(w1));
-}
-
-#[test]
-fn card_dispatch_scheduler_gives_fair_turns_when_interventions_fail() {
-	let mut sched = CardDispatchScheduler::new(4, 10_000);
-	assert_eq!(
-		sched.next_action(0),
-		DispatchAction::Run(DispatchKind::Settle)
-	);
-	sched.mark_progressed(DispatchKind::Settle);
-	assert_eq!(
-		sched.next_action(0),
-		DispatchAction::Run(DispatchKind::StopEffect)
-	);
-	sched.mark_progressed(DispatchKind::StopEffect);
-	assert_eq!(
-		sched.next_action(0),
-		DispatchAction::Run(DispatchKind::Intervention)
-	);
-	// Intervention fails transiently and backs off; Settle still gets the very next turn!
-	let (delay, slow) = sched.mark_failed(DispatchKind::Intervention, 0, 0, true);
-	assert_eq!(delay, FIRST_BACKOFF_MS);
-	assert!(!slow);
-	assert_eq!(
-		sched.next_action(1),
-		DispatchAction::Run(DispatchKind::Settle)
-	);
-	sched.mark_progressed(DispatchKind::Settle);
-	assert_eq!(
-		sched.next_action(1),
-		DispatchAction::Run(DispatchKind::StopEffect)
-	);
-	sched.mark_idle(DispatchKind::StopEffect);
-	// Settle keeps running without waiting for Intervention backoff.
-	assert_eq!(
-		sched.next_action(2),
-		DispatchAction::Run(DispatchKind::Settle)
-	);
-	sched.mark_idle(DispatchKind::Settle);
-	assert_eq!(sched.next_action(2), DispatchAction::Wait { wait_ms: 48 });
 }

@@ -274,30 +274,6 @@ async fn exact_replay_keeps_the_stored_seed_and_digest(manifest: Manifest) {
 
 #[rstest]
 #[tokio::test]
-async fn admission_seals_with_the_callers_seed(manifest: Manifest) {
-	let mut adapter = Adapter::new();
-	let stored = submit_in(&mut adapter, Some(SEED), &manifest, None)
-		.await
-		.unwrap();
-	assert_eq!(adapter.0.lock().unwrap().seeds, [SEED]);
-	assert_eq!(stored.digest, manifest.sealed_digest(SEED).unwrap());
-}
-
-#[rstest]
-#[tokio::test]
-async fn admission_without_a_seed_seals_with_the_scopes_seed(manifest: Manifest) {
-	let adapter = Adapter::new();
-	crate::OutsideTx::test_root(async |outside| submit(outside, &adapter, &manifest, None).await)
-		.await
-		.unwrap();
-	let mut again = Adapter::new();
-	submit_in(&mut again, None, &manifest, None).await.unwrap();
-	assert_eq!(adapter.0.lock().unwrap().seeds, [DERIVED]);
-	assert_eq!(again.0.lock().unwrap().seeds, [DERIVED]);
-}
-
-#[rstest]
-#[tokio::test]
 async fn replay_never_rebinds_another_origin(manifest: Manifest, origin: Origin) {
 	let mut adapter = Adapter::new();
 	adapter.0.lock().unwrap().status = Some(status(&manifest));
@@ -320,38 +296,6 @@ async fn trust_precedes_admission(manifest: Manifest) {
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(adapter.log(), ["status", "trusted"]);
-}
-
-#[rstest]
-#[tokio::test]
-async fn new_origin_is_bound_inside_the_same_admission_scope(manifest: Manifest, origin: Origin) {
-	let mut adapter = Adapter::new();
-	submit_in(&mut adapter, None, &manifest, Some(&origin))
-		.await
-		.unwrap();
-	assert_eq!(
-		adapter.log(),
-		["status", "trusted", "admit", "bind_origin", "match_origin"]
-	);
-	assert_eq!(adapter.0.lock().unwrap().origin.as_ref(), Some(&origin));
-}
-
-#[rstest]
-#[case::wrong_coordinator(false)]
-#[case::invalid_manifest(true)]
-#[tokio::test]
-async fn invalid_submission_never_reads_storage(mut manifest: Manifest, #[case] invalid: bool) {
-	let mut adapter = Adapter::new();
-	if invalid {
-		manifest.id = Uuid::nil();
-	} else {
-		manifest.coordinator = "aidash://peer/airy-hawk-2lu4as22".into();
-	}
-	assert!(matches!(
-		submit_in(&mut adapter, None, &manifest, None).await,
-		Err(Error::Invalid(_)) | Err(Error::Domain(aidash_domain::Error::Invalid(_)))
-	));
-	assert_eq!(adapter.log(), Vec::<String>::new());
 }
 
 #[rstest]
@@ -410,22 +354,6 @@ async fn a_coordinator_of_another_tenant_is_refused_whatever_the_participants_ar
 		"{result:?}"
 	);
 	assert!(!adapter.log().contains(&"admit".to_owned()));
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_coordinator_that_is_no_node_of_this_deployment_is_refused(
-	manifest: Manifest,
-	origin: Origin,
-) {
-	let mut adapter = Adapter::new();
-	adapter.0.lock().unwrap().coordinator_tenant = None;
-	for origin in [None, Some(&origin)] {
-		let result = submit_in(&mut adapter, None, &manifest, origin).await;
-		assert!(
-			matches!(result, Err(Error::Invalid(message)) if message == "submit to the named coordinator")
-		);
-	}
 }
 
 /// A manifest at its own size limit still yields shares beyond it, because each

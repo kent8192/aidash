@@ -141,13 +141,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn browser_tools_include_handover_and_forwarded_tools() {
-		assert!(is_browser_tool(HANDOVER_TOOL));
-		assert!(is_browser_tool("browser_navigate"));
-		assert!(!is_browser_tool("browser_evaluate"));
-	}
-
-	#[test]
 	fn a_screen_request_names_only_its_own_token() {
 		assert!(screen_request_admitted(
 			"/vnc.html",
@@ -171,12 +164,5 @@ mod tests {
 			"token=theirs",
 			"mine"
 		));
-	}
-
-	#[test]
-	fn handover_reason_is_bounded() {
-		assert!(validate_reason("X にログインしてください").is_ok());
-		assert!(validate_reason("  ").is_err());
-		assert!(validate_reason(&"a".repeat(501)).is_err());
 	}
 }

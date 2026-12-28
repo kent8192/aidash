@@ -18,7 +18,7 @@ impl HttpTransport {
 		body: Option<&impl Serialize>,
 	) -> Result<T> {
 		let value = body.map(serde_json::to_value).transpose()?;
-		tokio::time::timeout(Duration::from_secs(10), async {
+		tokio::time::timeout(self.leaf_timeout(), async {
 			let route = route.await?;
 			let response = self.send(&route, method, path, value.as_ref()).await?;
 			let status = response.status();

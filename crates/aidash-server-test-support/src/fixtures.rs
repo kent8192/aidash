@@ -2144,14 +2144,17 @@ pub async fn pause_leased_question(
 ) {
 	use aidash_domain::run_state::WaitingState;
 	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
-	let question = home
-		.human_request(
+	let question = aidash_server::database::test_root(async |outside| {
+		home.human_request(
+			outside,
 			"QUESTION",
 			"Proceed?",
 			&format!("{}:resume-question", run.id),
 		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(question.run_id, run.id);
 	run.suspend(|resume| WaitingState::Human {
 		request_id: question.id,

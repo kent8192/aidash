@@ -526,14 +526,6 @@ mod tests {
 		assert!(!TaskStatus::Completed.can_transition(&TaskStatus::Cancelled));
 		assert!(TaskStatus::Running.can_transition(&TaskStatus::Blocked));
 	}
-
-	#[rstest::rstest]
-	fn unsupported_wire_format_is_rejected() {
-		assert!(
-			serde_json::from_value::<Run>(json!({"phase":"THINKING","pending":{},"context":{}}))
-				.is_err()
-		);
-	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

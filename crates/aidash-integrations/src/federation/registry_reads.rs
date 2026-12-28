@@ -12,7 +12,7 @@ use std::time::Duration;
 impl RegistryTransport for HttpTransport {
 	async fn verify(&self, route: &Route, references: &[Reference]) -> Verification {
 		let response = tokio::time::timeout(
-			Duration::from_secs(10),
+			self.leaf_timeout(),
 			self.send(
 				route,
 				"POST",

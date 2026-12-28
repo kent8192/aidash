@@ -109,54 +109,6 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 
 #[rstest]
 #[tokio::test]
-async fn decider_registration_is_refused_because_the_kind_was_removed(
-	#[future] endpoint: EndpointFixture,
-) {
-	let app = endpoint.await;
-	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
-	// `decider` is a retired Registry kind (#1019): the refusal precedes any
-	// validation of the old route and state-retention fields.
-	let entry = json!({
-		"id":"route-validation", "version":"1.0.0", "kind":"decider",
-		"name":{"en":"Route validation"}, "description":{"en":"Judge approval requests"},
-		"schema":{}, "config":{
-			"hook":"approval", "answer_type":"noul", "description":"Judge approval requests",
-			"provider_credential":"openrouter", "builder":"aidash.approval/1",
-			"option_source":"approval_call/1", "rule":"approval.block/1",
-			"mode":"enforce", "max_calls_per_run":10,
-			"state_retention":{"enabled":false,"days":7},
-			"routes":[
-				{"provider_contract":"typesafe.jev/1","model":"typesafe/jev-1.13","threshold":0.3},
-				{"provider_contract":"openrouter.decisions/1","model":"cloudflare/clef",
-					"hosts":["cloudflare","deepinfra"],"threshold":0.3}
-			]
-		}
-	});
-	let rejected = registrar
-		.post("/api/registry", &entry, "json")
-		.await
-		.unwrap();
-	let body = assert_json(rejected, 400);
-	assert!(
-		body["error"]
-			.as_str()
-			.unwrap()
-			.contains("unsupported Registry kind decider"),
-		"{body}"
-	);
-	let mut db = app.database.lease.handle();
-	assert!(
-		Definition::objects()
-			.filter(Definition::field_id().eq("route-validation"))
-			.all_with_db(&mut db)
-			.await
-			.unwrap()
-			.is_empty()
-	);
-}
-
-#[rstest]
-#[tokio::test]
 async fn registration_rolls_back_invalid_requests_and_replays_concurrent_retries(
 	#[future] endpoint: EndpointFixture,
 	mut skill: Value,

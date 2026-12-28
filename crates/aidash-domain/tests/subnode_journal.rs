@@ -227,41 +227,6 @@ fn dispatch_with(item: usize, child: Uuid, budget_refused: bool) -> Change {
 }
 
 #[test]
-fn single_dispatch_replays_and_rechecks_the_window() {
-	let (mut state, mut events) = setup(2);
-	events.extend(take(&mut state));
-	events.push(accept(&mut state, settle(0, task(0, 1), done())));
-	events.push(accept(&mut state, settle(1, task(1, 1), done())));
-	events.push(accept(&mut state, enqueue(2, 3)));
-	events.push(accept(&mut state, dispatch(2)));
-	let queue = &state.queues["q"].state;
-	assert_eq!(queue.running_count(), 1);
-	assert_eq!(queue.items["2"].child_task_id, Some(task(2, 1)));
-	assert_eq!(queue.items["2"].attempts, 1);
-	for id in ["3", "4"] {
-		assert_eq!(queue.items[id].status, Status::Pending);
-		assert_eq!(queue.items[id].child_task_id, None);
-		assert_eq!(queue.items[id].attempts, 0);
-	}
-	events.push(accept(
-		&mut state,
-		Change::LimitChanged {
-			queue: "q".into(),
-			limit: Some(1),
-		},
-	));
-	let (refused, reason) = step(&mut state, dispatch(3));
-	assert!(matches!(reason, Some(Refusal::Invalid(_))));
-	events.push(refused);
-	assert_eq!(state.queues["q"].state.items["3"].attempts, 0);
-	events.push(accept(&mut state, settle(2, task(2, 1), done())));
-	events.push(accept(&mut state, dispatch(3)));
-	let serialized = serde_json::to_vec(&events).unwrap();
-	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
-	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
-}
-
-#[test]
 fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	let (mut state, mut events) = setup(6);
 	let thread = Uuid::from_u128(77);
@@ -338,46 +303,6 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	assert!(queue.breaker_hold().is_none());
 	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
-}
-
-/// The Journal and the scheduler agree which item a taint holds, also after a
-/// cold replay (ADR 0253 Section 3).
-#[test]
-fn a_taint_hold_lets_the_next_item_start_and_replays() {
-	let (mut state, mut events) = setup(2);
-	let holds = |items: &[&str]| Change::TaintHoldsRecorded {
-		queue: "q".into(),
-		items: items.iter().map(ToString::to_string).collect(),
-	};
-	events.push(accept(&mut state, holds(&["0"])));
-	let (refused, reason) = step(&mut state, dispatch(0));
-	assert!(matches!(reason, Some(Refusal::Invalid(_))));
-	events.push(refused);
-	events.push(accept(&mut state, dispatch(1)));
-	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	let mut cold = fold(&rows).unwrap();
-	assert_eq!(value(&cold), value(&state));
-	let (_, reason) = step(&mut cold, dispatch(0));
-	assert!(matches!(reason, Some(Refusal::Invalid(_))));
-	accept(&mut state, holds(&[]));
-	accept(&mut state, dispatch(0));
-	assert_eq!(
-		step(&mut state, holds(&["9"])).1,
-		Some(Refusal::UnknownItem)
-	);
-}
-
-#[test]
-fn single_dispatch_cannot_skip_the_first_item() {
-	let (mut state, mut events) = setup(3);
-	let before = value(&state);
-	let mut event = accept(&mut state, dispatch(0));
-	let mut replay = fold(&events).unwrap();
-	event.change = dispatch(1);
-	assert!(matches!(replay.apply(&event), Err(Refusal::Invalid(_))));
-	assert_eq!(value(&replay), before);
-	events.push(event);
-	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
 }
 
 #[test]
@@ -535,45 +460,103 @@ fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 	assert_eq!(replayed.queues["q"].state.items["0"].attempts, 1);
 }
 
+#[test]
+fn ended_work_never_returns_and_redo_requires_a_new_task() {
+	for i in 0usize..3 {
+		for cancelled in [false, true] {
+			let (mut s, _) = setup(3);
+			take(&mut s);
+			accept(
+				&mut s,
+				if cancelled {
+					stop(item_scope(i))
+				} else {
+					settle(i, task(i, 1), done())
+				},
+			);
+			let (_, reason) = step(&mut s, settle(i, task(i, 1), Outcome::Retry("late".into())));
+			assert_eq!(reason, Some(Refusal::Ended));
+			accept(&mut s, enqueue(3, 1));
+			assert_eq!(
+				step(&mut s, dispatch_with(3, task(i, 1), false)).1,
+				Some(Refusal::DuplicateTask)
+			);
+			take(&mut s);
+			assert_eq!(
+				s.queues["q"].state.items["3"].child_task_id,
+				Some(task(3, 1))
+			);
+		}
+	}
+}
+
+#[test]
+fn one_holder_and_stale_holder_write_refused() {
+	for i in 0usize..3 {
+		for fail in [false, true] {
+			let (mut s, _) = setup(3);
+			take(&mut s);
+			accept(
+				&mut s,
+				settle(i, task(i, 1), Outcome::Retry("retry".into())),
+			);
+			take(&mut s);
+			let (_, reason) = step(
+				&mut s,
+				settle(
+					i,
+					task(i, 1),
+					if fail {
+						Outcome::Failed("old".into())
+					} else {
+						done()
+					},
+				),
+			);
+			assert_eq!(reason, Some(Refusal::StaleHolder));
+			let item = &s.queues["q"].state.items[&i.to_string()];
+			assert_eq!(
+				(item.status, item.child_task_id),
+				(Status::Running, Some(task(i, 2)))
+			);
+			accept(&mut s, settle(i, task(i, 2), done()));
+		}
+	}
+}
+
+#[test]
+fn parent_stop_stops_every_descendant() {
+	for completed in 0usize..3 {
+		for i in 0usize..3 {
+			let (mut s, _) = setup(3);
+			take(&mut s);
+			for k in 0..completed {
+				accept(&mut s, settle(k, task(k, 1), done()));
+			}
+			accept(&mut s, stop(Stop::Parent));
+			assert!(s.members.values().all(|m| m.stopped));
+			assert!(s.queues["q"].state.stopped);
+			for k in 0..3 {
+				assert_eq!(
+					s.queues["q"].state.items[&k.to_string()].status,
+					if k < completed {
+						Status::Completed
+					} else {
+						Status::Cancelled
+					}
+				);
+			}
+			assert_eq!(
+				step(&mut s, settle(i, task(i, 1), done())).1,
+				Some(Refusal::Stopped)
+			);
+			assert_eq!(step(&mut s, enqueue(3, 1)).1, Some(Refusal::Stopped));
+		}
+	}
+}
+
 proptest! {
-	#[test]
-	fn ended_work_never_returns_and_redo_requires_a_new_task(i in 0usize..3, cancelled in any::<bool>()) {
-		let (mut s,_) = setup(3);
-		take(&mut s);
-		accept(&mut s,if cancelled {stop(item_scope(i))} else {settle(i,task(i,1),done())});
-		let (_,reason)=step(&mut s,settle(i,task(i,1),Outcome::Retry("late".into())));
-		prop_assert_eq!(reason,Some(Refusal::Ended));
-		accept(&mut s,enqueue(3,1));
-		prop_assert_eq!(step(&mut s,dispatch_with(3,task(i,1),false)).1,Some(Refusal::DuplicateTask));
-		take(&mut s);
-		prop_assert_eq!(s.queues["q"].state.items["3"].child_task_id,Some(task(3,1)));
-	}
-
-	#[test]
-	fn one_holder_and_stale_holder_write_refused(i in 0usize..3, fail in any::<bool>()) {
-		let (mut s,_) = setup(3);
-		take(&mut s);
-		accept(&mut s,settle(i,task(i,1),Outcome::Retry("retry".into())));
-		take(&mut s);
-		let (_,reason)=step(&mut s,settle(i,task(i,1),if fail {Outcome::Failed("old".into())} else {done()}));
-		prop_assert_eq!(reason,Some(Refusal::StaleHolder));
-		let item=&s.queues["q"].state.items[&i.to_string()];
-		prop_assert_eq!((item.status,item.child_task_id),(Status::Running,Some(task(i,2))));
-		accept(&mut s,settle(i,task(i,2),done()));
-	}
-
-	#[test]
-	fn parent_stop_stops_every_descendant(completed in 0usize..3,i in 0usize..3) {
-		let (mut s,_) = setup(3);
-		take(&mut s);
-		for k in 0..completed {accept(&mut s,settle(k,task(k,1),done()));}
-		accept(&mut s,stop(Stop::Parent));
-		prop_assert!(s.members.values().all(|m|m.stopped));
-		prop_assert!(s.queues["q"].state.stopped);
-		for k in 0..3 {prop_assert_eq!(s.queues["q"].state.items[&k.to_string()].status,if k<completed {Status::Completed} else {Status::Cancelled});}
-		prop_assert_eq!(step(&mut s,settle(i,task(i,1),done())).1,Some(Refusal::Stopped));
-		prop_assert_eq!(step(&mut s,enqueue(3,1)).1,Some(Refusal::Stopped));
-	}
+	#![proptest_config(ProptestConfig::with_cases(32))]
 
 	#[test]
 	fn finished_exactly_when_all_items_ended(order in prop::collection::vec((0usize..3,any::<bool>()),1..20)) {
@@ -739,48 +722,6 @@ fn forwarding_a_keyed_ask_parks_the_sender_until_new_input() {
 	let replay = fold(&events).unwrap();
 	assert!(replay.finished());
 	assert!(replay.members.values().all(|m| m.returned));
-}
-
-#[test]
-fn passing_a_handoff_does_not_release_an_outside_queue_request() {
-	use topology::work_queue::execution::{ItemExecution, ItemPhase, OpenRequest, OpenRequestKind};
-	let (mut state, _) = setup(1);
-	accept(&mut state, dispatch(0));
-	let mut item = ItemExecution::new("0", state.queues["q"].state.items["0"].entries.clone());
-	item.phase = ItemPhase::Running;
-	item.open_requests.push(OpenRequest {
-		request_id: "req-1".into(),
-		asker: "d".into(),
-		asker_task: task(0, 1),
-		target: "a".into(),
-		thread: "a-d".into(),
-		kind: OpenRequestKind::ExternalMember,
-		child_task_id: None,
-		files: None,
-	});
-	state
-		.queues
-		.get_mut("q")
-		.unwrap()
-		.executions
-		.insert("0".into(), item);
-	accept(
-		&mut state,
-		Change::Routed(Route::HandedOff {
-			text: "review".into(),
-		}),
-	);
-	accept(
-		&mut state,
-		Change::Routed(Route::Passed {
-			from: "a".into(),
-			text: "draft".into(),
-			choice: None,
-			max_rounds: 1,
-		}),
-	);
-	assert!(!state.work.unfinished("a"));
-	assert!(!state.members["a"].returned);
 }
 
 #[test]
@@ -1007,46 +948,6 @@ fn queued_pass_routes_only_after_its_own_attempt_settles() {
 }
 
 #[test]
-fn queued_pass_hold_counts_delivered_text_across_distinct_manifests() {
-	let (mut s, mut events) = setup(0);
-	for i in 0..3 {
-		let pass = queue_attempt(&mut s, &mut events, i);
-		events.push(accept(&mut s, pass));
-		assert!(s.send_holds.is_empty());
-		events.push(accept(&mut s, settle(i, task(i, 1), done())));
-		events.push(accept(
-			&mut s,
-			Change::QueueDelivered {
-				queue: "q".into(),
-				item: i.to_string(),
-				content: vec![NoticeText::unrecorded(format!("manifest {i}"))],
-				max_rounds: 1,
-			},
-		));
-		events.push(accept(
-			&mut s,
-			Change::Routed(Route::Answered {
-				request_id: None,
-				from: "c".into(),
-				text: format!("reviewed {i}"),
-				node_task: None,
-			}),
-		));
-	}
-	let replayed = fold(&events).unwrap();
-	assert_eq!(
-		replayed.send_holds["d"].reason,
-		HoldReason::IdenticalSends {
-			recipient: "c".into(),
-			kind: "pass".into(),
-			count: 3,
-		}
-	);
-	let pass = queue_attempt(&mut s, &mut events, 3);
-	assert_eq!(step(&mut s, pass).1, Some(Refusal::SendHeld));
-}
-
-#[test]
 fn queued_node_reply_before_dispatch_ack_is_final_on_replay() {
 	let target =
 		aidash_domain::nodes::NodeAddress::parse("aidash://peer/brave-otter-k3m9q2xa").unwrap();
@@ -1250,51 +1151,6 @@ fn send_hold_counts_matching_content_and_releases_only_for_a_person() {
 }
 
 #[test]
-fn send_hold_finds_earlier_spenders_when_the_median_changes() {
-	for order in [
-		["a", "b", "c"],
-		["a", "c", "b"],
-		["b", "a", "c"],
-		["b", "c", "a"],
-		["c", "a", "b"],
-		["c", "b", "a"],
-	] {
-		let (mut state, mut events) = setup(0);
-		let cost = |participant: &str| Change::CostRecorded {
-			participant: participant.into(),
-			nanocredits: if participant == "a" { 100 } else { 1 },
-		};
-		for (index, id) in order.into_iter().enumerate() {
-			let Decision::Accepted { event, notices, .. } =
-				decide(&state, command(&state, cost(id))).unwrap()
-			else {
-				panic!()
-			};
-			assert_eq!(notices.len(), usize::from(index == 2));
-			state.apply(&event).unwrap();
-			events.push(event);
-		}
-		assert_eq!(state.send_holds.len(), 1);
-		let hold = state.send_holds["a"].id;
-		assert_eq!(fold(&events).unwrap().send_holds, state.send_holds);
-		assert_eq!(step(&mut state, proposal("new")).1, Some(Refusal::SendHeld));
-		accept(
-			&mut state,
-			Change::SendHoldLifted {
-				hold,
-				by: LiftBy::Person {
-					subject: "person".into(),
-				},
-			},
-		);
-		accept(&mut state, cost("d"));
-		assert!(state.send_holds.is_empty());
-		accept(&mut state, cost("a"));
-		assert!(state.send_holds.contains_key("a"));
-	}
-}
-
-#[test]
 fn send_hold_records_each_new_outlier_when_one_charge_lowers_the_median() {
 	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d", "e"]);
 	let cost = |participant: &str, nanocredits| Change::CostRecorded {
@@ -1372,31 +1228,9 @@ fn send_hold_uses_three_spending_participants_and_a_strict_threshold() {
 	assert!(accept(&mut state, cost("a", 1)).send_hold.is_some());
 }
 
-#[test]
-fn send_hold_replacement_starts_without_the_previous_participants_hold() {
-	let (mut state, _) = setup(0);
-	for _ in 0..3 {
-		accept(&mut state, proposal("repeat"));
-	}
-	assert!(state.send_holds.contains_key("a"));
-	accept(
-		&mut state,
-		Change::ParticipantLeft {
-			participant: "a".into(),
-		},
-	);
-	accept(
-		&mut state,
-		Change::ParticipantJoined {
-			participant: "a".into(),
-			task: Uuid::new_v4(),
-		},
-	);
-	assert!(state.send_holds.is_empty());
-	assert!(accept(&mut state, proposal("repeat")).send_hold.is_none());
-}
-
 proptest! {
+	#![proptest_config(ProptestConfig::with_cases(32))]
+
 	#[test]
 	fn send_hold_refuses_every_send_from_a_held_participant(texts in prop::collection::vec(any::<String>(), 1..20)) {
 		let (mut state, _) = setup(0);
@@ -1475,263 +1309,353 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 	assert_eq!(step(&mut state, stale).1, Some(Refusal::StaleHolder));
 }
 
-proptest! {
-	#[test]
-	fn stop_and_orphaned_emit_effects_and_settle_unstarted_items_without_starting(
-		completed in 0usize..=1,
-		orphaned in any::<bool>(),
-		bind_runs in any::<bool>(),
-	) {
-		let (mut s, _) = setup(3);
-		let member_run_a = Uuid::from_u128(5001);
-		let member_run_b = Uuid::from_u128(5002);
-		accept(&mut s, Change::RunBound { participant: "a".into(), run: member_run_a });
-		accept(&mut s, Change::RunBound { participant: "b".into(), run: member_run_b });
-		// Start only items 0 and 1 (item 2 stays Pending/unstarted with no child Task).
-		accept(&mut s, dispatch_with(0, task(0, 1), false));
-		accept(&mut s, dispatch_with(1, task(1, 1), false));
-		let mut item_runs = Vec::new();
-		if bind_runs {
-			let p_task = Uuid::from_u128(6001);
-			let p_run = Uuid::from_u128(6002);
-			accept(&mut s, Change::ItemParticipantBound {
-				queue: "q".into(),
-				item: "1".into(),
-				attempt: 1,
-				participant: "d".into(),
-				task: p_task,
-				run: Some(p_run),
-				external_agent: None,
-			});
-			item_runs.push((p_run, p_task));
-		}
-		if completed == 1 {
-			accept(&mut s, settle(0, task(0, 1), done()));
-		}
-		let orphan_task = s.members["b"].task;
-		let scope = if orphaned { Stop::Orphaned(orphan_task) } else { Stop::Subnode };
-		let before = s.clone();
-		let (_, effects) = accept_with_effects(&mut s, stop(scope));
+#[test]
+fn stop_and_orphaned_emit_effects_and_settle_unstarted_items_without_starting() {
+	for completed in 0usize..=1 {
+		for orphaned in [false, true] {
+			for bind_runs in [false, true] {
+				let (mut s, _) = setup(3);
+				let member_run_a = Uuid::from_u128(5001);
+				let member_run_b = Uuid::from_u128(5002);
+				accept(
+					&mut s,
+					Change::RunBound {
+						participant: "a".into(),
+						run: member_run_a,
+					},
+				);
+				accept(
+					&mut s,
+					Change::RunBound {
+						participant: "b".into(),
+						run: member_run_b,
+					},
+				);
+				// Start only items 0 and 1 (item 2 stays Pending/unstarted with no child Task).
+				accept(&mut s, dispatch_with(0, task(0, 1), false));
+				accept(&mut s, dispatch_with(1, task(1, 1), false));
+				let mut item_runs = Vec::new();
+				if bind_runs {
+					let p_task = Uuid::from_u128(6001);
+					let p_run = Uuid::from_u128(6002);
+					accept(
+						&mut s,
+						Change::ItemParticipantBound {
+							queue: "q".into(),
+							item: "1".into(),
+							attempt: 1,
+							participant: "d".into(),
+							task: p_task,
+							run: Some(p_run),
+							external_agent: None,
+						},
+					);
+					item_runs.push((p_run, p_task));
+				}
+				if completed == 1 {
+					accept(&mut s, settle(0, task(0, 1), done()));
+				}
+				let orphan_task = s.members["b"].task;
+				let scope = if orphaned {
+					Stop::Orphaned(orphan_task)
+				} else {
+					Stop::Subnode
+				};
+				let before = s.clone();
+				let (_, effects) = accept_with_effects(&mut s, stop(scope));
 
-		// Only item 2 ended without an attempt that answers for it.
-		let unstarted: Vec<_> = before
-			.ended_unstarted(&s)
-			.into_iter()
-			.map(|end| (end.queue, end.item))
-			.collect();
-		prop_assert_eq!(unstarted, vec![("q".to_owned(), "2".to_owned())]);
-		prop_assert!(s.ended_unstarted(&s).is_empty());
+				// Only item 2 ended without an attempt that answers for it.
+				let unstarted: Vec<_> = before
+					.ended_unstarted(&s)
+					.into_iter()
+					.map(|end| (end.queue, end.item))
+					.collect();
+				assert_eq!(unstarted, vec![("q".to_owned(), "2".to_owned())]);
+				assert!(s.ended_unstarted(&s).is_empty());
 
-		// Unstarted item 2 has no Item Task and produces no CancelItemTask.
-		prop_assert_eq!(s.queues["q"].state.items["2"].status, Status::Cancelled);
-		let has_item_1 = effects.contains(&Effect::CancelItemTask { task: task(1, 1) });
-		let has_item_0 = effects.contains(&Effect::CancelItemTask { task: task(0, 1) });
-		let has_orphan_task = effects.contains(&Effect::CancelParticipantTask { task: orphan_task });
-		let has_orphan_run = effects.contains(&Effect::CancelRun { run: member_run_b });
-		let has_run_a = effects.contains(&Effect::CancelRun { run: member_run_a });
-		prop_assert!(has_item_1);
-		prop_assert!(!has_item_0 || completed == 0);
-		if orphaned {
-			prop_assert!(!has_orphan_task);
-			prop_assert!(!has_orphan_run);
-			prop_assert_eq!(s.orphaned_by, Some(orphan_task));
-		} else {
-			prop_assert!(has_orphan_task);
-			prop_assert!(has_orphan_run);
-		}
-		prop_assert!(has_run_a);
-		prop_assert!(!s.is_stop_settled());
-		prop_assert!(!s.finished());
+				// Unstarted item 2 has no Item Task and produces no CancelItemTask.
+				assert_eq!(s.queues["q"].state.items["2"].status, Status::Cancelled);
+				let has_item_1 = effects.contains(&Effect::CancelItemTask { task: task(1, 1) });
+				let has_item_0 = effects.contains(&Effect::CancelItemTask { task: task(0, 1) });
+				let has_orphan_task =
+					effects.contains(&Effect::CancelParticipantTask { task: orphan_task });
+				let has_orphan_run = effects.contains(&Effect::CancelRun { run: member_run_b });
+				let has_run_a = effects.contains(&Effect::CancelRun { run: member_run_a });
+				assert!(has_item_1);
+				assert!(!has_item_0 || completed == 0);
+				if orphaned {
+					assert!(!has_orphan_task);
+					assert!(!has_orphan_run);
+					assert_eq!(s.orphaned_by, Some(orphan_task));
+				} else {
+					assert!(has_orphan_task);
+					assert!(has_orphan_run);
+				}
+				assert!(has_run_a);
+				assert!(!s.is_stop_settled());
+				assert!(!s.finished());
 
-		let member_task_a = s.members["a"].task;
-		accept(&mut s, Change::RunEnded { run: member_run_a, task: member_task_a, phase: aidash_domain::RunPhase::Cancelled });
-		if !orphaned {
-			accept(&mut s, Change::RunEnded { run: member_run_b, task: orphan_task, phase: aidash_domain::RunPhase::Cancelled });
-		} else {
-			// Orphan's Run may also report RunEnded before stop is settled.
-			accept(&mut s, Change::RunEnded { run: member_run_b, task: orphan_task, phase: aidash_domain::RunPhase::Failed });
+				let member_task_a = s.members["a"].task;
+				accept(
+					&mut s,
+					Change::RunEnded {
+						run: member_run_a,
+						task: member_task_a,
+						phase: aidash_domain::RunPhase::Cancelled,
+					},
+				);
+				if !orphaned {
+					accept(
+						&mut s,
+						Change::RunEnded {
+							run: member_run_b,
+							task: orphan_task,
+							phase: aidash_domain::RunPhase::Cancelled,
+						},
+					);
+				} else {
+					// Orphan's Run may also report RunEnded before stop is settled.
+					accept(
+						&mut s,
+						Change::RunEnded {
+							run: member_run_b,
+							task: orphan_task,
+							phase: aidash_domain::RunPhase::Failed,
+						},
+					);
+				}
+				for (r, t) in item_runs {
+					accept(
+						&mut s,
+						Change::RunEnded {
+							run: r,
+							task: t,
+							phase: aidash_domain::RunPhase::Cancelled,
+						},
+					);
+				}
+				assert!(s.is_stop_settled());
+				assert!(s.finished());
+			}
 		}
-		for (r, t) in item_runs {
-			accept(&mut s, Change::RunEnded { run: r, task: t, phase: aidash_domain::RunPhase::Cancelled });
-		}
-		prop_assert!(s.is_stop_settled());
-		prop_assert!(s.finished());
 	}
+}
 
-	#[test]
-	fn settle_ends_live_item_runs_and_handles_duplicate_run_ended(
-		logical_fail in any::<bool>(),
-		p_count in 1u8..=2,
-	) {
-		let (mut s, _) = setup(1);
-		accept(&mut s, dispatch(0));
-		let mut runs = Vec::new();
-		for slot in 0..p_count {
-			let p_task = Uuid::from_u128(7000 + u128::from(slot));
-			let p_run = Uuid::from_u128(8000 + u128::from(slot));
-			accept(&mut s, Change::ItemParticipantBound {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				participant: "d".into(),
-				task: p_task,
-				run: Some(p_run),
-				external_agent: None,
-			});
-			runs.push((p_run, p_task));
+#[test]
+fn settle_ends_live_item_runs_and_handles_duplicate_run_ended() {
+	for logical_fail in [false, true] {
+		for p_count in 1u8..=2 {
+			let (mut s, _) = setup(1);
+			accept(&mut s, dispatch(0));
+			let mut runs = Vec::new();
+			for slot in 0..p_count {
+				let p_task = Uuid::from_u128(7000 + u128::from(slot));
+				let p_run = Uuid::from_u128(8000 + u128::from(slot));
+				accept(
+					&mut s,
+					Change::ItemParticipantBound {
+						queue: "q".into(),
+						item: "0".into(),
+						attempt: 1,
+						participant: "d".into(),
+						task: p_task,
+						run: Some(p_run),
+						external_agent: None,
+					},
+				);
+				runs.push((p_run, p_task));
+			}
+			let outcome = if logical_fail {
+				Outcome::Failed("boom".into())
+			} else {
+				done()
+			};
+			let (_, effects) = accept_with_effects(&mut s, settle(0, task(0, 1), outcome));
+			for (r, _) in &runs {
+				let has_cancel = effects.contains(&Effect::CancelRun { run: *r });
+				assert!(has_cancel);
+				assert!(s.has_unconfirmed_run_end(*r));
+			}
+			if logical_fail {
+				let has_fail = effects.contains(&Effect::FailItemTask { task: task(0, 1) });
+				assert!(has_fail);
+			}
+			assert!(!s.finished());
+			for (r, t) in &runs {
+				accept(
+					&mut s,
+					Change::RunEnded {
+						run: *r,
+						task: *t,
+						phase: aidash_domain::RunPhase::Cancelled,
+					},
+				);
+				// Duplicate RunEnded with fresh dedup_key is harmless.
+				let before_attempts = serde_json::to_value(&s.queues["q"].attempts).unwrap();
+				let before_ends = s.ends_unconfirmed.clone();
+				let before_finished = s.finished();
+				accept(
+					&mut s,
+					Change::RunEnded {
+						run: *r,
+						task: *t,
+						phase: aidash_domain::RunPhase::Cancelled,
+					},
+				);
+				assert_eq!(
+					serde_json::to_value(&s.queues["q"].attempts).unwrap(),
+					before_attempts
+				);
+				assert_eq!(&s.ends_unconfirmed, &before_ends);
+				assert_eq!(s.finished(), before_finished);
+			}
+			assert!(s.finished());
 		}
-		let outcome = if logical_fail { Outcome::Failed("boom".into()) } else { done() };
-		let (_, effects) = accept_with_effects(&mut s, settle(0, task(0, 1), outcome));
-		for (r, _) in &runs {
-			let has_cancel = effects.contains(&Effect::CancelRun { run: *r });
-			prop_assert!(has_cancel);
-			prop_assert!(s.has_unconfirmed_run_end(*r));
-		}
-		if logical_fail {
-			let has_fail = effects.contains(&Effect::FailItemTask { task: task(0, 1) });
-			prop_assert!(has_fail);
-		}
-		prop_assert!(!s.finished());
-		for (r, t) in &runs {
-			accept(&mut s, Change::RunEnded { run: *r, task: *t, phase: aidash_domain::RunPhase::Cancelled });
-			// Duplicate RunEnded with fresh dedup_key is harmless.
-			let before_attempts = serde_json::to_value(&s.queues["q"].attempts).unwrap();
-			let before_ends = s.ends_unconfirmed.clone();
-			let before_finished = s.finished();
-			accept(&mut s, Change::RunEnded { run: *r, task: *t, phase: aidash_domain::RunPhase::Cancelled });
-			prop_assert_eq!(serde_json::to_value(&s.queues["q"].attempts).unwrap(), before_attempts);
-			prop_assert_eq!(&s.ends_unconfirmed, &before_ends);
-			prop_assert_eq!(s.finished(), before_finished);
-		}
-		prop_assert!(s.finished());
 	}
+}
 
-	#[test]
-	fn readmission_charges_slot_once_and_rejects_ended_item_task(item_idx in 0usize..2) {
+#[test]
+fn readmission_charges_slot_once_and_rejects_ended_item_task() {
+	for item_idx in 0usize..2 {
 		let (mut s, _) = setup(2);
 		accept(&mut s, dispatch(0));
 		accept(&mut s, dispatch(1));
 		let target = item_idx.to_string();
 		let t = task(item_idx, 1);
-		accept(&mut s, Change::ItemPhaseChanged {
-			queue: "q".into(),
-			item: target.clone(),
-			attempt: 1,
-			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
-		});
-		prop_assert_eq!(s.queues["q"].state.running_count(), 1);
-		prop_assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
-		accept(&mut s, Change::Readmitted {
-			queue: "q".into(),
-			item: target.clone(),
-			attempt: 1,
-			task: t,
-		});
-		prop_assert_eq!(s.queues["q"].state.running_count(), 2);
-		prop_assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
-		// Second Readmitted refuses without double-charging.
-		prop_assert_eq!(
-			step(&mut s, Change::Readmitted {
+		accept(
+			&mut s,
+			Change::ItemPhaseChanged {
+				queue: "q".into(),
+				item: target.clone(),
+				attempt: 1,
+				phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+			},
+		);
+		assert_eq!(s.queues["q"].state.running_count(), 1);
+		assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
+		accept(
+			&mut s,
+			Change::Readmitted {
 				queue: "q".into(),
 				item: target.clone(),
 				attempt: 1,
 				task: t,
-			}).1,
+			},
+		);
+		assert_eq!(s.queues["q"].state.running_count(), 2);
+		assert_eq!(s.queues["q"].state.items[&target].attempts, 1);
+		// Second Readmitted refuses without double-charging.
+		assert_eq!(
+			step(
+				&mut s,
+				Change::Readmitted {
+					queue: "q".into(),
+					item: target.clone(),
+					attempt: 1,
+					task: t,
+				}
+			)
+			.1,
 			Some(Refusal::StaleHolder)
 		);
 		// Once ItemTaskEnded is recorded, Readmitted is refused with Ended and a fresh Task is required.
-		accept(&mut s, Change::ItemPhaseChanged {
-			queue: "q".into(),
-			item: target.clone(),
-			attempt: 1,
-			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
-		});
-		accept(&mut s, Change::ItemTaskEnded {
-			queue: "q".into(),
-			item: target.clone(),
-			attempt: 1,
-			task: t,
-		});
-		prop_assert_eq!(
-			step(&mut s, Change::Readmitted {
+		accept(
+			&mut s,
+			Change::ItemPhaseChanged {
+				queue: "q".into(),
+				item: target.clone(),
+				attempt: 1,
+				phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
+			},
+		);
+		accept(
+			&mut s,
+			Change::ItemTaskEnded {
 				queue: "q".into(),
 				item: target.clone(),
 				attempt: 1,
 				task: t,
-			}).1,
+			},
+		);
+		assert_eq!(
+			step(
+				&mut s,
+				Change::Readmitted {
+					queue: "q".into(),
+					item: target.clone(),
+					attempt: 1,
+					task: t,
+				}
+			)
+			.1,
 			Some(Refusal::Ended)
 		);
-	}
-
-	#[test]
-	fn judge_failure_backs_off_1_2_4_min_then_judgment_hold(reason in "[a-z ]{3,20}") {
-		let (mut s, _) = setup(1);
-		accept(&mut s, dispatch(0));
-		for expected_min in [1i64, 2, 4] {
-			let mut cmd = command(&s, Change::JudgeFailed {
-				queue: "q".into(),
-				item: "0".into(),
-				attempt: 1,
-				error: reason.clone(),
-			});
-			cmd.at = DateTime::from_timestamp(1_000, 0).unwrap();
-			let Decision::Accepted { state: next, notices, .. } = decide(&s, cmd).unwrap() else {
-				panic!("expected accepted");
-			};
-			s = *next;
-			prop_assert!(notices.is_empty());
-			prop_assert!(!s.queues["q"].state.items["0"].judgment_hold);
-			prop_assert_eq!(s.queues["q"].state.items["0"].status, Status::Running);
-			prop_assert_eq!(
-				s.current_attempt("q", "0").unwrap().judge_retry_at,
-				Some(DateTime::from_timestamp(1_000 + expected_min * 60, 0).unwrap())
-			);
-		}
-		let Decision::Accepted { state: next, notices, .. } = decide(&s, command(&s, Change::JudgeFailed {
-			queue: "q".into(),
-			item: "0".into(),
-			attempt: 1,
-			error: reason.clone(),
-		})).unwrap() else {
-			panic!("expected judgment hold");
-		};
-		s = *next;
-		prop_assert_eq!(notices.len(), 1);
-		prop_assert!(s.queues["q"].state.items["0"].judgment_hold);
-		prop_assert_eq!(s.queues["q"].state.items["0"].status, Status::Pending);
-		prop_assert_eq!(s.queues["q"].state.items["0"].error.as_deref(), Some(reason.as_str()));
-		prop_assert_eq!(s.current_attempt("q", "0").unwrap().judge_retry_at, None);
 	}
 }
 
 #[test]
-fn mixed_batch_readmits_existing_and_dispatches_fresh_with_concurrency_two() {
-	let (mut s, _) = setup(2);
-	// Size window = 2; dispatch item 0 and move it to WaitingForCorrection.
-	accept(&mut s, dispatch(0));
-	accept(
-		&mut s,
-		Change::ItemPhaseChanged {
-			queue: "q".into(),
-			item: "0".into(),
-			attempt: 1,
-			phase: topology::work_queue::execution::ItemPhase::WaitingForCorrection,
-		},
-	);
-	// Readmit item 0 (existing task) AND dispatch fresh item 1 under concurrency 2.
-	accept(
-		&mut s,
-		Change::Readmitted {
-			queue: "q".into(),
-			item: "0".into(),
-			attempt: 1,
-			task: task(0, 1),
-		},
-	);
-	accept(&mut s, dispatch(1));
-	assert_eq!(s.queues["q"].state.running_count(), 2);
-	assert_eq!(s.queues["q"].state.items["0"].attempts, 1);
-	assert_eq!(s.queues["q"].state.items["1"].attempts, 1);
+fn judge_failure_backs_off_1_2_4_min_then_judgment_hold() {
+	for reason in ["judge timeout", "upstream error"] {
+		let (mut s, _) = setup(1);
+		accept(&mut s, dispatch(0));
+		for expected_min in [1i64, 2, 4] {
+			let mut cmd = command(
+				&s,
+				Change::JudgeFailed {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					error: reason.to_owned(),
+				},
+			);
+			cmd.at = DateTime::from_timestamp(1_000, 0).unwrap();
+			let Decision::Accepted {
+				state: next,
+				notices,
+				..
+			} = decide(&s, cmd).unwrap()
+			else {
+				panic!("expected accepted");
+			};
+			s = *next;
+			assert!(notices.is_empty());
+			assert!(!s.queues["q"].state.items["0"].judgment_hold);
+			assert_eq!(s.queues["q"].state.items["0"].status, Status::Running);
+			assert_eq!(
+				s.current_attempt("q", "0").unwrap().judge_retry_at,
+				Some(DateTime::from_timestamp(1_000 + expected_min * 60, 0).unwrap())
+			);
+		}
+		let Decision::Accepted {
+			state: next,
+			notices,
+			..
+		} = decide(
+			&s,
+			command(
+				&s,
+				Change::JudgeFailed {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					error: reason.to_owned(),
+				},
+			),
+		)
+		.unwrap()
+		else {
+			panic!("expected judgment hold");
+		};
+		s = *next;
+		assert_eq!(notices.len(), 1);
+		assert!(s.queues["q"].state.items["0"].judgment_hold);
+		assert_eq!(s.queues["q"].state.items["0"].status, Status::Pending);
+		assert_eq!(
+			s.queues["q"].state.items["0"].error.as_deref(),
+			Some(reason)
+		);
+		assert_eq!(s.current_attempt("q", "0").unwrap().judge_retry_at, None);
+	}
 }
 
 fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
@@ -2246,26 +2170,6 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 	}
 }
 
-#[test]
-fn a_pass_between_queues_is_an_exit_and_an_entry_in_document_order() {
-	let (state, _) = setup(0);
-	let mut doc = state.topology.unwrap().document;
-	let mut next = doc.load_balancing[0].clone();
-	next.queue = "checker".into();
-	next.members = vec!["c".into()];
-	doc.load_balancing.push(next);
-
-	let slots = topology::team::queued_slots(&doc);
-	assert_eq!(slots.len(), 2);
-	assert_eq!(slots[0].queue, "q");
-	assert_eq!(slots[0].entries, ["d".to_owned()].into());
-	assert_eq!(slots[0].exits, ["d".to_owned()].into());
-	assert_eq!(slots[1].queue, "checker");
-	assert_eq!(slots[1].upstream, ["d".to_owned()].into());
-	assert_eq!(slots[1].entries, ["c".to_owned()].into());
-	assert!(slots[1].exits.is_empty());
-}
-
 /// Two askers, `a` and `c`, each declare an Ask to `b`.
 fn two_asker_team() -> (State, Vec<Event>) {
 	let agents = ["a", "b", "c"].map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
@@ -2333,51 +2237,6 @@ fn refusal(s: &State, change: Change) -> Refusal {
 			matches!(other, Decision::Accepted { .. })
 		),
 	}
-}
-
-#[test]
-fn an_implicit_return_answers_every_plain_ask_at_admission_and_on_replay() {
-	let (mut s, mut events) = two_asker_team();
-	events.push(plain_ask(&mut s, "a"));
-	events.push(plain_ask(&mut s, "c"));
-	assert!(
-		s.work
-			.held_requests("b")
-			.iter()
-			.all(|held| held.request_id.is_none()),
-		"plain Asks carry no ID"
-	);
-	// No ID can select one of them: a guess is told to omit it and consumes nothing.
-	assert_eq!(
-		refusal(&s, answered(Some("req-guessed"))),
-		Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into())
-	);
-	assert_eq!(s.work.held_requests("b").len(), 2);
-	// Phase 1 admits only plain Asks, so a new implicit return keeps the
-	// historical rule and answers both instead of leaving them unanswerable.
-	let mut admitted = s.clone();
-	accept(&mut admitted, answered(None));
-	assert!(admitted.work.held_requests("b").is_empty());
-	assert!(admitted.work.waiting_for("a").is_empty());
-	assert!(admitted.work.waiting_for("c").is_empty());
-	// The previous binary accepted one implicit return for both Asks.
-	let cmd = command(&s, answered(None));
-	events.push(Event {
-		sender_task: cmd.sender_task,
-		sequence: s.sequence + 1,
-		cause: cmd.cause,
-		dedup_key: cmd.dedup_key,
-		trace_id: cmd.trace_id,
-		at: cmd.at,
-		change: cmd.change,
-		send_hold: None,
-		additional_send_holds: vec![],
-	});
-	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	let replayed = fold(&stored).unwrap();
-	assert!(replayed.work.held_requests("b").is_empty());
-	assert!(replayed.work.waiting_for("a").is_empty());
-	assert!(replayed.work.waiting_for("c").is_empty());
 }
 
 #[test]

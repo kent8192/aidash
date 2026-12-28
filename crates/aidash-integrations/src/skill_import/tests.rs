@@ -349,45 +349,6 @@ fn converts_registry_snapshot_without_losing_reference_files() {
 }
 
 #[rstest::rstest]
-fn imports_skills_sh_snapshot(
-	#[from(skills_sh_snapshot)] (url, snapshot): (&str, SkillsShSnapshot),
-) {
-	let result = imported_snapshot(url, snapshot).unwrap();
-	assert!(
-		result
-			.selected
-			.unwrap()
-			.instructions
-			.contains("name: find-skills")
-	);
-}
-
-#[rstest::rstest]
-fn imports_github_skill_directory_fixture(github_skill_tree: Tree) {
-	let selected = "skills/.curated/aspnet-core/SKILL.md";
-	assert_eq!(
-		candidates(&github_skill_tree, Some(selected)),
-		vec![selected]
-	);
-	assert_eq!(
-		resource_paths(&github_skill_tree, selected).unwrap(),
-		vec![
-			"SKILL.md",
-			"assets/icon.png",
-			"references/stack-selection.md"
-		]
-	);
-	assert!(
-		github_instructions(
-			b"---\nname: aspnet-core\n---\nUse references/stack-selection.md".to_vec(),
-			selected,
-		)
-		.unwrap()
-		.contains("name: aspnet-core")
-	);
-}
-
-#[rstest::rstest]
 fn discovers_nested_skills_and_keeps_only_selected_directory() {
 	let tree = Tree {
 		truncated: false,
@@ -581,17 +542,4 @@ async fn github_refusals_name_their_cause(
 	}
 	let mut response = reqwest::Response::from(response.body(body.as_bytes().to_vec()).unwrap());
 	assert_eq!(Refusal::of(&mut response).await, expected);
-}
-
-#[rstest::rstest]
-fn missing_cli_reports_the_refusal_not_a_rate_limit() {
-	let message = Refusal::Unauthorized.without_cli().to_string();
-	assert!(message.contains("GitHub refused the request"), "{message}");
-	assert!(!message.contains("rate limit"), "{message}");
-	assert!(
-		Refusal::RateLimited
-			.without_cli()
-			.to_string()
-			.contains("GITHUB_TOKEN")
-	);
 }

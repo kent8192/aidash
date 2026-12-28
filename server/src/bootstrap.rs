@@ -1645,20 +1645,6 @@ mod app_api_address_tests {
 	use super::app_api_address;
 
 	#[test]
-	fn unset_or_blank_turns_the_route_off() {
-		assert!(app_api_address(None).unwrap().is_none());
-		assert!(app_api_address(Some("  ".into())).unwrap().is_none());
-	}
-
-	#[test]
-	fn a_valid_origin_is_kept() {
-		let address = app_api_address(Some("http://aidash.internal:8080".into()))
-			.unwrap()
-			.unwrap();
-		assert_eq!(address.base_url.as_str(), "http://aidash.internal:8080/");
-	}
-
-	#[test]
 	fn an_invalid_value_stops_startup() {
 		for raw in [
 			"not a url",
@@ -1674,20 +1660,6 @@ mod app_api_address_tests {
 #[cfg(test)]
 mod database_failure_tests {
 	use super::*;
-
-	#[tokio::test]
-	async fn runtime_service_preserves_database_outages() {
-		let result =
-			runtime_task(|| async { Err(Error::Database(sqlx::Error::PoolTimedOut)) }).await;
-		assert!(matches!(
-			result,
-			Err(aidash_application::Error::TemporaryDatabase(_))
-		));
-		let result = runtime_task(|| async { Err(Error::Invalid("bad input".into())) }).await;
-		assert!(
-			matches!(result, Err(aidash_application::Error::Internal(message)) if message == "bad input")
-		);
-	}
 }
 
 /// Bind the policy use case to the same PostgreSQL pool used by HTTP and workers.

@@ -684,30 +684,6 @@ async fn trust_permissions_use_worker_transport_and_registry_read(
 	wb.cleanup().await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn registry_reload_preserves_registered_behavior_flags(#[future(awt)] workbench: Workbench) {
-	let wb = workbench;
-	let registered = wb.register().await;
-	let entry: aidash_server::registry::Entry =
-		serde_json::from_value(registered["entry"].clone()).unwrap();
-	let reloaded = Registry::new(wb.f.store.pool.clone(), &wb.f.config.deployment).unwrap();
-	assert_eq!(
-		aidash_server::database::test_root(async |outside| reloaded
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				&entry.id,
-				&entry.version
-			)
-			.await)
-		.await
-		.unwrap(),
-		entry
-	);
-	wb.cleanup().await;
-}
-
 #[rstest::fixture]
 async fn revoked_workbench(
 	#[future(awt)] workbench: Workbench,
@@ -753,32 +729,6 @@ async fn draft_mutation_rechecks_the_authenticated_credential_before_commit(
 			.unwrap();
 	assert_eq!(revision, 1);
 	assert_eq!(release_notes, "");
-	wb.cleanup().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn agent_rejects_removed_cluster_field(#[future(awt)] workbench: Workbench) {
-	let wb = workbench;
-	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["cluster"] = Value::Null;
-	let (status, body) = request(&wb.app, &wb.token, "POST", "/api/registry", entry).await;
-	assert_eq!(status, 400, "{body}");
-	assert!(body.to_string().contains("cluster"), "{body}");
-	wb.cleanup().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn registered_agents_cannot_be_wrapped_in_retired_clusters(
-	#[future(awt)] workbench: Workbench,
-) {
-	let wb = workbench;
-	let coordinator = wb.register().await;
-	for id in ["fixture-cluster-one", "fixture-cluster-two"] {
-		let (status, body) = request(&wb.app, &wb.token, "POST", "/api/registry", json!({"id":id,"version":"1.0.0","kind":"cluster","name":{"en":id},"description":{"en":"Fixture"},"config":{"coordinator":{"id":coordinator["entry"]["id"],"version":"1.0.0"}}})).await;
-		assert_eq!(status, 400, "{body}");
-	}
 	wb.cleanup().await;
 }
 

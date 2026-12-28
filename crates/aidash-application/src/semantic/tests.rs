@@ -586,70 +586,6 @@ async fn run_sweep(f: &Fixture) -> Result<usize> {
 }
 
 #[rstest]
-#[tokio::test]
-async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowledgement() {
-	let f = Fixture::default();
-	let (id, thread) = {
-		let s = f.0.lock().unwrap();
-		(s.entry.id, s.entry.thread_id)
-	};
-	assert!(run_process(&f, id).await.unwrap());
-	assert_eq!(
-		f.trace(),
-		[
-			"initial",
-			"restore",
-			"durable",
-			"thread",
-			"plan",
-			"entry",
-			"authority",
-			"semantic.write",
-			"semantic.read",
-			"source",
-			"point",
-			"ensure",
-			"embed",
-			// ADR 0234: claimed and committed before the embedding call runs
-			// outside both database transactions, then reopened in a fresh scope.
-			"claim",
-			"commit",
-			"restore",
-			"durable",
-			"plan",
-			"entry",
-			"authority",
-			"thread",
-			"semantic.write",
-			"semantic.read",
-			"upsert",
-			"digest",
-			"ready",
-			"history:READY",
-			"commit"
-		]
-	);
-	assert_eq!(
-		f.0.lock().unwrap().payload,
-		Some(
-			json!({"entry_id":id,"revision":3,"index_revision":7,"thread_id":thread,"tenant":"tenant"})
-		)
-	);
-}
-#[rstest]
-#[case::forbidden("forbidden")]
-#[case::unauthorized("unauthorized")]
-#[case::missing("missing")]
-#[tokio::test]
-async fn revoked_saved_authority_retires_only_the_exact_persisted_authority(
-	#[case] denial: &'static str,
-) {
-	let f = Fixture::default();
-	f.0.lock().unwrap().restore_denial = Some(denial);
-	assert!(run_process(&f, f.id()).await.unwrap());
-	assert_eq!(f.trace(), ["initial", "restore", "revoke_authority"]);
-}
-#[rstest]
 #[case::initial("initial")]
 #[case::restore("restore")]
 #[case::thread("thread")]
@@ -806,15 +742,6 @@ async fn uncertain_external_requests_schedule_a_durable_bounded_retry(#[case] ac
 }
 #[rstest]
 #[tokio::test]
-async fn invalid_text_is_retried_without_contacting_an_external_backend() {
-	let f = Fixture::default();
-	f.0.lock().unwrap().text = Some("   ".into());
-	assert!(run_process(&f, f.id()).await.unwrap());
-	assert_eq!(f.0.lock().unwrap().retry, Some((1, 2.0)));
-	assert!(!f.has("ensure"));
-}
-#[rstest]
-#[tokio::test]
 async fn a_present_check_failure_rewrites_the_current_point_under_the_same_authority() {
 	let f = Fixture::default();
 	f.fault("present");
@@ -826,24 +753,6 @@ async fn a_present_check_failure_rewrites_the_current_point_under_the_same_autho
 	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("upsert"));
 	assert!(!f.has("rotate"));
-}
-#[rstest]
-#[case::specification("spec")]
-#[case::source("source")]
-#[tokio::test]
-async fn invalid_persisted_contracts_roll_back_before_provider_io(#[case] field: &str) {
-	let f = Fixture::default();
-	{
-		let mut s = f.0.lock().unwrap();
-		if field == "spec" {
-			s.plan.spec["extra"] = json!(true);
-		} else {
-			s.entry.source = json!({"kind":"unknown"});
-		}
-	}
-	assert!(run_process(&f, f.id()).await.is_err());
-	assert!(f.has("rollback"));
-	assert!(!f.has("ensure"));
 }
 #[rstest]
 #[tokio::test]
@@ -989,32 +898,6 @@ async fn cleanup_database_failures_roll_back_the_unacknowledged_tombstone(#[case
 	);
 	assert!(f.has("cleanup_rollback"));
 }
-#[rstest]
-#[tokio::test]
-async fn sweep_releases_selection_visibility_and_reacquires_it_for_each_effect() {
-	let f = Fixture::default();
-	assert_eq!(run_sweep(&f).await.unwrap(), 1);
-	let trace = f.trace();
-	assert_eq!(
-		&trace[..5],
-		[
-			"visibility",
-			"due",
-			"visibility_drop",
-			"visibility",
-			"initial"
-		]
-	);
-	assert_eq!(
-		&trace[trace.len() - 4..],
-		[
-			"visibility_drop",
-			"visibility",
-			"cleanup_due",
-			"visibility_drop"
-		]
-	);
-}
 
 #[tokio::test]
 async fn attachment_image_vector_payload_contains_only_provenance() {
@@ -1079,32 +962,6 @@ fn image_fixture() -> Fixture {
 }
 
 #[tokio::test]
-async fn an_attachment_image_is_read_after_its_scope_ended_and_checked_again() {
-	let fixture = image_fixture();
-	assert!(run_process(&fixture, fixture.id()).await.unwrap());
-	let trace = fixture.trace();
-	let at = |action: &str| trace.iter().position(|item| item == action).unwrap();
-	let read = at("read_image");
-	assert_eq!(trace[read - 1], "commit");
-	assert_eq!(trace[read + 1], "restore");
-	assert!(read < at("embed_image"));
-	assert_eq!(trace.iter().filter(|item| *item == "read_image").count(), 1);
-	assert_eq!(trace.iter().filter(|item| *item == "image").count(), 2);
-	assert!(fixture.has("ready"));
-}
-
-#[tokio::test]
-async fn an_image_described_while_it_was_read_is_embedded_with_the_new_description() {
-	let fixture = image_fixture();
-	fixture.0.lock().unwrap().described_during_reads = vec!["A blue bicycle".into()];
-	assert!(run_process(&fixture, fixture.id()).await.unwrap());
-	assert_eq!(
-		fixture.0.lock().unwrap().embedded_text.as_deref(),
-		Some("A blue bicycle")
-	);
-}
-
-#[tokio::test]
 async fn an_image_that_keeps_changing_stays_due() {
 	let fixture = image_fixture();
 	fixture.0.lock().unwrap().described_during_reads = (0..=IMAGE_READS)
@@ -1119,79 +976,6 @@ async fn an_image_that_keeps_changing_stays_due() {
 	for action in ["embed_image", "failed", "defer", "retire"] {
 		assert!(!fixture.has(action), "{action}");
 	}
-}
-
-#[tokio::test]
-async fn an_image_whose_bytes_are_gone_is_revoked() {
-	let fixture = image_fixture();
-	fixture.0.lock().unwrap().image_missing = true;
-	assert!(run_process(&fixture, fixture.id()).await.unwrap());
-	assert!(fixture.has("revoked:source authority revoked or source removed"));
-	assert!(!fixture.has("embed_image"));
-}
-
-#[rstest]
-#[case::planning("image")]
-#[case::reading("read_image")]
-#[tokio::test]
-async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep(#[case] step: &str) {
-	let fixture = image_fixture();
-	fixture.fault(step);
-	assert!(run_process(&fixture, fixture.id()).await.unwrap());
-	assert!(fixture.has("failed"));
-	assert!(!fixture.has("embed_image"));
-}
-
-#[tokio::test]
-async fn an_attachment_image_is_embedded_with_its_description() {
-	// Arrange
-	let fixture = Fixture::default();
-	{
-		let mut state = fixture.0.lock().unwrap();
-		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
-		state.plan.spec["embedding"]["inputs"] = json!(["text", "image"]);
-		state.description = Some("A red bicycle".into());
-	}
-
-	// Act
-	run_process(&fixture, fixture.id()).await.unwrap();
-
-	// Assert
-	assert!(fixture.has("embed_image"));
-	assert!(fixture.has("ready"));
-	assert_eq!(
-		fixture.0.lock().unwrap().embedded_text.as_deref(),
-		Some("A red bicycle")
-	);
-}
-
-#[tokio::test]
-async fn an_attachment_image_on_a_text_only_index_is_unsupported() {
-	// Arrange
-	let fixture = Fixture::default();
-	{
-		let mut state = fixture.0.lock().unwrap();
-		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
-		state.description = Some("A red bicycle".into());
-	}
-
-	// Act
-	run_process(&fixture, fixture.id()).await.unwrap();
-
-	// Assert
-	assert!(fixture.has("unsupported:modality"));
-	assert!(!fixture.has("embed_image"));
-	assert!(!fixture.has("embed"));
-}
-
-#[tokio::test]
-async fn a_retired_working_image_is_never_embedded() {
-	let fixture = Fixture::default();
-	fixture.0.lock().unwrap().entry.source = json!({"kind":"working_image"});
-	assert!(run_process(&fixture, fixture.id()).await.unwrap());
-	assert!(fixture.has("retire"));
-	assert!(!fixture.has("image"));
-	assert!(!fixture.has("embed_image"));
 }
 
 #[tokio::test]

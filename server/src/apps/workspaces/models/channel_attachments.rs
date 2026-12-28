@@ -261,7 +261,12 @@ impl ChannelAttachment {
 			.await
 			.map_err(FrameworkError::from)?;
 		files.sort_by_key(|file| file.position);
-		if files.is_empty() || files.iter().map(|file| file.id).ne(held.attachments.iter().copied()) {
+		if files.is_empty()
+			|| files
+				.iter()
+				.map(|file| file.id)
+				.ne(held.attachments.iter().copied())
+		{
 			return Err(Error::Conflict(
 				"The original team file exchange is no longer available.".into(),
 			));

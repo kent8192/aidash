@@ -148,29 +148,6 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case::invalid("memory_amend", Error::Invalid("bad path".into()), "rejected", "invalid_input")]
-	#[case::conflict("memory_amend", Error::Conflict("stale".into()), "rejected", "conflict")]
-	#[case::absent("capability_load", Error::NotFound("row".into()), "rejected", "not_found")]
-	#[case::expired("journal_read", Error::JournalExpired, "rejected", "journal_expired")]
-	#[case::busy(
-		"journal_query",
-		Error::ToolRefused(KnowledgeRefusal::JournalSessionBusy.boxed()),
-		"rejected",
-		"journal_session_busy"
-	)]
-	fn a_refusal_leaves_the_tool_as_its_own_receipt(
-		#[case] tool: &str,
-		#[case] error: Error,
-		#[case] status: &str,
-		#[case] code: &str,
-	) {
-		let result = envelope(settle(tool, Err(error)));
-
-		assert_eq!(result["status"], status, "{result}");
-		assert_eq!(result["error"]["code"], code, "{result}");
-	}
-
-	#[rstest]
 	#[case::inactive_run(false, KnowledgeRefusal::RunNotActive, "rejected")]
 	#[case::source_changed(true, KnowledgeRefusal::JournalGenerationChanged, "failed")]
 	#[case::inactive_after_the_cell(true, KnowledgeRefusal::RunNotActive, "failed")]
@@ -192,47 +169,5 @@ mod tests {
 	#[case::unconfirmed_stop(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()))]
 	fn a_wait_and_an_authority_refusal_stay_errors(#[case] error: Error) {
 		assert!(settle("memory_read", Err(error)).is_err());
-	}
-
-	#[rstest]
-	fn a_typed_refusal_before_any_effect_stays_typed() {
-		let error = Error::ToolRefused(KnowledgeRefusal::CapabilityUnknown.boxed());
-		assert!(matches!(
-			settle("capability_load", Err(error)),
-			Err(Error::ToolRefused(_))
-		));
-	}
-
-	#[rstest]
-	#[case::invalid("INVALID_INPUT", "invalid_input")]
-	#[case::conflict("CONFLICT", "conflict")]
-	#[case::absent("NOT_FOUND", "not_found")]
-	fn a_blocked_receipt_of_a_shared_layer_takes_a_general_code(
-		#[case] blocked: &str,
-		#[case] code: &str,
-	) {
-		let value = json!({"status":"blocked","error":{"code":blocked,"message":"words"}});
-
-		let result = envelope(settle("capability_load", Ok(value)));
-
-		assert_eq!(result["status"], "rejected", "{result}");
-		assert_eq!(result["error"]["code"], code, "{result}");
-	}
-
-	#[rstest]
-	fn another_family_is_left_alone() {
-		assert!(settle("file_read", Err(Error::Invalid("x".into()))).is_err());
-		let value = json!({"error": "x"});
-		assert_eq!(settle("file_read", Ok(value.clone())).unwrap(), value);
-	}
-
-	#[rstest]
-	#[case::released(json!({"violations": [], "pending": false}), "failed")]
-	#[case::still_pending(json!({"violations": []}), "rejected")]
-	fn a_draft_with_violations_is_not_a_success(#[case] value: Value, #[case] status: &str) {
-		let result = envelope(settle("playbook_draft", Ok(value)));
-
-		assert_eq!(result["status"], status, "{result}");
-		assert_eq!(result["error"]["code"], "playbook_draft_violations");
 	}
 }

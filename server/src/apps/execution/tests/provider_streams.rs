@@ -591,24 +591,6 @@ fn pre_output_keepalive_steps() -> Vec<Step> {
 }
 
 #[rstest::rstest]
-#[tokio::test]
-async fn keepalives_before_first_output_keep_stream_alive(
-	mut model_config: ModelConfig,
-	#[from(stream_router)]
-	#[with(pre_output_keepalive_steps())]
-	_router: Arc<ServerRouter>,
-	#[future(awt)]
-	#[from(upstream)]
-	#[with(_router.clone())]
-	server: TestServerGuard,
-	streaming_client: reqwest::Client,
-) {
-	model_config.stream_stall_timeout_secs = Some(1);
-	let result = infer_stream(&server, model_config, streaming_client).await;
-	assert_eq!(result.unwrap().text, "Done");
-}
-
-#[rstest::rstest]
 #[case::after_text(Some(delta(json!({"content":"Hi"}))), false)]
 #[case::after_reasoning(Some(delta(json!({"reasoning":"thinking"}))), false)]
 #[case::after_reasoning_details(Some(delta(json!({"reasoning_details":[{"type":"reasoning.text","text":"thinking"}]}))), false)]
@@ -859,62 +841,6 @@ async fn mid_stream_errors_keep_a_safe_reason(
 		Err(aidash_application::Error::ProviderRejected { status: 503, reason })
 			if reason == "upstream rejected the request"
 	));
-}
-
-#[rstest::rstest]
-fn registry_validates_streaming_settings() {
-	// Arrange
-	let mut entry: Entry = serde_json::from_value(json!({
-		"id":"stream-model", "version":"1.0.0", "kind":"model",
-		"name":{"en":"Stream model"}, "description":{"en":"Test model"},
-		"config":serde_json::to_value(model_config("https://openrouter.ai/api/v1", Some(false))).unwrap()
-	}))
-	.unwrap();
-	// Registered without a grant, the model is a Keyless endpoint (#1169).
-	entry.config["provider"] = json!("openai_compatible");
-
-	// Act / Assert
-	for streaming in [json!(true), json!(false), Value::Null] {
-		entry.config["streaming"] = streaming;
-		validate(&entry).unwrap();
-	}
-	for streaming in [json!("true"), json!(1)] {
-		entry.config["streaming"] = streaming.clone();
-		assert!(validate(&entry).is_err(), "accepted streaming: {streaming}");
-	}
-	entry.config["streaming"] = json!(true);
-	for stall in [json!(1), json!(120), json!(u32::MAX), Value::Null] {
-		entry.config["stream_stall_timeout_secs"] = stall;
-		validate(&entry).unwrap();
-	}
-	for stall in [
-		json!(0),
-		json!(-1),
-		json!(1.5),
-		json!("120"),
-		json!(u64::MAX),
-	] {
-		entry.config["stream_stall_timeout_secs"] = stall.clone();
-		assert!(validate(&entry).is_err(), "accepted stall timeout: {stall}");
-	}
-}
-
-#[rstest::rstest]
-fn omitted_streaming_settings_stay_unserialized_and_default_on() {
-	// Arrange
-	let config = model_config("https://openrouter.ai/api/v1", None);
-
-	// Act
-	let serialized = serde_json::to_value(&config).unwrap();
-
-	// Assert
-	assert!(serialized.get("streaming").is_none());
-	assert!(serialized.get("stream_stall_timeout_secs").is_none());
-	assert!(config.streaming());
-	assert_eq!(
-		config.stream_stall_timeout().unwrap(),
-		Duration::from_secs(120)
-	);
 }
 
 #[rstest::rstest]

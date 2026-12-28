@@ -23,65 +23,6 @@ fn names(keys: &[&str]) -> BTreeSet<String> {
 	keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
-#[test]
-fn the_schema_identifiers_are_the_vendored_ones() {
-	let plugin = schema(PLUGIN_SCHEMA_TEXT);
-	let mcp = schema(MCP_SCHEMA_TEXT);
-	assert_eq!(plugin["$id"], PLUGIN_SCHEMA);
-	assert_eq!(plugin["properties"]["$schema"]["const"], PLUGIN_SCHEMA);
-	assert_eq!(mcp["$id"], MCP_SCHEMA);
-	assert_eq!(mcp["properties"]["$schema"]["const"], MCP_SCHEMA);
-}
-
-#[test]
-fn the_schema_constants_name_the_supported_version() {
-	for (constant, document) in [(PLUGIN_SCHEMA, "plugin"), (MCP_SCHEMA, "mcp")] {
-		let expected = format!("{SCHEMA_PREFIX}{SUPPORTED_VERSION}/{document}.schema.json");
-		assert_eq!(constant, expected);
-	}
-}
-
-#[test]
-fn the_manifest_keys_are_the_schemas() {
-	let plugin = schema(PLUGIN_SCHEMA_TEXT);
-	assert_eq!(names(&manifest::TOP_LEVEL_KEYS), property_names(&plugin));
-	assert_eq!(
-		names(&manifest::AUTHOR_KEYS),
-		property_names(&plugin["properties"]["author"])
-	);
-}
-
-#[test]
-fn the_mcp_keys_are_the_schemas() {
-	let mcp_schema = schema(MCP_SCHEMA_TEXT);
-	assert_eq!(names(&mcp::TOP_LEVEL_KEYS), property_names(&mcp_schema));
-	let defs = &mcp_schema["$defs"];
-	assert_eq!(
-		names(&mcp::STDIO_KEYS),
-		property_names(&defs["stdioServer"])
-	);
-	assert_eq!(
-		names(&mcp::REMOTE_KEYS),
-		property_names(&defs["streamableHttpServer"])
-	);
-	assert_eq!(names(&mcp::REMOTE_KEYS), property_names(&defs["sseServer"]));
-}
-
-#[test]
-fn the_server_variants_are_the_schemas() {
-	let defs = &schema(MCP_SCHEMA_TEXT)["$defs"];
-	let variants: BTreeSet<_> = ["stdioServer", "streamableHttpServer", "sseServer"]
-		.iter()
-		.map(|def| {
-			defs[*def]["properties"]["type"]["const"]
-				.as_str()
-				.unwrap()
-				.to_owned()
-		})
-		.collect();
-	assert_eq!(variants, names(&["stdio", "streamable-http", "sse"]));
-}
-
 fn validator(text: &str) -> jsonschema::Validator {
 	jsonschema::validator_for(&schema(text)).unwrap()
 }

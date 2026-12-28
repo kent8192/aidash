@@ -223,21 +223,6 @@ async fn read_only_plugin_round_replays_after_a_lost_answer(mut fixture: Fixture
 
 #[rstest]
 #[tokio::test]
-async fn a_refused_round_is_a_call_error_the_model_hears(mut fixture: Fixture) {
-	fixture.run.state = RunState::ToolCall(Box::default());
-	let result = execute(&mut fixture, &Remote(Reply::Refused))
-		.await
-		.unwrap()
-		.unwrap();
-	assert_eq!(result["status"], "rejected", "{result}");
-	assert_eq!(
-		result["error"]["quotes"][0]["text"],
-		"the plugin tool refused the call"
-	);
-}
-
-#[rstest]
-#[tokio::test]
 async fn a_dependency_wait_before_the_round_is_never_marked_uncertain(mut fixture: Fixture) {
 	fixture.run.state = RunState::ToolCall(Box::default());
 

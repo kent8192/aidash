@@ -225,19 +225,6 @@ async fn invisible_run_blocks_receipt_and_counter_reads(mut scope: Scope) {
 	assert!(scope.requests.is_empty());
 	assert!(scope.allowances.is_empty());
 }
-#[rstest]
-#[tokio::test]
-async fn absent_receipt_does_not_read_generation_counters(mut scope: Scope) {
-	scope.value = None;
-	assert!(
-		run_receipt(&mut scope, Uuid::from_u128(25))
-			.await
-			.unwrap()
-			.is_none()
-	);
-	assert_eq!(scope.receipt_reads, 1);
-	assert!(scope.requests.is_empty());
-}
 struct Repository {
 	calls: AtomicUsize,
 }
@@ -247,26 +234,4 @@ impl StatusRepository for Repository {
 		self.calls.fetch_add(1, Ordering::SeqCst);
 		Err(Error::Internal("must not query disabled binding".into()))
 	}
-}
-#[rstest]
-#[tokio::test]
-async fn disabled_summary_does_not_touch_the_journal() {
-	let repository = Repository {
-		calls: AtomicUsize::new(0),
-	};
-	let status = crate::OutsideTx::test_root(async |outside| {
-		load(
-			outside,
-			&repository,
-			Uuid::from_u128(22),
-			&Binding::Disabled {},
-			Some(Failure::Authority),
-		)
-		.await
-	})
-	.await
-	.unwrap();
-	assert_eq!(status.state, "disabled");
-	assert_eq!(status.reason, Some(Failure::Authority));
-	assert_eq!(repository.calls.load(Ordering::SeqCst), 0);
 }

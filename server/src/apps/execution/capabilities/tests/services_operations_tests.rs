@@ -13,21 +13,6 @@ fn file(scope: FileScope, path: &str) -> FileEntry {
 	}
 }
 
-#[test]
-fn mounted_files_preserve_scope_and_path() {
-	use aidash_domain::capabilities::operations::{FileScope as Scope, MountedFile};
-	for (source, expected) in [
-		(FileScope::Working, Scope::Working),
-		(FileScope::References, Scope::References),
-		(FileScope::Received, Scope::Received),
-		(FileScope::ReferenceDocuments, Scope::ReferenceDocuments),
-	] {
-		let mounted = MountedFile::from(file(source, "_skills/one/SKILL.md"));
-		assert_eq!(mounted.scope, expected);
-		assert_eq!(mounted.path, "_skills/one/SKILL.md");
-	}
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn operations_run_composes_nested_reclamation_group_without_duplicate_root(

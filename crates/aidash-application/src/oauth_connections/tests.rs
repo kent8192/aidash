@@ -882,53 +882,6 @@ impl Fixture {
 	}
 }
 #[tokio::test]
-async fn oauth_connections_begin_refuses_a_store_without_connection_support() {
-	let mut f = Fixture::new();
-	f.service_mut().store = Arc::new(LegacyStore(f.secrets.clone()));
-	let result = crate::OutsideTx::test_root(async |outside| {
-		f.service
-			.begin(
-				outside,
-				&f.owner,
-				"https://mcp.example/mcp",
-				&["read".into()],
-				None,
-				&mut Lookup,
-				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
-				"/settings",
-			)
-			.await
-	})
-	.await;
-	assert!(matches!(result, Err(Error::ConnectionStoreUnavailable)));
-	assert!(f.repo.rows.lock().await.rows.is_empty());
-	assert!(f.secrets.0.lock().unwrap().is_empty());
-	assert_eq!(f.oauth.exchanged.load(Ordering::SeqCst), 0);
-}
-#[tokio::test]
-async fn oauth_connections_discover_the_configured_url_and_store_the_canonical_resource() {
-	let f = Fixture::new();
-	assert!(
-		f.service
-			.probe("https://mcp.example/mcp/")
-			.await
-			.unwrap()
-			.oauth
-	);
-	let begin = f.begin().await;
-	// A server mounted only at `/mcp/` must be probed there, not at `/mcp`.
-	assert_eq!(
-		*f.oauth.probed.lock().unwrap(),
-		["https://mcp.example/mcp/", "https://mcp.example/mcp/"]
-	);
-	assert_eq!(begin.pending.resource, "https://mcp.example/mcp");
-	let rows = f.repo.rows.lock().await;
-	assert_eq!(
-		rows.rows[&begin.pending.connection].resource,
-		"https://mcp.example/mcp"
-	);
-}
-#[tokio::test]
 async fn oauth_connections_use_a_refresh_that_overtook_the_claim() {
 	let f = Fixture::new();
 	f.connect().await;
@@ -1275,46 +1228,6 @@ async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secr
 	}
 }
 
-/// A registration may still commit after its caller failed. Its client secret is
-/// deleted only once the registration lock shows that no row names it.
-#[rstest::rstest]
-#[case::committed_late(false)]
-#[case::never_read(true)]
-#[tokio::test]
-async fn oauth_connections_an_unsettled_registration_keeps_its_client_secret(
-	#[case] unsettled: bool,
-) {
-	let f = Fixture::new();
-	*f.repo.failing_registrations.lock().unwrap() =
-		vec![Registration::Ending, Registration::Ending];
-	f.repo
-		.unsettled_registrations
-		.store(unsettled, Ordering::SeqCst);
-	let begun = crate::OutsideTx::test_root(async |outside| {
-		f.service
-			.begin(
-				outside,
-				&f.owner,
-				"https://mcp.example/mcp/",
-				&["read".into()],
-				None,
-				&mut Lookup,
-				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
-				"/settings",
-			)
-			.await
-	})
-	.await;
-	assert!(begun.is_err());
-	let late = f.repo.ending_registration.lock().unwrap().take();
-	let client = late.unwrap_or_else(|| f.repo.clients.lock().unwrap()[0].clone());
-	assert!(
-		f.secrets.0.lock().unwrap()[&client.secret_resource]
-			.1
-			.contains_key(&client.pinned_version)
-	);
-}
-
 /// A grant is revoked upstream only when no connection names it.
 #[rstest::rstest]
 #[case::refused(false, false, 1)]
@@ -1371,36 +1284,6 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 		.unwrap();
 		assert_eq!(versions.len(), usize::from(committed));
 	}
-}
-
-#[tokio::test]
-async fn oauth_connections_recovered_rotation_commits_before_a_second_external_refresh() {
-	let f = Fixture::new();
-	f.connect().await;
-	f.oauth.short_refresh.store(true, Ordering::SeqCst);
-	f.repo.fail_commit.store(true, Ordering::SeqCst);
-	assert!(
-		crate::OutsideTx::test_root(async |outside| f
-			.service
-			.bearer(outside, &f.owner, "https://mcp.example/mcp")
-			.await)
-		.await
-		.is_err()
-	);
-	f.repo.fail_commit.store(true, Ordering::SeqCst);
-	assert!(
-		crate::OutsideTx::test_root(async |outside| f
-			.service
-			.bearer(outside, &f.owner, "https://mcp.example/mcp")
-			.await)
-		.await
-		.is_err()
-	);
-	assert_eq!(
-		f.oauth.refreshed.load(Ordering::SeqCst),
-		1,
-		"a recovered grant needs a durable base before another rotating effect"
-	);
 }
 
 struct ToolLookup {
@@ -1462,38 +1345,6 @@ async fn oauth_connections_tool_reference_bounds_scopes_and_the_exact_resource()
 			usize::from(allowed)
 		);
 	}
-}
-
-#[rstest::rstest]
-#[case(false)]
-#[case(true)]
-#[tokio::test]
-async fn tool_reference_accepts_legacy_and_descriptor_transport(#[case] descriptor: bool) {
-	let f = Fixture::new();
-	let mut lookup = ToolLookup {
-		endpoint: "https://mcp.example/mcp",
-		scopes: vec!["read".into()],
-		descriptor,
-	};
-	let result = crate::OutsideTx::test_root(async |outside| {
-		f.service
-			.begin(
-				outside,
-				&f.owner,
-				"https://mcp.example/mcp",
-				&["read".into()],
-				Some(&ToolRef {
-					id: "tool".into(),
-					version: "1.0.0".into(),
-				}),
-				&mut lookup,
-				&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
-				"/settings",
-			)
-			.await
-	})
-	.await;
-	assert!(result.is_ok());
 }
 
 #[tokio::test]

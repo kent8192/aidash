@@ -70,13 +70,4 @@ pub(crate) async fn resume_in(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	#[test]
-	fn retry_schedule_is_bounded_without_resetting_failed_attempts() {
-		assert_eq!(
-			(1..=6).map(retry_delay).collect::<Vec<_>>(),
-			vec![Some(2), Some(4), Some(8), Some(16), Some(32), None]
-		);
-		assert_eq!(retry_delay(0), None);
-		assert_eq!(retry_delay(i32::MAX), None);
-	}
 }

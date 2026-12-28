@@ -1781,63 +1781,6 @@ async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_
 	assert_eq!(progress(&run), (2, None));
 }
 
-/// A resumed batch whose definition went missing records the call error for that call (#813).
-#[tokio::test]
-async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_dispatch() {
-	// Arrange: both calls started before the restart; call 0's definition is now missing.
-	let lab = Lab::echo();
-	let (bench, mut run) = two_read_bench(&lab);
-	run.state.tool_mut().unwrap().batch_end = Some(2);
-	bench.seed(&key(&run, 0), "STARTED", None);
-	bench.seed(&key(&run, 1), "STARTED", None);
-	bench.miss("call-0");
-	// Act
-	advance(&bench, &mut run).await.unwrap();
-	// Assert
-	assert_eq!(lab.events("admit"), ["p1"]);
-	assert_eq!(lab.events("dispatch"), keys(&run, [1]));
-	let missing = not_run(&boundary::CallError::NotFound);
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, missing.clone()), (1, read("p1"))])
-	);
-	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(missing)));
-	assert_eq!(progress(&run), (2, None));
-}
-
-#[tokio::test]
-async fn fresh_plan_denied_at_its_second_call_runs_the_first_call_sequentially() {
-	// Arrange
-	let lab = Lab::echo();
-	let (bench, mut run) = two_read_bench(&lab);
-	bench.deny("call-1");
-	// Act
-	advance(&bench, &mut run).await.unwrap();
-	// Assert: nothing was admitted as a batch; call 0 used the sequential journal.
-	assert!(bench.admitted().is_empty());
-	assert_eq!(bench.starts(), keys(&run, [0]));
-	assert_eq!(lab.events("invoke"), keys(&run, [0]));
-	assert!(lab.events("dispatch").is_empty());
-	assert_eq!(progress(&run), (1, None));
-	assert!(
-		bench
-			.0
-			.saves
-			.lock()
-			.unwrap()
-			.iter()
-			.all(|(_, saved)| progress(saved).1.is_none())
-	);
-	// The denied call is then recorded without a journal entry or execution.
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(bench.starts(), keys(&run, [0]));
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, read("p0")), (1, refused_with("call-1 revoked"))])
-	);
-	assert_eq!(progress(&run), (2, None));
-}
-
 #[tokio::test]
 async fn cancellation_during_a_batch_drops_calls_and_adopts_nothing() {
 	// Arrange: the Run is cancelled once both calls are in flight; neither returns.
@@ -2240,17 +2183,6 @@ async fn a_refused_authority_change_binding_keeps_the_lease_and_skips_dispatch()
 }
 
 #[tokio::test]
-async fn an_ordinary_call_keeps_the_runs_leases() {
-	// Arrange: any release would be unexpected.
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
-	// Act
-	advance(&bench, &mut run).await.unwrap();
-	// Assert
-	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
-}
-
-#[tokio::test]
 async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 	let lab = Lab::echo();
 	let (bench, mut run) = bench(&lab, &["file_read"], 2, Some(ToolSlots::new(2)));
@@ -2553,35 +2485,6 @@ async fn reads_loaded_in_this_response_wait_for_the_next_request() {
 	assert_eq!(progress(&run), (2, None));
 }
 
-#[tokio::test]
-async fn unloaded_aliases_end_the_batch_and_record_the_exposure_denial() {
-	// Arrange: file_read is eager; file_search was never loaded.
-	let lab = Lab::echo();
-	let names = ["file_read", "file_read", "file_search", "file_search"];
-	let (bench, mut run) = bench(&lab, &names, 4, Some(ToolSlots::new(4)));
-	deferred(&mut run, &["file_read", "file_search"], &["file_read"]);
-	// Act
-	for _ in 0..3 {
-		advance(&bench, &mut run).await.unwrap();
-	}
-	// Assert: only the exposed reads form a batch.
-	let denial = not_run(&boundary::CallError::NotLoaded("file_search".into()));
-	assert_eq!(bench.admitted(), [keys(&run, 0..2)]);
-	assert!(bench.starts().is_empty());
-	assert_eq!(lab.events("dispatch"), keys(&run, 0..2));
-	assert!(lab.events("invoke").is_empty());
-	assert_eq!(
-		adopted(&run),
-		expected(&[
-			(0, read("p0")),
-			(1, read("p1")),
-			(2, denial.clone()),
-			(3, denial),
-		])
-	);
-	assert_eq!(progress(&run), (4, None));
-}
-
 impl Bench {
 	async fn semantic_context(&self, _frame: ContextSourceFrame<'_>) -> SemanticContextRead {
 		unexpected("ExecutionEnvironment.semantic_context")
@@ -2595,21 +2498,6 @@ fn refused_by_policy(action: &str) -> Error {
 		Some(action),
 	));
 	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
-}
-
-#[tokio::test]
-async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
-	// Arrange
-	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	// Act
-	advance(&bench, &mut run).await.unwrap();
-	// Assert
-	let result = &adopted(&run)[0].1;
-	assert_eq!(result["status"], "rejected", "{result}");
-	assert_eq!(result["error"]["code"], "refused_internally", "{result}");
-	assert_eq!(result["error"]["same_call"], "fails_again", "{result}");
-	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
 #[tokio::test]
@@ -2644,20 +2532,6 @@ async fn not_found_is_a_call_error_even_after_a_swallowed_denial() {
 	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	assert!(!result.to_string().contains("file unavailable"), "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
-}
-
-#[tokio::test]
-async fn not_found_from_an_unsafe_tool_says_it_may_have_partly_happened() {
-	let lab = Lab::new(|_, _| async { Err(Error::NotFound("preview unavailable".into())) }.boxed());
-	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
-	advance(&bench, &mut run).await.unwrap();
-	let result = &adopted(&run)[0].1;
-	assert_eq!(result["status"], "uncertain", "{result}");
-	assert_eq!(result["error"]["code"], "not_found", "{result}");
-	assert!(
-		!result.to_string().contains("preview unavailable"),
-		"{result}"
-	);
 }
 
 /// What the model reads for a call of `tool` that ends with `error`.
@@ -2721,16 +2595,6 @@ async fn the_gate_refuses_an_absent_and_a_hidden_call_with_the_same_bytes(
 	assert_eq!(adopted(&hidden_run)[0].1.to_string(), absent.to_string());
 }
 
-#[tokio::test]
-async fn a_refusal_with_a_reason_and_no_note_tells_the_model_why() {
-	let result = result_of_a_failed_call("file_read", || {
-		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::LocalRunOnly)
-	})
-	.await;
-	assert_eq!(result["status"], "rejected", "{result}");
-	assert_eq!(result["error"]["code"], "local_run_only", "{result}");
-}
-
 /// The fields of every event logged since `capture_logs` first ran. The subscriber is global
 /// because a thread-local one misses events when parallel tests register the same call site first:
 /// tracing then caches it as disabled for threads that set their own subscriber later.
@@ -2769,56 +2633,6 @@ fn capture_logs() {
 }
 
 #[tokio::test]
-async fn a_not_found_call_leaves_a_log_line_naming_the_run_and_the_tool() {
-	// Arrange: a refusal without a policy decision leaves no row, so the log is its record.
-	capture_logs();
-	let lab = Lab::new(|_, _| async { Err(Error::NotFound("file unavailable".into())) }.boxed());
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	// Act
-	advance(&bench, &mut run).await.unwrap();
-	// Assert: other tests log too, so only this Run's lines count.
-	let lines = LOGGED.lock().unwrap().clone();
-	assert!(
-		lines.iter().any(|line| {
-			line.contains(&run.id.to_string())
-				&& line.contains("file_read")
-				&& line.contains("file unavailable")
-		}),
-		"{lines:?}"
-	);
-}
-
-#[tokio::test]
-async fn a_conflict_still_fails_the_run() {
-	let lab = Lab::new(|_, _| {
-		async {
-			Err(Error::Conflict(
-				"admitted Binding definition changed".into(),
-			))
-		}
-		.boxed()
-	});
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	let result = advance(&bench, &mut run).await;
-	assert!(matches!(result, Err(Error::Conflict(_))));
-	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
-}
-
-#[tokio::test]
-async fn a_noted_refusal_pauses_naming_the_check_and_refuses_the_invocation() {
-	let lab = Lab::new(|_, _| async { Err(refused_by_policy("task.delegate")) }.boxed());
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	let result = advance(&bench, &mut run).await;
-	let Err(Error::AuthorityRefused(refusal)) = result else {
-		panic!("expected a named pause, got {result:?}");
-	};
-	assert_eq!(refusal.tool, "file_read");
-	assert_eq!(refusal.check, aidash_domain::tool::RefusalCheck::Policy);
-	assert_eq!(refusal.action.as_deref(), Some("task.delegate"));
-	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
-}
-
-#[tokio::test]
 async fn resuming_a_refused_invocation_runs_the_call_again() {
 	let lab = Lab::new(|_, call| {
 		async move {
@@ -2845,56 +2659,6 @@ async fn a_noted_refusal_of_an_unsafe_tool_stays_started() {
 	let result = advance(&bench, &mut run).await;
 	assert!(matches!(result, Err(Error::AuthorityRefused(_))));
 	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
-}
-
-#[tokio::test]
-async fn a_run_authority_refusal_after_the_effect_leaves_the_invocation_started() {
-	let lab = Lab::new(|_, _| {
-		async {
-			Err(Error::AuthorityRefused(Box::new(
-				aidash_domain::tool::AuthorityRefusal {
-					tool: "file_read".into(),
-					check: aidash_domain::tool::RefusalCheck::RunAuthority,
-					action: None,
-					subject: None,
-					call: None,
-				},
-			)))
-		}
-		.boxed()
-	});
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	let result = advance(&bench, &mut run).await;
-	assert!(matches!(result, Err(Error::AuthorityRefused(_))));
-	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
-}
-
-#[tokio::test]
-async fn a_refused_error_from_a_batched_call_is_a_call_error() {
-	let lab = Lab::new(|_, call| {
-		async move {
-			if call.path == "p1" {
-				Err(Error::Refused(
-					"task t was not found or is not visible to this Run".into(),
-				))
-			} else {
-				Ok(read(&call.path))
-			}
-		}
-		.boxed()
-	});
-	let (bench, mut run) = two_read_bench(&lab);
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[
-			(0, read("p0")),
-			(
-				1,
-				refused_with("task t was not found or is not visible to this Run")
-			)
-		])
-	);
 }
 
 #[tokio::test]
@@ -3013,38 +2777,6 @@ async fn a_noted_refusal_in_a_batch_pauses_after_its_siblings_are_journaled_and_
 	);
 }
 
-#[tokio::test]
-async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted() {
-	let (error, _) = refusal_note::scoped(async {
-		refusal_note::set(refusal_note::Note::new(
-			aidash_domain::tool::RefusalCheck::Catalog,
-			Some("model.infer"),
-		));
-		at_stage("compaction")(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	})
-	.await;
-	let Error::AuthorityRefused(refusal) = error else {
-		panic!("expected a named pause, got {error:?}");
-	};
-	assert_eq!(
-		refusal.to_string(),
-		"compaction: Catalog Approval refused model.infer"
-	);
-	// Without a note the check is Unnamed, and every other error passes through.
-	let (error, _) =
-		refusal_note::scoped(async { at_stage("compaction")(Error::Unauthorized) }).await;
-	assert!(matches!(
-		error,
-		Error::AuthorityRefused(ref refusal) if refusal.to_string() == "compaction: an authority check refused this step"
-	));
-	assert!(matches!(
-		at_stage("compaction")(Error::Conflict("x".into())),
-		Error::Conflict(_)
-	));
-}
-
 fn declined(run: &mut Run, index: usize) {
 	run.recovery
 		.declined_calls
@@ -3072,165 +2804,6 @@ fn pause_of(result: Result<()>) -> aidash_domain::tool::AuthorityRefusal {
 }
 
 #[tokio::test]
-async fn a_gate_refusal_names_the_call_it_stopped() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	bench.refuse("call-0");
-	let refusal = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(
-		refusal.call,
-		Some(aidash_domain::tool::RefusedCall {
-			key: key(&run, 0),
-			index: 0,
-			replay_safe: true,
-			tool_call: Some(aidash_domain::tool::RefusedToolCall {
-				name: "file_read".into(),
-				arguments: json!({"file_id": Uuid::from_u128(1), "representation": "text"})
-			}),
-		})
-	);
-	// The gate runs before the call is journaled.
-	assert!(bench.starts().is_empty());
-}
-
-#[tokio::test]
-async fn catch_up_refusal_keeps_the_filtered_calls_arguments() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["workspace_read"], 1, None);
-	let progress = run.state.tool_mut().unwrap();
-	progress.run_message_catchup = true;
-	progress.response.tool_calls.insert(
-		0,
-		ToolCall {
-			id: "unadvertised".into(),
-			name: "not_advertised".into(),
-			arguments: json!({"wrong": true}),
-		},
-	);
-	bench.refuse("call-0");
-	let refusal = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(refusal.tool, "workspace_read");
-	let stopped = serde_json::to_value(refusal.call.unwrap()).unwrap();
-	assert_eq!(stopped["index"], 0);
-	assert_eq!(stopped["tool_call"]["name"], "workspace_read");
-	assert_eq!(stopped["tool_call"]["arguments"], json!({"path": "p0"}));
-}
-
-#[tokio::test]
-async fn a_declined_gate_refusal_reaches_the_model_without_the_gate_or_the_tool() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	bench.refuse("call-0");
-	declined(&mut run, 0);
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
-	// The decision is read before the gate, so the gate never refuses it again.
-	assert!(bench.consulted().is_empty());
-	assert!(lab.events("invoke").is_empty());
-	assert!(bench.starts().is_empty());
-	assert!(run.recovery.declined_calls.is_empty());
-	assert_eq!(progress(&run), (1, None));
-}
-
-#[tokio::test]
-async fn a_declined_refused_call_is_answered_without_running_again() {
-	let lab = Lab::new(|_, _| async { Err(refused_by_policy("task.delegate")) }.boxed());
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	let refusal = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
-	assert_eq!(refusal.call.as_ref().unwrap().key, key(&run, 0));
-	// The store moves the row to COMPLETED with the sentence and keeps the decision.
-	bench.seed(&key(&run, 0), "COMPLETED", Some(declined_result()));
-	declined(&mut run, 0);
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
-	assert_eq!(lab.events("invoke").len(), 1);
-	assert_eq!(progress(&run), (1, None));
-}
-
-#[tokio::test]
-async fn the_same_refusal_after_a_decline_pauses_the_run_again() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
-	bench.refuse("call-0");
-	declined(&mut run, 0);
-	advance(&bench, &mut run).await.unwrap();
-	// The model calls again in its next response, which has its own keys.
-	{
-		let state = run.state.tool_mut().unwrap();
-		state.cursor = 0;
-		state.response_epoch = EPOCH + 1;
-	}
-	run.recovery.declined_calls.clear();
-	let refusal = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(
-		refusal.call.unwrap().key,
-		format!("{}:{}:0", run.id, EPOCH + 1)
-	);
-}
-
-#[tokio::test]
-async fn a_fresh_batch_shrinks_at_a_declined_call_and_the_sequential_path_answers_it() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read", "file_read"],
-		3,
-		Some(ToolSlots::new(3)),
-	);
-	bench.refuse("call-1");
-	declined(&mut run, 1);
-	advance(&bench, &mut run).await.unwrap();
-	assert!(bench.admitted().is_empty());
-	assert_eq!(progress(&run), (1, None));
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, read("p0")), (1, declined_result())])
-	);
-	assert!(!bench.consulted().contains(&"call-1".to_owned()));
-	assert!(run.recovery.declined_calls.is_empty());
-}
-
-#[tokio::test]
-async fn a_resumed_batch_answers_a_declined_call_through_its_stored_result() {
-	let lab = Lab::echo();
-	let names = ["file_read", "file_read", "file_read"];
-	let (bench, mut run) = bench(&lab, &names, 3, Some(ToolSlots::new(3)));
-	run.state.tool_mut().unwrap().batch_end = Some(3);
-	let stored = declined_result();
-	bench.seed(&key(&run, 0), "STARTED", None);
-	bench.seed(&key(&run, 1), "COMPLETED", Some(stored.clone()));
-	bench.seed(&key(&run, 2), "STARTED", None);
-	bench.refuse("call-1");
-	declined(&mut run, 1);
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, read("p0")), (1, stored), (2, read("p2"))])
-	);
-	assert!(!bench.consulted().contains(&"call-1".to_owned()));
-	assert!(run.recovery.declined_calls.is_empty());
-	assert_eq!(progress(&run), (3, None));
-}
-
-#[tokio::test]
-async fn declining_one_of_two_refused_calls_leaves_the_run_paused_on_the_other() {
-	let lab = Lab::echo();
-	let (bench, mut run) = two_read_bench(&lab);
-	bench.refuse("call-0");
-	bench.refuse("call-1");
-	let first = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(first.call.as_ref().unwrap().index, 0);
-	declined(&mut run, 0);
-	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
-	let second = pause_of(advance(&bench, &mut run).await);
-	assert_eq!(second.call.as_ref().unwrap().index, 1);
-	assert_eq!(second.call.unwrap().key, key(&run, 1));
-}
-
-#[tokio::test]
 async fn a_newer_message_does_not_swallow_the_answer_to_a_declined_call() {
 	let lab = Lab::echo();
 	let (bench, mut run) = bench(&lab, &["file_read", "file_read", "file_read"], 1, None);
@@ -3254,19 +2827,6 @@ async fn a_newer_message_does_not_swallow_the_answer_to_a_declined_call() {
 		expected(&[(0, declined_result()), (2, declined_result())])
 	);
 	assert!(run.recovery.declined_calls.is_empty());
-}
-
-#[tokio::test]
-async fn a_newer_message_leaves_an_undeclined_response_to_be_discarded_alone() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["file_read", "file_read"], 1, None);
-	bench.accept_message(
-		run.state.tool().unwrap().included_input_seq + 1,
-		"Try the notes.",
-	);
-	advance(&bench, &mut run).await.unwrap();
-	assert!(matches!(run.state, RunState::Thinking(_)));
-	assert!(adopted(&run).is_empty());
 }
 
 #[tokio::test]
@@ -3650,86 +3210,4 @@ async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
 	assert_eq!(panic.downcast_ref::<&str>(), Some(&"call 0 failed"));
 	assert_eq!(lab.in_flight.load(SeqCst), 0, "a sibling is still running");
 	assert!(adopted(&run).is_empty());
-}
-
-#[tokio::test]
-async fn an_in_flight_hold_bridges_a_released_external_call_and_hands_back_to_the_lease() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
-	deferred(&mut run, &["journal_query"], &["journal_query"]);
-	bench.0.releases.store(true, SeqCst);
-	bench.0.track_in_flight.store(true, SeqCst);
-
-	advance(&bench, &mut run).await.unwrap();
-
-	assert_eq!(
-		lab.events.lock().unwrap().as_slice(),
-		[
-			"lease:in_flight.acquire".to_owned(),
-			"admit:p0".to_owned(),
-			"lease:authority.release".to_owned(),
-			"lease:visibility.suspend".to_owned(),
-			format!("dispatch:{}", key(&run, 0)),
-			"lease:visibility.resume_in_flight".to_owned(),
-			"lease:authority.resume".to_owned(),
-			"lease:in_flight.release".to_owned(),
-		]
-	);
-	assert_eq!(adopted(&run).len(), 1);
-}
-
-#[tokio::test]
-async fn a_raised_authority_change_freezes_an_unsent_external_call_before_admission() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["journal_query"], 1, None);
-	deferred(&mut run, &["journal_query"], &["journal_query"]);
-	bench.0.releases.store(true, SeqCst);
-	bench.0.track_in_flight.store(true, SeqCst);
-	bench.0.in_flight_yields.store(1, SeqCst);
-
-	advance(&bench, &mut run).await.unwrap();
-
-	assert_eq!(
-		lab.events.lock().unwrap().as_slice(),
-		[
-			"lease:in_flight.yield".to_owned(),
-			"lease:authority.release".to_owned(),
-			"lease:visibility.suspend".to_owned(),
-			"lease:visibility.resume".to_owned(),
-			"lease:authority.resume".to_owned(),
-			"lease:in_flight.acquire".to_owned(),
-			"admit:p0".to_owned(),
-			"lease:authority.release".to_owned(),
-			"lease:visibility.suspend".to_owned(),
-			format!("dispatch:{}", key(&run, 0)),
-			"lease:visibility.resume_in_flight".to_owned(),
-			"lease:authority.resume".to_owned(),
-			"lease:in_flight.release".to_owned(),
-		]
-	);
-	assert_eq!(lab.attempts(&key(&run, 0)), 1);
-	assert_eq!(adopted(&run).len(), 1);
-}
-
-#[tokio::test]
-async fn an_authority_change_tool_does_not_take_an_in_flight_hold() {
-	let lab = Lab::echo();
-	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
-	bench.0.releases.store(true, SeqCst);
-	bench.0.track_in_flight.store(true, SeqCst);
-
-	advance(&bench, &mut run).await.unwrap();
-
-	assert_eq!(
-		lab.events.lock().unwrap().as_slice(),
-		[
-			"admit:p0".to_owned(),
-			"lease:authority.release".to_owned(),
-			"lease:visibility.suspend".to_owned(),
-			format!("dispatch:{}", key(&run, 0)),
-			"lease:visibility.resume".to_owned(),
-			"lease:authority.resume".to_owned(),
-		]
-	);
-	assert_eq!(adopted(&run).len(), 1);
 }

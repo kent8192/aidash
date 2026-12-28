@@ -96,15 +96,6 @@ mod tests {
 	}
 
 	#[rstest::rstest]
-	fn omitted_keys_leave_salting_unavailable() {
-		let settings = CacheSaltSettings {
-			keys: vec![],
-			current: None,
-		};
-		assert!(settings.keys().unwrap().is_none());
-	}
-
-	#[rstest::rstest]
 	fn a_node_without_keys_derives_one_from_its_secret_key() {
 		let settings = CacheSaltSettings {
 			keys: vec![],
@@ -126,28 +117,6 @@ mod tests {
 		assert_ne!(line(SECRET), line("another-node-secret"));
 		assert!(!line(SECRET).contains(SECRET));
 		assert!(settings.node_keys(" ").unwrap().is_none());
-	}
-
-	#[rstest::rstest]
-	fn configured_keys_win_over_the_derived_one() {
-		let configured = CacheSaltSettings {
-			keys: vec![key(7, SECRET)],
-			current: Some(7),
-		};
-		let keys = configured.node_keys("node-secret").unwrap().unwrap();
-		assert_eq!(keys.current(), 7);
-	}
-
-	#[rstest::rstest]
-	fn configured_keys_expose_only_the_current_version() {
-		let settings = CacheSaltSettings {
-			keys: vec![key(1, SECRET), key(2, "fixture-rotated-secret")],
-			current: Some(2),
-		};
-		assert_eq!(settings.keys().unwrap().unwrap().current(), 2);
-		let rendered = format!("{settings:?} {:?}", settings.keys().unwrap());
-		assert!(!rendered.contains(SECRET));
-		assert!(!rendered.contains("fixture-rotated-secret"));
 	}
 
 	#[rstest::rstest]

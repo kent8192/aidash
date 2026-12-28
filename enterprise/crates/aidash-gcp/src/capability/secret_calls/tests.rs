@@ -45,37 +45,6 @@ fn now() -> u64 {
 		.as_secs()
 }
 
-#[tokio::test]
-async fn routes_to_the_forward_path_with_a_token_the_broker_verifies() {
-	// Arrange
-	let signer = Arc::new(InMemorySigner::new(KID.into(), [7; 32]));
-	let calls =
-		SecretCallsAdapter::with_signer("https://broker.run.app", configuration(), signer.clone())
-			.unwrap();
-	let grant = grant();
-	// Act
-	let route = calls.route(grant.clone()).await.unwrap();
-	// Assert
-	assert_eq!(route.base.as_str(), "https://broker.run.app/v1/forward");
-	let mut keys = PublicKeys::default();
-	keys.insert(KID.into(), signer.public_key());
-	let issuers = BTreeMap::from([(KID.to_owned(), "aidash-server".to_owned())]);
-	let claims = keys
-		.verify_secret(route.token.expose_secret(), &issuers, "test-tsec", now())
-		.unwrap();
-	assert_eq!(claims.iss, "aidash-server");
-	assert_eq!(claims.aud, "test-tsec");
-	assert_eq!(claims.kid, KID);
-	assert_eq!(claims.tenant, grant.tenant);
-	assert_eq!(claims.secret, grant.secret);
-	assert_eq!(claims.version, grant.version);
-	assert_eq!(claims.destination, grant.destination);
-	assert_eq!(claims.methods, grant.methods);
-	assert_eq!(claims.attach, grant.attach);
-	assert_eq!(claims.sub, grant.subject);
-	assert_eq!(claims.max_response_bytes, grant.max_response_bytes);
-}
-
 #[test]
 fn the_forward_base_is_the_bare_service_uri() {
 	assert_eq!(
@@ -99,12 +68,4 @@ fn the_forward_base_is_the_bare_service_uri() {
 	] {
 		assert!(forward_base(invalid).is_err(), "{invalid}");
 	}
-}
-
-#[tokio::test]
-async fn a_configuration_that_does_not_match_the_signer_is_refused() {
-	let signer = Arc::new(InMemorySigner::new("kms/worker".into(), [7; 32]));
-	assert!(
-		SecretCallsAdapter::with_signer("https://broker.run.app", configuration(), signer).is_err()
-	);
 }

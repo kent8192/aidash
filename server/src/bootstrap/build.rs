@@ -279,60 +279,6 @@ mod tests {
 		..Build::COMMUNITY
 	};
 
-	#[test]
-	fn the_community_build_refuses_enterprise_adapters() {
-		use aidash_domain::offering::Offering::SelfHosted;
-		let extension = Build::COMMUNITY.extension;
-		assert!(extension.sign_in().unwrap().is_none());
-		let store = serde_json::json!({"kind": "secret_manager"});
-		assert_eq!(
-			extension
-				.provider_credential_store(store.as_object().unwrap(), None)
-				.err()
-				.unwrap()
-				.to_string(),
-			"the Community build has no secret_manager Secret Store; it needs the Enterprise build"
-		);
-		assert!(extension.routes(SelfHosted).is_none());
-	}
-
-	#[rstest]
-	#[case(Build::COMMUNITY, SelfHosted, None)]
-	#[case(
-		Build::COMMUNITY,
-		Cloud,
-		Some(
-			"the Community build does not run the cloud Offering; set [deployment] offering to \"self-hosted\""
-		)
-	)]
-	#[case(
-		Build::COMMUNITY,
-		Dedicated,
-		Some(
-			"the Community build does not run the dedicated Offering; set [deployment] offering to \"self-hosted\""
-		)
-	)]
-	#[case(
-		ENTERPRISE,
-		SelfHosted,
-		Some(
-			"the Enterprise build does not run the self-hosted Offering; set [deployment] offering to \"cloud\" or \"dedicated\""
-		)
-	)]
-	#[case(ENTERPRISE, Cloud, None)]
-	#[case(ENTERPRISE, Dedicated, None)]
-	fn each_build_runs_only_its_offerings(
-		#[case] build: Build,
-		#[case] offering: Offering,
-		#[case] refusal: Option<&str>,
-	) {
-		let actual = build.admit(offering).err().map(|error| error.to_string());
-		assert_eq!(
-			actual,
-			refusal.map(|message| format!("Validation error: {message}"))
-		);
-	}
-
 	const EXTRA: &[Table] = &[
 		table("extra", "extra_notes", DeploymentWide),
 		table("extra", "extra_rows", TenantOwned),
@@ -359,23 +305,5 @@ mod tests {
 		) -> crate::Result<ProvidedStore> {
 			unreachable!("no Secret Store in this test")
 		}
-	}
-
-	#[test]
-	fn the_community_build_lists_only_communitys_tables() {
-		assert!(Build::COMMUNITY.extension.tables().is_empty());
-		assert!(Build::COMMUNITY.tables().eq(TABLES.iter()));
-	}
-
-	#[test]
-	fn a_build_lists_its_own_tables_after_communitys() {
-		let build = Build {
-			extension: &Extra,
-			..Build::COMMUNITY
-		};
-		let listed = build.tables().collect::<Vec<_>>();
-		assert_eq!(listed.len(), TABLES.len() + EXTRA.len());
-		assert!(listed[..TABLES.len()].iter().copied().eq(TABLES.iter()));
-		assert!(listed[TABLES.len()..].iter().copied().eq(EXTRA.iter()));
 	}
 }

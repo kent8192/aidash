@@ -16,7 +16,7 @@ struct LegacyReference {
 
 #[async_trait]
 impl ReferenceRepository for LegacyReference {
-	async fn snapshot(&self, id: Uuid) -> Result<Record> {
+	async fn snapshot(&self, _: &mut OutsideTx, id: Uuid) -> Result<Record> {
 		let record = self.record.lock().unwrap();
 		assert_eq!(record.id, id);
 		Ok(record.clone())
@@ -76,13 +76,13 @@ impl ReferenceRepository for LegacyReference {
 	) -> Result<Vec<u8>> {
 		unreachable!()
 	}
-	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+	async fn active(&self, _: &mut OutsideTx, _: Uuid) -> Result<Vec<Uuid>> {
 		unreachable!()
 	}
-	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+	async fn receipts(&self, _: &mut OutsideTx, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
 		unreachable!()
 	}
-	async fn acknowledge(&self, _: Uuid) -> Result<()> {
+	async fn acknowledge(&self, _: &mut OutsideTx, _: Uuid) -> Result<()> {
 		unreachable!()
 	}
 }
@@ -149,12 +149,12 @@ async fn a_replaced_runner_must_confirm_absence_before_a_sent_legacy_reference_i
 			for expected in [Some(ExecutionPodErrorCode::PodUnavailable), None] {
 				let error = drive(outside, &repository, id).await.unwrap_err();
 				assert_eq!(error.runner_code(), expected.as_ref());
-				let stored = repository.snapshot(id).await.unwrap();
+				let stored = repository.snapshot(outside, id).await.unwrap();
 				assert_eq!(stored.state, "extracting");
 				assert_eq!(stored.data, data);
 			}
 			drive(outside, &repository, id).await.unwrap();
-			let stored = repository.snapshot(id).await.unwrap();
+			let stored = repository.snapshot(outside, id).await.unwrap();
 			assert_eq!(stored.state, "extracting");
 			assert_eq!(stored.data["original"], data["original"]);
 			assert_eq!(stored.data["extraction_losses"], 1);

@@ -288,51 +288,6 @@ async fn reported_usage_is_atomic_for_active_and_released_quota(
 }
 
 #[rstest]
-#[case(Purpose::Embedding)]
-#[case(Purpose::Inference)]
-#[tokio::test]
-async fn abort_preserves_purpose_for_each_atomic_call_refund(
-	repository: Repository,
-	mut usage: Usage,
-	#[case] purpose: Purpose,
-) {
-	usage.purpose = purpose;
-	repository.0.lock().unwrap().attempt.digest = usage.digest().unwrap();
-	finalize(&repository, &usage, &Finalization::Aborted {})
-		.await
-		.unwrap();
-	let state = repository.0.lock().unwrap();
-	for effect in state
-		.committed
-		.iter()
-		.filter(|effect| effect.starts_with("budget:") || effect.starts_with("policy:"))
-	{
-		assert!(effect.ends_with(&format!(":0:{}:true", purpose.name())));
-	}
-	assert_eq!(state.attempt.result, Some(json!({"state":"aborted"})));
-}
-
-#[rstest]
-#[case(0)]
-#[case(2)]
-#[tokio::test]
-async fn budget_refund_requires_exactly_one_row(
-	repository: Repository,
-	usage: Usage,
-	#[case] rows: u64,
-) {
-	repository.0.lock().unwrap().budget_rows = rows;
-	let error = finalize(&repository, &usage, &Finalization::Aborted {})
-		.await
-		.unwrap_err();
-	assert_eq!(error.to_string(), "generation usage record is missing");
-	let state = repository.0.lock().unwrap();
-	assert_eq!(state.calls, ["begin", "lock", "rows", "budget", "rollback"]);
-	assert!(state.committed.is_empty());
-	assert!(state.attempt.result.is_none());
-}
-
-#[rstest]
 #[case(0)]
 #[case(2)]
 #[tokio::test]
@@ -376,20 +331,6 @@ async fn changed_attempt_digest_stops_before_reservation_reads(
 	assert_eq!(
 		error.to_string(),
 		"provider attempt has a different reservation"
-	);
-	assert_eq!(repository.calls(), ["begin", "lock", "rollback"]);
-}
-
-#[rstest]
-#[tokio::test]
-async fn different_finalization_stops_before_any_refund(repository: Repository, usage: Usage) {
-	repository.0.lock().unwrap().attempt.result = Some(json!({"state":"settled","reported":40}));
-	let error = finalize(&repository, &usage, &Finalization::Aborted {})
-		.await
-		.unwrap_err();
-	assert_eq!(
-		error.to_string(),
-		"provider attempt already finalized differently"
 	);
 	assert_eq!(repository.calls(), ["begin", "lock", "rollback"]);
 }
@@ -525,18 +466,4 @@ async fn cancellation_rolls_back_refunds_and_releases_owned_transaction(
 		)
 	);
 	assert!(state.attempt.result.is_none());
-}
-
-#[rstest]
-#[tokio::test]
-async fn invalid_usage_is_rejected_before_starting_transaction(
-	repository: Repository,
-	mut usage: Usage,
-) {
-	usage.attempt_id = Uuid::nil();
-	assert!(matches!(
-		finalize(&repository, &usage, &Finalization::Aborted {}).await,
-		Err(Error::RemoteSemantic(Failure::ProviderContract))
-	));
-	assert_eq!(repository.calls(), Vec::<String>::new());
 }

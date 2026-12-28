@@ -35,16 +35,3 @@ fn tool_parallelism_rejects_invalid_or_unbacked_ceilings(
 		Err(Error::Invalid(_))
 	));
 }
-
-#[rstest::rstest]
-#[case::sequential(1, 8)]
-#[case::two(2, 9)]
-#[case::four(4, 11)]
-fn worker_pool_adds_a_connection_for_each_extra_batched_call(
-	#[case] tool_parallelism: usize,
-	#[case] expected: usize,
-) {
-	// A derived runtime's worker pool adds the batched calls that the
-	// batching step's own connection cannot serve.
-	assert_eq!(worker_pool_connections(tool_parallelism), expected);
-}

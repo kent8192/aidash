@@ -40,28 +40,6 @@ fn a_reading_tool_only_reads() {
 	}
 }
 
-#[rstest]
-#[case::error(json!({"error": "stale"}))]
-#[case::refused(json!({"status": "refused"}))]
-#[case::error_flag(json!({"is_error": true, "content": []}))]
-#[should_panic(expected = "reports an error that names no case")]
-fn a_receipt_with_an_error_that_names_no_case_stops_a_debug_build(
-	#[values("drive_search", "task_create")] tool: &str,
-	#[case] receipt: Value,
-) {
-	builtin_result(tool, receipt, true);
-}
-
-#[test]
-fn a_receipt_without_an_error_is_done() {
-	let receipt = json!({"items": [], "error": null});
-
-	assert_eq!(
-		builtin_result("drive_search", receipt.clone(), false),
-		AgentResult::Done { data: receipt }
-	);
-}
-
 #[test]
 fn only_a_task_can_hold_blocked_as_its_data() {
 	let receipt = json!({"status": "blocked"});

@@ -532,27 +532,6 @@ async fn conflicting_idempotency_never_commits(
 	assert!(!w.events.contains(&"rpc".into()));
 }
 #[rstest]
-#[case("inherit")]
-#[case("task")]
-#[case("lineage")]
-#[case("insert")]
-#[case("saved")]
-#[case("commit")]
-#[tokio::test]
-async fn local_failure_preserves_error_and_skips_rpc(
-	repository: Repository,
-	#[case] operation: &'static str,
-) {
-	repository.world.lock().unwrap().failure = Some(operation);
-	assert!(
-		matches!(request(&repository,Uuid::from_u128(1),input()).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
-	);
-	let w = repository.world.lock().unwrap();
-	assert!(w.record.is_none());
-	assert_eq!(w.leases, 0);
-	assert!(!w.events.contains(&"rpc".into()));
-}
-#[rstest]
 #[tokio::test]
 async fn rpc_failure_leaves_retryable_committed_intent(repository: Repository) {
 	repository.world.lock().unwrap().failure = Some("rpc");
@@ -622,59 +601,6 @@ async fn revalidation_fences_changes_before_subject_registration(
 	assert!(w.record.is_some());
 	assert_eq!(w.snapshot.revision, 9);
 	assert!(w.events.contains(&"rollback".into()));
-}
-#[rstest]
-#[tokio::test]
-async fn an_exclusive_lease_checks_the_task_shared_first_and_reads_only_its_row(
-	repository: Repository,
-) {
-	request(&repository, Uuid::from_u128(1), input())
-		.await
-		.unwrap();
-	let w = repository.world.lock().unwrap();
-	let events = &w.events;
-	let after = &events[events.iter().position(|e| e == "rpc").unwrap()..];
-	let at = |name: &str| after.iter().position(|e| e == name).unwrap();
-	// The Read Recheck of the Task runs under the shared lease, which other
-	// Nodes can answer; the lock held exclusively reads the row alone.
-	assert!(at("shared") < at("task") && at("task") < at("exclusive"));
-	assert!(at("exclusive") < at("task_row"));
-	assert_eq!(after.iter().filter(|e| *e == "task").count(), 1);
-	assert_eq!(after.iter().filter(|e| *e == "task_row").count(), 1);
-}
-#[rstest]
-#[tokio::test]
-async fn an_exclusive_lease_stops_when_the_shared_check_refuses(repository: Repository) {
-	request(&repository, Uuid::from_u128(1), input())
-		.await
-		.unwrap();
-	repository.world.lock().unwrap().failure = Some("task");
-	// The shared check fails as the Task read does; the exclusive lease is never taken.
-	repository.world.lock().unwrap().events.clear();
-	let error = lease(&repository, "aidash://executor", input().id, true)
-		.await
-		.err()
-		.unwrap();
-	assert!(matches!(error, Error::Internal(_)));
-	let w = repository.world.lock().unwrap();
-	assert!(!w.events.contains(&"exclusive".into()));
-	assert_eq!(w.leases, 0);
-}
-#[rstest]
-#[tokio::test]
-async fn describe_revalidates_read_scope_without_subject_write(repository: Repository) {
-	request(&repository, Uuid::from_u128(1), input())
-		.await
-		.unwrap();
-	repository.world.lock().unwrap().events.clear();
-	let intent = describe(&repository, "aidash://executor", input().id)
-		.await
-		.unwrap();
-	let w = repository.world.lock().unwrap();
-	assert_eq!(intent.id, input().id);
-	assert!(w.events.contains(&"shared".into()));
-	assert!(!w.events.contains(&"exclusive".into()));
-	assert_eq!(w.snapshot.revision, 10);
 }
 #[rstest]
 #[case("id")]

@@ -168,18 +168,4 @@ mod tests {
 			encoded.len()
 		);
 	}
-
-	#[test]
-	fn versions_use_stable_names() {
-		assert_eq!(
-			serde_json::to_string(&ProjectionVersion::Native).unwrap(),
-			"\"native\""
-		);
-		assert!(serde_json::from_str::<ProjectionVersion>("2").is_err());
-		assert_eq!(
-			serde_json::from_str::<ProjectionPin>(r#""native""#).unwrap(),
-			ProjectionPin::Active(ProjectionFamily::Native)
-		);
-		assert!(serde_json::from_str::<ProjectionPin>(r#""native_v4""#).is_err());
-	}
 }

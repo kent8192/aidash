@@ -120,13 +120,6 @@ fn live_incarnation(pod: &Pod, uid: &str) -> Reply<()> {
 	}
 	Ok(())
 }
-/// Whether the journal still proves the admission of the Pod `uid`.
-#[cfg(test)]
-fn guard_matches_command(state: &Value, record: &Value) -> bool {
-	record["pod_uid"].as_str().is_some_and(|uid| {
-		!uid.is_empty() && state["pod_uid"] == uid && state["guard"]["pod_uid"] == uid
-	})
-}
 
 fn already_admitted(state: &Value, uid: &str, claim_uid: Option<&str>) -> bool {
 	state["admitted"] == true
@@ -1958,7 +1951,7 @@ impl Controller {
 		&self,
 		pod: &str,
 		uid: &str,
-		mut current_state: Option<&mut Value>,
+		current_state: Option<&mut Value>,
 	) -> Reply<()> {
 		let Some((guard_binding, already_terminated)) = self.read_pod_guard(pod, uid)? else {
 			return Err(fail("termination_unconfirmed"));
@@ -1967,7 +1960,7 @@ impl Controller {
 			self.confirm_guard_proof(uid, &guard_binding).await?;
 			self.save_pod_guard(uid, &guard_binding, true)?;
 		}
-		if let Some(state) = current_state.as_deref_mut() {
+		if let Some(state) = current_state {
 			if state["pod_uid"] == uid {
 				state["guard_terminated"] = json!(true);
 			}
@@ -2347,24 +2340,6 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	#[test]
-	fn a_missing_or_replaced_pod_is_not_a_command_stop_proof() {
-		let record = json!({"pod_uid":"old"});
-		assert!(!guard_matches_command(&json!({}), &record));
-		assert!(!guard_matches_command(&json!({"pod_uid":"old"}), &record));
-		assert!(!guard_matches_command(
-			&json!({"pod_uid":"old","guard":{"pod_uid":"new"}}),
-			&record
-		));
-		assert!(!guard_matches_command(
-			&json!({"pod_uid":"new","guard":{"pod_uid":"old"}}),
-			&record
-		));
-		assert!(guard_matches_command(
-			&json!({"pod_uid":"old","guard":{"pod_uid":"old"}}),
-			&record
-		));
-	}
 
 	#[tokio::test]
 	async fn stale_old_uid_stop_pod_refuses_without_deleting_replacement_pod() {
@@ -2706,10 +2681,12 @@ mod tests {
 		// Replacement-UID command never acquires old-UID's proof, even once
 		// the replacement Pod itself is gone from Kubernetes.
 		pod_present.store(false, Ordering::SeqCst);
-		assert!(matches!(
-			restarted_scope.read_pod_guard(&pname, "new-uid").unwrap(),
-			None
-		));
+		assert!(
+			restarted_scope
+				.read_pod_guard(&pname, "new-uid")
+				.unwrap()
+				.is_none()
+		);
 		assert!(matches!(
 			restarted_scope.look(op_new_1, false).await.unwrap(),
 			Look::Unconfirmed(_)

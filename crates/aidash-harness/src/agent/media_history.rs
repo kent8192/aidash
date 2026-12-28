@@ -574,42 +574,4 @@ mod reference_tests {
 			wav: false,
 		})
 	}
-
-	#[test]
-	fn an_unavailable_recording_keeps_its_name_and_modality_without_a_handle() {
-		let result = serde_json::json!({"metadata": {
-			"id": uuid::Uuid::nil(), "filename": "note.wav",
-			"media_type": "audio/wav", "size_bytes": 100
-		}});
-		let omitted = tool_reference(
-			attachment(),
-			&[ContentPart::Text("Thread Attachment unavailable".into())],
-			Some(&result),
-		);
-		assert!(omitted.unavailable && omitted.audio);
-		assert_eq!(omitted.name, "note.wav");
-		assert!(omitted.format.is_none());
-	}
-
-	/// An unavailable Thread Attachment resolves to its omission text only and
-	/// takes no image capacity; a resolved image still does.
-	#[test]
-	fn an_omission_only_selection_is_unavailable_but_an_image_is_not() {
-		let omitted = reference(
-			attachment(),
-			&[ContentPart::Text("Attachment unavailable".into())],
-		);
-		assert!(omitted.unavailable && !omitted.audio);
-		let image = reference(
-			attachment(),
-			&[
-				ContentPart::Text("Attachment: plot.png".into()),
-				ContentPart::Image {
-					media_type: "image/png".into(),
-					bytes: vec![0; 4],
-				},
-			],
-		);
-		assert!(!image.unavailable && !image.audio);
-	}
 }

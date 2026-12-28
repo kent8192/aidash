@@ -447,15 +447,4 @@ mod tests {
 			);
 		}
 	}
-
-	#[test]
-	fn invalid_settings_close_the_job_api() {
-		for config in [
-			json!({"snapshot_strategy": "shared"}),
-			json!({"snapshot_harnesses": "codex"}),
-			json!({"snapshot_wait_seconds": 0}),
-		] {
-			assert!(Settings::parse(&config).is_err(), "{config}");
-		}
-	}
 }

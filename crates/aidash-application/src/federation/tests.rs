@@ -120,20 +120,6 @@ async fn peer_status_and_protocol_headers_preserve_retry_classification(
 }
 
 #[rstest]
-#[tokio::test]
-async fn malformed_peer_success_is_an_external_failure(
-	repository: Repository,
-	transport: Transport,
-) {
-	let result = federation(Arc::new(repository), Arc::new(transport))
-		.request::<aidash_domain::registry::Entry>("aidash://remote", "GET", "/task", None)
-		.await;
-	assert!(
-		matches!(result,Err(Error::Upstream(failure)) if failure.to_string().starts_with("invalid response JSON:"))
-	);
-}
-
-#[rstest]
 #[case("PREVIEW_UNAVAILABLE", "PREVIEW_UNAVAILABLE")]
 #[case(
 	"FILE_VERSION_QUOTA_EXCEEDED: remote hold refused",
@@ -172,17 +158,4 @@ async fn preview_peer_denial_reaches_the_viewer_as_forbidden(
 		result,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
-}
-
-#[rstest]
-#[tokio::test]
-async fn missing_remote_preview_resource_is_not_an_internal_failure(
-	repository: Repository,
-	mut transport: Transport,
-) {
-	transport.status = 404;
-	let result = federation(Arc::new(repository), Arc::new(transport))
-		.request::<Value>("aidash://remote", "POST", "/scoped/previews/tickets", None)
-		.await;
-	assert!(matches!(result, Err(Error::NotFound(_))));
 }

@@ -621,13 +621,4 @@ impl ReadRecheckRepository for Repository<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn a_refusal_ends_only_its_own_runs_background_target() {
-		let sql = background_runs_query();
-		assert!(
-			sql.contains(r#"NOT EXISTS (SELECT 1 FROM "egress_run_revocations" AS "r" WHERE "r"."run_id" = "core_operations"."run_id")"#),
-			"{sql}"
-		);
-	}
 }

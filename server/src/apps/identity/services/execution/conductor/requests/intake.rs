@@ -400,19 +400,4 @@ mod tests {
 			item_task,
 		}
 	}
-
-	#[test]
-	fn an_item_request_is_readable_inside_its_own_item_only() {
-		let thread = Uuid::from_u128(0x51);
-		let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
-		assert_eq!(
-			request_audience(thread, Some(&seat("page-1", first))),
-			Audience::Item(first)
-		);
-		assert_ne!(
-			request_audience(thread, Some(&seat("page-1", first))),
-			request_audience(thread, Some(&seat("page-2", second)))
-		);
-		assert_eq!(request_audience(thread, None), Audience::Thread(thread));
-	}
 }

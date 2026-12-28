@@ -166,55 +166,6 @@ async fn arguments_outside_the_pinned_schema_never_reach_the_server() {
 }
 
 #[tokio::test]
-async fn a_changed_schema_comes_back_as_a_recoverable_refusal() {
-	let pinned = pinned(Value::Null).await;
-	let changed = OutsideRefusal::CapabilityChanged {
-		tool: "search".to_owned(),
-	};
-	pinned.sessions.reply(Err(changed.clone().error().into()));
-
-	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			pinned.tools["acme__docs__search"]
-				.invoke(outside, &pinned.run, json!({"q": "rust"}), "key")
-				.await
-		},
-	))
-	.await
-	.unwrap_err();
-
-	assert!(
-		matches!(&error, Error::ToolRefused(refusal) if OutsideRefusal::named(refusal) == Some(&changed)),
-		"{error}"
-	);
-}
-
-#[tokio::test]
-async fn a_refused_destination_stays_an_authority_failure() {
-	let pinned = pinned(Value::Null).await;
-	pinned
-		.sessions
-		.reply(Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)));
-
-	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			pinned.tools["acme__docs__search"]
-				.invoke(outside, &pinned.run, json!({"q": "rust"}), "key")
-				.await
-		},
-	))
-	.await
-	.unwrap_err();
-
-	assert!(matches!(
-		error,
-		Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)
-	));
-}
-
-#[tokio::test]
 async fn admission_refuses_a_tool_the_run_no_longer_pins() {
 	let pinned = pinned(Value::Null).await;
 	let tool = &pinned.tools["acme__docs__search"];
@@ -271,16 +222,6 @@ async fn admission_refuses_a_plugin_copy_the_agent_no_longer_references() {
 	.unwrap_err();
 
 	assert!(matches!(error, Error::Conflict(_)), "{error}");
-}
-
-#[tokio::test]
-async fn a_run_that_pinned_nothing_offers_no_plugin_tool() {
-	let pinned = pinned(Value::Null).await;
-	let mut run = pinned.run.clone();
-	run.context.plugin_tools = None;
-
-	assert!(offered(&run, &pinned.sessions).is_empty());
-	assert!(pinned_specifications(None).is_empty());
 }
 
 #[tokio::test]

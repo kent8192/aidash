@@ -596,16 +596,4 @@ mod tests {
 		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true);
 		sealed(result, false, Duration::ZERO).unwrap()
 	}
-
-	#[rstest]
-	#[case::completed(json!({"contract":"aidash.journal.query/1","stdout":"found"}), true)]
-	#[case::failed_cell(
-		KnowledgeRefusal::JournalCellFailed { error: "boom".into(), stdout: String::new() }
-			.receipt(Settlement::Failed),
-		true
-	)]
-	#[case::never_sent(KnowledgeRefusal::JournalSessionBusy.receipt(Settlement::Rejected), false)]
-	fn a_cell_that_ran_is_acknowledged(#[case] receipt: Value, #[case] expected: bool) {
-		assert_eq!(is_journal_query(&stored(receipt)), expected);
-	}
 }

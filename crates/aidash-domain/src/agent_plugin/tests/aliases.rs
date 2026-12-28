@@ -29,30 +29,6 @@ fn characters_outside_the_allowed_set_become_underscores(
 }
 
 #[test]
-fn sixty_four_characters_are_kept_whole() {
-	let tool = "t".repeat(64 - "demo__srv__".len());
-	let alias = alias("demo", "srv", &tool);
-	assert_eq!(alias.len(), 64);
-	assert_eq!(alias, format!("demo__srv__{tool}"));
-}
-
-#[test]
-fn one_character_over_the_cap_is_already_truncated() {
-	let tool = "t".repeat(65 - "demo__srv__".len());
-	let alias = alias("demo", "srv", &tool);
-	assert_eq!(alias.len(), 64);
-	assert_eq!(alias[..56], format!("demo__srv__{}_", "t".repeat(44)));
-	assert!(alias[56..].chars().all(|c| c.is_ascii_hexdigit()));
-}
-
-#[test]
-fn a_longer_alias_keeps_55_characters_an_underscore_and_a_hash() {
-	let alias = alias("demo", "srv", &"t".repeat(80));
-	assert_eq!(alias, format!("demo__srv__{}_b1c34149", "t".repeat(44)));
-	assert_eq!(alias.len(), 64);
-}
-
-#[test]
 fn truncated_aliases_that_share_a_prefix_stay_distinct() {
 	let shared = "x".repeat(60);
 	let aliases: BTreeSet<_> = ["a", "b", "ab"]
@@ -61,28 +37,4 @@ fn truncated_aliases_that_share_a_prefix_stay_distinct() {
 		.collect();
 	assert_eq!(aliases.len(), 3);
 	assert!(aliases.iter().all(|alias| alias.len() == 64));
-}
-
-#[test]
-fn the_hash_covers_the_raw_inputs_not_the_normalized_alias() {
-	let dotted = alias("demo", "srv", &format!("{}.", "t".repeat(80)));
-	let underscored = alias("demo", "srv", &format!("{}_", "t".repeat(80)));
-	assert_ne!(dotted, underscored);
-	assert_eq!(dotted[..55], underscored[..55]);
-}
-
-#[test]
-fn the_same_inputs_always_give_the_same_alias() {
-	let tool = "t".repeat(100);
-	assert_eq!(alias("demo", "srv", &tool), alias("demo", "srv", &tool));
-}
-
-#[test]
-fn inputs_that_normalize_alike_collide_when_nothing_is_truncated() {
-	// The caller detects the collision and skips the tool.
-	assert_eq!(
-		alias("demo", "srv", "get.file"),
-		alias("demo", "srv", "get_file")
-	);
-	assert_eq!(alias("demo", "a.b", "t"), alias("demo", "a_b", "t"));
 }

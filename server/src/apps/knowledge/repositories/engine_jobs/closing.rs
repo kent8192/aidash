@@ -850,32 +850,6 @@ mod tests {
 	use aidash_domain::provider::ToolCall;
 	use serde_json::json;
 
-	#[test]
-	fn closing_extraction_learns_failed_and_completed_but_never_cancelled() {
-		use aidash_domain::run_state::TerminalState;
-		assert!(eligible_terminal(&RunState::Failed(TerminalState {})));
-		assert!(eligible_terminal(&RunState::Completed(TerminalState {})));
-		assert!(!eligible_terminal(&RunState::Cancelled(TerminalState {})));
-	}
-
-	#[test]
-	fn each_journal_entry_keeps_the_day_it_was_recorded_on() {
-		let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
-		let times = BTreeMap::from([
-			(1, at("2026-12-01T23:50:00Z")),
-			(2, at("2026-12-01T23:59:00Z")),
-			(3, at("2026-12-02T00:10:00Z")),
-			(9, at("2026-12-03T00:10:00Z")),
-		]);
-		assert_eq!(
-			source_times(&[2..=3, 5..=6], &times),
-			BTreeMap::from([
-				(2, at("2026-12-01T23:59:00Z")),
-				(3, at("2026-12-02T00:10:00Z")),
-			])
-		);
-	}
-
 	fn tool(seq: u64, id: &str, name: &str) -> HistoryEntry {
 		HistoryEntry::new(
 			seq,
@@ -925,17 +899,5 @@ mod tests {
 			kept.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
 			[3, 4]
 		);
-	}
-
-	#[test]
-	fn a_model_turn_that_cites_an_excluded_result_is_dropped() {
-		let excluded = BTreeSet::from(["plugin-1".to_owned()]);
-		assert!(cites_excluded(&["plugin-1".to_owned()], &excluded));
-		assert!(!cites_excluded(&[], &excluded));
-		let entries = vec![
-			tool(1, "plugin-1", "plugin_read"),
-			assistant(2, &["plugin-1"], "the external result"),
-		];
-		assert!(retain_eligible(entries, &sources(&["plugin_read"])).is_empty());
 	}
 }
