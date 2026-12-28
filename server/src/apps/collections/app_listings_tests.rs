@@ -457,6 +457,7 @@ async fn define(env: &TestEnv, id: &str, version: &str, kind: &str) {
 		_ => json!({
 			"model": { "id": "mine-model", "version": "1.0.0" },
 			"instructions": "Wait", "bindings": [], "remove_default": [],
+			"exposure": { "version": "deferred@1" },
 		}),
 	};
 	sqlx::query(

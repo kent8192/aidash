@@ -233,7 +233,8 @@ pub(super) async fn register_checker(
 				"name":{"en":"Checker"},"description":{"en":"Checks invoices"},
 				"config":{"model":{"id":"checker-model","version":"1.0.0"},
 					"instructions":"Check","bindings":[],
-					"remove_default":["file_search","file_read"]}}),
+					"remove_default":["file_search","file_read"],
+					"exposure":{"version":"deferred@1"}}}),
 		),
 	] {
 		sqlx::query(
