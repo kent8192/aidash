@@ -46,7 +46,7 @@ sys.exit(101)
             result = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 101, result.stderr)
             args, path, profile, stack, threads, spool = json.loads(result.stdout.splitlines()[-1])
-            self.assertEqual(args, ["test", "--locked", "-p", "aidash-server", "--lib", "--", "contention::"])
+            self.assertEqual(args, ["test", "--locked", "--no-fail-fast", "-p", "aidash-server", "--lib", "--", "contention::"])
             self.assertTrue(profile["admission"])
             self.assertEqual(Path(profile["storage"]).parent, Path(path).parent)
             self.assertEqual((stack, threads), ("33554432", "4"))
@@ -519,6 +519,41 @@ sys.exit(101)
             )
             self.assertEqual(cap.returncode, 0, cap.stderr)
             self.assertEqual(stack_out.read_text().strip(), "33554432")
+
+    def test_an_extracted_archive_runs_every_binary_after_one_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "target"
+            target.mkdir()
+            for name, status in (("first", 1), ("second", 0)):
+                binary = target / name
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    'case " $* " in *" --list "*) echo "works: test"; exit 0;; esac\n'
+                    f'echo {name} >> "{root}/ran"\nexit {status}\n'
+                )
+                binary.chmod(0o755)
+            (target / "tests.json").write_text(json.dumps({
+                "root": str(root), "target": str(target),
+                "tests": [[".", "first"], [".", "second"]],
+            }))
+            result = subprocess.run(
+                [sys.executable, ROOT / "scripts/rust-test-archive.py", "run-extracted"],
+                cwd=root, capture_output=True, text=True,
+                env={**os.environ, "CARGO_TARGET_DIR": str(target), "AIDASH_RUST_TEST_SHARD": "1"},
+            )
+            self.assertEqual((root / "ran").read_text().split(), ["first", "second"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Failed test binaries: first", result.stderr)
+
+    def test_workflows_run_every_test_binary_after_one_fails(self):
+        # Selecting one binary with --test or --lib leaves nothing to hide.
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                command = line.partition("cargo test ")[2]
+                if not command or {"--test", "--lib"} & set(command.split()):
+                    continue
+                self.assertIn("--no-fail-fast", command, f"{workflow.name}:{number}")
 
     def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:

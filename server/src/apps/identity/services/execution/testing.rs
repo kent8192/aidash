@@ -92,7 +92,7 @@ pub async fn start_conducted_handoff(
 			let (thread, task, run, agent_task) =
 				Access::scoped(outside, &f.store, identity, async move |access| {
 					let task = access.task_read(root.id).await?;
-					goals::change(
+					crate::apps::identity::services::goal_edits::change(
 						&mut **access.tx,
 						&task,
 						&identity.subject,

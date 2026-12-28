@@ -213,7 +213,20 @@ fn classify_request(path: &str, request: &Value, reply: Reply) -> Result<Vec<u8>
 			aidash_domain::federation::execution::RemoteDelegationRefusal,
 		>(raw.clone())
 	{
-		return Err(Error::ToolRefused(wire.into_task_refusal().refused()));
+		use aidash_domain::coordination::task::TaskRefusal;
+		use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};
+
+		let refusal = match wire.into_task_refusal() {
+			TaskRefusal::TargetRefused(Refusal::ReceiverRefused(ReceiverRefusal::Unclassified))
+				if envelope.get("tool_refusal").and_then(Value::as_bool) == Some(true)
+					&& envelope.get("code").and_then(Value::as_str)
+						== Some("remote_goal_pinned") =>
+			{
+				TaskRefusal::RemoteGoalPinned
+			}
+			other => other,
+		};
+		return Err(Error::ToolRefused(refusal.refused()));
 	}
 	if reply.status == 422
 		&& let Ok(body) = &reply.body

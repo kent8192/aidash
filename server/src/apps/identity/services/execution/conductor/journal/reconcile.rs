@@ -2,6 +2,8 @@
 //!
 //! Absorbs `task_plan_node_stops` reconciliation and ensures every unconfirmed
 //! `EndKind::Node` / `EndKind::Run` or missed terminal `RunEnded` converges.
+//! Node stops do not wait for it: the generation loop sends them with
+//! [`reconcile_node_stops`] (#2685).
 use super::{Saved, read};
 use crate::{
 	Result,
@@ -30,10 +32,59 @@ pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const WARN_AFTER_MINUTES: i64 = 10;
 
 static SETTLED: OnceLock<Mutex<HashMap<Uuid, i64>>> = OnceLock::new();
+static NODE_WORK: OnceLock<Mutex<HashMap<Uuid, NodeWork>>> = OnceLock::new();
 static LAST_REMOTE_STOP: OnceLock<Mutex<HashMap<Uuid, (Instant, bool)>>> = OnceLock::new();
 
 fn settled_cache() -> &'static Mutex<HashMap<Uuid, i64>> {
 	SETTLED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A team that handed Tasks to a Node, as the database has it now.
+struct NodeTeam {
+	subnode: Uuid,
+	tenant: String,
+	/// The newest Journal event.
+	sequence: i64,
+	/// Node Tasks that have not ended.
+	unfinished: i64,
+}
+
+/// What [`reconcile_node_stops`] knew about a [`NodeTeam`] when it last read it.
+#[derive(Clone, Debug)]
+struct NodeWork {
+	sequence: i64,
+	unfinished: i64,
+	/// Node Tasks whose stop no Node had confirmed.
+	stops: Vec<Uuid>,
+	/// When those stops were last asked for.
+	asked: Instant,
+}
+
+impl NodeWork {
+	/// Read the Journal again once it moved or a Node Task ended, and when a
+	/// Node has left a stop unanswered for a whole interval.
+	fn is_due(&self, sequence: i64, unfinished: i64, now: Instant) -> bool {
+		self.sequence != sequence || self.unfinished != unfinished || self.is_overdue(now)
+	}
+
+	/// Ask for a stop once per interval, however often the Journal moves:
+	/// asking takes the Card and the Tenant's exclusive authority lock. Only a
+	/// new stop, or a Node Task that ended, does not wait.
+	fn must_ask(&self, stops: &[Uuid], unfinished: i64, now: Instant) -> bool {
+		stops.iter().any(|stop| !self.stops.contains(stop))
+			|| (!stops.is_empty() && (self.unfinished != unfinished || self.is_overdue(now)))
+	}
+
+	fn is_overdue(&self, now: Instant) -> bool {
+		!self.stops.is_empty() && now.saturating_duration_since(self.asked) >= RECONCILE_INTERVAL
+	}
+}
+
+fn node_work() -> std::sync::MutexGuard<'static, HashMap<Uuid, NodeWork>> {
+	NODE_WORK
+		.get_or_init(|| Mutex::new(HashMap::new()))
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn remote_stop_cache() -> &'static Mutex<HashMap<Uuid, (Instant, bool)>> {
@@ -160,6 +211,155 @@ pub(crate) async fn reconcile(
 	super::super::migration::nodes::reconcile(outside, f, &scope).await
 }
 
+/// The part of the reconciler that cannot wait [`RECONCILE_INTERVAL`]: a stop of
+/// a Task that another Node runs, and Node migrations whose decision is pending.
+///
+/// The generation loop calls this every 500 ms. A team without Node Tasks costs
+/// it nothing, a Journal is read only after it moved, and a Card is locked only
+/// to ask for a stop. A pass that swept every live team as [`reconcile`] does
+/// kept their Cards locked, so their Work Queues started and settled nothing
+/// (#2685). Returns how many teams it read.
+pub(crate) async fn reconcile_node_stops(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<usize> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
+	let mut visited = 0;
+	for team in node_teams(outside, f, &scope).await? {
+		let known = node_work().get(&team.subnode).cloned();
+		if known
+			.as_ref()
+			.is_some_and(|work| !work.is_due(team.sequence, team.unfinished, Instant::now()))
+		{
+			continue;
+		}
+		visited += 1;
+		match ask_nodes(outside, f, &scope, &team, known).await {
+			Ok(work) => {
+				node_work().insert(team.subnode, work);
+			}
+			Err(error) => {
+				tracing::warn!(subnode = %team.subnode, %error, "Node stop reconcile failed");
+				outside.continue_after(error)?;
+			}
+		}
+	}
+	super::super::migration::nodes::reconcile(outside, f, &scope).await?;
+	Ok(visited)
+}
+
+async fn node_teams(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+) -> Result<Vec<NodeTeam>> {
+	// orm-query-exception: aggregates Node Tasks per team and status
+	let handed: Vec<(Uuid, String, i64)> = native::query_as(
+		&Query::select()
+			.columns(["node_handoff_card_id", "status"].map(Alias::new))
+			.expr_as(Func::count(Expr::col("id").into()), Alias::new("tasks"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("node_handoff_card_id").is_not_null())
+			.group_by_col(Alias::new("node_handoff_card_id"))
+			.group_by_col(Alias::new("status"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["node_handoff_card_id", "status", "tasks"])
+	.fetch_all(f.store.pool.in_scope_with(outside, scope))
+	.await?;
+	let mut unfinished: BTreeMap<Uuid, i64> = BTreeMap::new();
+	for (subnode, status, tasks) in handed {
+		let ended = matches!(
+			status.as_str(),
+			"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
+		);
+		*unfinished.entry(subnode).or_default() += if ended { 0 } else { tasks };
+	}
+	if unfinished.is_empty() {
+		return Ok(Vec::new());
+	}
+	let heads: Vec<(Uuid, String, i64)> = native::query_as(
+		&Query::select()
+			.columns(["subnode", "tenant"].map(Alias::new))
+			.expr_as(Func::max(Expr::col("sequence").into()), Alias::new("seq"))
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(Expr::col("subnode").is_in(unfinished.keys().copied().map(Expr::value)))
+			.group_by_col(Alias::new("subnode"))
+			.group_by_col(Alias::new("tenant"))
+			.order_by(Alias::new("subnode"), Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["subnode", "tenant", "seq"])
+	.fetch_all(f.store.pool.in_scope_with(outside, scope))
+	.await?;
+	Ok(heads
+		.into_iter()
+		.map(|(subnode, tenant, sequence)| NodeTeam {
+			unfinished: unfinished.get(&subnode).copied().unwrap_or_default(),
+			subnode,
+			tenant,
+			sequence,
+		})
+		.collect())
+}
+
+/// Read which Node stops of `team` are open, and ask for them if that is due.
+async fn ask_nodes(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	scope: &TenancyScope,
+	team: &NodeTeam,
+	known: Option<NodeWork>,
+) -> Result<NodeWork> {
+	let stops = unconfirmed_node_stops(outside, f, &team.tenant, team.subnode).await?;
+	let ask = known.as_ref().map_or(!stops.is_empty(), |work| {
+		work.must_ask(&stops, team.unfinished, Instant::now())
+	});
+	let mut asked = known.map_or_else(Instant::now, |work| work.asked);
+	if ask {
+		let result = reconcile_subnode(outside, f, scope, team.subnode).await;
+		// A refused attempt waits its turn like an unanswered one. A stop is an
+		// Authority Change, and repeating that every 500 ms pauses the Tenant.
+		asked = Instant::now();
+		if let Err(error) = result {
+			tracing::warn!(subnode = %team.subnode, %error, "Node stop remains unconfirmed");
+			outside.continue_after(error)?;
+		}
+	}
+	Ok(NodeWork {
+		sequence: team.sequence,
+		unfinished: team.unfinished,
+		stops,
+		asked,
+	})
+}
+
+/// The Node Tasks of a team whose stop no Node has confirmed. A shared read,
+/// which locks no Card.
+async fn unconfirmed_node_stops(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	subnode: Uuid,
+) -> Result<Vec<Uuid>> {
+	let scope = TenancyScope::tenant(tenant)?;
+	batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+		crate::authorization::Authorization::load_with_mode(&mut *tx, tenant, false).await?;
+		Ok(read(&mut **tx, subnode)
+			.await?
+			.map_or_else(Vec::new, |saved| {
+				saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| end.kind == EndKind::Node)
+					.map(|end| end.id)
+					.collect()
+			}))
+	})
+	.await
+}
+
 /// Cards one page of the sweep reads. A pass visits every page.
 const CARD_SWEEP_PAGE: u64 = 200;
 
@@ -258,17 +458,9 @@ pub(crate) async fn reconcile_subnode(
 	// which waited on running work, was refused with POLICY_BUSY and paused the
 	// Tenant (#1732 E2E). Run-end backfill and warnings need only a shared read.
 	let (settled, post_seq, remote_stops) = async {
-		let exclusive = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
-			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false).await?;
-			Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
-				saved
-					.state
-					.ends_unconfirmed
-					.iter()
-					.any(|end| end.kind == EndKind::Node)
-			}))
-		})
-		.await?;
+		let exclusive = !unconfirmed_node_stops(outside, f, &tenant, subnode)
+			.await?
+			.is_empty();
 
 		batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
@@ -666,72 +858,8 @@ mod tests {
 
 	use crate::apps::identity::services::execution::conductor::registry_fixtures::test_entry;
 
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn reconcile_subnode_backfills_run_ended_warns_once_after_10m_and_confirms_open_node_stop(
-		#[future] database: DatabaseFixture,
-	) {
-		let database = database.await;
-		database.tenant("acme").await;
-		let pool = database.connection.clone().into_postgres().unwrap();
-		let store =
-			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
-				.await
-				.unwrap()
-				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
-		let fed = Federation::fixture(store.clone());
-		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
-		let acme = TenantName::new("acme").unwrap();
-
-		crate::database::test_root(async |outside| {
-			fed.registry
-				.register(
-					outside,
-					&acme,
-					test_entry(
-						"model",
-						"model",
-						json!({
-							"provider": "openai_compatible",
-							"model_id": "fixture",
-							"endpoint": "http://127.0.0.1:9999/v1",
-							"context_window": 128000,
-							"provider_max_output_tokens": 4096,
-							"modalities": ["text"],
-							"cost": {}
-						}),
-					),
-				)
-				.await
-		})
-		.await
-		.unwrap();
-		let agent = crate::database::test_root(async |outside| {
-			fed.registry
-				.register(
-					outside,
-					&acme,
-					test_entry(
-						"agent",
-						"worker",
-						json!({
-							"model": {"id": "model", "version": "1.0.0"},
-							"instructions": "Work",
-							"bindings": [],
-							"remove_default": []
-						}),
-					),
-				)
-				.await
-		})
-		.await
-		.unwrap();
-
-		let card = store
-			.create_thread(&scope, "alice", "Journal reconcile")
-			.await
-			.unwrap();
-		let new_task = |title: &str| crate::domain::NewTask {
+	fn new_task(title: &str) -> crate::domain::NewTask {
+		crate::domain::NewTask {
 			task_model: None,
 			title: title.into(),
 			description: title.into(),
@@ -739,156 +867,165 @@ mod tests {
 			requirements: json!({}),
 			dependencies: vec![],
 			parent_id: None,
-		};
+		}
+	}
 
-		let lead_task = store
-			.create_task(&scope, card.id, &new_task("lead"), "alice", None)
+	/// A team of two Participants and a Node seat. The worker's Run failed in
+	/// the database, and the Journal has not heard of it.
+	struct Team {
+		store: crate::store::Store,
+		fed: Federation,
+		scope: TenancyScope,
+		stream: Stream,
+		saved: Saved,
+		lead_task: Task,
+		worker_task: Task,
+		worker_run: Uuid,
+		/// More than ten minutes ago: an end asked for then is overdue.
+		old_ts: chrono::DateTime<chrono::Utc>,
+	}
+
+	impl Team {
+		async fn new(database: &DatabaseFixture) -> Self {
+			database.tenant("acme").await;
+			let pool = database.connection.clone().into_postgres().unwrap();
+			let store = crate::store::Store::from_pool(
+				pool,
+				DeploymentId::parse("aidash://journal").unwrap(),
+			)
+			.await
+			.unwrap()
+			.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+			let fed = Federation::fixture(store.clone());
+			let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+			let acme = TenantName::new("acme").unwrap();
+
+			crate::database::test_root(async |outside| {
+				fed.registry
+					.register(
+						outside,
+						&acme,
+						test_entry(
+							"model",
+							"model",
+							json!({
+								"provider": "openai_compatible",
+								"model_id": "fixture",
+								"endpoint": "http://127.0.0.1:9999/v1",
+								"context_window": 128000,
+								"provider_max_output_tokens": 4096,
+								"modalities": ["text"],
+								"cost": {}
+							}),
+						),
+					)
+					.await
+			})
 			.await
 			.unwrap();
-		let worker_task = store
-			.create_task(&scope, card.id, &new_task("worker"), "alice", None)
-			.await
-			.unwrap();
-		let node_open_task = store
-			.create_task(&scope, card.id, &new_task("node-open"), "alice", None)
-			.await
-			.unwrap();
-		let node_claimed_task = store
-			.create_task(&scope, card.id, &new_task("node-claimed"), "alice", None)
+			let agent = crate::database::test_root(async |outside| {
+				fed.registry
+					.register(
+						outside,
+						&acme,
+						test_entry(
+							"agent",
+							"worker",
+							json!({
+								"model": {"id": "model", "version": "1.0.0"},
+								"instructions": "Work",
+								"bindings": [],
+								"remove_default": []
+							}),
+						),
+					)
+					.await
+			})
 			.await
 			.unwrap();
 
-		let lead_run = crate::tenant_roots::local_run(&store, &scope, &lead_task, &agent).await;
-		let worker_run = crate::tenant_roots::local_run(&store, &scope, &worker_task, &agent).await;
+			let card = store
+				.create_thread(&scope, "alice", "Journal reconcile")
+				.await
+				.unwrap();
+			let lead_task = store
+				.create_task(&scope, card.id, &new_task("lead"), "alice", None)
+				.await
+				.unwrap();
+			let worker_task = store
+				.create_task(&scope, card.id, &new_task("worker"), "alice", None)
+				.await
+				.unwrap();
+			let lead_run = crate::tenant_roots::local_run(&store, &scope, &lead_task, &agent).await;
+			let worker_run =
+				crate::tenant_roots::local_run(&store, &scope, &worker_task, &agent).await;
 
-		let doc = sample_doc();
-		let stream = Stream {
-			tenant: "acme".into(),
-			node: card.node.to_string(),
-			card: card.id,
-			subnode: card.id,
-		};
-		let mut saved = Saved {
-			document: doc.clone(),
-			revision: 1,
-			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
-			stream: Some(stream.clone()),
-			state: Default::default(),
-			pending_stop_effects: false,
-			runtime: super::super::teams::Runtime::default(),
-		};
-		let binding = ParticipantBinding {
-			agent: EntityRef {
-				id: "worker".into(),
-				version: "1.0.0".into(),
-			},
-			model: None,
-			allowance: Allowance::default(),
-			role_prompt: None,
-			external_agent: None,
-		};
+			let doc = sample_doc();
+			let stream = Stream {
+				tenant: "acme".into(),
+				node: card.node.to_string(),
+				card: card.id,
+				subnode: card.id,
+			};
+			let mut saved = Saved {
+				document: doc.clone(),
+				revision: 1,
+				subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
+				stream: Some(stream.clone()),
+				state: Default::default(),
+				pending_stop_effects: false,
+				runtime: super::super::teams::Runtime::default(),
+			};
+			let binding = ParticipantBinding {
+				agent: EntityRef {
+					id: "worker".into(),
+					version: "1.0.0".into(),
+				},
+				model: None,
+				allowance: Allowance::default(),
+				role_prompt: None,
+				external_agent: None,
+			};
 
-		let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		for nt in
-			crate::database::lock_order::SortedIds::new([node_open_task.id, node_claimed_task.id])
-				.iter()
-				.copied()
-		{
+			let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			// Simulate a worker Run whose phase turned terminal in DB without RunEnded.
 			crate::database::lock_order::execute_update_for_mode(
 				&mut *tx,
-				crate::database::lock_order::LockResource::Tasks,
-				vec![crate::database::lock_order::LockKey::Uuid(nt)],
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(worker_run.id)],
 				crate::database::lock_order::LockMode::NoKeyUpdate,
 				true,
 				|update| {
 					update
-						.value(Alias::new("node_handoff_card_id"), card.id)
-						.and_where(Expr::col("id").eq(Expr::value(nt)));
+						.value(Alias::new("phase"), "FAILED")
+						.and_where(Expr::col("id").eq(Expr::value(worker_run.id)));
 				},
 			)
 			.await
 			.unwrap();
-		}
-		crate::database::lock_order::execute_update_for_mode(
-			&mut *tx,
-			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::Uuid(
-				node_claimed_task.id,
-			)],
-			crate::database::lock_order::LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value(Alias::new("status"), TaskStatus::Running.as_str())
-					.value(Alias::new("owner"), "alice")
-					.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)));
-			},
-		)
-		.await
-		.unwrap();
-		// Simulate a worker Run whose phase turned terminal in DB without RunEnded.
-		crate::database::lock_order::execute_update_for_mode(
-			&mut *tx,
-			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::Uuid(worker_run.id)],
-			crate::database::lock_order::LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value(Alias::new("phase"), "FAILED")
-					.and_where(Expr::col("id").eq(Expr::value(worker_run.id)));
-			},
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
-		let mut tx = store.pool.begin(&scope).await.unwrap();
+			tx.commit().await.unwrap();
+			let mut tx = store.pool.begin(&scope).await.unwrap();
 
-		saved
-			.append_in(
-				&store,
-				&mut *tx,
-				Change::TopologyApplied(Box::new(AppliedTopology {
-					document: doc,
-					conductor: lead_run.id,
-					links: BTreeMap::from([
-						("lead".into(), lead_task.id),
-						("worker".into(), worker_task.id),
-					]),
-					limits: BTreeMap::new(),
-					bindings: BTreeMap::from([
-						("lead".into(), binding.clone()),
-						("worker".into(), binding),
-					]),
-					confirmed_inputs: Default::default(),
-				})),
-				"topo-1".into(),
-				None,
-				old_ts,
-			)
-			.await
-			.map(|(event, _)| {
-				assert!(
-					!matches!(
-						event.change,
-						aidash_domain::topology::journal::Change::Refused(_)
-					),
-					"{:?}",
-					event.change
-				)
-			})
-			.unwrap();
-		for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
 			saved
 				.append_in(
 					&store,
 					&mut *tx,
-					Change::ParticipantJoined {
-						participant: name.into(),
-						task,
-					},
-					format!("join-{name}"),
+					Change::TopologyApplied(Box::new(AppliedTopology {
+						document: doc,
+						conductor: lead_run.id,
+						links: BTreeMap::from([
+							("lead".into(), lead_task.id),
+							("worker".into(), worker_task.id),
+						]),
+						limits: BTreeMap::new(),
+						bindings: BTreeMap::from([
+							("lead".into(), binding.clone()),
+							("worker".into(), binding),
+						]),
+						confirmed_inputs: Default::default(),
+					})),
+					"topo-1".into(),
 					None,
 					old_ts,
 				)
@@ -904,31 +1041,208 @@ mod tests {
 					)
 				})
 				.unwrap();
-		}
-		saved
-			.append_in(
-				&store,
-				&mut *tx,
-				Change::RunBound {
-					participant: "worker".into(),
-					run: worker_run.id,
-				},
-				"bind-worker".into(),
-				None,
+			for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
+				saved
+					.append_in(
+						&store,
+						&mut *tx,
+						Change::ParticipantJoined {
+							participant: name.into(),
+							task,
+						},
+						format!("join-{name}"),
+						None,
+						old_ts,
+					)
+					.await
+					.map(|(event, _)| {
+						assert!(
+							!matches!(
+								event.change,
+								aidash_domain::topology::journal::Change::Refused(_)
+							),
+							"{:?}",
+							event.change
+						)
+					})
+					.unwrap();
+			}
+			saved
+				.append_in(
+					&store,
+					&mut *tx,
+					Change::RunBound {
+						participant: "worker".into(),
+						run: worker_run.id,
+					},
+					"bind-worker".into(),
+					None,
+					old_ts,
+				)
+				.await
+				.map(|(event, _)| {
+					assert!(
+						!matches!(
+							event.change,
+							aidash_domain::topology::journal::Change::Refused(_)
+						),
+						"{:?}",
+						event.change
+					)
+				})
+				.unwrap();
+			tx.commit().await.unwrap();
+			Self {
+				store,
+				fed,
+				scope,
+				stream,
+				saved,
+				lead_task,
+				worker_task,
+				worker_run: worker_run.id,
 				old_ts,
+			}
+		}
+
+		async fn events(&self) -> Vec<aidash_domain::topology::journal::Event> {
+			events(&self.store, &self.scope, &self.stream).await
+		}
+	}
+
+	async fn events(
+		store: &crate::store::Store,
+		scope: &TenancyScope,
+		stream: &Stream,
+	) -> Vec<aidash_domain::topology::journal::Event> {
+		let mut tx = store.pool.begin(scope).await.unwrap();
+		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+		tx.commit().await.unwrap();
+		events
+	}
+
+	/// The Node that claimed `task` reports its status.
+	async fn node_reports(
+		store: &crate::store::Store,
+		scope: &TenancyScope,
+		task: Uuid,
+		status: TaskStatus,
+	) {
+		let mut tx = store.pool.begin(scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), status.as_str())
+					.value(Alias::new("owner"), "alice")
+					.and_where(Expr::col("id").eq(Expr::value(task)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// One turn of the generation loop. Returns how many teams it read.
+	async fn generation_turn(fed: &Federation) -> usize {
+		crate::database::test_root(async |outside| reconcile_node_stops(outside, fed).await)
+			.await
+			.unwrap()
+	}
+
+	/// The generation loop runs every 500 ms. When it reconciled this team too,
+	/// it held the Card and the team's Work Queue started nothing (#2685).
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn the_generation_loop_leaves_a_team_without_node_tasks_to_the_30_second_pass(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let team = Team::new(&database).await;
+		let written = team.events().await.len();
+
+		crate::database::test_root(async |outside| {
+			assert_eq!(reconcile_node_stops(outside, &team.fed).await.unwrap(), 0);
+			crate::generation::provision::reconcile(outside, &team.fed).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(team.events().await.len(), written);
+
+		crate::database::test_root(async |outside| reconcile(outside, &team.fed).await)
+			.await
+			.unwrap();
+		assert!(team.events().await.iter().any(|event| matches!(
+			event.change,
+			Change::RunEnded { run, .. } if run == team.worker_run
+		)));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn reconcile_subnode_backfills_run_ended_warns_once_after_10m_and_confirms_open_node_stop(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let Team {
+			store,
+			fed,
+			scope,
+			stream,
+			mut saved,
+			lead_task,
+			worker_task,
+			worker_run,
+			old_ts,
+		} = Team::new(&database).await;
+		let card = stream.subnode;
+
+		let node_open_task = store
+			.create_task(&scope, card, &new_task("node-open"), "alice", None)
+			.await
+			.unwrap();
+		let node_claimed_task = store
+			.create_task(&scope, card, &new_task("node-claimed"), "alice", None)
+			.await
+			.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		for nt in
+			crate::database::lock_order::SortedIds::new([node_open_task.id, node_claimed_task.id])
+				.iter()
+				.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(nt)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("node_handoff_card_id"), card)
+						.and_where(Expr::col("id").eq(Expr::value(nt)));
+				},
 			)
 			.await
-			.map(|(event, _)| {
-				assert!(
-					!matches!(
-						event.change,
-						aidash_domain::topology::journal::Change::Refused(_)
-					),
-					"{:?}",
-					event.change
-				)
-			})
 			.unwrap();
+		}
+		tx.commit().await.unwrap();
+		node_reports(&store, &scope, node_claimed_task.id, TaskStatus::Running).await;
+
+		// The generation loop reads a team that handed Tasks to a Node once,
+		// and then leaves it alone for as long as nothing moves.
+		assert_eq!(generation_turn(&fed).await, 1);
+		let asked_at = |at: Instant| node_work().get_mut(&card).unwrap().asked = at;
+		let an_interval_ago = || Instant::now().checked_sub(RECONCILE_INTERVAL).unwrap();
+		asked_at(an_interval_ago());
+		assert_eq!(generation_turn(&fed).await, 0, "no stop is open");
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
 		// Both entries receive the Card's work before they ask the Node.
 		saved
 			.append_in(
@@ -1107,35 +1421,63 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let deploy_scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
-		crate::database::test_root(async |outside| {
-			reconcile_subnode(outside, &fed, &deploy_scope, card.id).await
-		})
-		.await
-		.unwrap();
-		// Second pass must not duplicate EndWarningRecorded or NodeStopConfirmed.
-		crate::database::test_root(async |outside| {
-			reconcile_subnode(outside, &fed, &deploy_scope, card.id).await
-		})
-		.await
-		.unwrap();
+		let confirmed = async |task: Uuid| {
+			events(&store, &scope, &stream).await.iter().any(
+				|event| matches!(event.change, Change::NodeStopConfirmed { task: of } if of == task),
+			)
+		};
+		// A new stop is asked for at once: the Task that no Node claimed ends.
+		assert_eq!(generation_turn(&fed).await, 1);
+		assert!(confirmed(node_open_task.id).await);
+		// The loop reads the team again after its own events until none is new.
+		let mut turns = Vec::new();
+		for _ in 0..4 {
+			turns.push(generation_turn(&fed).await);
+		}
+		assert_eq!(turns[3], 0, "{turns:?}");
 
+		// While the Node has time to answer, other events do not repeat the stop.
+		let in_time = Instant::now() + RECONCILE_INTERVAL;
+		asked_at(in_time);
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+		let mut team = read(&mut *tx, card).await.unwrap().unwrap();
+		team.append_in(
+			&store,
+			&mut *tx,
+			Change::Routed(aidash_domain::topology::journal::Route::HandedOff {
+				text: "More".into(),
+			}),
+			"handoff-again".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
+		assert_eq!(generation_turn(&fed).await, 1, "the Journal moved");
+		assert_eq!(node_work()[&card].asked, in_time);
+		// A Node that left the stop unanswered for an interval is asked again.
+		asked_at(an_interval_ago());
+		let now = Instant::now();
+		assert_eq!(generation_turn(&fed).await, 1, "the stop is overdue");
+		assert!(node_work()[&card].asked >= now);
+		// Another pass must not duplicate EndWarningRecorded or NodeStopConfirmed.
+		crate::database::test_root(async |outside| {
+			reconcile_subnode(outside, &fed, &deploy_scope, card).await
+		})
+		.await
+		.unwrap();
 
-		assert!(events.iter().any(|ev| matches!(
+		let written = events(&store, &scope, &stream).await;
+		assert!(written.iter().any(|ev| matches!(
 			ev.change,
 			Change::RunEnded {
 				run,
 				task,
 				phase: RunPhase::Failed,
-			} if run == worker_run.id && task == worker_task.id
+			} if run == worker_run && task == worker_task.id
 		)));
-		assert!(events.iter().any(|ev| matches!(
-			ev.change,
-			Change::NodeStopConfirmed { task } if task == node_open_task.id
-		)));
-		let warn_count = events
+		let warn_count = written
 			.iter()
 			.filter(|ev| {
 				matches!(
@@ -1158,5 +1500,12 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(open_task_after.status, TaskStatus::Cancelled);
+
+		// Once the Node ends the claimed Task, its stop waits for no interval.
+		asked_at(Instant::now() + RECONCILE_INTERVAL);
+		assert!(!confirmed(node_claimed_task.id).await);
+		node_reports(&store, &scope, node_claimed_task.id, TaskStatus::Failed).await;
+		assert_eq!(generation_turn(&fed).await, 1, "a Node Task ended");
+		assert!(confirmed(node_claimed_task.id).await);
 	}
 }

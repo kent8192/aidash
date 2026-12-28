@@ -1135,6 +1135,8 @@ pub(crate) async fn task_goal(
 	change: Option<crate::apps::workspaces::repositories::goals::Change>,
 ) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 	use crate::apps::workspaces::repositories::goals;
+	use aidash_domain::coordination::{Refusal, task::TaskRefusal};
+	use aidash_domain::tool::ReceiptRefusal;
 	let resumable = match &change {
 		Some(change) if change.resume => resumable_run(outside, f, identity, id).await?,
 		_ => None,
@@ -1181,14 +1183,27 @@ pub(crate) async fn task_goal(
 			}
 			None => None,
 		};
-		goals::change_under(
+		let result = crate::apps::identity::services::goal_edits::change_under(
 			&mut **access.tx,
 			&task,
 			&identity.subject,
 			update,
 			authority,
 		)
-		.await
+		.await;
+		// A person sees a state conflict. A child Goal edit through task_delegate
+		// keeps the typed refusal so the parent Run can continue on either Node.
+		match result {
+			Err(Error::ToolRefused(reason))
+				if matches!(
+					reason.as_ref(),
+					ReceiptRefusal::Coordination(Refusal::Task(TaskRefusal::RemoteGoalPinned))
+				) =>
+			{
+				Err(Error::Conflict(reason.message()))
+			}
+			other => other,
+		}
 	})
 	.await?;
 	if let Some(resend) = resend {
