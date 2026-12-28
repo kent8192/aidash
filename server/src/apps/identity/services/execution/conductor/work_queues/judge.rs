@@ -67,6 +67,16 @@ use uuid::Uuid;
 const MAX_JUDGE_NOT_YET: u32 = 3;
 const MAX_SETTLE_PASSES: usize = 32;
 const SETTLE_POLICY: SettlementPolicy = leased_settlement::DEFAULT_POLICY;
+/// The creator Run read and fresh authorization share one deadline with the
+/// journal write. A 146-item wave took up to 1.44 s under injected latency
+/// (#2560). Keep the short per-lock cap and the same attempt limit.
+const RESERVE_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: crate::database::retry::Bounded {
+		budget: std::time::Duration::from_secs(2),
+		..SETTLE_POLICY.retry
+	},
+	..SETTLE_POLICY
+};
 /// Longer wall-clock policy for committing an already-obtained paid provider
 /// response atomically with usage, spend, receipt, and `card_judge_requests`.
 const RECEIPT_COMMIT_POLICY: SettlementPolicy = SettlementPolicy {
@@ -2490,7 +2500,7 @@ async fn reserve_for_paid_judge(
 	nonblocking_lock: bool,
 ) -> Result<bool> {
 	let root_locked = AtomicBool::new(false);
-	let reserved = leased_settlement::settle!("judge_reserve", SETTLE_POLICY, |deadline| {
+	let reserved = leased_settlement::settle!("judge_reserve", RESERVE_POLICY, |deadline| {
 		let mut snapshot = candidate.clone();
 		let root_locked = &root_locked;
 		let outside = &mut *outside;
@@ -7024,6 +7034,16 @@ mod tests {
 		goal: Option<&str>,
 		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
 	) -> JudgePair {
+		judge_wave(outside, database, goal, evidence, 2).await
+	}
+
+	async fn judge_wave(
+		outside: &mut aidash_application::OutsideTx,
+		database: &DatabaseFixture,
+		goal: Option<&str>,
+		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
+		items: usize,
+	) -> JudgePair {
 		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
@@ -7335,7 +7355,7 @@ mod tests {
 					queue: "pages".into(),
 					waiter: Some("feeder".into()),
 					wave: Some("w1".into()),
-					items: vec![spec("p1"), spec("p2")],
+					items: (1..=items).map(|n| spec(&format!("p{n}"))).collect(),
 				},
 				"enqueue-1".into(),
 				Some(creator_task.id),
@@ -7352,6 +7372,10 @@ mod tests {
 			appended.change
 		);
 		for (id, tid) in [("p1", t1.id), ("p2", t2.id)] {
+			// A large wave admits just its pilot until that item has been judged.
+			if id == "p2" && saved.state.queues["pages"].state.pilot_gate.is_some() {
+				break;
+			}
 			let (appended, _) = saved
 				.append_in(
 					&store,
