@@ -483,14 +483,14 @@ async fn a_drive_file_preview_reads_the_selected_publication(
 	let filename = "report.md";
 	let publish = async |bytes: &[u8], base: Value| {
 		let upload = common::tus_upload(&c.app, &c.token, filename, "text/markdown", bytes).await;
-		let (status, receipt) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{drive}/uploads"),
-			json!({"upload_id": upload, "path": filename, "base_version": base, "index": false}),
-		)
-		.await;
+		let (status, receipt) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("{drive}/uploads"),
+				json!({"upload_id": upload, "path": filename, "base_version": base, "index": false}),
+			)
+			.await;
 		assert_eq!(status, 200, "{receipt}");
 		assert_eq!(receipt["status"], "published", "{receipt}");
 		receipt["version"]["version"].as_i64().unwrap()
@@ -566,36 +566,36 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	let c = core.await;
 	let run = admit(&c).await;
 	// A Scratch write places the Task Pod that will answer usage requests.
-	let (status, patched) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/patch", run.id),
-		json!({
-			"idempotency_key":Uuid::new_v4(),
-			"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
-		}),
-	)
-	.await;
+	let (status, patched) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/patch", run.id),
+			json!({
+				"idempotency_key":Uuid::new_v4(),
+				"patch":"*** Begin Patch\n*** Add File: scratch.md\n+Scratch contents\n*** End Patch",
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{patched}");
 	assert_eq!(patched["changed"], json!(["scratch.md"]));
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let drive = format!("/api/nodes/{node}/drive");
 	let upload =
 		common::tus_upload(&c.app, &c.token, "report.md", "text/markdown", b"Report").await;
-	let (status, published) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{drive}/uploads"),
-		json!({"upload_id":upload,"path":"report.md","base_version":"new","index":false}),
-	)
-	.await;
+	let (status, published) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("{drive}/uploads"),
+			json!({"upload_id":upload,"path":"report.md","base_version":"new","index":false}),
+		)
+		.await;
 	assert_eq!(status, 200, "{published}");
 
 	let (status, partial) = tokio::time::timeout(
 		std::time::Duration::from_secs(10),
-		request(&c.app, &c.token, "GET", &drive, Value::Null),
+		c.app.get_as(&c.token, &drive),
 	)
 	.await
 	.expect("browse must finish before the delayed Runner");
@@ -609,7 +609,7 @@ async fn drive_browse_preserves_the_catalog_and_upload_access_when_usage_is_slow
 	);
 	assert!(partial["scratch_bytes"].is_null(), "{partial}");
 
-	let (status, measured) = request(&c.app, &c.token, "GET", &drive, Value::Null).await;
+	let (status, measured) = c.app.get_as(&c.token, &drive).await;
 	assert_eq!(status, 200, "{measured}");
 	assert_eq!(measured["scratch_bytes"], 1024);
 	c.close().await;

@@ -46,14 +46,13 @@ async fn live_row(c: &CoreFixture, id: Uuid) -> (String, Option<String>, bool) {
 async fn a_run_without_a_live_preview_reads_null(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body, json!({"live_preview": null, "may_stop": true}));
 }
@@ -140,7 +139,7 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	let path = format!("/api/executions/{}/live-preview", run.id);
-	let (status, body) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+	let (status, body) = c.app.get_as(&c.token, &path).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(
 		body["may_stop"], true,
@@ -148,13 +147,13 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 	);
 	// The Area belongs to Alice, so Bob cannot read even its status. A Run's
 	// cancellation authority also requires this same visibility decision.
-	let (status, body) = request(&c.app, bob, "GET", &path, Value::Null).await;
+	let (status, body) = c.app.get_as(bob, &path).await;
 	assert_eq!(status, 404, "{body}");
 	let stop = format!("{path}/stop");
-	let (status, body) = request(&c.app, bob, "POST", &stop, Value::Null).await;
+	let (status, body) = c.app.post_as(bob, &stop, Value::Null).await;
 	assert_eq!(status, 404, "{body}");
 	assert_eq!(live_row(&c, preview).await.0, "running");
-	let (status, body) = request(&c.app, &c.token, "POST", &stop, Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &stop, Value::Null).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["live_preview"]["state"], "stopped");
 }
@@ -165,26 +164,26 @@ async fn a_deployment_without_a_preview_domain_issues_no_live_ticket(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = capability_fixture.await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/previews/live-tickets",
-		json!({"live_preview_id": Uuid::nil()}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id": Uuid::nil()}),
+		)
+		.await;
 	assert_eq!(status, 404, "{body}");
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/previews/live-tickets",
-		json!({"live_preview_id": preview}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/previews/live-tickets",
+			json!({"live_preview_id": preview}),
+		)
+		.await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "PREVIEW_UNAVAILABLE");
 }
@@ -286,14 +285,14 @@ async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture:
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/control", run.id),
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/control", run.id),
+			json!({"action":"cancel"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let (state, reason, confirmed) = live_row(&c, preview).await;
 	assert_eq!(state, "stopped");
@@ -310,14 +309,13 @@ async fn a_live_preview_status_needs_no_working_area_revision(
 	let run = admit(&c).await;
 	let preview = Uuid::new_v4();
 	insert_running(&c, preview, run.id, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["live_preview"]["state"], "running");
 	assert!(body["live_preview"].get("revision").is_none());
@@ -465,14 +463,14 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			.unwrap();
 	note("row while the start waits for the Runner", &row);
 	if let Some(earlier_stop_proof) = earlier_stop_proof {
-		let (status, body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{}/control", run.id),
-			json!({"action":"cancel"}),
-		)
-		.await;
+		let (status, body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{}/control", run.id),
+				json!({"action":"cancel"}),
+			)
+			.await;
 		assert_eq!(status, 200, "cancel: {body}");
 		note("cancel status", &(status, &body["control"]));
 		note(
@@ -512,14 +510,13 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		"row after the start finished (state, stop_reason, confirmed)",
 		&live_row(&c, row.0).await,
 	);
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}/live-preview", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview", run.id),
+		)
+		.await;
 	note(
 		"GET live-preview: status, state, stop_reason",
 		&(
@@ -528,14 +525,10 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			&body["live_preview"]["stop_reason"],
 		),
 	);
-	let (_, run_body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{}", run.id),
-		Value::Null,
-	)
-	.await;
+	let (_, run_body) = c
+		.app
+		.get_as(&c.token, &format!("/api/executions/{}", run.id))
+		.await;
 	note(
 		"Run phase, control",
 		&(&run_body["phase"], &run_body["control"]),
@@ -604,17 +597,19 @@ async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_o
 	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
 	let (status, body) = bob.send("POST", &path(open), Value::Null).await;
 	assert_eq!(status, 403, "another member is refused: {body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(open), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	// The fixture runs no Runner, so the Pod address cannot be found.
 	assert_eq!(body["error"]["code"], "RUNTIME_UNAVAILABLE");
 
-	let (status, body) =
-		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
+	let (status, body) = c
+		.app
+		.post_as(&c.token, &path(Uuid::new_v4()), Value::Null)
+		.await;
 	assert_eq!(status, 404, "{body}");
 
 	let expired = insert_handover(&c, &run, Duration::seconds(30 * 60 + 5)).await;
-	let (status, body) = request(&c.app, &c.token, "POST", &path(expired), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(expired), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_EXPIRED");
 
@@ -624,7 +619,7 @@ async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_o
 		.execute(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let (status, body) = request(&c.app, &c.token, "POST", &path(answered), Value::Null).await;
+	let (status, body) = c.app.post_as(&c.token, &path(answered), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_ANSWERED");
 }
@@ -642,11 +637,11 @@ async fn a_handover_is_answered_by_its_root_person_with_done_only(
 	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
 	let (status, body) = bob.send("POST", &path, json!({"done": true})).await;
 	assert_eq!(status, 403, "{body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": "yes"})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": "yes"})).await;
 	assert!(matches!(status, 400 | 422), "{status} {body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": true})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
+	let (status, body) = c.app.post_as(&c.token, &path, json!({"done": false})).await;
 	assert_eq!(status, 409, "{body}");
 }
 
@@ -1385,10 +1380,8 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 		serde_json::from_value::<Uuid>(started["status"]["id"].clone()).unwrap()
 	};
 	let run = admit(&c).await;
-	let (status, new_task) = request(
-		&c.app,
+	let (status, new_task) = c.app.post_as(
 		&c.token,
-		"POST",
 		&format!("/api/threads/{}/tasks", run.thread_id),
 		json!({"title": "Second preview", "description": "Serve another page", "parent_id": run.task_id}),
 	)
