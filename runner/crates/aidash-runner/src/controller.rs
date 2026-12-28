@@ -435,10 +435,15 @@ impl Controller {
 			> = None;
 			let mut next_tick = tokio::time::Instant::now();
 			let expiry_sleep = |pg: &crate::journal::postgres::PostgresJournal| {
-				let deadline = pg
-					.lease_expires_at()
-					.filter(|_| leader_tx.borrow().is_some())
-					.map(tokio::time::Instant::from_std);
+				// A published leader without a local lease was fenced: wake at
+				// once. Otherwise look again every interval, because a fence can
+				// drop the lease long before the expiry read here.
+				let deadline = leader_tx.borrow().is_some().then(|| {
+					let now = tokio::time::Instant::now();
+					pg.lease_expires_at().map_or(now, |expiry| {
+						tokio::time::Instant::from_std(expiry).min(now + renew_interval)
+					})
+				});
 				async move {
 					match deadline {
 						Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1537,6 +1542,64 @@ mod tests {
 				.is_err(),
 			"put_relative must refuse writes once epoch 11 was rejected"
 		);
+	}
+
+	#[tokio::test]
+	async fn fenced_leader_steps_down_while_its_renewal_is_stalled() {
+		use crate::journal::postgres::{MockLeaseReply, PostgresJournal};
+
+		let dir = tempfile::tempdir().unwrap();
+		let instance = uuid::Uuid::new_v4();
+		let stall = Arc::new(AtomicBool::new(false));
+		let stalled = Arc::new(AtomicBool::new(false));
+		let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+		let gate = std::sync::Mutex::new(release_rx);
+		let (acquire_stall, acquire_stalled) = (stall.clone(), stalled.clone());
+		let pg = PostgresJournal::mock_for_test(move || {
+			if acquire_stall.load(Ordering::Acquire) {
+				acquire_stalled.store(true, Ordering::Release);
+				let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+			}
+			MockLeaseReply::Acquired {
+				epoch: 7,
+				runner_instance: instance,
+				// Far beyond the test, so only the fence can end leadership.
+				ttl: Duration::from_secs(30),
+			}
+		});
+		let controller = test_controller(&dir, pg.clone());
+		let (m_ctrl, m_pg) = (controller.clone(), pg.clone());
+		let monitor = tokio::spawn(async move {
+			m_ctrl
+				.monitor_with_postgres_interval(&m_pg, Duration::from_millis(20))
+				.await
+		});
+		let reached = |flag: Box<dyn Fn() -> bool + Send>| async move {
+			tokio::time::timeout(Duration::from_secs(2), async {
+				while !flag() {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			})
+			.await
+			.unwrap();
+		};
+		let serving = controller.clone();
+		reached(Box::new(move || serving.is_serving_active())).await;
+		stall.store(true, Ordering::Release);
+		reached(Box::new(move || stalled.load(Ordering::Acquire))).await;
+
+		// A fenced write drops the local lease while the renewal hangs.
+		pg.step_down();
+		let outcome = tokio::time::timeout(Duration::from_secs(2), monitor)
+			.await
+			.expect("a fenced leader must stop without waiting for the renewal or the TTL")
+			.unwrap();
+		assert!(
+			outcome.is_err(),
+			"a serving leader exits after it is fenced"
+		);
+		assert!(!controller.is_serving_active());
+		let _ = release_tx.send(());
 	}
 
 	#[tokio::test]

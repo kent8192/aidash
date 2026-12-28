@@ -321,7 +321,7 @@ impl PostgresJournal {
 		self.state.lock().ok()?.runner_instance
 	}
 
-	fn step_down(&self) {
+	pub(crate) fn step_down(&self) {
 		if let Ok(mut state) = self.state.lock() {
 			state.is_leader = false;
 			state.expires_at = Instant::now();
