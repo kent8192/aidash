@@ -5,7 +5,6 @@ use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::faults::{PodCause, RunnerAnswer};
 use aidash_domain::tool::ReceiptRefusal;
 use aidash_domain::{policy::Resource, registry::Entry};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

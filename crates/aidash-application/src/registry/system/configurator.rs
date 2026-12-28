@@ -147,6 +147,4 @@ pub fn install_subject(
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

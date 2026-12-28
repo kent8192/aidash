@@ -1,5 +1,5 @@
 use super::*;
-use crate::{agent_plugin::fixtures::reference_with_servers, exposure::BindingExposure};
+use crate::agent_plugin::fixtures::reference_with_servers;
 use rstest::rstest;
 
 fn remote(name: &str) -> Value {

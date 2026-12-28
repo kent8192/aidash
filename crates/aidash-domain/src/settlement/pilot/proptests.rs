@@ -36,8 +36,7 @@ use proptest::{prelude::*, strategy::Union, test_runner::Config};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use queue::{End, Phase};
 use reference::{DEADLINE, Exit, Finding, Reference, Setup, Step};
-use rstest::rstest;
-use view::{Check, ItemView, Marks, Reset, Verdict, View, ensure};
+use view::{Check, ItemView, Verdict, View, ensure};
 use world::{Ending, World, at, drain, endpoints, item_id, queue_id};
 
 /// The gate and the reference model see the same, and what they see is sound.

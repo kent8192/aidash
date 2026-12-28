@@ -4,7 +4,6 @@ use crate::topology::{EvidenceSource, HandoffOperation, QueueItemInputValue};
 fn book() -> crate::media::MediaSourceRef {
 	crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap()
 }
-use serde_json::json;
 
 fn spec(id: &str, evidence_requirements: Vec<EvidenceRequirement>) -> QueueItemSpec {
 	QueueItemSpec {

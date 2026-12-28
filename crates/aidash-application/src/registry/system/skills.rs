@@ -200,7 +200,6 @@ fn skill_creator() -> Result<Entry> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use sha2::{Digest, Sha256};
 
 	/// The Skill and the guide speak to the Configurator, so every tool they
 	/// name must be one it is really given.

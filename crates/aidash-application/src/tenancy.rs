@@ -272,6 +272,4 @@ impl DeploymentScopeReason {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

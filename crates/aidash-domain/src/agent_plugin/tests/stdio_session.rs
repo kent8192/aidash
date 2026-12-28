@@ -1,7 +1,7 @@
 use super::*;
 use crate::agent_plugin::stdio_session::{
 	DATA_INCOMPLETE, DATA_INVALID_PATH, DATA_TOO_LARGE, DEPENDENCIES_NOT_PINNED,
-	MAX_PLUGIN_DATA_BYTES, check_data, launch, pack_data, plugin_data, plugin_root, unpack_data,
+	MAX_PLUGIN_DATA_BYTES, check_data, launch, pack_data, plugin_data, unpack_data,
 };
 use rstest::rstest;
 use std::collections::BTreeMap;

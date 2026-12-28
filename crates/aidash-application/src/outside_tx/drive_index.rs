@@ -82,6 +82,4 @@ pub async fn with_single_send<T>(work: impl AsyncFnOnce(DrivePersonalIndexSend) 
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

@@ -5,7 +5,7 @@ use crate::{
 		MediaKey, MediaOmission, MediaReference, ModelMedia, PageImageSelection,
 		ScratchImageSelection,
 	},
-	projection::native::{NativeContext, native_context},
+	projection::native::native_context,
 	provider::{ContentPart, ModelContext, ModelRequest, ToolCall},
 };
 use serde_json::json;

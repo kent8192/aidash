@@ -1,6 +1,4 @@
 use super::*;
-use crate::agent_result::AgentResult;
-use crate::collections::refusal::CollectionArguments;
 use rstest::rstest;
 
 /// The stored form an Agent reads for the receipt of `refusal`.

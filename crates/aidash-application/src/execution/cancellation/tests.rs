@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{RawRun, RunControl, RunState, TerminalState, context::Context};
+use aidash_domain::{RawRun, RunState, TerminalState, context::Context};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use serde_json::json;

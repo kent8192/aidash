@@ -128,6 +128,4 @@ impl std::str::FromStr for Digest {
 }
 
 #[cfg(test)]
-mod digest_tests {
-	use super::Digest;
-}
+mod digest_tests {}

@@ -32,7 +32,4 @@ impl fmt::Display for Offering {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::Offering;
-	use rstest::rstest;
-}
+mod tests {}

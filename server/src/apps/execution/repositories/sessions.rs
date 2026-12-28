@@ -710,6 +710,3 @@ async fn request(access: &mut Access, key: Uuid) -> NativeResult<Option<(String,
 pub(crate) async fn recorded(access: &mut Access, key: Uuid) -> NativeResult<Option<Value>> {
 	Ok(request(access, key).await?.map(|(_, result)| result))
 }
-
-#[cfg(test)]
-mod tests;

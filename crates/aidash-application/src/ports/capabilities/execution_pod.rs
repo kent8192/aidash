@@ -639,7 +639,7 @@ mod tests {
 
 #[cfg(test)]
 mod egress_credential_tests {
-	use super::{EgressCredential, ExecutionPodErrorCode};
+	use super::EgressCredential;
 
 	#[test]
 	fn process_credential_uses_the_wire_name_and_is_redacted() {

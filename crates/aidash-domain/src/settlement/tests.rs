@@ -2,12 +2,11 @@ use super::{
 	pilot::{ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission},
 	*,
 };
-use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 fn sample_digest(ch: char) -> Sha256Digest {

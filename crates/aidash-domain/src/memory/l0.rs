@@ -532,10 +532,6 @@ pub fn pack_l0_indexes(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::registry::{
-		EntityRef, Entry,
-		bindings::{BindingOrigin, ResolvedBinding},
-	};
 
 	fn node(name: &str) -> NodeName {
 		NodeName::derived(name)

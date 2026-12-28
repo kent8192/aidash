@@ -6,7 +6,7 @@ use aidash_domain::{
 		catalog::{CatalogRestriction, RestrictionChange},
 		tenancy::{MEMBERS, initial_policy},
 	},
-	policy::{PolicyBundle, SubjectKind},
+	policy::PolicyBundle,
 };
 use async_trait::async_trait;
 use rstest::rstest;

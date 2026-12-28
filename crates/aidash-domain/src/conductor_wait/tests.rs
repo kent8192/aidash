@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-	BoundedWaitSeconds, TeamWaitCause, ToolContinuation,
 	agent_result::{AgentStatus, Quote, QuoteAuthor, SameCall},
 	conductor_request::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
@@ -10,8 +9,7 @@ use crate::{
 	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
-		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolver,
-		WaitResolverSummary,
+		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolverSummary,
 	},
 	topology::team::deadlock::{
 		ProgressGap, ProgressOwner, WaitGraph, WaitKind, WaitNode, affected_items,

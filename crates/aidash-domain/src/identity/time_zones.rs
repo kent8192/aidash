@@ -36,6 +36,4 @@ pub fn effective<'a>(own: Option<&'a str>, tenant_stored: Option<&'a str>) -> &'
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

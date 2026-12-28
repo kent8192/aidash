@@ -635,6 +635,4 @@ pub(super) fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

@@ -1,7 +1,7 @@
 //! Rolling deployment and rollback: a Run whose persisted state needs a capability
 //! is only claimed by workers that advertise it, but any worker finishes its cancellation.
 use super::*;
-use aidash_domain::run_state::{OutageTracking, encode};
+use aidash_domain::run_state::encode;
 
 const OLD_WORKER: &[PersistedCapability] = &[];
 const NEW_WORKER: &[PersistedCapability] = PersistedCapability::ALL;

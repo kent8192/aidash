@@ -1,5 +1,4 @@
 use super::*;
-use crate::agent_plugin::{manifest, mcp};
 use rstest::rstest;
 use std::collections::BTreeSet;
 

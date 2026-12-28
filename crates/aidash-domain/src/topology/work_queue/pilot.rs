@@ -178,8 +178,8 @@ impl WorkQueueState {
 mod tests {
 	use super::*;
 	use crate::settlement::{
-		CheckFinding, DeliverableId, PilotDelivery, PilotGateStatus, QueueAdmissionDecision,
-		Sha256Digest, UnverifiableReason, VerificationAuthority,
+		CheckFinding, DeliverableId, PilotDelivery, QueueAdmissionDecision, Sha256Digest,
+		VerificationAuthority,
 	};
 	use crate::topology::QueueItemSpec;
 	use chrono::TimeZone as _;

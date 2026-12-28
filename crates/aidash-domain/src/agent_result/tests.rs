@@ -3,7 +3,6 @@ use crate::tool::outside::{Ended, OutsideRefusal};
 use crate::{agent_code, field_name, statement};
 use rstest::rstest;
 use serde_json::json;
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 fn explanation() -> Explanation {

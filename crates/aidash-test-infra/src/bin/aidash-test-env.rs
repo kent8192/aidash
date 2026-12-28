@@ -127,6 +127,4 @@ async fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

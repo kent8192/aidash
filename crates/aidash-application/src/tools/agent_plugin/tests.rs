@@ -3,11 +3,7 @@ use crate::{
 	plugin_tools::pin_for_run,
 	test_support::{FakeSessions, Listed, listed_tool, plugin_snapshot, run_of, stored_plugin},
 };
-use aidash_domain::ForbiddenReason;
-use aidash_domain::{
-	agent_plugin::schema_digest,
-	tool::{ToolIdentity, outside::OutsideRefusal},
-};
+use aidash_domain::{agent_plugin::schema_digest, tool::ToolIdentity};
 use serde_json::json;
 
 struct Pinned {

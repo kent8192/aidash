@@ -1,7 +1,6 @@
 //! Tool orchestration tests use portable identities and recording effect ports.
 use super::*;
 use crate::tenant_secrets::{CallSecret, SecretRecord};
-use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	HumanRequest, NewTask, ReadyState, RecoveryState, Run, RunControl, RunState, StateVersion,
 	Task, context::Context, registry::SkillFile,

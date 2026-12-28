@@ -1,16 +1,16 @@
 use super::*;
-use crate::agent_result::{CompletionNotice, HostNotice, NoticeText, render_texts};
+use crate::agent_result::NoticeText;
 use crate::topology::{
 	team::deadlock::{WaitGraph, WaitNode},
 	work_queue::{
 		AcpProfileKey, ProfileHoldKind, ProfileHoldRecord, ProfileHoldResolution,
-		execution::{OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice},
+		execution::{OpenRequest, OpenRequestKind, PendingItemNotice},
 	},
 };
-use ItemActivity::{Runnable, Suspended, Terminal};
+use ItemActivity::{Runnable, Suspended};
 use ItemWaitResolver as Wait;
 use ParticipantWaitResolver as ParticipantWait;
-use serde_json::{from_value, json, to_value};
+use serde_json::{from_value, json};
 
 const NOW: DateTime<Utc> = DateTime::UNIX_EPOCH;
 

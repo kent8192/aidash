@@ -1,7 +1,6 @@
 //! Argument text a provider returned that is not a JSON object becomes a
 //! Rejected Call, never a failed model call (#1193).
 use super::*;
-use rstest::rstest;
 use serde_json::json;
 
 fn call(text: &str) -> ToolCall {

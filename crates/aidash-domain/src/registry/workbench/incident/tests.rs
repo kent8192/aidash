@@ -1,5 +1,4 @@
 use super::*;
-use chrono::TimeZone;
 use rstest::rstest;
 
 fn evidence(title: &str, content: &str) -> EvidenceInput {

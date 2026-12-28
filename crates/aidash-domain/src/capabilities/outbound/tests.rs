@@ -1,5 +1,4 @@
 use super::*;
-use chrono::TimeZone;
 use rstest::{fixture, rstest};
 
 #[rstest]

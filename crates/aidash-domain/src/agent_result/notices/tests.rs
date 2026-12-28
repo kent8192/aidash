@@ -1,6 +1,4 @@
 use super::*;
-use crate::agent_result::Notify;
-use crate::topology::work_queue::delivery::{Decision, DecisionState, Reason};
 use rstest::rstest;
 use uuid::Uuid;
 

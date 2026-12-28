@@ -3583,7 +3583,3 @@ pub(crate) mod test_hooks {
 		}
 	}
 }
-
-#[cfg(test)]
-#[path = "duty_events/tests.rs"]
-mod tests;

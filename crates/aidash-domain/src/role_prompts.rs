@@ -165,7 +165,6 @@ impl Pinned {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::context::estimated_tokens;
 
 	#[test]
 	fn participant_wait_placement_detects_board_moderator_and_asks() {

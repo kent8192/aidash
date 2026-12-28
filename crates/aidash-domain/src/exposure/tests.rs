@@ -1,7 +1,6 @@
 use super::*;
 use crate::tool::KnowledgeRefusal;
 use crate::{
-	context::{Context, ContextUsage},
 	registry::bindings::{BindingOrigin, Narrowing, ResolvedBinding, ResolvedDefinition},
 	tool::providers::core_descriptor,
 };

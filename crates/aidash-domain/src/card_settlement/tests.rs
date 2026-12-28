@@ -1,13 +1,8 @@
 use super::*;
-use crate::run_state::ActivationTrigger;
-use crate::{
-	activation::{
-		ClaimSource, DeferReason, Disposition, ObligationEvent, ObligationSlot, ObligationState,
-		SchedulingDecision, SettleReason, StreamView, evaluate_scheduling, next as activation_next,
-	},
-	run_state::SchedulingContract,
+use crate::activation::{
+	ClaimSource, DeferReason, Disposition, ObligationEvent, ObligationSlot, ObligationState,
+	SettleReason, StreamView, next as activation_next,
 };
-use dispatch::{CardDispatchScheduler, DispatchAction, DispatchKind};
 
 fn now() -> DateTime<Utc> {
 	"2026-12-20T00:00:00Z".parse().unwrap()

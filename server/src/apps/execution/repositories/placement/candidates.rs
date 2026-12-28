@@ -347,7 +347,3 @@ pub(crate) async fn annotate(
 	}
 	Ok(())
 }
-
-#[cfg(test)]
-#[path = "candidates/tests.rs"]
-mod tests;

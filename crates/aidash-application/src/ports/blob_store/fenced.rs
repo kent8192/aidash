@@ -368,7 +368,6 @@ mod tests {
 	use crate::ports::blob_store::memory::MemoryBlobStore;
 	use std::{
 		collections::HashMap,
-		panic::AssertUnwindSafe,
 		sync::{
 			Arc, Mutex,
 			atomic::{AtomicUsize, Ordering},
@@ -670,6 +669,4 @@ mod tests {
 		.await;
 		assert!(error.to_string().contains("OBJECT_INTEGRITY"), "{error}");
 	}
-
-	use futures_util::FutureExt as _;
 }

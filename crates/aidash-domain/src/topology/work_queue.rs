@@ -2477,8 +2477,8 @@ mod tests {
 	use crate::settlement::{
 		AttemptEnd, AttemptId, CheckFinding, DeliverableBinding, DeliverableId, GateOperator,
 		GateOperatorKind, NonEmptyReason, PilotDelivery, PilotEndpoints, PilotGateConfig,
-		PilotGateStatus, PilotInterventionReason, PilotVerificationOutcome, Sha256Digest,
-		UnverifiableReason, VerificationAuthority,
+		PilotInterventionReason, PilotVerificationOutcome, Sha256Digest, UnverifiableReason,
+		VerificationAuthority,
 	};
 
 	fn spec(id: &str) -> QueueItemSpec {

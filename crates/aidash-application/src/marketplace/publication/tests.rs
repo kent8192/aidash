@@ -854,7 +854,7 @@ mod apps {
 		},
 		ports::marketplace::PlaybookRecall,
 	};
-	use aidash_domain::apps::{AppListing, ListingOrigin, REGISTRY_KIND};
+	use aidash_domain::apps::{AppListing, ListingOrigin};
 
 	fn listing() -> AppListing {
 		AppListing {

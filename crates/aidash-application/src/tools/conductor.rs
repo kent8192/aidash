@@ -844,7 +844,6 @@ fn compact_queue_enqueue_parameters(prepared: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use aidash_domain::topology::{self, task_plan};
 
 	/// Every schema embedded in `description`, in order of appearance.
 	fn embedded(description: &str) -> Vec<serde_json::Value> {

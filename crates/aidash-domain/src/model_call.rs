@@ -193,7 +193,6 @@ pub struct UsageByPurpose {
 mod tests {
 	use super::*;
 	use crate::provider::{ContentPart, ModelContext};
-	use serde_json::json;
 
 	#[test]
 	fn digest_uses_canonical_native_input_and_changes_with_media() {

@@ -449,7 +449,6 @@ pub fn is_selection_decider(entry: &crate::registry::Entry) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use serde_json::json;
 	fn reference_source(paths: &[String]) -> NativeContext {
 		NativeContext {
 			schema_version: 1,

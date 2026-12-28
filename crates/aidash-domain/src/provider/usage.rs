@@ -215,7 +215,6 @@ impl UsageOutcome {
 mod tests {
 	use super::*;
 	use rstest::rstest;
-	use serde_json::json;
 
 	#[rstest]
 	#[case::integer("2", Some(2_000_000_000))]

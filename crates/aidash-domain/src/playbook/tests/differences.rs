@@ -3,11 +3,8 @@ use super::*;
 use crate::playbook::DepartureReport;
 use crate::playbook::departures as compare;
 use crate::registry::EntityRef;
-use crate::topology::task_plan::{
-	ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask, TaskDependency, TaskPlan,
-};
+use crate::topology::task_plan::{ActivePlan, Execution, PlanEntry, PlannedTask, TaskPlan};
 use crate::topology::{Participant, Topology};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 

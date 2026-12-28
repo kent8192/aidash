@@ -198,8 +198,6 @@ impl EgressScopes for MemoryScopes {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
-	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget};
 
 	#[test]
 	fn credential_comparison_rejects_mismatches() {

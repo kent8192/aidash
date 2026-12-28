@@ -1,6 +1,5 @@
 use super::*;
 use chrono::{TimeZone, Utc};
-use rstest::rstest;
 
 fn agent(id: &str) -> EntityRef {
 	EntityRef {

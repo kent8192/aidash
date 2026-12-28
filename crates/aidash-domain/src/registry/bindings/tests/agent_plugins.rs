@@ -1,14 +1,13 @@
 use super::*;
 use crate::{
 	agent_plugin::{
-		AgentPluginRef, PinnedAgentPlugin,
+		PinnedAgentPlugin,
 		fixtures::{SOURCE, plugin, reference},
 	},
 	capabilities::skills,
 	registry::AgentConfig,
 	tool::providers::core_descriptor,
 };
-use rstest::rstest;
 
 const NODE: &str = "aidash://node-a";
 

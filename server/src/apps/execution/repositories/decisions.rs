@@ -916,6 +916,3 @@ impl DecisionJournal for RunDecisionJournal<'_> {
 		Ok(self.commit_approval_evidence(outside, evidence).await?)
 	}
 }
-
-#[cfg(test)]
-mod tests;

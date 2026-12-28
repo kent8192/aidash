@@ -1,7 +1,6 @@
 use super::*;
 use crate::agent_result::Explanation;
 use crate::tool::{ToolEffect, builtin_contract, builtin_reach, thread_tools};
-use rstest::rstest;
 use serde_json::json;
 
 #[test]

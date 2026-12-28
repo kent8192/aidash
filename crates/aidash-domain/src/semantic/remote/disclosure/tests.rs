@@ -1,6 +1,5 @@
 use super::*;
 use crate::semantic::{
-	indexing::content_digest,
 	remote::Binding,
 	results::{Match, SearchResult},
 };

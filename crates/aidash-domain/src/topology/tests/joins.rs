@@ -89,6 +89,7 @@ fn indirect_join_waits_and_crossed_joins_escape_the_direct_pair_clause() {
 }
 
 proptest! {
+	#[test]
 	fn generated_graphs_agree_with_the_simulator(n in 2usize..12,case in 0..3usize,offset in any::<usize>()){
 		let index=1+offset%(n-1);
 		let target=match case {0=>None,1=>Some(("helper",index)),_=>Some(("solver",index))};

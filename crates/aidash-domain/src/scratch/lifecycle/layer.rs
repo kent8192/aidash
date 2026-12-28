@@ -305,6 +305,4 @@ impl Default for Storage {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

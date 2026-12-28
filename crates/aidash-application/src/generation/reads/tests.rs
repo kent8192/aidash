@@ -14,7 +14,6 @@ use serde_json::Value;
 use std::{
 	collections::BTreeSet,
 	sync::{Arc, Mutex},
-	time::Duration,
 };
 
 struct State {

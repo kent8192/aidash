@@ -1,8 +1,6 @@
 use super::*;
-use crate::agent_result::ToolName;
 use crate::{agent_code, statement};
 use rstest::rstest;
-use serde_json::json;
 use std::collections::BTreeMap;
 
 fn notice() -> AgentNotice {

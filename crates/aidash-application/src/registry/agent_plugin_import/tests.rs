@@ -1,6 +1,6 @@
 use super::*;
-use crate::{Error, ports::registry::FetchedPlugin};
-use aidash_domain::agent_plugin::{Component, MCP_SCHEMA, Outcome, PLUGIN_SCHEMA};
+use crate::ports::registry::FetchedPlugin;
+use aidash_domain::agent_plugin::{MCP_SCHEMA, PLUGIN_SCHEMA};
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;

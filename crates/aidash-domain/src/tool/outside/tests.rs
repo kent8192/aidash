@@ -1,8 +1,7 @@
-use super::external_agent::{self, Admission, Job};
-use super::mcp::McpFailure;
-use super::outbound::{self, Outbound};
+use super::external_agent::{self};
+use super::outbound::{self};
 use super::{Ended, OutsideRefusal};
-use crate::agent_result::{AgentResult, AgentStatus, Explain};
+use crate::agent_result::AgentStatus;
 use crate::tool::ReceiptRefusal;
 use rstest::rstest;
 use serde_json::{Value, json};

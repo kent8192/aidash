@@ -1,6 +1,5 @@
 use super::*;
 use crate::{generation::test_support, ports::generation::settlement::GenerationSettlementScope};
-use aidash_domain::semantic::Failure;
 use aidash_domain::{
 	generation::{
 		remote::{Attempt, Purpose, ReservedCharge},

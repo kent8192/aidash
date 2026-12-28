@@ -3,7 +3,6 @@ use crate::Error;
 use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot};
 use async_trait::async_trait;
-use futures_util::FutureExt;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};

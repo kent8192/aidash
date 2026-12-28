@@ -143,7 +143,4 @@ impl Ledger {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::memory::documents::SourceRevocationKind;
-}
+mod tests {}

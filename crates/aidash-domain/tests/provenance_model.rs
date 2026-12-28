@@ -653,5 +653,6 @@ prop_state_machine! {
 		..Config::default()
 	})]
 
+	#[test]
 	fn run_inputs_and_read_recheck(sequential 1..60 => World);
 }

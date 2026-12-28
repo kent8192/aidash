@@ -1,7 +1,7 @@
 //! Layer 1 property tests and contract invariants for `RunSlot` / `next` (ADR 0226 §4, ADR 0227 §1–2).
 use super::*;
 use crate::run_state::contracts::*;
-use crate::{RunPhase, StateRequirements, ThinkingState, ToolCallState};
+use crate::{ThinkingState, ToolCallState};
 use proptest::prelude::*;
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
 use serde_json::json;

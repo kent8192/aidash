@@ -1,6 +1,5 @@
 use super::*;
 use crate::ports::registry::CoreToolCatalog;
-use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::CoreCapabilities, provider::ToolSpec, tool::providers::requires_runner,
 };

@@ -80,8 +80,7 @@ fn retained_ask_cannot_substitute_for_a_lost_run() {
 mod card_wide {
 	use super::*;
 	use crate::conductor_request::{
-		ConductorRequestKind, ConductorSeat, ItemScope, JournalLink, LedgerCommand, OpenRequest,
-		Reply, RequestOrigin,
+		ConductorRequestKind, ConductorSeat, JournalLink, LedgerCommand, OpenRequest, RequestOrigin,
 	};
 	use crate::external_agent::ProfileHoldKind;
 	use crate::run_state::{HumanWaitKind, TimerWaitKind};

@@ -1,9 +1,7 @@
 use super::*;
 use crate::authorization::refusal_note::{self, Note};
 use aidash_domain::tool::RefusalCheck;
-use futures_util::FutureExt;
 use std::{
-	panic::AssertUnwindSafe,
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},

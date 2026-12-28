@@ -8,6 +8,7 @@
 #[cfg(test)]
 macro_rules! refusal_cases {
 	($test:ident($kind:ident); $($name:ident: $input:expr => $code:literal, $message:literal;)+) => {
+		#[rstest::rstest]
 		$(#[case::$name($input, $code, $message)])+
 		fn $test(
 			#[case] refusal: $kind,

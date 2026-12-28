@@ -181,6 +181,4 @@ impl Policy {
 }
 
 #[cfg(test)]
-mod removed_compaction_tests {
-	use super::*;
-}
+mod removed_compaction_tests {}

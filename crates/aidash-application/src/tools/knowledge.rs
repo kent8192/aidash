@@ -140,7 +140,6 @@ fn blocked(value: &Value) -> Option<KnowledgeRefusal> {
 mod tests {
 	use super::*;
 	use rstest::rstest;
-	use serde_json::json;
 
 	fn envelope(result: Result<Value>) -> Value {
 		let receipt = result.expect("a receipt");

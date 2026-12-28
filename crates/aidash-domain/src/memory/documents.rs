@@ -208,7 +208,6 @@ impl IndexAllocation {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::memory::{ModelVerification, Verification};
 
 	#[test]
 	fn paths_are_checked_even_on_deserialization() {

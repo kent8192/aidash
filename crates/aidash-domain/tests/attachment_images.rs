@@ -1,10 +1,7 @@
 //! Thread Attachment images in the semantic index (#622 part 2).
 use aidash_domain::semantic::{
 	EmbeddingInput,
-	indexing::{
-		MAX_IMAGE_DESCRIPTION_CHARS, attachment_image_key, content_digest, image_digest,
-		validate_image_description,
-	},
+	indexing::{MAX_IMAGE_DESCRIPTION_CHARS, validate_image_description},
 };
 
 #[test]

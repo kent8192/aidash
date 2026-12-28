@@ -46,6 +46,4 @@ pub fn is(name: &str, operation: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-}
+mod tests {}

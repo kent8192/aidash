@@ -61,7 +61,4 @@ pub enum Answer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use rstest::rstest;
-}
+mod tests {}

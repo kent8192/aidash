@@ -1,5 +1,4 @@
 use super::*;
-use crate::Error;
 use rstest::rstest;
 
 fn with_manifest(extra: Vec<PluginFile>) -> Vec<PluginFile> {

@@ -1,6 +1,5 @@
 use super::*;
-use crate::registry::{Bookmark, knowledge::visible_documents};
-use rstest::rstest;
+use crate::registry::knowledge::visible_documents;
 
 fn document(name: &str, text: &str) -> ReferenceDocument {
 	serde_json::from_value(json!({"name":name,"media_type":"text/plain","text":text})).unwrap()

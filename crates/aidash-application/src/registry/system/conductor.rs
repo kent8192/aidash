@@ -74,7 +74,6 @@ pub(super) const INSTALLED: [&str; 16] = [
 	THREADS_VERSION,
 	QUEUE_SIZING_VERSION,
 	INTAKE_VERSION,
-	TOPOLOGY_VERSION,
 ];
 
 pub(super) fn installed_definitions(node: &str) -> crate::Result<Vec<Entry>> {

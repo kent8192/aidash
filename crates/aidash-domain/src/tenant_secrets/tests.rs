@@ -1,5 +1,4 @@
 use super::*;
-use crate::tool::ToolConfig;
 
 #[test]
 fn names_are_lowercase_identifiers() {

@@ -1,7 +1,7 @@
 use crate::Error;
 use aidash_domain::{
 	context::{ContextEvent, HistoryEntry},
-	tool::{ResultFitting, ToolUseMode, builtin_contract},
+	tool::{ResultFitting, builtin_contract},
 };
 use serde_json::json;
 use uuid::Uuid;
