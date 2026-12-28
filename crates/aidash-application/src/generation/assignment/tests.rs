@@ -484,6 +484,28 @@ fn generated(result: Assignment) -> Request {
 		_ => panic!("generated assignment required"),
 	}
 }
+/// Migration 0138 left stored templates at 1.1.0, which new Agents no longer accept.
+#[rstest]
+#[case("1.0.0")]
+#[case("1.1.0")]
+#[tokio::test]
+async fn a_stored_template_generates_an_agent_with_the_current_exposure_tools(
+	validation: DefinitionValidation,
+	#[case] stored: &str,
+) {
+	use aidash_domain::registry::bindings::QualifiedRef;
+	let mut scope = Scope::new();
+	let mut target = QualifiedRef::builtin("aidash://local", "capability_load");
+	let current = target.version.clone();
+	target.version = stored.into();
+	scope.policy.spec.template.config["bindings"] =
+		json!([{"kind":"tool","target":target,"narrow":{}}]);
+	let job = generated(scope.assign_work(&validation).await.unwrap());
+	assert_eq!(
+		job.definition["config"]["bindings"][0]["target"]["version"],
+		json!(current)
+	);
+}
 #[rstest]
 #[tokio::test]
 async fn local_creation_locks_before_reservation_and_notifies_after_commit(
