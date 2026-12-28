@@ -481,12 +481,9 @@ impl Controller {
 					if self.patch_leader_label_now(false).await {
 						last_label.store(LABEL_STANDBY, Ordering::Relaxed);
 					}
-					if tokio::time::timeout(
-						std::time::Duration::from_secs(5),
-						leader_rx.changed(),
-					)
-					.await
-					.is_ok_and(|res| res.is_err())
+					if tokio::time::timeout(std::time::Duration::from_secs(5), leader_rx.changed())
+						.await
+						.is_ok_and(|res| res.is_err())
 					{
 						break;
 					}
@@ -607,8 +604,7 @@ async fn apply_leader_label(pod_name: &str, namespace: &str, role: &str) -> bool
 			return false;
 		}
 	};
-	let pods: kube::Api<k8s_openapi::api::core::v1::Pod> =
-		kube::Api::namespaced(client, namespace);
+	let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(client, namespace);
 	let patch = kube::api::Patch::Merge(serde_json::json!({
 		"metadata": { "labels": { "aidash.run/runner-role": role } }
 	}));
