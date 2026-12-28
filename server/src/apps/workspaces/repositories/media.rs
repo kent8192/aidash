@@ -295,6 +295,13 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 	}
 }
 
+/// Building a model request answers with invalid input. The tool refusal itself would be
+/// recorded as a refusal by the Provider.
+fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bool> {
+	aidash_application::execution::media::thread_attachment_wav(model, media_type)
+		.map_err(|fault| aidash_application::Error::Invalid(fault.to_string()))
+}
+
 fn attachment_unavailable(error: &crate::Error) -> bool {
 	crate::apps::identity::repositories::visibility::records::hides_record(error)
 		|| matches!(
@@ -315,7 +322,7 @@ fn remote_media_bytes(media_type: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 use crate::apps::execution::capabilities::contracts::FileEntry;
-use aidash_domain::{Run, media::SelectedFile};
+use aidash_domain::{Run, media::SelectedFile, model::ModelConfig};
 
 pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
@@ -687,9 +694,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 							aidash_application::Error::Conflict("OBJECT_INTEGRITY".into())
 						})?;
 					let model = crate::apps::execution::repositories::tools::run_model(run)?;
-					let fallback = aidash_application::execution::media::thread_attachment_wav(
-						&model, media_type,
-					)?;
+					let fallback = thread_attachment_wav(&model, media_type)?;
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
 					}
@@ -968,8 +973,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			aidash_application::Error::Internal("the stored attachment has no media type".into()),
 		)?;
 		let model = crate::apps::execution::repositories::tools::run_model(self.run)?;
-		let fallback =
-			aidash_application::execution::media::thread_attachment_wav(&model, media_type)?;
+		let fallback = thread_attachment_wav(&model, media_type)?;
 		let convert = selection.wav || fallback;
 		if convert && model.require_media_types(["audio/wav"]).is_err() {
 			return Err(aidash_application::Error::Invalid(format!(
