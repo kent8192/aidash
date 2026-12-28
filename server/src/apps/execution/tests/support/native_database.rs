@@ -284,12 +284,9 @@ pub fn database(temp_dir: TempDir) -> DatabaseFuture {
 		let admin_url = postgres::shared_fast_postgres_url().await;
 		let roots = active_migration_roots();
 		let db_name = format!("native_{}", uuid::Uuid::new_v4().simple());
-		let logins = aidash_test_infra::migrations::provision_cloned_database(
-			&admin_url,
-			&roots,
-			&db_name,
-		)
-		.await;
+		let logins =
+			aidash_test_infra::migrations::provision_cloned_database(&admin_url, &roots, &db_name)
+				.await;
 		let guard = Arc::new(DropDatabaseGuard {
 			admin_url,
 			database: db_name,

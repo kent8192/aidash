@@ -330,7 +330,9 @@ pub async fn apply_migrations(
 	reinhardt::db::migrations::executor::DatabaseMigrationExecutor::new(connection)
 		.apply_migrations(migrations)
 		.await
-		.unwrap_or_else(|error| panic!("apply native migrations to the isolated database: {error}"));
+		.unwrap_or_else(|error| {
+			panic!("apply native migrations to the isolated database: {error}")
+		});
 	sqlx::raw_sql(GATEWAY_GRANTS_SQL)
 		.execute(&pool)
 		.await

@@ -719,10 +719,8 @@ impl Bounded {
 		.await
 		.map_err(|error| not_opened(self.name, self.size, error))?;
 		let identity = row.into_identity();
-		let mut disposal = super::disposal::take_slot_with_probe(
-			identity,
-			Some(self.pool.connect_options()),
-		);
+		let mut disposal =
+			super::disposal::take_slot_with_probe(identity, Some(self.pool.connect_options()));
 
 		#[cfg(test)]
 		{
