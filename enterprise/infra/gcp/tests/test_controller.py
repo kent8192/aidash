@@ -172,6 +172,7 @@ class CloudFixture:
                 hostname=f"{key}.aidash.run",
                 runtime_secret=key, workload_root=WORKLOAD_ROOT,
                 server_service_account=f"{key}-server@{PROJECT}.iam.gserviceaccount.com",
+                migration_service_account=f"{key}-mig@{PROJECT}.iam.gserviceaccount.com",
                 egress_service_account=f"{key}-egress@{PROJECT}.iam.gserviceaccount.com",
                 worker_service_account=f"{key}-worker@{PROJECT}.iam.gserviceaccount.com",
                 runner_service_account=f"{key}-runner@{PROJECT}.iam.gserviceaccount.com",

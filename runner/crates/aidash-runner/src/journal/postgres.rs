@@ -512,7 +512,10 @@ fn reply_error(command: DbCommand, err: io::Error) {
 		DbCommand::ReleaseLease { reply, .. } => {
 			let _ = reply.send(Err(err));
 		}
-		DbCommand::Hydrate { reply } => {
+		DbCommand::HydrateEntriesPage { reply, .. } => {
+			let _ = reply.send(Err(err));
+		}
+		DbCommand::HydrateAllocationsPage { reply, .. } => {
 			let _ = reply.send(Err(err));
 		}
 		DbCommand::PutEntry { reply, .. }

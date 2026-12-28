@@ -618,6 +618,7 @@ class SealAndMigrationTests(unittest.TestCase):
             hostname="aidash.run",
             runtime_secret="production",
             server_service_account="server@fixture",
+            migration_service_account="migration@fixture",
             worker_service_account="worker@fixture",
             runner_service_account="runner@fixture",
             preview_service_account="preview@fixture",
@@ -670,8 +671,18 @@ class SealAndMigrationTests(unittest.TestCase):
             "postgres://aidash-production-server%40aidash-fixture.iam@10.40.2.10:5432/aidash_production?sslmode=require",
         )
         self.assertEqual(
+            app_vals["workloadServiceAccountAnnotations"]["migration"],
+            {"iam.gke.io/gcp-service-account": "migration@fixture"},
+        )
+        expected_role_maps = " ".join(
+            f"--iam-role-map {k}={v}" for k, v in sorted(cloudsql["iam_users"].items())
+        )
+        self.assertEqual(
             container["args"],
-            ["aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"],
+            [
+                f'aidash setup-roles --superuser-url "$DATABASE_URL" {expected_role_maps} '
+                "&& aidash migrate && aidash memory-recovery init-if-missing && aidash activation-provision"
+            ],
         )
 
     def test_prepare_and_protect_create_zero_pvcs(self):

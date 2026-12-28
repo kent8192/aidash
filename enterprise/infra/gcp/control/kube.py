@@ -599,9 +599,10 @@ def app_values(cluster, identity, output, release, sha, settings):
     if output.get("runner_service_account"):
         runner_annotations["iam.gke.io/gcp-service-account"] = output["runner_service_account"]
     service_account_annotations = {
-        "migration": role(output["migration_service_account"])["serviceAccount"]["annotations"],
         "egress-gateway": role(output["egress_service_account"])["serviceAccount"]["annotations"],
     }
+    if output.get("migration_service_account"):
+        service_account_annotations["migration"] = role(output["migration_service_account"])["serviceAccount"]["annotations"]
     if output.get("preview_service_account"):
         service_account_annotations["preview-gateway"] = {
             "iam.gke.io/gcp-service-account": output["preview_service_account"]

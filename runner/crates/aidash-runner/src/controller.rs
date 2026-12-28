@@ -481,10 +481,27 @@ impl Controller {
 					if need_hydrate {
 						self.set_leader_ready(false);
 						last_label.store(LABEL_UNKNOWN, Ordering::Relaxed);
-						if let Err(err) = pg.hydrate_into(&self.global_root) {
-							tracing::warn!(%err, "runner journal hydration failed; stepping down");
-							pg.release_lease();
-							return;
+						// Offload blocking page fetches and fsyncs so the concurrent
+						// renewal loop inside `tokio::join!` keeps heartbeating even
+						// when hydration takes longer than the 15s lease TTL.
+						let hydrate_pg = pg.clone();
+						let hydrate_root = self.global_root.clone();
+						let hydrated = tokio::task::spawn_blocking(move || {
+							hydrate_pg.hydrate_into(&hydrate_root)
+						})
+						.await;
+						match hydrated {
+							Ok(Ok(())) => {}
+							Ok(Err(err)) => {
+								tracing::warn!(%err, "runner journal hydration failed; stepping down");
+								pg.release_lease();
+								return;
+							}
+							Err(err) => {
+								tracing::warn!(%err, "runner journal hydration task failed; stepping down");
+								pg.release_lease();
+								return;
+							}
 						}
 						self.reset_index();
 						self.reset_recovery_state();
@@ -799,5 +816,87 @@ impl ControlPlane for Controller {
 	}
 	async fn acknowledge(&self, id: Uuid, a: AllocationAck) -> Reply<AllocationAcknowledgement> {
 		self.ack_receipt(id, a).await
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	};
+	use std::time::{Duration, Instant};
+
+	/// Mirrors `monitor_with_postgres`'s `tokio::join!(renewal, supervise)` shape:
+	/// offloading blocking hydration onto `spawn_blocking` must let renewal keep
+	/// extending a short lease TTL while hydration runs longer than the TTL, and
+	/// must still abort when renewal actually reports epoch loss.
+	#[tokio::test]
+	async fn spawn_blocking_hydration_allows_concurrent_lease_renewal_and_aborts_on_loss() {
+		// Case 1: hydration lasts 150ms (> 80ms lease TTL); renewal ticks every 25ms.
+		let expires_at = Arc::new(std::sync::Mutex::new(
+			Instant::now() + Duration::from_millis(80),
+		));
+		let renewals = Arc::new(AtomicUsize::new(0));
+		let done = Arc::new(AtomicBool::new(false));
+		let (lost_tx, mut lost_rx) = tokio::sync::watch::channel(false);
+
+		let renew_exp = expires_at.clone();
+		let renew_cnt = renewals.clone();
+		let renew_done = done.clone();
+		let renewal = async move {
+			let mut interval = tokio::time::interval(Duration::from_millis(25));
+			interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+			while !renew_done.load(Ordering::Acquire) {
+				interval.tick().await;
+				let mut exp = renew_exp.lock().unwrap();
+				if Instant::now() < *exp {
+					*exp = Instant::now() + Duration::from_millis(80);
+					renew_cnt.fetch_add(1, Ordering::Relaxed);
+				} else {
+					let _ = lost_tx.send(true);
+					break;
+				}
+			}
+		};
+		let hyd_exp = expires_at.clone();
+		let hyd_done = done.clone();
+		let supervise = async move {
+			let res = tokio::task::spawn_blocking(move || {
+				for _ in 0..6 {
+					std::thread::sleep(Duration::from_millis(25));
+					if Instant::now() >= *hyd_exp.lock().unwrap() {
+						return Err("lease expired");
+					}
+				}
+				Ok(())
+			})
+			.await
+			.unwrap();
+			hyd_done.store(true, Ordering::Release);
+			res
+		};
+		let (_, hyd_res) = tokio::join!(renewal, supervise);
+		assert!(hyd_res.is_ok(), "hydration should survive >TTL via renewal");
+		assert!(renewals.load(Ordering::Relaxed) >= 3);
+		assert!(!*lost_rx.borrow());
+
+		// Case 2: renewal fails mid-hydration -> hydration aborts on expiry.
+		let expires_at2 = Arc::new(std::sync::Mutex::new(
+			Instant::now() + Duration::from_millis(45),
+		));
+		let hyd_exp2 = expires_at2.clone();
+		let res2 = tokio::task::spawn_blocking(move || {
+			for _ in 0..6 {
+				std::thread::sleep(Duration::from_millis(25));
+				if Instant::now() >= *hyd_exp2.lock().unwrap() {
+					return Err("lease expired");
+				}
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+		assert_eq!(res2, Err("lease expired"));
 	}
 }

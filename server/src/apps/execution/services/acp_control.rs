@@ -1073,7 +1073,11 @@ pub(crate) async fn prepare_job(
 				|state, generation| {
 					let prior =
 						prior_exchange.and_then(|id| state.session_archives.get(&id).cloned());
-					Ok((generation, state.profile_bundle.is_some(), prior))
+					Ok((
+						generation,
+						!is_gateway && state.profile_bundle.is_some(),
+						prior,
+					))
 				},
 			)
 			.await?
@@ -1380,7 +1384,7 @@ pub(crate) async fn manifest(
 	Ok(json!({
 		"job": stored.job,
 		"files": stored.files,
-		"has_profile": stored.has_profile,
+		"has_profile": stored.has_profile && stored.job["gateway"].is_null(),
 		"has_session": stored.prior_session.is_some(),
 		"profile_writable": claims.allow_profile_write && stored.profile_writable,
 		"session_writable": claims.allow_session_write && stored.session_writable,
@@ -1392,10 +1396,31 @@ pub(crate) async fn get_profile(
 	runtime: &Federation,
 	claims: &AcpOperationClaims,
 ) -> Result<Option<Vec<u8>>> {
+	get_profile_for_store(
+		outside,
+		&runtime.store,
+		&runtime.config.transaction_seed_key,
+		claims,
+	)
+	.await
+}
+
+async fn get_profile_for_store(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	claims: &AcpOperationClaims,
+) -> Result<Option<Vec<u8>>> {
 	let profile = claims.profile_key()?;
+	let stored = load_manifest(outside, store, seed_key, &profile, claims.operation_id).await?;
+	if !stored.job["gateway"].is_null() {
+		// Subscription OAuth bundles must never be handed to API-key Gateway jobs.
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
 	let scope = TenancyScope::tenant(&claims.tenant)?;
-	let loaded = runtime
-		.store
+	let loaded = store
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile).await
@@ -1406,8 +1431,8 @@ pub(crate) async fn get_profile(
 	};
 	get_encrypted_blob(
 		outside,
-		&runtime.store,
-		&runtime.config.transaction_seed_key,
+		store,
+		seed_key,
 		&claims.tenant,
 		"profile",
 		&profile.scope_key(),
@@ -3416,5 +3441,100 @@ mod tests {
 		drop(guard);
 		assert_eq!(spool.snapshot().used_bytes, 0);
 		assert!(!path.exists());
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn gateway_job_manifest_and_profile_download_exclude_subscription_bundle(
+		#[future] database: crate::apps::execution::test_database::DatabaseFixture,
+	) {
+		use crate::apps::execution::capabilities::services::core::Runtime;
+		use aidash_application::ports::blob_store::memory::MemoryBlobStore;
+		use aidash_domain::nodes::DeploymentId;
+
+		let db = database.await;
+		let tenant = "acp-gateway-no-profile";
+		let _scope = db.tenant(tenant).await;
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://acp-gateway-no-profile").unwrap(),
+		)
+		.await
+		.unwrap();
+		let root = tempfile::tempdir().unwrap();
+		let mut profile_cfg = (*store.capabilities.0).clone();
+		profile_cfg.storage = root.path().to_owned();
+		let blobs = Arc::new(MemoryBlobStore::default());
+		store.capabilities = Runtime::new(profile_cfg).unwrap().with_blob_store(blobs);
+		set_retained_limit(&store, tenant, 4096).await;
+
+		let seed = [9u8; 32];
+		let profile =
+			AcpProfileKey::new(tenant.into(), "alice".into(), Harness::ClaudeCode).unwrap();
+		let owner = profile.scope_key();
+		let now = Utc::now();
+		crate::database::test_root(async |outside| {
+			save_profile_bundle_atomically(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				&owner,
+				Uuid::new_v4(),
+				1,
+				true,
+				b"oauth-subscription-secret",
+				now,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+
+		let gateway_job_id = Uuid::new_v4();
+		let run_id = Uuid::new_v4();
+		let token = crate::database::test_root(async |outside| {
+			prepare_job(
+				outside,
+				&store,
+				&seed,
+				&profile,
+				run_id,
+				gateway_job_id,
+				AcpProfileMode::EphemeralSnapshot,
+				json!({
+					"harness": "claude_code",
+					"request": { "operation": "prompt" },
+					"gateway": { "url": "https://gateway.example", "token": "gw-tok" },
+					"timeout_seconds": 60
+				}),
+				Vec::new(),
+				BTreeMap::new(),
+				None,
+			)
+			.await
+		})
+		.await
+		.unwrap();
+		let claims = verify_token(&seed, &token, gateway_job_id, now.timestamp()).unwrap();
+		let loaded = crate::database::test_root(async |outside| {
+			load_manifest(outside, &store, &seed, &profile, claims.operation_id).await
+		})
+		.await
+		.unwrap();
+		assert!(
+			!loaded.has_profile,
+			"Gateway job manifest must never expose stored subscription bundle"
+		);
+
+		let err = crate::database::test_root(async |outside| {
+			get_profile_for_store(outside, &store, &seed, &claims).await
+		})
+		.await
+		.unwrap_err();
+		assert!(matches!(
+			err,
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
+		));
 	}
 }

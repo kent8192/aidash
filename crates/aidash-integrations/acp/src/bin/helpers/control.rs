@@ -638,6 +638,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		proxy,
 	};
 
+	let harness = manifest.job.harness;
 	let tx_for_callback = history_tx.clone();
 	let job_future = process::run_with_permissions(
 		mounts,
@@ -699,7 +700,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	};
 
 	if manifest.session_writable && !is_auth {
-		stage_home_sessions(manifest.job.harness, &profile, &session)?;
+		stage_home_sessions(harness, &profile, &session)?;
 		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
 		control
 			.upload_bytes("/session", packed, "application/gzip")
@@ -709,7 +710,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	if (manifest.profile_writable || authenticated)
 		&& !matches!(reply.outcome, JobOutcome::Failed { .. })
 	{
-		remove_home_sessions(manifest.job.harness, &profile)?;
+		remove_home_sessions(harness, &profile)?;
 		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
 		control
 			.upload_bytes("/profile", packed, "application/gzip")

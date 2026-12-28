@@ -1675,6 +1675,7 @@ pub(super) fn merge_direct_control_completion(
 	observation: &mut Observation,
 	payload: Value,
 ) -> Result<()> {
+	let was_uncertain = observation.state == State::Uncertain;
 	if observation.reply.is_none() && payload["reply"].is_object() {
 		observation.reply = Some(serde_json::from_value(payload["reply"].clone()).map_err(
 			|_| {
@@ -1695,6 +1696,13 @@ pub(super) fn merge_direct_control_completion(
 	}
 	if observation.exit_code.is_none() {
 		observation.exit_code = payload["exit_code"].as_i64();
+	}
+	// A durable `/complete` commit proves the Pod finished and staged its
+	// outputs before the Runner restarted; promote `Uncertain` so callers
+	// retain committed artifacts through the `Completed` path instead of
+	// discarding them in `direct_control_finish`.
+	if was_uncertain && observation.reply.is_some() {
+		observation.state = State::Completed;
 	}
 	Ok(())
 }
@@ -1818,4 +1826,48 @@ fn runner_accepts_external_job() {
 	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert!(matches!(observation.state, State::Accepted));
 	assert_eq!(observation.operation_id, Some(Uuid::from_u128(14)));
+}
+
+#[test]
+fn uncertain_observation_with_committed_completion_promotes_to_completed() {
+	let op_id = Uuid::from_u128(42);
+	let file_id = Uuid::from_u128(7);
+	let digest = "a".repeat(64);
+	let mut observation: Observation = serde_json::from_value(json!({
+		"operation_id": op_id,
+		"status": "uncertain"
+	}))
+	.unwrap();
+	let payload = json!({
+		"reply": {
+			"status": "completed",
+			"prompt_queued": true,
+			"history_truncated": false,
+			"records": []
+		},
+		"artifacts": [{
+			"id": file_id,
+			"path": "out.txt",
+			"size": 12,
+			"digest": digest
+		}],
+		"artifacts_state": "collected",
+		"exit_code": 0
+	});
+	merge_direct_control_completion(&mut observation, payload).unwrap();
+	assert!(matches!(observation.state, State::Completed));
+	assert!(observation.reply.is_some());
+	assert_eq!(observation.artifacts.len(), 1);
+	assert_eq!(observation.artifacts[0].id, file_id);
+	assert_eq!(observation.artifacts_state.as_deref(), Some("collected"));
+	assert_eq!(observation.exit_code, Some(0));
+
+	// Without a committed reply, `Uncertain` must stay `Uncertain`.
+	let mut empty_obs: Observation = serde_json::from_value(json!({
+		"operation_id": op_id,
+		"status": "uncertain"
+	}))
+	.unwrap();
+	merge_direct_control_completion(&mut empty_obs, json!({})).unwrap();
+	assert!(matches!(empty_obs.state, State::Uncertain));
 }
