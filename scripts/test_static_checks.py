@@ -150,6 +150,45 @@ class EventWriterTests(unittest.TestCase):
         self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
 
 
+class OwnedRootsTests(unittest.TestCase):
+    def check(self, source):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/wake.rs", textwrap.dedent(source)).commit()
+        return static_checks.check_owned_roots(tree.root)
+
+    def test_a_root_without_an_owner_is_refused(self):
+        errors = self.check("""
+            fn wake(store: Store) {
+                tokio::spawn(async move {
+                    crate::database::provider_io::run_root(async |outside| deliver(outside, &store).await).await;
+                });
+            }
+        """)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("wake.rs:4: run_root without an owner", errors[0])
+
+    def test_an_owned_root_and_the_tests_of_the_file_pass(self):
+        self.assertEqual(
+            self.check("""
+                async fn wake(store: Store) {
+                    crate::database::provider_io::run_owner(
+                        // The turn is large.
+                        crate::database::provider_io::run_root(async |outside| deliver(outside).await),
+                    )
+                    .await
+                }
+                #[cfg(test)]
+                mod tests {
+                    async fn nested() {
+                        run_root(async |_| {}).await;
+                    }
+                }
+            """),
+            [],
+        )
+
+
 class OneRootPerTaskTests(unittest.TestCase):
     def check(self, source):
         tree = Tree()

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
+Usage: python3 scripts/static_checks.py [all|gateway-grants|journal-replay|journal-outer-edges|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|owned-roots|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR] [--jobs N]
 """
 
 import argparse
@@ -2443,6 +2443,32 @@ def check_one_root_per_task(root, other_tasks=frozenset(ROOTS_ON_OTHER_TASKS)):
                     errors.append(
                         f"{rel.as_posix()}:{line}: {name} takes the token and opens another root "
                         f"({found[0].rstrip('( ')}); pass the token on, or give the work a task of its own (ADR 0234)"
+                    )
+    return errors
+
+
+OWNED_ROOT = re.compile(r"\brun_owner\s*\(\s*(?:\w+\s*::\s*)*$")
+UNOWNED_ROOT = re.compile(r"(?<!\w)run_root\s*\(")
+
+
+def check_owned_roots(root):
+    """ADR 0234: `run_root` needs an owner on its task. Without one it panics when
+    the task runs, and a spawned task's panic only drops the work. Production
+    code therefore writes `run_owner(run_root(..))` as one expression.
+    """
+    errors = []
+    for base in ("server/src", "enterprise/server/src"):
+        for path in sorted((root / base).rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            raw = path.read_text()
+            if is_test_rs(rel) or "run_root" not in raw:
+                continue
+            _, code = _strip_test_items(*_scan_rust_lex(raw))
+            for match in UNOWNED_ROOT.finditer(code):
+                if not OWNED_ROOT.search(code[: match.start()][-400:]):
+                    errors.append(
+                        f"{rel}:{code.count(chr(10), 0, match.start()) + 1}: run_root without an owner panics when "
+                        f"it runs; write run_owner(run_root(..)) (ADR 0234)"
                     )
     return errors
 
@@ -8243,6 +8269,7 @@ CHECKS = {
     "transaction-ownership": check_transaction_ownership,
     "fixture-openers": check_fixture_openers,
     "one-root-per-task": check_one_root_per_task,
+    "owned-roots": check_owned_roots,
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
