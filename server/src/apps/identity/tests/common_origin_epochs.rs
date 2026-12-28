@@ -427,6 +427,8 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.execute(&mut *tx)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
+	// Run IDs are random, so one transaction could not take them in order.
 	for (id, phase, control, error) in [
 		(
 			outage,
@@ -437,6 +439,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		(terminal, "COMPLETED", "ACTIVE", None),
 		(cancelled, "READY", "CANCELLED", Some("cancelled")),
 	] {
+		let mut tx = database.begin_in(&scope).await;
 		crate::database::lock_order::execute_insert_for_mode(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::TaskExecutions,
@@ -511,8 +514,8 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			.execute(&mut *tx)
 			.await
 			.unwrap();
+		tx.commit().await.unwrap();
 	}
-	tx.commit().await.unwrap();
 	let own = opened(async |opening| OriginChecks::prepare(opening, &pool, &scope, "alice").await)
 		.await
 		.unwrap()
