@@ -1,6 +1,6 @@
 //! Seed the same default Scratch Space as Node creation for fixtures that insert Nodes directly.
 
-pub(super) async fn seed(
+pub async fn seed(
 	tx: &mut sqlx::PgConnection,
 	tenant: &str,
 	node: &aidash_domain::nodes::NodeName,

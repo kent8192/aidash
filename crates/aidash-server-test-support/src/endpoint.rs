@@ -1,21 +1,16 @@
 //! Compose native Reinhardt fixtures with Aidash's production routes.
+use crate::administrator;
+#[allow(unused_imports)]
+pub use crate::administrator::{administrator_identity, administrator_token};
+use crate::browser_context;
 use crate::native_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::settings;
+use crate::tenant_roots;
+use aidash_server::{bootstrap, federation::Federation};
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
 };
-#[path = "administrator.rs"]
-mod administrator;
-#[path = "browser_context.rs"]
-mod browser_context;
-#[allow(unused_imports)]
-pub use administrator::{administrator_identity, administrator_token};
-
-#[path = "settings.rs"]
-mod settings;
-#[path = "tenant_roots.rs"]
-mod tenant_roots;
-use aidash_server::{bootstrap, federation::Federation};
 use reinhardt::InjectionContext;
 use reinhardt::test::fixtures::server::{TestServerGuard, test_server_guard};
 use reinhardt::test::fixtures::{api_client_from_url, injection_context};
@@ -24,16 +19,6 @@ use rstest::fixture;
 use serde_json::{Value, json};
 pub use settings::settings_for;
 
-/// The same budget `fixtures.rs` raises: a target that composes endpoints
-/// without it would still answer 504 on a loaded runner instead of the
-/// request's own result.
-#[ctor::ctor]
-fn relax_the_endpoint_request_budget() {
-	// Sound because this runs before `main`, so no other thread reads it yet.
-	unsafe { std::env::set_var("AIDASH_HTTP_TIMEOUT_SECONDS", "300") };
-	// A covered build runs slower, so give a Home command the same room.
-	unsafe { std::env::set_var("AIDASH_FEDERATION_HOME_TIMEOUT_SECONDS", "120") };
-}
 use std::sync::Arc;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{

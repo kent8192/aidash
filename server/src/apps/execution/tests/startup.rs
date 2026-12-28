@@ -1,4 +1,4 @@
-use crate::manage::{ManageFixture, native_server, native_worker};
+use super::manage::{ManageFixture, native_server, native_worker};
 use aidash_server::apps::workspaces::models::Thread;
 use reinhardt::db::orm::Model;
 use rstest::rstest;

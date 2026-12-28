@@ -3,10 +3,10 @@
 //! part of its consent surface changed before its approval carries (ADR 0033,
 //! ADR 0103, ADR 0128).
 #![allow(clippy::disallowed_methods)] // Fixtures read rows outside a tenancy scope.
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_server::apps::registry::models::Definition;
 use reinhardt::db::orm::Model;

@@ -7,8 +7,8 @@
 //!
 //! The pause itself is a worker boundary's job; as in the owner's resume test
 //! above, the fixture records it the way `pause_for_execution` does.
+use super::authentication_peer::{self, Peer};
 use super::*;
-use crate::authentication_peer::{self, Peer};
 use common::native_application as fixture;
 use futures_util::StreamExt as _;
 use std::time::Duration;

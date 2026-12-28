@@ -1,9 +1,5 @@
 //! Tenant Secret readiness facts over the production router and PostgreSQL.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
 use aidash_application::tenant_secrets::Put;
 use aidash_application::tenant_secrets::Service as SecretService;
 use aidash_application::tenant_secrets::readiness::{Fact, Kind, Repair, Status};
@@ -11,6 +7,10 @@ use aidash_domain::registry::Entry;
 use aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository;
 use aidash_server::authorization::{Authorization, policy::PolicyBundle};
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::rstest;

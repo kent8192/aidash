@@ -40,9 +40,12 @@ if [[ "$mode" == full ]]; then
   python3 scripts/core-capability-evidence.py capture "$evidence"
   # Reject stale acceptance identifiers before provisioning the isolated cluster.
   # Listing tests compiles the same targets but does not execute their fixtures.
-  RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib \
-    --test core_capabilities --test scoped_remote_execution --test migrations \
-    -- --list > "$evidence/tests.list" 2>&1
+  {
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test execution core_capabilities:: -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test identity scoped_remote_execution:: -- --list
+    RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --test persistence migrations:: -- --list
+  } > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
   python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
 fi

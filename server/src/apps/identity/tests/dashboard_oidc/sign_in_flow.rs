@@ -3,8 +3,8 @@
 //! sends it to the provider, and `/auth/callback` redeems the code, verifies
 //! the ID token and starts a session only for a token the provider signed for
 //! this client, this login and this moment.
+use super::oidc_provider::{self, Answer, Provider};
 use super::*;
-use crate::oidc_provider::{self, Answer, Provider};
 use reinhardt::test::TestResponse;
 
 const ORIGIN: &str = "https://127.0.0.1:8080";

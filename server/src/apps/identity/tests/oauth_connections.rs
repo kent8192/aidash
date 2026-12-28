@@ -1,7 +1,5 @@
 //! PostgreSQL proof for Connection owner scopes and resource-bound human answers.
 #![allow(clippy::disallowed_methods)] // Disposable fixture access only.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::{
 	oauth_connections::{Owner, Repository},
 	tenancy::TEST_FIXTURE,
@@ -11,6 +9,8 @@ use aidash_server::apps::identity::repositories::oauth_connections::{
 };
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::native_application as fixture;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{

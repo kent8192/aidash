@@ -1449,7 +1449,7 @@ impl WorkerAuthority {
 		// The nested transaction admits each Participant under its own restrictions.
 		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let result = batch::retry!(async {
+		let result = Box::pin(batch::retry!(async {
 			let mut access = Access::under_lease(call.access()?).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
@@ -1501,7 +1501,7 @@ impl WorkerAuthority {
 					teams::participate(&mut access, f, local, op, input.clone(), &submission, key)
 						.await
 				}
-				Ok(None) => match invoke_with_recovery_files(
+				Ok(None) => match Box::pin(invoke_with_recovery_files(
 					&mut access,
 					f,
 					local,
@@ -1509,7 +1509,7 @@ impl WorkerAuthority {
 					input.clone(),
 					&recovery_files,
 					key,
-				)
+				))
 				.await
 				{
 					Ok(output) if recorded => {
@@ -1534,7 +1534,7 @@ impl WorkerAuthority {
 				access.tx.queue_starts = None;
 			}
 			access.finish(result).await
-		})
+		}))
 		.await;
 		// Release unused uploads before dispatching anything else.
 		drop(submission);

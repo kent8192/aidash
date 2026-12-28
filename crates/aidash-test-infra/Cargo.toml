@@ -1,0 +1,45 @@
+[package]
+name = "aidash-test-infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aidash-test-env"
+path = "src/bin/aidash-test-env.rs"
+
+[dependencies]
+aidash-domain.workspace = true
+async-nats = "0.46"
+ctor = "0.6"
+futures-util.workspace = true
+rcgen = { version = "0.14", features = ["x509-parser"] }
+reinhardt = { workspace = true, features = [
+  "database",
+  "db-postgres",
+  "test",
+  "testcontainers",
+] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rstest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls-ring",
+  "postgres",
+  "migrate",
+  "json",
+  "uuid",
+  "chrono",
+] }
+tempfile = "3"
+tokio.workspace = true
+tokio-rustls = { version = "0.26", features = ["ring"] }
+uuid.workspace = true
