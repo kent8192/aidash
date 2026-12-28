@@ -82,6 +82,7 @@ impl GenerationPublication for Publication {
 		self.point("register").await?;
 		// Registration refuses it (ADR 0115).
 		assert!(!entry.says_explicit_prompt_cache());
+		crate::registry::validation::check_registration_pins(entry)?;
 		self.effects
 			.push(format!("register:{}@{}", entry.id, entry.version));
 		Ok(())
@@ -153,6 +154,31 @@ async fn publication_assigns_only_pinned_permissions_and_exact_revision(
 			"approve",
 			"history"
 		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_queued_request_with_earlier_exposure_tools_still_publishes(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+	#[values("1.0.0", "1.1.0")] queued: &str,
+) {
+	job.definition["config"]["bindings"] = json!([{
+		"kind": "tool",
+		"target": {
+			"registry_deployment": "aidash://local",
+			"id": "aidash.capability_load",
+			"version": queued,
+		},
+		"narrow": {},
+	}]);
+	publish(&mut publication, &job, &specification)
+		.await
+		.unwrap();
+	assert_eq!(
+		publication.calls,
+		["replace", "authority", "register", "approve", "history"]
 	);
 }
 #[rstest]
