@@ -370,6 +370,7 @@ pub async fn message_keyed(
 	// Authorize and inspect the idempotency key before peer calls or registry
 	// reads. Both operations use the same access transaction and hide foreign IDs.
 	let preflight = Access::scoped(outside, &f.store, identity, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_run(&mut access.tx, id).await?;
 		let run = access.run_for_interaction(id).await?;
 		access
 			.require(&access.resource("run", id, json!({})), "run.message")
@@ -473,6 +474,7 @@ pub async fn message_keyed(
 	// Keep the reservation leased while the scoped executor transaction runs.
 	// The durable input below is required before promoting the home fence.
 	let outcome = Access::scoped(outside, &f.store, identity, async |access| {
+		crate::apps::workspaces::repositories::conducted::hold_of_run(&mut access.tx, id).await?;
 		let current = access.run_for_interaction(id).await?;
 		access
 			.require(&access.resource("run", id, json!({})), "run.message")
