@@ -14,7 +14,7 @@ On a GitHub-hosted Linux runner the command also gets a memory limit. The compil
 Above the limit the kernel swaps out the build's own memory and leaves the agent's alone. There
 Cargo also compiles through scripts/ci-rustc/rustc, which gives the compiler four front-end threads,
 and debug builds split each crate into 64 code generation units instead of 16. LLVM holds several units
-at a time, and with 16 the library tests of the server lost their runner (ADR 0280)."""
+at a time, which made the server's library tests slow and once cost their runner (ADR 0280)."""
 
 import os
 import pathlib
