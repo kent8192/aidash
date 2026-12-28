@@ -834,12 +834,28 @@ async fn upload_changed_outputs(
 				return (Vec::new(), "not_collected");
 			}
 			let commit = json!({ "size": entry.size, "digest": entry.digest });
-			if !control
-				.post_json(&format!("/outputs/{}/commit", entry.id), &commit)
-				.await
-				.is_ok_and(|s| s.is_success())
-			{
-				return (Vec::new(), "not_collected");
+			let commit_path = format!("/outputs/{}/commit", entry.id);
+			let mut attempt: u32 = 0;
+			loop {
+				let outcome = control.post_json(&commit_path, &commit).await.ok();
+				match outcome {
+					Some(status) if status.is_success() => break,
+					Some(status)
+						if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS =>
+					{
+						return (Vec::new(), "not_collected");
+					}
+					Some(_) | None => {
+						// Retry on 503/429/transient errors (for example, shared
+						// server spool temporarily busy) instead of discarding outputs.
+						attempt = attempt.saturating_add(1);
+						if attempt >= 12 {
+							return (Vec::new(), "not_collected");
+						}
+						let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt.min(5));
+						tokio::time::sleep(Duration::from_millis(backoff_ms.min(5_000))).await;
+					}
+				}
 			}
 		}
 		uploaded.push(entry);

@@ -33,6 +33,11 @@ use uuid::Uuid;
 
 const DEFAULT_LEASE_NAME: &str = "default";
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(15);
+/// Maximum rows requested per keyset page during journal hydration (ADR 0278).
+const HYDRATE_PAGE_ROWS: i64 = 16;
+/// Soft byte cap per hydration page (`rn = 1` always makes forward progress so
+/// a single oversized output is streamed alone without stalling recovery).
+const HYDRATE_PAGE_BYTES: i64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DbAuthMode {
@@ -118,6 +123,11 @@ impl Default for LeaseState {
 	}
 }
 
+enum HydratePage<T> {
+	Rows(Vec<T>),
+	EpochLost,
+}
+
 enum DbCommand {
 	AcquireLease {
 		reply: mpsc::SyncSender<io::Result<Option<(u64, Uuid, Duration)>>>,
@@ -126,8 +136,15 @@ enum DbCommand {
 		epoch: u64,
 		reply: mpsc::SyncSender<io::Result<()>>,
 	},
-	Hydrate {
-		reply: mpsc::SyncSender<io::Result<(Vec<(String, Value)>, Vec<(Uuid, Value)>)>>,
+	HydrateEntriesPage {
+		after: Option<String>,
+		epoch: u64,
+		reply: mpsc::SyncSender<io::Result<HydratePage<(String, Value)>>>,
+	},
+	HydrateAllocationsPage {
+		after: Option<Uuid>,
+		epoch: u64,
+		reply: mpsc::SyncSender<io::Result<HydratePage<(Uuid, Value)>>>,
 	},
 	PutEntry {
 		key: String,
@@ -271,39 +288,72 @@ impl PostgresJournal {
 	}
 
 	/// Hydrate the Runner's local ephemeral mirror directory from PostgreSQL
-	/// after acquiring the leader lease (ADR 0278), removing stale local records
-	/// whose database entries were deleted by an intervening leader.
+	/// after acquiring the leader lease (ADR 0278), paging by count and byte
+	/// budget and writing each record immediately to disk so large retained
+	/// outputs never exceed the Runner's memory limit. Verifies the fencing
+	/// epoch on every page and leaves stale pruning skipped on any error so
+	/// callers never open admission on a partial mirror.
 	pub fn hydrate_into(&self, root: &Path) -> io::Result<()> {
-		let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-		self.tx
-			.send(DbCommand::Hydrate { reply: reply_tx })
-			.map_err(|_| io::Error::other("runner DB worker unavailable"))?;
-		let (entries, allocations) = reply_rx
-			.recv()
-			.map_err(|_| io::Error::other("runner DB worker dropped reply"))??;
-		crate::journal::mkdir(root)?;
-		let mut keep = std::collections::HashSet::new();
-		if let Some(instance) = self.runner_instance() {
-			let value = json!(instance);
-			for name in ["instance", "allocation-journal", "allocations/instance"] {
-				let target = root.join(name);
-				write_local_only(&target, &value)?;
-				keep.insert(target);
-			}
-		}
-		for (key, value) in entries {
-			if let Some(target) = safe_join(root, &key) {
-				write_local_only(&target, &value)?;
-				keep.insert(target);
-			}
-		}
-		for (id, value) in allocations {
-			let target = root.join("allocations").join(format!("{id}.json"));
-			write_local_only(&target, &value)?;
-			keep.insert(target);
-		}
-		prune_stale_mirror(root, root, &keep)?;
-		Ok(())
+		let epoch = self
+			.fencing_epoch()
+			.ok_or_else(|| io::Error::other("standby runner cannot hydrate journal"))?;
+		let runner_instance = self.runner_instance();
+		hydrate_mirror_paged(
+			root,
+			runner_instance,
+			|after| {
+				let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+				self.tx
+					.send(DbCommand::HydrateEntriesPage {
+						after: after.map(str::to_owned),
+						epoch,
+						reply: reply_tx,
+					})
+					.map_err(|_| io::Error::other("runner DB worker unavailable"))?;
+				match reply_rx
+					.recv()
+					.map_err(|_| io::Error::other("runner DB worker dropped reply"))??
+				{
+					HydratePage::Rows(rows) => Ok(rows),
+					HydratePage::EpochLost => {
+						self.step_down();
+						Err(io::Error::other(
+							"runner leader fencing epoch lost during hydration",
+						))
+					}
+				}
+			},
+			|after| {
+				let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+				self.tx
+					.send(DbCommand::HydrateAllocationsPage {
+						after,
+						epoch,
+						reply: reply_tx,
+					})
+					.map_err(|_| io::Error::other("runner DB worker unavailable"))?;
+				match reply_rx
+					.recv()
+					.map_err(|_| io::Error::other("runner DB worker dropped reply"))??
+				{
+					HydratePage::Rows(rows) => Ok(rows),
+					HydratePage::EpochLost => {
+						self.step_down();
+						Err(io::Error::other(
+							"runner leader fencing epoch lost during hydration",
+						))
+					}
+				}
+			},
+			|| {
+				if self.fencing_epoch() != Some(epoch) {
+					return Err(io::Error::other(
+						"runner leader fencing epoch changed during hydration",
+					));
+				}
+				Ok(())
+			},
+		)
 	}
 
 	pub(crate) fn put_relative(&self, rel_key: &str, value: &Value) -> io::Result<()> {
@@ -555,30 +605,116 @@ async fn handle_command(
 				}
 			}
 		}
-		DbCommand::Hydrate { reply } => {
-			let entries_res = client
-				.query("SELECT entry_key, payload FROM runner.journal_entries", &[])
-				.await;
-			let allocs_res = client
-				.query(
-					"SELECT allocation_id, payload FROM runner.allocation_receipts",
-					&[],
-				)
-				.await;
-			match (entries_res, allocs_res) {
-				(Ok(entry_rows), Ok(alloc_rows)) => {
-					let entries = entry_rows
+		DbCommand::HydrateEntriesPage {
+			after,
+			epoch,
+			reply,
+		} => {
+			let epoch = epoch as i64;
+			let fence_sql = "SELECT 1 FROM runner.leader_leases \
+				WHERE lease_name = $1 AND holder_id = $2 \
+				  AND fencing_epoch = $3 AND expires_at > clock_timestamp()";
+			match client
+				.query_opt(fence_sql, &[&config.lease_name, &config.holder_id, &epoch])
+				.await
+			{
+				Ok(Some(_)) => {}
+				Ok(None) => {
+					let _ = reply.send(Ok(HydratePage::EpochLost));
+					return false;
+				}
+				Err(err) => {
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					return closed;
+				}
+			}
+			let sql = "WITH page AS ( \
+				SELECT entry_key, \
+				       row_number() OVER (ORDER BY entry_key ASC) AS rn, \
+				       sum(octet_length(entry_key)::bigint + octet_length(payload::text)::bigint) \
+				           OVER (ORDER BY entry_key ASC) AS cum_bytes \
+				FROM runner.journal_entries \
+				WHERE ($1::text IS NULL OR entry_key > $1) \
+				ORDER BY entry_key ASC \
+				LIMIT $2 \
+			) \
+			SELECT e.entry_key, e.payload \
+			FROM page p \
+			JOIN runner.journal_entries e ON e.entry_key = p.entry_key \
+			WHERE p.rn = 1 OR p.cum_bytes <= $3 \
+			ORDER BY e.entry_key ASC";
+			match client
+				.query(sql, &[&after, &HYDRATE_PAGE_ROWS, &HYDRATE_PAGE_BYTES])
+				.await
+			{
+				Ok(rows) => {
+					let entries = rows
 						.into_iter()
 						.map(|row| (row.get::<_, String>(0), row.get::<_, Value>(1)))
 						.collect();
-					let allocs = alloc_rows
+					let _ = reply.send(Ok(HydratePage::Rows(entries)));
+					false
+				}
+				Err(err) => {
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					closed
+				}
+			}
+		}
+		DbCommand::HydrateAllocationsPage {
+			after,
+			epoch,
+			reply,
+		} => {
+			let epoch = epoch as i64;
+			let fence_sql = "SELECT 1 FROM runner.leader_leases \
+				WHERE lease_name = $1 AND holder_id = $2 \
+				  AND fencing_epoch = $3 AND expires_at > clock_timestamp()";
+			match client
+				.query_opt(fence_sql, &[&config.lease_name, &config.holder_id, &epoch])
+				.await
+			{
+				Ok(Some(_)) => {}
+				Ok(None) => {
+					let _ = reply.send(Ok(HydratePage::EpochLost));
+					return false;
+				}
+				Err(err) => {
+					let closed = err.is_closed();
+					let _ = reply.send(Err(io::Error::other(err.to_string())));
+					return closed;
+				}
+			}
+			let sql = "WITH page AS ( \
+				SELECT allocation_id, \
+				       row_number() OVER (ORDER BY allocation_id ASC) AS rn, \
+				       sum(16::bigint + octet_length(payload::text)::bigint) \
+				           OVER (ORDER BY allocation_id ASC) AS cum_bytes \
+				FROM runner.allocation_receipts \
+				WHERE ($1::uuid IS NULL OR allocation_id > $1) \
+				ORDER BY allocation_id ASC \
+				LIMIT $2 \
+			) \
+			SELECT a.allocation_id, a.payload \
+			FROM page p \
+			JOIN runner.allocation_receipts a ON a.allocation_id = p.allocation_id \
+			WHERE p.rn = 1 OR p.cum_bytes <= $3 \
+			ORDER BY a.allocation_id ASC";
+			match client
+				.query(sql, &[&after, &HYDRATE_PAGE_ROWS, &HYDRATE_PAGE_BYTES])
+				.await
+			{
+				Ok(rows) => {
+					let allocs = rows
 						.into_iter()
 						.map(|row| (row.get::<_, Uuid>(0), row.get::<_, Value>(1)))
 						.collect();
-					let _ = reply.send(Ok((entries, allocs)));
+					let _ = reply.send(Ok(HydratePage::Rows(allocs)));
 					false
 				}
-				(Err(err), _) | (_, Err(err)) => {
+				Err(err) => {
 					let closed = err.is_closed();
 					let _ = reply.send(Err(io::Error::other(err.to_string())));
 					closed
@@ -1071,9 +1207,194 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for RustlsPgStream<S> {
 	}
 }
 
+/// Stream journal entries and allocation receipts into `root` one bounded
+/// page at a time, writing each record immediately before requesting the next
+/// page so peak memory stays bounded by a single page. Fails closed without
+/// pruning stale mirror files if any page fails or the fencing epoch changes.
+fn hydrate_mirror_paged<FE, FA, FC>(
+	root: &Path,
+	runner_instance: Option<Uuid>,
+	mut fetch_entries: FE,
+	mut fetch_allocations: FA,
+	mut check_epoch: FC,
+) -> io::Result<()>
+where
+	FE: FnMut(Option<&str>) -> io::Result<Vec<(String, Value)>>,
+	FA: FnMut(Option<Uuid>) -> io::Result<Vec<(Uuid, Value)>>,
+	FC: FnMut() -> io::Result<()>,
+{
+	check_epoch()?;
+	crate::journal::mkdir(root)?;
+	let mut keep = std::collections::HashSet::new();
+	if let Some(instance) = runner_instance {
+		let value = json!(instance);
+		for name in ["instance", "allocation-journal", "allocations/instance"] {
+			let target = root.join(name);
+			write_local_only(&target, &value)?;
+			keep.insert(target);
+		}
+	}
+	let mut entry_cursor: Option<String> = None;
+	loop {
+		check_epoch()?;
+		let page = fetch_entries(entry_cursor.as_deref())?;
+		if page.is_empty() {
+			break;
+		}
+		for (key, value) in page {
+			if let Some(target) = safe_join(root, &key) {
+				write_local_only(&target, &value)?;
+				keep.insert(target);
+			}
+			entry_cursor = Some(key);
+		}
+	}
+	let mut alloc_cursor: Option<Uuid> = None;
+	loop {
+		check_epoch()?;
+		let page = fetch_allocations(alloc_cursor)?;
+		if page.is_empty() {
+			break;
+		}
+		for (id, value) in page {
+			let target = root.join("allocations").join(format!("{id}.json"));
+			write_local_only(&target, &value)?;
+			keep.insert(target);
+			alloc_cursor = Some(id);
+		}
+	}
+	check_epoch()?;
+	prune_stale_mirror(root, root, &keep)?;
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn hydrate_mirror_paged_writes_each_row_before_fetching_next_page() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let stale = root.join("stale.json");
+		write_local_only(&stale, &json!({ "stale": true })).unwrap();
+		let alloc_a = Uuid::from_u128(1);
+		let alloc_b = Uuid::from_u128(2);
+		let mut entry_calls = 0usize;
+		let mut alloc_calls = 0usize;
+		hydrate_mirror_paged(
+			root,
+			Some(Uuid::from_u128(99)),
+			|after| {
+				entry_calls += 1;
+				match after {
+					None => Ok(vec![("a.json".into(), json!({ "n": 1 }))]),
+					Some("a.json") => {
+						// Previous row must already be written to disk before the next page is fetched.
+						assert!(root.join("a.json").exists());
+						Ok(vec![("b.json".into(), json!({ "n": 2 }))])
+					}
+					Some("b.json") => {
+						assert!(root.join("b.json").exists());
+						Ok(Vec::new())
+					}
+					Some(other) => panic!("unexpected entry cursor {other}"),
+				}
+			},
+			|after| {
+				alloc_calls += 1;
+				match after {
+					None => Ok(vec![(alloc_a, json!({ "id": alloc_a }))]),
+					Some(id) if id == alloc_a => {
+						assert!(
+							root.join("allocations")
+								.join(format!("{alloc_a}.json"))
+								.exists()
+						);
+						Ok(vec![(alloc_b, json!({ "id": alloc_b }))])
+					}
+					Some(id) if id == alloc_b => {
+						assert!(
+							root.join("allocations")
+								.join(format!("{alloc_b}.json"))
+								.exists()
+						);
+						Ok(Vec::new())
+					}
+					Some(other) => panic!("unexpected alloc cursor {other}"),
+				}
+			},
+			|| Ok(()),
+		)
+		.unwrap();
+		assert_eq!(entry_calls, 3);
+		assert_eq!(alloc_calls, 3);
+		assert!(root.join("a.json").exists());
+		assert!(root.join("b.json").exists());
+		assert!(
+			root.join("allocations")
+				.join(format!("{alloc_a}.json"))
+				.exists()
+		);
+		assert!(
+			root.join("allocations")
+				.join(format!("{alloc_b}.json"))
+				.exists()
+		);
+		assert!(!stale.exists());
+	}
+
+	#[test]
+	fn hydrate_mirror_paged_stops_on_mid_stream_error_without_pruning() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let stale = root.join("stale.json");
+		write_local_only(&stale, &json!({ "stale": true })).unwrap();
+		let err = hydrate_mirror_paged(
+			root,
+			None,
+			|after| match after {
+				None => Ok(vec![("a.json".into(), json!({ "n": 1 }))]),
+				Some(_) => Err(io::Error::other("injected read failure")),
+			},
+			|_| panic!("allocations must not run after entry failure"),
+			|| Ok(()),
+		)
+		.unwrap_err();
+		assert!(err.to_string().contains("injected read failure"));
+		assert!(root.join("a.json").exists());
+		// Pruning must not run on an incomplete hydration.
+		assert!(stale.exists());
+	}
+
+	#[test]
+	fn hydrate_mirror_paged_aborts_when_fencing_epoch_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		let stale = root.join("stale.json");
+		write_local_only(&stale, &json!({ "stale": true })).unwrap();
+		let mut checks = 0usize;
+		let err = hydrate_mirror_paged(
+			root,
+			None,
+			|after| match after {
+				None => Ok(vec![("a.json".into(), json!({ "n": 1 }))]),
+				Some(_) => panic!("must stop before fetching second page after epoch loss"),
+			},
+			|_| panic!("allocations must not run after epoch loss"),
+			|| {
+				checks += 1;
+				if checks >= 3 {
+					Err(io::Error::other("fencing epoch changed"))
+				} else {
+					Ok(())
+				}
+			},
+		)
+		.unwrap_err();
+		assert!(err.to_string().contains("fencing epoch changed"));
+		assert!(stale.exists());
+	}
 
 	#[test]
 	fn allocation_key_classifier_matches_only_uuid_allocation_records() {

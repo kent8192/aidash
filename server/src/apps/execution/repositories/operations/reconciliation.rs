@@ -457,29 +457,28 @@ impl OperationReconciliationRepository for Repository<'_> {
 			snapshot.principal.clone(),
 			harness,
 		)?;
-		// Stage one admitted input at a time through the worker spool (falling
-		// back to the default temp directory) so RAM stays bounded to one chunk
-		// instead of buffering the entire batch (up to 1 GiB) in memory.
-		let spool_dir = std::env::var_os("AIDASH_WORKER_SPOOL_DIR").map(std::path::PathBuf::from);
+		// Stage one admitted input at a time through the shared `WorkerSpool`
+		// so RAM stays bounded to one chunk and spool usage stays within
+		// `AIDASH_WORKER_SPOOL_MAX_BYTES`.
 		let mut input_blobs = std::collections::BTreeMap::new();
 		let mut files = Vec::with_capacity(materials.len());
 		for material in materials {
 			use sha2::Digest as _;
 			use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
-			let spool_io = |err: std::io::Error| {
-				aidash_application::Error::Internal(format!("ACP input spool I/O failed: {err}"))
-			};
-			let spool_dir = spool_dir.clone();
-			let temp = tokio::task::spawn_blocking(move || match spool_dir {
-				Some(dir) => tempfile::tempfile_in(dir),
-				None => tempfile::tempfile(),
-			})
+			let (_spool_guard, mut temp_file) = acp_control::open_acp_spool_file(
+				self.store.step_admission.spool(),
+				&profile.tenant,
+				material.file.size,
+				"acp_input_stage",
+			)
 			.await
-			.map_err(|err| {
-				aidash_application::Error::Internal(format!("ACP input spool task failed: {err}"))
-			})?
-			.map_err(spool_io)?;
-			let mut temp_file = tokio::fs::File::from_std(temp);
+			.map_err(aidash_application::Error::from)?;
+			let spool_io = |err: std::io::Error| match &_spool_guard {
+				Some(guard) => guard.map_io_error(err),
+				None => aidash_application::Error::Internal(format!(
+					"ACP input spool I/O failed: {err}"
+				)),
+			};
 			let mut hasher = sha2::Sha256::new();
 			let mut offset = 0u64;
 			while offset < material.file.size {
@@ -489,9 +488,15 @@ impl OperationReconciliationRepository for Repository<'_> {
 				if chunk.is_empty() {
 					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
 				}
+				let next_offset = offset
+					.checked_add(chunk.len() as u64)
+					.ok_or_else(|| aidash_application::Error::Conflict("FILE_CHANGED".into()))?;
+				if next_offset > material.file.size {
+					return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
+				}
 				hasher.update(&chunk);
 				temp_file.write_all(&chunk).await.map_err(spool_io)?;
-				offset += chunk.len() as u64;
+				offset = next_offset;
 			}
 			temp_file
 				.seek(std::io::SeekFrom::Start(0))
