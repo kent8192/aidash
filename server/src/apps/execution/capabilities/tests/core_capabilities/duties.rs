@@ -2526,7 +2526,7 @@ async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
 	let woken = async || -> Vec<Value> {
 		aidash_server::database::test_root(async |outside| {
 			aidash_application::ports::execution::ExecutionStore::wait_events(
-				outside, &store, &run, 0, &filter,
+				&store, outside, &run, 0, &filter,
 			)
 			.await
 		})
@@ -3098,7 +3098,7 @@ async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
 	let woken = async || -> Vec<Value> {
 		aidash_server::database::test_root(async |outside| {
 			aidash_application::ports::execution::ExecutionStore::wait_events(
-				outside, &store, &observer, 0, &filter,
+				&store, outside, &observer, 0, &filter,
 			)
 			.await
 		})

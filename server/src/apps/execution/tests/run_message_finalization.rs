@@ -1446,8 +1446,8 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	);
 	let journal = aidash_server::database::test_root(async |outside| {
 		ExecutionStore::context_journal(
-			outside,
 			&f.store.for_run(TEST_FIXTURE),
+			outside,
 			run.id,
 			reply_seq,
 			reply_seq + 1,
