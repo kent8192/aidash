@@ -107,7 +107,8 @@ impl DurableScopes {
 		self
 	}
 
-	pub(crate) fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
+	/// The key that signs what a script may ask the App API for.
+	pub fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
 		self.app_api_signing_key = key;
 		self
 	}
