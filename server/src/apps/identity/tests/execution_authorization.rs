@@ -7449,12 +7449,37 @@ impl SubnodeRig {
 				};
 				entry["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"aidash.outbound_get","version":"1.0.0"},"alias":"outbound_get","narrow":narrow}));
 			}
+			Self::expose_every_tool(f.config.deployment.as_str(), &mut entry["config"]);
 			let (status, body) = app.post_as(&token, "/api/registry", entry).await;
 			assert_eq!(status, 200, "register {name}: {body}");
 			let (status, body) = app.post_as(&token, "/api/authorization/acme/catalog", json!({"node":node.node.as_str(),"entry":{"id":name,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 			assert_eq!(status, 200, "approve {name}: {body}");
 		}
 		(policy, token, node, task_id)
+	}
+
+	/// Put every tool of an Agent in the Exposure set of its Runs. A model loads
+	/// a deferred tool in an earlier request, and a scripted call has none.
+	fn expose_every_tool(deployment: &str, config: &mut Value) {
+		use aidash_domain::registry::bindings::{Binding, DEFAULT_TOOLS, QualifiedRef};
+		let removed = config["remove_default"].as_array().cloned();
+		let removed = removed.unwrap_or_default();
+		let bindings = config["bindings"].as_array_mut().unwrap();
+		for name in DEFAULT_TOOLS {
+			let target = QualifiedRef::builtin(deployment, name);
+			if !removed.contains(&json!(name))
+				&& !bindings
+					.iter()
+					.any(|binding| binding["target"]["id"] == target.id)
+			{
+				bindings.push(json!(Binding::tool(target)));
+			}
+		}
+		for binding in bindings {
+			if binding["kind"] == "tool" {
+				binding["exposure"] = json!("eager");
+			}
+		}
 	}
 
 	/// Script one model tool call on `run` and let the worker take one step.
