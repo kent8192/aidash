@@ -16,24 +16,12 @@ import {
   countFollowUps,
   countJudgmentHolds,
   formatFollowUpState,
-  formatWaveLabel,
   isTerminalQueueItemStatus,
-  itemJoinParticipants,
   itemJudgmentState,
   latestEvidenceCheck,
-  queueWaitReason,
-  resolveSelectedItem,
-  resolveSelectedQueue,
-  sortedItemHistory,
-  translateItemLabel,
-  waitsOutOutage,
 } from "../src/topology/work-queue-view.ts";
 
-import {
-  DEPENDENCY_LABEL_WIDTH,
-  dependencyEdges,
-  routeDependencies,
-} from "../src/topology/task-plan-edges.ts";
+import { dependencyEdges } from "../src/topology/task-plan-edges.ts";
 import {
   activeRevisions,
   buildEditProposal,
@@ -41,9 +29,6 @@ import {
   detectStaleMappings,
   mappingKind,
   migrationAwaitingApproval,
-  migrationDiff,
-  migrationVisualLinks,
-  participantChanges,
   reconcileConcurrentUpdate,
   resolveSelectedPiece,
   sanitizeMigrationRecord,

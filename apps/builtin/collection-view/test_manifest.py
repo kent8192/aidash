@@ -7,7 +7,6 @@ import json
 import pathlib
 import re
 import unittest
-from urllib.parse import urlparse
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 MANIFEST_PATH = APP_DIR / "app.json"

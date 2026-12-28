@@ -7,9 +7,7 @@
 import json
 import io
 from copy import deepcopy
-import os
 from pathlib import Path
-import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest

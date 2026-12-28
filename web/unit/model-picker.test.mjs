@@ -4,6 +4,7 @@ import {
   FAVORITES_LIMIT,
   FAVORITES_TAB,
   OTHER_TAB,
+  effortOptions,
   modelsForTab,
   parseFavorites,
   railTabs,

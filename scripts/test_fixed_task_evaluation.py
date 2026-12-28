@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -2170,13 +2169,6 @@ class DeadlineTest(unittest.TestCase):
         self.assertIsNone(observed["infrastructure_error"])
         self.assertEqual(observed["phase"], "CANCELLED")
 
-    def test_database_passwords_never_reach_error_messages(self):
-        text = ("Command '['docker', 'exec', '-e', 'PGPASSWORD=s3cr3t-value', 'pg']' failed; "
-                "postgres://aidash:s3cr3t-value@127.0.0.1:5432/db; connection string: host=x password=s3cr3t-value")
-        redacted = evaluation.redact_secrets(text, "s3cr3t-value")
-        self.assertNotIn("s3cr3t-value", redacted)
-        self.assertIn("PGPASSWORD=[redacted]", redacted)
-
 
 
 class RedactionTest(unittest.TestCase):
@@ -2207,6 +2199,13 @@ class RedactionTest(unittest.TestCase):
                 self.assertRaises(subprocess.TimeoutExpired) as raised:
             cli.checked(["docker", "exec", "-e", "PGPASSWORD=pw-12345"], timeout=1)
         self.assertNotIn("pw-12345", str(raised.exception))
+
+    def test_database_passwords_never_reach_error_messages(self):
+        text = ("Command '['docker', 'exec', '-e', 'PGPASSWORD=s3cr3t-value', 'pg']' failed; "
+                "postgres://aidash:s3cr3t-value@127.0.0.1:5432/db; connection string: host=x password=s3cr3t-value")
+        redacted = evaluation.redact_secrets(text, "s3cr3t-value")
+        self.assertNotIn("s3cr3t-value", redacted)
+        self.assertIn("PGPASSWORD=[redacted]", redacted)
 
 
 if __name__ == "__main__":

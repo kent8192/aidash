@@ -4,17 +4,13 @@
 
 """Adoption, DNS conflict and one-time credential handoff contracts."""
 
-import io
 import json
 import os
-import ssl
 import subprocess
 import sys
 import unittest
-import urllib.request
 from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,7 +19,6 @@ from cloudflare_setup import (
     ALIASES,
     CloudflareAPI,
     SetupError,
-    bootstrap_token,
     check_routing_dns,
     discover_existing,
     gh,

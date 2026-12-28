@@ -9,7 +9,9 @@ import {
   deadlineSeconds,
   deadlineUpdate,
   decisionScope,
+  modeAllowed,
   preferencesUpdate,
+  refusedBy,
   ruleInput,
   threadModeOptions,
 } from "../src/approval-settings-model.ts";

@@ -7,7 +7,6 @@
 import io
 import json
 import os
-import ssl
 import sys
 import unittest
 import urllib.request

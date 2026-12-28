@@ -6,7 +6,6 @@
 
 import json
 import io
-import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory

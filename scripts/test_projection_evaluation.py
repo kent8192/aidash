@@ -5,7 +5,6 @@ exercise the importer/report public boundary, rather than copying its schemas or
 asserting helper implementations. No provider, Docker or credentials are used.
 """
 import copy
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -15,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import projection_evaluation as projection
-from test_fixed_task_evaluation import cli, corpus, full_result, observation, runner
+from test_fixed_task_evaluation import cli, corpus, full_result, observation
 
 
 def example():

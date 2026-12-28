@@ -1,7 +1,6 @@
 """The schema verifier must reject incomplete or substituted native ledgers."""
 
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest

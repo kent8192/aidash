@@ -3,15 +3,12 @@ import json
 import pathlib
 import sys
 import unittest
-from unittest.mock import patch
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import e2e_work_queue_stop_settle as e2e  # noqa: E402
-import golden_path  # noqa: E402
-import e2e_worker_stack as stack  # noqa: E402
 
 
 def participant_request(title, description):

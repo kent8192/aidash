@@ -4,9 +4,7 @@ import json
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import Mock
 
-from remote_memory_cluster_acceptance import RemoteMemory
 from remote_memory_fixture import Handler, LOCK, STATE, native_context
 
 

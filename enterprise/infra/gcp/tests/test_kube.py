@@ -6,7 +6,6 @@
 
 import base64
 import json
-import hashlib
 import os
 from pathlib import Path
 import stat
@@ -325,15 +324,6 @@ class WildcardTlsTests(unittest.TestCase):
             with self.subTest(identity=identity, certificate=cert[:20]), self.assertRaises(Refused):
                 kube.install_preview_tls(cluster, identity, cert, private)
         self.assertEqual(cluster.secret("aidash-pr-2", "aidash-preview-tls")["tls.key"], key)
-
-    def test_environment_without_live_pods_is_already_sealed(self):
-        # A stop whose node pool apply failed leaves every workload at zero; there is
-        # no edge to exec into and no producer, so sealing never restores writers.
-        self.workloads(edge=0, writers=0, dependencies=0)
-        self.assertTrue(kube.seal(self.cluster, "test"))
-        self.assertTrue(kube.seal(self.cluster, "pr-9"))
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
 
 
 class SealAndMigrationTests(unittest.TestCase):
@@ -740,6 +730,15 @@ class SealAndMigrationTests(unittest.TestCase):
         with patch.object(kube, "wait_job", return_value=False), self.assertRaises(RuntimeError):
             kube.migrate(self.cluster, "test", "a" * 40, '{"people": []}')
         self.assertIsNone(self.cluster.get("secret", "app-demo-data", "aidash-test"))
+
+    def test_environment_without_live_pods_is_already_sealed(self):
+        # A stop whose node pool apply failed leaves every workload at zero; there is
+        # no edge to exec into and no producer, so sealing never restores writers.
+        self.workloads(edge=0, writers=0, dependencies=0)
+        self.assertTrue(kube.seal(self.cluster, "test"))
+        self.assertTrue(kube.seal(self.cluster, "pr-9"))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 0)
 
 
 class MemoryScheduleTests(unittest.TestCase):

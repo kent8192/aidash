@@ -1,7 +1,6 @@
 """Verify that Release CI keeps exactly one develop-red Issue in step with its runs."""
 import importlib.util
 from pathlib import Path
-import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -13,7 +13,6 @@ from policy import (
     Refused,
     attach_release,
     build_needed,
-    failed_stop_due,
     idle_due,
     preview_command,
     transition,

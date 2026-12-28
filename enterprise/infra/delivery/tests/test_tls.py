@@ -4,9 +4,7 @@
 
 """Wildcard renewal contract: actual certificate validation and private transport."""
 
-from contextlib import redirect_stdout
 from copy import deepcopy
-import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +13,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-import yaml
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "control"))

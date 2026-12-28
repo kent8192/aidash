@@ -1,9 +1,8 @@
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from probe import PROTOCOL, simultaneous_children
+from probe import simultaneous_children
 
 
 class ResourceLimitsTest(unittest.TestCase):

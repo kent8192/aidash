@@ -3,7 +3,6 @@
 from contextlib import redirect_stdout
 from copy import deepcopy
 import importlib.util
-import http.client
 import io
 import json
 import os

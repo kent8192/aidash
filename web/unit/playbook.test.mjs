@@ -3,23 +3,15 @@ import assert from "node:assert/strict";
 import {
   DESCRIPTION_MAX,
   GOAL_EXAMPLE_MAX,
-  INPUTS_MAX,
   INSTRUCTION_MAX,
-  TASKS_MAX,
   TEXT_MAX,
-  chars,
   editablePlaybook,
-  emptyPlaybook,
   openDuties,
   openSeats,
   playbookTopology,
   playbookViolations,
-  agentMissingRows,
-  recommendedAgents,
   readPlaybookUpload,
   reviewDocument,
-  violationText,
-  violationsFromError,
 } from "../src/topology/playbook.ts";
 
 const team = () => ({

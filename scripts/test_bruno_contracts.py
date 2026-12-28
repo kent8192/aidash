@@ -1,18 +1,16 @@
 """Regression checks for completeness and privacy of real-API evidence."""
 
 import json
-from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
 import subprocess
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
 from bruno_catalog import object_without_duplicates, pack, read_json, unpack
-from bruno_contracts import CATALOG, inventory
+from bruno_contracts import CATALOG
 from workload_fixture import prepare_services, issuer_environment
 
 # The executable script uses a hyphen, so load its public evidence reducer explicitly.

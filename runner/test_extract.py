@@ -1,12 +1,9 @@
 """Extraction writes text page by page to a file and names every page it could not read (#1168)."""
 import importlib
-import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import zipfile
 from pathlib import Path

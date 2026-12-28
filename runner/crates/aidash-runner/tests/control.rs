@@ -14,7 +14,6 @@ mod task_pods;
 #[path = "control/thread_wipe.rs"]
 mod thread_wipe;
 use aidash_runner::{Auth, Controller, serve};
-use aidash_runner_protocol::{CommandResult, control::Refusal};
 use cluster::{Cluster, Hold};
 use serde_json::{Value, json};
 use std::{

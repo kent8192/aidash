@@ -1,8 +1,6 @@
 """Offline tests for journal probes and the shared panel metric."""
 import json
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 

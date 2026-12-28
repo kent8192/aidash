@@ -1,6 +1,5 @@
 """Regression tests for the cluster driver's transport and recovery oracles."""
 import contextlib
-import http.client
 import io
 import json
 import os
@@ -11,12 +10,10 @@ import sys
 import tempfile
 import threading
 import unittest
-import urllib.error
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from remote_memory_cluster_acceptance import RemoteMemory
-from transaction_cluster_acceptance import ADMINISTRATOR, BROWSER_ORIGIN, MEMBER, PEER_SUBJECT, Cluster, main, transaction_cases
+from transaction_cluster_acceptance import Cluster, main, transaction_cases
 
 
 class TransactionPartitionTests(unittest.TestCase):

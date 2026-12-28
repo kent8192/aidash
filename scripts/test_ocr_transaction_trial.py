@@ -2,7 +2,7 @@
 
 import unittest
 
-from ocr_transaction_trial import END, HOUR, database_delta, provider_stats, summarize
+from ocr_transaction_trial import END, HOUR, summarize
 
 
 def fixture():
