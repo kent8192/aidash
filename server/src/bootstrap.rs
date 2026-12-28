@@ -1617,6 +1617,8 @@ where
 }
 
 #[cfg(test)]
+mod declared;
+#[cfg(test)]
 mod metrics_tests;
 
 /// One background service. It takes the function that starts the work, not the
