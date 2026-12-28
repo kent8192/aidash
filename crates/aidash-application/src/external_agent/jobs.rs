@@ -415,6 +415,9 @@ pub(super) struct Observation {
 	/// What became of the job's files: `collected`, `absent` or `not_collected`.
 	#[serde(default)]
 	artifacts_state: Option<String>,
+	/// What a finished job could not save: `session`, `profile`.
+	#[serde(default)]
+	write_back_failed: Vec<String>,
 	/// The exit code of the harness's process, when its end was observed.
 	#[serde(default)]
 	exit_code: Option<i64>,
@@ -1218,6 +1221,18 @@ pub(crate) async fn reconcile(
 							);
 							let outcome = reply.outcome();
 							let mut result = reply.result(&operation);
+							// A session that was not saved cannot be continued: without its
+							// id the next turn starts a new one.
+							let session_lost = observation
+								.write_back_failed
+								.iter()
+								.any(|what| what == "session");
+							if session_lost {
+								result["session"] = Value::Null;
+							}
+							if !observation.write_back_failed.is_empty() {
+								result["write_back_failed"] = json!(observation.write_back_failed);
+							}
 							if let Some(mode) = observation.effective_profile_mode {
 								result["effective_profile_mode"] = json!(mode);
 							}
@@ -1257,7 +1272,7 @@ pub(crate) async fn reconcile(
 								== ExchangeOutcome::Uncertain
 								&& replay::start(
 									&mut result,
-									reply.session.as_deref(),
+									reply.session.as_deref().filter(|_| !session_lost),
 									active_capabilities.clone(),
 								)?;
 							let claude_api_key_gateway =
@@ -1694,6 +1709,10 @@ pub(super) fn merge_direct_control_completion(
 	if observation.artifacts_state.is_none() {
 		observation.artifacts_state = payload["artifacts_state"].as_str().map(str::to_owned);
 	}
+	if payload["write_back_failed"].is_array() {
+		observation.write_back_failed =
+			serde_json::from_value(payload["write_back_failed"].clone()).unwrap_or_default();
+	}
 	if observation.exit_code.is_none() {
 		observation.exit_code = payload["exit_code"].as_i64();
 	}
@@ -1861,6 +1880,14 @@ fn uncertain_observation_with_committed_completion_promotes_to_completed() {
 	assert_eq!(observation.artifacts[0].id, file_id);
 	assert_eq!(observation.artifacts_state.as_deref(), Some("collected"));
 	assert_eq!(observation.exit_code, Some(0));
+	assert!(observation.write_back_failed.is_empty());
+
+	merge_direct_control_completion(
+		&mut observation,
+		json!({"write_back_failed": ["session", "profile"]}),
+	)
+	.unwrap();
+	assert_eq!(observation.write_back_failed, ["session", "profile"]);
 
 	// Without a committed reply, `Uncertain` must stay `Uncertain`.
 	let mut empty_obs: Observation = serde_json::from_value(json!({

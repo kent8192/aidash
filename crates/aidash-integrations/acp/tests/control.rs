@@ -119,8 +119,9 @@ async fn write_http_response(
 /// - resolves interactive `session/request_permission` via `/permissions/{id}`
 /// - uploads changed `/work` outputs, updated `/session`, and updated `/profile`
 /// - commits the final reply and output manifest to `/complete`
-#[tokio::test]
-async fn direct_control_mode_runs_full_turn_over_http() {
+///
+/// `/session` and `/profile` uploads are answered with `write_back`.
+async fn run_direct_turn(write_back: &'static str) -> MockControlState {
 	let root = tempfile::tempdir().unwrap();
 	let adapters = root.path().join("adapters");
 	let profile = root.path().join("profile");
@@ -282,7 +283,8 @@ sys.stdin.read()
 					}
 					("PUT", "/internal/acp/v1/jobs/op1/profile") => {
 						state.lock().unwrap().profile_uploaded = Some(body);
-						write_http_response(&mut stream, "200 OK", "application/json", b"{}").await;
+						write_http_response(&mut stream, write_back, "application/json", b"{}")
+							.await;
 					}
 					("GET", "/internal/acp/v1/jobs/op1/session") => {
 						write_http_response(
@@ -295,7 +297,8 @@ sys.stdin.read()
 					}
 					("PUT", "/internal/acp/v1/jobs/op1/session") => {
 						state.lock().unwrap().session_uploaded = Some(body);
-						write_http_response(&mut stream, "200 OK", "application/json", b"{}").await;
+						write_http_response(&mut stream, write_back, "application/json", b"{}")
+							.await;
 					}
 					("GET", p) if p == input_path => {
 						write_http_response(
@@ -375,12 +378,19 @@ sys.stdin.read()
 		String::from_utf8_lossy(&output.stderr)
 	);
 
-	let state = state.lock().unwrap();
+	let mut state = state.lock().unwrap();
+	std::mem::take(&mut *state)
+}
+
+#[tokio::test]
+async fn direct_control_mode_runs_full_turn_over_http() {
+	let state = run_direct_turn("200 OK").await;
 	let completed = state.completed.as_ref().expect("complete was committed");
 	assert_eq!(completed["reply"]["status"], "stopped");
 	assert_eq!(completed["reply"]["reason"], "end_turn");
 	assert_eq!(completed["reply"]["session"], "sess-direct");
 	assert_eq!(completed["artifacts_state"], "collected");
+	assert!(completed["write_back_failed"].is_null());
 	let artifacts = completed["artifacts"].as_array().unwrap();
 	assert_eq!(artifacts.len(), 1);
 	assert_eq!(artifacts[0]["path"], "report.txt");
@@ -402,5 +412,18 @@ sys.stdin.read()
 	assert_eq!(
 		uploaded_profile.get("creds.json").map(Vec::as_slice),
 		Some(&br#"{"token":"v2"}"#[..])
+	);
+}
+
+#[tokio::test]
+async fn a_failed_write_back_keeps_the_answer_and_its_files() {
+	let state = run_direct_turn("400 Bad Request").await;
+	let completed = state.completed.as_ref().expect("complete was committed");
+	assert_eq!(completed["reply"]["reason"], "end_turn");
+	assert_eq!(completed["artifacts_state"], "collected");
+	assert_eq!(completed["artifacts"][0]["path"], "report.txt");
+	assert_eq!(
+		completed["write_back_failed"],
+		json!(["session", "profile"])
 	);
 }

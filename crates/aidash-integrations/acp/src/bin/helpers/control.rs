@@ -51,6 +51,9 @@ const FINISH_UPLOAD_GRACE: Duration = Duration::from_secs(120);
 /// Time reserved inside `finish_deadline` so earlier uploads cannot consume
 /// the whole window and starve the final `/complete` commit.
 const COMPLETE_RESERVE: Duration = Duration::from_secs(30);
+/// Time kept for each session or profile write-back still to come, so slow
+/// output uploads cannot use it up.
+const WRITE_BACK_RESERVE: Duration = Duration::from_secs(15);
 const POD_DEADLINE_MARGIN_SECONDS: u64 = 150;
 
 /// Compute the deadline for post-job uploads and `/complete` without shortening
@@ -68,6 +71,12 @@ fn upload_deadline_for_finish(finish_deadline: Instant, now: Instant) -> Instant
 	let remaining = finish_deadline.saturating_duration_since(now);
 	let reserve = COMPLETE_RESERVE.min(remaining / 2);
 	finish_deadline - reserve
+}
+
+/// The deadline of an upload that `later` write-backs still follow.
+fn deadline_before_write_backs(upload_deadline: Instant, now: Instant, later: u32) -> Instant {
+	let remaining = upload_deadline.saturating_duration_since(now);
+	upload_deadline - (WRITE_BACK_RESERVE * later).min(remaining / 2)
 }
 
 /// Extract only allowlisted profile conflict codes returned by `Error::Conflict`
@@ -123,6 +132,10 @@ struct CompletePayload<'a> {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	artifacts: Vec<Material>,
 	artifacts_state: &'static str,
+	/// The write-backs (`session`, `profile`) that did not reach Aidash. The
+	/// answer and its files still count.
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	write_back_failed: Vec<&'static str>,
 	exit_code: i64,
 }
 
@@ -1077,47 +1090,51 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 	let now = Instant::now();
 	let finish_deadline = compute_finish_deadline(now, started_at, timeout_seconds);
 	let upload_deadline = upload_deadline_for_finish(finish_deadline, now);
+	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
+	let writes_session = manifest.session_writable && !is_auth;
+	let writes_profile = (manifest.profile_writable || authenticated)
+		&& !matches!(reply.outcome, JobOutcome::Failed { .. });
 	let (artifacts, artifacts_state) = if is_prompt {
-		upload_changed_outputs(&control, &work, &manifest.files, &reply, upload_deadline).await
+		let deadline = deadline_before_write_backs(
+			upload_deadline,
+			now,
+			u32::from(writes_session) + u32::from(writes_profile),
+		);
+		upload_changed_outputs(&control, &work, &manifest.files, &reply, deadline).await
 	} else {
 		(Vec::new(), "absent")
 	};
 
-	if manifest.session_writable && !is_auth {
-		stage_home_sessions(harness, &profile, &session)?;
-		let packed = archive::pack_directory(&session, SESSION_ARCHIVE_MAX_BYTES)?;
-		control
-			.upload_bytes("/session", packed, "application/gzip", upload_deadline)
-			.await?;
-	}
-	let authenticated = matches!(reply.outcome, JobOutcome::Authenticated);
-	if (manifest.profile_writable || authenticated)
-		&& !matches!(reply.outcome, JobOutcome::Failed { .. })
-	{
-		remove_home_sessions(harness, &profile)?;
-		let packed = archive::pack_directory(&profile, PROFILE_ARCHIVE_MAX_BYTES)?;
-		let (status, conflict_body) = control
-			.upload_profile_bytes(packed, !is_auth, upload_deadline)
-			.await?;
-		if !is_auth
-			&& status == StatusCode::CONFLICT
-			&& let Some(code) = conflict_body
-				.as_deref()
-				.and_then(tolerated_prompt_profile_conflict)
+	// A finished prompt keeps its answer and files when a write-back fails, so
+	// `/complete` is always reached and names what was lost.
+	let mut write_back_failed = Vec::new();
+	if writes_session {
+		let deadline =
+			deadline_before_write_backs(upload_deadline, Instant::now(), u32::from(writes_profile));
+		if let Err(error) =
+			write_back_session(&control, harness, &profile, &session, deadline).await
 		{
-			// A newer credential generation or checkout lease superseded this
-			// prompt job while it ran; keep the newer credentials and still
-			// commit the job outputs.
-			eprintln!("ignoring stale profile write-back conflict on prompt job: {code}");
-		} else if !status.is_success() {
-			return Err(format!("upload /profile failed with {status}").into());
+			eprintln!("session write-back failed: {error}");
+			write_back_failed.push("session");
 		}
+	}
+	if writes_profile
+		&& let Err(error) =
+			write_back_profile(&control, harness, &profile, is_auth, upload_deadline).await
+	{
+		// A sign-in exists to save the profile, so it fails with it.
+		if is_auth {
+			return Err(error);
+		}
+		eprintln!("profile write-back failed: {error}");
+		write_back_failed.push("profile");
 	}
 
 	let complete = CompletePayload {
 		reply: &reply,
 		artifacts,
 		artifacts_state,
+		write_back_failed,
 		exit_code: 0,
 	};
 	let status = control
@@ -1125,6 +1142,48 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 		.await?;
 	if !status.is_success() {
 		return Err(format!("complete commit failed with {status}").into());
+	}
+	Ok(())
+}
+
+async fn write_back_session(
+	control: &ControlClient,
+	harness: Harness,
+	profile: &Path,
+	session: &Path,
+	deadline: Instant,
+) -> Result<(), Box<dyn Error>> {
+	stage_home_sessions(harness, profile, session)?;
+	let packed = archive::pack_directory(session, SESSION_ARCHIVE_MAX_BYTES)?;
+	control
+		.upload_bytes("/session", packed, "application/gzip", deadline)
+		.await
+}
+
+async fn write_back_profile(
+	control: &ControlClient,
+	harness: Harness,
+	profile: &Path,
+	is_auth: bool,
+	deadline: Instant,
+) -> Result<(), Box<dyn Error>> {
+	remove_home_sessions(harness, profile)?;
+	let packed = archive::pack_directory(profile, PROFILE_ARCHIVE_MAX_BYTES)?;
+	let (status, conflict_body) = control
+		.upload_profile_bytes(packed, !is_auth, deadline)
+		.await?;
+	if !is_auth
+		&& status == StatusCode::CONFLICT
+		&& let Some(code) = conflict_body
+			.as_deref()
+			.and_then(tolerated_prompt_profile_conflict)
+	{
+		// A newer credential generation or checkout lease superseded this
+		// prompt job while it ran; keep the newer credentials and still
+		// commit the job outputs.
+		eprintln!("ignoring stale profile write-back conflict on prompt job: {code}");
+	} else if !status.is_success() {
+		return Err(format!("upload /profile failed with {status}").into());
 	}
 	Ok(())
 }
@@ -1488,6 +1547,21 @@ mod tests {
 			}
 		});
 		(format!("http://{addr}"), hits)
+	}
+
+	#[test]
+	fn outputs_leave_time_for_the_write_backs_that_follow() {
+		let now = Instant::now();
+		let left = |total, later| {
+			deadline_before_write_backs(now + Duration::from_secs(total), now, later)
+				.duration_since(now)
+				.as_secs()
+		};
+		assert_eq!(left(90, 2), 60);
+		assert_eq!(left(90, 1), 75);
+		assert_eq!(left(90, 0), 90);
+		assert_eq!(left(20, 2), 10);
+		assert_eq!(left(0, 2), 0);
 	}
 
 	#[test]

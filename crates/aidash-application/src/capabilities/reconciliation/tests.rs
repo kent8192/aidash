@@ -752,6 +752,38 @@ async fn external_artifact_writer_rechecks_the_job_and_allows_retry_after_failed
 
 #[rstest]
 #[tokio::test]
+async fn an_answer_whose_session_was_not_saved_completes_without_a_session_to_continue(
+	repository: Repository,
+	#[values(false, true)] lost: bool,
+) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = aidash_domain::external_agent::TOOL.into();
+		trace.operation.state = OperationState::Running;
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code",
+			"request":{"operation":"prompt","text":"Write a report"}}});
+		trace.observed = json!({"operation_id":trace.operation.id,"status":"completed",
+			"write_back_failed": if lost { json!(["session"]) } else { json!([]) },
+			"reply":{"status":"stopped","reason":"end_turn","prompt_queued":true,
+				"session":"delegated","history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.operation.state, OperationState::Completed);
+	let result = &trace.operation.result;
+	assert_eq!(result["status"], "completed");
+	if lost {
+		assert!(result["session"].is_null());
+		assert_eq!(result["write_back_failed"], json!(["session"]));
+	} else {
+		assert_eq!(result["session"], "delegated");
+		assert!(result["write_back_failed"].is_null());
+	}
+}
+
+#[rstest]
+#[tokio::test]
 async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history(
 	repository: Repository,
 ) {
@@ -946,7 +978,7 @@ async fn external_agent_disconnect_recovers_history_without_repeating_the_prompt
 		assert_eq!(
 			trace.bodies[0],
 			json!({
-				"operation_id":replay_job,"profile_id":"person-hash",
+				"operation_id":replay_job,"profile_id":"person-hash","tenant":"tenant",
 				"job":{"harness":"claude_code","timeout_seconds":45,
 					"request":{"operation":"recover_history","session":"slide-session"}}
 			})
@@ -1113,8 +1145,10 @@ async fn external_agent_sign_in_uses_the_same_profile_without_repeating_the_prom
 		);
 		assert_eq!(
 			trace.bodies,
-			vec![json!({"operation_id":job,"profile_id":"profile","job":{
-			"harness":"codex","timeout_seconds":1890,"request":{"operation":"authenticate"}}})]
+			vec![
+				json!({"operation_id":job,"profile_id":"profile","tenant":"tenant","job":{
+			"harness":"codex","timeout_seconds":1890,"request":{"operation":"authenticate"}}})
+			]
 		);
 		trace.operation = trace.saved.pop().unwrap();
 		trace.observed = json!({"operation_id":job,"status":"dispatching"});
@@ -1569,6 +1603,7 @@ async fn external_agent_negotiates_profile_mode_and_credential_generation_with_c
 		"structured_failures": true,
 		"credential_generation": true,
 		"gateway_ephemeral_profile": true,
+		"direct_control": false,
 	});
 	{
 		let mut trace = repository.0.lock().unwrap();
