@@ -44,7 +44,7 @@ jobs:
     outputs:
       mode: ${{ steps.release_check.outputs.release_mode || steps.scope.outputs.mode }}
       required_jobs: ${{ steps.scope.outputs.required_jobs || '[]' }}
-      rust_partitions: ${{ steps.scope.outputs.rust_partitions || '["foundation"]' }}
+      rust_groups: ${{ steps.scope.outputs.rust_groups || '[{"name":"foundation","partitions":["foundation"]}]' }}
       rust_partitions_csv: ${{ steps.scope.outputs.rust_partitions_csv || '' }}
       with_coverage: ${{ steps.scope.outputs.with_coverage || 'false' }}
       run_gcp_infrastructure: ${{ steps.scope.outputs.run_gcp_infrastructure || 'false' }}
@@ -55,7 +55,6 @@ jobs:
       run_runner_rust: ${{ steps.scope.outputs.run_runner_rust || 'false' }}
       run_isolated_runner: ${{ steps.scope.outputs.run_isolated_runner || 'false' }}
       run_build_test_postgres: ${{ steps.scope.outputs.run_build_test_postgres || 'false' }}
-      run_build_rust_tests: ${{ steps.scope.outputs.run_build_rust_tests || 'false' }}
       run_rust_tests: ${{ steps.scope.outputs.run_rust_tests || 'false' }}
       run_rust_coverage: ${{ steps.scope.outputs.run_rust_coverage || 'false' }}
       run_infrastructure_tests: ${{ steps.scope.outputs.run_infrastructure_tests || 'false' }}
@@ -505,280 +504,11 @@ jobs:
           retention-days: 5
           overwrite: true
           if-no-files-found: error
-  build-rust-tests:
-    name: Build shared Rust test archives
-    needs: scope
-    if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_build_rust_tests == 'true'
-    runs-on: ubuntu-latest
-    # Compiles aidash_server once and streams per-partition archives to keep
-    # peak disk bounded by a single partition's test binaries (ADR 0269, ADR 0264).
-    timeout-minutes: 300
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "1"
-      AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
-      AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk and add swap for shared Rust test builds
-        run: |
-          scripts/free-ci-runner-disk.sh
-          scripts/setup-ci-swap.sh
-      - name: Install native gRPC prerequisite and mold linker
-        run: |
-          scripts/install-ci-protoc.sh
-          scripts/configure-ci-apt.sh
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-tests-shared
-          key: ${{ needs.scope.outputs.with_coverage == 'true' && 'cov' || 'plain' }}
-          workspaces: |
-            . -> target/llvm-cov
-            . -> target/ci-archive
-      - name: Verify swap and disk reserve after cache restore
-        run: scripts/setup-ci-swap.sh --verify
-      - name: Install coverage tool when full coverage is enabled
-        if: needs.scope.outputs.with_coverage == 'true'
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
-        with:
-          tool: cargo-llvm-cov@0.8.7
-      - name: Stage coverage binary for partition archives
-        if: needs.scope.outputs.with_coverage == 'true'
-        run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
-      - name: Verify cross-crate coverage collection
-        if: needs.scope.outputs.with_coverage == 'true' && contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        run: python3 scripts/test_rust_test_partitions.py
-      # Stream each selected partition: build -> bundle -> upload -> delete archive
-      # and test executables while keeping aidash_server's compiled rlib cached.
-      - name: Build foundation partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        env:
-          CARGO_BUILD_JOBS: "4"
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition foundation --build-archive --clean-test-binaries
-          mkdir -p ci-partition-foundation
-          mv rust-tests-foundation.tar.gz ci-partition-foundation/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-foundation/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-foundation/
-            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz cargo-llvm-cov > rust-tests-foundation.sha256)
-          else
-            (cd ci-partition-foundation && sha256sum rust-tests-foundation.tar.gz > rust-tests-foundation.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        with:
-          name: rust-tests-foundation
-          path: ci-partition-foundation/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean foundation staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',foundation,')
-        run: rm -rf ci-partition-foundation
-
-      - name: Build server-unit partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-archive --clean-test-binaries
-          mkdir -p ci-partition-server-unit
-          mv rust-tests-server-unit.tar.gz ci-partition-server-unit/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-server-unit/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-server-unit/
-            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz cargo-llvm-cov > rust-tests-server-unit.sha256)
-          else
-            (cd ci-partition-server-unit && sha256sum rust-tests-server-unit.tar.gz > rust-tests-server-unit.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        with:
-          name: rust-tests-server-unit
-          path: ci-partition-server-unit/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean server-unit staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',server-unit,')
-        run: rm -rf ci-partition-server-unit
-
-      - name: Build identity partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition identity --build-archive --clean-test-binaries
-          mkdir -p ci-partition-identity
-          mv rust-tests-identity.tar.gz ci-partition-identity/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-identity/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-identity/
-            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz cargo-llvm-cov > rust-tests-identity.sha256)
-          else
-            (cd ci-partition-identity && sha256sum rust-tests-identity.tar.gz > rust-tests-identity.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
-        with:
-          name: rust-tests-identity
-          path: ci-partition-identity/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean identity staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',identity,')
-        run: rm -rf ci-partition-identity
-
-      - name: Build execution partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition execution --build-archive --clean-test-binaries
-          mkdir -p ci-partition-execution
-          mv rust-tests-execution.tar.gz ci-partition-execution/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-execution/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-execution/
-            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz cargo-llvm-cov > rust-tests-execution.sha256)
-          else
-            (cd ci-partition-execution && sha256sum rust-tests-execution.tar.gz > rust-tests-execution.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        with:
-          name: rust-tests-execution
-          path: ci-partition-execution/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean execution staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',execution,')
-        run: rm -rf ci-partition-execution
-
-      - name: Build persistence partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition persistence --build-archive --clean-test-binaries
-          mkdir -p ci-partition-persistence
-          mv rust-tests-persistence.tar.gz ci-partition-persistence/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-persistence/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-persistence/
-            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz cargo-llvm-cov > rust-tests-persistence.sha256)
-          else
-            (cd ci-partition-persistence && sha256sum rust-tests-persistence.tar.gz > rust-tests-persistence.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
-        with:
-          name: rust-tests-persistence
-          path: ci-partition-persistence/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean persistence staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',persistence,')
-        run: rm -rf ci-partition-persistence
-
-      - name: Build collaboration partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition collaboration --build-archive --clean-test-binaries
-          mkdir -p ci-partition-collaboration
-          mv rust-tests-collaboration.tar.gz ci-partition-collaboration/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-collaboration/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-collaboration/
-            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz cargo-llvm-cov > rust-tests-collaboration.sha256)
-          else
-            (cd ci-partition-collaboration && sha256sum rust-tests-collaboration.tar.gz > rust-tests-collaboration.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
-        with:
-          name: rust-tests-collaboration
-          path: ci-partition-collaboration/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean collaboration staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',collaboration,')
-        run: rm -rf ci-partition-collaboration
-
-      - name: Build federation partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition federation --build-archive --clean-test-binaries
-          mkdir -p ci-partition-federation
-          mv rust-tests-federation.tar.gz ci-partition-federation/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-federation/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-federation/
-            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz cargo-llvm-cov > rust-tests-federation.sha256)
-          else
-            (cd ci-partition-federation && sha256sum rust-tests-federation.tar.gz > rust-tests-federation.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        with:
-          name: rust-tests-federation
-          path: ci-partition-federation/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean federation staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',federation,')
-        run: rm -rf ci-partition-federation
-
-      - name: Build knowledge-marketplace partition archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
-        run: |
-          cov_flag=(); [[ "${{ needs.scope.outputs.with_coverage }}" == true ]] && cov_flag=(--coverage)
-          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition knowledge-marketplace --build-archive --clean-test-binaries
-          mkdir -p ci-partition-knowledge-marketplace
-          mv rust-tests-knowledge-marketplace.tar.gz ci-partition-knowledge-marketplace/
-          printf '%s\n' '${{ github.sha }}' > ci-partition-knowledge-marketplace/BUILD_SHA
-          if [[ -x ./cargo-llvm-cov ]]; then
-            cp ./cargo-llvm-cov ci-partition-knowledge-marketplace/
-            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz cargo-llvm-cov > rust-tests-knowledge-marketplace.sha256)
-          else
-            (cd ci-partition-knowledge-marketplace && sha256sum rust-tests-knowledge-marketplace.tar.gz > rust-tests-knowledge-marketplace.sha256)
-          fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
-        with:
-          name: rust-tests-knowledge-marketplace
-          path: ci-partition-knowledge-marketplace/
-          compression-level: 0
-          retention-days: 5
-          overwrite: true
-          if-no-files-found: error
-      - name: Clean knowledge-marketplace staging archive
-        if: contains(needs.scope.outputs.rust_partitions_csv, ',knowledge-marketplace,')
-        run: rm -rf ci-partition-knowledge-marketplace
   rust-tests:
-    needs: [scope, build-rust-tests, build-test-postgres]
-    # Only a foundation-only matrix can run without a database image.
+    needs: [scope, build-test-postgres]
+    # Only a foundation-only selection can run without a database image.
     if: >-
-      !cancelled() && needs.scope.result == 'success' && needs.build-rust-tests.result == 'success' &&
+      !cancelled() && needs.scope.result == 'success' &&
       (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') &&
       needs.scope.outputs.run_rust_tests == 'true' &&
       (needs.build-test-postgres.result == 'success' ||
@@ -786,10 +516,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: ${{ fromJSON(needs.scope.outputs.rust_partitions) }}
-    uses: ./.github/workflows/rust-partition.yml
+        # Each group builds and tests on its own, so no partition waits for another group's build (ADR 0280).
+        group: ${{ fromJSON(needs.scope.outputs.rust_groups) }}
+    uses: ./.github/workflows/rust-group.yml
     with:
-      partition: ${{ matrix.partition }}
+      group: ${{ matrix.group.name }}
+      partitions: ${{ toJSON(matrix.group.partitions) }}
       coverage: ${{ needs.scope.outputs.with_coverage == 'true' }}
   rust-coverage:
     name: Rust coverage upload
@@ -1420,7 +1152,6 @@ jobs:
         runner-rust,
         isolated-runner,
         build-test-postgres,
-        build-rust-tests,
         rust-tests,
         rust-coverage,
         infrastructure-tests,

@@ -87,9 +87,13 @@ artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-In CI, a single `build-rust-tests` job compiles `aidash_server` once (with
-`CARGO_BUILD_JOBS=1`, `mold` linking, and runner swap per ADR 0269 and ADR 0264)
-and streams each selected partition with `--build-archive --clean-test-binaries`,
+In CI, `rust-tests` runs up to three groups in parallel: `foundation`,
+`server-unit`, and `integration` for the other six partitions (see
+[ADR 0280](../adr/0280-rust-test-archives-build-in-independent-groups.md)). Each
+group has its own build job, and its test shards start as soon as that job ends.
+The two groups that compile `aidash_server` use `CARGO_BUILD_JOBS=1`, `mold`
+linking, and runner swap (ADR 0269 and ADR 0264). A build job streams each
+selected partition with `--build-archive --clean-test-binaries`,
 bundling `aidash-test-env` and required `CARGO_BIN_EXE_*` application binaries
 alongside `BUILD_SHA` and `rust-tests-<partition>.sha256`. Full 8-partition runs
 (shared-core PRs and `Release CI`) enable `--coverage` (`cargo llvm-cov show-env`),
