@@ -139,7 +139,11 @@ impl HarnessBackend {
 }
 
 /// One step of the Run from its own task root.
-async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result<()> {
+pub(super) async fn advance(
+	backend: &dyn ExecutionEnvironment,
+	run: &mut Run,
+	token: Uuid,
+) -> Result<()> {
 	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 		|_| {},
 		async |outside| {
@@ -652,16 +656,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 	let saved = backend.0.writes.lock().unwrap().last().unwrap().clone();
@@ -675,16 +670,7 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 		selected_media: vec![ModelMedia::PageImage(p2.clone())],
 		..Default::default()
 	});
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1, p2]);
 }
@@ -698,16 +684,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.media_outcome.lock().unwrap() = MediaOutcome::TextOnlyOmission;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Replay on a text-only model emits MediaOmission::Unsupported text, not an image.
@@ -715,16 +692,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.modalities.lock().unwrap() = vec!["text"];
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Limit eviction during replay leaves out older pages (`MediaOmission::Limit`): only delivered pages count.
@@ -734,16 +702,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p2);
 	*backend.0.max_images_per_request.lock().unwrap() = Some(1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p2]);
 
 	// Run-message catch-up defers selected media without recording; next turn delivers and records.
@@ -764,16 +723,7 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	run.context.run_message_summary_seq = 1;
 	backend.0.home.inputs.lock().unwrap()[0].seq = 2;
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 }
 
@@ -783,16 +733,7 @@ async fn compaction_and_recovery_preserve_accepted_page_images() {
 	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// Offload tool results and round-trip through RawRun-like JSON recovery.
@@ -820,28 +761,10 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 			status: 503,
 			reason: "temporary outage".into(),
 		}));
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
-	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-		|_| {},
-		async |outside| {
-			Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		},
-	))
-	.await
-	.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// 2. Post-inference authority revocation (guard.resume fails).
@@ -849,16 +772,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_resume.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 3. Post-inference source recheck failure.
@@ -866,16 +780,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.deny_source_after_dispatch.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// 4. Uncommitted model.completed Run save rolls back accepted_page_images.
@@ -883,16 +788,7 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	push_page_read(&mut run.context, &p1);
 	*backend.0.fail_save_event.lock().unwrap() = Some("model.completed");
 	let token = run.lease_owner.unwrap();
-	assert!(
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| Executor::new(&backend)
-				.advance(outside, &mut run, token, &mut NoVisibility)
-				.await
-		))
-		.await
-		.is_err()
-	);
+	assert!(advance(&backend, &mut run, token).await.is_err());
 	assert!(run.context.accepted_page_images.is_empty());
 	assert!(
 		!backend
