@@ -633,23 +633,21 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
-		// Restore the two document schemas first. All earlier pins derive
-		// from their pre-ADR 0271 descriptions.
-		let document = match operation {
-			"topology_check" => Some(aidash_domain::topology::task_plan::schema()),
-			"task_plan_apply" => Some(aidash_domain::topology::task_plan::change_schema()),
-			_ => None,
-		};
-		let prior_document = document.map(crate::tools::conductor::before_fold_verification);
-		if let Some((current, prior)) = document.zip(prior_document.as_ref()) {
-			let description = entry
-				.description
-				.get_mut("en")
-				.expect("English tool description");
-			*description = description.replace(
-				&serde_json::to_string(current)?,
-				&serde_json::to_string(prior)?,
-			);
+		// A Topology holds Duties since 0.1.19 (#1659, ADR 0266). Freeze 1.5.0
+		// (Fold Verification + `duty_observation`, Conductor 0.1.18) and 1.4.0
+		// (pre-Fold Verification + `duty_observation`, Conductor 0.1.17).
+		if let Some(version) = crate::tools::conductor::version_before_duties(operation) {
+			let description = crate::tools::conductor::description_before_duties(operation)
+				.expect("a tool with an earlier document describes it");
+			entry.description.insert("en".into(), description);
+			let mut frozen = entry.clone();
+			frozen.version = version.into();
+			legacy.push(frozen);
+		}
+		if let Some(description) =
+			crate::tools::conductor::description_before_fold_verification(operation)
+		{
+			entry.description.insert("en".into(), description);
 			let mut frozen = entry.clone();
 			frozen.version = "1.4.0".into();
 			legacy.push(frozen);
@@ -687,7 +685,11 @@ fn legacy_conducted_tool_entries(
 					.description
 					.get_mut("en")
 					.expect("English tool description");
-				let schema = prior_document.as_ref().expect("embedded document schema");
+				let schema = if operation == "topology_check" {
+					&crate::tools::conductor::BEFORE_DUTIES.task_plan
+				} else {
+					&crate::tools::conductor::BEFORE_DUTIES.change
+				};
 				*description = description.replace(
 					&serde_json::to_string(schema)?,
 					&serde_json::to_string(&prior_media_schema(schema))?,
@@ -1240,6 +1242,9 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		|| reference.version == "1.0.0"
 		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
 		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
+		// The documents before a Topology held Duties (#1659).
+		|| crate::tools::conductor::version_before_duties(operation)
+			== Some(reference.version.as_str())
 		// The declarations before Conductor Requests (ADR 0240).
 		|| (reference.version == "1.4.0" && matches!(operation, "topology_apply" | "topology_check" | "task_plan_apply"))
 		|| (reference.version == "1.3.0" && operation == "task_plan_apply")

@@ -1544,7 +1544,9 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 #[rstest::rstest]
 #[case::taken_over("UPDATE task_executions SET lease_owner = gen_random_uuid() WHERE id = $1")]
 #[case::expired("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")]
-#[case::stopped("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")]
+#[case::stopped(
+	"UPDATE task_executions SET control = 'PAUSED', control_source = 'system', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1"
+)]
 #[case::stint_ended("UPDATE stints SET ended_at = now(), end_reason = 'stopped' WHERE run_id = $1")]
 #[tokio::test]
 async fn a_worker_that_lost_its_run_neither_places_nor_mounts(

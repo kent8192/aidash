@@ -141,6 +141,7 @@ pub mod invocation;
 pub mod transactions;
 
 pub mod activation;
+pub mod card_settlement;
 
 pub mod egress;
 

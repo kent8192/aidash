@@ -256,6 +256,14 @@ impl World {
 					.value(reinhardt::query::Alias::new("phase"), phase_value)
 					.value(reinhardt::query::Alias::new("control"), "PAUSED")
 					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
+					.value_expr(
 						reinhardt::query::Alias::new("causes"),
 						reinhardt::query::Expr::cust_with_values(
 							"jsonb_set(causes, '{current_wait}', ?, true)",
@@ -388,6 +396,14 @@ impl World {
 					.value(reinhardt::query::Alias::new("pending"), encoded)
 					.value(reinhardt::query::Alias::new("phase"), "TOOL_CALL")
 					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value_expr(
 						reinhardt::query::Alias::new("lease_owner"),
 						reinhardt::query::Expr::value(Option::<Uuid>::None),
@@ -581,6 +597,14 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(
 					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.run)),
 				);

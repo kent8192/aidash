@@ -9,7 +9,7 @@ use super::team::reference_id;
 use super::{Playbook, Seat, SeatKind, Task};
 use crate::registry::EntityRef;
 use crate::topology::task_plan::{ActivePlan, Confirmation, PlannedTask};
-use crate::topology::{Participant, ParticipantKind, Rule, Topology, Violation};
+use crate::topology::{DocumentDuty, Participant, ParticipantKind, Rule, Topology, Violation};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -493,6 +493,22 @@ fn different_structure(team: &Topology, plan: &Topology) -> bool {
 		|| team.entry_points != plan.entry_points
 		|| team.exit_points != plan.exit_points
 		|| team.load_balancing != plan.load_balancing
+		|| different_duties(&team.duties, &plan.duties)
+}
+
+/// Choosing the standing Duty a Playbook left open is not a change; everything
+/// else about a Duty is.
+fn different_duties(written: &[DocumentDuty], plan: &[DocumentDuty]) -> bool {
+	written.len() != plan.len()
+		|| written.iter().zip(plan).any(|(written, plan)| {
+			let mut chosen = plan.clone();
+			if written.is_open()
+				&& let DocumentDuty::Standing { duty, .. } = &mut chosen
+			{
+				*duty = None;
+			}
+			*written != chosen
+		})
 }
 
 fn json<T: Serialize>(value: &T) -> serde_json::Value {

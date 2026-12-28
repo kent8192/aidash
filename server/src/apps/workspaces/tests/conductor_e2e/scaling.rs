@@ -1248,6 +1248,14 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 		|update| {
 			update
 				.value("control", "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(waiting_run)));
 		},
 	)

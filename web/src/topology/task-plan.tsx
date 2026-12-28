@@ -379,12 +379,6 @@ export function TaskPlanGraph({
               {task.completion_criteria}
             </p>
             <FoldPolicy policy={task.fold_verification} />
-            {task.duty_observation && (
-              <p className="mb-2 text-sm">
-                <strong>{t("planDutyCondition")}</strong>{" "}
-                {task.duty_observation.condition}
-              </p>
-            )}
             <PlanReasons entry={entry} />
             {task.topology && <TopologyPicture doc={task.topology} />}
             {open.has(task.id) && (

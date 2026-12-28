@@ -15,6 +15,10 @@ pub struct Topology {
 	pub why_entry_exit: String,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub load_balancing: Vec<LoadBalancing>,
+	/// Duties the team works with: created and ended with the Thread, or
+	/// existing ones it waits for or sends its result to.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub duties: Vec<super::DocumentDuty>,
 }
 
 impl Topology {
@@ -26,6 +30,7 @@ impl Topology {
 			threads,
 			why_entry_exit,
 			load_balancing,
+			duties,
 			entry_points: _,
 			exit_points: _,
 		} = self;
@@ -50,6 +55,7 @@ impl Topology {
 						.flat_map(QueueItemSpec::texts_mut)
 					}))
 			}))
+			.chain(duties.iter_mut().flat_map(super::DocumentDuty::texts_mut))
 	}
 }
 

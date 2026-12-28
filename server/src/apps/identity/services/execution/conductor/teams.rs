@@ -121,10 +121,6 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 	Ok(())
 }
 
-pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false, None).await
-}
-
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
@@ -803,6 +799,10 @@ async fn conduct_inner(
 			.await?;
 	}
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
+	let previous_duties = previous
+		.as_ref()
+		.map(|s| s.document.duties.clone())
+		.unwrap_or_default();
 	let mut existing = None;
 	// The Task each Participant id held before this change. A replacement Task
 	// for the same id takes over its Layer unless the Conductor asked for a
@@ -1467,6 +1467,19 @@ async fn conduct_inner(
 	{
 		persist(management.access, task.thread_id, &mut state).await?;
 	}
+	let duties = Box::pin(super::duties::reconcile(
+		management.access,
+		f,
+		run,
+		task,
+		&previous_duties,
+		&state.document,
+		key,
+	))
+	.await?;
+	if !duties.is_empty() && result.is_object() {
+		result["duties"] = json!(duties);
+	}
 	super::record_receipt(management.access, run, op, input, key, result).await
 }
 
@@ -1535,22 +1548,10 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	let pending = run.stored_pending()?;
-	let context = serde_json::to_value(&run.context)?;
-	crate::database::lock_order::execute_update_for_mode(
+	crate::apps::execution::repositories::store::run_state::park_team_wait(
 		&mut **access.tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value(Alias::new("phase"), "WAITING")
-				.value(Alias::new("observed_input_seq"), observed)
-				.value(Alias::new("pending"), pending)
-				.value(Alias::new("context"), context)
-				.and_where(Expr::col("id").eq(Expr::value(id)));
-		},
+		&run,
+		observed,
 	)
 	.await?;
 	f.store

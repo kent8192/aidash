@@ -32,12 +32,12 @@ pub(super) fn recipient_run(
 		.to_owned()
 }
 
-pub(super) async fn turn(
+pub(crate) async fn turn(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
 	store
 		.pool
 		.scoped_with(outside, scope, async |tx| {
@@ -51,7 +51,7 @@ async fn turn_in(
 	tx: &mut native::Transaction,
 	scope: &TenancyScope,
 	card: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
 	let Some(tenant) = scope.tenant_name() else {
 		return Err(Error::Internal(
 			"a settling Card has no Tenant scope".into(),
@@ -146,7 +146,7 @@ async fn turn_in(
 	)
 	.await?;
 	if rows.is_empty() {
-		return Ok(());
+		return Ok(false);
 	}
 	let mut obsolete = Vec::new();
 	let mut latest = BTreeMap::new();
@@ -186,6 +186,7 @@ async fn turn_in(
 	let current = interventions::summaries(&mut **tx, &ids).await?;
 	let mut batch = Vec::new();
 	let mut receipts = Vec::new();
+	let mut rerouted = false;
 	for (run, ((_, terminal), id, intervention, delivered)) in latest {
 		if terminal || (delivered.is_some() && delivered == recipient) {
 			continue;
@@ -210,6 +211,7 @@ async fn turn_in(
 			)
 			.execute(&mut **tx)
 			.await?;
+			rerouted = true;
 			continue;
 		}
 		if !child || recipient == Some(run) {
@@ -221,6 +223,7 @@ async fn turn_in(
 			receipts.push(id);
 		}
 	}
+	let progressed = !obsolete.is_empty() || !receipts.is_empty() || rerouted;
 	if !obsolete.is_empty() {
 		native::query(
 			&Query::update()
@@ -268,5 +271,5 @@ async fn turn_in(
 		work_queues::deliver_notice_in(store, &mut **tx, recipient, &content, key, None, None)
 			.await?;
 	}
-	Ok(())
+	Ok(progressed)
 }

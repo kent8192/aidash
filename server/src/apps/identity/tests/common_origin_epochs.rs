@@ -342,6 +342,14 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		|update| {
 			update
 				.value(Alias::new("control"), "ACTIVE")
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.value(Alias::new("causes"), serde_json::json!({}))
 				.value(Alias::new("lease_owner"), worker)
 				.and_where(Expr::col("id").eq(Expr::value(run)));

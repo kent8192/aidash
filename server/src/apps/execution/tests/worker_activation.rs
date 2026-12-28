@@ -630,6 +630,14 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "PAUSED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)

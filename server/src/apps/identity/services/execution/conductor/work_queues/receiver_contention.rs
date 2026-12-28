@@ -290,6 +290,14 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		|update| {
 			update
 				.value("control", "CANCELLED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(ended)));
 		},
 	)
