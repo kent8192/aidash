@@ -31,13 +31,12 @@ impl BindingCatalog for Catalog {
 }
 
 async fn admitted(source: Value) -> BindingSnapshot {
-	admitted_with(Some(source), None, false).await
+	admitted_with(Some(source), None).await
 }
 
 async fn admitted_with(
 	source: Option<Value>,
 	plugin: Option<StoredAgentPlugin>,
-	deferred: bool,
 ) -> BindingSnapshot {
 	const NODE: &str = "aidash://source-plan-test";
 	let entry = |id: &str, kind: &str, config: Value| -> Entry {
@@ -53,7 +52,7 @@ async fn admitted_with(
 	let mut agent = entry(
 		"reader",
 		"agent",
-		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read the admitted reference sources.","bindings":[{"kind":"source","target":{"registry_deployment":NODE,"id":"references","version":"1.0.0"},"narrow":{}}],"remove_default":[]}),
+		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read the admitted reference sources.","bindings":[{"kind":"source","target":{"registry_deployment":NODE,"id":"references","version":"1.0.0"},"narrow":{}}],"remove_default":[],"exposure":{"version":"deferred@1"}}),
 	);
 	if source.is_none() {
 		agent.config["bindings"] = json!([]);
@@ -65,9 +64,6 @@ async fn admitted_with(
 			&plugin.plugin,
 			&plugin.source
 		)]);
-	}
-	if deferred {
-		agent.config["exposure"] = json!({"version":"deferred@1"});
 	}
 	agent.normalize_agent(NODE).unwrap();
 	let validation = crate::bootstrap::registry_validation();
@@ -92,11 +88,8 @@ async fn admitted_with(
 	snapshot
 }
 
-#[rstest::rstest]
-#[case::legacy(false)]
-#[case::deferred(true)]
 #[tokio::test]
-async fn plugin_only_skills_have_an_instruction_source(#[case] deferred: bool) {
+async fn plugin_only_skills_have_an_instruction_source() {
 	use aidash_domain::agent_plugin::{PLUGIN_SCHEMA, PluginFile};
 	let file = |path: &str, text: String| PluginFile {
 		path: path.into(),
@@ -120,7 +113,6 @@ async fn plugin_only_skills_have_an_instruction_source(#[case] deferred: bool) {
 				.into(),
 			plugin,
 		}),
-		deferred,
 	)
 	.await;
 	let plan = compile_context_source_plan(Uuid::from_u128(4), &snapshot, true, false).unwrap();
@@ -129,14 +121,7 @@ async fn plugin_only_skills_have_an_instruction_source(#[case] deferred: bool) {
 		.filter(|source| source.target == ContextSourceTarget::Instructions)
 		.collect::<Vec<_>>();
 	assert_eq!(instructions.len(), 1);
-	assert_eq!(
-		instructions[0].contribution_slot,
-		if deferred {
-			"resident_skills"
-		} else {
-			"skills"
-		}
-	);
+	assert_eq!(instructions[0].contribution_slot, "resident_skills");
 }
 
 #[tokio::test]

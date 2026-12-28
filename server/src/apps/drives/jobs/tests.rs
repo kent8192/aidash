@@ -1730,13 +1730,141 @@ async fn drive_job_reservation_counts_what_the_tenant_already_keeps(database: Da
 	assert_eq!(reserve(20, true).await.unwrap().len(), 1);
 }
 
+/// An authority that confirms one signed-in identity.
+struct SignedIn(aidash_domain::accounts::DurableOrigin);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::accounts::Authority for SignedIn {
+	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+		Err(aidash_application::Error::Unauthorized)
+	}
+	async fn validate_origin(&self, identity: Uuid) -> aidash_application::Result<()> {
+		crate::database::provider_io::require_no_transaction("publisher sign-in");
+		if identity == self.0.identity_id {
+			Ok(())
+		} else {
+			Err(aidash_application::Error::Unauthorized)
+		}
+	}
+	async fn origin_binding(
+		&self,
+		identity: Uuid,
+	) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+		self.validate_origin(identity).await?;
+		Ok(self.0.clone())
+	}
+	async fn validate_bound_origin(
+		&self,
+		origin: &aidash_domain::accounts::DurableOrigin,
+	) -> aidash_application::Result<()> {
+		self.validate_origin(origin.identity_id).await?;
+		if *origin == self.0 {
+			Ok(())
+		} else {
+			Err(aidash_application::Error::Unauthorized)
+		}
+	}
+}
+
+/// The store with common authentication, after the publisher signed in.
+async fn signed_in(database: &DatabaseFixture, f: &Publication) -> Store {
+	use crate::apps::identity::{
+		models::{DashboardIdentity, DashboardMapping},
+		repositories::execution::Grant,
+	};
+	use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+	use reinhardt::db::orm::Model;
+	let (source, mapping, account) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let run = f.run.id;
+	database
+		.fixture(async |tx| {
+			let credential = Grant::lookup(&mut *tx, run)
+				.await?
+				.expect("the Run has a grant")
+				.credential_id;
+			let identity = DashboardIdentity::build()
+				.id(source)
+				.issuer("upstream")
+				.subject("alice")
+				.valid_since(None)
+				.verified_email(None)
+				.display_name(None)
+				.last_valid_at(Some(chrono::Utc::now()))
+				.disabled_at(None)
+				.approval_request_mail(true)
+				.display_observed_at(None)
+				.display_erased_at(None)
+				.display_erased_by(None)
+				.time_zone(None)
+				.finish();
+			DashboardIdentity::objects()
+				.create_with_conn(tx, &identity)
+				.await?;
+			let mapping = DashboardMapping::build()
+				.id(mapping)
+				.identity(source)
+				.tenant(TENANT)
+				.subject("alice")
+				.credential(credential)
+				.enabled(true)
+				.revision(1)
+				.finish();
+			DashboardMapping::objects()
+				.create_with_conn(tx, &mapping)
+				.await?;
+			Ok(())
+		})
+		.await;
+	let mut tx = database.begin_fixture().await;
+	db::insert(
+		tx.as_mut(),
+		"dashboard_execution_origins",
+		[
+			"tenant",
+			"run_id",
+			"identity_id",
+			"mapping_id",
+			"account_id",
+			"suspension_epoch",
+			"source_disable_epoch",
+		],
+		[
+			TENANT.into(),
+			run.into(),
+			source.into(),
+			mapping.into(),
+			account.into(),
+			0_i64.into(),
+			0_i64.into(),
+		],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	f.store.clone().with_dashboard_policy(Some(AccountPolicy {
+		issuers: std::sync::Arc::new(Issuer("upstream".into())),
+		authority: Some(std::sync::Arc::new(SignedIn(
+			aidash_domain::accounts::DurableOrigin {
+				identity_id: source,
+				account_id: Some(account),
+				suspension_epoch: Some(0),
+				source_disable_epoch: Some(0),
+			},
+		))),
+		personal_tenants: false,
+		demo_data: false,
+	}))
+}
+
 #[rstest::rstest]
-#[case::approve(true)]
-#[case::request_changes(false)]
+#[case::approve(true, false)]
+#[case::approve_with_common_sign_in(true, true)]
+#[case::request_changes(false, false)]
 #[tokio::test]
 async fn drive_job_review_keeps_staged_files_private_until_commit(
 	database: DatabaseFuture,
 	#[case] approve: bool,
+	#[case] common: bool,
 ) {
 	use crate::apps::{
 		execution::{models::CompletionReviewRecord, repositories::completion_reviews},
@@ -1833,9 +1961,30 @@ async fn drive_job_review_keeps_staged_files_private_until_commit(
 		matches!(review::publish(&mut tx,&f.store,f.run.id,id).await,Err(Error::Conflict(message)) if message == review::PUBLICATION_CHANGED)
 	);
 	tx.rollback().await.unwrap();
+	let store = if common {
+		let store = signed_in(&database, &f).await;
+		// The locked publication never asks online, so it refuses a publisher
+		// whose sign-in nobody checked before.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		assert!(matches!(
+			review::publish(&mut tx, &store, f.run.id, id).await,
+			Err(Error::Unauthorized)
+		));
+		tx.rollback().await.unwrap();
+		store
+	} else {
+		f.store.clone()
+	};
 	for commit in [false, true] {
-		let mut tx = f.store.pool.begin(&scope).await.unwrap();
-		let versions = review::publish(&mut tx, &f.store, f.run.id, id)
+		let checks = with_outside(async |outside| {
+			review::preflight(outside, &store, &scope, f.run.id).await
+		})
+		.await
+		.unwrap();
+		assert_eq!(checks.is_some(), common);
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		tx.origins = checks;
+		let versions = review::publish(&mut tx, &store, f.run.id, id)
 			.await
 			.unwrap();
 		assert_eq!(versions.len(), 1);

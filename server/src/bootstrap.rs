@@ -3260,7 +3260,7 @@ pub(crate) fn peer_mapping_repository(
 
 /// Borrow the current draft authority transaction for HTTP and contained workers.
 pub(crate) fn draft_authority_scope<'a>(
-	tx: &'a mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &'a mut crate::database::native::Transaction,
 	actor: &'a crate::authorization::identity::Actor,
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 ) -> crate::apps::registry::workbench::repositories::authority::Scope<'a> {

@@ -1771,6 +1771,9 @@ const DELAYED_EVENT_LOCK: i64 = 1656;
 /// Event until the transaction ends. A row lock cannot do this for a key that has
 /// no row yet: the insert would then wait for the row with the Tenant's quota
 /// held, which ranks after it (ADR 0256).
+///
+/// An app's request holds its Placement by now, which ranks after the key. It is
+/// refused with `55P03` then instead of waiting.
 async fn lock_delayed_key(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1781,7 +1784,7 @@ async fn lock_delayed_key(
 	use reinhardt::query::{IntoIden, SimpleExpr};
 	// JSON keeps the parts apart, since a topic and a key may hold any separator.
 	let key = serde_json::json!([tenant, node, topic, event_key]).to_string();
-	crate::database::lock_order::advisory_xact(
+	crate::database::lock_order::advisory_xact_late(
 		tx,
 		crate::database::lock_order::LockResource::AdvisoryDutyDelayedEvent,
 		crate::database::lock_order::LockKey::Text(key.clone()),
@@ -1815,14 +1818,13 @@ pub(crate) async fn upsert_delayed_event(
 	// The key, then the event, then the quota (ADR 0256). While the key is held,
 	// the event neither appears nor changes, so its size stays as read here.
 	lock_delayed_key(&mut *tx, tenant, node, topic, event_key).await?;
-	let existing_bytes = crate::database::lock_order::scalar_optional::<i64>(
+	let existing_bytes = crate::database::lock_order::late::scalar_optional::<i64>(
 		&mut *tx,
 		crate::database::lock_order::LockResource::DutyDelayedEvents,
 		vec![crate::database::lock_order::LockKey::Text(format!(
 			"{tenant}:{node}:{topic}:{event_key}"
 		))],
 		crate::database::lock_order::LockMode::Update,
-		None,
 		// orm-query-exception: the row is locked, which Model::objects() cannot do.
 		Query::select()
 			.column(Alias::new("payload_bytes"))

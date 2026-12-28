@@ -212,7 +212,8 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 	);
 
 	// The Configurator's merge takes what only the original changed and keeps
-	// what only this Tenant changed; it stores nothing.
+	// what only this Tenant changed; it stores nothing. Both sides have a
+	// manifest of their own, so that one is always left to compare.
 	let merged = configurator(
 		&env,
 		&gina,
@@ -223,7 +224,13 @@ async fn a_published_app_is_taken_in_customized_merged_and_recalled(
 	.unwrap();
 	assert_eq!(merged["customized_from"], format!("{APP}@1.1.0"));
 	assert_eq!(merged["taken"], json!(["server.ts"]), "{merged}");
-	assert_eq!(merged["conflicts"], json!([]), "{merged}");
+	let conflicts: Vec<&Value> = merged["conflicts"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|conflict| &conflict["path"])
+		.collect();
+	assert_eq!(conflicts, ["app.json"], "{merged}");
 	assert!(
 		merged["files"]["views/list.ts"]
 			.as_str()
@@ -457,6 +464,7 @@ async fn define(env: &TestEnv, id: &str, version: &str, kind: &str) {
 		_ => json!({
 			"model": { "id": "mine-model", "version": "1.0.0" },
 			"instructions": "Wait", "bindings": [], "remove_default": [],
+			"exposure": { "version": "deferred@1" },
 		}),
 	};
 	sqlx::query(

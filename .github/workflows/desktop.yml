@@ -204,10 +204,10 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "AIDASH_E2E_NATIVE_DRIVER=$driver"
       - name: Check normal build and native unit tests (Linux)
         if: runner.os == 'Linux'
-        run: mold -run cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+        run: mold -run cargo test --locked --no-fail-fast --manifest-path desktop/src-tauri/Cargo.toml
       - name: Check normal build and native unit tests (Windows and macOS)
         if: runner.os != 'Linux'
-        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --no-fail-fast --manifest-path desktop/src-tauri/Cargo.toml
       - name: Build instrumented debug app with shared production assets (Linux)
         if: runner.os == 'Linux'
         run: mold -run npm run build:e2e --prefix desktop

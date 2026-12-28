@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -176,6 +177,41 @@ class RustPartitionCoverageTests(unittest.TestCase):
                     self.assertFalse((work / archive.name).exists())
                     self.assertFalse((cargo_home / "bin/cargo-llvm-cov").exists())
                     self.assertEqual(gh_env.read_text(), "")
+
+    def test_an_extracted_archive_runs_every_binary_after_one_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "target"
+            target.mkdir()
+            for name, status in (("first", 1), ("second", 0)):
+                binary = target / name
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    'case " $* " in *" --list "*) echo "works: test"; exit 0;; esac\n'
+                    f'echo {name} >> "{root}/ran"\nexit {status}\n'
+                )
+                binary.chmod(0o755)
+            (target / "tests.json").write_text(json.dumps({
+                "root": str(root), "target": str(target),
+                "tests": [[".", "first"], [".", "second"]],
+            }))
+            result = subprocess.run(
+                [sys.executable, ROOT / "scripts/rust-test-archive.py", "run-extracted"],
+                cwd=root, capture_output=True, text=True,
+                env={**os.environ, "CARGO_TARGET_DIR": str(target), "AIDASH_RUST_TEST_SHARD": "1"},
+            )
+            self.assertEqual((root / "ran").read_text().split(), ["first", "second"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Failed test binaries: first", result.stderr)
+
+    def test_workflows_run_every_test_binary_after_one_fails(self):
+        # Selecting one binary with --test or --lib leaves nothing to hide.
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for number, line in enumerate(workflow.read_text().splitlines(), 1):
+                command = line.partition("cargo test ")[2]
+                if not command or {"--test", "--lib"} & set(command.split()):
+                    continue
+                self.assertIn("--no-fail-fast", command, f"{workflow.name}:{number}")
 
     def test_optional_serial_prefixes_run_alone_without_hiding_failures(self):
         with tempfile.TemporaryDirectory() as temporary:

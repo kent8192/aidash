@@ -752,6 +752,90 @@ mod destinations {
 	}
 
 	#[tokio::test]
+	async fn legacy_public_http_endpoints_are_refused_for_http_and_mcp() {
+		use aidash_application::ports::tools::{PluginServer, PluginSessions};
+		use aidash_domain::agent_plugin::RemoteServer;
+
+		let (listener, port) = serve().await;
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move { axum::serve(listener, fixture()).await.unwrap() });
+		// Reach a local fixture if an old immutable snapshot bypasses admission.
+		let permitted = reqwest::Client::new();
+		let public = reqwest::Client::builder()
+			.no_proxy()
+			.resolve("public.example", address)
+			.build()
+			.unwrap();
+		let tools = HttpTools::new(
+			KeylessAccess::default(),
+			ToolClients {
+				mcp_permitted: permitted.clone(),
+				mcp_public: public.clone(),
+				permitted,
+				public,
+			},
+		);
+		let mut refused = Vec::new();
+		for config in [
+			http(format!("http://public.example:{port}/echo")),
+			mcp(format!("http://public.example:{port}/mcp")),
+		] {
+			refused.push(
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| {
+							tools.invoke(outside, &config, json!({}), "key", None).await
+						},
+					),
+				)
+				.await
+				.unwrap()["error"]["kind"]
+					== "outbound_policy",
+			);
+		}
+		let sessions = crate::plugin_sessions::McpPluginSessions::new(
+			KeylessAccess::default(),
+			tools.clients.clone(),
+		)
+		.scoped("fixture");
+		let listed =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					sessions
+						.list(
+							outside,
+							uuid::Uuid::new_v4(),
+							&PluginServer {
+								plugin: "legacy".to_owned().try_into().unwrap(),
+								digest: "sha256:fixture".into(),
+								server: "public".to_owned().try_into().unwrap(),
+							},
+							&RemoteServer {
+								url: format!("http://public.example:{port}/mcp").parse().unwrap(),
+								headers: vec![],
+							},
+							None,
+						)
+						.await
+				},
+			))
+			.await;
+		server.abort();
+		assert_eq!(refused, [true, true]);
+		assert!(
+			matches!(
+				listed,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied
+				))
+			),
+			"{listed:?}"
+		);
+	}
+
+	#[tokio::test]
 	async fn an_address_literal_that_is_not_permitted_is_refused_before_connecting() {
 		let (listener, port) = serve().await;
 		let tools = tools(&[]);

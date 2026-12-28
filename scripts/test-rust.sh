@@ -217,7 +217,7 @@ if "$coverage"; then
       python3 scripts/rust-test-archive.py run-extracted
       test_args=(report)
     else
-      test_args=(--locked "${test_args[@]}")
+      test_args=(--locked --no-fail-fast "${test_args[@]}")
     fi
     CARGO_TARGET_DIR="$coverage_target_dir" cargo llvm-cov "${test_args[@]}" --lcov \
       --ignore-filename-regex '(/tests/|/migrations/|/([^/]*_)?tests\.rs$)' --output-path "$coverage_file"
@@ -226,6 +226,6 @@ else
   if [[ "$archive_mode" == run-archive ]]; then
     python3 scripts/rust-test-archive.py run-extracted
   else
-    cargo test --locked "${test_args[@]}"
+    cargo test --locked --no-fail-fast "${test_args[@]}"
   fi
 fi

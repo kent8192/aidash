@@ -231,6 +231,22 @@ impl std::fmt::Debug for RunAuthority {
 }
 
 impl RunAuthority {
+	pub(crate) async fn preflight(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+		scope: &TenancyScope,
+	) -> NativeResult<Option<std::sync::Arc<crate::authorization::identity::OriginChecks>>> {
+		crate::authorization::identity::OriginChecks::for_worker_with(
+			outside,
+			pool,
+			scope,
+			&self.identity,
+			self.run.id,
+		)
+		.await
+	}
+
 	pub(crate) fn of(access: &Access, run: &RunMetadata) -> Self {
 		Self::acting(&access.identity, &access.subjects, &access.node_id, run)
 	}
@@ -276,14 +292,8 @@ impl RunAuthority {
 		tx: &mut crate::database::native::Transaction,
 	) -> NativeResult<ScratchSpace> {
 		let snapshot = self.identity.lock_saved(tx).await?;
-		let policy = tx.pool().dashboard_policy();
-		crate::apps::identity::models::DashboardExecutionOrigin::require_current(
-			&mut **tx,
-			self.run.id,
-			policy.as_ref(),
-			aidash_application::ports::accounts::Recheck::WithinT,
-		)
-		.await?;
+		crate::apps::identity::models::DashboardExecutionOrigin::require_current(tx, self.run.id)
+			.await?;
 		let mut access = Access::borrow(tx, &self.deployment, None, &self.identity, snapshot);
 		access.subjects.clone_from(&self.subjects);
 		self.hold_grant(&mut access).await?;
@@ -455,10 +465,12 @@ pub(in crate::apps::execution::repositories) async fn place(
 		let prepared = attempts.prepared();
 		let may_prepare = attempts.may_prepare();
 		let attempt = async {
-			let mut placement_tx = store
-				.control_pool
-				.begin_with(outside, &TenancyScope::tenant(tenant)?)
+			let scope = TenancyScope::tenant(tenant)?;
+			let checks = authority
+				.preflight(outside, &store.control_pool, &scope)
 				.await?;
+			let mut placement_tx = store.control_pool.begin_with(outside, &scope).await?;
+			placement_tx.origins = checks;
 			let current = authority.hold(&mut placement_tx).await?;
 			if current.id != space.id || current.wipe_generation != space.wipe_generation {
 				return Err(PodFault::SpaceChangedBeforePlacement.into());

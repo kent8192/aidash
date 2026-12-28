@@ -436,7 +436,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	.await
 	.unwrap();
 
-	close_goal_met(&mut tx, card, root_task).await;
+	close_goal_met(&mut tx, root_task).await;
 	tx.commit().await.unwrap();
 
 	// Read baseline after commit because event_records::publication::Mode::Commit
@@ -662,26 +662,9 @@ async fn a_dispute_from_a_hidden_thread_keeps_its_source(#[future] database: Dat
 	}
 }
 
-/// Close `card` as a Root that met its Goal leaves it. Its Run stays open, as in
-/// the moment before the worker ends it.
-async fn close_goal_met(
-	tx: &mut crate::database::native::Transaction,
-	card: Uuid,
-	root_task: Uuid,
-) {
-	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
-		&mut **tx,
-		crate::database::lock_order::LockResource::Threads,
-		card,
-		|update| {
-			update
-				.value(Alias::new("closed_at"), Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(card)));
-		},
-	)
-	.await
-	.unwrap()
-	.unwrap();
+/// Complete the Root Task as one that met its Goal, which closes its Thread. Its
+/// Run stays open, as in the moment before the worker ends it.
+async fn close_goal_met(tx: &mut crate::database::native::Transaction, root_task: Uuid) {
 	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
 		&mut **tx,
 		crate::database::lock_order::LockResource::Tasks,
@@ -968,7 +951,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 	plan::require_finished(&mut **access.tx, card, &answer(root_task))
 		.await
 		.unwrap();
-	close_goal_met(access.tx.native_mut(), card, root_task).await;
+	close_goal_met(access.tx.native_mut(), root_task).await;
 	access.finish(Ok::<_, Error>(())).await.unwrap();
 
 	// The closed Root takes the correction of `b.csv` from a Thread of its own.

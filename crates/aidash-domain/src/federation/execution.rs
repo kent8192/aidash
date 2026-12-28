@@ -306,6 +306,11 @@ impl RemoteDelegationRefusal {
 			TaskRefusal::NotVisible => Some(Self::NotVisible),
 			TaskRefusal::OriginDiffers => Some(Self::OriginDiffers),
 			TaskRefusal::DelegatedUnderOtherAuthority => Some(Self::DelegatedUnderOtherAuthority),
+			// Older workers accept only the original closed set. The Home
+			// retains the precise cause in the surrounding tool refusal code.
+			TaskRefusal::RemoteGoalPinned => Some(Self::TargetRefused {
+				reason: Refusal::ReceiverRefused(ReceiverRefusal::Unclassified),
+			}),
 			TaskRefusal::TargetRefused(reason) => Some(Self::TargetRefused {
 				reason: reason.clone(),
 			}),

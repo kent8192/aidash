@@ -244,7 +244,7 @@ jobs:
           fi
       - name: Run the ACP wire contract tests
         if: matrix.workspace == 'acp'
-        run: cargo test --locked --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
+        run: cargo test --locked --no-fail-fast --all-features --manifest-path crates/aidash-integrations/acp/Cargo.toml
   build-server-release:
     name: Build shared server binaries
     needs: scope
@@ -358,7 +358,7 @@ jobs:
           shared-key: runner-rust
           workspaces: "runner -> target"
       - if: matrix.arch == 'amd64'
-        run: cargo test --manifest-path runner/Cargo.toml --locked --no-fail-fast
+        run: cargo test --locked --no-fail-fast --manifest-path runner/Cargo.toml
       - name: Verify Runner and Guard CLI and workload mTLS
         if: matrix.arch == 'amd64'
         run: |

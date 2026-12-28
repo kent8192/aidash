@@ -4,7 +4,7 @@
 //! and Run Read dependency checks as `POST /api/app`, while streaming bytes
 //! directly from the BlobStore with HTTP `Range` support and no 16 MiB cap.
 use super::aidash_audit::{record_app_read, record_run_aidash_read};
-use super::aidash_data::{audit_denial, record_drive_entry_read, require_drive_scope};
+use super::aidash_data::{audit_denial, record_drive_entry_reads, require_drive_scope};
 use crate::{
 	Error,
 	apps::drives::{repository as drive_repo, transfer},
@@ -111,7 +111,8 @@ pub async fn drive_content(
 				)
 				.await?;
 				if let Some(run_id) = scope.run_id {
-					record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry.id).await?;
+					record_drive_entry_reads(access.tx.as_mut(), &tenant, run_id, &[entry.id])
+						.await?;
 					record_run_aidash_read(
 						access.tx.as_mut(),
 						&tenant,

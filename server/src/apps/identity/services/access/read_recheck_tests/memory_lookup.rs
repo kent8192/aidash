@@ -94,6 +94,65 @@ impl Fixture {
 
 #[rstest]
 #[tokio::test]
+async fn reopened_worker_includes_another_subject_only_after_grant_binding(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::authorization::identity::OriginChecks;
+	use crate::database::lock_order::{LockKey, LockMode, LockResource, execute_insert_for_mode};
+	use reinhardt::query::{Alias, IntoValue};
+	let f = fixture(database.await, 0).await;
+	let grant = f
+		.memory_remote_grant(&aidash_domain::nodes::NodeName::derived("acme"))
+		.await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	let before = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(!before.iter().any(|s| s == "reader"));
+	execute_insert_for_mode(
+		tx.as_mut(),
+		LockResource::AuthorizationRemoteExecution,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"grant_id",
+						"tenant",
+						"admission_id",
+						"task_id",
+						"task_revision",
+						"initial_task",
+						"human_requests",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					IntoValue::into_value(grant),
+					"acme".into(),
+					Uuid::new_v4().into(),
+					f.task.into(),
+					1_i64.into(),
+					IntoValue::into_value(json!({})),
+					IntoValue::into_value(json!([])),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let after = OriginChecks::candidate_subjects(tx.as_mut(), "acme", "worker")
+		.await
+		.unwrap();
+	assert!(after.iter().any(|s| s == "reader"));
+	assert!(after.iter().any(|s| s == "worker"));
+	tx.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_filters_and_reauthorizes_every_page(#[future] database: DatabaseFixture) {
 	let f = fixture(database.await, 0).await;
 	f.document(1, "ops/a", "intro\n東京ＡＢＣ").await;
@@ -617,11 +676,8 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 			.unwrap();
 	}
 	let read = json!({"scope":"personal","path":"topics/restricted.md"});
-	assert_eq!(
-		f.lookup("memory_read", read.clone()).await.unwrap()["text"],
-		"text"
-	);
-	f.recheck().await.unwrap();
+	let other = json!({"scope":"personal","path":"topics/other.md"});
+	f.lookup("memory_read", other.clone()).await.unwrap();
 
 	let policy = async || -> (i64, Value) {
 		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
@@ -638,7 +694,8 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 		"actions": ["thread.read"],
 		"resources": {"kinds": ["thread"], "ids": [restricted]},
 	}));
-	f.replace_policy(revision, denied).await;
+	f.replace_policy(revision, denied.clone()).await;
+	// The Run holds nothing from the lost Thread yet, so only that is hidden.
 	assert!(matches!(
 		f.lookup("memory_read", read.clone()).await,
 		Err(Error::ForbiddenBecause(_))
@@ -654,13 +711,347 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 		.map(|entry| entry["path"].as_str().unwrap())
 		.collect();
 	assert_eq!(paths, ["topics/open.md", "topics/other.md"]);
-	// The Run already holds the text, so its Read Recheck stops it.
+	f.recheck().await.unwrap();
+
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed.clone()).await;
+	assert_eq!(
+		f.lookup("memory_read", read.clone()).await.unwrap()["text"],
+		"text"
+	);
+	f.recheck().await.unwrap();
+
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, denied).await;
+	assert!(matches!(
+		f.lookup("memory_read", read.clone()).await,
+		Err(Error::ForbiddenBecause(_))
+	));
+	// The Run already holds the text, so its Read Recheck stops it, and it may
+	// look up nothing else.
 	assert!(f.recheck().await.is_err());
+	assert!(matches!(
+		f.lookup("memory_read", other).await,
+		Err(Error::ForbiddenBecause(_))
+	));
 
 	let (revision, _) = policy().await;
 	f.replace_policy(revision, allowed).await;
 	f.lookup("memory_read", read).await.unwrap();
 	f.recheck().await.unwrap();
+}
+
+/// Pre-retirement document-engine Personal sources had no `restricted_threads`
+/// field (only `origin.third_party_restricted` / `thread_id`, or `memory_edit`
+/// `publishable: false` + `read_threads`). Reading must derive those Threads
+/// live, fail closed when provenance cannot be recovered, and honor revocation
+/// and restoration of `thread.read` without any recorded withdrawal (#1981).
+#[rstest]
+#[tokio::test]
+async fn legacy_personal_sources_without_restricted_threads_follow_thread_read_and_fail_closed(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let restricted = private_fixture_thread(&f).await;
+	let missing_run = Uuid::new_v4();
+	for (n, path, kind, metadata) in [
+		(
+			1,
+			"topics/legacy-episode.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": true,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": true,
+				"thread_id": restricted
+			}),
+		),
+		(
+			2,
+			"topics/legacy-edit.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"read_threads": [restricted]
+			}),
+		),
+		(
+			3,
+			"topics/legacy-unrecoverable.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": missing_run,
+					"third_party_restricted": true,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": true,
+				"thread_id": restricted
+			}),
+		),
+		(
+			4,
+			"topics/legacy-open.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": false,
+					"scope": {"personal": {"subject": "reader"}}
+				},
+				"third_party_restricted": false,
+				"thread_id": restricted
+			}),
+		),
+		(
+			5,
+			"topics/legacy-partial-edit.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"read_threads": ["unrecoverable-private-thread"]
+			}),
+		),
+		(
+			6,
+			"topics/legacy-malformed-scope.md",
+			"run",
+			json!({
+				"origin": {
+					"origin_case_id": Uuid::new_v4(),
+					"origin_run_id": null,
+					"third_party_restricted": true,
+					"scope": {"personal": {}}
+				},
+				"third_party_restricted": true,
+				"thread_id": f.thread
+			}),
+		),
+		(
+			7,
+			"topics/migrated-unrecoverable.md",
+			"memory_edit",
+			json!({
+				"run_id": Uuid::new_v4(),
+				"thread_id": f.thread,
+				"owner_subject": "reader",
+				"publishable": false,
+				"restricted_threads": []
+			}),
+		),
+	] {
+		let document = f.document(n, path, "text").await;
+		sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
+			.bind(document)
+			.execute(f.driver())
+			.await
+			.unwrap();
+		let source = Uuid::new_v4();
+		sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme',$2,$3,1,'personal','complete',false,0,$4)")
+			.bind(source)
+			.bind(kind)
+			.bind(source.to_string())
+			.bind(metadata)
+			.execute(f.driver())
+			.await
+			.unwrap();
+		sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+			.bind(Uuid::new_v4())
+			.bind(document)
+			.bind(source)
+			.execute(f.driver())
+			.await
+			.unwrap();
+	}
+
+	// Unrecoverable, partially malformed, and migrated-empty provenance fail
+	// closed even while the home Thread is readable.
+	let always_closed = [
+		"topics/legacy-unrecoverable.md",
+		"topics/legacy-partial-edit.md",
+		"topics/legacy-malformed-scope.md",
+		"topics/migrated-unrecoverable.md",
+	];
+	for path in always_closed {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must fail closed"
+		);
+	}
+	// Revoke thread.read without recording any withdrawal fence. The Run holds
+	// nothing from that Thread yet, so only what came from it is hidden.
+	let policy = async || -> (i64, Value) {
+		sqlx::query_as("SELECT revision, document FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(f.driver())
+			.await
+			.unwrap()
+	};
+	let (revision, allowed) = policy().await;
+	let mut denied = allowed.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "left-legacy-thread",
+		"effect": "deny",
+		"subjects": {"ids": ["reader"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [restricted]},
+	}));
+	f.replace_policy(revision, denied.clone()).await;
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must fail closed after thread.read revocation"
+		);
+	}
+	let list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let paths: Vec<_> = list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	assert_eq!(paths, ["topics/legacy-open.md"]);
+	f.recheck().await.unwrap();
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed.clone()).await;
+
+	let initial_list = f
+		.lookup("memory_list", json!({"scope":"personal"}))
+		.await
+		.unwrap();
+	let initial_paths: Vec<_> = initial_list["entries"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|entry| entry["path"].as_str().unwrap())
+		.collect();
+	for path in always_closed {
+		assert!(
+			!initial_paths.contains(&path),
+			"{path} must not appear in memory_list: {initial_paths:?}"
+		);
+	}
+	// Recoverable legacy episode and edit are readable while thread.read holds.
+	for path in [
+		"topics/legacy-episode.md",
+		"topics/legacy-edit.md",
+		"topics/legacy-open.md",
+	] {
+		assert_eq!(
+			f.lookup("memory_read", json!({"scope":"personal","path":path}))
+				.await
+				.unwrap()["text"],
+			"text",
+			"{path}"
+		);
+	}
+	f.recheck().await.unwrap();
+
+	// The Run holds what it read, so losing the Thread now stops the Run too.
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, denied).await;
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must fail closed after thread.read revocation"
+		);
+	}
+	assert!(f.recheck().await.is_err());
+
+	// Restoring thread.read restores recoverable sources while keeping unrecoverable closed.
+	let (revision, _) = policy().await;
+	f.replace_policy(revision, allowed).await;
+	for path in ["topics/legacy-episode.md", "topics/legacy-edit.md"] {
+		f.lookup("memory_read", json!({"scope":"personal","path":path}))
+			.await
+			.unwrap();
+	}
+	for path in always_closed {
+		assert!(
+			matches!(
+				f.lookup("memory_read", json!({"scope":"personal","path":path}))
+					.await,
+				Err(Error::ForbiddenBecause(_))
+			),
+			"{path} must stay closed after restoration"
+		);
+	}
+	f.recheck().await.unwrap();
+
+	// Deleting the migrated read Thread withdraws the derived document and
+	// marks it for rebuild via stored `restricted_threads`.
+	let migrated_doc = f
+		.document(8, "topics/migrated-read-thread.md", "derived")
+		.await;
+	sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1")
+		.bind(migrated_doc)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let migrated_source = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,$3)")
+		.bind(migrated_source)
+		.bind(migrated_source.to_string())
+		.bind(json!({"thread_id": f.thread, "restricted_threads": [f.thread, restricted]}))
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,1)")
+		.bind(Uuid::new_v4())
+		.bind(migrated_doc)
+		.bind(migrated_source)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	crate::apps::knowledge::repositories::memory_documents::phase2::fences::delete_inputs(
+		&mut tx,
+		"acme",
+		&[restricted],
+		false,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let (revoked, rebuild): (bool, Option<bool>) = sqlx::query_as(
+		"SELECT revoked, (metadata->>'rebuild')::boolean FROM memory_documents WHERE id = $1",
+	)
+	.bind(migrated_doc)
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	assert_eq!((revoked, rebuild), (true, Some(true)));
 }
 
 /// Remote-participant `memory_edit` rows store the remote admission ID in

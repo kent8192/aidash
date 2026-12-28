@@ -10,7 +10,7 @@ use crate::{
 use aidash_application::{
 	OutsideTx, Result,
 	outside_tx::Within,
-	ports::authorization::runs::{RunControlRepository, RunControlScope},
+	ports::authorization::runs::{ControlPurpose, RunControlRepository, RunControlScope},
 };
 use aidash_domain::{
 	RawRun, RunControlAction, RunInspection, RunMetadata,
@@ -34,6 +34,7 @@ pub(crate) struct Controls<'a> {
 struct Scope<'a> {
 	federation: &'a Federation,
 	access: &'a mut Access,
+	renewal: Option<NativeResult<aidash_domain::accounts::DurableOrigin>>,
 }
 /// The local permissions a manual resume checks, under `access`, for the automatic resume that
 /// an Authentication Administrator's choice stands in for (#876 decision 16).
@@ -42,7 +43,11 @@ pub(crate) async fn recheck_resume(
 	access: &mut Access,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = Scope { federation, access };
+	let mut scope = Scope {
+		federation,
+		access,
+		renewal: None,
+	};
 	aidash_application::authorization::runs::authorize_resume(&mut scope, id)
 		.await
 		.map(|_| ())
@@ -51,6 +56,7 @@ impl RunControlRepository for Controls<'_> {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
+		purpose: ControlPurpose,
 		work: Box<
 			dyn for<'s> FnOnce(
 					&'s mut dyn RunControlScope,
@@ -63,16 +69,32 @@ impl RunControlRepository for Controls<'_> {
 		let federation = self.federation;
 		let store = &federation.store;
 		let identity = self.identity;
-		let fut =
+		Box::pin(async move {
+			// A decline by another holder never adopts this credential. Only
+			// consume a failed preflight if the locked operation needs it.
+			let renewal = if purpose == ControlPurpose::MayRenew
+				&& let Some(session) = &identity.http_session
+				&& let Some(authority) = store.pool.dashboard_policy().and_then(|p| p.authority)
+			{
+				Some(session.prepare_renewal(outside, authority.as_ref()).await)
+			} else {
+				None
+			};
 			Access::scoped_boxed_mode(outside, store, identity, false, move |access, _within| {
 				Box::pin(async move {
-					let mut scope = Scope { federation, access };
+					let mut scope = Scope {
+						federation,
+						access,
+						renewal,
+					};
 					work(&mut scope, PhantomData)
 						.await
 						.map_err(crate::Error::from)
 				})
-			});
-		Box::pin(async move { fut.await.map_err(Into::into) })
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 	fn committed(&self, run: &RunInspection) {
 		self.federation
@@ -239,11 +261,14 @@ impl RunControlScope for Scope<'_> {
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
 			let policy = self.access.tx.pool().dashboard_policy();
+			let checks = self.access.tx.origins.clone();
 			crate::apps::identity::models::DashboardExecutionOrigin::renew_manual(
 				&mut **self.access.tx,
 				id,
 				&self.access.identity,
 				policy.as_ref(),
+				checks.as_deref(),
+				self.renewal.take(),
 			)
 			.await?;
 			let query_bind_1 = id;
