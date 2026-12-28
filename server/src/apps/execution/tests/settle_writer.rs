@@ -1204,6 +1204,37 @@ async fn intervention_admission_retries_then_hands_over_once(
 	assert_eq!(notices[0].matches("manual_pause").count(), 2);
 }
 
+/// The task that the pause itself starts tells the Conductor. No other Card turn runs
+/// here, so the notice is missing when that task cannot enter its root (#2704).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pause_reaches_the_conductor_without_another_card_turn(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	let rig = Readers::new(database, 1).await;
+	rig.store
+		.control(
+			&rig.scope,
+			rig.readers[0].0.id,
+			aidash_domain::RunControlAction::Pause,
+		)
+		.await
+		.unwrap();
+	let notices = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let notices = rig.notices().await;
+			if !notices.is_empty() {
+				return notices;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the pause must tell the Conductor by itself");
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].contains("manual_pause"), "{notices:?}");
+}
+
 /// ADR 0227 §1: entering `WaitingState::Settle` preserves the pre-settle
 /// `ResumeState`, keeps the Stint open without emitting a Task Layer stint-end
 /// event, enforces all four Settle gates without reading `causes`, and restores
