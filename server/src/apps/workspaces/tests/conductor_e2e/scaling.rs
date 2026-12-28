@@ -2060,7 +2060,13 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let (first, other) = (original.min(s.thread), original.max(s.thread));
 	s.thread = first;
 	let before = folded_queue(&s).await.last_evaluated_at;
-	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = s
+		.runtime
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::Threads,

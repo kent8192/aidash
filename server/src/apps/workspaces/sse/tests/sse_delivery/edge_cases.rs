@@ -1,6 +1,5 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::Expr;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +14,13 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 	let fixture = root;
 	let ws = fixture.threads[0];
 	let event = fixture.emit(ws, 1).await;
-	let mut barrier = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut barrier = fixture
+		.f
+		.store
+		.pool
+		.begin_elsewhere(&TEST_FIXTURE)
+		.await
+		.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
 		barrier.as_mut(),
 		aidash_server::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
