@@ -693,6 +693,24 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
+		Self::from_pool_inner(pool, deployment, true).await
+	}
+
+	/// Open a `Store` for ledger-initializing commands (`init`,
+	/// `init-if-missing`) before any revocation ledger exists so startup does
+	/// not emit a false `memory_recovery_closed` alert.
+	pub(crate) async fn from_pool_without_recovery_verify(
+		pool: sqlx::PgPool,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		Self::from_pool_inner(pool, deployment, false).await
+	}
+
+	async fn from_pool_inner(
+		pool: sqlx::PgPool,
+		deployment: aidash_domain::nodes::DeploymentId,
+		verify_recovery: bool,
+	) -> Result<Self> {
 		let (control_pool, restoration_pool) = {
 			let control = pool
 				.options()
@@ -789,7 +807,7 @@ impl Store {
 						as std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>
 				})
 		};
-		if let Some(recovery) = &memory_recovery {
+		if verify_recovery && let Some(recovery) = &memory_recovery {
 			let _ = recovery.verify().await;
 		}
 		let provider_clients = crate::semantic::backend::clients()?;

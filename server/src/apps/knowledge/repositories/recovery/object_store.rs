@@ -97,7 +97,7 @@ impl ObjectStorageRecovery {
 		format!("{}/epoch.cbor", self.prefix)
 	}
 
-	fn ledger_key(&self) -> String {
+	pub(super) fn ledger_key(&self) -> String {
 		format!("{}/ledger.cbor", self.prefix)
 	}
 
@@ -314,7 +314,10 @@ impl ObjectStorageRecovery {
 impl MemoryRecovery for ObjectStorageRecovery {
 	async fn verify(&self) -> aidash_application::Result<()> {
 		self.step_memo_clear();
-		self.load_fresh().await?;
+		if let Err(err) = self.load_fresh().await {
+			super::history::notify_closed("verification_failed");
+			return Err(err);
+		}
 		Ok(())
 	}
 
@@ -328,7 +331,6 @@ impl MemoryRecovery for ObjectStorageRecovery {
 			.await
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
 		if ledger.restoring {
-			super::history::notify_closed("restoring");
 			return Err(aidash_application::Error::MemoryClosed);
 		}
 		Ok(())
@@ -340,7 +342,6 @@ impl MemoryRecovery for ObjectStorageRecovery {
 	) -> aidash_application::Result<BTreeMap<Uuid, Vec<SourceRevocationKind>>> {
 		let ledger = self.load_fresh().await?;
 		if ledger.restoring {
-			super::history::notify_closed("restoring");
 			return Err(aidash_application::Error::MemoryClosed);
 		}
 		Ok(sources

@@ -178,19 +178,20 @@ impl reinhardt::commands::CapabilityCommand for Command {
 			let cell = matches.get_one::<String>("cell").expect("default Cell");
 			let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
 			let database = crate::database::runtime::connect_maintenance(&url, 8).await?;
-			let base_store = Store::from_pool(
-				database
-					.into_postgres()
-					.ok_or_else(|| Error::Internal("memory recovery requires PostgreSQL".into()))?,
-				config.deployment.clone(),
-			)
-			.await?
+			let action = matches.get_one::<String>("action").map(String::as_str);
+			let pg_pool = database
+				.into_postgres()
+				.ok_or_else(|| Error::Internal("memory recovery requires PostgreSQL".into()))?;
+			let base_store = if matches!(action, Some("init" | "init-if-missing")) {
+				Store::from_pool_without_recovery_verify(pg_pool, config.deployment.clone()).await?
+			} else {
+				Store::from_pool(pg_pool, config.deployment.clone()).await?
+			}
 			.with_dashboard_policy(config.dashboard_policy())
 			.with_keyless_origins(settings.keyless_endpoints.origins()?)
 			.with_hosted_model_origins(settings.deployment.hosted_origins()?)
 			.with_data_protection_floor(settings.deployment.floor())
 			.with_capacity(settings.deployment.capacity()?);
-			let action = matches.get_one::<String>("action").map(String::as_str);
 			if matches!(action, Some("protect" | "reconstruct" | "reconcile-all" | "resume"))
 				&& !matches.get_flag("writers-fenced")
 			{

@@ -166,3 +166,90 @@ async fn object_storage_recovery_has_zero_cross_pod_stale_window_and_step_memoiz
 	pod_a.gate(false, epoch).await.unwrap();
 	pod_b.require_serving().await.unwrap();
 }
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(buf);
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+impl CapturedLogs {
+	fn count(&self, needle: &str) -> usize {
+		let bytes = self.0.lock().unwrap();
+		String::from_utf8_lossy(&bytes).matches(needle).count()
+	}
+
+	fn clear(&self) {
+		self.0.lock().unwrap().clear();
+	}
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn object_storage_recovery_verify_emits_closed_only_on_failure_not_restore() {
+	use super::object_store::ObjectStorageRecovery;
+	use aidash_application::ports::memory::objects::RecoveryObjects;
+
+	let logs = CapturedLogs::default();
+	let writer = logs.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_writer(move || writer.clone())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+
+	let backend = Arc::new(aidash_integrations::recovery::ObjectStoreRecoveryObjects::in_memory());
+	let recovery =
+		ObjectStorageRecovery::new("aidash://verify-events".into(), backend.clone()).unwrap();
+
+	// Missing ledger: verify() emits memory_recovery_closed (verification_failed) once.
+	assert!(recovery.verify().await.is_err());
+	assert_eq!(logs.count("memory_recovery_closed"), 1);
+	assert_eq!(logs.count("verification_failed"), 1);
+
+	// Initialize and verify a healthy ledger emits nothing.
+	logs.clear();
+	recovery.initialize().await.unwrap();
+	let epoch = recovery.epoch().await.unwrap();
+	recovery.verify().await.unwrap();
+	assert_eq!(logs.count("memory_recovery_closed"), 0);
+
+	// Planned restore: require_serving and withdrawals return MemoryClosed silently.
+	recovery.gate(true, epoch).await.unwrap();
+	assert!(matches!(
+		recovery.require_serving().await,
+		Err(aidash_application::Error::MemoryClosed)
+	));
+	assert!(matches!(
+		recovery.withdrawals(&BTreeSet::new()).await,
+		Err(aidash_application::Error::MemoryClosed)
+	));
+	assert_eq!(logs.count("memory_recovery_closed"), 0);
+	recovery.gate(false, epoch).await.unwrap();
+
+	// Corrupt ledger: verify() emits memory_recovery_closed (verification_failed) once.
+	logs.clear();
+	let current = backend
+		.get(&recovery.ledger_key(), None)
+		.await
+		.unwrap()
+		.unwrap();
+	backend
+		.put_if_generation(
+			&recovery.ledger_key(),
+			Some(&current.generation),
+			b"not-valid-cbor",
+		)
+		.await
+		.unwrap();
+	assert!(recovery.verify().await.is_err());
+	assert_eq!(logs.count("memory_recovery_closed"), 1);
+	assert_eq!(logs.count("verification_failed"), 1);
+}
