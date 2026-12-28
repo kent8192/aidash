@@ -1,6 +1,6 @@
 //! End-to-end PostgreSQL + real-router integration tests for App API Aidash
 //! data, Placement-scoped tokens, Read Coalescing, Run Read dependencies,
-//! >16 MiB streaming Drive content, `notify`, and schema read-only invariants
+//! streaming Drive content over 16 MiB, `notify`, and schema read-only invariants
 //! (#1866 V1–V6).
 #![allow(clippy::disallowed_methods)] // Fixtures inspect/seed rows outside a tenancy scope.
 

@@ -1547,7 +1547,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 					outside,
 					&old_owner,
 					&[f.digest.as_str()],
-					&[old_res.clone()],
+					std::slice::from_ref(&old_res),
 				)
 				.await
 		})
@@ -1588,7 +1588,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 				outside,
 				&new_owner,
 				&[f.digest.as_str()],
-				&[new_res.clone()],
+				std::slice::from_ref(&new_res),
 			)
 			.await
 			.unwrap()

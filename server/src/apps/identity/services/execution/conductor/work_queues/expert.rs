@@ -2338,7 +2338,7 @@ mod tests {
 	fn live_lease_expiry_is_never_treated_as_terminal() {
 		use aidash_domain::{
 			ControlSource, RecoveryState, RunControl, RunState,
-			run_state::{ReadyState, TerminalState, ThinkingState, ToolCallState, WaitingState},
+			run_state::{ReadyState, TerminalState, ThinkingState, WaitingState},
 		};
 		let sample_run =
 			|state: RunState, control: RunControl, control_source: ControlSource| Run {
@@ -2368,7 +2368,7 @@ mod tests {
 		for state in [
 			RunState::Ready(ReadyState::default()),
 			RunState::Thinking(ThinkingState::default()),
-			RunState::ToolCall(Box::new(ToolCallState::default())),
+			RunState::ToolCall(Box::default()),
 			RunState::Waiting(Box::new(WaitingState::Timer {
 				wake_at: chrono::Utc::now(),
 				resume: aidash_domain::ResumeState::Ready(ReadyState::default()),

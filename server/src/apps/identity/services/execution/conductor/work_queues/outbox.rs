@@ -4725,7 +4725,7 @@ mod tests {
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
-		assert_eq!(owner.subjects, [fx.identity.subject.clone()]);
+		assert_eq!(owner.subjects, std::slice::from_ref(&fx.identity.subject));
 		assert_eq!(owner.read_run, None);
 		assert_eq!(run_input_count(&mut **owner.tx, run).await, 1);
 		let error = owner
@@ -5632,8 +5632,10 @@ mod tests {
 			classify_recipient_admission(&completed, false),
 			Err(BLOCKER_ENDED)
 		);
-		let mut finalizing = ToolCallState::default();
-		finalizing.finalizing = true;
+		let finalizing = ToolCallState {
+			finalizing: true,
+			..Default::default()
+		};
 		let closing = make_run(
 			RunState::ToolCall(Box::new(finalizing)),
 			RunControl::Active,
