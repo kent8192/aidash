@@ -68,10 +68,11 @@ impl NodeWork {
 	}
 
 	/// Ask for a stop once per interval, however often the Journal moves:
-	/// asking takes the Card and the Tenant's exclusive authority lock.
+	/// asking takes the Card and the Tenant's exclusive authority lock. Only a
+	/// new stop, or a Node Task that ended, does not wait.
 	fn must_ask(&self, stops: &[Uuid], unfinished: i64, now: Instant) -> bool {
-		!stops.is_empty()
-			&& (self.stops != stops || self.unfinished != unfinished || self.is_overdue(now))
+		stops.iter().any(|stop| !self.stops.contains(stop))
+			|| (!stops.is_empty() && (self.unfinished != unfinished || self.is_overdue(now)))
 	}
 
 	fn is_overdue(&self, now: Instant) -> bool {
@@ -1105,52 +1106,52 @@ mod tests {
 		}
 
 		async fn events(&self) -> Vec<aidash_domain::topology::journal::Event> {
-			let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
-			let events = self
-				.stream
-				.decode(self.stream.rows(&mut *tx).await.unwrap())
-				.unwrap();
-			tx.commit().await.unwrap();
-			events
+			events(&self.store, &self.scope, &self.stream).await
 		}
 	}
 
-	#[test]
-	fn a_node_stop_is_read_when_something_moved_and_asked_for_once_per_interval() {
-		let start = Instant::now();
-		let later = start + RECONCILE_INTERVAL;
-		let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-		let idle = NodeWork {
-			sequence: 7,
-			unfinished: 1,
-			stops: vec![],
-			asked: start,
-		};
-		assert!(
-			!idle.is_due(7, 1, later),
-			"nothing moved and nothing is owed"
-		);
-		assert!(idle.is_due(8, 1, start), "the Journal moved");
-		assert!(idle.is_due(7, 0, start), "a Node Task ended");
-		assert!(!idle.must_ask(&[], 0, later), "no stop is open");
-		assert!(
-			idle.must_ask(&[first], 1, start),
-			"a new stop does not wait"
-		);
+	async fn events(
+		store: &crate::store::Store,
+		scope: &TenancyScope,
+		stream: &Stream,
+	) -> Vec<aidash_domain::topology::journal::Event> {
+		let mut tx = store.pool.begin(scope).await.unwrap();
+		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+		tx.commit().await.unwrap();
+		events
+	}
 
-		let asked = NodeWork {
-			stops: vec![first],
-			..idle
-		};
-		assert!(!asked.is_due(7, 1, start), "the Node still has time");
-		assert!(
-			!asked.must_ask(&[first], 1, start),
-			"other events of the team do not repeat the stop"
-		);
-		assert!(asked.must_ask(&[first, second], 1, start), "a second stop");
-		assert!(asked.must_ask(&[first], 0, start), "the Node Task ended");
-		assert!(asked.is_due(7, 1, later), "the Node did not answer");
-		assert!(asked.must_ask(&[first], 1, later), "ask it again");
+	/// The Node that claimed `task` reports its status.
+	async fn node_reports(
+		store: &crate::store::Store,
+		scope: &TenancyScope,
+		task: Uuid,
+		status: TaskStatus,
+	) {
+		let mut tx = store.pool.begin(scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), status.as_str())
+					.value(Alias::new("owner"), "alice")
+					.and_where(Expr::col("id").eq(Expr::value(task)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// One turn of the generation loop. Returns how many teams it read.
+	async fn generation_turn(fed: &Federation) -> usize {
+		crate::database::test_root(async |outside| reconcile_node_stops(outside, fed).await)
+			.await
+			.unwrap()
 	}
 
 	/// The generation loop runs every 500 ms. When it reconciled this team too,
@@ -1230,24 +1231,17 @@ mod tests {
 			.await
 			.unwrap();
 		}
-		crate::database::lock_order::execute_update_for_mode(
-			&mut *tx,
-			crate::database::lock_order::LockResource::Tasks,
-			vec![crate::database::lock_order::LockKey::Uuid(
-				node_claimed_task.id,
-			)],
-			crate::database::lock_order::LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value(Alias::new("status"), TaskStatus::Running.as_str())
-					.value(Alias::new("owner"), "alice")
-					.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)));
-			},
-		)
-		.await
-		.unwrap();
 		tx.commit().await.unwrap();
+		node_reports(&store, &scope, node_claimed_task.id, TaskStatus::Running).await;
+
+		// The generation loop reads a team that handed Tasks to a Node once,
+		// and then leaves it alone for as long as nothing moves.
+		assert_eq!(generation_turn(&fed).await, 1);
+		let asked_at = |at: Instant| node_work().get_mut(&card).unwrap().asked = at;
+		let an_interval_ago = || Instant::now().checked_sub(RECONCILE_INTERVAL).unwrap();
+		asked_at(an_interval_ago());
+		assert_eq!(generation_turn(&fed).await, 0, "no stop is open");
+
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		// Both entries receive the Card's work before they ask the Node.
 		saved
@@ -1427,31 +1421,55 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let deploy_scope = TenancyScope::Deployment(DeploymentScopeReason::GenerationReconcile);
-		// The generation loop asks for the stops at once, reads the team again
-		// after its own events, and then leaves it alone until something moves.
-		let mut visited = Vec::new();
-		for _ in 0..5 {
-			visited.push(
-				crate::database::test_root(async |outside| {
-					reconcile_node_stops(outside, &fed).await
-				})
-				.await
-				.unwrap(),
-			);
+		let confirmed = async |task: Uuid| {
+			events(&store, &scope, &stream).await.iter().any(
+				|event| matches!(event.change, Change::NodeStopConfirmed { task: of } if of == task),
+			)
+		};
+		// A new stop is asked for at once: the Task that no Node claimed ends.
+		assert_eq!(generation_turn(&fed).await, 1);
+		assert!(confirmed(node_open_task.id).await);
+		// The loop reads the team again after its own events until none is new.
+		let mut turns = Vec::new();
+		for _ in 0..4 {
+			turns.push(generation_turn(&fed).await);
 		}
-		assert_eq!((visited[0], visited[4]), (1, 0), "{visited:?}");
-		// Second pass must not duplicate EndWarningRecorded or NodeStopConfirmed.
+		assert_eq!(turns[3], 0, "{turns:?}");
+
+		// While the Node has time to answer, other events do not repeat the stop.
+		let in_time = Instant::now() + RECONCILE_INTERVAL;
+		asked_at(in_time);
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut team = read(&mut *tx, card).await.unwrap().unwrap();
+		team.append_in(
+			&store,
+			&mut *tx,
+			Change::Routed(aidash_domain::topology::journal::Route::HandedOff {
+				text: "More".into(),
+			}),
+			"handoff-again".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(generation_turn(&fed).await, 1, "the Journal moved");
+		assert_eq!(node_work()[&card].asked, in_time);
+		// A Node that left the stop unanswered for an interval is asked again.
+		asked_at(an_interval_ago());
+		let now = Instant::now();
+		assert_eq!(generation_turn(&fed).await, 1, "the stop is overdue");
+		assert!(node_work()[&card].asked >= now);
+		// Another pass must not duplicate EndWarningRecorded or NodeStopConfirmed.
 		crate::database::test_root(async |outside| {
 			reconcile_subnode(outside, &fed, &deploy_scope, card).await
 		})
 		.await
 		.unwrap();
 
-		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
-		tx.commit().await.unwrap();
-
-		assert!(events.iter().any(|ev| matches!(
+		let written = events(&store, &scope, &stream).await;
+		assert!(written.iter().any(|ev| matches!(
 			ev.change,
 			Change::RunEnded {
 				run,
@@ -1459,11 +1477,7 @@ mod tests {
 				phase: RunPhase::Failed,
 			} if run == worker_run && task == worker_task.id
 		)));
-		assert!(events.iter().any(|ev| matches!(
-			ev.change,
-			Change::NodeStopConfirmed { task } if task == node_open_task.id
-		)));
-		let warn_count = events
+		let warn_count = written
 			.iter()
 			.filter(|ev| {
 				matches!(
@@ -1486,5 +1500,12 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(open_task_after.status, TaskStatus::Cancelled);
+
+		// Once the Node ends the claimed Task, its stop waits for no interval.
+		asked_at(Instant::now() + RECONCILE_INTERVAL);
+		assert!(!confirmed(node_claimed_task.id).await);
+		node_reports(&store, &scope, node_claimed_task.id, TaskStatus::Failed).await;
+		assert_eq!(generation_turn(&fed).await, 1, "a Node Task ended");
+		assert!(confirmed(node_claimed_task.id).await);
 	}
 }
