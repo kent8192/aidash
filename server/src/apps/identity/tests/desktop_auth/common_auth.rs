@@ -19,6 +19,8 @@ use std::sync::{
 };
 use tokio_stream::wrappers::TcpListenerStream;
 
+/// Signals that an interactive call started, and what lets it answer.
+type InteractiveBarrier = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 #[derive(Clone)]
 struct AuthenticationPeer {
 	source: Uuid,
@@ -29,8 +31,7 @@ struct AuthenticationPeer {
 	global_logout: Arc<AtomicBool>,
 	method_count_reads: Arc<AtomicUsize>,
 	interactive_calls: Arc<AtomicUsize>,
-	interactive_barrier:
-		Arc<std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>,
+	interactive_barrier: Arc<std::sync::Mutex<Option<InteractiveBarrier>>>,
 	lifecycle: Arc<std::sync::Mutex<Lifecycle>>,
 }
 #[derive(Default)]
