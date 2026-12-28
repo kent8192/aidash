@@ -2708,6 +2708,16 @@ class RunInputWritesTests(unittest.TestCase):
         self.assertIn("authorization_run_outputs", error)
         self.assertIn("ADR 0221", error)
 
+    def test_drive_reads_have_one_writer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        insert = 'Query::insert().into_table(Alias::new("drive_run_reads"));\n'
+        tree.write(static_checks.DRIVE_READS_WRITER, insert)
+        tree.write("server/src/apps/collections/aidash_data.rs", insert)
+        [error] = static_checks.check_run_input_writes(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/collections/aidash_data.rs:1:"), error)
+        self.assertIn(static_checks.DRIVE_READS_WRITER, error)
+
     def test_writer_and_tests_and_selects_pass(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

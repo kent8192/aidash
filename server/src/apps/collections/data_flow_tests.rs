@@ -28,13 +28,9 @@ const TENANT: &str = "acme";
 const TOOL: &str = "acme.reports.router";
 const TOPIC: &str = "topic:reports.follow.*";
 
-/// Registers `id` at `version` with these flows. Every declared effect is there.
-pub(super) async fn seed_tool(
-	env: &TestEnv,
-	node: &str,
-	(id, version): (&str, &str),
-	flows: Value,
-) {
+/// Registers `id` at `version` with these flows and approves it in the default
+/// Node. Every declared effect is there.
+pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows: Value) {
 	let mut effects = vec![
 		"records:read".to_owned(),
 		"records:write".to_owned(),
@@ -54,9 +50,11 @@ pub(super) async fn seed_tool(
 		}],
 	}))
 	.unwrap();
-	let mut tool = aidash_application::apps::bundled_tool_entries(&manifest, node, |_| {
-		Some("raise SystemExit('node')".into())
-	})
+	let mut tool = aidash_application::apps::bundled_tool_entries(
+		&manifest,
+		env.federation.config.deployment.as_str(),
+		|_| Some("raise SystemExit('node')".into()),
+	)
 	.unwrap()
 	.remove(0);
 	tool.id = id.to_owned();
@@ -71,6 +69,18 @@ pub(super) async fn seed_tool(
 	.bind(id)
 	.bind(version)
 	.bind(serde_json::to_value(&tool).unwrap())
+	.execute(env.driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_catalog \
+		 (tenant, node, entry_id, entry_version, enabled, carry_over, scope, revision) \
+		 VALUES ($1, $2, $3, $4, true, false, 'node', 1)",
+	)
+	.bind(TENANT)
+	.bind(NodeName::derived(TENANT).as_str())
+	.bind(id)
+	.bind(version)
 	.execute(env.driver())
 	.await
 	.unwrap();
@@ -258,7 +268,7 @@ impl World {
 			{"read": ["aidash:tasks"], "to": "collection:measurement", "coverage": "complete"},
 		]);
 		for version in ["1.0.0", "1.1.0"] {
-			seed_tool(&env, &a, (TOOL, version), flows.clone()).await;
+			seed_tool(&env, (TOOL, version), flows.clone()).await;
 		}
 		let mut made = Vec::new();
 		for name in ["follow", "measurement"] {
@@ -634,7 +644,13 @@ async fn a_measurement_is_about_every_task_of_the_tenant_or_nothing(
 		next.read_everything(1000, 1).await["errors"],
 		unapproved["errors"]
 	);
-	assert_eq!(next.outputs().await, ALL);
+	// It read nothing either, so it may write all but the measurement.
+	assert_eq!(
+		next.outputs().await,
+		ALL.into_iter()
+			.filter(|out| *out != "measurement")
+			.collect::<Vec<_>>()
+	);
 }
 
 #[rstest]
@@ -664,7 +680,7 @@ async fn a_duty_from_an_app_reads_no_further_than_its_placement(
 		&world.alice,
 		Method::POST,
 		"/api/app-placements",
-		json!({"app_id": "aidash.collection-view", "scope": "tenant", "name": "Board",
+		json!({"app_id": "aidash.reports", "scope": "tenant", "name": "Board",
 			"allowed_nodes": [world.a, world.b], "settings": {}}),
 	)
 	.await;
@@ -769,7 +785,7 @@ async fn looking_for_a_budget_of_the_tenant_and_finding_none_is_a_read(
 		{"read": read, "to": "bell"},
 		{"read": read, "to": "collection:follow"},
 	]);
-	seed_tool(&world.env, &world.a, tool, flows).await;
+	seed_tool(&world.env, tool, flows).await;
 	approve(&world.env, &world.a, tool, ("tenant", "bell"), None).await;
 	for query in [
 		"{ spend { total items { id } } }",

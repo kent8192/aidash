@@ -2575,7 +2575,7 @@ async fn live_openrouter_thread_attachment(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		"research",
 		"1.0.1",
-	)] = json!({"kind":"agent"});
+	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	let (status, body) = common::post(
 		&app,
 		&common::administrator_token(&f.store.pool).await,

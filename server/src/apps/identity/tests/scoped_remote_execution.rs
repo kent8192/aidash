@@ -11,6 +11,8 @@ mod command_refusals;
 use aidash_server_test_support::fixtures as common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
+#[path = "scoped_remote_execution/goal_edits.rs"]
+mod goal_edits;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
 #[path = "scoped_remote_execution/outside_versions.rs"]
@@ -342,6 +344,8 @@ impl Pair {
 /// Every scoped worker step performs peer calls, so served work distinguishes
 /// a slowly progressing Run from a stalled one independently of host speed.
 struct PeerActivity {
+	/// Hold a completed activation response before the Home can record it.
+	activation_reply: std::sync::OnceLock<(Notify, Notify)>,
 	legacy_home: std::sync::OnceLock<()>,
 	origin: std::time::Instant,
 	served: AtomicUsize,
@@ -398,6 +402,7 @@ impl SpoolProbe {
 impl PeerActivity {
 	fn new() -> Self {
 		Self {
+			activation_reply: std::sync::OnceLock::new(),
 			legacy_home: std::sync::OnceLock::new(),
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
@@ -487,10 +492,21 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 				}
 			}
 		}
+		let activation = request
+			.uri
+			.path()
+			.starts_with("/federation/v0.1/scoped/execution/admissions/")
+			&& request.uri.path().ends_with("/activate");
 		let legacy = self.0.legacy_home.get().is_some()
 			&& request.uri.path().ends_with("/scoped/execution/commands")
 			&& request.json::<Value>().unwrap()["operation"] == "run_message_delivery_capability";
 		let mut response = next.handle(request).await;
+		if activation && let Some((entered, release)) = self.0.activation_reply.get() {
+			entered.notify_one();
+			tokio::time::timeout(std::time::Duration::from_secs(15), release.notified())
+				.await
+				.expect("release the activation response");
+		}
 		// Only downgrade the advertisement after the Home authorizes the request.
 		if legacy
 			&& response
@@ -11742,7 +11758,10 @@ mod scoped_peer_composition {
 		embedding_provider: BoxFuture<'static, EmbeddingProvider>,
 	) -> BoxFuture<'static, ScopedInfrastructure> {
 		async move {
-			let (model, source, receiver) = tokio::join!(scoped_model, source, receiver);
+			let model = scoped_model.await;
+			// Each start opens a root, and a task may hold only one at a time.
+			let source = source.await;
+			let receiver = receiver.await;
 			ScopedInfrastructure {
 				model_state: model.state,
 				model_server: model.server,

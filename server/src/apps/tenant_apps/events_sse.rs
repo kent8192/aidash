@@ -189,9 +189,11 @@ impl Position {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let Some(last) = self.running.replace(running.clone()) else {
-			return Ok(Vec::new());
-		};
+		// The first look remembers what a later one would find again, and tells nothing.
+		let last = self
+			.running
+			.replace(running.clone())
+			.unwrap_or_else(|| running.clone());
 		let version = |name: &'static str| Expr::col((Alias::new("v"), Alias::new(name)));
 		let collection = |name: &'static str| Expr::col((Alias::new("c"), Alias::new(name)));
 		// A savepoint writes under a younger ID than its transaction's own, so what
