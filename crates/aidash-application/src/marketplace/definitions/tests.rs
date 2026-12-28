@@ -1065,13 +1065,19 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		}],
 		lineage: BTreeSet::new(),
 	};
+	// A new installation binds the tools at the versions this build registers.
+	let exposure_version = aidash_domain::registry::bindings::QualifiedRef::builtin(
+		"aidash://receiver",
+		"capability_load",
+	)
+	.version;
 	let seed_builtins = |node: &str, model: Entry| {
 		let mut entries = BTreeMap::from([("model".into(), model)]);
 		for builtin in crate::test_support::builtin_entries(node) {
 			if !matches!(
 				builtin.id.as_str(),
 				"aidash.capability_describe" | "aidash.capability_load"
-			) || builtin.version == "1.1.0"
+			) || builtin.version == exposure_version
 			{
 				entries.entry(builtin.id.clone()).or_insert(builtin);
 			}
@@ -1122,7 +1128,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	{
 		assert_eq!(
 			binding["target"],
-			json!({"registry_deployment":"aidash://receiver","id":id,"version":"1.1.0"})
+			json!({"registry_deployment":"aidash://receiver","id":id,"version":exposure_version})
 		);
 	}
 	assert!(deps.contains(&r("model")));
@@ -1197,7 +1203,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 	);
 
 	// 3. Same-deployment frozen pre-0138 package with explicit 1.0.0 describe/load
-	// pins re-pins them to 1.1.0 against the receiving tenant's seeded built-ins.
+	// pins re-pins them to the current versions against the receiving tenant's seeded built-ins.
 	let local_node = "aidash://local";
 	let mut frozen_local = pre_0138_revision_entry;
 	frozen_local.config["bindings"] = json!([
@@ -1265,7 +1271,7 @@ async fn private_context_and_frozen_package_resolution_handle_pre_0138_deferred_
 		matches!(
 			b["target"]["id"].as_str(),
 			Some("aidash.capability_describe" | "aidash.capability_load")
-		) && b["target"]["version"] == "1.1.0"
+		) && b["target"]["version"] == exposure_version
 	}));
 
 	// Caller-supplied retired budget keys in `config` must still be strictly rejected.

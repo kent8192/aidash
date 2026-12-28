@@ -117,7 +117,11 @@ impl MappingRepository for Repository<'_> {
 				.map_or("deployment_administrator".to_owned(), |administrator| {
 					format!("oidc:{}", administrator.identity_id)
 				});
+			let checks =
+				crate::authorization::identity::OriginChecks::credentials(outside, pool, scope)
+					.await?;
 			pool.scoped_boxed(outside, scope, move |tx, _within| {
+				tx.origins = checks;
 				Box::pin(async move {
 					if !enabled {
 						crate::transactions::authority::control(tx).await?;

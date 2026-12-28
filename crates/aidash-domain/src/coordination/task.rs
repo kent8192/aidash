@@ -23,6 +23,7 @@ pub enum TaskRefusal {
 	/// Inside a Subnode, only existing members take its Tasks.
 	NoMemberMatches,
 	DelegatedUnderOtherAuthority,
+	RemoteGoalPinned,
 	/// The target Node acted, or may have, and a later step failed. `task` is the Task the
 	/// call was delegating, where the tool knows it.
 	DelegationUnrecorded {
@@ -71,6 +72,13 @@ impl Explain for TaskRefusal {
 			Self::DelegatedUnderOtherAuthority => Explanation::new(
 				agent_code!("delegated_under_other_authority"),
 				statement!("The Task was already delegated under a different authority."),
+				SameCall::FailsAgain,
+			),
+			Self::RemoteGoalPinned => Explanation::new(
+				agent_code!("remote_goal_pinned"),
+				statement!(
+					"Changing this Goal would invalidate the active Remote Grant. The Task is unchanged."
+				),
 				SameCall::FailsAgain,
 			),
 			Self::DelegationUnrecorded { task, words } => Explanation::new(

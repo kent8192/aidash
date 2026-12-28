@@ -2780,15 +2780,23 @@ RUN_INPUT_TABLES = (
     "authorization_run_outputs",
     "authorization_run_inputs",
     "authorization_publications",
+    "drive_run_reads",
 )
 RUN_INPUT_MODELS = {
     "AuthorizationRunRead": "authorization_run_reads",
     "AuthorizationRunOutput": "authorization_run_outputs",
     "AuthorizationRunInput": "authorization_run_inputs",
     "AuthorizationPublication": "authorization_publications",
+    "DriveRunReadsRow": "drive_run_reads",
 }
 RUN_INPUTS_WRITER = "server/src/apps/identity/services/run_inputs.rs"
 READ_DEPENDENCIES = "server/src/apps/identity/models/read_dependencies.rs"
+DRIVE_READS_WRITER = "server/src/apps/drives/repository.rs"
+# Files that write one of these tables next to the Run Inputs it needs.
+RUN_INPUT_TABLE_WRITERS = {
+    READ_DEPENDENCIES: {"authorization_run_reads"},
+    DRIVE_READS_WRITER: {"drive_run_reads"},
+}
 PROTECTED_TABLES = (*RUN_INPUT_TABLES, "messages")
 PROTECTED_MODELS = {**RUN_INPUT_MODELS, "Message": "messages", "MessageRecord": "messages"}
 RAW_INSERT = re.compile(
@@ -2857,18 +2865,17 @@ def protected_inserts(cleaned):
 
 
 def check_run_input_writes(root):
-    """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only (ADR 0221)."""
+    """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only, and drives/repository.rs Drive reads only (ADR 0221)."""
     errors = []
     for rel, path in rust_files_under(root, "server/src"):
         if rel == RUN_INPUTS_WRITER or is_test_rs(rel):
             continue
-        allowed_tables = {"authorization_run_reads"} if rel == READ_DEPENDENCIES else set()
+        allowed_tables = RUN_INPUT_TABLE_WRITERS.get(rel, set())
         cleaned = strip_cfg_test_items(strip_rust_comments(path.read_text()))
         for line, table in protected_inserts(cleaned):
             if table in RUN_INPUT_TABLES and table not in allowed_tables:
-                errors.append(
-                    f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0221)"
-                )
+                writer = DRIVE_READS_WRITER if table == "drive_run_reads" else RUN_INPUTS_WRITER
+                errors.append(f"{rel}:{line}: do not insert into {table} outside {writer} (ADR 0221)")
     return errors
 
 

@@ -1987,3 +1987,10 @@ both tables and their history. Drain pending verifications and reviews first.
 control changes that omit the revision increment. Upgrade all Run writers to
 supply the source and increment the revision before applying this migration.
 Rollback restores the implicit revision increment and system attribution of 0076. It leaves recorded control decisions unchanged.
+
+`execution/0345`, `federation/0035`, `identity/0205`, `knowledge/0092`,
+`workspaces/0171` and, in the Enterprise build, `billing/0009` (all named
+`declared_model_state`, #2262) bring the ORM state in line with the registered
+models. They are state-only: PostgreSQL keeps every index, foreign key and check
+that the models leave undeclared, and gets no new check for the typed state
+columns.

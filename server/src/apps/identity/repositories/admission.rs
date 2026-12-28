@@ -279,9 +279,41 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			let identity_id = identity;
 			let mapping_id = mapping;
 			let policy = access.tx.pool().dashboard_policy();
-			let binding = match policy.and_then(|policy| policy.authority) {
-				Some(authority) => Some(authority.origin_binding(identity_id).await?),
-				None => None,
+			let binding = if policy.is_some_and(|p| p.authority.is_some()) {
+				use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+				let keys = vec![LockKey::Uuid(mapping_id)];
+				let resource = LockResource::DashboardMappings;
+				let behavior = lock_order::late_in(&mut **access.tx, resource, &keys).await?;
+				// orm-query-exception: keep the checked mapping revision locked through admission.
+				let query = Query::select()
+					.column(Alias::new("revision"))
+					.from(Alias::new("dashboard_mappings"))
+					.and_where(Expr::col("id").eq(Expr::value(mapping_id)))
+					.and_where(Expr::col("identity_id").eq(Expr::value(identity_id)))
+					.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+					.and_where(Expr::col("enabled").eq(true))
+					.to_owned();
+				let (revision,): (i64,) = lock_order::queries::query_optional_columns(
+					&mut **access.tx,
+					resource,
+					keys,
+					LockMode::Share,
+					behavior,
+					query,
+					&["revision"],
+				)
+				.await?
+				.ok_or(crate::Error::Unauthorized)?;
+				Some(
+					access
+						.tx
+						.origins
+						.as_ref()
+						.ok_or(crate::Error::IdentityStatusUnavailable)?
+						.source(identity_id, mapping_id, revision)?,
+				)
+			} else {
+				None
 			};
 			let account_id = binding.as_ref().and_then(|binding| binding.account_id);
 			let source_epoch = binding

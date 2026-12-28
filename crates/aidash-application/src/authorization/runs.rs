@@ -3,7 +3,7 @@
 //! their own check where a Subject's content-free management route answers them.
 use crate::{
 	Error, OutsideTx, Result,
-	ports::authorization::runs::{RunControlRepository, RunControlScope},
+	ports::authorization::runs::{ControlPurpose, RunControlRepository, RunControlScope},
 };
 use aidash_domain::ForbiddenReason;
 use aidash_domain::{RunInspection, run_state::RunReadsBlock};
@@ -14,6 +14,7 @@ use uuid::Uuid;
 async fn with_run_control(
 	repository: &dyn RunControlRepository,
 	outside: &mut OutsideTx,
+	purpose: ControlPurpose,
 	work: impl for<'s> FnOnce(
 		&'s mut dyn RunControlScope,
 	) -> futures_util::future::BoxFuture<'s, Result<RunInspection>>
@@ -25,6 +26,7 @@ async fn with_run_control(
 	repository
 		.with_scope(
 			outside,
+			purpose,
 			Box::new(move |scope, _within| {
 				Box::pin(async move {
 					let run = work(scope).await?;
@@ -45,9 +47,12 @@ pub async fn resume(
 	outside: &mut OutsideTx,
 	id: Uuid,
 ) -> Result<RunInspection> {
-	let run = with_run_control(repository, outside, move |scope| {
-		Box::pin(resume_in(scope, id))
-	})
+	let run = with_run_control(
+		repository,
+		outside,
+		ControlPurpose::MayRenew,
+		move |scope| Box::pin(resume_in(scope, id)),
+	)
 	.await?;
 	repository.committed(&run);
 	repository.notify();
@@ -59,9 +64,12 @@ pub async fn recompact(
 	id: Uuid,
 	pause_id: Uuid,
 ) -> Result<RunInspection> {
-	let run = with_run_control(repository, outside, move |scope| {
-		Box::pin(recompact_in(scope, id, pause_id))
-	})
+	let run = with_run_control(
+		repository,
+		outside,
+		ControlPurpose::MayRenew,
+		move |scope| Box::pin(recompact_in(scope, id, pause_id)),
+	)
 	.await?;
 	repository.committed(&run);
 	repository.notify();
@@ -73,7 +81,7 @@ pub async fn authorize_run(
 	outside: &mut OutsideTx,
 	id: Uuid,
 ) -> Result<RunInspection> {
-	with_run_control(repository, outside, move |scope| {
+	with_run_control(repository, outside, ControlPurpose::Inspect, move |scope| {
 		Box::pin(authorize(scope, id))
 	})
 	.await
@@ -228,9 +236,12 @@ pub async fn decline_call(
 	rest_of_run: bool,
 ) -> Result<RunInspection> {
 	let call = call.to_owned();
-	let run = with_run_control(repository, outside, move |scope| {
-		Box::pin(async move { decline_call_in(scope, id, &call, rest_of_run).await })
-	})
+	let run = with_run_control(
+		repository,
+		outside,
+		ControlPurpose::MayRenew,
+		move |scope| Box::pin(async move { decline_call_in(scope, id, &call, rest_of_run).await }),
+	)
 	.await?;
 	repository.committed(&run);
 	repository.notify();

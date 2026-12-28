@@ -1,7 +1,7 @@
 //! Exercise the same attachment service the HTTP route calls, including
 //! credential checks, policy locks, real PNG decoding and durable publication.
 use super::*;
-use crate::database::test_root;
+use crate::database::{fixture::PoolFixture as _, test_root};
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
 	authorization::Authorization,
@@ -766,4 +766,245 @@ async fn delegated_user_keeps_authority_through_decoding(#[future] database: Dat
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	let attached = paused.resume().await.unwrap();
 	upload.assert_published(&db, attached.id).await;
+}
+
+/// A moved Node's own bearer reads on that Node while home is unreachable. Every
+/// other request asks home before it opens a transaction.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_node_owned_bearer_reads_without_its_home_cell(#[future] database: DatabaseFixture) {
+	use crate::authorization::identity::HomeBinding;
+
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let mut policy =
+		test_root(async |outside| upload.authorization.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
+	policy.bundle.subjects.insert(
+		"ci".into(),
+		serde_json::from_value(serde_json::json!({"kind":"service", "node":node})).unwrap(),
+	);
+	upload
+		.authorization
+		.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let token =
+		crate::tenant_roots::subject_credential(&upload.channels.runtime.store, "acme", "ci").await;
+	let actor = test_root(async |outside| upload.authorization.authenticate(outside, &token).await)
+		.await
+		.unwrap();
+	let (Actor::Subject(service), Actor::Subject(user)) = (&actor, &upload.channels.actor) else {
+		unreachable!()
+	};
+	// No endpoint is configured for the home Cell.
+	let store = &mut upload.channels.runtime.store;
+	store.cells = Arc::new(crate::database::cells::Cells::new([]));
+	let store = &*store;
+	let check = async |identity: &crate::authorization::identity::SubjectIdentity, read| {
+		test_root(async |outside| {
+			identity
+				.check_home_binding(outside, store, &store.pool, "away", read)
+				.await
+		})
+		.await
+	};
+
+	let binding = check(service, true).await.unwrap();
+	assert!(matches!(binding, HomeBinding::NodeOwned));
+	for (identity, read) in [(service, false), (user, true), (user, false)] {
+		assert!(matches!(
+			check(identity, read).await,
+			Err(Error::Unavailable(_))
+		));
+	}
+
+	let scope = service.tenancy().unwrap();
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let (snapshot, authority) = service
+		.lock_on_copy(binding, store, &mut *tx, node.as_str(), "away")
+		.await
+		.unwrap();
+	assert!(snapshot.bundle.subjects.contains_key("ci"));
+	assert!(authority.is_none());
+	tx.rollback().await.unwrap();
+
+	// A subject that stopped belonging to the Node after the check is refused,
+	// because nothing asked home about it.
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let refused = user
+		.lock_on_copy(
+			HomeBinding::NodeOwned,
+			store,
+			&mut *tx,
+			node.as_str(),
+			"away",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Unavailable(_))));
+	tx.rollback().await.unwrap();
+}
+
+/// Confirms every identity as it was when its Mapping was made.
+struct Confirmed;
+
+#[async_trait::async_trait]
+impl aidash_application::ports::accounts::Authority for Confirmed {
+	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+		Ok(())
+	}
+	async fn validate_origin(&self, _: Uuid) -> aidash_application::Result<()> {
+		Ok(())
+	}
+	async fn origin_binding(
+		&self,
+		identity_id: Uuid,
+	) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+		Ok(aidash_domain::accounts::DurableOrigin {
+			identity_id,
+			account_id: Some(identity_id),
+			suspension_epoch: Some(3),
+			source_disable_epoch: Some(2),
+		})
+	}
+	async fn validate_bound_origin(
+		&self,
+		_: &aidash_domain::accounts::DurableOrigin,
+	) -> aidash_application::Result<()> {
+		Ok(())
+	}
+}
+
+/// A message on a moved Node can continue a Root Task, and the new Run saves
+/// the identity behind it. The serving transaction must hold that answer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_post_on_a_moved_node_can_admit_a_run(#[future] database: DatabaseFixture) {
+	use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Actor::Subject(identity) = &upload.channels.actor else {
+		unreachable!()
+	};
+	let (person, mapping) = (Uuid::new_v4(), Uuid::new_v4());
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	// One database stands for both Cells: the Node moved to `second`, and the
+	// Tenant's home stayed on `default`.
+	let mut tx = db.begin_fixture().await;
+	for change in [
+		Query::insert()
+			.into_table(Alias::new("dashboard_identities"))
+			.columns(["id", "issuer", "subject", "last_valid_at"].map(Alias::new))
+			.values_panic([
+				Expr::value(person),
+				Expr::value("upstream"),
+				Expr::value("alice"),
+				Expr::value(chrono::Utc::now()),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("dashboard_mappings"))
+			.columns(
+				[
+					"id",
+					"identity_id",
+					"tenant",
+					"subject",
+					"credential_id",
+					"enabled",
+					"revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(mapping),
+				Expr::value(person),
+				Expr::value("acme"),
+				Expr::value("alice"),
+				Expr::value(identity.credential_id),
+				Expr::value(true),
+				Expr::value(1_i64),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("cell_directory_cells"))
+			.columns([Alias::new("name")])
+			.values_panic([Expr::value("second")])
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table(Alias::new("node_names"))
+			.value(Alias::new("cell"), "second")
+			.value(Alias::new("cell_generation"), 1_i64)
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("cell_node_copies"))
+			.columns(
+				[
+					"node",
+					"tenant",
+					"move_key",
+					"phase",
+					"home_seen_at",
+					"shared_revision",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(node.as_str()),
+				Expr::value("acme"),
+				Expr::value("moved-to-second"),
+				Expr::value("active"),
+				Expr::value(chrono::Utc::now()),
+				Expr::value(Uuid::new_v4()),
+			])
+			.to_string(PostgresQueryBuilder),
+	] {
+		native::query(&change).execute(&mut *tx).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let store = &mut upload.channels.runtime.store;
+	store.cells = Arc::new(crate::database::cells::Cells::new([(
+		"second".to_owned(),
+		db.url.clone(),
+	)]));
+	store.pool = store
+		.pool
+		.clone()
+		.with_dashboard_policy(Some(AccountPolicy {
+			issuers: Arc::new(Issuer("upstream".into())),
+			authority: Some(Arc::new(Confirmed)),
+			personal_tenants: false,
+			demo_data: false,
+		}));
+
+	let admitted = test_root(async |outside| {
+		upload
+			.channels
+			.with_open(
+				outside,
+				upload.thread,
+				"message.create",
+				false,
+				async |_, lease, _| {
+					let origins = lease.access_mut().tx.origins.clone();
+					origins
+						.expect("the serving transaction carries the checks")
+						.source(person, mapping, 1)
+				},
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	assert_eq!(admitted.identity_id, person);
+	assert_eq!(admitted.suspension_epoch, Some(3));
 }
