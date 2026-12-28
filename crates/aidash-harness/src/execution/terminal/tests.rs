@@ -5,7 +5,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
-use std::sync::Mutex;
 use uuid::Uuid;
 
 struct Scope {
@@ -338,44 +337,4 @@ async fn lost_authority_pauses_instead_of_settling_failure(
 	assert_eq!(scope.paused, Some(expected));
 	assert_eq!(scope.finished, None);
 	assert_eq!(scope.calls, ["pause"]);
-}
-
-struct Repository {
-	run: RunMetadata,
-	calls: Mutex<Vec<&'static str>>,
-}
-#[async_trait]
-impl TerminalRepository for Repository {
-	async fn claim_failure(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Uuid,
-		_: i32,
-	) -> Result<Option<Box<dyn FailureScope>>> {
-		Ok(None)
-	}
-	async fn pending_inputs(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-	) -> Result<Option<RunMetadata>> {
-		Ok(Some(self.run.clone()))
-	}
-	async fn deliver_inputs(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		run: &RunMetadata,
-	) -> Result<()> {
-		assert_eq!(run.id, self.run.id);
-		self.calls.lock().unwrap().push("deliver");
-		Err(Error::Unavailable("Home unavailable".into()))
-	}
-	async fn defer_inputs(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		run: Uuid,
-	) -> Result<()> {
-		assert_eq!(run, self.run.id);
-		self.calls.lock().unwrap().push("defer");
-		Ok(())
-	}
 }

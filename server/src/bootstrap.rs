@@ -1657,10 +1657,6 @@ mod app_api_address_tests {
 		}
 	}
 }
-#[cfg(test)]
-mod database_failure_tests {
-	use super::*;
-}
 
 /// Bind the policy use case to the same PostgreSQL pool used by HTTP and workers.
 pub fn authorization(

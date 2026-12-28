@@ -288,11 +288,3 @@ impl Access {
 		Ok(())
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_domain::policy::Resource;
-	use serde_json::json;
-	use std::collections::BTreeSet;
-}

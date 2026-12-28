@@ -1,25 +1,11 @@
 use super::*;
 use rstest::rstest;
-use std::collections::BTreeSet;
 
 const PLUGIN_SCHEMA_TEXT: &str = include_str!("../schemas/1.0.0/plugin.schema.json");
 const MCP_SCHEMA_TEXT: &str = include_str!("../schemas/1.0.0/mcp.schema.json");
 
 fn schema(text: &str) -> Value {
 	serde_json::from_str(text).unwrap()
-}
-
-fn property_names(object: &Value) -> BTreeSet<String> {
-	object["properties"]
-		.as_object()
-		.unwrap()
-		.keys()
-		.cloned()
-		.collect()
-}
-
-fn names(keys: &[&str]) -> BTreeSet<String> {
-	keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
 fn validator(text: &str) -> jsonschema::Validator {

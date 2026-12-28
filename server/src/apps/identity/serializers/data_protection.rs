@@ -56,9 +56,3 @@ impl<'de> Deserialize<'de> for Update {
 		})
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::Update;
-	use serde_json::json;
-}

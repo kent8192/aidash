@@ -59,6 +59,3 @@ pub enum Answer {
 	AllowOnce,
 	RejectOnce,
 }
-
-#[cfg(test)]
-mod tests {}

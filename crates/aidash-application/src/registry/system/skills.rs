@@ -86,30 +86,6 @@ pub fn definitions() -> Result<Vec<Entry>> {
 	])
 }
 
-/// The SHA-256 digest of every version of `configuring-apps-and-scripts`, oldest
-/// first (`SKILL.md` plus sorted chapter files, each framed as
-/// `<name>\0<bytes>\0`). A Registry keeps a version it was given, so changed files
-/// need a new entry here and never another digest for an old one.
-#[cfg(test)]
-const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
-	(
-		"1.0.0",
-		"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5",
-	),
-	(
-		"1.1.0",
-		"67bb1043687e2c4638ca95537e0cfe1d6ea3fbbb8dcada937ec2777276e86695",
-	),
-	(
-		"1.2.0",
-		"f78937d7ed4968c23af508583cb036223ca82d291679d8252eba04319418f667",
-	),
-	(
-		"1.3.0",
-		"ae9b4cf7cae8450bfa3b659b0991ea6638d649483137f68c2b717b9834e84c32",
-	),
-];
-
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
 	macro_rules! file {

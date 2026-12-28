@@ -170,33 +170,6 @@ fn transient_failures_retry_until_the_budget_then_fail_keeping_the_copy() {
 	assert_eq!(script.tree_state(C1), MaterializationState::Failed);
 }
 
-/// A Stint copy whose tree is pending when the volume vanishes after the
-/// Task ended: the Layer recovers from that copy.
-fn recovering_with_pending_tree() -> (Script, CheckpointKey, Uuid) {
-	let key = CheckpointKey::Stint(Uuid::from_u128(9));
-	let mut script = Script::running();
-	script.run(
-		Event::StintEnded {
-			stint_id: Uuid::from_u128(9),
-		},
-		2,
-	);
-	script.see(uploaded(key, "s9"), 3);
-	let stint = script.id_of(key);
-	assert_eq!(script.request(stint, 3), None);
-	script.run(Event::TaskEnded { stop_at: at(4) }, 4);
-	script.stopped(5);
-	script.see(
-		ObservationKind::VolumeGone {
-			claim_uid: Some("c1".into()),
-		},
-		6,
-	);
-	assert_eq!(script.slot.layer.state, LayerState::Recovering);
-	assert_eq!(script.tree_state(stint), MaterializationState::Pending);
-	(script, key, stint)
-}
-
 #[test]
 fn a_final_copy_materializes_once_the_seam_names_it() {
 	let mut script = Script::running();

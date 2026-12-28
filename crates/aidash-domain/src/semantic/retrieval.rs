@@ -74,7 +74,6 @@ pub fn provenance(source: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
 
 	fn result(unconfirmed: Vec<crate::unconfirmed::Unconfirmed>) -> SearchResult {
 		SearchResult {

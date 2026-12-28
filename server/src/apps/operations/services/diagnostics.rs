@@ -69,6 +69,3 @@ impl CapabilityCommand for Diagnostics {
 		Ok(())
 	}
 }
-
-#[cfg(test)]
-mod tests {}

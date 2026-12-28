@@ -44,6 +44,3 @@ pub fn former(operation: &str) -> Option<&'static str> {
 pub fn is(name: &str, operation: &str) -> bool {
 	current(name) == current(operation)
 }
-
-#[cfg(test)]
-mod tests {}

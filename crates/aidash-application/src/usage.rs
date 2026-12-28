@@ -110,17 +110,3 @@ pub async fn require(admission: &dyn Admission, tenant: &str, work: Work) -> Res
 		Verdict::Refuse(refusal) => Err(crate::Error::Refused(refusal.code)),
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	struct Refuses;
-
-	#[async_trait]
-	impl Admission for Refuses {
-		async fn admit(&self, _: &str, _: Work) -> Result<Verdict> {
-			Ok(Verdict::refuse("suspended"))
-		}
-	}
-}

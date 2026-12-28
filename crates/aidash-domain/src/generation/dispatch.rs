@@ -40,6 +40,3 @@ pub struct FinalizeInput {
 	pub usage: Usage,
 	pub result: Finalization,
 }
-
-#[cfg(test)]
-mod tests {}

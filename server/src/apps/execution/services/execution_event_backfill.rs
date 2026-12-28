@@ -35,6 +35,3 @@ pub(crate) fn backward() -> String {
 		.to_string(PostgresQueryBuilder);
 	format!("{DEPLOYMENT_SCOPE}{update};\n")
 }
-
-#[cfg(test)]
-mod tests {}

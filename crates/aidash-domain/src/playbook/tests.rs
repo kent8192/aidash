@@ -120,13 +120,6 @@ fn errors(value: &Value) -> Vec<Violation> {
 	}
 }
 
-fn decode_error(value: &Value) -> Vec<Violation> {
-	match Playbook::decode(&value.to_string()) {
-		Ok(_) => panic!("the document must not decode: {value}"),
-		Err(violations) => violations,
-	}
-}
-
 fn has(errors: &[Violation], rule: Rule, code: &str, path: &str) {
 	assert!(
 		errors

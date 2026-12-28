@@ -150,10 +150,3 @@ pub(super) async fn settle(
 	.await;
 	result
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceCandidate};
-	use aidash_domain::registry::bindings::QualifiedRef;
-}

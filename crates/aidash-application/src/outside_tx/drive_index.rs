@@ -80,6 +80,3 @@ pub async fn with_single_send<T>(work: impl AsyncFnOnce(DrivePersonalIndexSend) 
 	};
 	work(token).await
 }
-
-#[cfg(test)]
-mod tests {}

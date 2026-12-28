@@ -97,31 +97,3 @@ async fn a_copy_that_no_longer_matches_the_definition_conflicts(#[case] change: 
 		"{error:?}"
 	);
 }
-
-struct WithoutPlugins(Catalog);
-#[async_trait]
-impl BindingCatalog for WithoutPlugins {
-	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
-		self.0.definition(reference).await
-	}
-	async fn installation(
-		&mut self,
-		projection: &aidash_domain::registry::Projection,
-	) -> Result<()> {
-		self.0.installation(projection).await
-	}
-	async fn source(&mut self, definition: &Entry) -> Result<()> {
-		self.0.source(definition).await
-	}
-}
-
-async fn admit(catalog: &mut WithoutPlugins, config: &AgentBindings) -> Result<BindingSnapshot> {
-	resolve(
-		catalog,
-		&providers(),
-		reference("agent"),
-		&agent_entry(config),
-		false,
-	)
-	.await
-}

@@ -776,6 +776,3 @@ impl Service {
 		.await
 	}
 }
-
-#[cfg(test)]
-mod issuer_tests {}

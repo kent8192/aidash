@@ -828,8 +828,3 @@ pub(crate) fn current<'a>(
 		Ok(())
 	})
 }
-
-#[cfg(test)]
-mod run_scope_tests {
-	use super::*;
-}

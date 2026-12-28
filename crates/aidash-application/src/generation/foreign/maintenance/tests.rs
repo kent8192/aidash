@@ -181,17 +181,6 @@ impl ForeignGenerationMaintenance for Repository {
 		self.0.lock().unwrap().notifications += 1;
 	}
 }
-async fn terminate(
-	repository: &dyn ForeignGenerationMaintenance,
-	requested: &Request,
-	status: GenerationStatus,
-) -> Result<()> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| super::terminate(outside, repository, requested, status).await,
-	))
-	.await
-}
 async fn cancel_at(
 	repository: &dyn ForeignGenerationMaintenance,
 	source: &str,

@@ -587,10 +587,6 @@ impl Explain for CallError {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
-	use aidash_domain::tool::{KnowledgeRefusal, Settlement};
-	use rstest::rstest;
-	use serde_json::json;
 
 	fn stored(receipt: Value) -> Value {
 		let result = aidash_domain::tool::builtin_result("journal_query", receipt, true);

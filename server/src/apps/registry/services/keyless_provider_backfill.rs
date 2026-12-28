@@ -165,6 +165,3 @@ pub(crate) fn backward() -> String {
 		false,
 	)
 }
-
-#[cfg(test)]
-mod tests {}

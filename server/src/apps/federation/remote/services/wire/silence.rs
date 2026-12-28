@@ -57,8 +57,3 @@ impl SilentNodes {
 			.is_some_and(|deadline| *deadline > Instant::now())
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

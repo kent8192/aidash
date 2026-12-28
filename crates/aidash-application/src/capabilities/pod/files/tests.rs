@@ -74,17 +74,6 @@ fn applied(outcome: PatchOutcome) -> Value {
 	}
 }
 
-async fn manifest_page(
-	context: &PodContext,
-	request: &FileManifestRequest,
-) -> Result<FileManifestResult> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| super::manifest_page(outside, context, request).await,
-	))
-	.await
-}
-
 #[tokio::test]
 async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	let runtime = Arc::new(Runtime::default());

@@ -1,9 +1,6 @@
 use super::*;
 use rstest::rstest;
-use std::{
-	sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-	time::Duration,
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Guard(Arc<AtomicUsize>);
 impl Drop for Guard {
 	fn drop(&mut self) {

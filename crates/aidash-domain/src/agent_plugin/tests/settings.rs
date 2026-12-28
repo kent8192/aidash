@@ -49,10 +49,6 @@ fn on(server: &str, settings: ServerSettings) -> PluginSettings {
 	)])
 }
 
-fn names(count: usize) -> BTreeSet<String> {
-	(0..count).map(|n| format!("tool-{n}")).collect()
-}
-
 fn read_only(name: &str, schema_digest: String) -> ReadOnlyTool {
 	ReadOnlyTool {
 		name: name.to_owned(),

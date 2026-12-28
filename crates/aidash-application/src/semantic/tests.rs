@@ -577,14 +577,6 @@ async fn run_process(f: &Fixture, id: Uuid) -> Result<bool> {
 	.await
 }
 
-async fn run_sweep(f: &Fixture) -> Result<usize> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| sweep(outside, f, f).await,
-	))
-	.await
-}
-
 #[rstest]
 #[case::initial("initial")]
 #[case::restore("restore")]

@@ -117,15 +117,6 @@ impl World {
 	fn bind(&self, usage: &Usage) {
 		self.0.lock().unwrap().attempt.digest = usage.digest().unwrap();
 	}
-	fn local(&self, usage: &mut Usage) {
-		usage.provider.node_id = "aidash://origin".into();
-		usage.dispatcher_node.clone_from(&usage.provider.node_id);
-		let entry: Entry =
-			serde_json::from_value(self.0.lock().unwrap().document.clone().unwrap()).unwrap();
-		usage.provider.digest = digest(&json!(entry));
-		usage.provider.configuration_digest = digest(&entry.config);
-		self.bind(usage);
-	}
 	fn clean(&self) {
 		let state = self.0.lock().unwrap();
 		assert_eq!(state.active, 0);

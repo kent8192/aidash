@@ -132,18 +132,7 @@ fn remove_state(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::sync::{
-		Arc,
-		atomic::{AtomicUsize, Ordering},
-	};
-
-	struct Guard(Arc<AtomicUsize>);
-
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			self.0.fetch_add(1, Ordering::SeqCst);
-		}
-	}
+	use std::sync::atomic::Ordering;
 
 	fn state(pki_dir: PathBuf) -> State {
 		State {

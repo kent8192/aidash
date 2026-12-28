@@ -821,16 +821,6 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 	assert_eq!(server.all_calls().len(), 1);
 }
 
-/// A route source whose broker refuses to mint a token: the grant ended at refresh.
-struct EndedGrant(&'static str);
-#[async_trait]
-impl aidash_application::tenant_secrets::SecretRouteSource for EndedGrant {
-	async fn route(&self) -> Result<aidash_application::tenant_secrets::SecretRoute> {
-		Err(Error::Invalid(self.0.into()))
-	}
-	async fn invalidate(&self) {}
-}
-
 fn brokered_connection(
 	endpoint: &str,
 	source: Arc<dyn aidash_application::tenant_secrets::SecretRouteSource>,
@@ -848,16 +838,6 @@ fn brokered_connection(
 			&aidash_application::tenant_secrets::endpoint_destination(endpoint).unwrap(),
 		)
 		.unwrap(),
-	}
-}
-
-fn http_config(endpoint: &str) -> ToolConfig {
-	ToolConfig::Http {
-		oauth_connection: None,
-		endpoint: endpoint.into(),
-		replay: "unsafe".into(),
-		secret: None,
-		secret_owner: Default::default(),
 	}
 }
 

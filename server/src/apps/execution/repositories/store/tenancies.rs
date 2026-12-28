@@ -69,8 +69,3 @@ impl<V: Clone> Ids<V> {
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

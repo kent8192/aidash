@@ -84,7 +84,6 @@ mod card_wide {
 	};
 	use crate::external_agent::ProfileHoldKind;
 	use crate::run_state::{HumanWaitKind, TimerWaitKind};
-	use crate::topology::work_queue::execution::ItemSource;
 	use chrono::{TimeZone, Utc};
 
 	const CARD: Uuid = Uuid::from_u128(0xca7d);
@@ -118,24 +117,6 @@ mod card_wide {
 			participant: participant.into(),
 			task: Uuid::from_u128(0xa0),
 			run: Uuid::from_u128(0xa1),
-		}
-	}
-
-	fn item_member(subnode: Uuid, attempt: u32) -> RequestOrigin {
-		let (task, run) = (Uuid::from_u128(0xd0), Uuid::from_u128(0xd1));
-		RequestOrigin::WorkQueueParticipant {
-			subnode,
-			queue: "q".into(),
-			item_id: "i".into(),
-			attempt,
-			source: ItemSource {
-				task,
-				run,
-				attempt: 1,
-			},
-			participant: "reader".into(),
-			task,
-			run,
 		}
 	}
 

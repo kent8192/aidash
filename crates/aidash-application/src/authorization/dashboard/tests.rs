@@ -546,26 +546,6 @@ async fn login_skips_personal_tenants_when_the_rules_do_not_cover_the_identity(
 	);
 }
 
-/// Whether a sign-in of `email` fulfilled Demo Reservations, and whether the
-/// Personal Tenant followed, as the trace of one login.
-async fn demo_login(mut scope: Scope, email: Option<&str>) -> Vec<String> {
-	scope.personal_tenants = true;
-	let scope = Arc::new(scope);
-	let mut login = ExistingLogin(scope.state.clone());
-	let sign_in = SignIn {
-		verified_email: email.map(str::to_owned),
-		..sign_in()
-	};
-	crate::OutsideTx::test_root(async |outside| {
-		authority(scope.clone())
-			.admit_login(outside, &mut login, &sign_in)
-			.await
-	})
-	.await
-	.unwrap();
-	scope.state.lock().unwrap().trace.clone()
-}
-
 #[rstest]
 #[tokio::test]
 async fn removed_binding_login_persists_disable_across_binding_restoration(mut scope: Scope) {

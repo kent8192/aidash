@@ -110,10 +110,6 @@ impl Fake {
 			.count()
 	}
 
-	fn requests(&self) -> usize {
-		self.seen.lock().unwrap().len()
-	}
-
 	/// The session ids that requests other than `initialize` carried.
 	fn sessions_used(&self) -> HashSet<Option<String>> {
 		self.seen

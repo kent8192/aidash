@@ -28,7 +28,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
-use aidash_domain::run_state::{PersistedCapability, StateRequirements};
+use aidash_domain::run_state::StateRequirements;
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -9078,22 +9078,6 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	assert_eq!(receipt.accepted_inference, usage.last().unwrap().0.attempt);
 	assert_ne!(receipt.accepted_inference, usage.first().unwrap().0.attempt);
 }
-
-/// Every capability except the one Workers built before #2014 lack.
-const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
-	PersistedCapability::PlacementWait,
-	PersistedCapability::ToolBatchState,
-	PersistedCapability::DegradedContext,
-	PersistedCapability::McpCallState,
-	PersistedCapability::McpSentRound,
-	PersistedCapability::ConnectionWait,
-	PersistedCapability::EventWait,
-	PersistedCapability::UnassignedAbandonment,
-	PersistedCapability::EarlyUnassignedAbandonment,
-	PersistedCapability::OutageWait,
-	PersistedCapability::OutageRetryState,
-	PersistedCapability::ExternalAgentAllowanceWait,
-];
 
 fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
 	fixture

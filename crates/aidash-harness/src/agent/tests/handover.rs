@@ -1,30 +1,10 @@
 //! A Browser Handover waits for its person for the time its tool announced, whatever their
 //! Answer Deadline, then the system closes it as not finished (ADR 0163).
-use super::approvals::human_request_tool;
 use super::*;
-use aidash_domain::approval_rules::ApprovalMode;
 use aidash_domain::browser::{HANDOVER_REQUEST_KIND, HandoverPrompt};
 use chrono::{DateTime, Duration, Utc};
 
 const REASON: &str = "X にログインしてください";
-
-/// The Run's model hands over the browser; the tool announces a wait until `by`.
-fn hands_over(fixture: &mut Fixture, answer_deadline: Option<i64>, by: DateTime<Utc>) -> Uuid {
-	let tool = human_request_tool(fixture, Some(ApprovalMode::Manual));
-	let request = Uuid::from_u128(0x1180);
-	*tool.outputs.lock().unwrap() = [json!(aidash_domain::browser::HandoverReceipt::new(
-		request, by
-	))]
-	.into();
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.answer_deadline = answer_deadline;
-	respond(
-		&mut fixture.run,
-		vec![call("call-0", "human_request", json!({"reason": REASON}))],
-	);
-	request
-}
 
 /// The handover request `request`, as the Run's Home holds it.
 fn journal(fixture: &Fixture, request: Uuid, response: Option<Value>) {

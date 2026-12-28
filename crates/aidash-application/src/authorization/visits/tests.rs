@@ -32,18 +32,6 @@ fn dropping_a_guard_from_before_refresh_cannot_remove_a_new_visit_of_the_same_ke
 	assert!(visits.enter(key()).is_some());
 }
 
-fn failing_read(visits: &ReadVisits) -> std::io::Result<()> {
-	let _guard = visits.enter(key()).unwrap();
-	Err(std::io::Error::other("read failed"))
-}
-
-struct AbortTask(tokio::task::JoinHandle<()>);
-impl Drop for AbortTask {
-	fn drop(&mut self) {
-		self.0.abort();
-	}
-}
-
 fn run(id: u128) -> ReadVisitKey {
 	(
 		"aidash://node".into(),

@@ -55,10 +55,6 @@ fn declared(keys: &[&str]) -> BTreeSet<String> {
 	keys.iter().map(|key| (*key).to_owned()).collect()
 }
 
-fn plan_entry<'a>(active: &'a mut ActivePlan, task: &str) -> &'a mut PlannedTask {
-	&mut active.entries.get_mut(task).expect("the plan Task").task
-}
-
 fn agent<'a>(active: &'a mut ActivePlan, task: &str, id: &str) -> &'a mut Participant {
 	active
 		.entries

@@ -112,9 +112,3 @@ pub(crate) async fn save_again(
 	outbox::wake();
 	Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_domain::agent_result::Notify as _;
-}

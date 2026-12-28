@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::execution::media::route_selected_renditions;
 use aidash_domain::{
-	media::{MediaReference, ScratchImageSelection, ThreadAttachmentSelection},
+	media::{MediaReference, ThreadAttachmentSelection},
 	projection::native::{native_context, record_evidence_with_media},
 };
 

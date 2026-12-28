@@ -1070,21 +1070,6 @@ async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart
 	}
 }
 
-/// Keeps the port's default `replace_system_definition`, as Tenant registration does.
-struct ImmutableWriter(Writer);
-#[async_trait::async_trait]
-impl DefinitionLookup for ImmutableWriter {
-	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
-		self.0.definition(id, version).await
-	}
-}
-#[async_trait::async_trait]
-impl DefinitionWriter for ImmutableWriter {
-	async fn insert_definition(&mut self, entry: &Entry) -> Result<bool> {
-		self.0.insert_definition(entry).await
-	}
-}
-
 #[rstest::rstest]
 #[case::topology_release(false)]
 #[case::playbook_checkpoint(true)]

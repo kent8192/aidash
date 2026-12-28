@@ -455,8 +455,3 @@ pub(crate) async fn stamp(
 		&json!({"binding":binding,"revisions":revisions,"authority":lease.saved()?}),
 	))
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

@@ -554,44 +554,6 @@ async fn creator_pause_preserves_subnode_and_terminal_end_cancels_members() {
 	);
 }
 
-/// Records the order of calls, to show what an end locks before it appends.
-#[derive(Default)]
-struct Logged {
-	calls: Vec<&'static str>,
-}
-#[async_trait]
-impl crate::ports::subnodes::EndScope for Logged {
-	async fn active_subnodes(&mut self, creator: Uuid) -> Result<Vec<(SubnodeId, Uuid)>> {
-		self.calls.push("subnodes");
-		let thread = if creator == run().id { 5 } else { 6 };
-		Ok(vec![(
-			SubnodeId(Uuid::from_u128(thread + 10)),
-			Uuid::from_u128(thread),
-		)])
-	}
-	async fn mark_ended(&mut self, _: SubnodeId, _: Uuid, _: subnodes::EndReason) -> Result<()> {
-		self.calls.push("mark_ended");
-		Ok(())
-	}
-	async fn member_runs(&mut self, thread: Uuid, _: bool) -> Result<Vec<(Uuid, bool)>> {
-		self.calls.push("runs");
-		Ok(if thread == Uuid::from_u128(5) {
-			vec![(Uuid::from_u128(8), true)]
-		} else {
-			vec![(run().id, true)]
-		})
-	}
-	async fn control_run(
-		&mut self,
-		_: Uuid,
-		_: aidash_domain::RunControlAction,
-		_: aidash_domain::ControlSource,
-	) -> Result<()> {
-		self.calls.push("control_run");
-		Ok(())
-	}
-}
-
 /// A creating Run whose Agent version stands as the Tenant says (#1012).
 struct Removal {
 	ending: Ending,

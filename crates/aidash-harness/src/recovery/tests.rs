@@ -1,5 +1,5 @@
 use super::*;
-use aidash_application::{authorization::refusal_note, recovery::AuthorityFailure};
+use aidash_application::recovery::AuthorityFailure;
 use aidash_domain::{
 	RecoveryState, ResumeState, RetryState, Run, StateVersion, ThinkingState,
 	context::{Context, recovery::Failure as ContextFailure},

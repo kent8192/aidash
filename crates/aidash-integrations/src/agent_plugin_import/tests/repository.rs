@@ -50,11 +50,6 @@ impl Repository {
 		self.blob(path, "100644", content, Some(declared))
 	}
 
-	pub(super) fn submodule(mut self, path: &str) -> Self {
-		self.nodes.insert(path.to_owned(), Node::Submodule);
-		self
-	}
-
 	/// The web page answers 404, as GitHub does for a private repository without credentials.
 	pub(super) fn hidden(mut self) -> Self {
 		self.hidden = true;

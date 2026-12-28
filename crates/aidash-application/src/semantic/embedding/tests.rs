@@ -268,32 +268,6 @@ async fn settlement_error_keeps_adapter_identity_and_withholds_embedding() {
 	assert_eq!(*scope.reported.lock().unwrap(), [Some(1)]);
 }
 
-struct TenantScope;
-#[async_trait]
-impl SemanticEmbeddingScope for TenantScope {
-	async fn reserve(
-		&mut self,
-		_: Uuid,
-		_: &EmbeddingConfig,
-		_: aidash_domain::semantic::EmbeddingInput<'_>,
-		_: Origin,
-	) -> Result<Option<Box<dyn EmbeddingAllowance>>> {
-		Ok(None)
-	}
-}
-struct RevokedProvider;
-#[async_trait]
-impl EmbeddingProvider for RevokedProvider {
-	async fn embed(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		_: &EmbeddingConfig,
-		_: aidash_domain::semantic::EmbeddingInput<'_>,
-	) -> Result<Embedding> {
-		Err(Error::Invalid("Provider Credential is not active".into()))
-	}
-}
-
 #[tokio::test]
 async fn image_input_is_reserved_before_provider_and_settled() {
 	use aidash_domain::semantic::{EmbeddingInput, EmbeddingInputKind};

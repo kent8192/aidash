@@ -1303,9 +1303,6 @@ async fn deployment_administrator_cannot_create_subject_remote_work() {
 
 mod source_grants;
 
-fn declined_reply() -> Value {
-	json!({"activation":activation(),"tool":"task_delegate","kind":"policy"})
-}
 #[rstest]
 #[case::requester_without_run_control(None, "run.control")]
 #[case::requester_without_task_authority(None, "task.delegate")]

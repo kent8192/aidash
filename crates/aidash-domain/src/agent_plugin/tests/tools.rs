@@ -91,14 +91,6 @@ fn finding(
 	}
 }
 
-fn reasons(pinned: &PluginTools) -> Vec<Reason> {
-	pinned
-		.findings
-		.iter()
-		.map(|finding| finding.finding.reason)
-		.collect()
-}
-
 #[test]
 fn a_listed_server_pins_each_tool_with_its_alias_digest_and_description() {
 	let plugin = acme();
@@ -223,12 +215,6 @@ fn an_allowlisted_tool_the_server_did_not_list_is_reported() {
 	);
 }
 
-fn schema_of_size(bytes: usize) -> Value {
-	let value = json!({"a": "x".repeat(bytes - 8)});
-	assert_eq!(value.to_string().len(), bytes);
-	value
-}
-
 #[rstest]
 #[case::schema_that_is_a_string(json!("object"), "schema_not_object")]
 #[case::schema_that_is_an_array(json!([]), "schema_not_object")]
@@ -265,14 +251,6 @@ fn a_tool_with_an_unusable_schema_is_skipped(#[case] input_schema: Value, #[case
 			&format!("broken: {why}")
 		)]
 	);
-}
-
-fn numbered(count: usize) -> Vec<String> {
-	(0..count).map(|n| format!("t{n:03}")).collect()
-}
-
-fn listing_of(names: &[String]) -> Listing {
-	Listing::Listed(names.iter().map(|name| tool(name)).collect())
 }
 
 #[test]

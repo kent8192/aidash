@@ -1242,11 +1242,6 @@ mod tracking {
 		lock().owner_scopes.contains_key(&owner)
 	}
 
-	#[cfg(test)]
-	pub(super) fn is_active(owner: Owner) -> bool {
-		lock().active.contains(&owner)
-	}
-
 	pub(super) struct Root(pub(super) Owner);
 	impl Root {
 		pub(super) fn enter() -> Self {

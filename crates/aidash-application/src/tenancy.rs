@@ -270,6 +270,3 @@ impl DeploymentScopeReason {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {}

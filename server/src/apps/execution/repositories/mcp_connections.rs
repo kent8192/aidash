@@ -690,8 +690,3 @@ impl PluginSessions for Sessions {
 		self.stdio.clone()
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::SessionMemory;
-}

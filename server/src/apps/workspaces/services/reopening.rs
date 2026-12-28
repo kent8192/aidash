@@ -490,8 +490,3 @@ async fn settle(
 	)
 	.await
 }
-
-#[cfg(test)]
-mod tests {
-	use super::parse;
-}

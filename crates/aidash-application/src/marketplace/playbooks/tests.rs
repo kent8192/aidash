@@ -24,15 +24,6 @@ fn agent_seat(id: &str, reference: &str) -> Value {
 	json!({"id": id, "kind": "agent", "ref": reference, "why": format!("{id} does the work.")})
 }
 
-fn open_seat(id: &str, kind: &str, description: &str) -> Value {
-	json!({
-		"id": id,
-		"kind": kind,
-		"description": description,
-		"why": format!("{id} is filled from the Tenant's approved definitions.")
-	})
-}
-
 /// A team of one seat, with no Thread.
 fn solo(seat: Value) -> Value {
 	let id = seat["id"].as_str().expect("a seat id").to_owned();

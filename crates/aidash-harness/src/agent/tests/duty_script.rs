@@ -192,51 +192,6 @@ struct PythonInput {
 	wait_seconds: Option<u64>,
 }
 
-/// A bound `code_interpreter` that refuses input the real operation refuses,
-/// then answers as `inner` is scripted to.
-struct PythonTool {
-	inner: Arc<Scripted>,
-	codes: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl ExecutionTool for PythonTool {
-	fn agent_result(
-		&self,
-		receipt: Value,
-		replay_safe: bool,
-	) -> aidash_domain::agent_result::AgentResult {
-		crate::agent::test_receipts::read(receipt, replay_safe)
-	}
-	fn mcp_rounds(&self) -> bool {
-		false
-	}
-	fn specification(&self) -> ToolSpec {
-		self.inner.specification()
-	}
-	fn contract(&self) -> aidash_domain::tool::ToolContract {
-		self.inner.contract()
-	}
-	fn external_target(&self) -> Option<String> {
-		None
-	}
-	fn replay_safe(&self) -> bool {
-		self.inner.replay_safe()
-	}
-	async fn invoke(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
-		input: Value,
-		key: &str,
-	) -> Result<Value> {
-		let input: PythonInput =
-			serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
-		self.codes.lock().unwrap().push(input.code);
-		self.inner.invoke(outside, run, Value::Null, key).await
-	}
-}
-
 /// A script Run part way through its calls whose script went with its Duty
 /// fails rather than run the rest as a model's calls, whether its Task still
 /// shows it was a script Task or not (#1011).

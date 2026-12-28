@@ -1,8 +1,4 @@
 use super::*;
-use aidash_application::federation::key::Signing;
-use aidash_capability::TokenSigner;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signature, VerifyingKey, pkcs8::DecodePublicKey};
 use rstest::rstest;
 
 #[cfg(unix)]
@@ -19,29 +15,6 @@ fn mode(path: &Path) -> u32 {
 
 fn refused(path: &Path) -> String {
 	FileDeploymentKey::load(path).unwrap_err().to_string()
-}
-
-/// A PKCS#8 key whose algorithm OID ends in `oid_arc`: 0x70 is Ed25519, 0x6e is
-/// X25519, which has the same structure.
-fn pem_with_algorithm(oid_arc: u8) -> String {
-	let mut der = SigningKey::from_bytes(&[3; 32])
-		.to_pkcs8_der()
-		.unwrap()
-		.as_bytes()
-		.to_vec();
-	let oid = der
-		.windows(5)
-		.position(|window| window == [0x06, 0x03, 0x2b, 0x65, 0x70])
-		.unwrap();
-	der[oid + 4] = oid_arc;
-	let body = STANDARD.encode(der);
-	let lines = body
-		.as_bytes()
-		.chunks(64)
-		.map(|line| std::str::from_utf8(line).unwrap())
-		.collect::<Vec<_>>()
-		.join("\n");
-	format!("-----BEGIN PRIVATE KEY-----\n{lines}\n-----END PRIVATE KEY-----\n")
 }
 
 #[test]

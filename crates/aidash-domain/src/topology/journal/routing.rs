@@ -633,6 +633,3 @@ pub(super) fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 		| team::ReplyRefusal::Ambiguous => invalid(reason.message()),
 	}
 }
-
-#[cfg(test)]
-mod tests {}

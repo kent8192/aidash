@@ -44,6 +44,3 @@ impl HumanRequestState {
 		json!({"answered":false,"reason":"run_ended"})
 	}
 }
-
-#[cfg(test)]
-mod tests {}

@@ -430,9 +430,3 @@ impl VectorIndex for Transport {
 		Ok(count as usize == ids.iter().collect::<std::collections::BTreeSet<_>>().len())
 	}
 }
-
-#[cfg(test)]
-mod database_failure_tests {
-	use super::*;
-	use crate::database::fixture::PoolFixture as _;
-}

@@ -30,6 +30,3 @@ impl fmt::Display for Offering {
 		f.write_str(self.as_str())
 	}
 }
-
-#[cfg(test)]
-mod tests {}

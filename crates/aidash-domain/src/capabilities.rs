@@ -126,6 +126,3 @@ impl std::str::FromStr for Digest {
 		Ok(Self(bytes))
 	}
 }
-
-#[cfg(test)]
-mod digest_tests {}

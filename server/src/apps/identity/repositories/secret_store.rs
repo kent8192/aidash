@@ -1007,8 +1007,3 @@ impl Store for PostgresStore {
 		self.delete_scoped(outside, tenant, resource, true).await
 	}
 }
-
-#[cfg(test)]
-mod database_failure_tests {
-	use super::*;
-}

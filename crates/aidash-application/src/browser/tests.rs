@@ -49,14 +49,6 @@ impl Pod {
 	}
 }
 
-fn gone() -> ExecutionPodError {
-	ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::BrowserNotStarted,
-		message: "no browser".into(),
-		call: None,
-	}
-}
-
 #[async_trait]
 impl ExecutionPodRuntime for Pod {
 	async fn ensure(

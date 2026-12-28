@@ -145,6 +145,3 @@ pub fn install_subject(
 	);
 	true
 }
-
-#[cfg(test)]
-mod tests {}

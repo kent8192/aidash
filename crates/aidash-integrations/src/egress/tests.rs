@@ -2006,16 +2006,6 @@ async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_reque
 	shutdown(vec![gateway], stop).await;
 }
 
-struct ExhaustedAuthority;
-#[async_trait]
-impl Authority for ExhaustedAuthority {
-	async fn admit(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<Admission> {
-		Err(aidash_application::Error::Refused(
-			"egress_budget_exhausted".into(),
-		))
-	}
-}
-
 #[tokio::test]
 async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() {
 	let observed = Observed::start();
@@ -2102,29 +2092,7 @@ fn completion(meter: Arc<dyn Meter>, expected: Option<u64>) -> Completion {
 	}
 }
 
-/// A store that takes `DEBIT` for each debit.
-struct SlowDebit(Audit);
 const DEBIT: Duration = Duration::from_secs(3);
-#[async_trait]
-impl Meter for SlowDebit {
-	async fn charge(&self, direction: Direction, bytes: usize) -> Result<()> {
-		tokio::time::sleep(DEBIT).await;
-		self.0.charge(direction, bytes).await
-	}
-	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
-		self.0.finish(status, times, error).await
-	}
-}
-
-fn assert_final_debit_timed(audit: &Audit) {
-	let times = audit.times.lock().unwrap().clone();
-	assert_eq!(times.len(), 1);
-	assert_eq!(times[0].admission_ms, 7);
-	assert!(
-		(millis(DEBIT)..millis(DEBIT) + 100).contains(&times[0].settle_ms),
-		"{times:?}"
-	);
-}
 
 #[tokio::test(start_paused = true)]
 async fn a_complete_download_settles_after_a_storage_stall() {
@@ -2462,27 +2430,6 @@ async fn a_final_debit_that_fails_for_good_is_recorded_as_abandoned() {
 	// What the time counts is the trying.
 	let times = meter.audit.times.lock().unwrap().clone();
 	assert!(times[0].settle_ms >= millis(SETTLE_BUDGET), "{times:?}");
-}
-
-/// Refuses uploads and cannot be asked about downloads.
-struct RefusedUpload(Audit);
-#[async_trait]
-impl Meter for RefusedUpload {
-	async fn charge(&self, direction: Direction, _: usize) -> Result<()> {
-		match direction {
-			Direction::Sent => Err(aidash_application::Error::Conflict(
-				aidash_domain::egress::LIMIT_EXCEEDED.into(),
-			)),
-			Direction::Received => Err(aidash_application::Error::upstream(
-				Service::Egress,
-				"call Egress gateway",
-				"pool timed out",
-			)),
-		}
-	}
-	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
-		self.0.finish(status, times, error).await
-	}
 }
 
 #[tokio::test(start_paused = true)]

@@ -105,23 +105,6 @@ async fn a_run_in_the_legacy_format_is_claimable_by_every_worker(
 	assert_eq!(claimed.unwrap().revision, 8);
 }
 
-/// Every capability a worker built before #2014 advertises: it renders Skill
-/// source envelopes with their integrity pins.
-const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
-	PersistedCapability::PlacementWait,
-	PersistedCapability::ToolBatchState,
-	PersistedCapability::DegradedContext,
-	PersistedCapability::McpCallState,
-	PersistedCapability::McpSentRound,
-	PersistedCapability::ConnectionWait,
-	PersistedCapability::EventWait,
-	PersistedCapability::UnassignedAbandonment,
-	PersistedCapability::EarlyUnassignedAbandonment,
-	PersistedCapability::OutageWait,
-	PersistedCapability::OutageRetryState,
-	PersistedCapability::ExternalAgentAllowanceWait,
-];
-
 #[rstest]
 #[tokio::test]
 async fn a_notification_for_a_gated_run_backs_off_instead_of_renotifying_at_once(

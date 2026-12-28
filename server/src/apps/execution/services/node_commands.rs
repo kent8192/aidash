@@ -135,6 +135,3 @@ pub fn commands() -> Vec<Box<dyn CapabilityCommand>> {
 		Box::new(crate::activation::services::provision::ProvisionActivation),
 	]
 }
-
-#[cfg(test)]
-mod execution_pod_command_tests {}

@@ -249,8 +249,3 @@ impl RenewalRepository for Grants {
 			.map_err(Into::into)
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

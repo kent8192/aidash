@@ -254,18 +254,6 @@ async fn run_reclaim(
 	.await
 }
 
-async fn run_sweep(
-	repository: &dyn ReclamationRepository,
-	runner: &dyn RunnerTransport,
-	cursor: &mut Cursor,
-) -> Result<()> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| sweep(outside, repository, runner, cursor).await,
-	))
-	.await
-}
-
 #[rstest]
 #[case::unattempted(false, "expired")]
 #[case::attempted(true, "expired_unconfirmed")]

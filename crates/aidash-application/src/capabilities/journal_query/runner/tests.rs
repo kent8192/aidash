@@ -2,28 +2,6 @@ use super::*;
 use async_trait::async_trait;
 use std::sync::Mutex;
 
-#[derive(Default)]
-struct Transport(Mutex<Vec<(String, String, Option<Value>)>>);
-
-#[async_trait]
-impl RunnerTransport for Transport {
-	async fn request(
-		&self,
-		_outside: &mut crate::OutsideTx,
-		method: &str,
-		path: &str,
-		body: Option<&Value>,
-	) -> Result<Value> {
-		self.0
-			.lock()
-			.unwrap()
-			.push((method.into(), path.into(), body.cloned()));
-		Ok(
-			json!({"status":"accepted","profile":"journal_eval","operation_id":body.unwrap()["operation_id"],"termination_confirmed":false,"writer_frozen":false,"acknowledged":false}),
-		)
-	}
-}
-
 /// Answers `awaiting_files` until the last chunk, then `running`.
 struct Chunked(Mutex<Vec<Value>>);
 
@@ -117,27 +95,6 @@ fn output_is_bounded_at_a_utf8_boundary_and_requires_a_frozen_kernel() {
 	let mut plain = failed;
 	plain["error"] = json!("bad expression");
 	assert_eq!(output(&plain, 100).unwrap(), result);
-}
-
-struct Refuses(ExecutionPodErrorCode);
-
-#[async_trait]
-impl RunnerTransport for Refuses {
-	async fn request(
-		&self,
-		_: &mut crate::OutsideTx,
-		_: &str,
-		_: &str,
-		_: Option<&Value>,
-	) -> Result<Value> {
-		Err(Error::Runner(Box::new(
-			crate::ports::capabilities::execution_pod::RunnerRefusal {
-				code: self.0.clone(),
-				message: "refused".into(),
-				call: None,
-			},
-		)))
-	}
 }
 
 struct Replies(Value);

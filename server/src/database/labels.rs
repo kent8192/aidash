@@ -58,9 +58,3 @@ pub(crate) fn transaction_name() -> Option<SimpleExpr> {
 		vec![Expr::value(keep as i32).into(), Expr::value(label).into()],
 	))
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-}

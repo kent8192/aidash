@@ -45,6 +45,3 @@ fn set_soft(mut limit: libc::rlimit, soft: libc::rlim_t) -> std::io::Result<()> 
 		Err(std::io::Error::last_os_error())
 	}
 }
-
-#[cfg(test)]
-mod tests {}

@@ -458,9 +458,3 @@ pub(crate) async fn enabled_of(
 		.map(registration_of)
 		.collect()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use uuid::Uuid;
-}

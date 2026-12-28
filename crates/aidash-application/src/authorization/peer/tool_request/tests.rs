@@ -1,5 +1,5 @@
 use super::*;
-use aidash_domain::federation::tool_lists::{HostPattern, ToolList, ToolPattern};
+use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
 
 fn request() -> FederationToolRequest {
 	FederationToolRequest {

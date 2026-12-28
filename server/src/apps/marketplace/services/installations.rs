@@ -107,11 +107,3 @@ pub(super) async fn configure(
 }
 
 pub(crate) use super::super::repositories::installations::{provenance, revision};
-
-#[cfg(test)]
-mod conversion_tests {
-	use super::*;
-	use aidash_domain::marketplace::definitions::key;
-	use reinhardt::core::validators::Validate as _;
-	use rstest::rstest;
-}

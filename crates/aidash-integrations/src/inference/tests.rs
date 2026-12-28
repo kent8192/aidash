@@ -1260,37 +1260,6 @@ mod cache_salt {
 		);
 	}
 
-	/// Delegates to `KeylessAccess` and records the signed-scope request of every call.
-	struct Recording(std::sync::Mutex<Vec<(aidash_application::provider_access::Operation, bool)>>);
-	#[async_trait::async_trait]
-	impl ProviderAccess for Recording {
-		async fn resolve(
-			&self,
-			outside: &mut aidash_application::OutsideTx,
-			context: &Context,
-			endpoint: &str,
-			source: &Source,
-		) -> Result<aidash_application::provider_access::Access> {
-			let inference = context.inference.as_ref().unwrap();
-			self.0
-				.lock()
-				.unwrap()
-				.push((inference.operations[0], inference.cache_breakpoints));
-			permitting(endpoint)
-				.resolve(outside, context, endpoint, source)
-				.await
-		}
-		async fn check(
-			&self,
-			_: &mut aidash_application::OutsideTx,
-			_: &Context,
-			_: &str,
-			_: &Source,
-		) -> Result<()> {
-			unreachable!("inference never preflights a credential")
-		}
-	}
-
 	/// The Run and Closing Extraction may use two definitions of one slug. Only
 	/// a prefix that caches as the extraction model declares is replayed; any
 	/// other is rebuilt, so the Run's markers never cause a write the

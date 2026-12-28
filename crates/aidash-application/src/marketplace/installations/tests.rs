@@ -762,38 +762,3 @@ async fn a_personal_only_package_installs_with_no_shared_row_and_still_maps_its_
 			.is_err()
 	);
 }
-
-/// An Agent whose plugin's remote server names `secret` in its settings.
-fn agent_with_server_secret(secret: serde_json::Value) -> Entry {
-	let stored = crate::test_support::stored_plugin_with_servers(
-		"acme-tools",
-		serde_json::json!({"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"}}),
-		&[],
-	);
-	let mut agent = crate::test_support::agent("agent");
-	agent.config["agent_plugins"] =
-		serde_json::json!([crate::test_support::plugin_reference(&stored)]);
-	agent.config["agent_plugin_settings"] =
-		serde_json::json!({"acme-tools": {"docs": {"secret": secret}}});
-	agent
-}
-
-/// A private Source whose stored documents are `documents`, staged for install.
-fn private_install(documents: Value) -> (Fixture, Version, Entry) {
-	let mut scope = published();
-	let mut source = scope.versions["package"].clone();
-	scope.documents.insert("source".into(), documents.clone());
-	let mut agent = entry("source");
-	agent.kind = "source".into();
-	agent.config = json!({"schema_version":1,"source":{"adapter":"private_references","digest":aidash_domain::registry::knowledge::digest(&documents)}});
-	let mut package = manifest(&source).unwrap();
-	package.entity = agent.clone();
-	source.kind = "source".into();
-	source.manifest_source = serde_json::to_string(&package).unwrap();
-	use sha2::{Digest, Sha256};
-	source.digest = format!(
-		"sha256:{:x}",
-		Sha256::digest(source.manifest_source.as_bytes())
-	);
-	(scope, source, agent)
-}

@@ -284,9 +284,3 @@ pub(crate) fn evaluation_usage(single_run: bool) -> SelectStatement {
 	}
 	row.to_owned()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use rstest::rstest;
-}

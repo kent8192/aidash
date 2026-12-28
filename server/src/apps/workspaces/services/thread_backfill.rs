@@ -124,6 +124,3 @@ pub(crate) fn reply_thread_modes() -> String {
 			.to_string(PostgresQueryBuilder)
 	)
 }
-
-#[cfg(test)]
-mod tests {}

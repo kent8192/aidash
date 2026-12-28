@@ -541,17 +541,6 @@ fn a_file_with_a_credential_is_not_listed() {
 	assert!(refuse_secrets(&files(&[("server.ts", "// set a ghp_ token")])).is_ok());
 }
 
-fn origin(owner: &str, version: &str) -> ListingOrigin {
-	ListingOrigin {
-		key: format!("{owner}-{version}"),
-		repository: "node".into(),
-		owner_tenant: owner.into(),
-		package_id: "acme.board".into(),
-		version: version.into(),
-		customizable: false,
-	}
-}
-
 #[test]
 fn a_merge_takes_what_only_the_upstream_app_changed() {
 	let base = files(&[

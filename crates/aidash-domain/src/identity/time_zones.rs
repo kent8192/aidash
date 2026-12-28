@@ -34,6 +34,3 @@ pub fn tenant_default(stored: Option<&str>) -> &str {
 pub fn effective<'a>(own: Option<&'a str>, tenant_stored: Option<&'a str>) -> &'a str {
 	own.unwrap_or_else(|| tenant_default(tenant_stored))
 }
-
-#[cfg(test)]
-mod tests {}

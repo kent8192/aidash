@@ -1177,9 +1177,4 @@ impl MemoryModels for Models {
 	}
 }
 
-#[cfg(test)]
-mod replay_tests {
-	use super::*;
-}
-
 use aidash_domain::memory::pipeline::ModelAttempt;

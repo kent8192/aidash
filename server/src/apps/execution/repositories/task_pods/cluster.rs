@@ -132,6 +132,3 @@ pub(crate) fn refusal(free: Option<u64>, needed: u64) -> Option<String> {
 		)
 	})
 }
-
-#[cfg(test)]
-mod tests {}

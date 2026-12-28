@@ -75,25 +75,3 @@ async fn a_ticket_url_names_the_preview_domain_and_hides_only_the_digest() {
 	assert_eq!(ticket.digest.len(), 64);
 	assert!(ticket.expires_at > Utc::now());
 }
-
-struct MinimalAuthority;
-
-#[async_trait]
-impl Authority for MinimalAuthority {
-	async fn exchange(&self, _host: &str, _ticket: &str) -> Result<Exchange> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn view(&self, _host: &str, _cookie: &str, _path: &str) -> Result<Page> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn live(&self, _host: &str, _cookie: &str, _activity: bool) -> Result<Option<Proxy>> {
-		Ok(None)
-	}
-	async fn served(&self, _tenant: &str, _session: Uuid, _bytes: u64) -> Result<()> {
-		Ok(())
-	}
-}

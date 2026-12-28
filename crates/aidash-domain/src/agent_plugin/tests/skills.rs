@@ -208,7 +208,3 @@ fn a_bad_skill_does_not_stop_the_others() {
 		[(Component::Skill("broken".into()), Reason::SkillInvalid)]
 	);
 }
-
-fn numbered(count: usize) -> Vec<PluginFile> {
-	(0..count).map(|n| skill(&format!("s{n:02}"))).collect()
-}

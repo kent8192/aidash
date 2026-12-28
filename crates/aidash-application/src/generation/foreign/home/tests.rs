@@ -413,17 +413,6 @@ async fn request(
 	))
 	.await
 }
-async fn describe(
-	repository: &dyn HomeGenerationRepository,
-	source: &str,
-	id: Uuid,
-) -> Result<Intent> {
-	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
-		|_| {},
-		async |outside| super::describe(outside, repository, source, id).await,
-	))
-	.await
-}
 async fn cancel(
 	repository: &dyn HomeGenerationRepository,
 	maintenance: &dyn crate::ports::generation::foreign::maintenance::ForeignGenerationMaintenance,

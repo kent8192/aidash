@@ -236,9 +236,3 @@ pub(crate) struct SystemReset {
 	pub generation: i64,
 	pub pod_uid: Uuid,
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use chrono::Utc;
-}

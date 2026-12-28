@@ -973,13 +973,6 @@ fn calling(name: &str) -> ModelResponse {
 	answer
 }
 
-fn plugin_fixture() -> Fixture {
-	Fixture {
-		status: FixtureStatus::Success,
-		response: json!({"content":[{"type":"text","text":"found"}]}),
-	}
-}
-
 #[tokio::test]
 async fn an_unanswered_approval_keeps_the_tool_call_and_says_the_approval_timed_out() {
 	let (mut repository, snapshot, pinned) = plugin_repository(Some("eager")).await;

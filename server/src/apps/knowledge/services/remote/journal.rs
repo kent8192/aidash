@@ -67,7 +67,3 @@ pub(crate) async fn resume_in(
 	.await
 	.map_err(Into::into)
 }
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

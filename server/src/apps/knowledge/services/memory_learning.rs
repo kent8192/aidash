@@ -733,8 +733,3 @@ pub(crate) async fn duty_authority(
 		charge,
 	})
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

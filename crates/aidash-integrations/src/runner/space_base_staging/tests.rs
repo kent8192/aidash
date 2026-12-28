@@ -542,10 +542,6 @@ async fn no_accepted_bytes_for_the_stall_window_reports_stalled_and_forgets_the_
 	assert_eq!(until_settled(&staging, &rig).await, Status::Complete);
 }
 
-async fn rig_again() -> Rig {
-	rig().await
-}
-
 #[tokio::test]
 async fn the_same_versions_share_one_job() {
 	let rig = rig().await;

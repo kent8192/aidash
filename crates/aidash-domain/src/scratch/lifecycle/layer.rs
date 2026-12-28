@@ -303,6 +303,3 @@ impl Default for Storage {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {}

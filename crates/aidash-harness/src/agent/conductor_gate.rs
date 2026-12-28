@@ -274,8 +274,3 @@ pub(super) async fn participant_reply_wake(
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

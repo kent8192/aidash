@@ -6,7 +6,6 @@ use aidash_domain::{
 	tool::ReceiptRefusal,
 };
 use aidash_domain::{
-	generation::requests::Request,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
 	policy::Resource,
 };
@@ -66,34 +65,6 @@ fn delegated() -> Delegation {
 		node_id: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "coordinator".into(),
 		agent_version: "1".into(),
-	}
-}
-fn generated() -> Request {
-	Request {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
-		id: id(9),
-		tenant: "tenant".into(),
-		policy_id: "policy".into(),
-		policy_revision: 3,
-		task_id: id(4),
-		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
-		foreign_intent: None,
-		prepared: false,
-		grant_id: None,
-		admission_id: None,
-		thread_id: id(3),
-		credential_id: id(8),
-		root_subject: "root".into(),
-		subject_chain: vec!["root".into(), "producer".into()],
-		agent_id: "generated".into(),
-		agent_version: "1".into(),
-		definition: json!({}),
-		status: aidash_domain::generation::lifecycle::GenerationRequestStatus::PendingApproval,
-		reason: "reason".into(),
-		depth: 1,
-		quota_released: false,
-		expires_at: Utc::now(),
-		created_at: Utc::now(),
 	}
 }
 struct Scope {

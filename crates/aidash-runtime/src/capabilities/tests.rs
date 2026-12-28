@@ -184,59 +184,6 @@ async fn a_sweep_that_fails_with_a_pool_timeout_does_not_end_the_loop() {
 	task.await.unwrap().unwrap();
 	assert!(repository.ticks.load(Ordering::SeqCst) >= 4);
 }
-/// A slow check must not delay another Tenant's commands.
-struct StuckRechecks;
-#[async_trait]
-impl ReadRecheckRepository for StuckRechecks {
-	async fn targets(&self, _outside: &mut aidash_application::OutsideTx) -> Result<Vec<Target>> {
-		std::future::pending().await
-	}
-	async fn check(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Target,
-	) -> Result<Outcome> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn stop_refused(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Target,
-	) -> Result<()> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn withhold(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Uuid,
-	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn serve_again(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Uuid,
-	) -> Result<()> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-	async fn stop_unconfirmed(
-		&self,
-		_outside: &mut aidash_application::OutsideTx,
-		_: Uuid,
-	) -> Result<()> {
-		Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::PolicyDenied,
-		))
-	}
-}
 
 #[async_trait]
 impl ReadRecheckRepository for Repository {

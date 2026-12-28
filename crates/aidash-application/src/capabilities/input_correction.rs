@@ -59,6 +59,3 @@ pub fn describe(code: &str) -> String {
 		_ => code.to_owned(),
 	}
 }
-
-#[cfg(test)]
-mod tests {}

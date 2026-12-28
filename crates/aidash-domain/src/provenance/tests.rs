@@ -6,7 +6,6 @@ const B: Uuid = Uuid::from_u128(0xb);
 const C: Uuid = Uuid::from_u128(0xc);
 const ITEM: Uuid = Uuid::from_u128(0x17);
 const SIBLING: Uuid = Uuid::from_u128(0x18);
-const SUBNODE: Uuid = Uuid::from_u128(0x5b);
 
 fn message(n: u128) -> Content {
 	Content::new(ContentKind::Message, Uuid::from_u128(0x1000 + n))
@@ -19,10 +18,6 @@ fn publication(content: Content, producer: Option<Uuid>, audience: Audience) -> 
 		audience,
 		subnode_handoff: false,
 	}
-}
-
-fn members(runs: &[Uuid]) -> BTreeSet<Uuid> {
-	runs.iter().copied().collect()
 }
 
 fn journal(run: Uuid, ledger: &Ledger, reads: &[(Content, Policy, &[Uuid])]) -> Journal {

@@ -1,13 +1,6 @@
 use super::*;
 use aidash_application::Error;
 use rstest::rstest;
-use std::{
-	collections::VecDeque,
-	sync::{
-		Arc, Mutex,
-		atomic::{AtomicUsize, Ordering},
-	},
-};
 
 fn pool_timeout() -> Error {
 	Error::Unavailable("Database error: Pool timed out".into())

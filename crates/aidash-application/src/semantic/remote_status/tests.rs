@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::DateTime;
 use rstest::{fixture, rstest};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 fn owner(node: &str, tenant: &str, id: u128) -> Ancestor {
 	Ancestor {
@@ -224,14 +224,4 @@ async fn invisible_run_blocks_receipt_and_counter_reads(mut scope: Scope) {
 	assert_eq!(scope.receipt_reads, 0);
 	assert!(scope.requests.is_empty());
 	assert!(scope.allowances.is_empty());
-}
-struct Repository {
-	calls: AtomicUsize,
-}
-#[async_trait]
-impl StatusRepository for Repository {
-	async fn latest(&self, _outside: &mut crate::OutsideTx, _: Uuid) -> Result<Option<Record>> {
-		self.calls.fetch_add(1, Ordering::SeqCst);
-		Err(Error::Internal("must not query disabled binding".into()))
-	}
 }

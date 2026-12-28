@@ -978,8 +978,3 @@ pub(crate) fn unnamed_reference_document() -> SimpleExpr {
 	)
 	.into()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-}

@@ -127,26 +127,6 @@ async fn other_connection_failures_are_not_replayed_or_turned_into_consent(
 	assert_eq!(actual["status"], "uncertain");
 }
 
-fn unconnected_plugin() -> aidash_domain::agent_plugin::PluginTools {
-	aidash_domain::agent_plugin::PluginTools {
-		servers: vec![],
-		findings: vec![aidash_domain::agent_plugin::PluginFinding {
-			plugin: "acme".to_owned().try_into().unwrap(),
-			finding: aidash_domain::agent_plugin::Finding {
-				component: aidash_domain::agent_plugin::Component::Server("docs".into()),
-				outcome: aidash_domain::agent_plugin::Outcome::Skipped,
-				reason: aidash_domain::agent_plugin::Reason::ServerUnavailable,
-				detail: "connection_required".into(),
-			},
-			connection: Some(
-				aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
-					resource: RESOURCE.into(),
-				},
-			),
-		}],
-	}
-}
-
 #[rstest]
 #[case::http(false)]
 #[case::mcp(true)]

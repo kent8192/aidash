@@ -787,8 +787,3 @@ impl ReadProvenanceScope for NativeReads<'_> {
 		.await
 	}
 }
-
-#[cfg(test)]
-mod projection_tests {
-	use super::*;
-}

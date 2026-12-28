@@ -45,46 +45,6 @@ fn the_newest_correction_survives_a_bound_that_the_retired_order_lost_it_to() {
 		retired_order(SEED, &inputs, 12)
 	);
 }
-/// The position of `wanted` when `documents` are ordered by the cosine of their
-/// word counts with `query`. A stand-in for the embedding index: it depends on
-/// nothing but the words that survive the bound.
-fn rank(query: &str, documents: &[(&str, &str)], wanted: &str) -> usize {
-	let words = |text: &str| {
-		let mut counts = std::collections::BTreeMap::<String, f64>::new();
-		for word in text
-			.split(|c: char| !c.is_ascii_alphanumeric())
-			.filter(|word| !word.is_empty())
-		{
-			*counts.entry(word.to_ascii_lowercase()).or_default() += 1.0;
-		}
-		counts
-	};
-	let query = words(query);
-	let score = |text: &str| {
-		let text = words(text);
-		let norm = |counts: &std::collections::BTreeMap<String, f64>| {
-			counts
-				.values()
-				.map(|count| count * count)
-				.sum::<f64>()
-				.sqrt()
-		};
-		let shared: f64 = query
-			.iter()
-			.filter_map(|(word, count)| Some(count * text.get(word)?))
-			.sum();
-		shared / (norm(&query) * norm(&text))
-	};
-	let wanted = documents
-		.iter()
-		.find(|(name, _)| *name == wanted)
-		.map(|(_, text)| score(text))
-		.unwrap();
-	1 + documents
-		.iter()
-		.filter(|(_, text)| score(text) > wanted + 1e-9)
-		.count()
-}
 #[test]
 fn explicit_policy_rejects_duplicate_tools_and_required_home_enforcement() {
 	let tool = QualifiedRef::builtin("aidash://node", "file_read");

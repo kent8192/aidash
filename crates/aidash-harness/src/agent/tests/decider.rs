@@ -54,12 +54,6 @@ impl ApprovalDecider {
 			reply: Reply::Outage,
 		}
 	}
-	pub(super) fn allowance_spent() -> Self {
-		Self {
-			mode: Mode::Enforce,
-			reply: Reply::AllowanceSpent,
-		}
-	}
 }
 fn approval_config(mode: Mode) -> DeciderConfig {
 	DeciderConfig {

@@ -2708,38 +2708,6 @@ async fn a_noted_refusal_pauses_naming_the_check_and_refuses_the_invocation() {
 /// because a thread-local one misses events when parallel tests register the same call site first:
 /// tracing then caches it as disabled for threads that set their own subscriber later.
 static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-struct LoggedEvents;
-impl tracing::Subscriber for LoggedEvents {
-	fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-		true
-	}
-	fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-		tracing::span::Id::from_u64(1)
-	}
-	fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-	fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-	fn event(&self, event: &tracing::Event<'_>) {
-		struct Fields(String);
-		impl tracing::field::Visit for Fields {
-			fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-				use std::fmt::Write;
-				let _ = write!(self.0, "{}={value:?} ", field.name());
-			}
-		}
-		let mut fields = Fields(String::new());
-		event.record(&mut fields);
-		LOGGED.lock().unwrap().push(fields.0);
-	}
-	fn enter(&self, _: &tracing::span::Id) {}
-	fn exit(&self, _: &tracing::span::Id) {}
-}
-fn capture_logs() {
-	static INSTALL: std::sync::Once = std::sync::Once::new();
-	INSTALL.call_once(|| {
-		tracing::subscriber::set_global_default(LoggedEvents)
-			.expect("no other test sets a global subscriber");
-	});
-}
 
 #[tokio::test]
 async fn resuming_a_refused_invocation_runs_the_call_again() {

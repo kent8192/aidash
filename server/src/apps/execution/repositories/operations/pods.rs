@@ -2258,6 +2258,3 @@ pub(crate) async fn capacity_wait_with_live(
 		},
 	))
 }
-
-#[cfg(test)]
-mod tests {}

@@ -42,6 +42,3 @@ pub(crate) fn forward() -> String {
 pub(crate) fn backward() -> String {
 	statement(&["openai_compatible"], "openai")
 }
-
-#[cfg(test)]
-mod tests {}
