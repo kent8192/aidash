@@ -4025,9 +4025,10 @@ function parseRouterState(value: unknown): RouterState | null {
 
 /** `data` as its Record holds it; what others may not learn is sealed. */
 export async function storedFollow(
-  { kgiIds, nodeIds, dutyIds, router, unreadable: _, ...open }: FollowData,
+  { kgiIds, nodeIds, dutyIds, router, ...open }: FollowData,
   seal: Seal,
 ): Promise<Record<string, unknown>> {
+  delete open.unreadable;
   return {
     ...open,
     selection: await seal.close("selection", { kgiIds, nodeIds, dutyIds }),

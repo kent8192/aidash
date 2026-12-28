@@ -16,7 +16,6 @@ import {
   addKpi,
   addMeasurement,
   addTask,
-  approve,
   approveAll,
   assert,
   assertEquals,

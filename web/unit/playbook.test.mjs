@@ -556,7 +556,8 @@ test("a Playbook keeps its Duties and names the standing ones to choose", () => 
       },
     ],
   };
-  const playbook = decodePlaybook(JSON.stringify(source));
+  const playbook = editablePlaybook(source);
+  assert.ok(playbook);
   assert.deepEqual(playbook.tasks[0].topology.duties, duties);
   assert.deepEqual(playbookTopology(playbook.tasks[0]).duties, duties);
   assert.deepEqual(
