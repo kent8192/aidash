@@ -268,6 +268,40 @@ async fn a_stowed_layer_gets_everything_its_copy_recorded(#[future] database: Da
 	assert!(boot_patch(&rig, layer).await.installed);
 }
 
+/// A Layer whose copy can never be read is not placed. Its Task would go on
+/// without its files, and its Fold would publish that.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_layer_whose_copy_cannot_be_read_is_not_placed(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (task, layer, placed) = placed_layer(&rig).await;
+	// A copy without capture inputs cannot be derived.
+	let copy = stow(&rig, layer, &placed, &archive(b"legacy"), false).await;
+	request(&rig, layer, copy).await;
+	drain(&rig).await;
+	assert!(matches!(
+		tree(&rig, copy).await,
+		read::TreeStatus::Failed(_)
+	));
+
+	match place(&rig.store, &rig, task, &roomy(&rig)).await {
+		Err(crate::Error::Conflict(message)) => {
+			assert!(message.contains("CHECKPOINT_TREE_FAILED"), "{message}");
+			assert!(message.contains(&copy.to_string()), "{message}");
+		}
+		Err(other) => panic!("expected an explicit failure, got {other:?}"),
+		Ok(_) => panic!("expected an explicit failure, but the Task was placed or waits"),
+	}
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Stowed);
+	assert_eq!(
+		checkpoint(&rig, layer, copy).await.state,
+		CheckpointState::Saved.as_str()
+	);
+}
+
 /// However often a Task is Stowed, and whether or not a Pod ran in between, it
 /// finds the same files, reads show the same ones, and its Fold publishes what
 /// that of a Task that kept its volume does.
