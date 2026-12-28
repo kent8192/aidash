@@ -590,6 +590,11 @@ pub async fn create_for(
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 	script: Option<ScriptCaller<'_>>,
 ) -> Result<Assignment> {
+	let mut policy = policy;
+	aidash_domain::registry::bindings::repin_exposure_tools(
+		scope.node_id(),
+		&mut policy.spec.template.config,
+	);
 	if script.is_some() {
 		require_policy_no_approval(&policy)?;
 	}

@@ -172,6 +172,8 @@ pub async fn validate_content(
 	node: &str,
 ) -> Result<Entry> {
 	let mut entry: Entry = serde_json::from_value(draft.entry.clone())?;
+	// A draft keeps the exposure tools of the day it was saved (#2506).
+	aidash_domain::registry::bindings::repin_exposure_tools(node, &mut entry.config);
 	let documents: Vec<ReferenceDocument> = serde_json::from_value(draft.documents.clone())?;
 	check_content(&entry, &documents, &draft.release_notes)?;
 	registry::selectors::pin(scope, &mut entry, node).await?;
