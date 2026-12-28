@@ -267,7 +267,7 @@ impl StatusRecovery for Recovery {
 						// A suspension requires a separate, explicit administrator authorization.
 						// Recheck the owner before locking the paused Run, in the manual resume's lock order.
 						{
-							use crate::apps::execution::services::states::RunControl;
+							use crate::apps::execution::services::states::{ControlSource, RunControl};
 							use reinhardt::db::orm::Model;
 							let suspended = || {
 								Run::objects()
@@ -375,6 +375,8 @@ impl StatusRecovery for Recovery {
 									recovery.remove("account_suspension_epoch");
 								}
 								row.control = RunControl::Active;
+								row.control_source = ControlSource::System;
+								row.control_revision += 1;
 				if let Some(causes) =
 								row.causes.0.as_object_mut() {
 					causes.remove("current_wait");
