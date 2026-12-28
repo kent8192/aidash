@@ -656,6 +656,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::MODULAR_GUIDE_VERSION
 						| conductor::REQUESTS_VERSION
 						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
@@ -1232,8 +1233,10 @@ impl QualifiedRef {
 			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
 			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				// Fold Verification adds to the schemas embedded by the two plan tools.
-				"topology_apply" | "topology_check" | "task_plan_apply" => "1.5.0",
+				// Fold Verification (ADR 0271) and Duty Seats (ADR 0266) add to the schemas
+				// embedded by the two plan tools.
+				"topology_check" | "task_plan_apply" => "1.6.0",
+				"topology_apply" => "1.5.0",
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "file_read"
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",

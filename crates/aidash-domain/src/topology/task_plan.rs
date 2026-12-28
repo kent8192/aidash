@@ -27,9 +27,6 @@ pub struct PlannedTask {
 	/// Human approval records required before this Task may start.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub approvals: Vec<Uuid>,
-	/// An observation the assigned team is setting up as a Duty.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub duty_observation: Option<DutyObservation>,
 	#[serde(default)]
 	pub topology: Option<Topology>,
 	#[serde(default)]
@@ -38,22 +35,6 @@ pub struct PlannedTask {
 	// merging into its parent's Task Layer or Space Base (ADR 0271).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fold_verification: Option<crate::scratch::FoldVerificationPolicy>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DutyObservation {
-	pub condition: String,
-	pub matches: serde_json::Value,
-}
-
-impl DutyObservation {
-	pub fn valid(condition: &str, matches: &serde_json::Value) -> bool {
-		!condition.trim().is_empty()
-			&& condition.len() <= 4000
-			&& matches.is_object()
-			&& matches.to_string().len() <= 8000
-	}
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -791,18 +772,6 @@ fn validate_graph(
 				));
 			}
 		}
-		if task
-			.duty_observation
-			.as_ref()
-			.is_some_and(|setup| !DutyObservation::valid(&setup.condition, &setup.matches))
-		{
-			violations.push(Violation::new(
-				Rule::Form,
-				"invalid_duty_observation",
-				format!("{path}/duty_observation"),
-				"Provide a wait condition and a bounded object of exact payload matches.",
-			));
-		}
 		let mut byproducts = BTreeSet::new();
 		for byproduct in &task.required_byproducts {
 			if crate::registry::rules::validate_path(byproduct).is_err()
@@ -1011,7 +980,6 @@ mod migration_tests {
 			completion_criteria: format!("{id} criteria"),
 			required_byproducts: vec![],
 			approvals: vec![],
-			duty_observation: None,
 			topology: Some(worker_topology(agent)),
 			dependencies: vec![],
 			fold_verification: None,
