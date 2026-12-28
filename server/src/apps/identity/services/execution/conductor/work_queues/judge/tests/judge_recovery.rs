@@ -4812,6 +4812,39 @@ async fn a_file_the_creator_never_received_hides_nothing_else_from_the_judge(
 	assert_eq!(omitted(&after), omitted(&before) + 1);
 }
 
+/// A Participant without a Run here, such as one on another Deployment, leaves
+/// nothing to read. The judge gets the item without it (#2254).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_participant_without_a_run_is_left_out_of_the_evidence(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	access.finish(Ok(())).await.unwrap();
+	let task = seed_reader_task(&fed, &scope, card, first).await;
+	let candidate = bind_reader(&fed, &scope, card, creator, (task.id, None), &mut saved).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
+	assert_eq!(snapshot.data["goal"], "Verify output.");
+	assert_eq!(snapshot.data["aidash_item_evidence"]["omitted"], 1);
+}
+
 /// A file the reader named but does not have is one more observation. The judge
 /// still decides, and the host spends no correction round on it (ADR 0274).
 #[rstest::rstest]

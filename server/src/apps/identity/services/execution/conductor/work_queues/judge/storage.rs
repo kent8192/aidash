@@ -330,9 +330,11 @@ async fn verify_access(f: &Federation, access: &mut Access, run: &Run) -> Result
 	let mut services = scratch::NativeScratchServices {
 		policy: &f.config.scratch_policy,
 	};
-	let (space_id, starter) = services
-		.run_binding_metadata(access, &run.metadata())
-		.await?;
+	let (space_id, starter) = match services.run_binding_metadata(access, &run.metadata()).await {
+		Ok(binding) => binding,
+		Err(aidash_application::Error::ForbiddenBecause(_)) => return Ok(None),
+		Err(error) => return Err(error.into()),
+	};
 	let Some(space) = scratch::hold_for_use(&mut **access.tx, &tenant, space_id).await? else {
 		return Ok(None);
 	};
