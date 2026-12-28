@@ -6,7 +6,7 @@ use super::{
 use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	media::{MediaSourceRef, PageImageSelection},
-	topology::{EvidenceSource, HandoffOperation},
+	topology::EvidenceSource,
 };
 use aidash_domain::{
 	registry::rules::digest, settlement::Sha256Digest, topology::EvidenceRequirement as Requirement,
@@ -202,121 +202,6 @@ impl Snapshot {
 	pub fn targets(&self, exec: &ItemExecution) -> BTreeSet<String> {
 		exec.last_exit_participant.iter().cloned().collect()
 	}
-}
-
-fn handoff(
-	exec: &ItemExecution,
-	from: &str,
-	to: &str,
-	operation: &HandoffOperation,
-) -> Option<Value> {
-	let start = [from, to]
-		.into_iter()
-		.filter_map(|id| exec.participant_start.get(id))
-		.max()
-		.copied()
-		.unwrap_or(0);
-	let eligible = |e: &&aidash_domain::topology::work_queue::QueueEvent| e.seq >= start;
-	use HandoffOperation::*;
-	let reply = *operation == WorkReturn;
-	if reply && exec.phase == aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled {
-		return None;
-	}
-	let ask = if reply {
-		let e = exec.history.iter().rev().filter(eligible).find(|e| {
-			e.operation == "ask"
-				&& e.from.as_deref() == Some(to)
-				&& (e.to.as_deref() == Some(from)
-					|| exec.history.iter().any(|r| {
-						r.seq > e.seq
-							&& r.request_id == e.request_id
-							&& r.from.as_deref() == Some(from)
-							&& r.to.as_deref() == Some(to)
-							&& matches!(r.operation.as_str(), "host_return" | "work_return")
-					}))
-		})?;
-		if let Some(doc) = exec.pinned_document()
-			&& !aidash_domain::topology::evidence::reply_route(
-				doc,
-				&exec.entries,
-				to,
-				e.to.as_deref()?,
-				from,
-			) {
-			return None;
-		}
-		Some((e.seq, e.request_id.as_deref()?))
-	} else {
-		None
-	};
-	let found = exec.history.iter().rev().filter(eligible).find(|e| {
-		e.from.as_deref() == Some(from)
-			&& e.to
-				.as_deref()
-				.is_some_and(|ids| ids.split(',').any(|id| id == to))
-			&& match ask {
-				Some((seq, id)) => {
-					matches!(e.operation.as_str(), "work_return" | "host_return")
-						&& e.seq > seq && e.request_id.as_deref() == Some(id)
-				}
-				None if *operation == BackPass => e.operation == "back_pass",
-				None if *operation == Pass => {
-					e.operation == "pass"
-						|| (e.operation == "host_return" && e.request_id.is_none())
-				}
-				None => *operation == Ask && e.operation == "ask" && e.request_id.is_some(),
-			}
-	})?;
-	Some(
-		json!({"sequence":found.seq,"request_id":found.request_id,"thread":found.thread,"action":found.operation}),
-	)
-}
-
-fn same_page(
-	a: &aidash_domain::media::PageImageSelection,
-	b: &aidash_domain::media::PageImageSelection,
-) -> bool {
-	a == b
-}
-
-async fn submitted_file(
-	f: &Federation,
-	access: &mut Access,
-	runs: &BTreeMap<String, Run>,
-	path: &str,
-	named: Option<&str>,
-	read: bool,
-	files: &storage::FetchedFiles,
-) -> Result<Option<Value>> {
-	let mut verified = None;
-	for (name, run) in runs {
-		if named.is_some_and(|id| id != name) {
-			continue;
-		}
-		match storage::check(f, access, run, path, read && named.is_some(), files).await? {
-			storage::Check::Verified(record) => {
-				if verified
-					.as_ref()
-					.is_some_and(|v: &Value| v["file"]["digest"] != record["digest"])
-				{
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::AuthorityChanged,
-					));
-				}
-				verified = Some(
-					json!({"file":record,"participant":name,"read_by":if read {Some(named.unwrap_or("host"))} else {None}}),
-				);
-			}
-			storage::Check::Missing | storage::Check::Unread => {}
-			storage::Check::Unavailable => {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ReadRecheckFailed,
-				));
-			}
-			storage::Check::Stale => return Err(Error::Conflict(STALE_MANIFEST.into())),
-		}
-	}
-	Ok(verified)
 }
 
 /// Use the same round-robin budget for planning and for the locked evidence packet.
@@ -955,35 +840,6 @@ mod tests {
 	}
 
 	#[test]
-	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
-		let mut exec = ItemExecution::new("page", BTreeSet::new());
-		let check = |exec: &ItemExecution| {
-			handoff(exec, "reviewer", "reader", &HandoffOperation::WorkReturn)
-		};
-		for (op, from, to, id, matched) in [
-			("ask", "reader", "reviewer", "old", false),
-			("work_return", "reviewer", "reader", "old", true),
-			("ask", "reader", "reviewer", "current", false),
-			("work_return", "reviewer", "reader", "old", false),
-			("work_return", "reviewer", "reader", "current", true),
-		] {
-			exec.push_event(
-				op,
-				Some(from.into()),
-				Some(to.into()),
-				None,
-				None,
-				Some(id.into()),
-				None,
-			);
-			assert_eq!(check(&exec).is_some(), matched);
-		}
-		exec.replace_participant("reviewer");
-		assert!(check(&exec).is_none());
-		assert!(handoff(&exec, "reader", "reviewer", &HandoffOperation::Ask).is_none());
-	}
-
-	#[test]
 	fn legacy_resolution_requires_a_unique_authorized_origin() {
 		let req: Requirement = serde_json::from_value(
 			json!({"kind":"page_image","source":"books/a.pdf","page":1,"participant":"reader"}),
@@ -1026,77 +882,5 @@ mod tests {
 			resolve(&EvidenceSource::Bound(images[0].source.clone()), 1, &images).unwrap(),
 			images[0].source
 		);
-	}
-	#[test]
-	fn same_page_includes_authority_version_and_visual() {
-		let image = |origin: Value| {
-			serde_json::from_value::<PageImageSelection>(
-				json!({"origin":origin,"page":1,"source_digest":"same","page_image":"png"}),
-			)
-			.unwrap()
-		};
-		let attachment = |id| {
-			image(
-				json!({"kind":"thread_attachment","filename":"same.pdf","attachment":{"attachment_id":id,"message_id":uuid::Uuid::nil(),"expected_digest":"same","wav":false}}),
-			)
-		};
-		assert!(!same_page(
-			&attachment(uuid::Uuid::new_v4()),
-			&attachment(uuid::Uuid::new_v4())
-		));
-		let doc = |version: &str| {
-			image(
-				json!({"kind":"reference_document","path":"same.pdf","source":{"agent_id":"reader","agent_version":version}}),
-			)
-		};
-		assert!(!same_page(&doc("1"), &doc("2")));
-		let original = image(
-			json!({"kind":"drive","node":"able-oak-abcd1234","path":"same.pdf","entry_id":uuid::Uuid::nil()}),
-		);
-		let mut updated = original.clone();
-		updated.source_digest = "changed".into();
-		assert!(!same_page(&original, &updated));
-		let mut sheet = original.clone();
-		sheet.visual = Some(aidash_domain::capabilities::extraction::VisualOptions {
-			sheet: Some("Revenue".into()),
-			cell_range: Some("A1:B2".into()),
-			..Default::default()
-		});
-		assert!(!same_page(&original, &sheet));
-	}
-	#[test]
-	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
-		let mut exec = ItemExecution::new("p", BTreeSet::new());
-		for (op, from, to, id) in [
-			("ask", "a", "b", Some("id")),
-			("pass", "b", "c", None),
-			("back_pass", "b", "d", None),
-			("work_return", "c", "a", Some("id")),
-		] {
-			exec.push_event(
-				op,
-				Some(from.into()),
-				Some(to.into()),
-				None,
-				None,
-				id.map(str::to_owned),
-				None,
-			);
-		}
-		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_some());
-		assert!(handoff(&exec, "b", "c", &HandoffOperation::Pass).is_some());
-		assert!(handoff(&exec, "b", "d", &HandoffOperation::Pass).is_none());
-		assert!(handoff(&exec, "b", "d", &HandoffOperation::BackPass).is_some());
-		exec.phase = aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled;
-		exec.push_event(
-			"work_return",
-			Some("c".into()),
-			Some("a".into()),
-			None,
-			None,
-			Some("id".into()),
-			None,
-		);
-		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_none());
 	}
 }
