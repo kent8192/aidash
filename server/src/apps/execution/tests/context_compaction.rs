@@ -66,7 +66,6 @@ struct LongRun {
 	provider: MockServiceWorker,
 	replies: Arc<Mutex<VecDeque<Reply>>>,
 	tool_results: Arc<Mutex<VecDeque<Value>>>,
-	summaries: Arc<Mutex<VecDeque<Value>>>,
 	/// Refusals the next Summary Stage requests get before any summary.
 	summary_refusals: Arc<Mutex<VecDeque<(u16, Value)>>>,
 }
@@ -98,10 +97,8 @@ impl LongRun {
 		let provider = MockServiceWorker::new();
 		let replies = Arc::new(Mutex::new(VecDeque::<Reply>::new()));
 		let tool_results = Arc::new(Mutex::new(VecDeque::<Value>::new()));
-		let summaries = Arc::new(Mutex::new(VecDeque::<Value>::new()));
 		let summary_refusals = Arc::new(Mutex::new(VecDeque::<(u16, Value)>::new()));
 		let script = replies.clone();
-		let summary_script = summaries.clone();
 		let refusal_script = summary_refusals.clone();
 		provider.handle(
 			rest::post("/v1/chat/completions").respond_with(move |request| {
@@ -110,9 +107,7 @@ impl LongRun {
 					if let Some((status, body)) = refusal_script.lock().unwrap().pop_front() {
 						return MockResponse::json(body).with_status(status);
 					}
-					let summary = summary_script.lock().unwrap().pop_front().unwrap_or_else(
-						|| json!({"retained":previous_item_ids(&body),"labels":[],"prose":"Continue the task."}),
-					);
+					let summary = json!({"retained":previous_item_ids(&body),"labels":[],"prose":"Continue the task."});
 					return completion(
 						json!({"role":"assistant","content":summary.to_string()}),
 						50,
@@ -203,7 +198,6 @@ impl LongRun {
 			provider,
 			replies,
 			tool_results,
-			summaries,
 			summary_refusals,
 		}
 	}

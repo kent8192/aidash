@@ -22,7 +22,7 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
-use reinhardt::query::{Expr, ExprTrait as _, Query};
+use reinhardt::query::{ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
@@ -556,7 +556,6 @@ impl Batching {
 struct Step {
 	before: Run,
 	after: Run,
-	elapsed: Duration,
 }
 
 /// Drive the Run to completion with a real worker, recording every step.
@@ -574,9 +573,7 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 		if before.phase() == RunPhase::Completed {
 			return steps;
 		}
-		let started = Instant::now();
 		assert!(worker.worker_once().await.unwrap(), "{:?}", before.state);
-		let elapsed = started.elapsed();
 		let after = aidash_server::database::test_root(async |outside| {
 			f.store.run(outside, &TEST_FIXTURE, run).await
 		})
@@ -591,11 +588,7 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 			after.phase(),
 			after.causes
 		);
-		steps.push(Step {
-			before,
-			after,
-			elapsed,
-		});
+		steps.push(Step { before, after });
 	}
 	panic!("run {run} did not complete");
 }

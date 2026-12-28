@@ -5,7 +5,7 @@ use aidash_application::ports::{InferenceProgressSink, ModelProvider, NoProgress
 use aidash_domain::{context::recovery::Failure, provider::progress::InferenceProgress};
 use aidash_server::{
 	provider::{ModelRequest, ModelResponse, ToolSpec},
-	registry::{ModelConfig, validate},
+	registry::ModelConfig,
 };
 use aidash_server_test_support::fixtures::streaming_http_client as streaming_client;
 use reinhardt::test::fixtures::server::TestServerGuard;

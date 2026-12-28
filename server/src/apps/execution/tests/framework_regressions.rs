@@ -1,11 +1,8 @@
 //! Consumer regressions for the framework fixes required by this migration.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use reinhardt::db::associations::ForeignKeyField;
-use reinhardt::db::migrations::MigrationSource;
 use reinhardt::model;
-use reinhardt::query::{
-	ColumnDef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use rstest::{fixture, rstest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

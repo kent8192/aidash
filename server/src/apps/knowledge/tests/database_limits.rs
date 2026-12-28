@@ -1,11 +1,9 @@
 use crate::native_database::{DatabaseFixture, database};
-use aidash_server::apps::knowledge::models::SemanticIndexe;
 use aidash_server::authorization::identity::Actor;
 use aidash_server::semantic::{
 	ConfigureIndex, EmbeddingConfig, IndexSpec, PutEntry, Source, VectorConfig, service,
 };
 use aidash_server::store::Store;
-use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};
 use serde_json::json;
 

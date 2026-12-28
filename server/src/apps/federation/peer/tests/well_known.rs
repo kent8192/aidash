@@ -2,7 +2,6 @@ use crate::endpoint::{EndpointFuture, assert_json, endpoint};
 use aidash_application::federation::key::DeploymentKey;
 use aidash_integrations::federation::key::FileDeploymentKey;
 use rstest::rstest;
-use std::collections::BTreeSet;
 
 #[rstest]
 #[tokio::test]

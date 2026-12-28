@@ -4,7 +4,7 @@ use super::provider_fixtures::{CompletionFixture, completion_server, unavailable
 use aidash_application::ports::NoProgress;
 use aidash_server::{
 	provider::{ContentPart, ModelRequest, ToolSpec},
-	registry::{MediaRouteEvidence, ModelConfig, validate},
+	registry::{MediaRouteEvidence, ModelConfig},
 };
 use http::StatusCode;
 use reinhardt::ServerRouter as Router;
