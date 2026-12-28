@@ -84,6 +84,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0191_authorization_read_model_state"),
 	("federation", "0033_retire_artifact_reads"),
 	("federation", "0034_completion_settlement_v2"),
+	("federation", "0035_declared_model_state"),
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_model_relations"),
 	("identity", "0131_thread_card_defaults"),
@@ -125,6 +126,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0202_tenant_home_local"),
 	("identity", "0203_decision_counts_state"),
 	("identity", "0204_relay_runs"),
+	("identity", "0205_declared_model_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -385,7 +387,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0342_app_previews"),
 	("execution", "0343_app_previews_state"),
 	("execution", "0344_explicit_run_control_provenance"),
-	("execution", "0345_runner_journal_schema"),
+	("execution", "0345_declared_model_state"),
+	("execution", "0346_runner_journal_schema"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -442,7 +445,12 @@ async fn reverse_task_executions(
 	}
 	for &(app, name) in GOAL_MIGRATIONS
 		.iter()
-		.filter(|(app, name)| *app == "execution" || *name == "0034_completion_settlement_v2")
+		.filter(|(app, name)| {
+			*app == "execution"
+				|| (*app == "federation"
+					&& ["0034_completion_settlement_v2", "0035_declared_model_state"]
+						.contains(name))
+		})
 		.chain(DRIVE_MIGRATIONS)
 	{
 		renamed.push(migration_in(&history, app, name));
@@ -469,6 +477,7 @@ async fn reverse_task_executions(
 		"0089_retire_legacy_hindsight_state",
 		"0090_repair_retired_memory_provenance",
 		"0091_drive_index_relations",
+		"0092_declared_model_state",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -3352,6 +3361,7 @@ async fn image_policy_migrations_reverse_safely(#[future] fresh_database: Migrat
 		reinhardt::db::migrations::DatabaseMigrationExecutor::new(fixture.connection.clone());
 	// The retirement dropped tables that the reversals below read (#1981).
 	for name in [
+		"0092_declared_model_state",
 		"0091_drive_index_relations",
 		"0090_repair_retired_memory_provenance",
 		"0089_retire_legacy_hindsight_state",

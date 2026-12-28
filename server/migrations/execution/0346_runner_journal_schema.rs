@@ -7,11 +7,11 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0345_runner_journal_schema", "execution")
-		.add_dependency("execution", "0344_explicit_run_control_provenance")
+	Migration::new("0346_runner_journal_schema", "execution")
+		.add_dependency("execution", "0345_declared_model_state")
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0345_runner_journal_schema.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0345_runner_journal_schema.sql").into()),
+			sql: include_str!("sql/forward/0346_runner_journal_schema.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0346_runner_journal_schema.sql").into()),
 		})
 }
