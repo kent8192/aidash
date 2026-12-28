@@ -1140,7 +1140,7 @@
     },
     {
       "path": "server/src/database/cells.rs",
-      "site": "impl CrossCellPrepared::atomic_at_home",
+      "site": "impl Home::atomic",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",

@@ -75,7 +75,7 @@ impl CrossCellPlan {
 	}
 
 	/// Open a transaction in every Cell but home. The caller opens home with
-	/// [`CrossCellPrepared::atomic_at_home`] before it takes any lock; its
+	/// [`CrossCellPrepared::home`] before it takes any lock; its
 	/// connection is already reserved.
 	pub(crate) async fn open(self, scope: &TenancyScope) -> Result<CrossCellPrepared> {
 		if self.others.is_empty() {
@@ -237,6 +237,44 @@ pub(crate) struct CrossCellCommitFailure {
 	pub error: Error,
 }
 
+/// Leave to open home from [`CrossCellPrepared::home`]. It carries no borrow of
+/// the plan, so the work at home can use the other Cells.
+#[derive(Clone, Copy)]
+pub(crate) struct Home {
+	beside: bool,
+}
+
+impl Home {
+	/// [`Pool::atomic_with`] for home. The token opens nothing while other Cells
+	/// are open, so beside them it is only borrowed: to refuse after an
+	/// unconfirmed disposal, and to record one.
+	pub(crate) async fn atomic<T>(
+		self,
+		outside: &mut aidash_application::OutsideTx,
+		pool: &Pool,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut reinhardt::db::orm::AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		if !self.beside {
+			return pool.atomic_with(outside, scope, work).await;
+		}
+		outside
+			.settle()
+			.await
+			.map_err(super::limits::refused_after_unconfirmed)?;
+		outside
+			.close("Cross-Cell home", async || {
+				let result = pool.run_atomic(scope, work).await;
+				let disposed = result
+					.as_ref()
+					.err()
+					.is_none_or(|error| !native::is_unconfirmed_disposal(error));
+				(result, disposed)
+			})
+			.await
+	}
+}
+
 /// All acquired transactions of a Cross-Cell operation together with the
 /// connections it reserved and the enclosing
 /// [`aidash_application::task_group::DisposalHold`], released in reverse
@@ -291,38 +329,12 @@ impl CrossCellPrepared {
 		}
 	}
 
-	/// Run `work` in a Reinhardt ORM transaction at home, beside the Cells this
-	/// plan opened. Home opens last here, because the token opens nothing while
-	/// they are open. A Cell that `work` leaves open rolls back after home ends.
-	pub(crate) async fn atomic_at_home<T>(
-		mut self,
-		outside: &mut aidash_application::OutsideTx,
-		home: &Pool,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Self, &'t mut native::AtomicTransaction) -> Result<T>,
-	) -> Result<T> {
-		const OPERATION: &str = "CrossCellPrepared::atomic_at_home";
-		if self.guards.is_empty() {
-			return home
-				.atomic_with(outside, scope, async |tx| work(&mut self, tx).await)
-				.await;
+	/// How the operation opens home, which its work may use together with the
+	/// Cells opened here.
+	pub(crate) fn home(&self) -> Home {
+		Home {
+			beside: !self.guards.is_empty(),
 		}
-		outside
-			.settle()
-			.await
-			.map_err(super::limits::refused_after_unconfirmed)?;
-		outside
-			.close(OPERATION, async || {
-				let result = home
-					.run_atomic(scope, async |tx| work(&mut self, tx).await)
-					.await;
-				let disposed = result
-					.as_ref()
-					.err()
-					.is_none_or(|error| !native::is_unconfirmed_disposal(error));
-				(result, disposed)
-			})
-			.await
 	}
 
 	/// Commit the owners by name and the Directory last, so that no placement
@@ -1228,15 +1240,11 @@ mod tests {
 		// The token opens nothing while the other Cells are open, so home opens
 		// through the plan, and the token works again afterwards.
 		let committed = crate::database::test_root(async |outside| {
-			let committed = plan
-				.clone()
-				.open(&scope)
-				.await?
-				.atomic_at_home(outside, &home, &scope, async |cells, _tx| {
-					std::mem::replace(cells, CrossCellPrepared::empty())
-						.commit_all()
-						.await
-						.map_err(|failure| failure.error)
+			let prepared = plan.clone().open(&scope).await?;
+			let committed = prepared
+				.home()
+				.atomic(outside, &home, &scope, async |_tx| {
+					prepared.commit_all().await.map_err(|failure| failure.error)
 				})
 				.await?;
 			home.atomic_with(outside, &scope, async |_tx| Ok(()))

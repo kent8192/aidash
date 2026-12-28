@@ -77,13 +77,14 @@ impl TenantAdministrator {
 		let may_change = self.may_change(outside, db, action).await?;
 		// Only a caller who may change it opens other Cells. A right that arrives
 		// after this read finds them closed and has to ask again.
-		let cells = if may_change {
+		let mut cells = if may_change {
 			routes.open_maximum(self.tenant()).await?
 		} else {
 			CrossCellPrepared::empty()
 		};
 		cells
-			.atomic_at_home(outside, db, &self.scope()?, async |cells, tx| {
+			.home()
+			.atomic(outside, db, &self.scope()?, async |tx| {
 				let waiting = if may_change {
 					Some(crate::database::authority_change::raise(tx, self.tenant()).await?)
 				} else {
@@ -113,7 +114,7 @@ impl TenantAdministrator {
 				let (evaluation, decision) =
 					self.authorize(&snapshot, action, self.tenant(), json!({}))?;
 				routes
-					.lock_maximum_placement(cells, tx, self.tenant())
+					.lock_maximum_placement(&mut cells, tx, self.tenant())
 					.await?;
 				let assignments: Vec<FieldAssignment> = vec![
 					(
@@ -130,7 +131,7 @@ impl TenantAdministrator {
 				// On interruption an already shortened expiry stays shorter. Retrying
 				// the same PUT can finish the remaining Cells without extending it.
 				routes
-					.prepare_maximum(cells, tx, &snapshot, seconds)
+					.prepare_maximum(&mut cells, tx, &snapshot, seconds)
 					.await?;
 				super::super::AuthorizationDecision::append(
 					tx,
@@ -139,18 +140,15 @@ impl TenantAdministrator {
 					&decision,
 				)
 				.await?;
-				std::mem::replace(cells, CrossCellPrepared::empty())
-					.commit_all()
-					.await
-					.map_err(|failure| {
-						tracing::warn!(
-							committed = ?failure.committed,
-							failed_cell = %failure.failed_cell,
-							error = %failure.error,
-							"Cross-Cell credential maximum commit interrupted; retry completes remaining Cells"
-						);
-						failure.error
-					})?;
+				cells.commit_all().await.map_err(|failure| {
+					tracing::warn!(
+						committed = ?failure.committed,
+						failed_cell = %failure.failed_cell,
+						error = %failure.error,
+						"Cross-Cell credential maximum commit interrupted; retry completes remaining Cells"
+					);
+					failure.error
+				})?;
 				Ok(())
 			})
 			.await
@@ -237,10 +235,11 @@ impl TenantAdministrator {
 		aidash_domain::policy::identifier(subject)?;
 		let token = credentials::subject_token(&TenantName::new(self.tenant())?);
 		let own = subject == self.identity.subject;
-		let cells = routes.open_issue(outside, self.tenant(), subject).await?;
+		let mut cells = routes.open_issue(outside, self.tenant(), subject).await?;
 		let home = &routes.home.store.pool;
 		let credential = cells
-			.atomic_at_home(outside, home, &self.scope()?, async |cells, tx| {
+			.home()
+			.atomic(outside, home, &self.scope()?, async |tx| {
 				let snapshot = self.lock_policy(tx, false).await?;
 				// The Tenant row ranks before this administrator's own rows (ADR 0256).
 				let maximum = if own {
@@ -275,7 +274,7 @@ impl TenantAdministrator {
 				}
 				let issued = routes
 					.issue(
-						cells,
+						&mut cells,
 						tx,
 						&snapshot,
 						Issuance {
@@ -317,14 +316,15 @@ impl TenantAdministrator {
 			&& self
 				.may_change(outside, &routes.home.store.pool, rules::CREDENTIAL_READ)
 				.await?;
-		let cells = if everywhere {
+		let mut cells = if everywhere {
 			routes.open_page(self.tenant()).await?
 		} else {
 			CrossCellPrepared::empty()
 		};
 		let home = &routes.home.store.pool;
 		cells
-			.atomic_at_home(outside, home, &self.scope()?, async |cells, tx| {
+			.home()
+			.atomic(outside, home, &self.scope()?, async |tx| {
 				let snapshot = self.lock(tx, false).await?;
 				if !mine {
 					self.require(
@@ -338,7 +338,7 @@ impl TenantAdministrator {
 				}
 				routes
 					.page(
-						cells,
+						&mut cells,
 						tx,
 						&snapshot,
 						mine.then_some(self.mapping_id),
@@ -362,11 +362,12 @@ impl TenantAdministrator {
 		let may_revoke = self
 			.may_change(outside, db, rules::CREDENTIAL_REVOKE)
 			.await?;
-		let (cells, located) = routes
+		let (mut cells, located) = routes
 			.open_revocation(outside, self.tenant(), id, may_revoke)
 			.await?;
 		cells
-			.atomic_at_home(outside, db, &self.scope()?, async |cells, tx| {
+			.home()
+			.atomic(outside, db, &self.scope()?, async |tx| {
 				// Revoking waits for the work holding the credential, so it is an
 				// Authority Change, except for someone this is about to refuse.
 				if !may_revoke
