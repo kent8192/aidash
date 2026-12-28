@@ -280,7 +280,7 @@ class SetupCISwapTests(unittest.TestCase):
                     "cache-from: type=gha,scope=aidash-test-postgres",
                     "cache-to: type=gha,mode=max,scope=aidash-test-postgres",
                 ),
-                "cargo test --locked --manifest-path enterprise/Cargo.toml",
+                "--manifest-path enterprise/Cargo.toml --workspace",
             ),
         ):
             with self.subTest(workflow=filename):

@@ -31,7 +31,7 @@ use aidash_domain::app_api::{
 use aidash_domain::collections::{CollectionName, EvidenceRef, FieldPath, WriteProvenance};
 use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_READ, NODE_USE};
 use aidash_domain::nodes::NodeName;
-use chrono::Utc;
+use chrono::{SubsecRound as _, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -289,7 +289,8 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 	WriteMeta {
 		provenance: WriteProvenance {
 			changed_by: subject.to_owned(),
-			changed_at: Utc::now(),
+			// As PostgreSQL keeps it, so that a repeat names the same time.
+			changed_at: Utc::now().trunc_subsecs(6),
 			run_id: ctx.run_id,
 			app_version_id: ctx.app_version_id,
 			script_tool_version: ctx.script_tool_version.clone(),

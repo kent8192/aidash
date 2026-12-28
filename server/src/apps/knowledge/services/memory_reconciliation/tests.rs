@@ -60,7 +60,7 @@ fn fixture_policy() -> serde_json::Value {
 			"alice": {"kind": "user"},
 			"admin": {"kind": "user"},
 			"other": {"kind": "user"},
-			"bot": {"kind": "agent"}
+			"bot": {"kind": "agent", "node": NodeName::derived("sales")}
 		},
 		"policies": [
 			{

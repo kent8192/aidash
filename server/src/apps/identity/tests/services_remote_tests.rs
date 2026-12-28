@@ -7,7 +7,7 @@ fn untrusted_inspections_cannot_substitute_or_omit_executor_definitions() {
 		version: "1.0.0".into(),
 	};
 	let removed = aidash_domain::registry::bindings::DEFAULT_TOOLS.to_vec();
-	let entry: crate::registry::Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":removed}})).unwrap();
+	let entry: crate::registry::Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":removed,"exposure":{"version":"deferred@1"}}})).unwrap();
 	let model: crate::registry::Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{}})).unwrap();
 	use aidash_domain::registry::bindings::{
 		BindingOrigin, BindingSnapshot, QualifiedRef, ResolvedBinding, ResolvedDefinition,
@@ -24,11 +24,16 @@ fn untrusted_inspections_cannot_substitute_or_omit_executor_definitions() {
 		.unwrap()
 		.into_iter()
 		// The Agent's required tools (#1008: the Thread reader; #1190: the
-		// Agent's own outcome declaration).
+		// Agent's own outcome declaration; `deferred@1`: the capability tools).
 		.filter(|e| {
 			matches!(
 				e.id.as_str(),
-				"aidash.thread_read" | "aidash.human_request" | "aidash.task_outcome"
+				"aidash.thread_read"
+					| "aidash.human_request"
+					| "aidash.task_outcome"
+					| "aidash.capability_search"
+					| "aidash.capability_describe"
+					| "aidash.capability_load"
 			)
 		}),
 	);

@@ -56,6 +56,13 @@ impl Access {
 }
 
 impl PinnedAuthority {
+	pub(crate) async fn preflight(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<()> {
+		self.identity.check_binding(outside, &self.pool).await
+	}
+
 	/// The scope of every transaction this authority opens: its subject's Tenant.
 	pub(crate) fn tenancy(&self) -> Result<TenancyScope> {
 		self.identity.tenancy()
