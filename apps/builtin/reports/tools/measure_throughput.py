@@ -438,13 +438,21 @@ def scripted(
             yield record
 
 
-def protected_cumulative_ids(
-    client: AppClient, node: str, primary: Collection, primary_kind: str
-) -> set[str] | None:
-    """IDs of cumulative incremental indicators whose live Records form their total.
+def protected_periods(
+    client: AppClient,
+    node: str,
+    primary: Collection,
+    primary_kind: str,
+    now: datetime,
+) -> dict[str, datetime | None] | None:
+    """Earliest measurement timestamp to keep for each incremental indicator.
 
-    Returns None when the sibling indicator Collection exists but is not Reports'
-    own, so expiry fails closed instead of deleting contributions it cannot check.
+    Cumulative incremental indicators map to ``None`` (keep all contributions).
+    Calendar-period incremental indicators (week/month/quarter) map to the
+    start of the period containing ``now`` so short retention periods never
+    drop contributions still counted in the active total. Unknown time zones
+    fail closed to ``None``. Returns ``None`` when the sibling indicator
+    Collection exists but is not Reports' own.
     """
     collections = [primary]
     other_kind = "kpi" if primary_kind == "kgi" else "kgi"
@@ -453,22 +461,47 @@ def protected_cumulative_ids(
     except Refused as err:
         if "has no " not in str(err):
             return None
-    protected: set[str] = set()
+    protected: dict[str, datetime | None] = {}
     for collection in collections:
         for record in collection.query():
             data = record.get("data") or {}
             if data.get("recordKind") == MARKER_RECORD_KIND:
                 continue
-            if data.get("period") == "cumulative" and data.get("aggregation") != "latest":
-                protected.add(record["id"])
+            if data.get("aggregation") == "latest":
+                continue
+            period = data.get("period")
+            if period == "cumulative":
+                protected[record["id"]] = None
+            elif period in ("week", "month", "quarter"):
+                try:
+                    zone = ZoneInfo(data.get("timeZone") or "UTC")
+                except (ZoneInfoNotFoundError, ValueError):
+                    protected[record["id"]] = None
+                else:
+                    protected[record["id"]] = period_start(period, now, zone)
     return protected
+
+
+def is_protected(
+    record: dict[str, Any],
+    protected: set[str] | dict[str, datetime | None] | None,
+) -> bool:
+    if not protected:
+        return False
+    indicator_id = record["data"].get("indicatorId")
+    if indicator_id not in protected:
+        return False
+    if isinstance(protected, set):
+        return True
+    keep_from = protected[indicator_id]
+    return keep_from is None or parse_time(record["data"]["measuredAt"]) >= keep_from
 
 
 def expire(
     collection: Collection,
     existing: list[dict[str, Any]],
     now: datetime,
-    protected_ids: set[str] | None = None,
+    protected: set[str] | dict[str, datetime | None] | None = None,
 ) -> None:
     """Soft-deletes measurements past the Collection's own retention period."""
     if not collection.retention_days:
@@ -477,7 +510,7 @@ def expire(
     old = [
         record
         for record in existing
-        if (not protected_ids or record["data"].get("indicatorId") not in protected_ids)
+        if not is_protected(record, protected)
         and parse_time(record["data"]["measuredAt"]) < cutoff
         and parse_time(record["createdAt"]) < cutoff
     ]
@@ -610,7 +643,7 @@ def measure_once(
         ]
     )
     try:
-        protected = protected_cumulative_ids(client, node, indicators, kind)
+        protected = protected_periods(client, node, indicators, kind, now)
         if protected is not None:
             expire(measurements, everything, now, protected)
     except AidashError:

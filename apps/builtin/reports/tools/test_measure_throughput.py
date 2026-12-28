@@ -208,6 +208,39 @@ class ExpireTest(unittest.TestCase):
         tool.expire(FakeCollection(), existing, utc(2026, 12, 16), {"k-cum"})
         self.assertEqual(batches, [[{"op": "delete", "id": "mon-1", "expected_version": 2}]])
 
+    def test_expire_preserves_current_quarter_contributions(self) -> None:
+        batches: list[list[dict[str, object]]] = []
+
+        class FakeCollection:
+            retention_days = 30
+
+            def batch(self, ops: list[dict[str, object]]) -> None:
+                batches.append(ops)
+
+        existing = [
+            {
+                "id": "q-prev",
+                "version": 1,
+                "createdAt": "2026-09-15T00:00:00.000Z",
+                "data": {"indicatorId": "k-q", "measuredAt": "2026-09-15T00:00:00.000Z"},
+            },
+            {
+                "id": "q-oct",
+                "version": 1,
+                "createdAt": "2026-10-20T00:00:00.000Z",
+                "data": {"indicatorId": "k-q", "measuredAt": "2026-10-20T00:00:00.000Z"},
+            },
+            {
+                "id": "q-dec",
+                "version": 1,
+                "createdAt": "2026-12-16T00:00:00.000Z",
+                "data": {"indicatorId": "k-q", "measuredAt": "2026-12-16T00:00:00.000Z"},
+            },
+        ]
+        keep_from = {"k-q": utc(2026, 10, 1)}
+        tool.expire(FakeCollection(), existing, utc(2026, 12, 16), keep_from)
+        self.assertEqual(batches, [[{"op": "delete", "id": "q-prev", "expected_version": 1}]])
+
 
 if __name__ == "__main__":
     unittest.main()

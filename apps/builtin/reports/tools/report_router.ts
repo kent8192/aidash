@@ -2060,14 +2060,28 @@ function spendUpTo(
   at: Date,
   timeZone: string,
   includeOpen: boolean,
-): { total: number; byDuty: Map<string, number>; unpriced: number } {
+): {
+  total: number;
+  byDuty: Map<string, number>;
+  unpriced: number;
+  hasOpen: boolean;
+  openDuties: Set<string>;
+} {
   const start = monthStart(at, timeZone).getTime();
   const byDuty = new Map<string, number>();
+  const openDuties = new Set<string>();
+  let hasOpen = false;
   let total = 0;
   let unpriced = 0;
   for (const entry of entries) {
     if (entry.endedAt === null) {
-      if (!includeOpen) continue;
+      if (!includeOpen) {
+        if (entry.amount !== 0) {
+          hasOpen = true;
+          if (entry.dutyId !== null) openDuties.add(entry.dutyId);
+        }
+        continue;
+      }
     } else {
       const ended = Date.parse(entry.endedAt);
       if (ended < start || ended > at.getTime()) continue;
@@ -2078,7 +2092,7 @@ function spendUpTo(
       byDuty.set(entry.dutyId, (byDuty.get(entry.dutyId) ?? 0) + entry.amount);
     }
   }
-  return { total, byDuty, unpriced };
+  return { total, byDuty, unpriced, hasOpen, openDuties };
 }
 
 export function monthStart(at: Date, timeZone: string): Date {
@@ -2576,9 +2590,10 @@ export function buildReport(input: ReportInputs): FullReport {
           dutyName: duty.name,
           node: duty.node,
           spend: round2(spend),
-          delta: spendBefore
-            ? round2(spend - (spendBefore.byDuty.get(dutyId) ?? 0))
-            : null,
+          delta:
+            spendBefore && !spendBefore.openDuties.has(dutyId)
+              ? round2(spend - (spendBefore.byDuty.get(dutyId) ?? 0))
+              : null,
         },
       ];
     })
@@ -2659,7 +2674,10 @@ export function buildReport(input: ReportInputs): FullReport {
     spend: {
       periodStart: monthStart(now, viewer.timeZone).toISOString(),
       periodTotal: round2(spendNow.total),
-      delta: spendBefore ? round2(spendNow.total - spendBefore.total) : null,
+      delta:
+        spendBefore && !spendBefore.hasOpen
+          ? round2(spendNow.total - spendBefore.total)
+          : null,
       unpricedCalls: spendNow.unpriced,
       currency,
       budgets,
@@ -6264,7 +6282,17 @@ async function routeOnce(
   ];
   const nextBatch = delivery ? null : batch;
   const quiet = lines.length === 0;
-  if (quiet && before && !pending && !foreignPending && nextBatch === batch) {
+  // Save the updated baseline even when nothing is announced (for example,
+  // when a cleared Duty halt disappears) so a recurring condition notifies.
+  const seenChanged = before === null || !sameSeen(before.seen, compared.seen);
+  if (
+    quiet &&
+    before &&
+    !seenChanged &&
+    !pending &&
+    !foreignPending &&
+    nextBatch === batch
+  ) {
     return DROP;
   }
 
@@ -6319,6 +6347,13 @@ async function retryNotice(
   });
   if (!saved) return null;
   return foreignPending ? DROP : ACT;
+}
+
+/** Order-independent equality for stored `<item>:<state>` hash lists. */
+function sameSeen(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const right = new Set(b);
+  return a.every((entry) => right.has(entry));
 }
 
 /** The end of the interval a Delayed Event was asked for. */

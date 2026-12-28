@@ -350,7 +350,17 @@ async function routeOnce(
   ];
   const nextBatch = delivery ? null : batch;
   const quiet = lines.length === 0;
-  if (quiet && before && !pending && !foreignPending && nextBatch === batch) {
+  // Save the updated baseline even when nothing is announced (for example,
+  // when a cleared Duty halt disappears) so a recurring condition notifies.
+  const seenChanged = before === null || !sameSeen(before.seen, compared.seen);
+  if (
+    quiet &&
+    before &&
+    !seenChanged &&
+    !pending &&
+    !foreignPending &&
+    nextBatch === batch
+  ) {
     return DROP;
   }
 
@@ -405,6 +415,13 @@ async function retryNotice(
   });
   if (!saved) return null;
   return foreignPending ? DROP : ACT;
+}
+
+/** Order-independent equality for stored `<item>:<state>` hash lists. */
+function sameSeen(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const right = new Set(b);
+  return a.every((entry) => right.has(entry));
 }
 
 /** The end of the interval a Delayed Event was asked for. */

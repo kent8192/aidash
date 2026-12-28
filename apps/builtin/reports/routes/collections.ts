@@ -7,7 +7,11 @@ import {
 } from "../api/collections.ts";
 import { batchWrite, readRecords } from "../api/records.ts";
 import { choice, requiredText } from "../domain/forms.ts";
-import { COLLECTION_KINDS, isMeasurement } from "../domain/logic.ts";
+import {
+  COLLECTION_KINDS,
+  isMeasurement,
+  resolvePeriodBounds,
+} from "../domain/logic.ts";
 import { conflict, forbidden } from "../domain/refusals.ts";
 import { administers, neededCollections } from "../domain/viewer.ts";
 import type { Router } from "../lib/router.ts";
@@ -82,25 +86,43 @@ async function expireMeasurements(
     "measurement",
   );
   if (!collection) return 0;
-  // Cumulative incremental totals depend on every live measurement Record, so
-  // expiring them without a rollup would silently subtract past contributions.
-  const protectedIds = new Set(
-    [...page.state.report.kgis, ...page.state.report.kpis]
-      .filter(
-        (indicator) =>
-          indicator.node === node &&
-          indicator.period === "cumulative" &&
-          indicator.aggregation !== "latest",
-      )
-      .map((indicator) => indicator.id),
-  );
+  // Incremental totals depend on every live measurement Record in their
+  // active period (all time for cumulative indicators), so expiring them
+  // without a rollup would silently subtract past contributions.
+  const keepFromById = new Map<string, number | null>();
+  for (const indicator of [
+    ...page.state.report.kgis,
+    ...page.state.report.kpis,
+  ]) {
+    if (indicator.node !== node || indicator.aggregation === "latest") continue;
+    if (indicator.period === "cumulative") {
+      keepFromById.set(indicator.id, null);
+    } else {
+      const bounds = resolvePeriodBounds(
+        indicator.period,
+        page.now,
+        indicator.deadline,
+        null,
+        indicator.timeZone,
+      );
+      keepFromById.set(indicator.id, bounds.start?.getTime() ?? null);
+    }
+  }
   const cutoff = page.now.getTime() - page.retentionDays * 86_400_000;
   const old = (await readRecords(page.client, node, collection.id)).filter(
-    (r) =>
-      isMeasurement(r.data) &&
-      !protectedIds.has(String(r.data.indicatorId)) &&
-      Date.parse(String(r.data.measuredAt)) < cutoff &&
-      Date.parse(r.createdAt) < cutoff,
+    (r) => {
+      if (!isMeasurement(r.data)) return false;
+      const measuredAt = Date.parse(String(r.data.measuredAt));
+      if (measuredAt >= cutoff || Date.parse(r.createdAt) >= cutoff) {
+        return false;
+      }
+      const id = String(r.data.indicatorId);
+      if (keepFromById.has(id)) {
+        const keepFrom = keepFromById.get(id) ?? null;
+        if (keepFrom === null || measuredAt >= keepFrom) return false;
+      }
+      return true;
+    },
   );
   for (let at = 0; at < old.length; at += DELETE_BATCH) {
     await batchWrite(

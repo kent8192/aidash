@@ -961,7 +961,10 @@ Deno.test(
   "a daily Watcher before a batch deadline does not flush pending completions",
   async () => {
     const { api } = await reportDuty({ batch_minutes: 7 * 24 * 60 });
-    addTask(api, "task-1", "eng", { startedByDuty: "d-work" });
+    addTask(api, "task-1", "eng", {
+      startedByDuty: "d-work",
+      endedAt: "2026-12-16T12:00:00Z",
+    });
     assertEquals(await fire(api), { action: "act" });
     const [opened] = api.events;
     assertEquals(api.notices, []);
@@ -976,5 +979,26 @@ Deno.test(
     assertEquals(await deliver(api, opened), { action: "act" });
     assertEquals(api.notices.length, 1);
     assertIncludes(api.notices[0].body, "1 finished Tasks");
+  },
+);
+
+Deno.test(
+  "a cleared Duty halt updates the comparison baseline so a recurring halt rings again",
+  async () => {
+    const { api } = await reportDuty();
+    const duty = api.duties.find((d) => d.id === "d-work")!;
+    duty.halt = "failures";
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices.length, 1);
+
+    // Clearing the halt announces nothing but drops it from the saved baseline.
+    duty.halt = null;
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(api.notices.length, 1);
+
+    // Halting again for the same reason must notify again.
+    duty.halt = "failures";
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices.length, 2);
   },
 );

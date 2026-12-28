@@ -395,6 +395,65 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "expiry preserves contributions inside the current quarter under short retention",
+  async () => {
+    const api = createFakeTenant({
+      settings: { measurement_retention_months: 1 },
+    });
+    const kgi = addKgi(api, "eng", {
+      period: "quarter",
+      aggregation: "sum",
+    });
+    const oct = addMeasurement(
+      api,
+      "eng",
+      kgi,
+      100,
+      script("bob"),
+      "2026-10-20T00:00:00.000Z",
+    );
+    const sep = addMeasurement(
+      api,
+      "eng",
+      kgi,
+      50,
+      script("bob"),
+      "2026-09-15T00:00:00.000Z",
+    );
+    addMeasurement(api, "eng", kgi, 2, script("bob"));
+    const { html } = await visit(api, "bob").post("/retention/sync");
+    assertIncludes(html, "102");
+    assert(
+      api.live("eng", "measurement").some((r) => r.id === oct),
+      "current quarter contribution must not expire",
+    );
+    assert(
+      !api.live("eng", "measurement").some((r) => r.id === sep),
+      "prior quarter contribution past retention may expire",
+    );
+  },
+);
+
+Deno.test(
+  "an open Run omits spending deltas instead of treating prior spend as zero",
+  async () => {
+    const api = createFakeTenant();
+    addDuty(api, "d-work", "eng", "alice");
+    addTask(api, "open-1", "eng", { startedByDuty: "d-work", cost: 10 });
+    const alice = visit(api, "alice");
+    assertEquals((await alice.get("/view")).status, 200);
+    const second = await alice.get("/view");
+    assertEquals(second.status, 200);
+    const spend = section(second.html, "spend");
+    assertIncludes(spend, "10");
+    assert(
+      !spend.includes("+10"),
+      "open Run spend must not show a fake +10 delta",
+    );
+  },
+);
+
 // --- F3: who wrote a number ---
 
 Deno.test(
