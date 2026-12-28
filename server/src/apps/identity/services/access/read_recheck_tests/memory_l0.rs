@@ -135,6 +135,7 @@ fn task_for(f: &Fixture, share_intended: bool) -> Task {
 	}
 }
 
+#[allow(clippy::too_many_arguments)] // Test fixture writing one row column by column.
 async fn insert_index(
 	f: &Fixture,
 	id: u128,

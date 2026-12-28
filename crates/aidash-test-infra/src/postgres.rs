@@ -6,7 +6,7 @@ use reinhardt::test::testcontainers::{
 	runners::AsyncRunner,
 };
 use rstest::fixture;
-use sqlx::{ConnectOptions, PgPool};
+use sqlx::{ConnectOptions, Connection, PgPool};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::Duration;

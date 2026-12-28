@@ -268,6 +268,7 @@ impl NodeRegistrations {
 	/// Replaces the Federation Tool Request, Allowance and Block of the registration at
 	/// `node` of `source_node` (ADR 0139). Decided by `node.federation_tools.manage`;
 	/// a stale revision, or a missing registration, answers 409 as `set` does.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn set_tool_lists(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

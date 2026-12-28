@@ -424,6 +424,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)]
 	async fn prepare_external_agent_direct_control(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

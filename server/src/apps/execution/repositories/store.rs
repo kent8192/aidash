@@ -4048,6 +4048,7 @@ impl Store {
 	}
 	/// Reserve home-task lifetime before the executor admits a remote input.
 	/// The task lock orders this operation with every terminal transition.
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub async fn reserve_remote_run_message(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -4081,6 +4082,7 @@ impl Store {
 		)
 		.await
 	}
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub(crate) async fn commit_remote_run_message_with_sequence(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -4208,6 +4210,7 @@ impl Store {
 		.await
 		.map(|(message, _)| message)
 	}
+	#[allow(clippy::too_many_arguments)] // The outside-transaction capability joins existing parameters.
 	pub async fn accept_run_message(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
