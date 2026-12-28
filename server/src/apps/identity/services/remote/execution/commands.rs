@@ -47,19 +47,6 @@ pub mod onward_model_regression {
 
 pub(crate) async fn handle(f: Federation, admitted: Admitted, input: Input) -> Result<Value> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	if input.operation == "run_message_cancelled_attempt" {
-		let attempt = serde_json::from_value(input.data["attempt_id"].clone())?;
-		return Ok(serde_json::Value::Bool(
-			crate::apps::identity::repositories::remote_commands::cancelled_attempt(
-				&f,
-				&admitted,
-				input.grant_id,
-				input.admission_id,
-				attempt,
-			)
-			.await?,
-		));
-	}
 	if matches!(
 		input.operation.as_str(),
 		"transition"
@@ -81,6 +68,21 @@ async fn handle_once(
 ) -> Result<Value> {
 	crate::database::run_owner(crate::database::run_root(async |outside| {
 		use crate::apps::execution::models::subnode_journal::batch;
+
+		if input.operation == "run_message_cancelled_attempt" {
+			let attempt = serde_json::from_value(input.data["attempt_id"].clone())?;
+			return Ok(serde_json::Value::Bool(
+				crate::apps::identity::repositories::remote_commands::cancelled_attempt(
+					outside,
+					f,
+					admitted,
+					input.grant_id,
+					input.admission_id,
+					attempt,
+				)
+				.await?,
+			));
+		}
 
 		let node = &admitted.sender.to_string();
 		let (mut access, description) =
@@ -137,7 +139,9 @@ async fn handle_once(
 		};
 		if matches!(
 			input.operation.as_str(),
-			super::queue_deliveries::READ_OPERATION | super::queue_deliveries::DECIDE_OPERATION
+			super::queue_deliveries::READ_OPERATION
+				| super::queue_deliveries::ASK_OPERATION
+				| super::queue_deliveries::DECIDE_OPERATION
 		) {
 			let result = super::queue_deliveries::handle(
 				&mut access,
@@ -325,7 +329,10 @@ async fn handle_once(
 			}
 			#[async_trait::async_trait]
 			impl connections::DispatchFence for ConnectionDispatchFence<'_> {
-				async fn recheck(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
+				async fn recheck(
+					&self,
+					outside: &mut aidash_application::OutsideTx,
+				) -> aidash_application::Result<()> {
 					let f = self.f;
 					let bindings = self.bindings;
 					let command = self.command;
@@ -346,6 +353,7 @@ async fn handle_once(
 							})
 						})
 						.await
+						.map_err(Into::into)
 				}
 			}
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
@@ -432,10 +440,10 @@ async fn handle_once(
 				}
 			};
 		}
-		let tenant = access.identity.tenant.clone();
 		let result = effects::execute(&mut command_scope, command, agent)
 			.await
 			.map_err(Into::into);
+		let tenant = access.identity.tenant.clone();
 		if let Err(error) = &result {
 			tracing::warn!(operation=%input.operation,error=%error,"scoped home command rejected");
 		}
@@ -468,12 +476,12 @@ async fn handle_once(
 				.atomic_with(outside, &scope, async |tx| {
 					use reinhardt::db::orm::Model;
 					let task_id: Uuid =
-						crate::apps::execution::models::RunInput::read_run(tx.as_mut(), admission)
+						crate::apps::execution::models::RunInput::read_run(tx, admission)
 							.await?
 							.task_id;
 					let thread_id: Option<Uuid> = crate::apps::workspaces::models::Task::objects()
 						.filter(crate::apps::workspaces::models::Task::field_id().eq(task_id))
-						.all_with_executor(tx.as_mut())
+						.all_with_executor(tx)
 						.await
 						.map_err(reinhardt::core::exception::Error::from)?
 						.pop()
@@ -483,7 +491,7 @@ async fn handle_once(
 					};
 					let Some(thread) = crate::apps::workspaces::models::Thread::objects()
 						.filter(crate::apps::workspaces::models::Thread::field_id().eq(thread_id))
-						.all_with_executor(tx.as_mut())
+						.all_with_executor(tx)
 						.await
 						.map_err(reinhardt::core::exception::Error::from)?
 						.pop()
@@ -492,7 +500,7 @@ async fn handle_once(
 					};
 					let domain_thread: aidash_domain::Thread = thread.into();
 					let id = crate::apps::execution::repositories::completion_reviews::open_remote(
-						tx.as_mut(),
+						tx,
 						&tenant,
 						admission,
 						task_id,

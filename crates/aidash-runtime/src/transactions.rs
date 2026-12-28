@@ -58,6 +58,7 @@ async fn recover(outside: &mut OutsideTx, coordinator: Coordinator, aborted: boo
 		.await;
 		outcome.apply_refusal_note();
 		passes.run(async { outcome.value }).await;
+		outside.require_disposed("the next pass")?;
 		passes.wait().await;
 	}
 }
@@ -81,6 +82,7 @@ pub async fn run_participant(outside: &mut OutsideTx, participant: Participant) 
 		.await;
 		outcome.apply_refusal_note();
 		passes.run(async { outcome.value }).await;
+		outside.require_disposed("the next pass")?;
 		passes.wait().await;
 	}
 }

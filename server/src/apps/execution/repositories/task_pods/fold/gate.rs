@@ -23,11 +23,12 @@ pub(crate) async fn decision(
 	run: &Run,
 	id: Uuid,
 ) -> Result<Decision> {
+	let scope = home.tenancy(outside).await?;
 	let row = home
 		.federation
 		.store
 		.control_pool
-		.scoped_with(outside, &home.tenancy().await?, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			reviews::lookup(tx, run, id).await
 		})
 		.await?;
@@ -548,6 +549,42 @@ impl Gate<'_> {
 					row.integration_verdict =
 						serde_json::to_value(verdict)?.as_str().map(str::to_owned);
 				}
+				Ok(Ok(verification::VerifyOutcome::ObservationGap {
+					command_passed,
+					detail,
+				})) => {
+					store
+						.control_pool
+						.scoped_with(outside, &self.scope, async |tx| {
+							let mut locked =
+								Locked::borrow(tx, tenant, self.thread.scratch_space_id).await?;
+							let db = locked.tx();
+							if let Some(mut saved) = Attempt::objects()
+								.filter(Attempt::field_id().eq(verification_id))
+								.all_with_executor(&mut **db)
+								.await
+								.map_err(DbError::from)?
+								.pop()
+							{
+								saved.status = "held_unknown".into();
+								saved.failure_kind = Some("observation_gap".into());
+								saved.command_passed = command_passed;
+								saved.integration_verdict = Some("observation_gap".into());
+								saved.detail = Some(detail);
+								saved.updated_at = Utc::now();
+								Attempt::objects()
+									.save_with_executor(&mut **db, &saved)
+									.await
+									.map_err(DbError::from)?;
+							}
+							Ok(())
+						})
+						.await?;
+					return Err(Error::Conflict(
+						"Fold Verification integration judge reported observation_gap; awaiting decision/reconciliation"
+							.into(),
+					));
+				}
 				Ok(Ok(verification::VerifyOutcome::SemanticFailure {
 					failure_kind: kind,
 					command_passed,
@@ -785,7 +822,7 @@ pub(crate) async fn prepare(
 		return Ok((Outcome::Proceed, None));
 	}
 	let store = &home.federation.store;
-	let scope = home.tenancy().await?;
+	let scope = home.tenancy(outside).await?;
 	let ((review, policy, thread), approved, prior) = store
 		.control_pool
 		.scoped_with(outside, &scope, async |tx| {
@@ -853,7 +890,7 @@ pub(crate) async fn prepare(
 			.await?;
 	}
 	let space = thread.scratch_space_id;
-	let task = home.task().await?;
+	let task = home.task(outside).await?;
 	let mut candidate = build(outside, store, &scope, tenant, space, &task).await?;
 	candidate.review = approved.as_ref().map(|r| r.id);
 	let gate = Gate {
@@ -884,10 +921,10 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 	task: &Task,
 ) -> Result<Prepared> {
 	let parent_task = match task.parent_id {
-		Some(id) => Some(store.task(scope, id).await?),
+		Some(id) => Some(store.task(outside, scope, id).await?),
 		None => None,
 	};
-	bases::ensure(store, tenant, space).await?;
+	bases::ensure(outside, store, tenant, space).await?;
 	let captured = store
 		.control_pool
 		.scoped_with(outside, scope, async |tx| {
@@ -908,7 +945,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn build(
 	let folded = match source {
 		Some(mut inputs) => {
 			inputs.strict_merge = true;
-			Some(compute(store, tenant, inputs).await?)
+			Some(compute(outside, store, tenant, inputs).await?)
 		}
 		None => None,
 	};

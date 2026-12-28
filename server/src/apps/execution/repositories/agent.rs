@@ -1870,13 +1870,10 @@ impl Authority<'_> {
 		let _idle = self.recheck.lock().await;
 		self.guard.release().await.map_err(Into::into)
 	}
-	async fn rejoin(&self) -> Result<()> {
+	async fn rejoin(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		self.drain_recheck().await;
 		let _idle = self.recheck.lock().await;
-		self.guard
-			.rejoin(&self.federation.store)
-			.await
-			.map_err(Into::into)
+		self.guard.rejoin(outside).await.map_err(Into::into)
 	}
 }
 
@@ -1940,13 +1937,10 @@ impl ExecutionAuthority for Authority<'_> {
 		&self,
 		run: &Run,
 	) -> Result<Option<Vec<(aidash_domain::media::MediaSourceRef, u32)>>> {
-		use crate::authorization::execution::conductor::work_queues::judge;
 		let Some(local) = self.guard.local_authority() else {
 			return Ok(None);
 		};
-		let lease = local.lease();
-		let mut slot = lease.write().await;
-		match judge::independent_page_origins(slot.active_mut()?, self.federation, run).await {
+		match local.independent_page_origins(self.federation, run).await {
 			Ok(pages) => Ok(pages),
 			Err(crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_)) => Ok(None),
 			Err(error) => Err(error.into()),
@@ -2617,7 +2611,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		let task = run.task_id;
 		let run_copy = run.clone();
 		if held && let Some(authority) = &self.authority {
-			authority.rejoin().await?;
+			authority.rejoin(outside).await?;
 		}
 		completion.deliverable.outside_versions = self
 			.run_store
@@ -2685,10 +2679,10 @@ impl ExecutionEnvironment for Environment<'_> {
 		)
 		.await;
 		if held && let Some(authority) = &self.authority {
-			authority.rejoin().await?;
+			authority.rejoin(outside).await?;
 		}
 		let mut evidence = collected?;
-		if goal.is_some() && !attachments.is_empty() && evidence.veto().is_none() {
+		if goal.is_some() && !attachments.is_empty() {
 			(evidence.attachments, evidence.attachment_digests) = self
 				.authority
 				.as_ref()
@@ -3248,7 +3242,7 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn source_revision(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
+		_outside: &mut aidash_application::OutsideTx,
 		source: &ContextSourceHandle,
 		run: &Run,
 	) -> Result<Option<i64>> {

@@ -153,6 +153,8 @@ impl RetryFixture {
 			let judgment = aidash_domain::goal::Judgment {
 				verdict: aidash_domain::goal::Verdict::Met,
 				reason: "Goal met".into(),
+				unmet_criterion: None,
+				correction: None,
 			};
 			let record = aidash_domain::goal::VerdictRecord {
 				run_id,

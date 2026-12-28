@@ -398,6 +398,7 @@ impl Store {
 		// existing delivery owner responsible for sending or persisting a retry.
 		if !matches!(
 			home.command::<bool>(
+				outside,
 				"run_message_cancelled_attempt",
 				json!({"attempt_id":attempt})
 			)
@@ -431,13 +432,22 @@ impl Store {
 		};
 		let now = Utc::now();
 		let metadata = &delivery.metadata;
+		let mut recovery = delivery.recovery.clone();
+		recovery.failure_delivery_budget.get_or_insert_with(|| {
+			Box::new(
+				aidash_domain::run_state::host_retry::Budget::failure_delivery(
+					aidash_domain::settlement::AttemptId::for_run(metadata.id, 0),
+					now,
+				),
+			)
+		});
 		let slot = RunSlot {
 			state: RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 				target: delivery.target,
 				wake_at: now,
 				last_delivery_error: None,
 			})),
-			recovery: delivery.recovery.clone(),
+			recovery,
 			control: metadata.control,
 			control_source: metadata.control_source,
 			control_revision: metadata.control_revision,

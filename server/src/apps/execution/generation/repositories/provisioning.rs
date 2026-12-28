@@ -437,7 +437,7 @@ impl GenerationActivationScope for Activation<'_> {
 		aidash_application::generation::lifecycle::announce(
 			&mut crate::bootstrap::generation_lifecycle_scope(self.runtime, &mut self.access.tx),
 			job,
-			"ACTIVE",
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::Active,
 		)
 		.await
 	}

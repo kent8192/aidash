@@ -2110,7 +2110,7 @@ async fn script_runner_is_seeded_model_less_and_binds_only_sandbox_interpreters(
 	}));
 	let config: AgentBindings = serde_json::from_value(entry.config.clone()).unwrap();
 	assert!(config.model.is_none());
-	assert!(config.exposure_policy().is_deferred());
+	assert!(config.exposure_policy().unwrap().is_deferred());
 	let aliases: Vec<_> = config
 		.bindings
 		.iter()

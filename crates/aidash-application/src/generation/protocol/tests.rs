@@ -242,7 +242,7 @@ impl State {
 				admission_id: operation.admission_id,
 				digest: operation.digest().unwrap(),
 				binding: json!({"operation":operation,"semantic":self.description.semantic}),
-				state: "RUNNING".into(),
+				state: aidash_domain::semantic::remote::journal::OperationState::Active,
 				cycle: 1,
 				failures: 0,
 				attempt_id: None,
@@ -547,7 +547,7 @@ impl GenerationDispatchRepository for World {
 			digest: digest.into(),
 			peer_node: peer.into(),
 			boundary: input.boundary.clone(),
-			state: "PREPARING".into(),
+			state: aidash_domain::generation::lifecycle::DispatchState::Preparing,
 			finalization: None,
 			peer_finalized: false,
 		};

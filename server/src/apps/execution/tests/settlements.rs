@@ -1159,6 +1159,8 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			judgment: Judgment {
 				verdict: Verdict::Met,
 				reason: "Verified against quarterly figures".into(),
+				unmet_criterion: None,
+				correction: None,
 			},
 			model: None,
 			same_family_judge: false,
@@ -2076,6 +2078,8 @@ async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
 		judgment: Judgment {
 			verdict: Verdict::Met,
 			reason: "Reviewed".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: Some(aidash_domain::registry::EntityRef {
 			id: "judge".into(),
@@ -2148,6 +2152,8 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 		judgment: Judgment {
 			verdict: Verdict::Impossible,
 			reason: "The original request cannot be met".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: None,
 		cost_nanocredits: None,
@@ -2261,6 +2267,8 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 		judgment: Judgment {
 			verdict,
 			reason: "Reviewed the report.".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: None,
 		same_family_judge: false,

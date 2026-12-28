@@ -242,9 +242,7 @@ impl Model for RunJournalConductorModel {
 				});
 			}
 			Action::DeliverCardWriter => {
-				let Some(open_gen) = w.open_gen else {
-					return None;
-				};
+				let open_gen = w.open_gen?;
 				// Card Writer checks highest (gen, terminal) and MVCC run_interventions row.
 				let latest_gen = w.handoffs.iter().map(|r| r.generation).max().unwrap_or(0);
 				if latest_gen != open_gen {

@@ -3,7 +3,7 @@
 import type { CollectionStatus } from "../api/collections.ts";
 import { messages } from "../domain/i18n.ts";
 import type { ViewerContext } from "../domain/logic.ts";
-import { administers, neededCollections } from "../domain/viewer.ts";
+import { neededCollections } from "../domain/viewer.ts";
 import { html, joinHtml, SafeHtml } from "../lib/html.ts";
 import { icon, NOTHING } from "./components.ts";
 

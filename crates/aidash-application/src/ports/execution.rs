@@ -1651,17 +1651,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		run: &Run,
-		goal: Option<&str>,
+		_goal: Option<&str>,
 		_attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
 		Ok(aidash_domain::goal::evidence::Evidence {
 			publishes: run.context.publish_failures.iter().rev().cloned().collect(),
-			commands: goal
-				.map(aidash_domain::goal::evidence::named_commands)
-				.unwrap_or_default()
-				.into_iter()
-				.map(|command| (command, None))
-				.collect(),
 			..Default::default()
 		})
 	}

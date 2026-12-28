@@ -1121,7 +1121,10 @@ async fn an_outdated_reading_neither_expires_a_receipt_nor_saves_one(#[case] cac
 	assert!(!trace.contains(&"complete"));
 	assert_eq!(trace.contains(&"claim"), !cached);
 	let record = repo.journal.record.lock().unwrap();
-	assert_eq!(record.state, if cached { "READY" } else { "WAITING" });
+	assert_eq!(
+		record.state.as_str(),
+		if cached { "READY" } else { "WAITING" }
+	);
 	assert_eq!(record.receipt.is_some(), cached);
 }
 #[rstest]

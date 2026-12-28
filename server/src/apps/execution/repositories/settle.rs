@@ -1124,8 +1124,8 @@ async fn run_turn_with_start(
 						)
 						.await
 						{
-							Ok(true) if is_paid => scheduler.wake(QueueKind::Intervention),
-							Ok(_) => {}
+							Ok(true) => scheduler.wake(QueueKind::Intervention),
+							Ok(false) => {}
 							Err(record) => {
 								if !outside.is_usable() {
 									return Err(record);
@@ -1229,7 +1229,14 @@ async fn next_judge_intervention(
 		.column(Alias::new("id"))
 		.from(Alias::new("card_judge_requests"))
 		.and_where(Expr::col("card_id").eq(Expr::value(card)))
-		.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+		.and_where(
+			Expr::col("is_paid")
+				.eq(Expr::value(true))
+				.or(Expr::col("delivery").gte(Expr::value(3_i64)))
+				.or(Expr::cust(
+					"CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes'",
+				)),
+		)
 		.and_where(Expr::col("failed_at").is_not_null())
 		.and_where(Expr::col("intervention_routed_at").is_null())
 		.order_by(Alias::new("failed_at"), Order::Asc)
@@ -1306,14 +1313,14 @@ async fn judge_failed_in(
 				.and_where(Expr::col("delivery").eq(Expr::value(delivery)))
 				.and_where(Expr::col("applied_at").is_null())
 				.and_where(Expr::col("failed_at").is_null());
-			if !transient {
-				update.value_expr(
-					Alias::new("failed_at"),
-					Expr::cust(format!(
-						"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
-					)),
-				);
-			}
+			let condition = if transient {
+				"CASE WHEN attempts + 1 >= 20 OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END".to_owned()
+			} else {
+				format!(
+					"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END"
+				)
+			};
+			update.value_expr(Alias::new("failed_at"), Expr::cust(condition));
 		},
 	)
 	.await?;
@@ -1499,6 +1506,18 @@ async fn effect_failed_in(
 	// A deleted Card has no head to lock, but its effect is still tried, so its
 	// failure still counts. The update locks the row itself.
 	CardHead::lock_ordered(&mut **tx, card).await?;
+	let previously_open: bool = native::query_scalar(
+		&Query::select()
+			.expr(Expr::col("id").is_not_null())
+			.from(Alias::new("card_effects"))
+			.and_where(Expr::col("id").eq(Expr::value(effect_id)))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.and_where(Expr::col("failed_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.unwrap_or(false);
 	lock_order::execute_update_for(
 		tx.as_mut(),
 		LockResource::CardEffects,
@@ -1507,21 +1526,130 @@ async fn effect_failed_in(
 		|update| {
 			update
 				.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
-				.value(Alias::new("last_error"), text)
+				.value(Alias::new("last_error"), text.clone())
 				.and_where(Expr::col("id").eq(Expr::value(effect_id)))
 				.and_where(Expr::col("card_id").eq(Expr::value(card)))
 				.and_where(Expr::col("failed_at").is_null());
-			if !transient {
-				update.value_expr(
-					Alias::new("failed_at"),
-					Expr::cust(format!(
-						"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
-					)),
-				);
-			}
+			let condition = if transient {
+				"CASE WHEN attempts + 1 >= 20 OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END".to_owned()
+			} else {
+				format!(
+					"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} OR CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes' THEN CURRENT_TIMESTAMP END"
+				)
+			};
+			update.value_expr(Alias::new("failed_at"), Expr::cust(condition));
 		},
 	)
 	.await?;
+	if !previously_open {
+		return Ok(());
+	}
+	let row = native::query(
+		&Query::select()
+			.columns([
+				Alias::new("effect"),
+				Alias::new("attempts"),
+				Alias::new("failures"),
+			])
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("gave_up"))
+			.from(Alias::new("card_effects"))
+			.and_where(Expr::col("id").eq(Expr::value(effect_id)))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	let Some(row) = row else {
+		return Ok(());
+	};
+	let gave_up: bool = row.try_get("gave_up")?;
+	if !gave_up {
+		return Ok(());
+	}
+	let raw_effect: serde_json::Value = row.try_get("effect")?;
+	let attempts: i32 = row.try_get("attempts")?;
+	let failures: i32 = row.try_get("failures")?;
+	record_exhausted_effect_obligation_in(
+		tx,
+		card,
+		effect_id,
+		&raw_effect,
+		attempts,
+		failures,
+		&text,
+	)
+	.await
+}
+
+/// Persist an actionable Intervention on every open Run targeted by an exhausted
+/// `card_effects` row so a stop obligation that hits its retry ceiling or
+/// 15-minute deadline is never silently abandoned. Runs strictly after locking
+/// `CardEffects` (1810) and only touches `run_interventions` /
+/// `CardInterventionRequests` (1820) to preserve ADR 0256 lock ordering.
+async fn record_exhausted_effect_obligation_in(
+	tx: &mut native::Transaction,
+	card: Uuid,
+	effect_id: Uuid,
+	raw_effect: &serde_json::Value,
+	attempts: i32,
+	failures: i32,
+	last_error: &str,
+) -> Result<()> {
+	use aidash_domain::intervention::{Kind as InterventionKind, Recovery};
+	use aidash_domain::topology::journal::Effect;
+
+	let inner = raw_effect.get("parent_cancel").unwrap_or(raw_effect);
+	let effect: Effect = match serde_json::from_value(inner.clone()) {
+		Ok(effect) => effect,
+		Err(err) => {
+			tracing::warn!(%card, %effect_id, error = %err, "exhausted stop effect could not be decoded for intervention");
+			return Ok(());
+		}
+	};
+	let runs = match effect {
+		Effect::CancelRun { run } => vec![run],
+		Effect::CancelItemTask { task }
+		| Effect::FailItemTask { task }
+		| Effect::CancelParticipantTask { task }
+		| Effect::RequestNodeStop { task } => {
+			// orm-query-exception: executes on `native::Transaction` for open Run IDs during stop-effect exhaustion
+			native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **tx)
+			.await?
+		}
+	};
+	if runs.is_empty() {
+		tracing::warn!(
+			%card,
+			%effect_id,
+			?effect,
+			attempts,
+			failures,
+			last_error,
+			"exhausted stop effect has no local open Run to attach an Intervention"
+		);
+		return Ok(());
+	}
+	let detail = format!(
+		"Deferred stop effect {effect_id} ({effect:?}) exhausted after {attempts} transient attempts / {failures} failures: {last_error}"
+	);
+	for run in runs {
+		super::interventions::transition(
+			&mut **tx,
+			run,
+			Recovery::NeedsDecision(InterventionKind::OutageExhausted),
+			&detail,
+		)
+		.await?
+		.defer_to_sweep();
+	}
 	Ok(())
 }
 
@@ -1808,11 +1936,13 @@ async fn claim(
 	} else {
 		aidash_domain::run_state::SettlementContract::None
 	};
-	let settle_slot = SettleRequestSlot::from_persisted(
+	let settle_slot = SettleRequestSlot::new(
 		request.run_id,
 		request.request_id,
 		request.card_id,
 		request.control_revision,
+	)
+	.with_history(
 		request.attempts.max(0) as u32,
 		request.failures.max(0) as u32,
 		request.last_error.clone(),
@@ -2075,11 +2205,13 @@ async fn abandon_request_in(
 		return Ok(None);
 	}
 	let now = chrono::Utc::now();
-	let slot = SettleRequestSlot::from_persisted(
+	let slot = SettleRequestSlot::new(
 		request.run_id,
 		request.request_id,
 		request.card_id,
 		request.control_revision,
+	)
+	.with_history(
 		request.attempts.max(0) as u32,
 		(request.failures - 1).max(0) as u32,
 		request.last_error.clone(),
@@ -2303,7 +2435,14 @@ async fn waiting_after(
 	let mut failed_judges = Query::select();
 	failed_judges
 		.from(Alias::new("card_judge_requests"))
-		.and_where(Expr::col("is_paid").eq(Expr::value(true)))
+		.and_where(
+			Expr::col("is_paid")
+				.eq(Expr::value(true))
+				.or(Expr::col("delivery").gte(Expr::value(3_i64)))
+				.or(Expr::cust(
+					"CURRENT_TIMESTAMP >= created_at + INTERVAL '15 minutes'",
+				)),
+		)
 		.and_where(Expr::col("failed_at").is_not_null())
 		.and_where(Expr::col("intervention_routed_at").is_null());
 	let mut judges = Query::select();

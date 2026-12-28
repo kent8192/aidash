@@ -467,7 +467,8 @@ async fn standing(
 }
 
 async fn sweep(outside: &mut OutsideTx, store: &Store) -> Result<()> {
-	script_tools::end_lost_screen_calls(&store.pool, chrono::Utc::now() - LOST_CALL).await?;
+	script_tools::end_lost_screen_calls(outside, &store.pool, chrono::Utc::now() - LOST_CALL)
+		.await?;
 	let pods = backend(store)?;
 	let found = pods.list(outside).await?;
 	{

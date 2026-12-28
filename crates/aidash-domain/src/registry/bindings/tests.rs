@@ -209,7 +209,7 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 			.iter()
 			.filter(|b| b.origin == BindingOrigin::Required && b.binding.kind == BindingKind::Tool)
 			.count(),
-		7
+		6
 	);
 	assert!(
 		normalized
@@ -240,12 +240,7 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
 		item.binding.target.version = match item.binding.target.id.as_str() {
-			"aidash.workspace_wait"
-			| "aidash.human_request"
-			| "aidash.capability_search"
-			| "aidash.capability_describe"
-			| "aidash.capability_load"
-			| "aidash.skill_asset_read" => "1.1.0",
+			"aidash.workspace_wait" | "aidash.human_request" => "1.1.0",
 			_ => continue,
 		}
 		.into();
@@ -1247,12 +1242,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 			"schema_bytes": 16384,
 			"skill_bytes": 32768
 		},
-		"remove_default": DEFAULT_TOOLS
-			.iter()
-			.copied()
-			.filter(|name| !SKILL_TOOLS.contains(name))
-			.chain([SKILL_ASSET_READ])
-			.collect::<Vec<_>>(),
+		"remove_default": DEFAULT_TOOLS,
 	});
 
 	// Strict new registration still rejects retired budget keys.
@@ -1260,7 +1250,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 
 	// Stored/snapshot decode accepts only the three retired budget keys and rejects bogus keys.
 	let decoded = AgentBindings::from_stored(pre_0138_config.clone()).unwrap();
-	assert_eq!(decoded.exposure_policy(), ExposurePolicy::Deferred);
+	assert_eq!(decoded.exposure_policy().unwrap(), ExposurePolicy::Deferred);
 	let mut bogus = pre_0138_config.clone();
 	bogus["exposure"]["unknown_key"] = json!(123);
 	assert!(AgentBindings::from_stored(bogus).is_err());
@@ -1268,29 +1258,7 @@ fn stored_pre_0138_binding_snapshot_validates_while_new_registration_rejects_ret
 	// Pre-0138 AgentNormalization pinning capability_describe@1.0.0, capability_load@1.0.0,
 	// and retired capability_unload@1.0.0 validates cleanly on upgraded binaries.
 	let mut saved = decoded.normalize(node).unwrap();
-	for item in &mut saved {
-		if matches!(
-			item.binding.target.id.as_str(),
-			"aidash.capability_describe" | "aidash.capability_load"
-		) {
-			item.binding.target.version = "1.0.0".into();
-		}
-	}
-	let load_index = saved
-		.iter()
-		.position(|item| item.binding.target.id == "aidash.capability_load")
-		.unwrap();
-	saved.insert(
-		load_index + 1,
-		NormalizedBinding {
-			binding: Binding::tool(QualifiedRef {
-				registry_deployment: node.into(),
-				id: "aidash.capability_unload".into(),
-				version: "1.0.0".into(),
-			}),
-			origin: BindingOrigin::Required,
-		},
-	);
+	Entry::pin_historical_exposure(node, &mut saved, |_| Some("1.0.0"));
 	let mut agent_entry: Entry = serde_json::from_value(json!({
 		"id": "agent",
 		"version": "1.0.0",
@@ -2037,29 +2005,7 @@ fn unnormalized_pre_0138_deferred_snapshot_validates_exact_v1_exposure_pair() {
 		.unwrap()
 		.normalize(node)
 		.unwrap();
-	for item in &mut normalized {
-		if matches!(
-			item.binding.target.id.as_str(),
-			"aidash.capability_describe" | "aidash.capability_load"
-		) {
-			item.binding.target.version = "1.0.0".into();
-		}
-	}
-	let load_idx = normalized
-		.iter()
-		.position(|item| item.binding.target.id == "aidash.capability_load")
-		.unwrap();
-	normalized.insert(
-		load_idx + 1,
-		NormalizedBinding {
-			binding: Binding::tool(QualifiedRef {
-				registry_deployment: node.into(),
-				id: "aidash.capability_unload".into(),
-				version: "1.0.0".into(),
-			}),
-			origin: BindingOrigin::Required,
-		},
-	);
+	Entry::pin_historical_exposure(node, &mut normalized, |_| Some("1.0.0"));
 	let agent_entry: Entry = serde_json::from_value(json!({
 		"id": "unnormalized-agent",
 		"version": "1.0.0",
@@ -2236,12 +2182,7 @@ fn unnormalized_pre_0138_deferred_snapshot_with_explicit_exposure_tools_uses_req
 		"instructions": "Work",
 		"exposure": {"version": "deferred@1"},
 		"bindings": explicit_bindings,
-		"remove_default": DEFAULT_TOOLS
-			.iter()
-			.copied()
-			.filter(|name| !SKILL_TOOLS.contains(name))
-			.chain([SKILL_ASSET_READ])
-			.collect::<Vec<_>>(),
+		"remove_default": DEFAULT_TOOLS,
 	});
 	let decoded = AgentBindings::from_stored(config.clone()).unwrap();
 	let mut normalized = decoded.normalize(node).unwrap();
