@@ -119,7 +119,7 @@ impl Fixture {
 		let query = Query::select()
 			.expr(Expr::cust("count(*)"))
 			.from(Alias::new("pg_stat_activity"))
-			.and_where(Expr::col(Alias::new("application_name")).eq(Expr::value(&self.schema)))
+			.and_where(Expr::cust("datname = current_database()"))
 			.and_where(Expr::col(Alias::new("wait_event_type")).eq(Expr::value("Lock")))
 			.and_where(Expr::col(Alias::new("query")).like(format!("%{fragment}%")))
 			.to_string(PostgresQueryBuilder);

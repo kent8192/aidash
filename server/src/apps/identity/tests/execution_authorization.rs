@@ -6544,12 +6544,16 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 	.await
 	.unwrap();
 	assert!(!enabled);
-	let jobs: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme'")
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(jobs, 0);
+	// Personal learning is on by default (ADR 0242), so sources may queue. Without
+	// a payer no queued source may reach a model.
+	let learned: i64 = sqlx::query_scalar(
+		"SELECT (SELECT count(*) FROM memory_model_operations WHERE tenant = 'acme') \
+		 + (SELECT count(*) FROM memory_engine_jobs WHERE tenant = 'acme' AND state = 'complete')",
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(learned, 0);
 	assert!(openrouter.mints.lock().unwrap().is_empty());
 	cleanup(f, &url, &schema).await;
 }
