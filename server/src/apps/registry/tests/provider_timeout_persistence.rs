@@ -272,4 +272,3 @@ fn agent_on(id: &str, model: &str, version: &str) -> Value {
 			"instructions":"Use the pinned projection","bindings":[],"remove_default":[],
 			"projection_version":version}})
 }
-

@@ -306,6 +306,7 @@ async fn has_waiter(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<boo
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::{fixture::PoolFixture as _, test_root};
 	use aidash_domain::nodes::DeploymentId;
 
 	#[rstest::rstest]
@@ -335,7 +336,10 @@ mod tests {
 			.unwrap();
 
 		// Both resources are busy. Reading settings first would return SQLSTATE 55P03.
-		let result = sweep::bounded(reconcile_space(&store, "acme", space, 1)).await;
+		let result = sweep::bounded(test_root(async |outside| {
+			reconcile_space(outside, &store, "acme", space, 1).await
+		}))
+		.await;
 		assert!(matches!(
 			result,
 			Err(Error::SweepBusy("Space capacity ledger"))

@@ -278,7 +278,10 @@ async fn tasks_kanban_column_belongs_to_the_boards_exact_root(
 	use aidash_application::tenancy::TEST_FIXTURE;
 	use reinhardt::query::{Alias, Expr};
 	let store = &env.federation.store;
-	let first = store.task(&TEST_FIXTURE, earlier.task_id).await.unwrap();
+	let first =
+		test_root(async |outside| store.task(outside, &TEST_FIXTURE, earlier.task_id).await)
+			.await
+			.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let inserted = execute_fresh_row(
 		tx.as_mut(),
@@ -1076,9 +1079,11 @@ async fn duty_firings_count_event_starts_once_but_keep_deliveries_and_clock_tick
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	let pass = crate::apps::workspaces::services::duties::pass(&env.federation, Utc::now())
-		.await
-		.unwrap();
+	let pass = test_root(async |outside| {
+		crate::apps::workspaces::services::duties::pass(outside, &env.federation, Utc::now()).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(pass.settled, 3);
 
 	let result = env

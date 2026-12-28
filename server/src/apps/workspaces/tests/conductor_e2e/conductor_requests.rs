@@ -6656,4 +6656,3 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		"judgment packet must include A0 (standalone), A1 (book p1), and A2 (book p2)"
 	);
 }
-

@@ -1,4 +1,5 @@
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::test_root;
 
 #[rstest::rstest]
 #[tokio::test(start_paused = true)]
@@ -93,8 +94,6 @@ async fn interruption_store(
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-		image_hold_recovery: Default::default(),
-		journal_outer_edges: Default::default(),
 		journal_cache: Default::default(),
 	}
 }
