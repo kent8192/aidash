@@ -71,7 +71,8 @@ async fn a_part_is_read_only_when_the_receiver_reaches_it() {
 	reader.read_exact(&mut first).await.unwrap();
 	assert!(ranges.lock().unwrap().is_empty());
 	reader.read_u8().await.unwrap();
-	assert_eq!(*ranges.lock().unwrap(), [PART_BYTES..2 * PART_BYTES]);
+	let second = PART_BYTES..2 * PART_BYTES;
+	assert_eq!(*ranges.lock().unwrap(), std::slice::from_ref(&second));
 }
 
 #[tokio::test]

@@ -1796,11 +1796,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		&node,
 		"TOOL_CALL",
 		"ACTIVE",
-		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
-			&Default::default(),
-		)
-		.unwrap(),
+		encode(&RunState::ToolCall(Box::default()), &Default::default()).unwrap(),
 		valid_ctx(false),
 		earlier,
 	)
@@ -1849,7 +1845,7 @@ async fn phase2_placement_admission_shares_lock_between_runs_and_commands_withou
 		"TOOL_CALL",
 		"ACTIVE",
 		encode(
-			&RunState::ToolCall(Box::new(ToolCallState::default())),
+			&RunState::ToolCall(Box::default()),
 			&RecoveryState {
 				placement: Some(run2_wait),
 				..Default::default()

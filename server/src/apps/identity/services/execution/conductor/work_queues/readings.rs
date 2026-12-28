@@ -860,7 +860,9 @@ mod tests {
 			visual: None,
 			page: 1,
 		};
-		run_a.context.record_accepted_page_images(&[image.clone()]);
+		run_a
+			.context
+			.record_accepted_page_images(std::slice::from_ref(&image));
 		exec.readings.push(FirstReading {
 			origin: origin_a.clone(),
 			participant: "a".into(),
