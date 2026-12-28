@@ -972,6 +972,7 @@ pub(crate) async fn reconcile(
 					.await;
 			}
 			let path = format!("{JOBS_PATH}/{id}");
+			let mut material_changed = false;
 			let observed = if cancelling {
 				runner
 					.request(outside, "POST", &format!("{path}/cancel"), None)
@@ -1031,7 +1032,7 @@ pub(crate) async fn reconcile(
 					let prior_exchange = expected.input["continuation_of"]
 						.as_str()
 						.and_then(|s| Uuid::parse_str(s).ok());
-					if let Some(control) = repository
+					match repository
 						.prepare_external_agent_direct_control(
 							outside,
 							snapshot,
@@ -1041,14 +1042,23 @@ pub(crate) async fn reconcile(
 							&materials,
 							prior_exchange,
 						)
-						.await?
+						.await
 					{
-						body["control"] = serde_json::to_value(control)?;
+						Ok(Some(control)) => body["control"] = serde_json::to_value(control)?,
+						Ok(None) => {}
+						Err(error) if file_changed(&error) => material_changed = true,
+						Err(error) => return Err(error),
 					}
 				}
-				runner
-					.request(outside, "POST", JOBS_PATH, Some(&body))
-					.await?
+				if material_changed {
+					// The admitted bytes are gone, so this job can no longer be sent. One
+					// that an earlier pass sent already has them and goes on.
+					find_or_withdraw(outside, runner, &path).await?
+				} else {
+					runner
+						.request(outside, "POST", JOBS_PATH, Some(&body))
+						.await?
+				}
 			} else {
 				let observed = runner.request(outside, "GET", &path, None).await?;
 				reattach_control_if_awaiting(
@@ -1202,12 +1212,11 @@ pub(crate) async fn reconcile(
 								}
 								operation.result = next;
 							}
-							StagingOutcome::FileChanged => {
-								settled(&mut operation, OperationState::Failed, true);
-								operation.result["error"] = json!("FILE_CHANGED");
-								operation.result[CAUSE] = json!(MATERIAL_CHANGED);
-							}
+							StagingOutcome::FileChanged => settle_changed_material(&mut operation),
 						},
+						State::Cancelled if material_changed => {
+							settle_changed_material(&mut operation)
+						}
 						State::Completed => {
 							let reply = observation.reply.ok_or_else(|| {
 								Error::upstream(
@@ -1724,6 +1733,13 @@ pub(super) fn merge_direct_control_completion(
 		observation.state = State::Completed;
 	}
 	Ok(())
+}
+
+/// The job never ran: a file it was admitted with no longer holds the same bytes.
+fn settle_changed_material(operation: &mut Snapshot) {
+	settled(operation, OperationState::Failed, true);
+	operation.result["error"] = json!("FILE_CHANGED");
+	operation.result[CAUSE] = json!(MATERIAL_CHANGED);
 }
 
 fn settled(operation: &mut Snapshot, status: OperationState, confirmed: bool) {

@@ -24,6 +24,8 @@ struct Trace {
 	health: Value,
 	observed: Value,
 	artifact_writer: Arc<tokio::sync::Mutex<()>>,
+	/// A material no longer holds its admitted bytes when a job is prepared.
+	material_changed: bool,
 	peer_settles_before_acquire: bool,
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
@@ -114,6 +116,7 @@ fn repository() -> Repository {
 		health: json!({"instance":"runner","protocol":"aidash-runner/1","verified":true,"image":"image","runtime_class":"runsc","probe":{"resources":{"cpu":1,"memory_bytes":100,"swap_bytes":0,"processes":20,"working_bytes":200,"temporary_bytes":300}}}),
 		observed: json!({"status":"running","stdout":""}),
 		artifact_writer: Arc::default(),
+		material_changed: false,
 		peer_settles_before_acquire: false,
 		calls: vec![],
 		saved: vec![],
@@ -159,6 +162,21 @@ impl Drop for Scope {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository {
+	async fn prepare_external_agent_direct_control(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+		_profile_mode: aidash_domain::external_agent::AcpProfileMode,
+		_job: &Value,
+		_materials: &[crate::external_agent::ResolvedMaterial],
+		_prior_exchange: Option<Uuid>,
+	) -> Result<Option<crate::ports::capabilities::reconciliation::DirectAcpControl>> {
+		if self.0.lock().unwrap().material_changed {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		Ok(None)
+	}
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
@@ -1221,6 +1239,70 @@ async fn external_agent_cancels_staging_when_source_bytes_no_longer_match(reposi
 			.contains(&format!("request:POST:{JOBS_PATH}/{id}/start"))
 	);
 	assert_eq!(trace.saved.last().unwrap().result["error"], "FILE_CHANGED");
+}
+
+#[rstest]
+#[case::never_sent("absent", OperationState::Failed)]
+#[case::sent_by_an_earlier_pass("accepted", OperationState::Running)]
+#[tokio::test]
+async fn a_changed_material_ends_a_direct_job_unless_it_was_already_sent(
+	repository: Repository,
+	#[case] found: &'static str,
+	#[case] expected: OperationState,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	struct Found(Repository, &'static str);
+	#[async_trait]
+	impl RunnerTransport for Found {
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
+			let answer = self.0.request(outside, method, path, body).await?;
+			let id = Uuid::from_u128(1);
+			Ok(if path == format!("{JOBS_PATH}/{id}/cancel") {
+				json!({"operation_id":id,"status":"cancelled"})
+			} else if path == format!("{JOBS_PATH}/{id}") {
+				json!({"operation_id":id,"status":self.1})
+			} else {
+				answer
+			})
+		}
+	}
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.material_changed = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = OperationState::Submitted;
+		trace.operation.result = json!({"dispatch_pending":true,
+			"runner_capabilities":{"direct_control":true}});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"codex",
+			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
+	}
+	let runner = Found(repository.clone(), found);
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, &repository, &runner, Uuid::from_u128(1)).await,
+	))
+	.await
+	.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert!(trace.bodies.is_empty(), "the job is not sent");
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, expected);
+	if expected == OperationState::Failed {
+		assert_eq!(saved.result["error"], "FILE_CHANGED");
+		assert_eq!(saved.result["cause"], "material_changed");
+	}
+	let cancel = format!("request:POST:{JOBS_PATH}/{}/cancel", Uuid::from_u128(1));
+	assert_eq!(
+		trace.calls.contains(&cancel),
+		expected == OperationState::Failed
+	);
 }
 
 #[rstest]

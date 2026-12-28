@@ -505,6 +505,9 @@ impl OperationReconciliationRepository for Repository<'_> {
 				.await
 				.map_err(spool_io)?;
 			let digest = aidash_domain::capabilities::Digest::from_bytes(hasher.finalize().into());
+			if digest.to_string() != material.file.digest {
+				return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
+			}
 			let holder_id = format!("{job_id}/{}", material.file.id);
 			let entry = acp_control::put_raw_blob_from_reader(
 				outside,
