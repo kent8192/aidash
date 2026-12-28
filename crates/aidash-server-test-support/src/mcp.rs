@@ -2,7 +2,7 @@
 //! Agent Plugin's remote server: `initialize` issues a session, a request without a live session is
 //! refused, `DELETE` ends it, and every request is recorded.
 #![allow(dead_code)] // Each integration target consumes a different part of this fixture.
-use crate::common::upstream_fixtures::reply;
+use crate::upstream::reply;
 use http::{Method, StatusCode};
 use reinhardt::{Request, Response, test::stub::StubRouter};
 use serde_json::{Value, json};

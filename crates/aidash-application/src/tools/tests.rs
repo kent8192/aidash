@@ -2290,7 +2290,9 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 /// Conductors from 0.1.17 bind human_request 1.2.0 with `uncertain_call` (ADR 0240).
 #[rstest]
 fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
-	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, REQUESTS_VERSION, VERSION};
+	use aidash_domain::tool::conductor::{
+		DECISIONS_VERSION, ID, MODULAR_GUIDE_VERSION, REQUESTS_VERSION, VERSION,
+	};
 	let tools = builtins();
 	let tool = &tools["human_request"];
 	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
@@ -2298,6 +2300,7 @@ fn only_conductors_with_requests_can_name_a_lost_call(mut fixture: Fixture) {
 	lost_call["uncertain_call"] = json!("run:1:0");
 	for (agent, version, allowed) in [
 		(ID, VERSION, true),
+		(ID, MODULAR_GUIDE_VERSION, true),
 		(ID, REQUESTS_VERSION, true),
 		(ID, DECISIONS_VERSION, false),
 		("worker", VERSION, false),

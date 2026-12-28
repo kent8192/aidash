@@ -67,6 +67,87 @@ pub(crate) fn restore_evidence(schema: &mut serde_json::Value) {
 		}
 	}
 }
+/// The document schemas of 0.1.17 and earlier, before a Topology held Duties
+/// and while a Task could set one up with `duty_observation` (#1659).
+#[derive(serde::Deserialize)]
+pub(crate) struct DocumentsBeforeDuties {
+	pub topology: serde_json::Value,
+	pub task_plan: serde_json::Value,
+	pub change: serde_json::Value,
+}
+
+pub(crate) static BEFORE_DUTIES: LazyLock<DocumentsBeforeDuties> = LazyLock::new(|| {
+	serde_json::from_str(include_str!(
+		"../registry/system/legacy/documents_before_duties.json"
+	))
+	.expect("the published document schemas parse")
+});
+
+/// Add Fold Verification (ADR 0271) onto a pre-Duties document schema so that
+/// the published 1.5.0 declarations retain both `duty_observation` and `fold_verification`.
+pub(crate) fn with_fold_verification(
+	prior: &serde_json::Value,
+	current: &serde_json::Value,
+) -> serde_json::Value {
+	let mut merged = prior.clone();
+	if let (Some(merged_defs), Some(current_defs)) = (
+		merged["$defs"].as_object_mut(),
+		current["$defs"].as_object(),
+	) {
+		if let Some(policy) = current_defs.get("FoldVerificationPolicy") {
+			merged_defs.insert("FoldVerificationPolicy".into(), policy.clone());
+		}
+		for name in ["PlannedTask", "LoadBalancing"] {
+			if let (Some(target), Some(source)) = (
+				merged_defs
+					.get_mut(name)
+					.and_then(|def| def["properties"].as_object_mut()),
+				current_defs
+					.get(name)
+					.and_then(|def| def["properties"].get("fold_verification")),
+			) {
+				target.insert("fold_verification".into(), source.clone());
+			}
+		}
+	}
+	merged
+}
+
+/// The declared version of `name` before a Topology held Duties (Conductor 0.1.18).
+pub(crate) fn version_before_duties(name: &str) -> Option<&'static str> {
+	matches!(name, "topology_check" | "task_plan_apply").then_some("1.5.0")
+}
+
+/// The published description of that version (with Fold Verification and `duty_observation`).
+pub(crate) fn description_before_duties(name: &str) -> Option<String> {
+	match name {
+		"topology_check" => Some(topology_check(&with_fold_verification(
+			&BEFORE_DUTIES.task_plan,
+			aidash_domain::topology::task_plan::schema(),
+		))),
+		"task_plan_apply" => Some(task_plan_apply(
+			&with_fold_verification(
+				&BEFORE_DUTIES.change,
+				aidash_domain::topology::task_plan::change_schema(),
+			),
+			"For a Task that sets up a new Duty, include duty_observation with two fields: condition (a string) and matches (an object of exact event payload fields, e.g. {\"region\":\"north\",\"state\":\"ready\"}). Put every required payload value into matches. Use an empty object only when any event from the selected trigger satisfies the condition. The host registers the wait when its Duty has an external trigger. ",
+		)),
+		_ => None,
+	}
+}
+
+/// The published description before Fold Verification and Duties (Conductor 0.1.17, 1.4.0).
+pub(crate) fn description_before_fold_verification(name: &str) -> Option<String> {
+	match name {
+		"topology_check" => Some(topology_check(&BEFORE_DUTIES.task_plan)),
+		"task_plan_apply" => Some(task_plan_apply(
+			&BEFORE_DUTIES.change,
+			"For a Task that sets up a new Duty, include duty_observation with two fields: condition (a string) and matches (an object of exact event payload fields, e.g. {\"region\":\"north\",\"state\":\"ready\"}). Put every required payload value into matches. Use an empty object only when any event from the selected trigger satisfies the condition. The host registers the wait when its Duty has an external trigger. ",
+		)),
+		_ => None,
+	}
+}
+
 /// The arguments Conductor Requests (ADR 0240) added to a Conductor tool.
 fn request_fields(name: &str) -> &'static [&'static str] {
 	match name {
@@ -138,15 +219,13 @@ static LOST_CALL_SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(|| {
 static TOPOLOGY_CHECK_1_2_0: LazyLock<String> = LazyLock::new(|| {
 	format!(
 		"Check a Topology against this Node and requester's authority. The document is JSON text. Set task_plan to true to use the Task plan JSON Schema below. For a standalone Topology, use its $defs.Topology definition and resolve references against the same schema. {}",
-		compact(&prior_media_schema(
-			aidash_domain::topology::task_plan::schema()
-		)),
+		compact(&prior_media_schema(&BEFORE_DUTIES.task_plan)),
 	)
 });
 static TOPOLOGY_APPLY_1_2_0: LazyLock<String> = LazyLock::new(|| {
 	format!(
 		"Replace the whole team using the checked document. Supply its current revision on replacement. A replaced Participant's new Task continues in the old Task's Task Layer, so unfinished files carry over; set from to fresh to start the new Tasks from the Space Base instead. The document is JSON text matching this Topology JSON Schema: {}",
-		compact(&prior_media_schema(aidash_domain::topology::schema())),
+		compact(&prior_media_schema(&BEFORE_DUTIES.topology)),
 	)
 });
 
@@ -158,19 +237,49 @@ pub(crate) fn topology_apply_description_1_2_0() -> &'static str {
 	TOPOLOGY_APPLY_1_2_0.as_str()
 }
 
+/// `schema` with a Duty in the few words its budget has room for. The guide says
+/// how to write one, and the host names whatever is wrong with it.
+fn brief_duties(schema: &serde_json::Value) -> serde_json::Value {
+	let mut schema = schema.clone();
+	let definitions = schema["$defs"].as_object_mut().expect("definitions");
+	definitions.insert(
+		"TopologyDuty".into(),
+		json!({"type":"object","required":["kind","id","why"],"properties":{"kind":{"enum":["seat","standing"]},"id":{"type":"string"},"why":{"type":"string"}},
+			"description":"seat: duty={title,mission,procedure?,goal?,agent:{id,version}|conductor:true,triggers:[{kind:cron,expression,time_zone,instruction}|{kind:interval,every_seconds,instruction}],watcher?:{script:{language,source},every_seconds}},model?. standing: duty=Duty ID,send_result?. Both: wait?={condition,matches}."}),
+	);
+	// What only the full Duty names is no longer needed.
+	loop {
+		let text = compact(&schema);
+		let definitions = schema["$defs"].as_object_mut().expect("definitions");
+		let before = definitions.len();
+		definitions.retain(|name, _| text.contains(&format!("\"#/$defs/{name}\"")));
+		if definitions.len() == before {
+			return schema;
+		}
+	}
+}
+
 // The Conductor always has both tools. Keep a single Topology schema in
 // topology_check so the migration inputs leave room for Graph View edits.
-static TOPOLOGY_CHECK: LazyLock<String> = LazyLock::new(|| {
+fn topology_check(schema: &serde_json::Value) -> String {
 	format!(
 		"Check JSON text against the Node and requester's authority. Use $defs.Topology below, or the root schema for task_plan=true. Returns work_pieces and resolved migration IDs. {}",
-		compact(aidash_domain::topology::task_plan::schema()),
+		compact(schema),
 	)
-});
+}
+static TOPOLOGY_CHECK: LazyLock<String> =
+	LazyLock::new(|| topology_check(&brief_duties(aidash_domain::topology::task_plan::schema())));
 const TOPOLOGY_APPLY: &str = "Submit the checked JSON text from topology_check ($defs.Topology). On replacement include its current revision and any work migration with resolved IDs. The new Task inherits its predecessor's Layer unless from=fresh selects the Space Base.";
-static TASK_PLAN_APPLY: LazyLock<String> = LazyLock::new(|| {
+fn task_plan_apply(schema: &serde_json::Value, duties: &str) -> String {
 	format!(
-		"Commit the next executable group atomically. Send JSON text for {{revision,operations}}. Operations append or edit a task, stop an id with a reason, or replace a stopped id with a reason and optional successor. For a Task that sets up a new Duty, include duty_observation with two fields: condition (a string) and matches (an object of exact event payload fields, e.g. {{\"region\":\"north\",\"state\":\"ready\"}}). Put every required payload value into matches. Use an empty object only when any event from the selected trigger satisfies the condition. The host registers the wait when its Duty has an external trigger. Use an empty operations array to wait for existing work or Duty observations. The document matches this JSON Schema: {}",
-		compact(aidash_domain::topology::task_plan::change_schema()),
+		"Commit the next executable group atomically. Send JSON text for {{revision,operations}}. Operations append or edit a task, stop an id with a reason, or replace a stopped id with a reason and optional successor. {duties}Use an empty operations array to wait for existing work or Duty observations. The document matches this JSON Schema: {}",
+		compact(schema),
+	)
+}
+static TASK_PLAN_APPLY: LazyLock<String> = LazyLock::new(|| {
+	task_plan_apply(
+		&brief_duties(aidash_domain::topology::task_plan::change_schema()),
+		"Write a Duty the work needs in duties of the Task's topology. ",
 	)
 });
 
@@ -699,9 +808,12 @@ mod tests {
 			.collect();
 		assert!(tools["topology_apply"].contains("topology_check ($defs.Topology)"));
 		for (name, expected) in [
-			("topology_check", vec![task_plan::schema()]),
+			("topology_check", vec![brief_duties(task_plan::schema())]),
 			("topology_apply", vec![]),
-			("task_plan_apply", vec![task_plan::change_schema()]),
+			(
+				"task_plan_apply",
+				vec![brief_duties(task_plan::change_schema())],
+			),
 		] {
 			let description = tools[name];
 			assert!(
@@ -712,7 +824,18 @@ mod tests {
 			let found = embedded(description);
 			assert_eq!(found.len(), expected.len(), "{name}");
 			for (found, expected) in found.iter().zip(expected) {
-				assert_eq!(found, expected, "{name}");
+				assert_eq!(*found, expected, "{name}");
+				// Shorter only about Duties.
+				assert!(expected["$defs"]["TopologyDuty"].is_object(), "{name}");
+				for (key, definition) in expected["$defs"].as_object().unwrap() {
+					if key != "TopologyDuty" {
+						assert_eq!(
+							definition,
+							&task_plan::change_schema()["$defs"][key],
+							"{key}"
+						);
+					}
+				}
 			}
 		}
 	}

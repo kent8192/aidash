@@ -50,7 +50,7 @@ struct Store {
 }
 
 pub struct OtlpReceiver {
-	pub(super) address: SocketAddr,
+	pub address: SocketAddr,
 	store: Arc<Mutex<Store>>,
 	task: JoinHandle<()>,
 }

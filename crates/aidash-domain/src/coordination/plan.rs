@@ -23,7 +23,6 @@ pub enum PlanRefusal {
 	ResultRequired { words: String },
 	NoPlaybooks,
 	OmissionNotPending,
-	EndedWithoutObservation { words: String },
 	NothingToWaitOn,
 	OpenConductorRequests { words: String },
 	WaitCycle { words: String },
@@ -56,7 +55,9 @@ impl Explain for PlanRefusal {
 			),
 			Self::ObservationOwed { words } => quoting(
 				agent_code!("plan_task_owes_observation"),
-				statement!("A planned Task still needs its declared Duty observation."),
+				statement!(
+					"The Topology waits for an event of the Duty quoted here, and none has come."
+				),
 				MaySucceed,
 				words,
 			),
@@ -118,14 +119,6 @@ impl Explain for PlanRefusal {
 				agent_code!("playbook_omission_not_pending"),
 				statement!("Only pending Playbook Tasks may be omitted."),
 				FailsAgain,
-			),
-			Self::EndedWithoutObservation { words } => quoting(
-				agent_code!("plan_task_ended_without_observation"),
-				statement!(
-					"The Task quoted here ended without starting its declared Duty observation."
-				),
-				FailsAgain,
-				words,
 			),
 			Self::NothingToWaitOn => plain(
 				agent_code!("plan_nothing_to_wait_on"),
@@ -251,7 +244,8 @@ mod tests {
 		task_still_active: PlanRefusal::TaskStillActive { words: "w".into() } =>
 			"plan_task_still_active", "A Task in the committed plan is still active.";
 		observation_owed: PlanRefusal::ObservationOwed { words: "w".into() } =>
-			"plan_task_owes_observation", "A planned Task still needs its declared Duty observation.";
+			"plan_task_owes_observation",
+			"The Topology waits for an event of the Duty quoted here, and none has come.";
 		unresolved_taint: PlanRefusal::UnresolvedTaint { count: 1 } =>
 			"plan_unresolved_taint",
 			"Completing the parent Task is blocked by 1 unresolved confirmed Deliverable Taints.";
@@ -275,9 +269,6 @@ mod tests {
 			"thread_has_no_playbooks", "This Thread has no Playbooks.";
 		omission_not_pending: PlanRefusal::OmissionNotPending =>
 			"playbook_omission_not_pending", "Only pending Playbook Tasks may be omitted.";
-		ended_without_observation: PlanRefusal::EndedWithoutObservation { words: "w".into() } =>
-			"plan_task_ended_without_observation",
-			"The Task quoted here ended without starting its declared Duty observation.";
 		nothing_to_wait_on: PlanRefusal::NothingToWaitOn =>
 			"plan_nothing_to_wait_on", "There is no active work or Duty observation to wait on.";
 		open_conductor_requests: PlanRefusal::OpenConductorRequests { words: "w".into() } =>

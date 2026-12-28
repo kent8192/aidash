@@ -3,8 +3,8 @@
 //! Space reaches a fake Runner served by `reinhardt_test::msw`; each test
 //! asserts what the server sent to the Runner and what it persisted.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "execution_pods/runner.rs"]
 mod runner;
 

@@ -22,6 +22,8 @@ aidash-application = { path = "../crates/aidash-application" }
 aidash-integrations = { path = "../crates/aidash-integrations", default-features = false }
 aidash-capability = { path = "../crates/aidash-capability" }
 aidash-server = { path = "../server" }
+aidash-test-infra = { path = "../crates/aidash-test-infra" }
+aidash-server-test-support = { path = "../crates/aidash-server-test-support" }
 aidash-gcp = { path = "crates/aidash-gcp", default-features = false }
 aidash-broker = { path = "crates/aidash-broker" }
 reinhardt = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", package = "reinhardt-web", default-features = false }
@@ -41,6 +43,31 @@ module_name_repetitions = "allow"
 
 [profile.dev]
 debug = 1
+
+# Match the Community workspace test profile (ADR 0269).
+[profile.test.package."*"]
+debug = 0
+
+[profile.test.package.syn]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.ring]
+opt-level = 2
+
+[profile.test.package.aws-lc-rs]
+opt-level = 2
+
+[profile.test.package.rcgen]
+opt-level = 2
+
+[profile.test.package.flate2]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

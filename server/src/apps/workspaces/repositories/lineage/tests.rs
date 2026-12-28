@@ -67,7 +67,6 @@ fn planned_task(id: &str, deps: Vec<TaskDependency>) -> PlannedTask {
 		completion_criteria: format!("{id} done"),
 		required_byproducts: vec![],
 		approvals: vec![],
-		duty_observation: None,
 		topology: None,
 		dependencies: deps,
 		fold_verification: None,

@@ -1,6 +1,6 @@
 //! Atomic completion retains the producing execution's live read dependencies.
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::assert_json;
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::{
 	federation::transactions::models::{

@@ -121,10 +121,6 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 	Ok(())
 }
 
-pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false, None).await
-}
-
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
@@ -803,6 +799,10 @@ async fn conduct_inner(
 			.await?;
 	}
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
+	let previous_duties = previous
+		.as_ref()
+		.map(|s| s.document.duties.clone())
+		.unwrap_or_default();
 	let mut existing = None;
 	// The Task each Participant id held before this change. A replacement Task
 	// for the same id takes over its Layer unless the Conductor asked for a
@@ -1467,6 +1467,19 @@ async fn conduct_inner(
 	{
 		persist(management.access, task.thread_id, &mut state).await?;
 	}
+	let duties = Box::pin(super::duties::reconcile(
+		management.access,
+		f,
+		run,
+		task,
+		&previous_duties,
+		&state.document,
+		key,
+	))
+	.await?;
+	if !duties.is_empty() && result.is_object() {
+		result["duties"] = json!(duties);
+	}
 	super::record_receipt(management.access, run, op, input, key, result).await
 }
 
@@ -2076,9 +2089,9 @@ pub(super) async fn deliver_queue_notice(
 		if let Some(held) = part.messages.iter().find_map(NoticeText::exchange)
 			&& delivered.insert((held.exchange, part.request.clone()))
 		{
-			let who = recipient.as_deref().ok_or_else(|| {
-				Error::Internal("a held team exchange has no recipient".into())
-			})?;
+			let who = recipient
+				.as_deref()
+				.ok_or_else(|| Error::Internal("a held team exchange has no recipient".into()))?;
 			let member = state
 				.runtime
 				.members
@@ -2482,9 +2495,7 @@ async fn publish_notice(
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
 		crate::apps::workspaces::models::ChannelAttachment::copy_message(
-			&mut *tx,
-			original,
-			&message,
+			&mut *tx, original, &message,
 		)
 		.await?;
 	}
@@ -3706,7 +3717,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "report_invalid_input" {
-		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		let result = Box::pin(taint::report_invalid_input(
+			access, &f.store, run, &input, &key,
+		))
+		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -3719,8 +3733,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
-		let result =
-			work_queues::deliveries::decide(access, f, &mut state, run, &who, &input).await?;
+		let result = Box::pin(work_queues::deliveries::decide(
+			access, f, &mut state, run, &who, &input,
+		))
+		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3770,7 +3786,7 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_enqueue" {
-		let output = work_queues::enqueue(
+		let output = Box::pin(work_queues::enqueue(
 			access,
 			f,
 			&mut state,
@@ -3780,7 +3796,7 @@ async fn participate_inner(
 			&input,
 			submitted.items.clone(),
 			&key,
-		)
+		))
 		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
@@ -3804,7 +3820,7 @@ async fn participate_inner(
 				.await?
 				.is_some())
 	{
-		let output = super::requests::intake::participant_request(
+		let output = Box::pin(super::requests::intake::participant_request(
 			access,
 			f,
 			&mut state,
@@ -3818,7 +3834,7 @@ async fn participate_inner(
 				input: &input,
 				key: &key,
 			},
-		)
+		))
 		.await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
