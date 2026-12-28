@@ -1874,40 +1874,42 @@ export function evaluateCertification(params: {
         )
       : null;
 
-  if (!newest) {
+  const useMarketplace =
+    marketplace !== null &&
+    marketplace.certifiedVersion !== null &&
+    (!newest ||
+      marketplace.certifiedVersion > newest.data.certifiedVersion ||
+      (marketplace.certifiedVersion === newest.data.certifiedVersion &&
+        compareIsoTimestamps(marketplace.certifiedAt ?? "", newest.createdAt) >
+          0));
+
+  if (!newest && !useMarketplace) {
     if (marketplace) return marketplace;
     return uncertified(
       naming.length > 0 ? { code: "authority_unknown" } : null,
     );
   }
 
-  // A newer authorized Marketplace selection supersedes an older explicit
-  // Certification instead of being permanently shadowed by it.
-  if (
-    marketplace &&
-    marketplace.certifiedVersion !== null &&
-    (marketplace.certifiedVersion > newest.data.certifiedVersion ||
-      (marketplace.certifiedVersion === newest.data.certifiedVersion &&
-        compareIsoTimestamps(marketplace.certifiedAt ?? "", newest.createdAt) >
-          0))
-  ) {
-    return marketplace;
-  }
-
-  const certifiedVersion = newest.data.certifiedVersion;
+  const certifiedVersion = useMarketplace
+    ? (marketplace.certifiedVersion as number)
+    : newest.data.certifiedVersion;
   const baseline = historyAt(target.versions, certifiedVersion)?.[0];
   const later = versionsAfter(target.versions, certifiedVersion);
   if (!baseline || !later) {
     return uncertified({ code: "history_gone", version: certifiedVersion });
   }
 
-  const certifierId = fieldAuthor(newest.versions, "certifiedVersion").id;
+  const certifierId = useMarketplace
+    ? (marketplace.certifiedBy as string)
+    : fieldAuthor(newest.versions, "certifiedVersion").id;
   const common = {
     certifiedVersion,
-    marketplaceVersion: null,
+    marketplaceVersion: useMarketplace ? marketplace.marketplaceVersion : null,
     certifierLeft: hasLeftNode(certifierId, target.node, peopleById),
     certifiedBy: certifierId,
-    certifiedAt: newest.data.certifiedAt,
+    certifiedAt: useMarketplace
+      ? (marketplace.certifiedAt as string)
+      : newest.data.certifiedAt,
   };
 
   const meaning = new Set<string>();
@@ -6231,10 +6233,12 @@ async function routeOnce(
   if (pending && !foreignPending) {
     await ring(client, follow, pending, untold(data.name, m));
   }
-  const compared = await compareItems(
-    before?.seen ?? null,
-    followedItems(data, loaded),
-  );
+  // Keep a pending completion batch's baseline untouched when the daily
+  // Watcher fires early; completions are compared only when the batch is due.
+  const holdBatch = daily && batch !== null && !delivery;
+  const compared = holdBatch
+    ? { seen: before?.seen ?? [], changed: [] }
+    : await compareItems(before?.seen ?? null, followedItems(data, loaded));
 
   const today = dateIn(data.timeZone, now);
   const behind =
@@ -6270,7 +6274,9 @@ async function routeOnce(
   const notice = `${follow.id}:${follow.version + 1}`;
   const saved = await saveState(client, follow, {
     seen: compared.seen,
-    comparedAt: now.toISOString(),
+    comparedAt: holdBatch
+      ? (before?.comparedAt ?? now.toISOString())
+      : now.toISOString(),
     batch: nextBatch,
     lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
     pending: quiet ? null : notice,

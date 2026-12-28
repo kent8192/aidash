@@ -319,10 +319,12 @@ async function routeOnce(
   if (pending && !foreignPending) {
     await ring(client, follow, pending, untold(data.name, m));
   }
-  const compared = await compareItems(
-    before?.seen ?? null,
-    followedItems(data, loaded),
-  );
+  // Keep a pending completion batch's baseline untouched when the daily
+  // Watcher fires early; completions are compared only when the batch is due.
+  const holdBatch = daily && batch !== null && !delivery;
+  const compared = holdBatch
+    ? { seen: before?.seen ?? [], changed: [] }
+    : await compareItems(before?.seen ?? null, followedItems(data, loaded));
 
   const today = dateIn(data.timeZone, now);
   const behind =
@@ -358,7 +360,9 @@ async function routeOnce(
   const notice = `${follow.id}:${follow.version + 1}`;
   const saved = await saveState(client, follow, {
     seen: compared.seen,
-    comparedAt: now.toISOString(),
+    comparedAt: holdBatch
+      ? (before?.comparedAt ?? now.toISOString())
+      : now.toISOString(),
     batch: nextBatch,
     lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
     pending: quiet ? null : notice,

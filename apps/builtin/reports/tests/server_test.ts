@@ -364,6 +364,37 @@ Deno.test(
   },
 );
 
+Deno.test(
+  "a meaning change after a Marketplace selection invalidates its Certification",
+  async () => {
+    const api = createFakeTenant();
+    const kgi = addKgi(api, "eng", {
+      measurementMethod: "marketplace_measurement",
+      scriptToolVersion: null,
+      marketplaceVersion: "acme.sales@2.0.0",
+    });
+    addMeasurement(
+      api,
+      "eng",
+      kgi,
+      42,
+      { subject: "alice", scriptToolVersion: "acme.sales@2.0.0" },
+      "2026-12-10T00:00:00.000Z",
+    );
+    const alice = visit(api, "alice");
+    const before = await alice.get("/view");
+    assert(!before.html.includes("certification lapsed"));
+    api.update(
+      kgi,
+      { unit: "points" },
+      viaReports("alice"),
+      "2026-12-11T00:00:00.000Z",
+    );
+    const after = await alice.get("/view");
+    assertIncludes(after.html, "certification lapsed");
+  },
+);
+
 // --- F3: who wrote a number ---
 
 Deno.test(

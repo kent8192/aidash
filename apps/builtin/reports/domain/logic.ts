@@ -1553,40 +1553,42 @@ export function evaluateCertification(params: {
         )
       : null;
 
-  if (!newest) {
+  const useMarketplace =
+    marketplace !== null &&
+    marketplace.certifiedVersion !== null &&
+    (!newest ||
+      marketplace.certifiedVersion > newest.data.certifiedVersion ||
+      (marketplace.certifiedVersion === newest.data.certifiedVersion &&
+        compareIsoTimestamps(marketplace.certifiedAt ?? "", newest.createdAt) >
+          0));
+
+  if (!newest && !useMarketplace) {
     if (marketplace) return marketplace;
     return uncertified(
       naming.length > 0 ? { code: "authority_unknown" } : null,
     );
   }
 
-  // A newer authorized Marketplace selection supersedes an older explicit
-  // Certification instead of being permanently shadowed by it.
-  if (
-    marketplace &&
-    marketplace.certifiedVersion !== null &&
-    (marketplace.certifiedVersion > newest.data.certifiedVersion ||
-      (marketplace.certifiedVersion === newest.data.certifiedVersion &&
-        compareIsoTimestamps(marketplace.certifiedAt ?? "", newest.createdAt) >
-          0))
-  ) {
-    return marketplace;
-  }
-
-  const certifiedVersion = newest.data.certifiedVersion;
+  const certifiedVersion = useMarketplace
+    ? (marketplace.certifiedVersion as number)
+    : newest.data.certifiedVersion;
   const baseline = historyAt(target.versions, certifiedVersion)?.[0];
   const later = versionsAfter(target.versions, certifiedVersion);
   if (!baseline || !later) {
     return uncertified({ code: "history_gone", version: certifiedVersion });
   }
 
-  const certifierId = fieldAuthor(newest.versions, "certifiedVersion").id;
+  const certifierId = useMarketplace
+    ? (marketplace.certifiedBy as string)
+    : fieldAuthor(newest.versions, "certifiedVersion").id;
   const common = {
     certifiedVersion,
-    marketplaceVersion: null,
+    marketplaceVersion: useMarketplace ? marketplace.marketplaceVersion : null,
     certifierLeft: hasLeftNode(certifierId, target.node, peopleById),
     certifiedBy: certifierId,
-    certifiedAt: newest.data.certifiedAt,
+    certifiedAt: useMarketplace
+      ? (marketplace.certifiedAt as string)
+      : newest.data.certifiedAt,
   };
 
   const meaning = new Set<string>();

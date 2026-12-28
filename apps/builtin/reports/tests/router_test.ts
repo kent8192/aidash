@@ -956,3 +956,25 @@ Deno.test(
     assertEquals(api.notices.length, 2);
   },
 );
+
+Deno.test(
+  "a daily Watcher before a batch deadline does not flush pending completions",
+  async () => {
+    const { api } = await reportDuty({ batch_minutes: 7 * 24 * 60 });
+    addTask(api, "task-1", "eng", { startedByDuty: "d-work" });
+    assertEquals(await fire(api), { action: "act" });
+    const [opened] = api.events;
+    assertEquals(api.notices, []);
+
+    // One day later the Watcher checks pace only and preserves the batch baseline.
+    api.now = new Date("2026-12-17T12:00:00Z");
+    assertEquals(await fire(api, DAILY), { action: "drop" });
+    assertEquals(api.notices, []);
+
+    // At the batch deadline, the Delayed Event delivers the pending completion once.
+    api.now = new Date(opened.deliverAt!);
+    assertEquals(await deliver(api, opened), { action: "act" });
+    assertEquals(api.notices.length, 1);
+    assertIncludes(api.notices[0].body, "1 finished Tasks");
+  },
+);
