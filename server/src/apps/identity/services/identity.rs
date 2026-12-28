@@ -150,16 +150,15 @@ impl Authorization {
 		// Tenants (ADR 0047).
 		let token = credentials::subject_token(&name);
 		let scope = TenancyScope::Tenant(name);
-		let mut cells = match host {
+		let cells = match host {
 			Some(host) => {
 				self.open_owner(outside, host, &scope, tenant, subject)
 					.await?
 			}
 			None => CrossCellPrepared::empty(),
 		};
-		let credential = self
-			.pool
-			.atomic_with(outside, &scope, async |tx| {
+		let credential = cells
+			.atomic_at_home(outside, &self.pool, &scope, async |cells, tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -191,9 +190,7 @@ impl Authorization {
 					.await?;
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
 				}
-				issuance
-					.on_owner(&host.layout, tx, &snapshot, &mut cells)
-					.await
+				issuance.on_owner(&host.layout, tx, &snapshot, cells).await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })

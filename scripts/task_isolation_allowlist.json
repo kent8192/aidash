@@ -1139,6 +1139,14 @@
       "reason": "Named Cross-Cell protocol owner opens home on the connection its plan reserved (ADR 0234)."
     },
     {
+      "path": "server/src/database/cells.rs",
+      "site": "impl CrossCellPrepared::atomic_at_home",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Named Cross-Cell protocol owner runs home on the connection its plan reserved while the other Cells are open (ADR 0234)."
+    },
+    {
       "path": "server/src/database/contention.rs",
       "site": "sample_holder",
       "kind": "raw-spawn",

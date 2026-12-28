@@ -107,7 +107,7 @@ VALUES (
     '00000000-0000-0000-0000-000000000101'::uuid,
     'acme',
     '00000000-0000-0000-0000-000000000104'::uuid,
-    'thread',
+    'workspace_events',
     '00000000-0000-0000-0000-000000000104'::uuid
 );
 INSERT INTO memory_sources (id, tenant, source_kind, source_key, source_revision, scope_kind, status, do_not_relearn, fence_epoch, metadata)

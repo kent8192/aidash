@@ -4956,7 +4956,7 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 
 /// Values the database admits and Rust refuses, as `(field, value, Issue)`. The
 /// migration that resolves the Issue deletes the entry; a stale one fails.
-const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[("exposure", "legacy@1", 2137)];
+const ADMITTED_ONLY_BY_SQL: &[(&str, &str, u32)] = &[];
 
 /// Every word the validators starting with `prefix` mention, so a value only
 /// the database knows is judged as well.
@@ -8789,15 +8789,22 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		0
 	);
 
-	// Publishing the migrated pre-0138 Workbench draft succeeds under strict
-	// post-0138 registration validation with 1.1.0 exposure declarations.
-	let publish_draft = register(Uuid::new_v4(), &migrated_draft_stored)
-		.await
-		.unwrap();
+	// 0138 stored the draft at 1.1.0. The Workbench moves a saved draft to the
+	// current exposure tools before it registers one (#2506), so do the same.
+	let mut draft_entry = migrated_draft_stored.clone();
+	let moved = aidash_domain::registry::bindings::repin_exposure_tools(
+		deployment,
+		&mut draft_entry["config"],
+	);
+	assert_eq!(moved.len(), 2);
+	let current = |operation: &str| {
+		aidash_domain::registry::bindings::QualifiedRef::builtin(deployment, operation).version
+	};
+	let publish_draft = register(Uuid::new_v4(), &draft_entry).await.unwrap();
 	assert_eq!(
 		publish_draft.status().as_u16(),
 		200,
-		"migrated pre-0138 draft carrying re-pinned 1.1.0 exposure tools must publish cleanly"
+		"migrated pre-0138 draft must publish with the current exposure tools"
 	);
 	let published_body: Value = publish_draft.json().await.unwrap();
 	assert_eq!(published_body["id"], "published-draft-agent");
@@ -8806,11 +8813,11 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 		.unwrap();
 	assert!(published_norm.iter().any(|item| {
 		item["binding"]["target"]["id"] == "aidash.capability_describe"
-			&& item["binding"]["target"]["version"] == "1.1.0"
+			&& item["binding"]["target"]["version"] == current("capability_describe")
 	}));
 	assert!(published_norm.iter().any(|item| {
 		item["binding"]["target"]["id"] == "aidash.capability_load"
-			&& item["binding"]["target"]["version"] == "1.1.0"
+			&& item["binding"]["target"]["version"] == current("capability_load")
 	}));
 	assert!(
 		published_norm

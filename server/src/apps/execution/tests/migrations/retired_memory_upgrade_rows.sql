@@ -16,7 +16,7 @@ INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, ag
     ('00000000-0000-0000-0000-000000000307'::uuid, 'acme', gen_random_uuid(), '00000000-0000-0000-0000-000000000301'::uuid, 'node-a', 'aidash://fixture/node-a', 'upgraded-agent', '1.0.0', 'COMPLETED', 'ACTIVE', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now()),
     ('00000000-0000-0000-0000-000000000308'::uuid, 'acme', gen_random_uuid(), '00000000-0000-0000-0000-000000000301'::uuid, 'node-a', 'aidash://fixture/node-a', 'upgraded-agent', '1.0.0', 'COMPLETED', 'ACTIVE', '[]'::jsonb, '{}'::jsonb, '{}'::jsonb, now(), now());
 INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) VALUES
-    ('00000000-0000-0000-0000-000000000303'::uuid, 'acme', '00000000-0000-0000-0000-000000000302'::uuid, 'thread', '00000000-0000-0000-0000-000000000302'::uuid);
+    ('00000000-0000-0000-0000-000000000303'::uuid, 'acme', '00000000-0000-0000-0000-000000000302'::uuid, 'workspace_events', '00000000-0000-0000-0000-000000000302'::uuid);
 INSERT INTO drive_read_dependencies (id, tenant, run_id, drive_id, version, path, prefix, observation_hash, members) VALUES
     (gen_random_uuid(), 'acme', '00000000-0000-0000-0000-000000000304'::uuid, '00000000-0000-0000-0000-000000000305'::uuid, 1, 'docs/', true, 'hash', '[]'::jsonb);
 INSERT INTO drive_versions (id, tenant, drive_id, version, author, created_at, change_count, run_id) VALUES
