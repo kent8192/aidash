@@ -345,7 +345,6 @@ impl<'a> SelectedMedia<'a> {
 	}
 
 	/// The lease of this selection, taken when the first of it needs one.
-
 	async fn call(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
