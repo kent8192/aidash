@@ -59,6 +59,7 @@ Preserve ADR 0101 and ADR 0213 ("human stop commands and revocations take preced
   - Re-verify the latest stop/pause protection at **effect execution (`effects.rs`) and reconcile (`reconcile.rs`) time**, so a Safety Stop or manual Pause placed after a team stop is recorded cannot be overwritten by a stale queued `CancelRun`.
   - If the human later **resumes** a protected Run while a team stop is still pending, the pending team stop re-evaluates and cancels/settles the Run cleanly.
   - **Human cancellation of the parent Run / Card itself** may cancel same-Tenant manual pauses on child Runs, while still protecting Deployment Administrator Safety Stops (ADR 0101).
+  - **A Safety Stop cancellation of the creating Run** cancels every open member Run of its Subnodes, whoever or whatever paused it (#2729). No pause outranks a Safety Stop, and ADR 0110 lets it reach the Subnodes.
 
 ### 5. Intervention persistence, ordering, visibility, lock invariants and Card Writer handoff
 
