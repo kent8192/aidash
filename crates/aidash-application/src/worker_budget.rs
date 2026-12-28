@@ -1000,6 +1000,63 @@ impl SpoolFile {
 		self.written_bytes = bytes;
 	}
 
+	/// Non-blocking growth of this file's reservation for streaming writes whose
+	/// final length is unknown up front. Refuses immediately when the spool is
+	/// full or `reserved_bytes + additional` exceeds the ceiling, so concurrent
+	/// writers can never deadlock each other waiting to grow.
+	pub fn try_reserve_more(&mut self, additional: u64) -> std::result::Result<(), BudgetRefusal> {
+		if additional == 0 {
+			return Ok(());
+		}
+		let Some(next) = self.reserved_bytes.checked_add(additional) else {
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_spool",
+				requested: u64::MAX,
+				ceiling: self.spool.ceiling_bytes,
+			});
+		};
+		if next > self.spool.ceiling_bytes {
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_spool",
+				requested: next,
+				ceiling: self.spool.ceiling_bytes,
+			});
+		}
+		let mut state = self.spool.lock();
+		if !state.try_grant(self.spool.ceiling_bytes, &self.tenant, additional) {
+			let used = state.used_bytes;
+			drop(state);
+			metrics::counter!("aidash_worker_spool_refusals_total", "reason" => "spool_grow")
+				.increment(1);
+			return Err(if is_holding_lock() {
+				BudgetRefusal::NeedsReleaseAndReadmit {
+					resource: "worker_spool",
+					requested: additional,
+					used,
+					ceiling: self.spool.ceiling_bytes,
+					reason: "spool_grow",
+				}
+			} else {
+				BudgetRefusal::Exhausted {
+					resource: "worker_spool",
+					requested: additional,
+					used,
+					ceiling: self.spool.ceiling_bytes,
+					reason: "spool_grow",
+				}
+			});
+		}
+		let used = state.used_bytes;
+		drop(state);
+		self.reserved_bytes = next;
+		metrics::gauge!("aidash_worker_spool_used_bytes").set(used as f64);
+		Ok(())
+	}
+
 	/// Map an I/O error, recording `ENOSPC` metrics and returning an ADR 0146 refusal.
 	pub fn map_io_error(&self, error: io::Error) -> Error {
 		if is_enospc(&error) {
@@ -1325,6 +1382,44 @@ mod tests {
 		let content = file.read_to_string_and_remove(16).unwrap();
 		assert_eq!(content, "hello world!");
 		assert!(!path.exists());
+		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[test]
+	fn spool_try_reserve_more_grows_non_blockingly_and_releases_all_bytes_on_drop() {
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_path_buf(), 100).unwrap();
+		let mut growing = spool.try_create("tenant-a", 10, "web_download").unwrap();
+		let other = spool.try_create("tenant-b", 60, "other").unwrap();
+
+		growing.try_reserve_more(0).unwrap();
+		growing.try_reserve_more(25).unwrap();
+		assert_eq!(growing.reserved_bytes(), 35);
+		assert_eq!(spool.snapshot().used_bytes, 95);
+
+		// Not enough headroom for another 10 bytes: fails immediately without blocking.
+		assert!(matches!(
+			growing.try_reserve_more(10),
+			Err(BudgetRefusal::Exhausted { requested: 10, .. })
+		));
+		assert_eq!(growing.reserved_bytes(), 35);
+
+		// Past the process ceiling: fails immediately with ExceedsCeiling.
+		assert!(matches!(
+			growing.try_reserve_more(70),
+			Err(BudgetRefusal::ExceedsCeiling {
+				requested: 105,
+				ceiling: 100,
+				..
+			})
+		));
+
+		drop(other);
+		growing.try_reserve_more(65).unwrap();
+		assert_eq!(growing.reserved_bytes(), 100);
+		assert_eq!(spool.snapshot().used_bytes, 100);
+
+		drop(growing);
 		assert_eq!(spool.snapshot().used_bytes, 0);
 	}
 

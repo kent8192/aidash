@@ -861,7 +861,8 @@ impl Store {
 			managed_webhook_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
-			capabilities: crate::capabilities::Runtime::from_env()?,
+			capabilities: crate::capabilities::Runtime::from_env()?
+				.with_worker_spool(step_admission.spool().clone()),
 			http_services: Default::default(),
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),

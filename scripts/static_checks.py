@@ -3933,7 +3933,7 @@ HELD_BLOB_IO_SITES = {
     "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
-        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_verified_in", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
         ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
         ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,

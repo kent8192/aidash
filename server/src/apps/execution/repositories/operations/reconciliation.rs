@@ -412,6 +412,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 		super::external_agent_artifacts::retain(
 			outside,
 			self.store,
+			&snapshot.tenant,
 			profile.as_ref(),
 			runner,
 			&pod,

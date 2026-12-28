@@ -107,6 +107,10 @@ pub struct Runtime(
 	/// Registers the background release of abandoned uploads; see
 	/// [`Runtime::upload_releases`].
 	Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+	/// Process-wide disk spool shared with [`crate::database::admission::StepAdmission`].
+	/// Defaults to [`aidash_application::worker_budget::WorkerSpool::disabled`] until
+	/// [`Store`] attaches the shared instance.
+	Arc<aidash_application::worker_budget::WorkerSpool>,
 );
 impl std::fmt::Debug for Runtime {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -148,6 +152,19 @@ impl Runtime {
 	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
 		self.2 = Some(capacity);
 		self
+	}
+	/// Attach the process-wide [`aidash_application::worker_budget::WorkerSpool`]
+	/// owned by [`crate::database::admission::StepAdmission`].
+	pub(crate) fn with_worker_spool(
+		mut self,
+		spool: Arc<aidash_application::worker_budget::WorkerSpool>,
+	) -> Self {
+		self.5 = spool;
+		self
+	}
+	/// The shared process-wide [`aidash_application::worker_budget::WorkerSpool`].
+	pub(crate) fn worker_spool(&self) -> &Arc<aidash_application::worker_budget::WorkerSpool> {
+		&self.5
 	}
 	#[cfg(any(test, feature = "capability-runtime-tests"))]
 	pub fn with_blob_store(
@@ -231,6 +248,7 @@ impl Runtime {
 			Arc::new(tokio::sync::Mutex::new(
 				aidash_application::task_group::DrainSupervisor::new(1),
 			)),
+			aidash_application::worker_budget::WorkerSpool::disabled(),
 		))
 	}
 	pub(crate) async fn blob_store(

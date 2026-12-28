@@ -17,7 +17,7 @@ use aidash_application::{
 use reinhardt::query::{Alias, Expr, IntoValue as _, OnConflict, PostgresQueryBuilder, Query};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 // Cleanup retries must not consume the connection pool while a publication
@@ -384,7 +384,7 @@ pub(crate) struct PendingObject {
 	kind: String,
 	size: u64,
 	written: u64,
-	file: Option<tokio::fs::File>,
+	file: Option<transfer::UploadSpool>,
 	hash: Sha256,
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -468,14 +468,23 @@ impl PendingObject {
 	}
 
 	async fn seal_in(
-		mut self,
+		self,
 		outside: Option<&mut OutsideTx>,
 		expected: Option<&str>,
 	) -> Result<SealedObject> {
-		let hash = format!("{:x}", std::mem::take(&mut self.hash).finalize());
-		if self.written != self.size || expected.is_some_and(|expected| hash != expected) {
+		let mut this = self;
+		let hash = format!("{:x}", std::mem::take(&mut this.hash).finalize());
+		if this.written != this.size || expected.is_some_and(|expected| hash != expected) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
+		this.seal_verified_in(outside, hash).await
+	}
+
+	async fn seal_verified_in(
+		mut self,
+		outside: Option<&mut OutsideTx>,
+		hash: String,
+	) -> Result<SealedObject> {
 		self.file
 			.as_mut()
 			.expect("pending upload file")
@@ -1337,7 +1346,9 @@ impl Runtime {
 			self.prepare_storage().await?;
 			return Ok(self.0.storage.clone());
 		}
-		let dir = std::env::var_os("AIDASH_WORKER_SPOOL_DIR")
+		let dir = self
+			.worker_spool()
+			.directory()
 			.map(PathBuf::from)
 			.unwrap_or_else(std::env::temp_dir);
 		tokio::fs::create_dir_all(&dir).await?;
@@ -1385,6 +1396,7 @@ impl Runtime {
 			.map_err(crate::database::limits::refused_after_unconfirmed)?;
 		outside.assert_current_task("Runtime::stage_object");
 		let bytes = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		self.check_spool_ceiling(size)?;
 		let _ = self.spool_directory().await?;
 		if !grandfather_existing {
 			self.check_object_volume(bytes)?;
@@ -1417,8 +1429,73 @@ impl Runtime {
 				},
 			)),
 		};
-		pending.file = Some(self.upload_spool().await?);
+		pending.file = Some(
+			self.upload_spool(tenant, size, "object_stage", transfer::SpoolWait::Wait)
+				.await?,
+		);
 		Ok(pending)
+	}
+
+	/// Stage and seal an already-written [`transfer::UploadSpool`] whose SHA-256
+	/// is `digest`, reusing its existing `WorkerSpool` reservation without
+	/// taking a second reservation or copying its bytes.
+	pub(crate) async fn seal_from_spool(
+		&self,
+		outside: &mut OutsideTx,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		object: NewObject<'_>,
+		spool: transfer::UploadSpool,
+		digest: &str,
+	) -> Result<SealedObject> {
+		let NewObject {
+			area,
+			kind,
+			size,
+			grandfather_existing,
+		} = object;
+		outside
+			.require_disposed("Runtime::seal_from_spool")
+			.map_err(crate::database::limits::refused_after_unconfirmed)?;
+		outside.assert_current_task("Runtime::seal_from_spool");
+		let bytes = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		digest
+			.parse::<aidash_domain::capabilities::Digest>()
+			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
+		let _ = self.spool_directory().await?;
+		if !grandfather_existing {
+			self.check_object_volume(bytes)?;
+		}
+		let id = Uuid::new_v4();
+		self.reserve_upload(pool, tenant, id, bytes, grandfather_existing, true)
+			.await?;
+		let pending = PendingObject {
+			runtime: self.clone(),
+			id,
+			area,
+			kind: kind.into(),
+			size,
+			written: size,
+			file: Some(spool),
+			hash: Sha256::new(),
+			pool: pool.clone(),
+			tenant: tenant.to_owned(),
+			grandfather_existing,
+			conversion_credit: 0,
+			late: None,
+			lease: Some(Renewal::hold(
+				pool,
+				outside,
+				Leases {
+					tenant: tenant.to_owned(),
+					purpose: Purpose::Object,
+					ids: vec![id],
+				},
+			)),
+		};
+		pending
+			.seal_verified_in(Some(outside), digest.to_owned())
+			.await
 	}
 
 	/// [`Self::stage_object`] and seal of bytes held in memory.
@@ -1451,6 +1528,7 @@ impl Runtime {
 			conversion_credit,
 		} = reservation;
 		let size = i64::try_from(size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
+		self.check_spool_ceiling(size as u64)?;
 		let pool = tx.pool().clone();
 		let tenant = tenant.to_owned();
 		let _ = self.spool_directory().await?;
@@ -1468,7 +1546,16 @@ impl Runtime {
 		}
 		self.reserve_upload(&pool, &tenant, id, size, grandfather_existing, false)
 			.await?;
-		let file = match self.upload_spool().await {
+		// Runs with a DB transaction open: never wait for spool space.
+		let file = match self
+			.upload_spool(
+				&tenant,
+				size as u64,
+				"object_begin",
+				transfer::SpoolWait::NoWait,
+			)
+			.await
+		{
 			Ok(file) => file,
 			Err(error) => {
 				self.schedule_release(pool.clone(), tenant.clone(), id, None);

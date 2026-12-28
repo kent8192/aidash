@@ -153,6 +153,14 @@ pub async fn create(
 				"UPLOAD_LENGTH_TOO_LARGE: Upload-Length passes what can be stored",
 			));
 		}
+		// Refuse remote-backend uploads larger than this Pod's spool ceiling at
+		// creation instead of failing only after all parts have been uploaded.
+		if let Err(error) = f.store.capabilities.check_spool_ceiling(length) {
+			return Ok(refusal(
+				StatusCode::PAYLOAD_TOO_LARGE,
+				&format!("UPLOAD_LENGTH_TOO_LARGE: {error}"),
+			));
+		}
 		if !request.body().is_empty() {
 			return Ok(refusal(
 				StatusCode::BAD_REQUEST,

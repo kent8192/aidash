@@ -53,7 +53,6 @@ use std::{
 	ops::ControlFlow,
 	sync::Arc,
 };
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const STAGE_CONCURRENCY: usize = 4;
@@ -1615,7 +1614,15 @@ async fn upload_reserved(
 	reservation: &staging::Reservation,
 ) -> Result<()> {
 	crate::database::provider_io::require_no_transaction("drive staging upload");
-	let mut spool = store.capabilities.upload_spool().await?;
+	let mut spool = store
+		.capabilities
+		.upload_spool(
+			&reservation.tenant,
+			file.size,
+			"drive_staging",
+			crate::apps::execution::repositories::capability_objects::transfer::SpoolWait::Wait,
+		)
+		.await?;
 	let mut hasher = Sha256::new();
 	let mut offset = 0_u64;
 	while offset < file.size {
