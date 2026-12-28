@@ -1071,3 +1071,91 @@ fn renewal_at_the_deadline_has_the_same_fence_as_expiry_first() {
 	assert_eq!(script.slot, expired.slot);
 	assert_eq!(script.commands, expired.commands);
 }
+
+#[test]
+fn a_resumed_pod_dying_in_saving_before_its_final_starts_loss_recovery() {
+	let mut script = Script::running();
+	// Stow the first incarnation cleanly with Final(1) saved.
+	script.run(Event::Wait, 2);
+	let first_final = script.final_key();
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: first_final,
+			digest: "d1".into(),
+			bytes: 10,
+		},
+		3,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	script.stopped(4);
+	script.see(ObservationKind::VolumeGone { claim_uid: None }, 5);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+
+	// Resume on a replacement Pod (generation 2).
+	script.run(Event::Place { pod_id: POD }, 6);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c2".into(),
+		},
+		7,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Active);
+	let second_final = script.final_key();
+	assert_ne!(second_final, first_final);
+
+	// Enter Saving on the replacement Pod and kill it before Final(2) saves.
+	script.run(Event::Wait, 8);
+	assert_eq!(script.slot.layer.state, LayerState::Saving);
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u2".into(),
+			reason: PodEndReason::Oom,
+		},
+		9,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Recovering);
+	assert!(script.slot.layer.lost);
+	assert!(!script.slot.layer.has_volume);
+	assert!(script.commands.contains(&Command::ReturnReservation));
+	assert!(script.commands.contains(&Command::VerifyCopy {
+		checkpoint: first_final,
+		digest: "d1".into(),
+	}));
+}
+
+#[test]
+fn a_saving_pod_dying_after_its_own_final_is_saved_releases_the_volume() {
+	let mut script = Script::running();
+	script.run(Event::Wait, 2);
+	let key = script.final_key();
+	// Seed the current incarnation's final checkpoint as already Saved while
+	// still in Saving (before settle transitions to Releasing), then end it.
+	let cp = script
+		.slot
+		.checkpoints
+		.iter_mut()
+		.find(|c| c.key == key)
+		.expect("final checkpoint pending");
+	cp.state = CheckpointState::Saved;
+	cp.digest = Some("d1".into());
+	cp.end_request(None);
+
+	script.see(
+		ObservationKind::PodGone {
+			uid: "u1".into(),
+			reason: PodEndReason::Deleted,
+		},
+		3,
+	);
+	assert_eq!(script.slot.layer.state, LayerState::Releasing);
+	assert!(!script.slot.layer.lost);
+	assert_eq!(
+		script.commands,
+		[Command::DeleteVolume {
+			claim_uid: Some("c1".into()),
+		}]
+	);
+}

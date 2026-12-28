@@ -144,16 +144,30 @@ async fn trusted_acp_pod_uses_four_empty_dirs_direct_control_and_zero_pvcs_or_ex
 
 	let volumes = spec["volumes"].as_array().unwrap();
 	assert_eq!(volumes.len(), 4);
-	let mut mount_names: Vec<&str> = volumes
+	let mut sizes: Vec<(&str, &str)> = volumes
 		.iter()
 		.map(|v| {
 			assert!(v.get("persistentVolumeClaim").is_none());
-			assert!(v["emptyDir"]["sizeLimit"].is_string());
-			v["name"].as_str().unwrap()
+			(
+				v["name"].as_str().unwrap(),
+				v["emptyDir"]["sizeLimit"].as_str().unwrap(),
+			)
 		})
 		.collect();
-	mount_names.sort();
-	assert_eq!(mount_names, ["profile", "session", "temp", "work"]);
+	sizes.sort();
+	assert_eq!(
+		sizes,
+		[
+			("profile", "512Mi"),
+			("session", "512Mi"),
+			("temp", "256Mi"),
+			("work", "1Gi"),
+		]
+	);
+	assert_eq!(
+		container["resources"]["limits"]["ephemeral-storage"],
+		"2304Mi"
+	);
 
 	// NetworkPolicy allows vendor proxy + internal ACP control endpoint.
 	let policies = cluster.policies.lock().unwrap().clone();

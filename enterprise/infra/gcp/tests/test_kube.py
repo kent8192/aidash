@@ -913,6 +913,49 @@ class EdgeGateTests(unittest.TestCase):
         self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "app-aidash-server"), 1)
         self.assertEqual(self.cluster.replicas("aidash-test", "deployment", "env-environment-edge"), 1)
 
+    def test_environment_output_exports_every_controller_key(self):
+        import ast
+        from pathlib import Path
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        tf = (root / "environments" / "main.tf").read_text()
+        match = re.search(r'output\s+"environments"\s*\{(.*?)\n\}', tf, re.S)
+        self.assertIsNotNone(match, 'missing output "environments" block in environments/main.tf')
+        exported = set(re.findall(r'^\s{4}([a-z_]+)\s*=', match.group(1), re.M))
+
+        consumed = set()
+        for path in sorted((root / "control").glob("*.py")):
+            tree = ast.parse(path.read_text(), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and path.name == "controller.py"
+                    and node.name == "fence_plan"
+                ):
+                    continue
+                if isinstance(node, ast.Subscript):
+                    if isinstance(node.value, ast.Name) and node.value.id == "output":
+                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                            consumed.add(node.slice.value)
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "output"
+                        and node.func.attr == "get"
+                        and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                    ):
+                        consumed.add(node.args[0].value)
+
+        # fence_plan reads Terraform plan output_changes.{before,after}; exclude it
+        # cleanly by collecting non-fence_plan nodes only.
+        consumed -= {"before", "after"}
+        self.assertTrue(consumed, "expected controller to read environment output keys")
+        missing = sorted(consumed - exported)
+        self.assertEqual(missing, [], f"control/*.py reads keys missing from output.environments: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

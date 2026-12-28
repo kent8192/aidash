@@ -176,6 +176,14 @@ configured. The project is never inferred from a developer's `gcloud` default.
    terraform -chdir=enterprise/infra/gcp/bootstrap output -json configuration
    ```
 
+   **Re-apply required for Cloud SQL IAM (ADR 0277):** Before the next GCP
+   deployment against an existing bootstrap project, re-apply
+   `enterprise/infra/gcp/bootstrap` so `google_project_iam_member.deploy_node_roles`
+   allows the deploy identity to grant `roles/cloudsql.client` and
+   `roles/cloudsql.instanceUser` at project level (alongside
+   `roles/container.defaultNodeServiceAccount`). Without this update, applying
+   the environment stack fails on `modules/environment/cloudsql.tf`.
+
 4. Migrate the initial local bootstrap state into the new private bucket. Copy
    `bootstrap/backend.tf.example` to the ignored `bootstrap/backend.tf`, then:
 

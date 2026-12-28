@@ -1241,11 +1241,25 @@ impl Run {
 					_ => {}
 				}
 			} else if quiet && self.slot.layer.has_volume {
-				// The Pod ended while `Saving`: if its final checkpoint was already
-				// saved, finish deleting the volume; otherwise the Pod-owned volume
-				// was lost with the Pod.
-				let final_saved = self.slot.checkpoints.iter().any(|c| {
-					matches!(c.key, CheckpointKey::Final(_)) && c.state == CheckpointState::Saved
+				// The Pod ended while `Saving`. `absorb()` already incremented
+				// `task_generation` when the Pod ended (ADR 0181), so the
+				// just-ended incarnation's final checkpoint is
+				// `task_generation - 1`. If that checkpoint was saved, finish
+				// deleting the volume; otherwise the Pod-owned volume was lost
+				// with the Pod even if an earlier stow saved an older `Final`.
+				let ended_final = self
+					.slot
+					.layer
+					.task_generation
+					.get()
+					.checked_sub(1)
+					.and_then(NonZeroU64::new)
+					.map(CheckpointKey::Final);
+				let final_saved = ended_final.is_some_and(|key| {
+					self.slot
+						.checkpoints
+						.iter()
+						.any(|c| c.key == key && c.state == CheckpointState::Saved)
 				});
 				if final_saved {
 					self.slot.layer.state = LayerState::Releasing;

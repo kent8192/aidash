@@ -106,6 +106,13 @@ run "identities_are_separated" {
       email = "worker@aidash-fixture.iam.gserviceaccount.com"
     }
   }
+  override_resource {
+    target = module.environment["test"].google_service_account.migration
+    values = {
+      name  = "projects/aidash-fixture/serviceAccounts/migration@aidash-fixture.iam.gserviceaccount.com"
+      email = "migration@aidash-fixture.iam.gserviceaccount.com"
+    }
+  }
   variables {
     environments = {
       test = {
@@ -163,6 +170,7 @@ run "identities_are_separated" {
     condition = (
       output.environments["test"].server_service_account == "server@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].worker_service_account == "worker@aidash-fixture.iam.gserviceaccount.com" &&
+      output.environments["test"].migration_service_account == "migration@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].gcip.runtime_service_account == "server@aidash-fixture.iam.gserviceaccount.com" &&
       output.environments["test"].namespace == "aidash-test" && output.environments["test"].node_pool == "aidash-test-aaaaaaaaaaaa" &&
       output.environments["test"].hostname == "test.aidash.run" && output.environments["test"].runtime_secret == "aidash-test-aaaaaaaaaaaa-runtime"

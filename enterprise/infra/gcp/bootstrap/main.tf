@@ -113,14 +113,15 @@ resource "google_project_iam_member" "deploy" {
 }
 
 // Environment automation grants the shared GKE node identity its node role and
-// can modify no other project-level binding.
+// grants Cloud SQL workload and maintenance job identities their client and IAM
+// database-user roles, and can modify no other project-level binding.
 resource "google_project_iam_member" "deploy_node_roles" {
   project = var.project_id
   role    = "roles/resourcemanager.projectIamAdmin"
   member  = "serviceAccount:${google_service_account.automation["deploy"].email}"
   condition {
-    title      = "only-gke-node-service-account-role"
-    expression = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount'])"
+    title      = "only-node-and-cloudsql-roles"
+    expression = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount', 'roles/cloudsql.client', 'roles/cloudsql.instanceUser'])"
   }
 }
 

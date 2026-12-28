@@ -841,8 +841,10 @@ impl Jobs {
 		}
 
 		// Four bounded Pod-local emptyDir mounts only; zero PVCs (ADR 0279).
+		// `/profile` holds up to 128 MiB of profile files plus up to 256 MiB
+		// of restored HOME-based session trees and runtime writes.
 		let volumes = json!([
-			{"name": "profile", "emptyDir": {"sizeLimit": "256Mi"}},
+			{"name": "profile", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "session", "emptyDir": {"sizeLimit": "512Mi"}},
 			{"name": "work", "emptyDir": {"sizeLimit": "1Gi"}},
 			{"name": "temp", "emptyDir": {"sizeLimit": "256Mi"}},
@@ -855,7 +857,7 @@ impl Jobs {
 			"env": env,
 			"resources": {
 				"requests": {"cpu": "250m", "memory": "256Mi"},
-				"limits": {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "2Gi"},
+				"limits": {"cpu": "2", "memory": "2Gi", "ephemeral-storage": "2304Mi"},
 			},
 			"securityContext": {
 				"runAsNonRoot": true,

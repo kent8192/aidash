@@ -51,9 +51,10 @@ run "deploy_manages_gke_without_ssh" {
     condition = (
       google_project_iam_member.deploy_node_roles.project == var.project_id &&
       google_project_iam_member.deploy_node_roles.role == "roles/resourcemanager.projectIamAdmin" &&
-      google_project_iam_member.deploy_node_roles.condition[0].expression == "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount'])"
+      google_project_iam_member.deploy_node_roles.condition[0].title == "only-node-and-cloudsql-roles" &&
+      google_project_iam_member.deploy_node_roles.condition[0].expression == "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/container.defaultNodeServiceAccount', 'roles/cloudsql.client', 'roles/cloudsql.instanceUser'])"
     )
-    error_message = "Deploy may grant project roles only for the GKE node identity."
+    error_message = "Deploy may grant project roles only for the GKE node identity and Cloud SQL client/IAM-user bindings."
   }
 }
 
