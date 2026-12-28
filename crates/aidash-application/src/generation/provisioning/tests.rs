@@ -372,7 +372,8 @@ impl GenerationPublication for Session {
 	async fn save_authority(&mut self, _: &Request) -> Result<()> {
 		self.effect("authority").await
 	}
-	async fn register(&mut self, _: &Entry) -> Result<()> {
+	async fn register(&mut self, entry: &Entry) -> Result<()> {
+		crate::registry::validation::check_registration_pins(entry)?;
 		self.effect("register").await
 	}
 	async fn approve(&mut self, _: &Request, _: &Entry) -> Result<()> {
@@ -538,6 +539,36 @@ async fn activation_rechecks_authority_and_publishes_the_pinned_spec_in_one_scop
 	assert_eq!(state.job.status.as_str(), "ACTIVE");
 	assert_eq!(state.snapshot.revision, 8);
 	assert_eq!(state.released, 1);
+}
+
+/// The policy a request pinned keeps the exposure tools of its day, whether the
+/// request was made before or after creation began to move them on (#2506).
+#[rstest]
+#[tokio::test]
+async fn a_policy_with_earlier_exposure_tools_still_activates_its_requests(
+	repository: Repository,
+	validation: DefinitionValidation,
+	#[values("1.0.0", "1.1.0")] stored: &str,
+	#[values(false, true)] created_with_current_tools: bool,
+) {
+	use aidash_domain::registry::bindings::QualifiedRef;
+	let job = {
+		let mut state = repository.0.lock().unwrap();
+		let mut target = QualifiedRef::builtin("aidash://local", "capability_load");
+		let current = target.version.clone();
+		target.version = stored.into();
+		let bindings = json!([{"kind":"tool","target":target,"narrow":{}}]);
+		state.spec.template.config["bindings"] = bindings.clone();
+		state.job.definition["config"]["bindings"] = bindings;
+		if created_with_current_tools {
+			state.job.definition["config"]["bindings"][0]["target"]["version"] = json!(current);
+		}
+		state.job.clone()
+	};
+	activate(&repository, &job, &validation).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.job.status.as_str(), "ACTIVE");
+	assert_eq!(state.calls.last().unwrap(), "activation_commit");
 }
 
 #[rstest]

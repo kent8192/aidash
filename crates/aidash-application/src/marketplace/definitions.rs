@@ -5,7 +5,6 @@ use crate::{
 	registry::{DefinitionValidation, apply_new_definition_defaults},
 };
 use aidash_domain::ForbiddenReason;
-use aidash_domain::registry::bindings::{QualifiedRef, current_exposure_tool};
 use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
@@ -109,7 +108,7 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 			);
 		}
 		"memory" | "source" | "reranker" => {
-			let identity = QualifiedRef {
+			let identity = aidash_domain::registry::bindings::QualifiedRef {
 				registry_deployment: node.into(),
 				id: entry.id.clone(),
 				version: entry.version.clone(),
@@ -329,24 +328,23 @@ pub async fn resolve(
 	.await
 }
 
-/// Adapts a digest-verified frozen Marketplace Agent manifest entry so packages
-/// published with retired budgets or older exposure tools remain installable and
-/// configurable without mutating their signed manifest bytes or digest
+/// Adapts a digest-verified pre-0138 frozen Marketplace Agent manifest entry so
+/// existing published packages remain installable and configurable after
+/// migration 0138 without mutating their signed manifest bytes or digest
 /// (ADR 0272). Runs strictly BEFORE `overlay_config` so caller-supplied retired
 /// budget keys are still rejected by strict fresh validation.
 pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str) -> Vec<usize> {
-	let mut repinned = Vec::new();
 	if entry.kind != "agent" {
-		return repinned;
+		return Vec::new();
 	}
 	// Only adapt configs that were valid under the historical pre-0138 schema;
 	// unknown/malformed keys stay untouched so strict validation still rejects them.
 	if aidash_domain::registry::bindings::AgentBindings::from_stored(entry.config.clone()).is_err()
 	{
-		return repinned;
+		return Vec::new();
 	}
 	let Some(config) = entry.config.as_object_mut() else {
-		return repinned;
+		return Vec::new();
 	};
 	if let Some(exposure) = config.get_mut("exposure").and_then(Value::as_object_mut)
 		&& exposure.get("version").and_then(Value::as_str) == Some("deferred@1")
@@ -366,24 +364,8 @@ pub(super) fn adapt_historical_package_entry(entry: &mut Entry, repository: &str
 					== Some("aidash.capability_unload")
 				&& binding.pointer("/target/version").and_then(Value::as_str) == Some("1.0.0"))
 		});
-		for (index, binding) in bindings.iter_mut().enumerate() {
-			if binding["kind"] != "tool" {
-				continue;
-			}
-			let Ok(pinned) = serde_json::from_value::<QualifiedRef>(binding["target"].clone())
-			else {
-				continue;
-			};
-			// Registration accepts only the current exposure tools, so every
-			// older pin moves to them.
-			let current = current_exposure_tool(repository, pinned.clone());
-			if current != pinned {
-				repinned.push(index);
-				binding["target"]["version"] = Value::String(current.version);
-			}
-		}
 	}
-	repinned
+	aidash_domain::registry::bindings::repin_exposure_tools(repository, &mut entry.config)
 }
 
 pub(super) async fn resolve_with(
@@ -603,7 +585,7 @@ pub(super) async fn resolve_with(
 		let snapshot = crate::registry::bindings::resolve(
 			&mut Bindings { scope, node },
 			validation,
-			QualifiedRef {
+			aidash_domain::registry::bindings::QualifiedRef {
 				registry_deployment: node.into(),
 				id: entry.id.clone(),
 				version: entry.version.clone(),

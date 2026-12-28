@@ -86,6 +86,34 @@ pub fn definitions() -> Result<Vec<Entry>> {
 	])
 }
 
+/// The SHA-256 digest of every version of `configuring-apps-and-scripts`, oldest
+/// first (`SKILL.md` plus sorted chapter files, each framed as
+/// `<name>\0<bytes>\0`). A Registry keeps a version it was given, so changed files
+/// need a new entry here and never another digest for an old one.
+#[cfg(test)]
+const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
+	(
+		"1.0.0",
+		"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5",
+	),
+	(
+		"1.1.0",
+		"67bb1043687e2c4638ca95537e0cfe1d6ea3fbbb8dcada937ec2777276e86695",
+	),
+	(
+		"1.2.0",
+		"f78937d7ed4968c23af508583cb036223ca82d291679d8252eba04319418f667",
+	),
+	(
+		"1.3.0",
+		"ae9b4cf7cae8450bfa3b659b0991ea6638d649483137f68c2b717b9834e84c32",
+	),
+	(
+		"1.4.0",
+		"4ec3624f1ce5974a9f313edbb1d67742df6c5d6fa43eeaaa88f77c41cfea5afb",
+	),
+];
+
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
 	macro_rules! file {
@@ -176,12 +204,15 @@ fn skill_creator() -> Result<Entry> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use sha2::{Digest, Sha256};
 
 	/// The Skill and the guide speak to the Configurator, so every tool they
 	/// name must be one it is really given.
 	#[test]
 	fn the_configurator_has_every_tool_its_skill_and_guide_name() {
-		use aidash_domain::registry::bindings::{DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS};
+		use aidash_domain::registry::bindings::{
+			DEFAULT_TOOLS, EXPOSURE_TOOLS, REQUIRED_TOOLS, SKILL_TOOLS,
+		};
 		use aidash_domain::tool::configurator::SANDBOX;
 		use std::collections::BTreeSet;
 
@@ -190,8 +221,8 @@ mod tests {
 		let bound = configurator.config["bindings"].as_array().unwrap();
 		let given: BTreeSet<&str> = REQUIRED_TOOLS
 			.iter()
-			.chain(EXPOSURE_TOOLS)
 			.chain(DEFAULT_TOOLS)
+			.chain(EXPOSURE_TOOLS)
 			.copied()
 			.chain(
 				bound
@@ -200,8 +231,11 @@ mod tests {
 					.filter_map(|binding| binding["alias"].as_str()),
 			)
 			.collect();
+		// Retired names count as known, so a text that still names one fails here.
 		let known: BTreeSet<&str> = super::super::operations()
 			.chain(SANDBOX.iter().copied())
+			.chain(SKILL_TOOLS.iter().copied())
+			.chain(["capability_unload"])
 			.collect();
 
 		let entry = configuring_apps_and_scripts().unwrap();
@@ -226,5 +260,32 @@ mod tests {
 			Vec::<&&str>::new(),
 			"named to the Configurator, which is not given them"
 		);
+	}
+
+	#[test]
+	fn configuring_apps_and_scripts_bytes_require_version_bump() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
+		files.sort_by(|a, b| a.path.cmp(&b.path));
+		let mut hasher = Sha256::new();
+		hasher.update(b"SKILL.md\0");
+		hasher.update(entry.config["instructions"].as_str().unwrap().as_bytes());
+		hasher.update(b"\0");
+		for file in files {
+			hasher.update(file.path.as_bytes());
+			hasher.update(b"\0");
+			hasher.update(file.content.as_bytes());
+			hasher.update(b"\0");
+		}
+		let digests = CONFIGURING_APPS_AND_SCRIPTS_DIGESTS;
+		let digest = format!("{:x}", hasher.finalize());
+		assert_eq!(
+			digests.last(),
+			Some(&(entry.version.as_str(), digest.as_str())),
+			"configuring-apps-and-scripts changed: raise its version and add the digest"
+		);
+		let versions: std::collections::BTreeSet<_> =
+			digests.iter().map(|(version, _)| version).collect();
+		assert_eq!(versions.len(), digests.len(), "a version keeps its digest");
 	}
 }

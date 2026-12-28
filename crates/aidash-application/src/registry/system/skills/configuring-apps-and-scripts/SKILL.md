@@ -1,6 +1,6 @@
 # Configuring Apps and Scripts
 
-Build, test, register, and pin **Script tools**, wire **Duties and events**, and find, author, customize, validate, register, request, and place **Tenant Apps**.
+Build, test, register, and pin **Script tools**, wire **Duties and events**, and find, author, customize, and place **Tenant Apps**.
 
 ## Steps
 
@@ -11,7 +11,7 @@ Build, test, register, and pin **Script tools**, wire **Duties and events**, and
 5. For Tenant Apps: reuse existing apps via `app_find` + `app_place` when settings suffice. To build or customize an app, call `app_scaffold` (`template` or `existing`), edit and run `deno test` in the Scratch Space, run `app_validate`, register with `app_register`, open approval with `app_request`, and approve what you wrote with `catalog_review_approve`. Never pick a Serving Version: a person tries the version and puts it into service. Then place it with `app_place`.
 6. Pin callers to `name@version` and report registered versions and pending approvals.
 
-## Chapters (`skill_read`)
+## Chapters (`skill_asset_read`)
 
 - `sdk-python.md` — Python `aidash` API, env vars, errors, mocking.
 - `sdk-typescript.md` — TypeScript/Deno `aidash` API and pure scripts.

@@ -293,6 +293,10 @@ impl HomeRepository for Repository {
 				json!({"id":input["message"]["id"],"run_id":Uuid::from_u128(5),"accepted":true})
 			} else if path.ends_with("/status") {
 				Value::Null
+			} else if path.ends_with("/activate") {
+				let mut value = activation();
+				value["grant_id"] = input["grant_id"].clone();
+				value
 			} else {
 				let mut activated = activation();
 				if let Some(grant) = input.get("grant_id") {

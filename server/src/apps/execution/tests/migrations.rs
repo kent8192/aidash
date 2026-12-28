@@ -84,6 +84,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0191_authorization_read_model_state"),
 	("federation", "0033_retire_artifact_reads"),
 	("federation", "0034_completion_settlement_v2"),
+	("federation", "0035_declared_model_state"),
 	("identity", "0130_goal_judge_model"),
 	("identity", "0131_model_relations"),
 	("identity", "0131_thread_card_defaults"),
@@ -125,6 +126,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0202_tenant_home_local"),
 	("identity", "0203_decision_counts_state"),
 	("identity", "0204_relay_runs"),
+	("identity", "0205_declared_model_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -385,6 +387,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0342_app_previews"),
 	("execution", "0343_app_previews_state"),
 	("execution", "0344_explicit_run_control_provenance"),
+	("execution", "0345_declared_model_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -441,7 +444,12 @@ async fn reverse_task_executions(
 	}
 	for &(app, name) in GOAL_MIGRATIONS
 		.iter()
-		.filter(|(app, name)| *app == "execution" || *name == "0034_completion_settlement_v2")
+		.filter(|(app, name)| {
+			*app == "execution"
+				|| (*app == "federation"
+					&& ["0034_completion_settlement_v2", "0035_declared_model_state"]
+						.contains(name))
+		})
 		.chain(DRIVE_MIGRATIONS)
 	{
 		renamed.push(migration_in(&history, app, name));
@@ -468,6 +476,7 @@ async fn reverse_task_executions(
 		"0089_retire_legacy_hindsight_state",
 		"0090_repair_retired_memory_provenance",
 		"0091_drive_index_relations",
+		"0092_declared_model_state",
 	] {
 		renamed.push(migration_in(&history, "knowledge", name));
 	}
@@ -2938,6 +2947,18 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	assert_eq!(loaded.card_thread_id(), None);
 	assert_eq!(loaded.revision, 0);
 	assert_eq!(loaded.card_thread_id, None);
+}
+
+async fn assert_image_policies(pool: &PgPool) {
+	assert_tenant_policies(
+		pool,
+		&[
+			"agent_knowledge_images",
+			"semantic_image_ledgers",
+			"semantic_image_publications",
+		],
+	)
+	.await;
 }
 
 async fn assert_tenant_policies(pool: &PgPool, tables: &[&str]) {
@@ -7399,6 +7420,149 @@ fn retired_memory_descriptor(operation: &str) -> Value {
 		"tier": "builtin",
 		"narrow": {},
 	})
+}
+
+const RETIRED_MEMORY_ROWS: &str = include_str!("migrations/retired_memory_rows.sql");
+const RETIRED_MEMORY_UPGRADE_ROWS: &str =
+	include_str!("migrations/retired_memory_upgrade_rows.sql");
+
+async fn assert_migrated_agents_admit(pool: &PgPool, agents: &[(&str, &Value)]) {
+	use aidash_application::ports::bindings::{BindingCatalog, ProviderCatalog};
+	use aidash_domain::registry::{
+		Entry, Projection,
+		bindings::{QualifiedRef, memory_defaults},
+	};
+	use aidash_domain::tool::{
+		ToolContract,
+		providers::{ToolDescriptor, core_descriptor},
+	};
+
+	struct MigratedCatalog {
+		entries: BTreeMap<QualifiedRef, Entry>,
+	}
+	#[async_trait::async_trait]
+	impl BindingCatalog for MigratedCatalog {
+		async fn definition(
+			&mut self,
+			reference: &QualifiedRef,
+		) -> aidash_application::Result<Entry> {
+			self.entries
+				.get(reference)
+				.cloned()
+				.ok_or_else(|| aidash_application::Error::NotFound(reference.id.clone()))
+		}
+		async fn installation(&mut self, _: &Projection) -> aidash_application::Result<()> {
+			Ok(())
+		}
+		async fn source(&mut self, _: &Entry) -> aidash_application::Result<()> {
+			Ok(())
+		}
+	}
+	struct StaticProviders;
+	impl ProviderCatalog for StaticProviders {
+		fn contract(
+			&self,
+			descriptor: &ToolDescriptor,
+			identity: &QualifiedRef,
+		) -> aidash_application::Result<ToolContract> {
+			Ok(descriptor.declared_contract(identity.clone())?)
+		}
+		fn implementation(
+			&self,
+			descriptor: &ToolDescriptor,
+		) -> aidash_application::Result<String> {
+			Ok(format!("test/{}", descriptor.operation))
+		}
+	}
+	let node = "aidash://fixture";
+	let mut entries = BTreeMap::new();
+	let mut insert = |entry: Entry| {
+		entries.insert(
+			QualifiedRef {
+				registry_deployment: node.into(),
+				id: entry.id.clone(),
+				version: entry.version.clone(),
+			},
+			entry,
+		);
+	};
+	for raw in sqlx::query_scalar::<_, Value>("SELECT metadata FROM registry")
+		.fetch_all(pool)
+		.await
+		.unwrap()
+	{
+		insert(serde_json::from_value(raw).unwrap());
+	}
+	insert(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());
+	for def in memory_defaults::definitions().unwrap() {
+		insert(def);
+	}
+	for op in aidash_application::registry::system::operations() {
+		let desc = core_descriptor(node, op).unwrap();
+		let qref = QualifiedRef::builtin(node, op);
+		let def = Entry {
+			binding_normalization: None,
+			installation: None,
+			id: qref.id.clone(),
+			version: qref.version.clone(),
+			kind: "tool".into(),
+			name: BTreeMap::from([("en".into(), op.into())]),
+			description: BTreeMap::from([("en".into(), op.into())]),
+			capabilities: vec![],
+			tags: vec![],
+			languages: vec![],
+			schema: json!({"type": "object"}),
+			config: serde_json::to_value(desc).unwrap(),
+		};
+		if op == "workspace_read" {
+			let mut current = def.clone();
+			current.version = "1.0.1".into();
+			insert(current);
+		}
+		if op == "apply_patch" {
+			let mut current = def.clone();
+			current.version = "1.1.0".into();
+			insert(current);
+		}
+		if matches!(op, "file_read" | "file_search" | "attachment_copy") {
+			let mut previous = def.clone();
+			previous.version = "1.0.0".into();
+			insert(previous);
+		}
+		insert(def);
+	}
+	let mut catalog = MigratedCatalog { entries };
+	for &(id, raw) in agents {
+		let entry: Entry = serde_json::from_value(raw.clone()).unwrap();
+		let qref = QualifiedRef {
+			registry_deployment: node.into(),
+			id: id.into(),
+			version: "1.0.0".into(),
+		};
+		let snapshot = aidash_application::registry::bindings::resolve(
+			&mut catalog,
+			&StaticProviders,
+			qref,
+			&entry,
+			false,
+		)
+		.await
+		.unwrap_or_else(|e| panic!("migrated {id} failed admission: {e}"));
+		assert!(
+			snapshot
+				.bindings
+				.iter()
+				.any(|b| b.identity.id == memory_defaults::MEMORY_ID),
+			"{id} must receive built-in memory"
+		);
+		assert!(
+			snapshot
+				.bindings
+				.iter()
+				.all(|b| b.identity.id != "custom-memory-provider"),
+			"{id} must not retain retired custom memory provider"
+		);
+	}
 }
 
 #[rstest]

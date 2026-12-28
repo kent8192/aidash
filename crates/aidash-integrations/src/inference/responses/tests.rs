@@ -1,8 +1,9 @@
 use super::*;
 use aidash_application::{OutsideTx, provider_access::Access};
 use aidash_domain::{
+	agent_plugin::interaction::SamplingMessage,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source as NativeSource, Trust},
-	provider::ModelContext,
+	provider::{ModelContext, SamplingContext},
 };
 use axum::{
 	Json, Router,
@@ -116,10 +117,11 @@ fn requests_carry_the_projected_context_without_server_state() {
 			.unwrap()
 			.starts_with("data:image/png;base64,")
 	);
-	// Plan usage accepts function tools only inside a namespace.
+	// Plan usage accepts function tools only inside a namespace. A call may leave
+	// `q` out, so the definition refuses strict mode (#2702).
 	assert_eq!(
 		body["tools"],
-		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}])
+		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}},"strict":false}]}])
 	);
 	assert_eq!(body["text"]["format"]["type"], "json_schema");
 	assert_eq!(body["text"]["format"]["name"], "execution_summary");
@@ -1043,7 +1045,7 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 mod openrouter {
 	use super::*;
 	use aidash_application::provider_access::ProviderAccess;
-	use aidash_domain::model::ProviderRouteEvidence;
+	use aidash_domain::model::{ProviderRouteEvidence, WireApi};
 	use axum::routing::get;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 

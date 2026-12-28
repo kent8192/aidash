@@ -319,35 +319,23 @@ pub(crate) fn text_format_value(format: &Value) -> Result<Value> {
 fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
 	let tools = specs.iter().map(|tool| {
 		let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
-		// A migration can omit untouched mappings and choose between
-		// explicit sources and a selector. Requiring every schema field
-		// would make an ordinary replacement impossible.
-		if namespaced
-			&& matches!(tool.name.as_str(), "topology_apply" | "topology_check")
-			&& tool.parameters["properties"].get("migration").is_some()
-		{
+		if !namespaced {
+			return definition;
+		}
+		if has_omit_only_argument(&tool.parameters) {
 			definition["strict"] = json!(false);
 			return definition;
 		}
-		let optional = match tool.name.as_str() {
-			"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
+		let nullable = match tool.name.as_str() {
 			"goal_propose" => "saved_topology",
-			"task_plan_apply" | "topology_apply"
-				if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
 			"work_handoff" => "question",
 			_ => return definition,
 		};
-		if namespaced {
-			let nullable = tool.parameters["properties"][optional]["anyOf"]
-				.as_array()
-				.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
-			if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
-				required.push(json!(optional));
-				definition["strict"] = json!(true);
-			} else {
-				// The deployed 1.0.0 schemas did not accept explicit null.
-				definition["strict"] = json!(false);
-			}
+		if tool.parameters["properties"].get(nullable).is_some()
+			&& let Some(required) = definition["parameters"]["required"].as_array_mut()
+		{
+			required.push(json!(nullable));
+			definition["strict"] = json!(true);
 		}
 		definition
 	}).collect::<Vec<_>>();
@@ -361,6 +349,47 @@ fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
 	} else {
 		json!(tools)
 	}
+}
+
+/// Whether the schema has an argument that a call may leave out but not send as
+/// null.
+///
+/// The Responses API makes a definition without `strict` strict where it can, and
+/// a strict call carries every property. The model then has to invent a value for
+/// such an argument (#2702).
+fn has_omit_only_argument(schema: &Value) -> bool {
+	let required = schema["required"].as_array();
+	let own = schema["properties"].as_object().is_some_and(|properties| {
+		properties.iter().any(|(name, property)| {
+			!accepts_null(property)
+				&& !required.is_some_and(|names| names.iter().any(|required| required == name))
+		})
+	});
+	let named = ["properties", "$defs", "definitions"]
+		.into_iter()
+		.filter_map(|key| schema[key].as_object())
+		.flat_map(Map::values);
+	let listed = ["anyOf", "oneOf", "allOf"]
+		.into_iter()
+		.filter_map(|key| schema[key].as_array())
+		.flatten();
+	let single = ["items", "additionalProperties"]
+		.into_iter()
+		.filter_map(|key| schema.get(key));
+	own || named
+		.chain(listed)
+		.chain(single)
+		.any(has_omit_only_argument)
+}
+
+fn accepts_null(schema: &Value) -> bool {
+	schema["type"] == "null"
+		|| schema["type"]
+			.as_array()
+			.is_some_and(|types| types.iter().any(|name| name == "null"))
+		|| schema["anyOf"]
+			.as_array()
+			.is_some_and(|branches| branches.iter().any(accepts_null))
 }
 
 /// An `additional_tools` input item, the shape pi-ai's
@@ -522,6 +551,44 @@ mod tests {
 		assert_eq!(tools[1]["parameters"]["properties"]["question"], optional);
 		assert_eq!(tools[2]["strict"], false);
 		assert_eq!(tools[2]["parameters"], request.tools[2].parameters);
+	}
+
+	#[rstest::rstest]
+	#[case::plain(json!({"type":"string"}), Some(false))]
+	#[case::inside_a_nullable_list(
+		json!({"type":["array","null"],"items":{"type":"object","properties":{"unit":{"type":"string"}}}}),
+		Some(false)
+	)]
+	#[case::inside_a_nullable_branch(
+		json!({"anyOf":[{"type":"object","properties":{"unit":{"type":"string"}}},{"type":"null"}]}),
+		Some(false)
+	)]
+	#[case::null_type(json!({"type":["string","null"]}), None)]
+	#[case::null_branch(json!({"anyOf":[{"type":"string"},{"type":"null"}]}), None)]
+	fn plan_tools_let_a_call_leave_out_an_argument_that_cannot_be_null(
+		#[case] digest: Value,
+		#[case] strict: Option<bool>,
+	) {
+		let parameters = json!({
+			"type":"object",
+			"required":["alias"],
+			"properties":{"alias":{"type":"string"},"digest":digest},
+			"additionalProperties":false
+		});
+		let request = ModelRequest {
+			tools: vec![ToolSpec {
+				name: "capability_load".into(),
+				description: "Load a capability".into(),
+				parameters: parameters.clone(),
+			}],
+			..Default::default()
+		};
+		let plan = input_body(&request, std::iter::empty()).unwrap();
+		let tool = &plan["tools"][0]["tools"][0];
+		assert_eq!(tool.get("strict").and_then(Value::as_bool), strict);
+		assert_eq!(tool["parameters"], parameters);
+		let flat = openrouter_input_body(&request, std::iter::empty()).unwrap();
+		assert!(flat["tools"][0].get("strict").is_none());
 	}
 
 	#[test]

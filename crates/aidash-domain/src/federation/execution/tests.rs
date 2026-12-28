@@ -69,7 +69,17 @@ fn the_corpus_digest_is_split_from_the_description_it_would_otherwise_change(
 	assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
 }
 
-fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection {
+/// The release whose exposure tools an inspection binds.
+#[derive(Clone, Copy, PartialEq)]
+enum Release {
+	/// Everything at 1.0.0, with the retired unload tool and a saved normalization.
+	Before0138,
+	/// ADR 0272: describe and load at 1.1.0, search still at 1.0.0.
+	After0138,
+	Current,
+}
+
+fn deferred_remote_inspection(release: Release, with_budgets: bool) -> Inspection {
 	use crate::registry::{
 		bindings::{
 			AgentBindings, AgentNormalization, BINDING_SCHEMA, Binding, BindingOrigin,
@@ -83,6 +93,7 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 	use std::collections::BTreeMap;
 
 	let node = "aidash://receiver";
+	let pre_0138 = release == Release::Before0138;
 	let exposure = if pre_0138 && with_budgets {
 		json!({
 			"version": "deferred@1",
@@ -109,14 +120,18 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 		.unwrap()
 		.normalize(node)
 		.unwrap();
-	// Migration 0138 moved describe and load to 1.1.0 and left search alone.
-	for item in &mut normalized {
-		match item.binding.target.id.as_str() {
-			"aidash.capability_search" => item.binding.target.version = "1.0.0".into(),
-			"aidash.capability_describe" | "aidash.capability_load" => {
-				item.binding.target.version = if pre_0138 { "1.0.0" } else { "1.1.0" }.into();
+	if release != Release::Current {
+		for item in &mut normalized {
+			let target = &mut item.binding.target;
+			match target.id.as_str() {
+				"aidash.capability_search" | "aidash.skill_asset_read" => {
+					target.version = "1.0.0".into();
+				}
+				"aidash.capability_describe" | "aidash.capability_load" => {
+					target.version = if pre_0138 { "1.0.0" } else { "1.1.0" }.into();
+				}
+				_ => {}
 			}
-			_ => {}
 		}
 	}
 	if pre_0138 {
@@ -290,20 +305,33 @@ fn deferred_remote_inspection(pre_0138: bool, with_budgets: bool) -> Inspection 
 	}
 }
 
+/// A grant saved between 0138 and #1856 has no retired tool, only older exposure tools.
+#[test]
+fn continuing_remote_grant_reconciles_the_exposure_tools_that_required_a_digest() {
+	let saved = deferred_remote_inspection(Release::After0138, false);
+	let fresh = deferred_remote_inspection(Release::Current, false);
+	assert!(!fresh.satisfies(&saved));
+	assert!(fresh.clone().pinned_by(&saved).satisfies(&saved));
+	// A receiver older than the grant never stands in for the tools the grant pinned.
+	assert!(!saved.pinned_by(&fresh).satisfies(&fresh));
+}
+
 #[rstest]
-#[case::with_retired_budgets(true)]
-#[case::unchanged_config_stale_unload_normalization(false)]
+#[case::with_retired_budgets(true, Release::Current)]
+#[case::unchanged_config_stale_unload_normalization(false, Release::Current)]
+#[case::receiver_upgraded_only_past_0138(true, Release::After0138)]
 fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
 	#[case] with_budgets: bool,
+	#[case] receiver: Release,
 ) {
-	let saved = deferred_remote_inspection(true, with_budgets);
-	let fresh = deferred_remote_inspection(false, false);
+	let saved = deferred_remote_inspection(Release::Before0138, with_budgets);
+	let fresh = deferred_remote_inspection(receiver, false);
 
-	// Without reconciliation, the upgraded receiver closure differs on 1.1.0 exposure
+	// Without reconciliation, the upgraded receiver closure differs on its newer exposure
 	// tools, omitted capability_unload, and migrated Agent metadata.
 	assert!(!fresh.satisfies(&saved));
 
-	// Continuing grant reconciles only the exact migration-0138 differences.
+	// Continuing grant reconciles only the exact differences of those upgrades.
 	let reconciled = fresh.clone().pinned_by(&saved);
 	assert_eq!(reconciled.agent, saved.agent, "agent mismatch");
 	assert_eq!(
@@ -343,7 +371,17 @@ fn continuing_remote_grant_pinned_by_reconciles_migration_0138_exposure_upgrade(
 			.unwrap()
 			.provider_contract_digest = Some(digest);
 	};
-	for id in ["aidash.capability_load", "aidash.capability_describe"] {
+	for id in [
+		"aidash.capability_search",
+		"aidash.capability_describe",
+		"aidash.capability_load",
+		"aidash.skill_asset_read",
+	] {
+		if contract(&saved, id) == contract(&fresh, id) {
+			// The receiver has not moved this tool since the grant.
+			assert!(receiver == Release::After0138, "{id}");
+			continue;
+		}
 		let mut forged = fresh.clone();
 		replace_contract(&mut forged, id, contract(&saved, id));
 		assert!(!forged.pinned_by(&saved).satisfies(&saved), "{id}");
