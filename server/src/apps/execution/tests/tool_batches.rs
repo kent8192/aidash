@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::{
 	collections::VecDeque,
 	sync::{Arc, Mutex},
-	time::{Duration, Instant},
+	time::Duration,
 };
 use uuid::Uuid;
 
