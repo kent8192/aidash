@@ -1804,7 +1804,7 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 		"config":{"model":{"id":"review-model","version":"1.0.0"},
 			"instructions":"Wait","bindings":[{"kind":"tool","target":{
 				"registry_deployment":env.federation.config.deployment,"id":"review-tool","version":"1.0.0"},
-				"narrow":{}}],"remove_default":[]}});
+				"narrow":{}}],"remove_default":[],"exposure":{"version":"deferred@1"}}});
 	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','review-agent','1.0.0','agent',$1)")
 		.bind(agent).execute(env.driver()).await.unwrap();
 	let indirect = create_catalog_request(&env, &node, &alice, "review-agent").await;
@@ -1892,7 +1892,7 @@ async fn reaching_token(
 	let tool = ("acme.reader", format!("1.0.{version}"));
 	let tool = (tool.0, tool.1.as_str());
 	let reads = ["tasks", "runs", "spend", "settings"].map(|kind| format!("aidash:{kind}"));
-	flows::seed_tool(env, node, tool, json!([{ "read": reads, "to": "bell" }])).await;
+	flows::seed_tool(env, tool, json!([{ "read": reads, "to": "bell" }])).await;
 	for source in sources {
 		flows::approve(env, node, tool, (source, "bell"), None).await;
 	}

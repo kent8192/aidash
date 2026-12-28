@@ -29,12 +29,7 @@ const TOOL: &str = "acme.reports.router";
 const TOPIC: &str = "topic:reports.follow.*";
 
 /// Registers `id` at `version` with these flows. Every declared effect is there.
-pub(super) async fn seed_tool(
-	env: &TestEnv,
-	node: &str,
-	(id, version): (&str, &str),
-	flows: Value,
-) {
+pub(super) async fn seed_tool(env: &TestEnv, (id, version): (&str, &str), flows: Value) {
 	let mut effects = vec![
 		"records:read".to_owned(),
 		"records:write".to_owned(),
@@ -54,9 +49,11 @@ pub(super) async fn seed_tool(
 		}],
 	}))
 	.unwrap();
-	let mut tool = aidash_application::apps::bundled_tool_entries(&manifest, node, |_| {
-		Some("raise SystemExit('node')".into())
-	})
+	let mut tool = aidash_application::apps::bundled_tool_entries(
+		&manifest,
+		env.federation.config.deployment.as_str(),
+		|_| Some("raise SystemExit('node')".into()),
+	)
 	.unwrap()
 	.remove(0);
 	tool.id = id.to_owned();
@@ -258,7 +255,7 @@ impl World {
 			{"read": ["aidash:tasks"], "to": "collection:measurement", "coverage": "complete"},
 		]);
 		for version in ["1.0.0", "1.1.0"] {
-			seed_tool(&env, &a, (TOOL, version), flows.clone()).await;
+			seed_tool(&env, (TOOL, version), flows.clone()).await;
 		}
 		let mut made = Vec::new();
 		for name in ["follow", "measurement"] {
@@ -769,7 +766,7 @@ async fn looking_for_a_budget_of_the_tenant_and_finding_none_is_a_read(
 		{"read": read, "to": "bell"},
 		{"read": read, "to": "collection:follow"},
 	]);
-	seed_tool(&world.env, &world.a, tool, flows).await;
+	seed_tool(&world.env, tool, flows).await;
 	approve(&world.env, &world.a, tool, ("tenant", "bell"), None).await;
 	for query in [
 		"{ spend { total items { id } } }",
