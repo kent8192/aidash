@@ -2009,12 +2009,9 @@ async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_reque
 #[tokio::test]
 async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() {
 	let observed = Observed::start();
-	// Nothing listens on a port that was just released.
-	let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let upstream = format!("http://{}/", unused.local_addr().unwrap());
-	drop(unused);
+	// No test can be given port 1, unlike a port that was just released.
 	let authority = FixtureAuthority {
-		upstream,
+		upstream: "http://127.0.0.1:1/".into(),
 		audit: Arc::new(Audit::default()),
 	};
 	let audit = authority.audit.clone();

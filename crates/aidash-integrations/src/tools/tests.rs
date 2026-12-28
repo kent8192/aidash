@@ -432,7 +432,9 @@ mod destinations {
 			.unwrap()
 		});
 		let base = format!("http://127.0.0.1:{port}");
-		let transport = tools(&[&base]);
+		// No test can be given port 1, unlike a port that a stopped server released.
+		let closed = "http://127.0.0.1:1";
+		let transport = tools(&[&base, closed]);
 		let rate = ToolConfig::Http {
 			oauth_connection: None,
 			endpoint: format!("{base}/rate"),
@@ -491,13 +493,12 @@ mod destinations {
 			.unwrap_err();
 		assert!(matches!(error, Error::ToolNotDelivered { .. }));
 		server.abort();
-		let _ = server.await;
 		let error =
 			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 				|_| {},
 				async |outside| {
 					transport
-						.invoke(outside, &http(base), json!({}), "key", None)
+						.invoke(outside, &http(closed.into()), json!({}), "key", None)
 						.await
 				},
 			))

@@ -633,8 +633,8 @@ async fn a_refresh_sends_the_bound_resource_and_returns_the_rotated_grant() {
 
 #[tokio::test]
 async fn refresh_distinguishes_a_connect_failure_from_a_timeout_after_sending() {
-	let (base, listener) = bind().await;
-	drop(listener);
+	// No test can be given port 1, unlike a port that was just released.
+	let base = "http://127.0.0.1:1".to_owned();
 	let adapter = McpOAuth::for_test().unwrap();
 	let result = adapter
 		.refresh(
