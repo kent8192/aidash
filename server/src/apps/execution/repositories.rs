@@ -38,7 +38,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			&run.metadata(),
 		)
 		.await?;
-		tx.commit().await.map_err(crate::Error::from)?;
+		tx.commit().await?;
 		Ok(
 			covering.map(|covering| aidash_application::connection_wait::Policy {
 				answer_deadline_seconds: covering.answer_deadline_seconds,

@@ -433,7 +433,7 @@ struct Published {
 /// What merging the eligible changes came to.
 enum Merged {
 	Files {
-		published: Published,
+		published: Box<Published>,
 		/// The paths that were taken.
 		accepted: BTreeSet<String>,
 		/// The paths that were not, each with its reason.
@@ -677,12 +677,12 @@ async fn publish(
 		aidash_domain::scratch::fold::not_folded_notice(&not_folded).map(CompletionNotice::Files),
 	);
 	Ok(Merged::Files {
-		published: Published {
+		published: Box::new(Published {
 			delta,
 			version,
 			receipt: serde_json::to_value(receipt)?,
 			outputs,
-		},
+		}),
 		accepted,
 		conflicts,
 	})
@@ -780,7 +780,7 @@ async fn compute(
 			} else {
 				FoldResult::Conflict(left_out.join("; "))
 			};
-			(Some(published), accepted, result)
+			(Some(*published), accepted, result)
 		}
 		Merged::Refused(reason) => (None, BTreeSet::new(), FoldResult::Refused(reason)),
 	};
