@@ -18,6 +18,8 @@ pub async fn publish(
 	let mut entry: Entry = serde_json::from_value(job.definition.clone())?;
 	// A request queued before #2133 may carry its template's stored value.
 	entry.omit_explicit_prompt_cache();
+	// So may one queued before the exposure tools moved on (#2506).
+	aidash_domain::registry::bindings::repin_exposure_tools(scope.node_id(), &mut entry.config);
 	let subject = aidash_domain::agent_subject(
 		&format!("{}/{}", scope.node_id(), job.node),
 		&entry.id,

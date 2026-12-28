@@ -155,15 +155,17 @@ pub async fn audit_refusal(
 	.await;
 }
 
-/// Records a Drive entry read dependency in `drive_run_reads` (projected as
-/// `"drive_file"` by `AuthorizationRunRead::for_run`) so single-file privacy
-/// or producer withdrawal hides the calling Run's outputs (#1866 d4, d14).
-pub async fn record_drive_entry_read(
+/// Records the Drive files the calling Run was shown, so single-file privacy
+/// or producer withdrawal hides the Run's outputs (#1866 d4, d14).
+pub async fn record_drive_entry_reads(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run_id: Uuid,
-	entry_id: Uuid,
+	entries: &[Uuid],
 ) -> Result<()> {
+	if entries.is_empty() {
+		return Ok(());
+	}
 	let thread_id: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("thread_id"))
@@ -177,26 +179,7 @@ pub async fn record_drive_entry_read(
 	let thread_id = thread_id.ok_or(Error::ForbiddenBecause(
 		aidash_domain::ForbiddenReason::NotVisible,
 	))?;
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("drive_run_reads"))
-		.columns(["id", "tenant", "thread_id", "run_id", "entry_id"].map(Alias::new))
-		.values_panic([
-			IntoValue::into_value(Uuid::now_v7()),
-			IntoValue::into_value(tenant),
-			IntoValue::into_value(thread_id),
-			IntoValue::into_value(run_id),
-			IntoValue::into_value(entry_id),
-		])
-		.on_conflict(
-			OnConflict::columns(["tenant", "run_id", "entry_id"].map(Alias::new))
-				.do_nothing()
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
-		.await
-		.map_err(framework)?;
-	Ok(())
+	drive_repo::record_entry_reads(tx, tenant, thread_id, run_id, entries.iter().copied()).await
 }
 
 /// Common query parameters mirroring Records search vocabulary (#1866 d8).
@@ -1925,8 +1908,9 @@ pub async fn list_drive(
 				};
 				let versions = filter_sort_page(version_items, &params)?.items;
 				if let Some(run_id) = caller_run_id {
-					for entry in page.items.iter().filter(|_| selection.files) {
-						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry.id)
+					if selection.files {
+						let entries: Vec<_> = page.items.iter().map(|entry| entry.id).collect();
+						record_drive_entry_reads(access.tx.as_mut(), &tenant, run_id, &entries)
 							.await?;
 					}
 					record_version_reads(access, &tenant, run_id, &versions).await?;

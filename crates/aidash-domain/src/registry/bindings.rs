@@ -911,11 +911,78 @@ pub fn current_exposure_tool(node: &str, mut target: QualifiedRef) -> QualifiedR
 	target
 }
 
-/// Exact canonical Registry `Entry` for the built-in exposure tools across
-/// `1.0.0` (pre-0138) and `1.1.0` (ADR 0272). Used to verify exact historical
-/// identities and digests without accepting arbitrary operation-name metadata.
+/// Moves the exposure tools an Agent `config` binds on `node` to the versions a
+/// new admission accepts, and returns the positions of the bindings it moved.
+/// Definitions stored before those versions, such as a published package or a
+/// generation template, are otherwise refused each time they are used (#2506).
+pub fn repin_exposure_tools(node: &str, config: &mut Value) -> Vec<usize> {
+	let mut moved = Vec::new();
+	let Some(bindings) = config.get_mut("bindings").and_then(Value::as_array_mut) else {
+		return moved;
+	};
+	for (index, binding) in bindings.iter_mut().enumerate() {
+		if binding["kind"] != "tool" {
+			continue;
+		}
+		let Ok(saved) = serde_json::from_value::<QualifiedRef>(binding["target"].clone()) else {
+			continue;
+		};
+		let current = current_exposure_tool(node, saved.clone());
+		if current != saved {
+			binding["target"]["version"] = Value::String(current.version);
+			moved.push(index);
+		}
+	}
+	moved
+}
+
+/// Exact canonical Registry `Entry` for every version of the built-in exposure
+/// tools: before 0138, under ADR 0272, and since `digest` became optional
+/// (#1856). Used to verify exact identities and digests without accepting
+/// arbitrary operation-name metadata. A new version of one of these tools needs
+/// its entry here, or Remote Grants admitted before it stop continuing (#2506).
 pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> Option<Entry> {
 	let (description, schema) = match (operation, version) {
+		("capability_search", "1.0.0" | "1.1.0") => (
+			if version == "1.0.0" {
+				"Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary, digest and whether it is loaded. Continue with next_cursor when truncated."
+			} else {
+				"Search this agent's Discoverable capabilities (tools and Skills) by keywords; an empty query lists all. Results give each alias, kind, summary and whether it is loaded. Continue with next_cursor when truncated."
+			},
+			serde_json::json!({
+				"type": "object",
+				"properties": {"query": {"type": "string"}, "cursor": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("skill_asset_read", "1.0.0" | "1.1.0") => {
+			let (description, required) = if version == "1.0.0" {
+				(
+					"Read a file packaged with a Skill by its capability alias, digest and relative path. Continue from next_offset when present. Binary files return metadata only.",
+					serde_json::json!(["alias", "digest", "path"]),
+				)
+			} else {
+				(
+					"Read a file packaged with a Skill by its capability alias and relative path. Continue from next_offset when present. Binary files return metadata only.",
+					serde_json::json!(["alias", "path"]),
+				)
+			};
+			(
+				description,
+				serde_json::json!({
+					"type": "object",
+					"required": required,
+					"properties": {
+						"alias": {"type": "string"},
+						"digest": {"type": "string"},
+						"path": {"type": "string"},
+						"offset": {"type": "integer", "minimum": 0},
+						"max_chars": {"type": "integer", "minimum": 1}
+					},
+					"additionalProperties": false
+				}),
+			)
+		}
 		("capability_describe", "1.0.0") => (
 			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and the bytes it uses of its exposure budget.",
 			serde_json::json!({
@@ -927,6 +994,15 @@ pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> O
 		),
 		("capability_describe", "1.1.0") => (
 			"Describe one Discoverable capability by alias: its exact identity and digest, the full tool definition or Skill file inventory, and its measured byte size.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
+		("capability_describe", "1.2.0") => (
+			"Describe one Discoverable capability by alias: its exact identity, the full tool definition or Skill file inventory, and its measured byte size.",
 			serde_json::json!({
 				"type": "object",
 				"required": ["alias"],
@@ -952,6 +1028,15 @@ pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> O
 				"additionalProperties": false
 			}),
 		),
+		("capability_load", "1.2.0") => (
+			"Load a Discoverable capability by alias. A loaded tool can be called and loaded Skill instructions appear from the next request.",
+			serde_json::json!({
+				"type": "object",
+				"required": ["alias"],
+				"properties": {"alias": {"type": "string"}, "digest": {"type": "string"}},
+				"additionalProperties": false
+			}),
+		),
 		("capability_unload", "1.0.0") => (
 			"Unload a loaded or eager capability by alias to free its exposure budget from the next request. Mandatory capabilities cannot be unloaded.",
 			serde_json::json!({
@@ -965,7 +1050,12 @@ pub fn canonical_exposure_entry(node: &str, operation: &str, version: &str) -> O
 	};
 	let descriptor = crate::tool::providers::ToolDescriptor {
 		registry_deployment: node.into(),
-		provider: "core.exposure@1".into(),
+		provider: if operation == SKILL_ASSET_READ {
+			"core.skills@1"
+		} else {
+			"core.exposure@1"
+		}
+		.into(),
 		operation: operation.into(),
 		default_alias: operation.into(),
 		tier: crate::tool::providers::ToolTier::Builtin,

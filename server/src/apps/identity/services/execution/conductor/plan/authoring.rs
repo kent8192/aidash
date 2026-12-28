@@ -186,6 +186,32 @@ pub(crate) async fn request(
 	Ok(true)
 }
 
+/// Who asked for the draft that `run` still has to write. [`complete`] saves it
+/// under that person's authority, which is not the Conductor's own, so their
+/// sign-in has to be checked before the transaction opens.
+pub(crate) async fn pending_requester(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+) -> Result<Option<String>> {
+	let query = Query::select()
+		.expr(Expr::cust("threads.task_plan #>> '{draft,requester}'"))
+		.from("task_executions")
+		.inner_join(
+			"threads",
+			Expr::col(("threads", "id"))
+				.equals(("task_executions", "thread_id"))
+				.and(Expr::col(("threads", "tenant")).equals(("task_executions", "tenant"))),
+		)
+		.and_where(Expr::col(("task_executions", "tenant")).eq(Expr::value(tenant)))
+		.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+		.and_where(
+			Expr::cust("threads.task_plan #>> '{draft,run}'").eq(Expr::value(run.to_string())),
+		)
+		.to_string(PostgresQueryBuilder);
+	native::query_scalar(&query).scalar_optional(tx).await
+}
+
 pub(crate) async fn complete(
 	access: &mut Access,
 	f: &Federation,

@@ -393,7 +393,8 @@ impl WorkerAuthority {
 			if self.remote.is_none() {
 				// The refresh takes every lock and rechecks the sign-in, once.
 				let mut access =
-					Access::open_unproven(opening, &self.store, &meta.identity).await?;
+					Access::open_unproven(opening, &self.store, self.run.id, &meta.identity)
+						.await?;
 				access.conductor_requests = self.store.conductor_requests.clone();
 				meta.restore_node(&mut access);
 				return match refresh_access_for_run(&mut access, &self.store, &self.run).await {
@@ -561,7 +562,8 @@ impl WorkerAuthority {
 				.open(crate::database::native::Open::with(
 					outside,
 					async |opening| {
-						Access::open_unproven(&opening, &self.store, lease.identity()).await
+						Access::open_unproven(&opening, &self.store, self.run.id, lease.identity())
+							.await
 					},
 				))
 				.await?;

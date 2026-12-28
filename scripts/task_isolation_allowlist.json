@@ -630,9 +630,9 @@
       "path": "server/src/apps/identity/services/access.rs",
       "site": "impl Access::scoped_on_under_lease",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "permanent",
-      "reason": "Opens a child transaction beside the lease its caller holds via `opening_under_lease` and `begin_under_lease` (ADR 0010, ADR 0234)."
+      "reason": "Opens a child transaction beside the lease its caller holds via `begin_under_lease` (ADR 0010, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
@@ -878,9 +878,9 @@
       "path": "server/src/apps/identity/services/identity.rs",
       "site": "impl SubjectIdentity::lock_on_copy",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "permanent",
-      "reason": "Works in one Cell while the task holds a transaction in another via `opening_in_other_cell` and `begin_in_cell` (ADR 0227, ADR 0234)."
+      "reason": "Works in one Cell while the task holds a transaction in another via `begin_in_cell` (ADR 0227, ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/node_purge/copy.rs",
@@ -1393,22 +1393,6 @@
       "count": 1,
       "stage": "permanent",
       "reason": "A named owner that opens beside the transaction its task already holds (ADR 0220, ADR 0234)."
-    },
-    {
-      "path": "server/src/database/native/ownership.rs",
-      "site": "opening_in_other_cell",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Gives leave to open in the other Cell, whose transaction runs beside the one the task holds (ADR 0234)."
-    },
-    {
-      "path": "server/src/database/native/ownership.rs",
-      "site": "opening_under_lease",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "permanent",
-      "reason": "Gives leave to open under the lease the caller holds; each transaction ends before the caller goes on (ADR 0234)."
     },
     {
       "path": "server/src/database/provider_io.rs",

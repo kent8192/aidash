@@ -306,6 +306,11 @@ impl RemoteDelegationRefusal {
 			TaskRefusal::NotVisible => Some(Self::NotVisible),
 			TaskRefusal::OriginDiffers => Some(Self::OriginDiffers),
 			TaskRefusal::DelegatedUnderOtherAuthority => Some(Self::DelegatedUnderOtherAuthority),
+			// Older workers accept only the original closed set. The Home
+			// retains the precise cause in the surrounding tool refusal code.
+			TaskRefusal::RemoteGoalPinned => Some(Self::TargetRefused {
+				reason: Refusal::ReceiverRefused(ReceiverRefusal::Unclassified),
+			}),
 			TaskRefusal::TargetRefused(reason) => Some(Self::TargetRefused {
 				reason: reason.clone(),
 			}),
@@ -545,15 +550,19 @@ impl Inspection {
 				align(&mut current.metadata, &mut current.digest, &saved.metadata);
 			}
 		}
-		self.reconcile_exposure_0138(saved);
+		self.reconcile_exposure_tools(saved);
 		self
 	}
 
-	fn reconcile_exposure_0138(&mut self, saved: &Self) {
+	/// Restores the exposure tools a continuing grant was saved with, when the receiver only
+	/// differs by their exact built-in upgrades: migration 0138 (ADR 0272) and the optional
+	/// `digest` (#1856).
+	fn reconcile_exposure_tools(&mut self, saved: &Self) {
 		use crate::registry::{
 			bindings::{
-				AgentBindings, BindingOrigin, QualifiedRef, canonical_exposure_entry,
-				is_retired_capability_unload_pinned, retired_capability_unload_contract_digest,
+				AgentBindings, BindingOrigin, EXPOSURE_TOOLS, QualifiedRef, SKILL_ASSET_READ,
+				canonical_exposure_entry, is_retired_capability_unload_pinned,
+				retired_capability_unload_contract_digest,
 			},
 			rules::digest,
 		};
@@ -583,94 +592,95 @@ impl Inspection {
 		}
 
 		let mut changed = false;
-		for operation in ["capability_describe", "capability_load"] {
-			let Some(canon_1_1) = canonical_exposure_entry(&node, operation, "1.1.0") else {
+		// Migration 0138 cleared the saved normalization of the Agents it rewrote, so the
+		// receiver now binds them at today's exposure tools, whichever release saved the grant.
+		for operation in EXPOSURE_TOOLS.iter().copied().chain([SKILL_ASSET_READ]) {
+			let id = format!("aidash.{operation}");
+			let bound = |inspection: &Self| {
+				inspection
+					.binding_snapshot
+					.bindings
+					.iter()
+					.position(|b| b.identity.registry_deployment == node && b.identity.id == id)
+			};
+			let (Some(fresh_bind_i), Some(saved_bind_i)) = (bound(self), bound(saved)) else {
 				continue;
 			};
-			let Some(canon_1_0) = canonical_exposure_entry(&node, operation, "1.0.0") else {
+			let fresh_bind = &self.binding_snapshot.bindings[fresh_bind_i];
+			let saved_bind = &saved.binding_snapshot.bindings[saved_bind_i];
+			let (fresh_id, saved_id) = (&fresh_bind.identity, &saved_bind.identity);
+			// Only an upgrade reconciles; a receiver older than the grant stays different.
+			let (Ok(fresh_version), Ok(saved_version)) = (
+				semver::Version::parse(&fresh_id.version),
+				semver::Version::parse(&saved_id.version),
+			) else {
 				continue;
 			};
-			let digest_1_1 = digest(&serde_json::json!(canon_1_1));
-			let digest_1_0 = digest(&serde_json::json!(canon_1_0));
-			let id_1_1 = QualifiedRef {
-				registry_deployment: node.clone(),
-				id: format!("aidash.{operation}"),
-				version: "1.1.0".into(),
+			if fresh_version <= saved_version {
+				continue;
+			}
+			let (Some(fresh_canon), Some(saved_canon)) = (
+				canonical_exposure_entry(&node, operation, &fresh_id.version),
+				canonical_exposure_entry(&node, operation, &saved_id.version),
+			) else {
+				continue;
 			};
-			let id_1_0 = QualifiedRef {
-				registry_deployment: node.clone(),
-				id: format!("aidash.{operation}"),
-				version: "1.0.0".into(),
-			};
-			let (
-				Some(fresh_def_i),
-				Some(saved_def),
-				Some(fresh_bind_i),
-				Some(saved_bind),
-				Some(fresh_top_i),
-				Some(saved_top),
-			) = (
+			let fresh_digest = digest(&serde_json::json!(fresh_canon));
+			let saved_digest = digest(&serde_json::json!(saved_canon));
+			let (Some(fresh_def_i), Some(saved_def), Some(fresh_top_i), Some(saved_top)) = (
 				self.binding_snapshot
 					.definitions
 					.iter()
-					.position(|d| d.identity == id_1_1),
+					.position(|d| d.identity == *fresh_id),
 				saved
 					.binding_snapshot
 					.definitions
 					.iter()
-					.find(|d| d.identity == id_1_0),
-				self.binding_snapshot
-					.bindings
-					.iter()
-					.position(|b| b.identity == id_1_1),
-				saved
-					.binding_snapshot
-					.bindings
-					.iter()
-					.find(|b| b.identity == id_1_0),
+					.find(|d| d.identity == *saved_id),
 				self.definitions
 					.iter()
-					.position(|d| d.entry == id_1_1.local()),
-				saved.definitions.iter().find(|d| d.entry == id_1_0.local()),
-			)
-			else {
+					.position(|d| d.entry == fresh_id.local()),
+				saved
+					.definitions
+					.iter()
+					.find(|d| d.entry == saved_id.local()),
+			) else {
 				continue;
 			};
 			let Ok(descriptor) = crate::tool::providers::core_descriptor(&node, operation) else {
 				continue;
 			};
-			let (Ok(contract_1_1), Ok(contract_1_0)) = (
+			let (Ok(fresh_contract), Ok(saved_contract)) = (
 				descriptor
-					.declared_contract(id_1_1.clone())
+					.declared_contract(fresh_id.clone())
 					.and_then(|c| c.digest()),
 				descriptor
-					.declared_contract(id_1_0.clone())
+					.declared_contract(saved_id.clone())
 					.and_then(|c| c.digest()),
 			) else {
 				continue;
 			};
 			let fresh_def = &self.binding_snapshot.definitions[fresh_def_i];
-			let fresh_bind = &self.binding_snapshot.bindings[fresh_bind_i];
 			let fresh_top = &self.definitions[fresh_top_i];
-			let exact_canonical = fresh_def.definition == canon_1_1
-				&& fresh_def.digest == digest_1_1
-				&& saved_def.definition == canon_1_0
-				&& saved_def.digest == digest_1_0
+			let exact_canonical = fresh_def.definition == fresh_canon
+				&& fresh_def.digest == fresh_digest
+				&& saved_def.definition == saved_canon
+				&& saved_def.digest == saved_digest
 				&& fresh_top.kind == "tool"
-				&& fresh_top.metadata == canon_1_1
-				&& fresh_top.digest == digest_1_1
+				&& fresh_top.metadata == fresh_canon
+				&& fresh_top.digest == fresh_digest
 				&& saved_top.kind == "tool"
-				&& saved_top.metadata == canon_1_0
-				&& saved_top.digest == digest_1_0
-				&& fresh_bind.definition == canon_1_1
-				&& fresh_bind.digest == digest_1_1
-				&& saved_bind.definition == canon_1_0
-				&& saved_bind.digest == digest_1_0
+				&& saved_top.metadata == saved_canon
+				&& saved_top.digest == saved_digest
+				&& fresh_bind.definition == fresh_canon
+				&& fresh_bind.digest == fresh_digest
+				&& saved_bind.definition == saved_canon
+				&& saved_bind.digest == saved_digest
 				&& fresh_bind.origin == saved_bind.origin
 				&& fresh_bind.alias == saved_bind.alias
 				&& fresh_bind.narrow == saved_bind.narrow
-				&& fresh_bind.provider_contract_digest.as_deref() == Some(contract_1_1.as_str())
-				&& saved_bind.provider_contract_digest.as_deref() == Some(contract_1_0.as_str())
+				&& fresh_bind.provider_contract_digest.as_deref() == Some(fresh_contract.as_str())
+				&& saved_bind.provider_contract_digest.as_deref() == Some(saved_contract.as_str())
 				&& fresh_bind.provider_implementation == saved_bind.provider_implementation
 				&& fresh_bind.excluded_reason == saved_bind.excluded_reason
 				&& fresh_bind.installation == saved_bind.installation;

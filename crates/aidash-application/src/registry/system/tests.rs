@@ -198,6 +198,36 @@ const RETIRED_TOOLS: [&str; 8] = [
 	"aidash.skill_read",
 ];
 
+/// Remote Grants reconcile an upgraded receiver against these exact entries, so
+/// each declared version of an exposure tool needs its canonical one (#2506).
+#[test]
+fn every_exposure_tool_version_has_its_exact_canonical_entry() {
+	use aidash_domain::registry::bindings::{
+		EXPOSURE_TOOLS, SKILL_ASSET_READ, canonical_exposure_entry,
+	};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut compared = 0;
+	for entry in entries(&validation, NODE)
+		.unwrap()
+		.into_iter()
+		.chain(legacy_exposure_entries(&validation, NODE).unwrap())
+	{
+		let operation = entry.id.trim_start_matches("aidash.");
+		if EXPOSURE_TOOLS.contains(&operation) || operation == SKILL_ASSET_READ {
+			assert_eq!(
+				canonical_exposure_entry(NODE, operation, &entry.version).as_ref(),
+				Some(&entry),
+				"{}@{}",
+				entry.id,
+				entry.version
+			);
+			compared += 1;
+		}
+	}
+	assert_eq!(compared, 10);
+}
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -480,6 +510,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let modular_conductor =
+		conductor::definitions_for_version(NODE, conductor::MODULAR_GUIDE_VERSION).unwrap();
 	let requests_conductor =
 		conductor::definitions_for_version(NODE, conductor::REQUESTS_VERSION).unwrap();
 	let decisions_conductor =
@@ -522,6 +554,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		modular_conductor.as_slice(),
 		requests_conductor.as_slice(),
 		decisions_conductor.as_slice(),
 		breaker_hold_conductor.as_slice(),
@@ -650,6 +683,106 @@ fn registry_selection_keeps_each_published_tool_pin_unique_and_builtin() {
 				"{id}@{version}"
 			);
 		}
+	}
+}
+
+/// The Responses API makes a definition without `strict` strict where it can, and
+/// a strict call carries every property. The model would then invent a value for an
+/// argument that a call may leave out but not send as null (#2702).
+#[test]
+fn the_plan_route_lets_a_call_leave_out_the_optional_arguments_of_every_published_tool() {
+	use crate::registry::bindings::execution::bound_specification;
+	use aidash_domain::{
+		provider::{ModelRequest, responses::input_body},
+		registry::bindings::{BindingOrigin, QualifiedRef, ResolvedBinding},
+	};
+	use serde_json::Value;
+
+	/// Optional properties at any depth that a validator refuses as null.
+	fn omit_only(root: &Value, schema: &Value) -> Vec<String> {
+		let mut found = Vec::new();
+		if let Some(properties) = schema["properties"].as_object() {
+			for (name, property) in properties {
+				let required = schema["required"]
+					.as_array()
+					.is_some_and(|names| names.contains(&json!(name)));
+				let mut property = property.clone();
+				if let (Some(property), Some(definitions)) =
+					(property.as_object_mut(), root.get("$defs"))
+				{
+					property.insert("$defs".into(), definitions.clone());
+				}
+				let validator = jsonschema::validator_for(&property).unwrap();
+				if !required && !validator.is_valid(&Value::Null) {
+					found.push(name.clone());
+				}
+			}
+		}
+		match schema {
+			Value::Object(fields) => {
+				found.extend(fields.values().flat_map(|field| omit_only(root, field)));
+			}
+			Value::Array(items) => {
+				found.extend(items.iter().flat_map(|item| omit_only(root, item)));
+			}
+			_ => {}
+		}
+		found
+	}
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let mut checked = Vec::new();
+	for definition in pinned_declarations(&validation, NODE)
+		.unwrap()
+		.filter(|entry| entry.kind == "tool")
+	{
+		let name = format!("{}@{}", definition.id, definition.version);
+		let operation = definition.config["operation"]
+			.as_str()
+			.unwrap_or(&definition.id)
+			.to_owned();
+		let binding = ResolvedBinding {
+			identity: QualifiedRef {
+				registry_deployment: NODE.into(),
+				id: definition.id.clone(),
+				version: definition.version.clone(),
+			},
+			definition,
+			digest: String::new(),
+			origin: BindingOrigin::Explicit,
+			alias: Some(operation.clone()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		};
+		let provider = ToolSpec {
+			name: operation,
+			description: String::new(),
+			parameters: json!({"type":"object"}),
+		};
+		let offered = bound_specification(&binding, provider);
+		let arguments = omit_only(&offered.parameters, &offered.parameters);
+		if arguments.is_empty() {
+			continue;
+		}
+		let request = ModelRequest {
+			tools: vec![offered.clone()],
+			..Default::default()
+		};
+		let body = input_body(&request, std::iter::empty()).unwrap();
+		let tool = &body["tools"][0]["tools"][0];
+		assert_eq!(tool["strict"], false, "{name}: {arguments:?}");
+		assert_eq!(tool["parameters"], offered.parameters, "{name}");
+		checked.push(name);
+	}
+	for name in [
+		"aidash.capability_load@1.2.0",
+		"aidash.skill_asset_read@1.1.0",
+		"aidash.task_wait@1.0.0",
+	] {
+		assert!(checked.contains(&name.to_owned()), "{name}");
 	}
 }
 
@@ -1295,7 +1428,7 @@ async fn seeding_repairs_conflicting_historical_tool_pins_on_upgrade_and_restart
 		("aidash.duty_create", "1.0.0"),
 		("aidash.duty_update", "1.0.0"),
 		("aidash.file_search", "1.0.0"),
-		("aidash.skill_read", "1.0.0"),
+		("aidash.skill_asset_read", "1.0.0"),
 		("aidash.shell", "1.0.0"),
 		("aidash.code_interpreter", "1.0.0"),
 		("aidash.process_list", "1.0.0"),

@@ -202,8 +202,18 @@ impl GenerationEmbeddingRepository for NativeEmbeddingRepository {
 			provider: &attempt.provider,
 			request_bytes: attempt.request_bytes,
 		};
+		for authority in &self.approval.authorities {
+			authority.preflight(outside).await?;
+		}
+		let checks = crate::authorization::identity::OriginChecks::credentials(
+			outside,
+			&self.pool,
+			&self.scope,
+		)
+		.await?;
 		self.pool
 			.scoped_boxed(outside, &self.scope, move |tx, _within| {
+				tx.origins = checks;
 				Box::pin(async move {
 					// The approval ended with its lease, and the caller sends to
 					// the provider as soon as this commits.
