@@ -302,12 +302,12 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let thread =
-		p.a.store
-			.task(&TEST_FIXTURE, p.task)
-			.await
-			.unwrap()
-			.thread_id;
+	let thread = aidash_server::database::test_root(async |outside| {
+		p.a.store.task(outside, &TEST_FIXTURE, p.task).await
+	})
+	.await
+	.unwrap()
+	.thread_id;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = json!({"id":"memory-reader","version":"1.0.0"});
 	let narrowed = json!({"id":"memory-reader","version":"2.0.0"});
@@ -343,7 +343,10 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	let auth = aidash_server::authorization::Authorization {
 		pool: p.a.store.pool.clone(),
 	};
-	let original = auth.snapshot("acme").await.unwrap();
+	let original =
+		aidash_server::database::test_root(async |outside| auth.snapshot(outside, "acme").await)
+			.await
+			.unwrap();
 	let mut denied = serde_json::to_value(&original.bundle).unwrap();
 	let list = aidash_domain::registry::bindings::QualifiedRef::builtin(
 		p.a.config.deployment.as_str(),

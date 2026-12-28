@@ -1238,14 +1238,13 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	let operations = Operations::start(&scenario.runtime);
 	if hidden_child {
 		let seat = || async {
-			scenario
-				.runtime
-				.store
-				.runs(&TEST_FIXTURE)
-				.await
-				.unwrap()
-				.into_iter()
-				.find(|run| run.agent_id == "claude-ext")
+			aidash_server::database::test_root(async |outside| {
+				scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+			})
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.agent_id == "claude-ext")
 		};
 		drive_until(&scenario, &acp_host, "the seat was admitted", || async {
 			seat().await.is_some()
@@ -1277,32 +1276,37 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 		};
 		let request_id = wait.request_id().expect("human request");
 		assert_eq!(
-			scenario
+			aidash_server::database::test_root(async |outside| scenario
 				.runtime
 				.store
-				.task(&TEST_FIXTURE, child_id)
-				.await
-				.unwrap()
-				.status,
+				.task(outside, &TEST_FIXTURE, child_id)
+				.await)
+			.await
+			.unwrap()
+			.status,
 			aidash_domain::TaskStatus::Open
 		);
 		assert!(
-			!scenario
+			!aidash_server::database::test_root(async |outside| scenario
 				.runtime
 				.store
-				.task(&TEST_FIXTURE, admitted.task_id)
-				.await
-				.unwrap()
-				.status
-				.is_terminal()
-		);
-		let messages = scenario
-			.runtime
-			.store
-			.snapshot(&TEST_FIXTURE, admitted.thread_id)
+				.task(outside, &TEST_FIXTURE, admitted.task_id)
+				.await)
 			.await
 			.unwrap()
-			.messages;
+			.status
+			.is_terminal()
+		);
+		let messages = aidash_server::database::test_root(async |outside| {
+			scenario
+				.runtime
+				.store
+				.snapshot(outside, &TEST_FIXTURE, admitted.thread_id)
+				.await
+		})
+		.await
+		.unwrap()
+		.messages;
 		assert!(messages.iter().all(|message| {
 			message
 				.completion

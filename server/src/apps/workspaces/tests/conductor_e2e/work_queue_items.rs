@@ -4615,15 +4615,14 @@ async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_r
 		for _ in 0..25 {
 			let _ = worker.worker_once().await;
 		}
-		let updated = scenario
-			.runtime
-			.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|r| r.id == join_run.id)
-			.expect("join run after recheck");
+		let updated = aidash_server::database::test_root(async |outside| {
+			scenario.runtime.store.runs(outside, &TEST_FIXTURE).await
+		})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.id == join_run.id)
+		.expect("join run after recheck");
 		assert_ne!(
 			updated.phase(),
 			RunPhase::Completed,
