@@ -1461,18 +1461,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 					crate::transactions::gate::read_in(tx).await?;
 					if let Some(ask) = tool_ask {
 						require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
-					} else if matches!(
-						action,
-						RemoteExecutionControl::Pause
-							| RemoteExecutionControl::Resume
-							| RemoteExecutionControl::Recompact { .. }
-					) {
+					}
+					if !matches!(action, RemoteExecutionControl::ResumeSettlement { .. }) {
 						// A repeated ResumeSettlement is answered under a Safety Stop too, so
-						// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
-						require_no_safety_stop(
+						// `resume_received_in` checks for one itself. A Home pause or other
+						// continuation would overwrite the control source that protects the Safety Stop.
+						require_home_control(
 							&mut **tx,
 							id,
 							crate::database::lock_order::LockMode::NoKeyUpdate,
+							action.command(),
 						)
 						.await?;
 					}
@@ -1564,15 +1562,15 @@ impl PeerAdmissionRepository for Repository<'_> {
 							require_home_ask(&mut **tx, id, &call, key)
 								.await
 								.map_err(crate::Error::from)?;
-						} else {
-							require_no_safety_stop(
-								&mut **tx,
-								id,
-								crate::database::lock_order::LockMode::Update,
-							)
-							.await
-							.map_err(crate::Error::from)?;
 						}
+						require_home_control(
+							&mut **tx,
+							id,
+							crate::database::lock_order::LockMode::Update,
+							HomeCommand::Decline,
+						)
+						.await
+						.map_err(crate::Error::from)?;
 						// The receiver's event says the Home declined it, and never names the Home's person.
 						let declined = store
 							.decline_call_in(tx, id, &call, "home", rest_of_run)
@@ -1640,17 +1638,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 }
 
-async fn require_no_safety_stop(
+use aidash_domain::federation::execution::admission::HomeCommand;
+async fn require_home_control(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
 	mode: crate::database::lock_order::LockMode,
+	command: HomeCommand,
 ) -> Result<()> {
-	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, mode).await? {
-		return Err(aidash_application::Error::Conflict(
-			"the receiving Node's Safety Stop holds the remote Run".into(),
-		));
-	}
-	Ok(())
+	let stopped =
+		crate::apps::execution::repositories::subnodes::safety_paused(tx, run, mode).await?;
+	command.authorize(stopped).map_err(Into::into)
 }
 
 async fn require_home_ask(

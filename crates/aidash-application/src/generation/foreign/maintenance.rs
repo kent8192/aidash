@@ -1,5 +1,6 @@
 //! Foreign cancellation remains durable across lost RPCs and worker restarts.
 use crate::{Error, Result, ports::generation::foreign::maintenance::ForeignGenerationMaintenance};
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::generation::{intent::Intent, requests::Request};
 use uuid::Uuid;
 
@@ -27,7 +28,7 @@ pub async fn terminate(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	repository
 		.with_terminal(
@@ -36,10 +37,7 @@ pub async fn terminate(
 			Box::new(move |scope, _| {
 				Box::pin(async move {
 					let job = scope.load(&requested.tenant, requested.id).await?;
-					if matches!(
-						job.status.as_str(),
-						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-					) {
+					if job.active() {
 						scope
 							.transition(
 								&job,
@@ -65,7 +63,7 @@ pub async fn cancel_at(
 	id: Uuid,
 ) -> Result<bool> {
 	if let Some(job) = repository.cancel_job(outside, source, id).await? {
-		terminate(outside, repository, &job, "STOPPED").await?;
+		terminate(outside, repository, &job, GenerationStatus::Stopped).await?;
 	}
 	Ok(true)
 }
@@ -87,15 +85,15 @@ pub async fn reconcile(
 	let _visibility = repository.begin_visibility(outside).await?;
 	for job in repository.jobs(outside).await? {
 		let status = if job.expires_at <= repository.now() {
-			"EXPIRED"
+			GenerationStatus::Expired
 		} else if let Some(id) = job.admission_id {
 			match repository.run_phase(outside, id).await?.as_str() {
-				"COMPLETED" => "COMPLETED",
-				"CANCELLED" => "STOPPED",
-				_ => "FAILED",
+				"COMPLETED" => GenerationStatus::Completed,
+				"CANCELLED" => GenerationStatus::Stopped,
+				_ => GenerationStatus::Failed,
 			}
 		} else {
-			"EXPIRED"
+			GenerationStatus::Expired
 		};
 		// A busy Tenant waits for the next pass, without holding up other Tenants' jobs.
 		match terminate(outside, repository, &job, status).await {

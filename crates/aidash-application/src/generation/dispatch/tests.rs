@@ -73,7 +73,7 @@ fn record(input: &Input) -> Record {
 		digest: input.usage.digest().unwrap(),
 		peer_node: "aidash://home".into(),
 		boundary: input.boundary.clone(),
-		state: "PREPARING".into(),
+		state: aidash_domain::generation::lifecycle::DispatchState::Preparing,
 		finalization: None,
 		peer_finalized: false,
 	}
@@ -98,10 +98,13 @@ impl Repository {
 	fn terminal(&self, input: &Input, result: Finalization) {
 		let mut record = record(input);
 		record.state = match result {
-			Finalization::Aborted {} => "ABORTED",
-			Finalization::Settled { .. } => "SETTLED",
-		}
-		.into();
+			Finalization::Aborted {} => {
+				aidash_domain::generation::lifecycle::DispatchState::Aborted
+			}
+			Finalization::Settled { .. } => {
+				aidash_domain::generation::lifecycle::DispatchState::Settled
+			}
+		};
 		record.finalization = Some(json!(result));
 		self.0.lock().unwrap().record = Some(record);
 	}
@@ -235,16 +238,17 @@ impl GenerationDispatchRepository for Repository {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_: Uuid,
-		from: &str,
-		state: &str,
+		from: aidash_domain::generation::lifecycle::DispatchState,
+		state: aidash_domain::generation::lifecycle::DispatchState,
 		value: &Value,
 	) -> Result<u64> {
 		point(&self.0, "persist").await?;
 		let mut data = self.0.lock().unwrap();
-		data.writes.push((from.into(), state.into(), value.clone()));
+		data.writes
+			.push((from.as_str().into(), state.as_str().into(), value.clone()));
 		if data.finalize_rows == 1 {
 			let record = data.record.as_mut().unwrap();
-			record.state = state.into();
+			record.state = state;
 			record.finalization = Some(value.clone());
 		}
 		Ok(data.finalize_rows)
@@ -378,7 +382,7 @@ async fn preparation_cannot_cross_a_prior_dispatch(
 	#[case] state: &str,
 ) {
 	let mut previous = record(&input);
-	previous.state = state.into();
+	previous.state = serde_json::from_value(json!(state)).unwrap();
 	repository.0.lock().unwrap().record = Some(previous);
 	assert!(matches!(
 		prepare(&repository, &input, "aidash://home").await,
@@ -500,14 +504,14 @@ async fn bound_preserves_peer_and_state_for_caller_authorization(
 ) {
 	let mut previous = record(&input);
 	previous.peer_node = "aidash://different".into();
-	previous.state = "ABORTED".into();
+	previous.state = aidash_domain::generation::lifecycle::DispatchState::Aborted;
 	repository.0.lock().unwrap().record = Some(previous);
 	let actual =
 		crate::OutsideTx::test_root(async |outside| bound(outside, &repository, &input).await)
 			.await
 			.unwrap();
 	assert_eq!(actual.peer_node, "aidash://different");
-	assert_eq!(actual.state, "ABORTED");
+	assert_eq!(actual.state.as_str(), "ABORTED");
 }
 
 #[rstest]
@@ -548,7 +552,7 @@ async fn finalization_persists_exact_transition_before_either_refund(
 	#[case] to: &str,
 ) {
 	let mut previous = record(&input);
-	previous.state = from.into();
+	previous.state = serde_json::from_value(json!(from)).unwrap();
 	repository.0.lock().unwrap().record = Some(previous);
 	crate::OutsideTx::test_root(async |outside| {
 		finish(outside, &repository, &repository, &input, result.clone()).await
@@ -613,7 +617,7 @@ async fn different_terminal_decision_cannot_issue_refunds(
 	#[case] value: Option<Value>,
 ) {
 	let mut previous = record(&input);
-	previous.state = state.into();
+	previous.state = serde_json::from_value(json!(state)).unwrap();
 	previous.finalization = value;
 	{
 		let mut data = repository.0.lock().unwrap();

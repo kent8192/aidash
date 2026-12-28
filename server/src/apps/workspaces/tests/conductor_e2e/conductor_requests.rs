@@ -70,6 +70,21 @@ impl Script {
 		self.members.insert(id.into(), replies(turns));
 	}
 
+	fn queue_scan(&mut self, item: &str, instruction: &str, confirmation: &str) {
+		self.member(
+			"feeder",
+			[
+				call(
+					"queue_enqueue",
+					json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+						{"item_id":item,"instruction":instruction}
+					]}),
+				),
+				say(confirmation),
+			],
+		);
+	}
+
 	fn seat(&mut self, id: &str, item: &str, turns: impl IntoIterator<Item = Value>) {
 		self.items.insert((id.into(), item.into()), replies(turns));
 	}
@@ -698,6 +713,23 @@ async fn authority(s: &Scenario) -> (StepAuthority, Run) {
 			.unwrap(),
 		root,
 	)
+}
+
+async fn resume_pages(
+	s: &Scenario,
+	authority: &StepAuthority,
+	root: &Run,
+	key: &str,
+) -> aidash_server::Result<Value> {
+	authority
+		.team_call(
+			&s.runtime,
+			root,
+			"queue_resume",
+			json!({"queue":PAGES_QUEUE}),
+			key,
+		)
+		.await
 }
 
 /// Wait until the Conductor holds on the person again and answer nothing.
@@ -1728,18 +1760,7 @@ async fn an_unread_reply_follows_the_seat_to_the_run_that_replaces_its_reader(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	// The provider refuses the request that carries the reply. The Run ends
 	// there: the reply reached it, but no accepted request ever held it.
 	script.seat(
@@ -2588,18 +2609,7 @@ async fn an_item_moves_only_once_every_lost_call_is_confirmed(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -2720,18 +2730,7 @@ async fn a_waiting_item_request_never_fails_the_item(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -3180,18 +3179,7 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&ocr_topology());
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"page-1","instruction":"Read page 1."}
-				]}),
-			),
-			say("The page is queued."),
-		],
-	);
+	script.queue_scan("page-1", "Read page 1.", "The page is queued.");
 	script.seat(
 		"reader",
 		"page-1",
@@ -3519,18 +3507,7 @@ async fn an_unfinished_reading_goes_on_at_once(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read the book."}
-				]}),
-			),
-			say("The book is queued."),
-		],
-	);
+	script.queue_scan("book", "Read the book.", "The book is queued.");
 	for seat in ["reader", "reviewer"] {
 		script.seat(
 			seat,
@@ -3629,18 +3606,7 @@ async fn a_reply_waits_until_the_successors_own_reading_is_committed(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read the book."}
-				]}),
-			),
-			say("The book is queued."),
-		],
-	);
+	script.queue_scan("book", "Read the book.", "The book is queued.");
 	// The provider refuses the request that carries the reply, so the
 	// reader's first Run ends unread.
 	script.seat(
@@ -3991,14 +3957,18 @@ async fn reader_run_for_seat(s: &Scenario, seat: &str) -> Option<Run> {
 	None
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
+fn book_source() -> Value {
+	json!({"kind":"reference","path":"books/book.pdf"})
+}
+
+fn book_reading(page: u32, text: &str) -> Value {
+	call(
+		"work_return",
+		json!({"content":text,"independent_reading":{"source":book_source(),"page":page}}),
+	)
+}
+
+fn two_reader_script(why: &str, requirements: Value) -> (Value, Script) {
 	let mut team = ocr_topology();
 	for index in [1, 2] {
 		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
@@ -4008,38 +3978,59 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
 	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
 		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
+		"why":why});
+
+	team["load_balancing"][0]["evidence_requirements"] = requirements;
 	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+
+	(team, script)
+}
+
+fn independent_readers(pages: &[u32]) -> (Value, Script) {
+	let requirements = pages
+		.iter()
+		.map(|page| {
+			json!({"kind":"independent_reading","source":book_source(),"page":page,
+				"participants":["reader","reviewer"]})
+		})
+		.collect();
+	two_reader_script(
+		"Reviewer passes the compared page to collector",
+		requirements,
+	)
+}
+
+fn image_readers() -> (Value, Script) {
+	two_reader_script(
+		"Reviewer passes the reviewed page to collector",
+		json!([
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reader"},
+			{"kind":"page_image","source":book_source(),"page":1,"participant":"reviewer"}
+		]),
+	)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without_charging_failure(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan("book", "Read page 1.", "Queued book.");
+	script.seat(
+		"reader",
+		"book",
+		[book_reading(1, "Reader v1 total is 120.")],
 	);
-	script.seat("reader", "book", [reading("Reader v1 total is 120.")]);
 	script.seat(
 		"reviewer",
 		"book",
-		[reading("Reviewer fresh v1 total is 120.")],
+		[book_reading(1, "Reviewer fresh v1 total is 120.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
@@ -4136,14 +4127,7 @@ async fn completed_reader_survives_route_expiry_and_failed_peer_recovers_without
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-after-image-repair",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-after-image-repair")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -4208,29 +4192,7 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4255,8 +4217,12 @@ async fn image_hold_waits_for_active_sibling_external_operation_before_releasing
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -4350,65 +4316,29 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 		],
 	);
 	script.seat(
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
@@ -4453,14 +4383,7 @@ async fn sequential_preserved_page_withdrawals_extend_live_successor_assignments
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-multipage",
-		)
+	resume_pages(&s, &authority, &root, "resume-multipage")
 		.await
 		.unwrap();
 
@@ -4543,57 +4466,21 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
 	let ref_source = MediaSourceRef::Reference {
 		path: "books/book.pdf".into(),
 	};
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
-		.map(|page| {
-			json!({"kind":"independent_reading","source":source,"page":page,
-				"participants":["reader","reviewer"]})
-		})
-		.into_iter()
-		.collect();
-	let reading = |page: u32, text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":page}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1, 2]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
 		[
-			reading(1, "Reader v1 page 1."),
-			reading(2, "Reader v1 page 2."),
-			reading(1, "Reader successor v2 page 1."),
-			reading(2, "Reader successor v2 page 2."),
+			book_reading(1, "Reader v1 page 1."),
+			book_reading(2, "Reader v1 page 2."),
+			book_reading(1, "Reader successor v2 page 1."),
+			book_reading(2, "Reader successor v2 page 2."),
 			say("Reader done after release."),
 		],
 	);
@@ -4601,8 +4488,8 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		"reviewer",
 		"book",
 		[
-			reading(1, "Reviewer v2 page 1."),
-			reading(2, "Reviewer v2 page 2."),
+			book_reading(1, "Reviewer v2 page 1."),
+			book_reading(2, "Reviewer v2 page 2."),
 		],
 	);
 	let (s, _shared) = open(&fixture, script).await;
@@ -4646,14 +4533,7 @@ async fn stale_worker_wait_save_preserves_host_assigned_and_released_independent
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-stale-save",
-		)
+	resume_pages(&s, &authority, &root, "resume-stale-save")
 		.await
 		.unwrap();
 	drive(&s, "replacement reviewer spawns", || async {
@@ -4832,29 +4712,7 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = replies([
 		call("goal_propose", json!({"goal":"Process queue at limit 1."})),
 		call("topology_apply", json!({"document":team.to_string()})),
@@ -4879,8 +4737,12 @@ async fn image_hold_durably_fences_due_waiting_sibling_before_and_after_slot_rel
 			say("Queued both books."),
 		],
 	);
-	script.seat("reader", "book-1", [reading("Book 1 reader text.")]);
-	script.seat("reviewer", "book-1", [reading("Book 1 reviewer text.")]);
+	script.seat("reader", "book-1", [book_reading(1, "Book 1 reader text.")]);
+	script.seat(
+		"reviewer",
+		"book-1",
+		[book_reading(1, "Book 1 reviewer text.")],
+	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
 	drive(
@@ -5047,48 +4909,19 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book-1","instruction":"Read book 1."}
-				]}),
-			),
-			say("Queued book 1."),
-		],
+	script.queue_scan("book-1", "Read book 1.", "Queued book 1.");
+	script.seat(
+		"reader",
+		"book-1",
+		[book_reading(1, "Reader replacement page 1.")],
 	);
-	script.seat("reader", "book-1", [reading("Reader replacement page 1.")]);
 	script.seat(
 		"reviewer",
 		"book-1",
-		[reading("Reviewer replacement page 1.")],
+		[book_reading(1, "Reviewer replacement page 1.")],
 	);
 	let (s, _shared) = open(&fixture, script).await;
 	super::topology::register_image_reader(&s).await;
@@ -5141,14 +4974,7 @@ async fn image_hold_recovers_when_multiple_readers_enter_media_route_pauses(
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-both-image-readers",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-both-image-readers")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5215,42 +5041,13 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1 and continue ordinary work."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Read page 1 and continue ordinary work.",
+		"Queued book.",
 	);
 	// Turn 1: independent reading p1. Turn 2 (after AllReleased, on the migrated successor):
 	// ordinary pass to reviewer WITHOUT repeating p1 independent_reading.
@@ -5258,7 +5055,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reader",
 		"book",
 		[
-			reading("Reader original v1 page 1."),
+			book_reading(1, "Reader original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reader continued ordinary work after recovery."}),
@@ -5270,7 +5067,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		"reviewer",
 		"book",
 		[
-			reading("Reviewer original v1 page 1."),
+			book_reading(1, "Reviewer original v1 page 1."),
 			call(
 				"pass",
 				json!({"content":"Reviewer finished comparison for collector."}),
@@ -5366,14 +5163,7 @@ async fn unrelated_media_route_after_all_released_preserves_original_first_readi
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-unrelated-media-route",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-unrelated-media-route")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5435,37 +5225,10 @@ async fn image_recovery_preserves_completed_standalone_page_image_evidence_acros
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Inspect page 1 image.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5529,14 +5292,7 @@ async fn image_recovery_preserves_completed_standalone_page_image_evidence_acros
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-standalone-page-image",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-standalone-page-image")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5615,18 +5371,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5687,14 +5432,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-repeated",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-repeated")
 		.await
 		.unwrap();
 	drive(&s, "attempt-2 reviewer spawns", || async {
@@ -5760,14 +5498,7 @@ async fn repeated_image_recovery_retains_both_historical_reader_origins_and_fail
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-repeated",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-v3-repeated")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -5904,18 +5635,7 @@ async fn image_recovery_with_added_independent_page_restarts_finished_reader_for
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read required pages."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read required pages.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -5988,14 +5708,7 @@ async fn image_recovery_with_added_independent_page_restarts_finished_reader_for
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-with-added-page-2",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-with-added-page-2")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6129,17 +5842,10 @@ async fn standalone_page_image_followup_after_migration_uses_authorized_preserve
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image and confirm totals."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 image and confirm totals.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -6218,14 +5924,7 @@ async fn standalone_page_image_followup_after_migration_uses_authorized_preserve
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-standalone-followup",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-standalone-followup")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6397,18 +6096,7 @@ async fn image_recovery_resume_validates_only_outstanding_readers_after_apply(
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read page 1.", "Queued book.");
 	script.seat("reader", "book", [reading(1, "Reader v1 page 1.")]);
 	script.seat(
 		"reviewer",
@@ -6478,15 +6166,7 @@ async fn image_recovery_resume_validates_only_outstanding_readers_after_apply(
 	// Now expire reader's page-model@1.0.0 route AFTER topology_apply and BEFORE queue_resume.
 	expire_catalog_page_model_route(&s, "1.0.0").await;
 
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-after-reader-expiry",
-		)
-		.await;
+	let resumed = resume_pages(&s, &authority, &root, "resume-after-reader-expiry").await;
 	if add_new_page {
 		assert!(
 			resumed.is_err(),
@@ -6560,17 +6240,10 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and produce summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and produce summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -6624,14 +6297,7 @@ async fn image_recovery_reassigns_seat_with_participant_scoped_non_image_evidenc
 	// Even with reader's image route expired, reader's preserved PageImage stays valid
 	// while its participant-scoped File requirement still reassigns reader on attempt 2.
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-with-reader-file-req",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-with-reader-file-req")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -6785,17 +6451,10 @@ async fn image_recovery_reassigns_only_verified_unscoped_file_or_readback_produc
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -6906,14 +6565,7 @@ async fn image_recovery_reassigns_only_verified_unscoped_file_or_readback_produc
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-verified-file-producer",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-verified-file-producer")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7001,17 +6653,10 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and run cargo test --quiet."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and run cargo test --quiet.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7097,14 +6742,7 @@ async fn image_recovery_uses_judge_command_selection_for_unscoped_command_and_re
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-unscoped-command-selection",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-unscoped-command-selection")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7365,14 +7003,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 		)
 		.await
 		.unwrap();
-	let committed_a = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-a",
-		)
+	let committed_a = resume_pages(&s, &authority, &root, "resume-a")
 		.await
 		.unwrap();
 	assert_eq!(committed_a["status"], "resumed", "{committed_a}");
@@ -7405,14 +7036,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 
 	// Exact-key replay of "resume-a" MUST return book-a's committed receipt with
 	// zero storage reads or errors from book-b (ADR 0258).
-	let replayed_a = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-a",
-		)
+	let replayed_a = resume_pages(&s, &authority, &root, "resume-a")
 		.await
 		.expect("exact-key replay must return book-a receipt without failing on book-b storage");
 	assert_eq!(replayed_a, committed_a);
@@ -7424,15 +7048,7 @@ async fn queue_resume_receipt_replay_returns_committed_receipt_without_reading_o
 
 	// Negative control: a fresh key targeting book-b DOES hit book-b's broken
 	// storage and fails without creating a new attempt for book-b.
-	let fresh_b = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-b-fresh",
-		)
-		.await;
+	let fresh_b = resume_pages(&s, &authority, &root, "resume-b-fresh").await;
 	assert!(
 		fresh_b.is_err(),
 		"fresh resume targeting book-b must fail on broken manifest storage: {fresh_b:?}"
@@ -7479,17 +7095,10 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and produce unscoped evidence."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and produce unscoped evidence.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7607,15 +7216,7 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		revoke_run_in_db(&s, reader_b_run.id).await;
 	}
 
-	let blocked = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-while-unverifiable",
-		)
-		.await;
+	let blocked = resume_pages(&s, &authority, &root, "resume-while-unverifiable").await;
 	assert!(
 		blocked.is_err(),
 		"recovery must fail closed when a participant source is revoked or unavailable: {blocked:?}"
@@ -7637,14 +7238,7 @@ async fn image_recovery_refuses_when_unscoped_evidence_source_is_revoked_or_unav
 		FailClosedRecoveryCase::RevokedFileSourceResolvedOnRetry
 	) {
 		clear_run_revocation_in_db(&s, reader_b_run.id).await;
-		let resumed = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue":PAGES_QUEUE}),
-				"resume-after-revocation-resolved",
-			)
+		let resumed = resume_pages(&s, &authority, &root, "resume-after-revocation-resolved")
 			.await
 			.expect("recovery must succeed once the source revocation is resolved");
 		assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -7672,17 +7266,10 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -7784,14 +7371,7 @@ async fn image_recovery_skips_finished_readback_holder_when_carried_seat_holds_v
 		.await
 		.unwrap();
 	expire_catalog_page_model_route(&s, "1.0.0").await;
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-carried-verified-file",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-carried-verified-file")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -8183,14 +7763,7 @@ async fn image_recovery_queue_resume_prefetches_live_task_plan_team_sharing_queu
 	// Both old_batch (finished) and live_batch (live held) share PAGES_QUEUE.
 	// Prefetch must reuse queue_team's live-team selector so saved unscoped File
 	// evidence is fetched for live_batch and queue_resume succeeds without Stale.
-	let resumed = auth
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-live-batch-same-queue-name",
-		)
+	let resumed = resume_pages(&s, &auth, &root, "resume-live-batch-same-queue-name")
 		.await
 		.expect(
 			"queue_resume must prefetch live Task Plan team even when finished team shares queue name",
@@ -8261,17 +7834,10 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader_a",
@@ -8389,14 +7955,7 @@ async fn image_recovery_rejects_ineligible_resume_and_resolution_before_storage_
 
 	// 1. queue_resume MUST return the intended explicit-migrate_item refusal
 	// without initiating any storage request or returning a storage error.
-	let resume_err = auth
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-refused-open-request",
-		)
+	let resume_err = resume_pages(&s, &auth, &root, "resume-refused-open-request")
 		.await
 		.expect_err("queue_resume must refuse while item has an open explicit Conductor Request");
 	assert!(
@@ -8641,17 +8200,10 @@ async fn image_recovery_prefetches_with_explicit_non_queue_work_migration_and_re
 		.into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 and save notes/summary.txt."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect page 1 and save notes/summary.txt.",
+		"Queued book.",
 	);
 	script.member(
 		"old_analyst",
@@ -8964,45 +8516,12 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the compared page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([{
-		"kind":"independent_reading","source":source,"page":1,
-		"participants":["reader","reviewer"]
-	}]);
-	let reading = |text: &str| {
-		call(
-			"work_return",
-			json!({"content":text,"independent_reading":{"source":source,"page":1}}),
-		)
-	};
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = independent_readers(&[1]);
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read page 1."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
-	script.seat("reader", "book", [reading("Reader v1 page 1.")]);
-	script.seat("reviewer", "book", [reading("Reviewer v1 page 1.")]);
+	script.queue_scan("book", "Read page 1.", "Queued book.");
+	script.seat("reader", "book", [book_reading(1, "Reader v1 page 1.")]);
+	script.seat("reviewer", "book", [book_reading(1, "Reviewer v1 page 1.")]);
 	let (s, _shared) = open(&fixture, script).await;
 	// Simulate phase-1 reader-first rollout where all image-hold writes stay disabled.
 	s.runtime.store.set_image_hold_recovery(false);
@@ -9095,15 +8614,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 
 	// Rolling the writer gate back to false refuses held-item recovery migration cleanly.
 	s.runtime.store.set_image_hold_recovery(false);
-	let refused = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-refused-phase-one",
-		)
-		.await;
+	let refused = resume_pages(&s, &authority, &root, "resume-refused-phase-one").await;
 	assert!(
 		refused.is_err(),
 		"phase-1 rollout flag must refuse held-item recovery migration: {refused:?}"
@@ -9116,14 +8627,7 @@ async fn image_hold_recovery_phase_one_flag_refuses_held_migration_until_enabled
 
 	// Re-enabling phase 2 allows the exact same recovery migration to proceed cleanly.
 	s.runtime.store.set_image_hold_recovery(true);
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-allowed-phase-two",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-allowed-phase-two")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -9178,18 +8682,7 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Read pages 1 and 2."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Read pages 1 and 2.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -9253,16 +8746,14 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-revoked-independent-reading",
-		)
-		.await
-		.unwrap();
+	resume_pages(
+		&s,
+		&authority,
+		&root,
+		"resume-v2-revoked-independent-reading",
+	)
+	.await
+	.unwrap();
 	drive(&s, "attempt-2 reviewer spawns", || async {
 		item_seat_runs(&s, "book", "reviewer")
 			.await
@@ -9342,16 +8833,14 @@ async fn revoked_preserved_independent_reading_withdraws_only_revoked_page_and_c
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-revoked-independent-reading",
-		)
-		.await
-		.unwrap();
+	let resumed = resume_pages(
+		&s,
+		&authority,
+		&root,
+		"resume-v3-revoked-independent-reading",
+	)
+	.await
+	.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
 
 	// Attempt 3: replacement_reader spawns assigned ONLY revoked page 1 while
@@ -9725,14 +9214,7 @@ async fn revoking_one_drive_source_withdraws_only_that_sources_page_on_same_run(
 		)
 		.await
 		.unwrap();
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-two-drive-sources",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-two-drive-sources")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -9856,17 +9338,10 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 	script.queue_members = ["reader", "reviewer"].map(String::from).into();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect standalone.pdf and read book.pdf p1+p2."}
-				]}),
-			),
-			say("Queued book."),
-		],
+	script.queue_scan(
+		"book",
+		"Inspect standalone.pdf and read book.pdf p1+p2.",
+		"Queued book.",
 	);
 	script.seat(
 		"reader",
@@ -9931,14 +9406,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-mixed-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-mixed-standalone")
 		.await
 		.unwrap();
 	let b1 = item_seat_runs(&s, "book", "reviewer")
@@ -10020,15 +9488,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		.unwrap();
 	if revoke_standalone {
 		expire_catalog_page_model_route(&s, "1.0.0").await;
-		let refused = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue":PAGES_QUEUE}),
-				"resume-v3-revoked-standalone",
-			)
-			.await;
+		let refused = resume_pages(&s, &authority, &root, "resume-v3-revoked-standalone").await;
 		assert!(
 			refused.is_err(),
 			"revoked standalone source with expired reader route must refuse recovery: {refused:?}"
@@ -10040,14 +9500,7 @@ async fn mixed_standalone_page_image_and_independent_reading_across_two_recoveri
 		return;
 	}
 
-	let resumed = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-mixed-standalone",
-		)
+	let resumed = resume_pages(&s, &authority, &root, "resume-v3-mixed-standalone")
 		.await
 		.unwrap();
 	assert_eq!(resumed["status"], "resumed", "{resumed}");
@@ -10101,37 +9554,10 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let source = json!({"kind":"reference","path":"books/book.pdf"});
-	let mut team = ocr_topology();
-	for index in [1, 2] {
-		team["participants"][index]["agent"] = json!("page-reader@1.0.0");
-		team["participants"][index]["model"] = json!("page-model@1.0.0");
-	}
-	team["threads"][1]["ask"] = json!([]);
-	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
-	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
-		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
-		"why":"Reviewer passes the reviewed page to collector"});
-	team["load_balancing"][0]["evidence_requirements"] = json!([
-		{"kind":"page_image","source":source,"page":1,"participant":"reader"},
-		{"kind":"page_image","source":source,"page":1,"participant":"reviewer"}
-	]);
-	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
-	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	let (team, mut script) = image_readers();
 	script.conductor = opening(&team);
 	script.brain = Some(holding());
-	script.member(
-		"feeder",
-		[
-			call(
-				"queue_enqueue",
-				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
-					{"item_id":"book","instruction":"Inspect page 1 image."}
-				]}),
-			),
-			say("Queued book."),
-		],
-	);
+	script.queue_scan("book", "Inspect page 1 image.", "Queued book.");
 	script.seat(
 		"reader",
 		"book",
@@ -10205,14 +9631,7 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v2-superseded-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v2-superseded-standalone")
 		.await
 		.unwrap();
 
@@ -10254,14 +9673,7 @@ async fn superseded_revoked_standalone_page_image_origin_does_not_block_judgment
 		)
 		.await
 		.unwrap();
-	authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue":PAGES_QUEUE}),
-			"resume-v3-superseded-standalone",
-		)
+	resume_pages(&s, &authority, &root, "resume-v3-superseded-standalone")
 		.await
 		.unwrap();
 

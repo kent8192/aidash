@@ -24,8 +24,8 @@ pub struct CoreLivePreviews {
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub port: i32,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: LivePreviewState,
 	#[field(field_type = "text", null = true)]
 	pub stop_reason: Option<String>,
 	#[field]
@@ -69,4 +69,53 @@ pub struct CorePreviewLimits {
 	pub revision: i64,
 	#[field(auto_now_add = true)]
 	pub updated_at: DateTime<Utc>,
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	Default,
+	reinhardt::ModelEnum,
+)]
+#[model_enum(repr = "string")]
+pub enum LivePreviewState {
+	#[default]
+	#[model_enum(value = "starting")]
+	#[serde(rename = "starting")]
+	Starting,
+	#[model_enum(value = "running")]
+	#[serde(rename = "running")]
+	Running,
+	#[model_enum(value = "stale")]
+	#[serde(rename = "stale")]
+	Stale,
+	#[model_enum(value = "stopped")]
+	#[serde(rename = "stopped")]
+	Stopped,
+}
+impl From<LivePreviewState> for aidash_domain::preview::live::State {
+	fn from(value: LivePreviewState) -> Self {
+		match value {
+			LivePreviewState::Starting => Self::Starting,
+			LivePreviewState::Running => Self::Running,
+			LivePreviewState::Stale => Self::Stale,
+			LivePreviewState::Stopped => Self::Stopped,
+		}
+	}
+}
+impl From<aidash_domain::preview::live::State> for LivePreviewState {
+	fn from(value: aidash_domain::preview::live::State) -> Self {
+		match value {
+			aidash_domain::preview::live::State::Starting => Self::Starting,
+			aidash_domain::preview::live::State::Running => Self::Running,
+			aidash_domain::preview::live::State::Stale => Self::Stale,
+			aidash_domain::preview::live::State::Stopped => Self::Stopped,
+		}
+	}
 }

@@ -74,14 +74,14 @@ async fn pod_time_includes_serving_a_preview_after_the_run_completes(
 	));
 	assert_eq!(gateway.get(&host, "/", Some(&cookie)).await.status(), 200);
 	assert_eq!(stops_of(&runner, preview), 0);
-	let (status, stopped) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/live-preview/stop", run.id),
-		Value::Null,
-	)
-	.await;
+	let (status, stopped) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/live-preview/stop", run.id),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(stopped["live_preview"]["state"], "stopped");
 	assert_eq!(stops_of(&runner, preview), 1);

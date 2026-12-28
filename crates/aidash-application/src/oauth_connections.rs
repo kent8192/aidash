@@ -1390,7 +1390,7 @@ impl Service {
 			pin: row.pinned_version.clone(),
 		};
 		let mut intent = intent_version.is_some();
-		let mut receipt = None;
+		let mut receipts = Vec::new();
 		for pin in self
 			.store
 			.versions(outside, &row.tenant, &row.secret_resource)
@@ -1402,31 +1402,36 @@ impl Service {
 			match self.read(outside, row, &pin).await? {
 				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
 				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					receipt = Some((pin, s))
+					receipts.push((pin, s))
 				}
 				_ => {}
 			}
 		}
-		if let Some((pin, s)) = receipt {
-			row.pinned_version = pin;
-			row.access_expires_at = s.expires_at;
-			row.scopes = s.scope;
-			row.updated_at = Utc::now();
-			row.revision += 1;
-			self.repository
-				.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
-				.await
-		} else if intent {
-			row.state = ConnectionState::NeedsReconnection;
-			row.updated_at = Utc::now();
-			row.revision += 1;
-			self.repository
-				.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
-				.await
-		} else {
-			self.repository
-				.resolve_uncertain_refresh(owner, row.id, generation, None)
-				.await
+		use aidash_domain::rotation::Recovery;
+		match Recovery::oauth(intent, receipts) {
+			Recovery::Current => {
+				self.repository
+					.resolve_uncertain_refresh(owner, row.id, generation, None)
+					.await
+			}
+			Recovery::Commit((pin, s)) => {
+				row.pinned_version = pin;
+				row.access_expires_at = s.expires_at;
+				row.scopes = s.scope;
+				row.updated_at = Utc::now();
+				row.revision += 1;
+				self.repository
+					.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
+					.await
+			}
+			Recovery::Reconnect => {
+				row.state = ConnectionState::NeedsReconnection;
+				row.updated_at = Utc::now();
+				row.revision += 1;
+				self.repository
+					.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
+					.await
+			}
 		}
 	}
 	async fn active_row(&self, owner: &Owner, resource: &str) -> Result<OAuthConnection> {
@@ -1663,6 +1668,7 @@ impl Service {
 				.await;
 			return Err(error);
 		}
+		let rotation = aidash_domain::rotation::Intent::written(&intent_pin);
 		let issued = match self
 			.tokens
 			.refresh(
@@ -1720,9 +1726,15 @@ impl Service {
 				return Err(error);
 			}
 		};
+		let receipt = rotation.received(stored);
 		let pin = match self
 			.store
-			.add_version(outside, &row.tenant, &row.secret_resource, &seal(&stored)?)
+			.add_version(
+				outside,
+				&row.tenant,
+				&row.secret_resource,
+				&seal(receipt.value())?,
+			)
 			.await
 		{
 			Ok(pin) => pin,
@@ -1745,7 +1757,9 @@ impl Service {
 				return Err(error);
 			}
 		};
-		row.pinned_version = pin;
+		let version = receipt.persisted(pin);
+		let stored = version.value();
+		row.pinned_version = version.pin().to_owned();
 		row.access_expires_at = stored.expires_at;
 		row.scopes = stored.scope.clone();
 		row.updated_at = Utc::now();
@@ -1761,6 +1775,7 @@ impl Service {
 				.await;
 			return Err(error);
 		}
+		let (_, stored) = version.committed();
 		Ok(Bearer {
 			connection: row.id,
 			access_token: stored.access_token.into(),

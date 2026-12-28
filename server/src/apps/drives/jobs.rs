@@ -132,7 +132,7 @@ struct Job {
 	task_id: Uuid,
 	author: String,
 	plan: Plan,
-	state: String,
+	state: PublicationState,
 	result: Option<String>,
 	attempts: i64,
 }
@@ -403,7 +403,7 @@ pub(super) async fn publish(
 					run.task_id.into(),
 					grant.person.into(),
 					serde_json::to_value(&plan)?.into(),
-					"pending".into(),
+					PublicationState::Pending.as_str().into(),
 					chrono::Utc::now().into(),
 				],
 			)
@@ -776,7 +776,7 @@ pub(crate) async fn archive_exchange(
 			run.task_id.into(),
 			grant.person.into(),
 			serde_json::to_value(plan)?.into(),
-			"pending".into(),
+			PublicationState::Pending.as_str().into(),
 			chrono::Utc::now().into(),
 		],
 	)
@@ -1026,10 +1026,11 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 
 	// These are independent hints. The tenant-scoped claim reloads the plan,
 	// attempt count and eligibility under the exact job lock.
+	// orm-query-exception: FOR NO KEY UPDATE SKIP LOCKED candidate scan projecting (tenant, id) with custom due() clock predicate.
 	let query = Query::select()
 		.columns(["tenant", "id"].map(Alias::new))
 		.from(Alias::new("drive_jobs"))
-		.and_where(db::col("state").eq(Expr::value("pending")))
+		.and_where(db::col("state").eq(Expr::value(PublicationState::Pending.as_str())))
 		.and_where(db::due())
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
@@ -1052,7 +1053,7 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 		.await?;
 	for job in jobs {
 		if let Err(error) = process(outside, store, &job.tenant, job.id).await {
-			tracing::warn!(job = %job.id, %error, "Drive publication will retry");
+			tracing::warn!(job = %job.id, %error, "Drive publication attempt failed");
 			outside.continue_after(error)?;
 		}
 	}
@@ -1749,7 +1750,7 @@ pub(crate) async fn publication_attempts(
 	#[derive(Deserialize)]
 	struct Attempt {
 		destination: Option<String>,
-		state: String,
+		state: PublicationState,
 		result: Option<String>,
 		created_at: chrono::DateTime<chrono::Utc>,
 	}
@@ -1792,7 +1793,7 @@ pub(crate) async fn publication_attempts(
 							.take(300)
 							.collect(),
 					}),
-					_ if attempt.state == "failed" => Some(PublishFailure {
+					_ if attempt.state == PublicationState::Failed => Some(PublishFailure {
 						code: result["error_code"]
 							.as_str()
 							.unwrap_or("drive_publish_failed")
@@ -1813,3 +1814,5 @@ pub(crate) async fn publication_attempts(
 		})
 		.collect()
 }
+
+use aidash_domain::drive::pipeline::PublicationState;
