@@ -1215,6 +1215,32 @@ pub async fn decide_tool_call(
 
 const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 
+/// Put every tool of an Agent in the Exposure set of its Runs. A model loads a
+/// deferred tool in an earlier request, and a scripted tool call has none.
+pub fn expose_every_tool(deployment: &str, config: &mut Value) {
+	use aidash_domain::registry::bindings::{Binding, DEFAULT_TOOLS, QualifiedRef};
+	let removed = config["remove_default"].as_array().cloned();
+	let removed = removed.unwrap_or_default();
+	let bindings = config["bindings"]
+		.as_array_mut()
+		.expect("a test Agent lists its Bindings");
+	for name in DEFAULT_TOOLS {
+		let target = QualifiedRef::builtin(deployment, name);
+		if !removed.contains(&json!(name))
+			&& !bindings
+				.iter()
+				.any(|binding| binding["target"]["id"] == target.id)
+		{
+			bindings.push(json!(Binding::tool(target)));
+		}
+	}
+	for binding in bindings {
+		if binding["kind"] == "tool" {
+			binding["exposure"] = json!("eager");
+		}
+	}
+}
+
 async fn bootstrap_environment(
 	f: &Federation,
 	app: &TestApplication,
@@ -1261,6 +1287,8 @@ async fn bootstrap_environment(
 	if semantic {
 		agent_bindings.push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"fixture-thread-retrieval","version":"1.0.0"},"narrow":{}}));
 	}
+	let mut agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} });
+	expose_every_tool(f.config.deployment.as_str(), &mut agent);
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
@@ -1299,11 +1327,7 @@ async fn bootstrap_environment(
 			"http",
 			json!({"registry_deployment":f.config.deployment,"provider":"integration.http@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","transport":{"transport":"http","endpoint":format!("{endpoint}/effect"),"replay":"idempotent"}}),
 		),
-		(
-			"agent",
-			"research",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test approved work","bindings":agent_bindings,"remove_default":if files {json!([])} else {json!(["file_search","file_read"])} }),
-		),
+		("agent", "research", agent),
 	];
 	if read_only_tool {
 		definitions.insert(
