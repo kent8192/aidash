@@ -1,6 +1,6 @@
 //! Atomic completion retains the producing execution's live read dependencies.
+use super::execution_fixtures::{ExecutionFixture, execution};
 use crate::endpoint::assert_json;
-use crate::execution_fixtures::{ExecutionFixture, execution};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::{
 	federation::transactions::models::{
@@ -229,7 +229,8 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			.await)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 	}

@@ -1,4 +1,5 @@
 //! Durable generation_remote_dispatches rows.
+use crate::apps::execution::generation::models::states::DispatchState;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +18,8 @@ pub struct GenerationRemoteDispatches {
 	pub peer_node: String,
 	#[field]
 	pub boundary: reinhardt::db::orm::Json<serde_json::Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: DispatchState,
 	#[field]
 	pub reservations: reinhardt::db::orm::Json<serde_json::Value>,
 	#[field]

@@ -25,7 +25,7 @@ struct StoredDispatch {
 	digest: String,
 	peer_node: String,
 	boundary: Value,
-	state: String,
+	state: aidash_domain::generation::lifecycle::DispatchState,
 	finalization: Option<Value>,
 	peer_finalized: bool,
 }
@@ -185,7 +185,10 @@ Query::select()
 			crate::database::native::query(
 				&Query::update()
 					.table(Alias::new("generation_remote_dispatches"))
-					.value(Alias::new("state"), "DISPATCHED")
+					.value(
+						Alias::new("state"),
+						aidash_domain::generation::lifecycle::DispatchState::Dispatched.as_str(),
+					)
 					.value_expr(
 						Alias::new("reservations"),
 						SimpleExpr::CustomWithExpr(
@@ -211,14 +214,14 @@ Query::select()
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		attempt: Uuid,
-		from: &str,
-		state: &str,
+		from: aidash_domain::generation::lifecycle::DispatchState,
+		state: aidash_domain::generation::lifecycle::DispatchState,
 		value: &Value,
 	) -> Result<u64> {
 		let changed = {
 			let query_bind_1 = attempt;
-			let query_bind_2 = from;
-			let query_bind_3 = state;
+			let query_bind_2 = from.as_str();
+			let query_bind_3 = state.as_str();
 			let query_bind_4 = value;
 			crate::database::native::query(
 				&Query::update()

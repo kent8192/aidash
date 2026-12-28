@@ -1,9 +1,6 @@
 use crate::endpoint::{EndpointFixture, endpoint};
-use crate::native_database::postgres;
+use crate::nats::{CertifiedNats, certified_nats};
 use aidash_server::{Result, bus::EventBus};
-#[path = "nats.rs"]
-mod nats;
-use nats::{CertifiedNats, certified_nats};
 
 use rstest::fixture;
 use std::future::Future;

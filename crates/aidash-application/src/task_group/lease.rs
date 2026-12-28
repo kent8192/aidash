@@ -183,8 +183,5 @@ impl TransactionOwner {
 }
 
 pub(super) async fn under<F: Future>(lease: Option<SharedLease>, work: F) -> F::Output {
-	match lease {
-		Some(lease) => CURRENT.scope(Some(lease), work).await,
-		None => work.await,
-	}
+	CURRENT.scope(lease, work).await
 }

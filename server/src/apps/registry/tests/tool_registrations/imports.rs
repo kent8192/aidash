@@ -4,9 +4,9 @@
 //! (`PublicSkillSource`, and `PublicAgentPluginSource` behind the Marketplace `Sources`). The
 //! `test-support` route sends their GitHub and skills.sh requests to an msw worker, so each
 //! test observes what was requested, what was answered and what was stored.
-use crate::github::{GitHub, Repo, SHA};
-use crate::support::{EndpointFixture, endpoint};
-use crate::{post, refused, tenant};
+use super::github::{GitHub, Repo, SHA};
+use super::support::{EndpointFixture, endpoint};
+use super::{post, refused, tenant};
 use aidash_domain::agent_plugin::{MCP_SCHEMA, PLUGIN_SCHEMA};
 use reinhardt::test::APIClient;
 use rstest::rstest;

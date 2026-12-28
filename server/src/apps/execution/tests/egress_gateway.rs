@@ -9,12 +9,12 @@
 //! debits, records and stops run as in production. One test starts it through
 //! the production `serve_with_scopes`, where nothing is routed.
 #![allow(clippy::disallowed_methods)] // Fixtures and assertions read egress rows outside a tenancy scope.
-#[path = "support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
-#[path = "support/secret_attachment.rs"]
-mod secret_attachment;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::secret_attachment;
 
 use aidash_application::egress::{EgressScopes, ExternalAdmission};
 use aidash_application::tenant_secrets::{

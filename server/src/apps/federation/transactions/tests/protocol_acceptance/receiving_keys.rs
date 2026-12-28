@@ -16,11 +16,11 @@ use aidash_capability::{
 };
 use aidash_domain::{nodes::DeploymentKeyId, tenancy::TenantName};
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation_clock;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use secrecy::ExposeSecret;
-#[path = "../../../../execution/tests/support/federation_clock.rs"]
-mod federation_clock;
 use federation_clock::Clock;
+use secrecy::ExposeSecret;
 
 fn request(
 	from: &Federation,
@@ -140,7 +140,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	})
 	.await
 	.unwrap();
-	assert_eq!(terminal.phase, "COMMITTED");
+	assert_eq!(terminal.phase.as_str(), "COMMITTED");
 	assert!(
 		!aidash_server::database::test_root(async |outside| coordinator::status(
 			outside,
@@ -487,7 +487,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		})
 		.await
 		.unwrap();
-		assert_eq!(terminal.phase, "COMMITTED");
+		assert_eq!(terminal.phase.as_str(), "COMMITTED");
 		let old_token = FederationClaims {
 			kid: old.key_id().to_string(),
 			jti: Uuid::new_v4(),

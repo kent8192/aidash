@@ -3,6 +3,7 @@ pub mod remote;
 
 pub mod policy;
 
+pub mod lifecycle;
 pub mod requests;
 
 pub mod intent;

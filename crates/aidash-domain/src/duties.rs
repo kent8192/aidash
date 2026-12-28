@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod cron;
+pub mod delivery;
 pub mod events;
 pub mod scripts;
 pub mod templates;

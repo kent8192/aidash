@@ -7884,7 +7884,15 @@ async fn settle_in_tx_inner(
 	}
 
 	if participant_loc.is_none() {
-		record_item_task_end(store, tx, &mut state, &queue_name, &item_id, task).await?;
+		Box::pin(record_item_task_end(
+			store,
+			tx,
+			&mut state,
+			&queue_name,
+			&item_id,
+			task,
+		))
+		.await?;
 	}
 
 	// The Task waited out the Pod capacity deadline: its item goes back to the
@@ -7901,7 +7909,7 @@ async fn settle_in_tx_inner(
 		&& waits::take_returned(tx, task.id).await?
 		&& may_return
 	{
-		return_item_for_capacity_in_tx(
+		Box::pin(return_item_for_capacity_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -7909,7 +7917,7 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&item_id,
 			task.id,
-		)
+		))
 		.await?;
 		return Ok(());
 	}
@@ -7964,7 +7972,7 @@ async fn settle_in_tx_inner(
 					.as_deref()
 					.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
 			if cancelled {
-				cancel_item_in_tx(
+				Box::pin(cancel_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -7972,7 +7980,7 @@ async fn settle_in_tx_inner(
 					&queue_name,
 					&item_id,
 					"Item Participant task was cancelled.",
-				)
+				))
 				.await?;
 			} else {
 				match outcome {
@@ -8015,7 +8023,7 @@ async fn settle_in_tx_inner(
 								});
 							}
 						} else {
-							fail_item_in_tx(
+							Box::pin(fail_item_in_tx(
 								store,
 								tx,
 								&mut state,
@@ -8026,7 +8034,7 @@ async fn settle_in_tx_inner(
 									"Item failed after {part_attempts} attempts at {participant_name}: {error}"
 								),
 								false,
-							)
+							))
 							.await?;
 						}
 					}
@@ -8040,7 +8048,7 @@ async fn settle_in_tx_inner(
 							.and_then(|q| q.executions.get(&item_id))
 							.and_then(|e| e.participants.get(&participant_name))
 							.and_then(|p| p.run);
-						let opened = open_acp_profile_hold_in_tx(
+						let opened = Box::pin(open_acp_profile_hold_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -8050,7 +8058,7 @@ async fn settle_in_tx_inner(
 							Some(&participant_name),
 							participant_run,
 							&acp,
-						)
+						))
 						.await?;
 						match opened {
 							ProfileHoldOpening::Held(hold) => {
@@ -8097,7 +8105,7 @@ async fn settle_in_tx_inner(
 								.await?;
 							}
 							ProfileHoldOpening::Declined { reason } => {
-								end_failed_item_in_tx(
+								Box::pin(end_failed_item_in_tx(
 									store,
 									tx,
 									&mut state,
@@ -8107,7 +8115,7 @@ async fn settle_in_tx_inner(
 									JournalOutcome::Refused(reason.clone()),
 									&reason,
 									false,
-								)
+								))
 								.await?;
 							}
 						}
@@ -8206,7 +8214,7 @@ async fn settle_in_tx_inner(
 						}
 					}
 					ItemOutcome::LogicalFailure { error } => {
-						fail_item_in_tx(
+						Box::pin(fail_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -8215,11 +8223,11 @@ async fn settle_in_tx_inner(
 							&item_id,
 							&error,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Refused { reason } => {
-						end_failed_item_in_tx(
+						Box::pin(end_failed_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -8229,7 +8237,7 @@ async fn settle_in_tx_inner(
 							JournalOutcome::Refused(reason.clone()),
 							&reason,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Completed { .. } => {}
@@ -8612,7 +8620,7 @@ async fn settle_in_tx_inner(
 			}
 
 			if let Some(err) = host_return_error {
-				fail_item_in_tx(
+				Box::pin(fail_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -8621,12 +8629,18 @@ async fn settle_in_tx_inner(
 					&item_id,
 					&err,
 					false,
-				)
+				))
 				.await?;
 			}
 		}
 
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8670,7 +8684,7 @@ async fn settle_in_tx_inner(
 				.as_deref()
 				.is_some_and(|r| r.to_ascii_lowercase().contains("cancel")))
 	{
-		cancel_item_in_tx(
+		Box::pin(cancel_item_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -8678,9 +8692,15 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&item_id,
 			"Work Queue Item task was cancelled.",
-		)
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8729,7 +8749,7 @@ async fn settle_in_tx_inner(
 			| ItemOutcome::AcpApiKeyRequired { .. }
 			| ItemOutcome::AcpAllowanceExhausted { .. }
 	) {
-		let opened = open_acp_profile_hold_in_tx(
+		let opened = Box::pin(open_acp_profile_hold_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -8739,7 +8759,7 @@ async fn settle_in_tx_inner(
 			None,
 			None,
 			&outcome,
-		)
+		))
 		.await?;
 		outcome = match opened {
 			ProfileHoldOpening::Held(_) => {
@@ -8891,9 +8911,19 @@ async fn settle_in_tx_inner(
 						)
 						.await?;
 				}
-				publish_wave_pass(store, tx, &mut state, source, &content, pass).await?;
+				Box::pin(publish_wave_pass(
+					store, tx, &mut state, source, &content, pass,
+				))
+				.await?;
 			} else {
-				deliver_manifest_in(store, tx, &state, w_waiter.as_deref(), manifest).await?;
+				Box::pin(deliver_manifest_in(
+					store,
+					tx,
+					&state,
+					w_waiter.as_deref(),
+					manifest,
+				))
+				.await?;
 			}
 			store
 				.event(
@@ -8905,7 +8935,7 @@ async fn settle_in_tx_inner(
 				.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
@@ -8913,10 +8943,16 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&released,
 			reported_wave.as_slice(),
-		)
+		))
 		.await?;
-		teams::complete_draining_members(store, tx, &mut state).await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(teams::complete_draining_members(store, tx, &mut state)).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -9085,7 +9121,7 @@ async fn settle_in_tx_inner(
 				.await?;
 		}
 		if !decision.held {
-			missing_result(
+			Box::pin(missing_result(
 				store,
 				tx,
 				&mut state,
@@ -9093,11 +9129,11 @@ async fn settle_in_tx_inner(
 				&queue_name,
 				&item_id,
 				&err,
-			)
+			))
 			.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
@@ -9105,9 +9141,15 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&released,
 			&[wave.as_str()],
-		)
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());

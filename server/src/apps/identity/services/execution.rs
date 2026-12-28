@@ -2586,16 +2586,11 @@ impl WorkerAuthority {
 		shared_read: bool,
 	) -> Result<Value> {
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
-			return self
-				.live_preview_tool(outside, store, run, name, input)
-				.await;
+			return Box::pin(self.live_preview_tool(outside, store, run, name, input)).await;
 		}
 		use crate::capabilities::service::Invocation;
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
-			return match self
-				.pod_file_tool(outside, store, run, name, input, key)
-				.await
-			{
+			return match Box::pin(self.pod_file_tool(outside, store, run, name, input, key)).await {
 				Ok(result) => Ok(result),
 				Err(Error::ForbiddenBecause(_)) => blocked_in_work(
 					name,
@@ -2608,7 +2603,7 @@ impl WorkerAuthority {
 		}
 		let mut access = self.under_lease(outside).await?;
 		let revision = access.snapshot.revision;
-		let prepared = Self::prepare_core_tool(
+		let prepared = Box::pin(Self::prepare_core_tool(
 			&mut access,
 			store,
 			run,
@@ -2617,7 +2612,7 @@ impl WorkerAuthority {
 			key,
 			shared_read,
 			None,
-		)
+		))
 		.await;
 		match access.finish(prepared).await {
 			Ok(Invocation::Outside(work)) => {
@@ -2629,7 +2624,7 @@ impl WorkerAuthority {
 						)))
 						.await;
 				}
-				let result = async {
+				let result = Box::pin(async {
 					let mut work = work;
 					for _ in 0..OUTSIDE_ROUNDS {
 						let (drawn, _visibility) = self
@@ -2649,7 +2644,7 @@ impl WorkerAuthority {
 							.await?;
 						Self::remember_file_catalog(call.access_mut()?, run, Some(name)).await?;
 						let mut access = Access::under_lease(call.access()?).await?;
-						let prepared = Self::prepare_core_tool(
+						let prepared = Box::pin(Self::prepare_core_tool(
 							&mut access,
 							store,
 							run,
@@ -2658,7 +2653,7 @@ impl WorkerAuthority {
 							key,
 							shared_read,
 							Some(drawn),
-						)
+						))
 						.await;
 						match access.finish(prepared).await? {
 							Invocation::Complete(output) => return Ok(json!(output)),
@@ -2671,7 +2666,7 @@ impl WorkerAuthority {
 						}
 					}
 					Err(Error::Conflict("FILE_CHANGED".into()))
-				}
+				})
 				.await;
 				call.end(result)
 					.await
@@ -4730,7 +4725,7 @@ impl WorkerAuthority {
 			access.finish(result.map_err(Into::into)).await?
 		};
 		let input: aidash_application::preview::live::Start = serde_json::from_value(input)?;
-		let started = self.live_preview_start(outside, store, run, input).await?;
+		let started = Box::pin(self.live_preview_start(outside, store, run, input)).await?;
 		Ok(answered_start(started))
 	}
 

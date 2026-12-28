@@ -80,7 +80,7 @@ impl From<Decision> for aidash_domain::transactions::authority::Decision {
 #[schemars(rename = "TransactionVote")]
 pub struct Vote {
 	pub node_id: String,
-	pub phase: String,
+	pub phase: aidash_domain::transactions::coordination::VotePhase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -93,7 +93,7 @@ pub struct LocalStatus {
 	/// The participant's own share (ADR 0151).
 	#[schemars(with = "Share")]
 	pub manifest: Value,
-	pub phase: String,
+	pub phase: aidash_domain::transactions::coordination::ParticipantPhase,
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -104,7 +104,7 @@ impl From<AtomicParticipant> for LocalStatus {
 			coordinator: row.coordinator,
 			digest: row.digest,
 			manifest: row.manifest.into_inner(),
-			phase: row.phase.as_str().to_owned(),
+			phase: row.phase.into(),
 			updated_at: row.updated_at,
 		}
 	}

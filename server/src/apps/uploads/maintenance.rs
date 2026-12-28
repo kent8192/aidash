@@ -10,6 +10,7 @@
 use super::repository::{UPLOADS, col, idle};
 use crate::{Result, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::uploads::{Action, Assembly};
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor as _;
 use reinhardt::db::orm::execution::convert_values;
@@ -96,7 +97,7 @@ pub(crate) async fn sweep(
 		// An upload a request or an assembly holds is left for the next
 		// sweep rather than waited for.
 		let expired = Query::select()
-			.column(Alias::new("id"))
+			.columns(["id", "expires_at"].map(Alias::new))
 			.from(Alias::new(UPLOADS))
 			.and_where(col("expires_at").lte(Expr::value(now)))
 			.and_where(idle())
@@ -107,16 +108,26 @@ pub(crate) async fn sweep(
 		let count = store
 			.pool
 			.atomic_with(outside, &MAINTENANCE, async |tx| {
-				let candidates = crate::database::lock_order::locked_ids(
+				let rows = crate::database::lock_order::query_all(
 					tx,
 					crate::database::lock_order::LockResource::CoreTusUploads,
 					vec![crate::database::lock_order::LockKey::All],
 					crate::database::lock_order::LockMode::Update,
 					Some(crate::database::lock_order::NonBlocking::SkipLocked),
 					expired,
-					"id",
+					None,
+					Some("id"),
 				)
 				.await?;
+				let mut candidates = Vec::with_capacity(rows.len());
+				for row in rows {
+					let id: uuid::Uuid = row.try_get("id")?;
+					let expires_at: chrono::DateTime<Utc> = row.try_get("expires_at")?;
+					// The indexed idle predicate supplies the transfer observation. Recheck it in DELETE.
+					if Assembly::cleanup_idle(expires_at, now) == Action::Remove {
+						candidates.push(id);
+					}
+				}
 				if candidates.is_empty() {
 					return Ok(0);
 				}

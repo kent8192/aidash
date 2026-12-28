@@ -1,6 +1,6 @@
 //! Validate typed request contracts before definitions, packages or events persist.
+use super::registry::skill;
 use crate::endpoint::{EndpointFixture, assert_json, assert_json_rejection, endpoint};
-use crate::registry::skill;
 use aidash_server::apps::execution::models::Event;
 use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};

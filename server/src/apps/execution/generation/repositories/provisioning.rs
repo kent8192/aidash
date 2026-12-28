@@ -18,6 +18,7 @@ use aidash_application::{
 		publication::GenerationPublication,
 	},
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{policy::Policy, requests::Request},
 	registry::{EntityRef, Entry},
@@ -520,7 +521,7 @@ impl GenerationTerminalScope for Terminal<'_> {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {

@@ -11,7 +11,7 @@ pub struct Record {
 	pub digest: String,
 	pub peer_node: String,
 	pub boundary: Value,
-	pub state: String,
+	pub state: super::lifecycle::DispatchState,
 	pub finalization: Option<Value>,
 	pub peer_finalized: bool,
 }

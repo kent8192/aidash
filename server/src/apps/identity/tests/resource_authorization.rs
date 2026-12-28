@@ -2,22 +2,22 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use aidash_server::{
+	domain::{NewTask, qualified_agent},
+	harness::Harness,
+};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::native_application as fixture;
 use common::upstream_fixtures;
+use common::*;
 use futures_util::{FutureExt, future::BoxFuture};
+use serde_json::{Value, json};
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
 };
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-use aidash_server::{
-	domain::{NewTask, qualified_agent},
-	harness::Harness,
-};
-use common::*;
-use serde_json::{Value, json};
 
 #[rstest::rstest]
 #[tokio::test]

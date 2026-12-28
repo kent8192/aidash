@@ -5,10 +5,10 @@
 //! leased Run with its invocation row. The fakes record every request, so each test asserts
 //! what reached the tool server, what came back to the Run and what was recorded.
 #![allow(clippy::disallowed_methods)] // Fixtures and assertions read rows outside a scope.
-#[path = "support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 #[allow(dead_code)] // Only the encrypted Store setup is used here.
 #[path = "../../identity/tests/support/personal_credentials.rs"]
 mod personal_credentials;
