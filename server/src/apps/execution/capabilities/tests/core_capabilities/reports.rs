@@ -13,6 +13,7 @@ use aidash_domain::{
 	nodes::NodeName,
 	registry::EntityRef,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	apps::{
 		collections::scope_token,

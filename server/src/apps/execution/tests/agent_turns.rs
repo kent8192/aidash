@@ -237,11 +237,25 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 	assert!(!prompt.contains(title));
 	assert!(!prompt.contains(&id.to_string()));
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, s.task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Running
 	);
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, id).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, id)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Open
 	);
 
@@ -262,7 +276,14 @@ async fn an_undelivered_child_holds_the_parent_until_a_person_resolves_it(
 	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert_eq!(s.working_calls(), 2);
 	assert_eq!(
-		s.f.store.task(&TEST_FIXTURE, s.task).await.unwrap().status,
+		aidash_server::database::test_root(async |outside| s
+			.f
+			.store
+			.task(outside, &TEST_FIXTURE, s.task)
+			.await)
+		.await
+		.unwrap()
+		.status,
 		aidash_domain::TaskStatus::Completed
 	);
 	for request in s.provider.calls_to("/v1/chat/completions").all() {

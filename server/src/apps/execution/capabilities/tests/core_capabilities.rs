@@ -219,8 +219,9 @@ impl CoreFixture {
 						// Pod deletion leaves its Task Layer intact (ADR 0217). Release
 						// each fixture volume before dropping the database that names it.
 						let directory = runner.directory.as_ref().expect("fixture directory");
-						for placement in directory.placements(Some(id), None, None).await? {
-							let (_, claim) = directory.lease(&placement, true).await?;
+						for placement in directory.placements(outside, Some(id), None, None).await?
+						{
+							let (_, claim) = directory.lease(outside, &placement, true).await?;
 							let body =
 								aidash_application::ports::capabilities::runner::layer_release(
 									id,

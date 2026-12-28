@@ -160,12 +160,15 @@ async fn a_run_reuses_its_stdio_session_and_stops_it_at_completion(#[future] pod
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
 			assert!(
-				!p.f.store
-					.run(&TEST_FIXTURE, run.id)
-					.await
-					.unwrap()
-					.phase()
-					.is_terminal()
+				!aidash_server::database::test_root(async |outside| p
+					.f
+					.store
+					.run(outside, &TEST_FIXTURE, run.id)
+					.await)
+				.await
+				.unwrap()
+				.phase()
+				.is_terminal()
 			);
 		}
 	})
@@ -427,11 +430,15 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 
 	let mut p = pod.await;
 	let secret_store = Arc::new(
-		PostgresStore::new(
-			p.f.store.control_pool.clone(),
-			"22".repeat(32).into(),
-			vec![],
-		)
+		aidash_server::database::test_root(async |outside| {
+			PostgresStore::new(
+				outside,
+				p.f.store.control_pool.clone(),
+				"22".repeat(32).into(),
+				vec![],
+			)
+			.await
+		})
 		.await
 		.unwrap(),
 	);
@@ -444,10 +451,19 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 	});
 	p.f.store.site_signins = Some(site_signins.clone());
 	p.app.context.set_singleton(p.f.clone());
-	site_signins
-		.save("acme", "alice", None, &cookie_state("prior-secret"))
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		site_signins
+			.save(
+				outside,
+				"acme",
+				"alice",
+				None,
+				&cookie_state("prior-secret"),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 
 	attach_plugin(&mut p).await;
 	let _worker = CapabilityWorker::start(&p);
@@ -592,11 +608,12 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		vec!["browser_stop", "mcp_stop_run"],
 		"browser export must complete before stdio mcp_stop_run stops guest sessions"
 	);
-	let saved = site_signins
-		.load("acme", "alice")
-		.await
-		.unwrap()
-		.expect("Saved Site Sign-in present");
+	let saved = aidash_server::database::test_root(async |outside| {
+		site_signins.load(outside, "acme", "alice").await
+	})
+	.await
+	.unwrap()
+	.expect("Saved Site Sign-in present");
 	assert_eq!(
 		saved["cookies"][0]["value"], "updated-during-run",
 		"updated cookie from browser_stop must overwrite prior Saved Site Sign-in"
@@ -629,7 +646,12 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		.collect();
 	assert_eq!(run1_events_after, vec!["browser_stop", "mcp_stop_run"]);
 	assert_eq!(
-		site_signins.load("acme", "alice").await.unwrap().unwrap()["cookies"][0]["value"],
+		aidash_server::database::test_root(async |outside| site_signins
+			.load(outside, "acme", "alice")
+			.await)
+		.await
+		.unwrap()
+		.unwrap()["cookies"][0]["value"],
 		"updated-during-run"
 	);
 
@@ -661,14 +683,14 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		)
 		.await;
 	assert_eq!(status, 200, "{delegated2}");
-	let run2 =
-		p.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|run| run.task_id == task2)
-			.expect("Run 2");
+	let run2 = aidash_server::database::test_root(async |outside| {
+		p.f.store.runs(outside, &TEST_FIXTURE).await
+	})
+	.await
+	.unwrap()
+	.into_iter()
+	.find(|run| run.task_id == task2)
+	.expect("Run 2");
 	p.runner.script([
 		call("browser_snapshot", json!({})),
 		call(&alias, json!({"q": "second note"})),
@@ -708,14 +730,22 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 			.await
 			.expect("Run 2 worker_once timed out")
 			.unwrap();
-		let current = p.f.store.run(&TEST_FIXTURE, run2.id).await.unwrap();
+		let current = aidash_server::database::test_root(async |outside| {
+			p.f.store.run(outside, &TEST_FIXTURE, run2.id).await
+		})
+		.await
+		.unwrap();
 		if current.control == aidash_domain::RunControl::Paused || current.phase().is_terminal() {
 			break;
 		}
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	}
 	observer2.await.unwrap();
-	let after_revoke = p.f.store.run(&TEST_FIXTURE, run2.id).await.unwrap();
+	let after_revoke = aidash_server::database::test_root(async |outside| {
+		p.f.store.run(outside, &TEST_FIXTURE, run2.id).await
+	})
+	.await
+	.unwrap();
 	assert_ne!(
 		after_revoke.phase(),
 		aidash_server::domain::RunPhase::Completed,
@@ -730,7 +760,12 @@ async fn session_teardown_ends_step_lease_before_runner_stop_and_exports_browser
 		.collect();
 	assert_eq!(run2_events, vec!["browser_stop", "mcp_stop_run"]);
 	assert_eq!(
-		site_signins.load("acme", "alice").await.unwrap().unwrap()["cookies"][0]["value"],
+		aidash_server::database::test_root(async |outside| site_signins
+			.load(outside, "acme", "alice")
+			.await)
+		.await
+		.unwrap()
+		.unwrap()["cookies"][0]["value"],
 		"updated-during-run"
 	);
 

@@ -421,7 +421,10 @@ async fn resume_after_a_second_pause_keeps_the_question_under_the_run_lock(
 		.unwrap();
 	assert_eq!(resumed.control, RunControl::Active);
 	assert_eq!(resumed.causes.wait_detail(), Some("Waiting for an answer"));
-	let stored = store.run(&ACME, run.id).await.unwrap();
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),
@@ -464,7 +467,10 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 	.unwrap();
 	transition.slot.apply_to_run(&mut owned);
 	common::pause_leased_wait(&store, &owned, token).await;
-	let paused = store.run(&ACME, run.id).await.unwrap();
+	let paused =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(paused.causes.wait_detail(), Some("authority withdrawn"));
 	let resumed = store
 		.control(&ACME, run.id, RunControlAction::Resume)
@@ -476,7 +482,10 @@ async fn resume_restores_failure_delivery_under_the_run_lock(
 		WaitKind::Delivery
 	);
 	assert_eq!(resumed.causes.ended_by(), Some(TerminalKind::CouldNot));
-	let stored = store.run(&ACME, run.id).await.unwrap();
+	let stored =
+		aidash_server::database::test_root(async |outside| store.run(outside, &ACME, run.id).await)
+			.await
+			.unwrap();
 	assert_eq!(stored.causes, resumed.causes);
 	assert_eq!(
 		stored.stored_pending().unwrap(),

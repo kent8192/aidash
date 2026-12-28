@@ -8,6 +8,7 @@ mod gateway_row_locks;
 mod moved_channel;
 #[path = "../../../database/policy/assets.rs"]
 mod policy_assets;
+use aidash_server::apps::registry::services::states::DefinitionKind;
 use aidash_server::apps::workspaces::models::Thread;
 use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
@@ -22,14 +23,16 @@ use reinhardt::db::migrations::{
 	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, Migration,
 	MigrationPlan, MigrationSource, SqlDialect, build_state_from_files,
 };
-use reinhardt::db::orm::Model;
 use reinhardt::db::orm::connection::DatabaseConnectionLease;
+use reinhardt::db::orm::{Json, Model};
+use reinhardt::model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::test::fixtures::temp_dir;
 
 use rstest::{fixture, rstest};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
@@ -41,6 +44,23 @@ use std::{
 };
 use tempfile::TempDir;
 use uuid::Uuid;
+
+/// A registry row as every schema of these tests has it. The application's model
+/// also writes `pre_0138_metadata`, which the schemas before 0138 do not have.
+#[model(app_label = "test_probe", table_name = "registry")]
+#[derive(Serialize, Deserialize)]
+struct Definition {
+	#[field(primary_key = true, field_type = "text")]
+	tenant: String,
+	#[field(primary_key = true, field_type = "text")]
+	id: String,
+	#[field(primary_key = true, field_type = "text")]
+	version: String,
+	#[field(field_type = "text", max_length = 64)]
+	kind: DefinitionKind,
+	#[field]
+	metadata: Json<Value>,
+}
 
 /// Roots of the Issue #243 cutover. The fixture also omits their descendants
 /// across apps so historical rollbacks see the objects they expect.
@@ -4196,7 +4216,6 @@ async fn model_policies_admitted_by_sql_match_rust(#[future] fresh_database: Mig
 async fn prompt_cache_migration_admits_new_keys_and_reverses(
 	#[future] fresh_database: MigrationFixture,
 ) {
-	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
 	// Arrange
 	let fixture = fresh_database.await;
 	fixture.migrate_before_tenant_registry().await;
@@ -4337,7 +4356,6 @@ async fn prompt_cache_migration_admits_new_keys_and_reverses(
 async fn agent_plugins_migration_validates_references_and_refuses_rollback_while_stored(
 	#[future] fresh_database: MigrationFixture,
 ) {
-	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
 	// Arrange
 	let fixture = fresh_database.await;
 	fixture
@@ -4533,7 +4551,6 @@ async fn agent_plugins_migration_validates_references_and_refuses_rollback_while
 async fn agent_plugin_server_secrets_migration_validates_the_secret_and_refuses_rollback_while_stored(
 	#[future] fresh_database: MigrationFixture,
 ) {
-	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
 	// Arrange
 	let fixture = fresh_database.await;
 	fixture
@@ -4764,7 +4781,6 @@ async fn harness_contract_rollback_refuses_stored_packages_and_snapshots(
 	fixture.tenant_root("acme").await;
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	let mut connection = lease.handle();
-	use aidash_server::apps::registry::{models::Definition, services::states::DefinitionKind};
 	let model = json!({"id":"model","version":"1.0.0","kind":"model",
 		"name":{"en":"Model"},"description":{"en":"Migration test"},
 		"config":{"provider":"openrouter","model_id":"anthropic/model",
@@ -5164,7 +5180,7 @@ async fn retiring_exposure_budgets_and_unload_rewrites_saved_agents_and_roundtri
 		let parsed: aidash_domain::registry::AgentConfig =
 			serde_json::from_value(cfg.clone()).expect("migrated template/draft must decode");
 		assert_eq!(
-			parsed.exposure_policy(),
+			parsed.exposure_policy().unwrap(),
 			aidash_domain::exposure::ExposurePolicy::Deferred
 		);
 	}
@@ -6328,14 +6344,21 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	assert_eq!(migrated_after, migrated_stored);
 	assert_eq!(unmodified_after, unmodified_stored);
 	assert_eq!(
-		runtime
+		aidash_server::database::test_root(async |outside| runtime
 			.store
-			.events(&aidash_application::tenancy::TEST_FIXTURE, 0, None, 100)
-			.await
-			.unwrap()
-			.iter()
-			.filter(|event| event.kind == "registry.registered")
-			.count(),
+			.events(
+				outside,
+				&aidash_application::tenancy::TEST_FIXTURE,
+				0,
+				None,
+				100
+			)
+			.await)
+		.await
+		.unwrap()
+		.iter()
+		.filter(|event| event.kind == "registry.registered")
+		.count(),
 		0
 	);
 
