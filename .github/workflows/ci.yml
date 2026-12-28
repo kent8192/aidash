@@ -358,7 +358,7 @@ jobs:
           shared-key: runner-rust
           workspaces: "runner -> target"
       - if: matrix.arch == 'amd64'
-        run: cargo test --manifest-path runner/Cargo.toml --locked
+        run: cargo test --manifest-path runner/Cargo.toml --locked --no-fail-fast
       - name: Verify Runner and Guard CLI and workload mTLS
         if: matrix.arch == 'amd64'
         run: |
@@ -625,7 +625,7 @@ jobs:
           export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
           mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=4 RUST_MIN_STACK=8388608
-          mold -run scripts/measure-server-rustc.py cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
+          mold -run scripts/measure-server-rustc.py cargo test --locked --no-fail-fast --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
     name: Enterprise web
     needs: scope
