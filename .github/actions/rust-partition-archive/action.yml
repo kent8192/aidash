@@ -10,6 +10,9 @@ inputs:
   coverage:
     description: Whether the archive is instrumented and carries cargo-llvm-cov.
     required: true
+  jobs:
+    description: Parallel compilers, which is also the number of code generation threads.
+    required: true
 runs:
   using: composite
   steps:
@@ -20,6 +23,7 @@ runs:
         PARTITION: ${{ inputs.partition }}
         COVERAGE: ${{ inputs.coverage }}
         SHA: ${{ github.sha }}
+        CARGO_BUILD_JOBS: ${{ inputs.jobs }}
       run: |
         archive="rust-tests-$PARTITION.tar.gz"
         staging="ci-partition-$PARTITION"

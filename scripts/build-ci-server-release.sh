@@ -8,6 +8,9 @@ set -euo pipefail
 profile=()
 if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
   export CARGO_PROFILE_RELEASE_LTO=false
+  # Only one crate here needs the runner's whole memory, so jobs cannot stack up. One
+  # job would also give rustc one code generation thread (ADR 0280).
+  export CARGO_BUILD_JOBS=4
   profile=(--config 'profile.release.package.aidash-server.opt-level=1')
 fi
 exec cargo build ${profile[@]+"${profile[@]}"} --locked --release -p aidash-server --bin aidash --bin manage

@@ -15,7 +15,8 @@ One job built all eight partition archives in sequence, and no test shard could 
 - `scripts/ci_scope.py` puts the selected partitions into at most three groups: `foundation`, `server-unit`, and `integration`, which holds the other six.
 - `rust-tests` calls `.github/workflows/rust-group.yml` once per group. That workflow builds the group's archives in one job and then runs the group's shards, so no partition waits for another group's build.
 - Partitions in `integration` still share one build. Splitting them would compile the server library up to six times.
-- `foundation` compiles with four jobs. The two groups that compile the server keep one job, because one server compiler peaks at about 15 GiB on a 16 GiB runner.
+- `CARGO_BUILD_JOBS` is 4 in every step that compiles at most one server crate at a time, and 1 in the others. One server compiler peaks at about 15 GiB on a 16 GiB runner, so two must not overlap. One job also hands rustc one job token, which limits it to one code generation thread. `scripts/test-rust.sh --build-library` compiles the server library alone, so that step and the `server-unit` harness after it can both use four jobs.
+- The shared release binaries of a pull request follow the same rule, without LTO and with `aidash-server` itself at `opt-level = 1`. In run 52254134951 the previous settings reached the job's 180-minute limit, with the server crate alone compiling for more than 130 minutes.
 
 ## Consequences
 

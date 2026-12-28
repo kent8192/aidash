@@ -39,7 +39,7 @@ cleanup() {
 trap cleanup EXIT
 while (($#)); do
   case "$1" in
-    --build-archive|--run-archive) archive_mode=${1#--}; shift ;;
+    --build-library|--build-archive|--run-archive) archive_mode=${1#--}; shift ;;
     --clean-test-binaries) clean_test_binaries=true; shift ;;
     --coverage) coverage=true; shift ;;
     --partition) partition="${2:?a partition name is required}"; shift 2 ;;
@@ -51,7 +51,7 @@ while (($#)); do
       test_filter=$2
       shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2] [--filter NAME]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-library|--build-archive|--run-archive] [--clean-test-binaries] [--partition NAME] [--shard 1|2] [--filter NAME]' >&2; exit 2 ;;
   esac
 done
 # Preserve local sccache on non-coverage runs; clear RUSTC_WRAPPER only for llvm-cov (ADR 0269).
@@ -64,7 +64,8 @@ if [[ -n "$test_filter" ]] && { [[ "$partition" != server-unit || -n "$archive_m
 fi
 if [[ -n "$archive_mode" ]]; then
   if [[ "$partition" == all ]] ||
-     [[ "$archive_mode" == build-archive && -n "$shard" ]] ||
+     [[ "$archive_mode" != run-archive && -n "$shard" ]] ||
+     [[ "$archive_mode" == build-library && "$partition" == foundation ]] ||
      [[ "$archive_mode" == run-archive && -z "$shard" ]]; then
     echo "Archive builds require a named partition and only runs take a shard" >&2
     exit 2
@@ -120,6 +121,13 @@ SHARD_RUNNER
   rust_host=$(rustc -vV | sed -n 's/^host: //p')
   runner_key="CARGO_TARGET_$(printf '%s' "$rust_host" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
   export "$runner_key=$shard_runner"
+fi
+if [[ "$archive_mode" == build-library ]]; then
+  # Compile the server library that every server partition links, through the smallest
+  # test target that needs it. Nothing else of the server's size compiles beside it, so
+  # the caller may give this step every core (ADR 0280).
+  cargo test --locked --no-run -p aidash-server --test page_reading
+  exit 0
 fi
 test_args=(--workspace --all-targets)
 if [[ -n "$test_filter" ]]; then

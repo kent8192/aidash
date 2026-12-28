@@ -32,8 +32,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      # `foundation` never compiles aidash_server, whose compiler needs the whole runner (#1865).
-      CARGO_BUILD_JOBS: ${{ inputs.group == 'foundation' && '4' || '1' }}
       AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
       AIDASH_ARCHIVE_TARGET_DIR: ${{ github.workspace }}/target/ci-archive
       SELECTED: ",${{ join(fromJSON(inputs.partitions), ',') }},"
@@ -69,6 +67,15 @@ jobs:
       - name: Verify cross-crate coverage collection
         if: inputs.coverage && inputs.group == 'foundation'
         run: python3 scripts/test_rust_test_partitions.py
+      # A server compiler needs the whole runner's memory (#1865), so only steps that run one
+      # at a time get four jobs. One job also limits rustc to one code generation thread.
+      - name: Compile the server library with every core
+        if: inputs.group != 'foundation'
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          cov_flag=(); [[ '${{ inputs.coverage }}' == true ]] && cov_flag=(--coverage)
+          mold -run scripts/measure-server-rustc.py scripts/test-rust.sh "${cov_flag[@]}" --partition server-unit --build-library
       # Stream each selected partition: build -> bundle -> upload -> delete archive
       # and test executables while keeping aidash_server's compiled rlib cached.
       - uses: ./.github/actions/rust-partition-archive
@@ -76,41 +83,49 @@ jobs:
           partition: foundation
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "4"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: server-unit
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "4"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: identity
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: execution
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: persistence
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: collaboration
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: federation
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
       - uses: ./.github/actions/rust-partition-archive
         with:
           partition: knowledge-marketplace
           selected: ${{ env.SELECTED }}
           coverage: ${{ inputs.coverage }}
+          jobs: "1"
   test:
     needs: build
     strategy:
