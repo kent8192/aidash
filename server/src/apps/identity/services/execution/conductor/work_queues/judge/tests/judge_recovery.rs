@@ -28,7 +28,7 @@ async fn revoked_generation_survives_blocked_cleanup(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| two_items_ready_for_judgment(outside, &database).await).await;
+	} = two_items_ready_for_judgment(&database).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	test_root(async |outside| {
@@ -166,7 +166,7 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	// A real Conductor has entered a worker Stint before it can create
 	// a queue. Give its auxiliary model call that same ownership.
 	let execution = Query::select()
@@ -334,7 +334,7 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 		mut saved,
 		second_task,
 		..
-	} = test_root(async |outside| two_items_ready_for_judgment(outside, &database).await).await;
+	} = two_items_ready_for_judgment(&database).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	candidate
 		.fence(&mut **access.tx, Dispatch::Started)
@@ -540,7 +540,7 @@ async fn an_undispatched_hold_ends_its_reservation_through_the_card_writer(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	test_root(async |outside| {
@@ -604,7 +604,7 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	candidate
 		.fence(&mut **access.tx, Dispatch::Started)
@@ -730,7 +730,7 @@ async fn an_ending_conductor_hears_of_a_lost_outcome_later(#[future] database: D
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	candidate
 		.fence(&mut **access.tx, Dispatch::Started)
@@ -785,7 +785,7 @@ async fn an_ending_conductor_leaves_the_intervention_undelivered(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	give_up_paid_request(&mut **access.tx, &candidate).await;
 	access.finish(Ok(())).await.unwrap();
@@ -862,10 +862,7 @@ async fn cancel_task_for_test(store: &crate::store::Store, scope: &TenancyScope,
 }
 
 async fn reservation_wave(database: &DatabaseFixture, items: usize) -> JudgePair {
-	let mut pair = test_root(async |outside| {
-		judge_wave(outside, database, Some("Verify the page."), vec![], items).await
-	})
-	.await;
+	let mut pair = judge_wave(database, Some("Verify the page."), vec![], items).await;
 	seed_creator_stint(&mut pair.access, pair.creator).await;
 	crate::apps::execution::repositories::work_queue_signals::mark_work_queue_item(
 		pair.access.tx.native_mut(),
@@ -1102,8 +1099,7 @@ async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify the page.")).await)
-		.await;
+	} = judge_pair(&database, Some("Verify the page.")).await;
 	seed_creator_stint(&mut access, creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
@@ -1182,7 +1178,7 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	seed_creator_stint(&mut access, creator).await;
 	let creator_task_id = saved.runtime.links["feeder"];
 	let (appended, _) = saved
@@ -1519,7 +1515,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, None).await).await;
+	} = judge_pair(&database, None).await;
 	let behind = next_judge_candidate(
 		access.tx.native_mut(),
 		&mut saved,
@@ -1787,7 +1783,7 @@ async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writ
 		second_task,
 		mut access,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	seed_creator_stint(&mut access, creator).await;
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
@@ -1927,7 +1923,7 @@ async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proo
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	test_root(async |outside| {
@@ -1980,7 +1976,7 @@ async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixt
 		second_task,
 		access,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, None).await).await;
+	} = judge_pair(&database, None).await;
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
 	test_root(async |outside| {
@@ -2040,18 +2036,14 @@ async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: Datab
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| {
-		judge_pair_requiring(
-			outside,
-			&database,
-			Some("Produce missing.txt"),
-			vec![aidash_domain::topology::EvidenceRequirement::File {
-				path: "missing.txt".into(),
-				participant: None,
-			}],
-		)
-		.await
-	})
+	} = judge_pair_requiring(
+		&database,
+		Some("Produce missing.txt"),
+		vec![aidash_domain::topology::EvidenceRequirement::File {
+			path: "missing.txt".into(),
+			participant: None,
+		}],
+	)
 	.await;
 	persist_state_in_tx(&mut **access.tx, card, &mut saved)
 		.await
@@ -2113,7 +2105,7 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	test_root(async |outside| {
@@ -2261,7 +2253,7 @@ async fn a_failed_local_judgment_is_handed_over_again(#[future] database: Databa
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
 	let failed = enqueue_judge_request_in_tx(
@@ -2329,7 +2321,7 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	let hold = JudgeRequestPayload::for_decision(
 		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
@@ -2442,7 +2434,7 @@ async fn a_judgment_that_keeps_failing_lets_the_next_one_pass(#[future] database
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	let hold = JudgeRequestPayload::for_decision(
 		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
@@ -2527,7 +2519,7 @@ async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseF
 		second_task,
 		mut access,
 		mut saved,
-	} = test_root(async |outside| two_items_ready_for_judgment(outside, &database).await).await;
+	} = two_items_ready_for_judgment(&database).await;
 	saved
 		.change_in(
 			&fed.store,
@@ -2608,7 +2600,7 @@ async fn an_unsent_judgment_ends_its_model_call(#[future] database: DatabaseFixt
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	seed_creator_stint(&mut access, creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
@@ -2667,7 +2659,7 @@ async fn waiting_interventions_do_not_hide_the_ones_behind_them(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	test_root(async |outside| {
@@ -2725,7 +2717,7 @@ async fn a_closed_card_discards_its_waiting_judgment(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
+	} = judge_pair(&database, Some("Verify output.")).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	enqueue_judge_request_in_tx(
 		&mut **access.tx,
@@ -3135,7 +3127,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	let identity = access.identity.clone();
 	insert_conductor_stint(access.tx.native_mut(), creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
@@ -3502,7 +3494,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	let identity = access.identity.clone();
 	insert_conductor_stint(access.tx.native_mut(), creator_a).await;
 	let candidate_a =
@@ -3802,7 +3794,7 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| two_items_ready_for_judgment(outside, &database).await).await;
+	} = two_items_ready_for_judgment(&database).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	candidate
 		.fence(&mut **access.tx, Dispatch::Started)
@@ -3952,8 +3944,7 @@ async fn restart_resumes_only_the_unsent_parse_retry(#[future] database: Databas
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify the page.")).await)
-		.await;
+	} = judge_pair(&database, Some("Verify the page.")).await;
 	insert_conductor_stint(access.tx.native_mut(), creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
@@ -4036,7 +4027,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 		mut access,
 		mut saved,
 		..
-	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
+	} = judge_pair(&database, Some(goal)).await;
 	let identity = access.identity.clone();
 	insert_conductor_stint(access.tx.native_mut(), creator_a).await;
 	let candidate_a =
@@ -4353,18 +4344,14 @@ struct ReaderLayer {
 impl ReaderLayer {
 	/// `p1` of this team owes the reader's `out.txt`.
 	async fn team(database: &DatabaseFixture) -> JudgePair {
-		test_root(async |outside| {
-			judge_pair_requiring(
-				outside,
-				database,
-				Some("Verify output."),
-				vec![aidash_domain::topology::EvidenceRequirement::File {
-					path: "/work/out.txt".into(),
-					participant: None,
-				}],
-			)
-			.await
-		})
+		judge_pair_requiring(
+			database,
+			Some("Verify output."),
+			vec![aidash_domain::topology::EvidenceRequirement::File {
+				path: "/work/out.txt".into(),
+				participant: None,
+			}],
+		)
 		.await
 	}
 
@@ -4380,10 +4367,7 @@ impl ReaderLayer {
 	) -> Self {
 		use crate::apps::execution::repositories::task_pods::version_fixtures as fixtures;
 
-		let candidate = test_root(async |outside| {
-			bind_live_reader_participant(outside, fed, scope, card, creator, first, saved).await
-		})
-		.await;
+		let candidate = bind_live_reader_participant(fed, scope, card, creator, first, saved).await;
 		let blobs = tempfile::tempdir().unwrap();
 		let mut store = fed.store.clone();
 		store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(

@@ -2,13 +2,13 @@
 //! restarted worker has only the stored operation and no local wakeup.
 use super::*;
 use aidash_domain::{Run, RunControl, RunPhase};
-use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::native;
 use reinhardt::query::{Expr, IntoIden, SimpleExpr};
 use tokio::time::{sleep, timeout};
 
+/// A rival's transaction: the worker steps of these tests run on the test's own task.
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
-	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut holder = p.f.store.pool.begin_elsewhere(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::advisory_xact(
 		&mut *holder,
 		aidash_server::database::lock_order::LockResource::AdvisoryScratchSpace,

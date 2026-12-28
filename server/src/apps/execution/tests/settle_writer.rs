@@ -529,6 +529,8 @@ struct Readers {
 	store: Store,
 	scope: TenancyScope,
 	card: Uuid,
+	/// The Root Task, which `conductor` works on.
+	root: Uuid,
 	conductor: Uuid,
 	readers: Vec<(crate::domain::Run, Uuid)>,
 }
@@ -641,6 +643,7 @@ impl Readers {
 			store,
 			scope,
 			card,
+			root: root.id,
 			conductor: record.id,
 			readers,
 		}
@@ -1814,7 +1817,7 @@ async fn card_writer_fair_dispatch_settles_request_despite_blocked_intervention(
 		.unwrap();
 
 	// Also queue a valid SettleRequest on the exact same Card.
-	let task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let request_id = Uuid::new_v4();
 	let settle_state =
 		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
@@ -2010,8 +2013,8 @@ async fn non_cyclic_wait_graph_detects_unowned_participant_on_reconcile(
 		"why_entry_exit": "Lead owns output"
 	});
 	let doc = topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap();
-	let lead_task = running(&rig.store, &rig.scope, rig.card, None).await;
-	let worker_task = running(&rig.store, &rig.scope, rig.card, None).await;
+	let lead_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
+	let worker_task = running(&rig.store, &rig.scope, rig.card, Some(rig.root)).await;
 	let worker_run_id = rig.readers[0].0.id;
 	let node = rig.readers[0].0.node.to_string();
 	let binding = ParticipantBinding {

@@ -3216,6 +3216,58 @@ class OutsideTxRootsTests(unittest.TestCase):
                 if errors:
                     self.assertIn("tests.rs:2: this task still holds the transaction of line 2", errors[0])
 
+    def test_a_helper_that_enters_a_root_is_refused_like_the_root_itself(self):
+        opened = "let mut tx = pool.begin(&scope).await.unwrap();"
+        refused = {
+            "lent(async |outside| tenant_roots::local_run(&store).await).await;": "local_run",
+            "test_root(async |outside| { crate::tenant_roots::approve_agent(&f).await }).await;": "approve_agent",
+            "test_root(async |outside| other::seed(&store).await).await;": "seed",
+            f"{opened} queue.status().await; tx.commit().await.unwrap();": "status",
+            f"{opened} approve_agent(&f).await; tx.commit().await.unwrap();": "approve_agent",
+        }
+        allowed = (
+            "tenant_roots::local_run(&store).await; queue.status().await;",
+            f"{opened} tx.commit().await.unwrap(); queue.status().await;",
+            "test_root(async |outside| tenant_roots::on_its_own_task(&store).await).await;",
+            "test_root(async |outside| tenant_roots::read_with(outside, &store).await).await;",
+            "test_root(async |outside| { tokio::spawn(async move { local_run(&store).await }).await }).await;",
+            # Two functions share the name, and the call does not tell which one it means.
+            "test_root(async |outside| seed(&store).await).await;",
+            # The helper is a method, and this is a function of another crate.
+            f"{opened} status().await; tx.commit().await.unwrap();",
+        )
+        for body in (*refused, *allowed):
+            with self.subTest(body=body):
+                tree = self.base_tree()
+                tree.write(
+                    "crates/aidash-server-test-support/src/tenant_roots.rs",
+                    "pub async fn local_run(store: &Store) { test_root(async |o| store.run(o).await).await }\n"
+                    "pub async fn approve_agent(f: &Federation) { local_run(&f.store).await }\n"
+                    "pub async fn on_its_own_task(store: &Store) { tokio::spawn(test_root(read)).await }\n"
+                    "pub async fn read_with(outside: &mut OutsideTx, store: &Store) { test_root(read).await }\n"
+                    "pub async fn seed(store: &Store) {}\n",
+                )
+                tree.write(
+                    "crates/aidash-server-test-support/src/other.rs",
+                    "pub async fn seed(store: &Store) { test_root(async |o| store.seed(o).await).await }\n",
+                )
+                tree.write(
+                    "server/src/apps/worker/tests.rs",
+                    "impl Queue {\n"
+                    "    async fn status(&self) { test_root(async |o| self.read(o).await).await }\n"
+                    "}\n"
+                    "async fn lent(work: impl AsyncFnOnce(&mut OutsideTx)) { test_root(work).await }\n"
+                    f"async fn case() {{ {body} }}\n",
+                )
+                errors = [
+                    error
+                    for error in static_checks.check_outside_tx_roots(tree.root, run_root_sites={})
+                    if error.startswith("server/src/apps/worker/tests.rs:5: ")
+                ]
+                self.assertEqual(len(errors), int(body in refused), errors)
+                if errors:
+                    self.assertIn(f"the root that `{refused[body]}` enters panics", errors[0])
+
     def test_a_test_root_is_refused_outside_tests_and_fixtures(self):
         tree = self.base_tree()
         call = "async fn f() { crate::database::test_root(async |_| {}).await; }\n"

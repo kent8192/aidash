@@ -4043,8 +4043,15 @@ mod tests {
 				.clone()
 		};
 
+		// The run that takes the seat over between the two items.
+		let (live_task, run) = fx
+			.seed_member_run(
+				fx.create_thread("Collector").await,
+				"collector",
+				SeedState::Live,
+			)
+			.await;
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
-		let mut run = ended;
 		for (item_id, id) in [("a", a), ("b", b)] {
 			let mut output = Work::default();
 			output.handoff_to(&doc, "collector", item_id);
@@ -4059,18 +4066,10 @@ mod tests {
 			assert_eq!(destination(&saved, "a", a), Destination::Waiting);
 			if item_id == "a" {
 				// The seat is available again before the second item ends.
-				let live = fx
-					.seed_member_run(
-						fx.create_thread("Collector").await,
-						"collector",
-						SeedState::Live,
-					)
-					.await;
-				run = live.1;
 				saved
 					.runtime
 					.members
-					.insert("collector".into(), test_member(live.0, Some(run)));
+					.insert("collector".into(), test_member(live_task, Some(run)));
 			}
 		}
 		let Destination::Member { message, .. } = destination(&saved, "b", b) else {

@@ -6241,7 +6241,7 @@ mod tests {
 	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
-	use crate::database::fixture::PoolFixture as _;
+	use crate::database::fixture::{AccessFixture as _, PoolFixture as _};
 	use crate::domain::TaskStatus;
 	use aidash_domain::topology::{
 		self,
@@ -7014,33 +7014,26 @@ mod tests {
 		saved: Saved,
 	}
 
-	async fn two_items_ready_for_judgment(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-	) -> JudgePair {
-		judge_pair(outside, database, None).await
+	async fn two_items_ready_for_judgment(database: &DatabaseFixture) -> JudgePair {
+		judge_pair(database, None).await
 	}
 
-	async fn judge_pair(
-		outside: &mut aidash_application::OutsideTx,
-		database: &DatabaseFixture,
-		goal: Option<&str>,
-	) -> JudgePair {
-		judge_pair_requiring(outside, database, goal, vec![]).await
+	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
+		judge_pair_requiring(database, goal, vec![]).await
 	}
 
 	/// `p1` owes `evidence`, which its attempt pins when it is dispatched.
 	async fn judge_pair_requiring(
-		outside: &mut aidash_application::OutsideTx,
 		database: &DatabaseFixture,
 		goal: Option<&str>,
 		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
 	) -> JudgePair {
-		judge_wave(outside, database, goal, evidence, 2).await
+		judge_wave(database, goal, evidence, 2).await
 	}
 
+	/// Borrows no token: the Tenant fixtures it calls issue their own, and a
+	/// task has only one at a time.
 	async fn judge_wave(
-		outside: &mut aidash_application::OutsideTx,
 		database: &DatabaseFixture,
 		goal: Option<&str>,
 		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
@@ -7059,70 +7052,57 @@ mod tests {
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 
-		fed.registry
-			.register(
-				outside,
-				&acme,
-				judge_test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		let agent = fed
-			.registry
-			.register(
-				outside,
-				&acme,
-				judge_test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap();
+		crate::tenant_roots::register_entry(
+			&fed.registry,
+			&acme,
+			judge_test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		let agent = crate::tenant_roots::register_entry(
+			&fed.registry,
+			&acme,
+			judge_test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await;
 		let node = crate::tenant_roots::default_node(&store, "acme").await;
 		let agent_subject = aidash_domain::qualified_agent(&node, &agent.id, &agent.version);
 		let authorization = crate::authorization::Authorization {
 			pool: store.pool.clone(),
 		};
-		let current = authorization.snapshot(outside, "acme").await.unwrap();
-		let mut bundle = serde_json::to_value(&current.bundle).unwrap();
-		bundle["subjects"][&agent_subject] = json!({"kind": "agent", "node": node.node});
-		authorization
-			.replace(
-				"acme",
-				current.revision,
-				serde_json::from_value(bundle).unwrap(),
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
 		crate::tenant_roots::approve_agent(&fed, "acme", &agent).await;
-		let token = authorization
-			.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
-			.await
-			.unwrap()
-			.token;
-		let crate::authorization::identity::Actor::Subject(identity) =
-			authorization.authenticate(outside, &token).await.unwrap()
-		else {
+		let actor = crate::database::test_root(async |outside| {
+			let issued = authorization
+				.issue_credential(outside, "acme", "alice", 3600, "deployment_administrator")
+				.await
+				.unwrap();
+			authorization
+				.authenticate(outside, &issued.token)
+				.await
+				.unwrap()
+		})
+		.await;
+		let crate::authorization::identity::Actor::Subject(identity) = actor else {
 			panic!("expected subject credential");
 		};
 
@@ -7154,11 +7134,7 @@ mod tests {
 			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await
 		};
 
-		let mut access = crate::database::native::Open::with(outside, async |opening| {
-			Access::open(&opening, &store, &identity).await
-		})
-		.await
-		.unwrap();
+		let mut access = Access::begin(&store, &identity).await.unwrap();
 		if goal.is_none() {
 			let (exec_sql, exec_values) = Query::insert()
 				.into_table(Alias::new("authorization_execution"))
@@ -7437,7 +7413,7 @@ mod tests {
 			creator: creator_run.id,
 			first: t1.id,
 			second_task: t2.id,
-			access: access.detach(),
+			access,
 			saved,
 		}
 	}
@@ -7457,10 +7433,7 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let store = &fed.store;
 		let hold = |item: &str, task| JournalChange::JudgmentHold {
 			queue: "pages".into(),
@@ -7605,10 +7578,7 @@ mod tests {
 			second_task,
 			mut access,
 			mut saved,
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let store = &fed.store;
 		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
@@ -7961,10 +7931,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -8025,10 +7992,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 
@@ -8079,7 +8043,6 @@ mod tests {
 	}
 
 	async fn bind_live_reader_participant(
-		outside: &mut aidash_application::OutsideTx,
 		fed: &Federation,
 		scope: &TenancyScope,
 		card: Uuid,
@@ -8106,19 +8069,16 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let agent = fed
-			.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"worker",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
+		let agent = crate::tenant_roots::registry_entry(
+			&fed.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"worker",
+			"1.0.0",
+		)
+		.await;
 		let reader_run =
 			crate::tenant_roots::local_run(&fed.store, scope, &reader_task, &agent).await;
-		let mut tx = fed.store.pool.begin_with(outside, scope).await.unwrap();
+		let mut tx = fed.store.pool.begin(scope).await.unwrap();
 		let now = Utc::now();
 		let (appended, _) = saved
 			.append_in(
@@ -8180,16 +8140,10 @@ mod tests {
 			access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		access.finish(Ok(())).await.unwrap();
-		let candidate = crate::database::test_root(async |outside| {
-			bind_live_reader_participant(outside, &fed, &scope, card, creator, first, &mut saved)
-				.await
-		})
-		.await;
+		let candidate =
+			bind_live_reader_participant(&fed, &scope, card, creator, first, &mut saved).await;
 		crate::database::test_root(async |outside| {
 			insert_active_subnode(outside, &fed.store, &scope, card, creator).await
 		})
@@ -8257,10 +8211,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 		crate::database::test_root(async |outside| {
@@ -8333,10 +8284,7 @@ mod tests {
 			mut access,
 			mut saved,
 			..
-		} = crate::database::test_root(async |outside| {
-			two_items_ready_for_judgment(outside, &database).await
-		})
-		.await;
+		} = two_items_ready_for_judgment(&database).await;
 		let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 		access.finish(Ok(())).await.unwrap();
 		crate::database::test_root(async |outside| {

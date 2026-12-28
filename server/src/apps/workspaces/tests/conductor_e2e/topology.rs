@@ -6122,7 +6122,7 @@ async fn hold_run_row(
 		.runtime
 		.store
 		.pool
-		.begin(&TEST_FIXTURE)
+		.begin_elsewhere(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	let held: Uuid = aidash_server::database::lock_order::scalar_one(

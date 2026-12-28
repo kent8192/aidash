@@ -1068,8 +1068,9 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	let feeder_task = start(run.task_id).await;
 
 	// `pass` invokes `dispatch_pending_for_thread`, which asserts open == 0.
-	// Production opens `OutsideTx` at the task root before acquiring `Access`.
-	let authority = crate::database::run_owner(crate::database::run_root(async |outside| {
+	// Production opens `OutsideTx` at the task root before acquiring `Access`,
+	// and one turn keeps both until its Run has settled.
+	crate::database::run_owner(crate::database::run_root(async |outside| {
 		let access = super::super::super::access_for_run(outside, &store, &run.metadata(), true)
 			.await
 			.unwrap()
@@ -1100,30 +1101,27 @@ async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 			1,
 			"conduct must restore its authority transaction after dispatch"
 		);
-		authority
+
+		// `Home::complete` with an active worker authority also dispatches with open == 0.
+		let home = crate::federation::Home::new(f.clone(), run.clone())
+			.with_authority(Some(authority.clone()));
+		let key = run.completion_key();
+		let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
+		Box::pin(home.complete(outside, &key, &completion, &[]))
+			.await
+			.unwrap();
+		drop(home);
+		assert_eq!(
+			crate::database::provider_io::open(),
+			1,
+			"Home::complete must restore its authority transaction after dispatch"
+		);
+
+		assert!(authority.is_held().await);
+		authority.finish(Ok(())).await.unwrap();
+		assert_eq!(crate::database::provider_io::open(), 0);
 	}))
 	.await;
-
-	// `Home::complete` with an active worker authority also dispatches with open == 0.
-	let home = crate::federation::Home::new(f.clone(), run.clone())
-		.with_authority(Some(authority.clone()));
-	let key = run.completion_key();
-	let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		Box::pin(home.complete(outside, &key, &completion, &[])).await
-	}))
-	.await
-	.unwrap();
-	drop(home);
-	assert_eq!(
-		crate::database::provider_io::open(),
-		1,
-		"Home::complete must restore its authority transaction after dispatch"
-	);
-
-	assert!(authority.is_held().await);
-	authority.finish(Ok(())).await.unwrap();
-	assert_eq!(crate::database::provider_io::open(), 0);
 
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
