@@ -723,11 +723,17 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	assert!(
-		notices.to_string().contains(&format!(
+	use aidash_domain::agent_result::{Notify, PodNotice};
+	let notices: Vec<PodNotice> = serde_json::from_value(notices).unwrap();
+	let takeover = notices
+		.iter()
+		.find(|notice| **notice == PodNotice::TakenOver { from: old_task })
+		.expect("the Layer records the Task it came from");
+	assert_eq!(
+		takeover.notice().message().to_string(),
+		format!(
 			"This Task continues in the Task Layer of Task {old_task}, which a Topology restart replaced."
-		)),
-		"{notices}"
+		)
 	);
 	assert_eq!(pods, 1, "the volume's Pod went with the Layer");
 	p.close().await;

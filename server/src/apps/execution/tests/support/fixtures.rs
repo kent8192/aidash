@@ -446,8 +446,8 @@ pub use tenant_roots::issued_credential;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
 	admitted_run, approve_agent, approve_agent_on, default_node, deliver_task, local_run,
-	remote_run, remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential,
-	tenant_root, tenant_root_in, tenant_scope, tenant_token,
+	register_entry, registry_entry, remote_run, remote_run_in, replace_policy, second_node_in,
+	subject_claim, subject_credential, tenant_root, tenant_root_in, tenant_scope, tenant_token,
 };
 
 #[allow(dead_code)] // Header-sensitive browser and peer tests share this request dispatcher.
@@ -1958,6 +1958,14 @@ pub async fn configure_webhook_store(f: &mut Federation) {
 
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
+	runtime_with_scratch_policy(execution_database, http_client, Default::default())
+}
+
+pub fn runtime_with_scratch_policy(
+	execution_database: DatabaseFuture,
+	http_client: reqwest::Client,
+	scratch_policy: aidash_server::config::ScratchOperatorPolicy,
+) -> RuntimeFuture {
 	async move {
 		let database = execution_database.await;
 		// Establish the fixture default once. The page-reading target opts in
@@ -1998,7 +2006,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			registry,
 			config: Config {
 				smtp: None,
-				scratch_policy: Default::default(),
+				scratch_policy,
 				egress_prices: Default::default(),
 				credential_max_seconds: 90 * 24 * 60 * 60,
 				deployment: aidash_domain::nodes::DeploymentId::parse("aidash://execution-test")

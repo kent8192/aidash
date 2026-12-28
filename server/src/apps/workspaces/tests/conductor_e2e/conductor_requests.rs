@@ -3729,7 +3729,7 @@ async fn requests_mentioning_reason(s: &Scenario, reason: &str) -> bool {
 async fn register_page_model_version(scenario: &Scenario, version: &str) {
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.id = "page-model".into();
 	model.version = version.into();
 	model.config["modalities"] = json!(["text", "image"]);
@@ -3740,7 +3740,7 @@ async fn register_page_model_version(scenario: &Scenario, version: &str) {
 		"verified_at": chrono::Utc::now() - chrono::Duration::hours(1),
 		"expires_at": chrono::Utc::now() + chrono::Duration::hours(1)
 	}]);
-	f.registry.register(&tenant, model).await.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
 	let (status, approved) = common::post(
 		&scenario.app,
@@ -5779,11 +5779,8 @@ async fn expire_catalog_page_model_route(scenario: &Scenario, version: &str) {
 	};
 	let f = &scenario.runtime;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut expired_model = f
-		.registry
-		.get(&tenant, "page-model", version)
-		.await
-		.unwrap();
+	let mut expired_model =
+		crate::common::registry_entry(&f.registry, &tenant, "page-model", version).await;
 	expired_model.config["media_routes"][0]["expires_at"] =
 		json!((chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
 	let mut tx =

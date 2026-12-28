@@ -60,31 +60,21 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			}),
 		),
 	] {
-		test_root(async |outside| {
-			f.registry
-				.register(
-					outside,
-					&name,
-					serde_json::from_value(json!({
-						"id": id, "version": "1.0.0", "kind": kind,
-						"name": {"en": id}, "description": {"en": "Inference fixture"},
-						"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
-						"config": config,
-					}))
-					.unwrap(),
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		crate::tenant_roots::register_entry(
+			&f.registry,
+			&name,
+			serde_json::from_value(json!({
+				"id": id, "version": "1.0.0", "kind": kind,
+				"name": {"en": id}, "description": {"en": "Inference fixture"},
+				"capabilities": [], "languages": ["en"], "schema": {"type": "object"},
+				"config": config,
+			}))
+			.unwrap(),
+		)
+		.await;
 	}
-	let agent = crate::database::test_root(async |outside| {
-		f.registry
-			.get(outside, &name, "recheck-agent", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let agent =
+		crate::tenant_roots::registry_entry(&f.registry, &name, "recheck-agent", "1.0.0").await;
 
 	let task = f
 		.store

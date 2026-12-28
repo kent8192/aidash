@@ -14,6 +14,7 @@ use aidash_server::authorization::services::execution::testing::{
 	work_queue_evaluation_pass, work_queue_settle_ready_items,
 };
 use aidash_server::database::native::{query, query_scalar};
+use common::native_application as fixture;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -463,11 +464,7 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 		json!({"kind": "agent", "node": address.node});
 	common::replace_policy(&f.store, "acme", policy).await;
 
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.id = agent_id.into();
 	entry.binding_normalization = None;
 	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(entry)).await;
@@ -593,9 +590,7 @@ pub(super) async fn item_runs_and_tasks(
 #[rstest::rstest]
 #[tokio::test]
 async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collector_without_ghost_items(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = RouterPlan::new(
@@ -1042,9 +1037,7 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 #[rstest::rstest]
 #[tokio::test]
 async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Validation must refuse an outside Ask targeting a queue member.
 	let mut inbound_entry = ocr_topology();
@@ -1308,9 +1301,7 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
 	#[case] conductor_requests: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = consult_topology("Consult expert and pass reviewed output to collector.");
 	let mut plan = RouterPlan::new(&["reader"], &["feeder", "reader", "expert", "collector"]);
@@ -1484,9 +1475,7 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 #[rstest::rstest]
 #[tokio::test]
 async fn current_auth_checks_gate_card_and_replay_after_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// A Node-readable Card does not grant access to the owner's Conductor Run.
 	let (runtime, _, _) = fixture.runtime.parts();
@@ -1648,9 +1637,7 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 #[rstest::rstest]
 #[tokio::test]
 async fn mid_item_revocation_prevents_review_and_delivery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut revoked_doc = ocr_topology();
 	revoked_doc["participants"][2]["agent"] = json!("revoked-reviewer@1.0.0");
@@ -1842,9 +1829,7 @@ async fn wait_collector_and_feeder(
 #[rstest::rstest]
 #[tokio::test]
 async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part A: Run-level recovery (503 with Retry-After) on reviewer recovers without re-running reader.
 	let mut plan = ocr_wave_plan(
@@ -1952,9 +1937,7 @@ fn assert_participant_retries(item: &Value, participant: &str, retries: usize) {
 #[rstest::rstest]
 #[tokio::test]
 async fn participant_retry_retains_reader_work_after_reviewer_failure(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part B: Item-level Participant retry (`retry_participant_in_item`) retries only reviewer
 	// when reviewer's Run ends via FailureDelivery, retaining reader's completed transcription.
@@ -2062,9 +2045,7 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 #[rstest::rstest]
 #[tokio::test]
 async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_sibling(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Part C: Repeated failures hit the 3-attempt ceiling while sibling completes.
 	let mut plan = ocr_wave_plan(
@@ -2172,9 +2153,7 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 #[rstest::rstest]
 #[tokio::test]
 async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside_item_and_notifies_downstream(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Handle failed item without stalling ok-page.",
@@ -2441,9 +2420,7 @@ async fn recover_after_missed_wake(
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
 	#[case] interrupt: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan_a = RouterPlan::new(
@@ -2773,9 +2750,7 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 #[rstest::rstest]
 #[tokio::test]
 async fn delayed_reply_with_single_pod_allows_unaffected_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// A delayed reply and a single available Pod block pending dispatch,
@@ -3134,9 +3109,7 @@ async fn parked_queue_for_cancellation(
 #[case::conductor_cancel(true)]
 #[tokio::test]
 async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] cancel_parent: bool,
 ) {
 	let (scenario, shared, _) = parked_queue_for_cancellation(&fixture).await;
@@ -3195,9 +3168,7 @@ async fn stopping_a_queue_ends_item_tasks_and_participant_runs(
 #[rstest::rstest]
 #[tokio::test]
 async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_preserves_siblings(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (scenario, shared, parked_card) = parked_queue_for_cancellation(&fixture).await;
 	let cancel_req_id =
@@ -3300,9 +3271,7 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 #[rstest::rstest]
 #[tokio::test]
 async fn same_name_waves_keep_distinct_wave_ids(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Two waves with identical display name `daily-ocr` (`final: false` then `final: true`).
 	let doc = ocr_topology();
@@ -3432,9 +3401,7 @@ async fn same_name_waves_keep_distinct_wave_ids(
 #[rstest::rstest]
 #[tokio::test]
 async fn direct_upstream_pass_enters_queue_and_reaches_collector(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	// Direct upstream `pass` into queue runs the same internal ask/pass flow.
@@ -3526,9 +3493,7 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 #[rstest::rstest]
 #[tokio::test]
 async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut plan = ocr_wave_plan(
 		"Verify one transcription.",
@@ -3666,9 +3631,7 @@ fn ocr_wave_plan_with_doc(
 #[rstest::rstest]
 #[tokio::test]
 async fn queue_file_evidence_survives_item_prose_override_and_fails_without_model_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -3882,9 +3845,7 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 #[rstest::rstest]
 #[tokio::test]
 async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge_input(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let mut doc = ocr_topology();
 	doc["load_balancing"][0]["evidence_requirements"] = json!([
@@ -4110,9 +4071,7 @@ enum JudgeOutcomeCase {
 #[tokio::test]
 async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_json(
 	#[case] case: JudgeOutcomeCase,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let doc = ocr_topology();
 	let mut plan = ocr_wave_plan_with_doc(
@@ -4392,9 +4351,7 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 #[rstest::rstest]
 #[tokio::test]
 async fn joined_aidash_queue_seat_isolates_same_text_authors_and_enforces_read_recheck(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Real joined Work Queue topology with Aidash Agent seats (`left`, `right`, `join`):
 	// two distinct authors pass identical canary text into `join`, proving zero canary

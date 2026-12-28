@@ -9,6 +9,7 @@
 //! above, the fixture records it the way `pause_for_execution` does.
 use super::*;
 use crate::authentication_peer::{self, Peer};
+use common::native_application as fixture;
 use futures_util::StreamExt as _;
 use std::time::Duration;
 
@@ -131,9 +132,7 @@ impl Suspension {
 #[tokio::test]
 async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_administrator_says_so(
 	#[case] authorized_epoch: Option<u64>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.suspend();
@@ -165,9 +164,7 @@ async fn restoring_an_account_resumes_its_suspension_paused_run_only_when_the_ad
 #[rstest::rstest]
 #[tokio::test]
 async fn an_authorized_resume_that_the_owners_checks_refuse_is_recorded_once_and_retried(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.suspend();
@@ -217,9 +214,7 @@ async fn an_authorized_resume_that_the_owners_checks_refuse_is_recorded_once_and
 #[tokio::test]
 async fn a_run_an_outage_paused_resumes_when_the_server_answers_again(
 	#[case] suspended_meanwhile: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	s.peer.set_unavailable(true);
@@ -248,9 +243,7 @@ async fn a_run_an_outage_paused_resumes_when_the_server_answers_again(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let s = suspension(fixture).await;
 	let session_cookie = "validity-cache-fixture";
@@ -347,9 +340,7 @@ async fn an_admitted_stream_reuses_validity_until_a_new_request_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn after_a_plain_restore_only_the_owners_fresh_browser_session_resumes_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use sha2::Digest as _;
 	let s = suspension(fixture).await;

@@ -610,7 +610,7 @@
     "RunState": "01453ebf55d872af4163f6e3901ef3f58df84162220b2690b75e5f529ed14233",
     "RunSummary": "897e3a9f28ed2fdc8d562f9ffe1f4325cfe1e9a1ea60532d1e3b2a18536ffa61",
     "RunnerFailureCode": "f0c4ec35db17e3bfdb616303272375e85c01adb74d9058ad9169fa82b54f1ba9",
-    "RuntimeResult": "96d41f75d975693ee076de6b819d9de010830245424804028bd874e4a191fa31",
+    "RuntimeResult": "d04139399a2c3f54765d0313f187fe4ec37834e4fd47a9cce1468e23f94741dd",
     "SafetyStopAction": "5a029c108ec088196b96d117b43d8d0e798575e6676ee6d04ae60ef8f855cd55",
     "SafetyStopOutcome": "0ab9ec7a26dc4b95db59cbc3ceb78754f830342b5c23591f1b572143b28b7c98",
     "SafetyStopReceipt": "966c55d8696f232c6dffd36dcedf4c980920b94daa53bdf18217c2937ca08e21",
@@ -12864,69 +12864,6 @@
       "required": ["file_id", "expected_digest"],
       "type": "object"
     },
-    "96d41f75d975693ee076de6b819d9de010830245424804028bd874e4a191fa31": {
-      "properties": {
-        "deadline_expired": {
-          "description": "True when the command was still running at its time limit. Absent otherwise.",
-          "type": ["boolean", "null"]
-        },
-        "displays": {
-          "items": { "$ref": "#/components/schemas/FileEntry" },
-          "type": "array"
-        },
-        "effects_may_have_occurred": { "type": "boolean" },
-        "epoch": { "format": "int64", "type": "integer" },
-        "error": {
-          "anyOf": [
-            { "$ref": "#/components/schemas/CapabilityError" },
-            { "type": "null" }
-          ]
-        },
-        "exit_code": { "format": "int64", "type": ["integer", "null"] },
-        "kind": { "type": "string" },
-        "left_running": {
-          "description": "Background process adopted when the foreground command exited.",
-          "type": ["string", "null"]
-        },
-        "next_offset": {
-          "format": "uint",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "operation_deadline": {
-          "description": "When a running command will be stopped. Absent before it starts and after it ends.",
-          "format": "date-time",
-          "type": ["string", "null"]
-        },
-        "output": { "type": "string" },
-        "output_stale_seconds": {
-          "description": "Seconds since the output shown was last fetched from the running command. It keeps growing when the view is stalled, which does not mean the command is. Absent when no output was fetched.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": ["integer", "null"]
-        },
-        "output_unchanged": { "type": "boolean" },
-        "session_id": { "format": "uuid", "type": ["string", "null"] },
-        "stop_reason": { "type": ["string", "null"] },
-        "termination_confirmed": { "type": "boolean" },
-        "truncated": { "type": "boolean" },
-        "writer_frozen": { "type": "boolean" }
-      },
-      "required": [
-        "kind",
-        "epoch",
-        "termination_confirmed",
-        "writer_frozen",
-        "session_id",
-        "displays",
-        "exit_code",
-        "next_offset",
-        "truncated",
-        "effects_may_have_occurred",
-        "error"
-      ],
-      "type": "object"
-    },
     "9712566d1526d5dce896a749b2f9e13156d9bb4c01711180f93c468e34a82f6b": {
       "description": "What a signed-in person sees before requesting to join.",
       "properties": {
@@ -17254,6 +17191,79 @@
         "through_seq": { "format": "uint64", "minimum": 0, "type": "integer" }
       },
       "required": ["through_seq", "digest"],
+      "type": "object"
+    },
+    "d04139399a2c3f54765d0313f187fe4ec37834e4fd47a9cce1468e23f94741dd": {
+      "properties": {
+        "corrected_offset": {
+          "description": "Actual starting byte when an input offset was clamped or split a UTF-8 scalar.",
+          "format": "uint",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "deadline_expired": {
+          "description": "True when the command was still running at its time limit. Absent otherwise.",
+          "type": ["boolean", "null"]
+        },
+        "displays": {
+          "items": { "$ref": "#/components/schemas/FileEntry" },
+          "type": "array"
+        },
+        "effects_may_have_occurred": { "type": "boolean" },
+        "epoch": { "format": "int64", "type": "integer" },
+        "error": {
+          "anyOf": [
+            { "$ref": "#/components/schemas/CapabilityError" },
+            { "type": "null" }
+          ]
+        },
+        "exit_code": { "format": "int64", "type": ["integer", "null"] },
+        "kind": { "type": "string" },
+        "left_running": {
+          "description": "Background process adopted when the foreground command exited.",
+          "type": ["string", "null"]
+        },
+        "next_offset": {
+          "format": "uint",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "operation_deadline": {
+          "description": "When a running command will be stopped. Absent before it starts and after it ends.",
+          "format": "date-time",
+          "type": ["string", "null"]
+        },
+        "output": { "type": "string" },
+        "output_stale_seconds": {
+          "description": "Seconds since the output shown was last fetched from the running command. It keeps growing when the view is stalled, which does not mean the command is. Absent when no output was fetched.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": ["integer", "null"]
+        },
+        "output_unchanged": { "type": "boolean" },
+        "session_id": { "format": "uuid", "type": ["string", "null"] },
+        "stop_reason": { "type": ["string", "null"] },
+        "termination_confirmed": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "waiting_reason": {
+          "description": "Why a command that has not started is still waiting, for example a busy Scratch Space. Absent once it starts or ends.",
+          "type": ["string", "null"]
+        },
+        "writer_frozen": { "type": "boolean" }
+      },
+      "required": [
+        "kind",
+        "epoch",
+        "termination_confirmed",
+        "writer_frozen",
+        "session_id",
+        "displays",
+        "exit_code",
+        "next_offset",
+        "truncated",
+        "effects_may_have_occurred",
+        "error"
+      ],
       "type": "object"
     },
     "d04b396a2a6b1cd31651b4e0ebcda2e6d4e12084abe94fb967c6f869c3b7a333": {

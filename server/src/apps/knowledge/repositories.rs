@@ -3,16 +3,12 @@ pub(crate) mod access;
 pub(crate) mod attachment_images;
 pub(crate) mod bindings;
 pub(crate) mod closing_prefixes;
+#[cfg(test)]
+mod contention;
 pub(crate) mod disclosure;
 pub(crate) mod engine_jobs;
 pub(crate) mod external_memory;
 #[cfg(test)]
-use crate::apps::execution::test_database::DatabaseFixture;
-#[cfg(test)]
-mod contention;
-/// One copy of the native-memory fixture for every repository test module.
-#[cfg(test)]
-#[allow(dead_code)] // Shared fixture includes helpers used only by the integration binary.
 #[path = "tests/native_memory/fixture.rs"]
 mod fixture;
 pub(crate) mod indexing;

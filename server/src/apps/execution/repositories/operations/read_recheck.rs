@@ -16,6 +16,7 @@ use aidash_application::{
 	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::preview::live::StopReason;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -223,11 +224,21 @@ async fn running_commands(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 ) -> NativeResult<Vec<Uuid>> {
+	// orm-query-exception: single-column scalar projection executes on `PoolScope`
 	crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("core_operations"))
-			.and_where(Expr::col(Alias::new("state")).is_in(["prepared", "submitted", "running"]))
+			.and_where(
+				Expr::col(Alias::new("state")).is_in(
+					[
+						OperationState::Prepared,
+						OperationState::Submitted,
+						OperationState::Running,
+					]
+					.map(OperationState::as_str),
+				),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(store.pool.in_scope_with(
@@ -256,7 +267,16 @@ fn background_runs_query() -> String {
 		.distinct_on([Alias::new("run_id")])
 		.column(Alias::new("id"))
 		.from(Alias::new("core_operations"))
-		.and_where(Expr::col(Alias::new("state")).is_not_in(["prepared", "submitted", "running"]))
+		.and_where(
+			Expr::col(Alias::new("state")).is_not_in(
+				[
+					OperationState::Prepared,
+					OperationState::Submitted,
+					OperationState::Running,
+				]
+				.map(OperationState::as_str),
+			),
+		)
 		.and_where(Expr::cust("input->>'runtime' = 'pod'"))
 		.and_where(Expr::cust("result->>'left_running' IS NOT NULL"))
 		.and_where(

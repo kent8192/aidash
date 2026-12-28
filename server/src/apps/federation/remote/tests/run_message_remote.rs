@@ -5,6 +5,7 @@ mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::test_root;
 use aidash_server::{domain::NewTask, harness::Harness};
+use common::native_application as fixture;
 use common::{bootstrap_conducted, cleanup};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
@@ -13,9 +14,7 @@ use uuid::Uuid;
 #[rstest::rstest]
 #[tokio::test]
 async fn committed_fence_survives_delayed_release_and_terminal_transition_is_atomic(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -231,9 +230,7 @@ async fn peer_prefixed_legacy_output_checks_remote_fence_without_a_local_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_history_references_can_span_multiple_inference_pages(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -304,9 +301,7 @@ async fn remote_history_references_can_span_multiple_inference_pages(
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_history_import_excludes_summarized_and_observed_inputs_from_pending_budget(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
