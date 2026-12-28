@@ -3752,7 +3752,8 @@ impl Store {
 		}
 		let mut awaits_fold = false;
 		if !impossible && remote_run_fence.is_none() {
-			let fold = super::task_pods::fold::complete(self, tx, &t).await?;
+			let fold =
+				super::task_pods::fold::complete(self, tx, &t, completion.message_id).await?;
 			// A Work Queue item settles and is released only after its own Task's
 			// Fold, which may still conflict. The transaction that ends the Fold
 			// does both.

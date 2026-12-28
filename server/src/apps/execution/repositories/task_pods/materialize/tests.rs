@@ -86,11 +86,17 @@ fn archive(text: &[u8]) -> Vec<u8> {
 /// A running Layer of a new Task, with its placement.
 async fn placed_layer(rig: &Rig) -> (Uuid, Uuid, TaskPlacement) {
 	let task = rig.task().await;
+	let (layer, placed) = run_layer(rig, task).await;
+	(task, layer, placed)
+}
+
+/// Place `task` and report that its sandbox started.
+async fn run_layer(rig: &Rig, task: Uuid) -> (Uuid, TaskPlacement) {
 	let (layer, placed) = rig.place(task).await;
 	let now = lifecycle::clock(Utc::now());
 	rig.step(layer, observed(&placed, started("claim-1"), now), now)
 		.await;
-	(task, layer, placed)
+	(layer, placed)
 }
 
 /// A running Layer of a new Task.
@@ -380,7 +386,8 @@ async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 	versions(rig).await.iter().any(|row| row.id == id)
 }
 
-/// Run due commands until none is left, then the Folds they unblocked.
+/// Run due commands until none is left, then one batch of the Folds they
+/// unblocked.
 async fn drain(rig: &Rig) {
 	let (_stop, stopping) = watch::channel(false);
 	for _ in 0..16 {

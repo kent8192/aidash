@@ -144,6 +144,12 @@ impl Layer {
 			restore: None,
 		}
 	}
+
+	/// Whether a sandbox is known to have mounted the volume. One that is only
+	/// asked for has no claim yet, and nothing was written to it.
+	pub fn mounted(&self) -> bool {
+		self.has_volume && self.claim_uid.is_some()
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

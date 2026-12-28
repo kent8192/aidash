@@ -26,7 +26,7 @@ use crate::{
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::{
 	capabilities::Digest,
-	scratch::lifecycle::{CheckpointState, Event, MaterializationError, PodState},
+	scratch::lifecycle::{CheckpointState, Event, LayerState, MaterializationError, PodState},
 };
 use chrono::Utc;
 use reinhardt::{core::exception::Error as DbError, db::orm::Model};
@@ -385,6 +385,27 @@ pub(super) async fn request_copy(tx: &mut Transaction, layer: &TaskLayer) -> Res
 		request(tx, layer.id, checkpoint).await?;
 	}
 	Ok(pinned)
+}
+
+/// Ask a Layer that can be copied now for the copy `copy`, whatever it was
+/// asked for before, and at once for its tree, so the tree starts on save. A
+/// Layer that is already being saved has its final copy on the way instead.
+pub(super) async fn request_fresh_copy(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+	copy: Uuid,
+) -> Result<()> {
+	if layer.state != LayerState::Active.as_str() {
+		return Ok(());
+	}
+	lifecycle::apply(
+		tx,
+		layer.id,
+		&Event::FreshCopyNeeded { id: copy },
+		Utc::now(),
+	)
+	.await?;
+	request(tx, layer.id, copy).await
 }
 
 /// The explicit inheritance failure of a tree that will never be built. The

@@ -821,12 +821,20 @@ async fn compute(
 	})
 }
 
-/// The saved copy a Fold reads; none for a Layer a person discarded.
-async fn selected(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<LayerCheckpoint>> {
-	if layer.discarded {
+/// The saved copy a Fold reads: `copy`, which the completion asked for, or a
+/// later one. An earlier copy lacks what the Task wrote since (#2710). `None`
+/// while that copy is still to come, and for a Layer a person discarded.
+fn selected(rows: &lifecycle::Rows, copy: Uuid) -> Result<Option<LayerCheckpoint>> {
+	if rows.layer.discarded || awaiting_ensured_claim(&rows.layer, rows.pod.as_ref()) {
 		return Ok(None);
 	}
-	inherit::choose(tx, None, layer).await
+	let slot = lifecycle::slot_of(rows)?;
+	let found = slot.copy_since(copy).and_then(|copy| copy.id);
+	Ok(rows
+		.checkpoints
+		.iter()
+		.find(|row| Some(row.id) == found)
+		.cloned())
 }
 
 /// Whether a sandbox is known to have mounted the volume `layer` has. A volume
@@ -992,11 +1000,13 @@ impl Completing {
 /// Settle a completing Task's Layer from the database alone, inside the
 /// transaction that completes the Task. With nothing to fold this changes
 /// no Layer; otherwise the Layer is left `fold_pending` with its copy and
-/// Checkpoint Tree asked for, and [`complete_pending`] folds it.
+/// Checkpoint Tree asked for, and [`complete_pending`] folds it. The copy is
+/// asked for as `message`, the Completion Message, by which the Fold finds it.
 pub(crate) async fn complete(
 	store: &Store,
 	tx: &mut Transaction,
 	task: &Task,
+	message: Uuid,
 ) -> Result<Completing> {
 	if remote_with(&store.deployment, tx, task.id).await? {
 		return Ok(Completing::default());
@@ -1018,7 +1028,7 @@ pub(crate) async fn complete(
 		Some(layer) => lifecycle::load(tx, layer.id).await?,
 		None => None,
 	};
-	let Some(lifecycle::Rows { mut layer, pod, .. }) = rows else {
+	let Some(rows) = rows else {
 		let Some(child) = waiting.first().or(unfolded.first()) else {
 			return Completing::settled(tx, task.id).await;
 		};
@@ -1046,7 +1056,8 @@ pub(crate) async fn complete(
 		lifecycle::insert_without_volume(tx, logical).await?;
 		return Ok(Completing::PENDING);
 	};
-	let saved = selected(tx, &layer).await?;
+	let saved = selected(&rows, message)?;
+	let lifecycle::Rows { mut layer, pod, .. } = rows;
 	let copying = saved.is_none() && awaits_copy(&layer);
 	let awaiting_claim = saved.is_none() && awaiting_ensured_claim(&layer, pod.as_ref());
 	let pending = saved.is_some()
@@ -1067,8 +1078,8 @@ pub(crate) async fn complete(
 		if saved.materialization_state == MaterializationState::NotRequested.as_str() {
 			inherit::request(tx, layer.id, saved.id).await?;
 		}
-	} else if copying && layer.state == LayerState::Active.as_str() {
-		inherit::request_copy(tx, &layer).await?;
+	} else if copying {
+		inherit::request_fresh_copy(tx, &layer, message).await?;
 	}
 	if pending {
 		Ok(Completing::PENDING)
@@ -1170,6 +1181,13 @@ async fn completion_message(tx: &mut Transaction, task: Uuid) -> Result<Option<U
 	Ok(key.map(|key| Completion::message_id(task, &key)))
 }
 
+/// The Completion Message of `task`, which completed.
+async fn completed_message(tx: &mut Transaction, task: Uuid) -> Result<Uuid> {
+	completion_message(tx, task)
+		.await?
+		.ok_or_else(|| Error::Internal(format!("completed Task {task} names no completion")))
+}
+
 /// Record what `task`'s Fold came to on the completion it ended with.
 async fn record_on_completion(
 	tx: &mut Transaction,
@@ -1177,9 +1195,7 @@ async fn record_on_completion(
 	report: &[CompletionNotice],
 	result: &FoldResult,
 ) -> Result<()> {
-	let message = completion_message(tx, task)
-		.await?
-		.ok_or_else(|| Error::Internal(format!("completed Task {task} names no completion")))?;
+	let message = completed_message(tx, task).await?;
 	Message::record_fold(&mut **tx, message, report, result).await
 }
 
@@ -1547,8 +1563,9 @@ async fn attempt(
 		return Ok(Step::Settled);
 	}
 	let waiting = stint::pending(tx, space, task.id).await?;
+	let message = completed_message(tx, task.id).await?;
 	let layer = &rows.layer;
-	let saved = selected(tx, layer).await?;
+	let saved = selected(&rows, message)?;
 	let forfeited = forfeited(layer).filter(|_| saved.is_none());
 	let source = match saved {
 		Some(saved) => match read::tree_of(&mut **tx, saved.id)
@@ -1584,9 +1601,7 @@ async fn attempt(
 			}
 		},
 		None if awaits_copy(layer) => {
-			if layer.state == LayerState::Active.as_str() {
-				inherit::request_copy(tx, layer).await?;
-			}
+			inherit::request_fresh_copy(tx, layer, message).await?;
 			locked.commit().await?;
 			wake_checkpoint_work();
 			return Ok(Step::Settled);
