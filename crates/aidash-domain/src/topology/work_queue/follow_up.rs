@@ -19,6 +19,8 @@ use uuid::Uuid;
 pub const ROUNDS: usize = 2;
 pub const DEADLINE_SECONDS: i64 = 900;
 pub const QUEUE_CAPACITY: usize = 2;
+/// Idempotency key prefix shared by Delivery Follow-up Tasks (ADR 0274).
+pub const FOLLOW_UP_TASK_KEY_PREFIX: &str = "delivery-follow-up-task:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
@@ -248,6 +250,10 @@ impl Ledger {
 
 	pub fn get(&self, id: &str) -> Option<&Request> {
 		self.request(id)
+	}
+
+	pub fn is_open(&self, id: &str) -> bool {
+		self.requests.get(id).is_some_and(Entry::open)
 	}
 
 	pub fn open_requests(&self) -> impl Iterator<Item = &Request> {

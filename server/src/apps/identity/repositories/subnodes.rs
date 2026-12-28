@@ -1200,13 +1200,15 @@ impl Management<'_> {
 			predecessor_layer_task,
 			None,
 			None,
+			None,
 		)
 		.await
 	}
 
 	/// Create and delegate a fresh short-lived Task for a Delivery Follow-up (ADR 0274).
 	/// Runs under the exact pinned Exit Agent binding with no Goal Judge, no parent
-	/// Work Queue Item Task, and its own fresh Task Layer.
+	/// Work Queue Item Task, its own fresh Task Layer, and a private audience scoped
+	/// strictly to the creating Run (never Subnode-wide).
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn task_for_follow_up(
 		&mut self,
@@ -1234,6 +1236,7 @@ impl Management<'_> {
 			None,
 			None,
 			Some(task_id),
+			Some(run.id),
 		)
 		.await
 	}
@@ -1266,6 +1269,7 @@ impl Management<'_> {
 			predecessor_layer_task,
 			Some(seat),
 			None,
+			None,
 		)
 		.await
 	}
@@ -1295,6 +1299,7 @@ impl Management<'_> {
 			None,
 			None,
 			Some(seat),
+			None,
 			None,
 		)
 		.await
@@ -1328,6 +1333,7 @@ impl Management<'_> {
 			None,
 			None,
 			None,
+			None,
 		)
 		.await
 	}
@@ -1349,6 +1355,7 @@ impl Management<'_> {
 		predecessor_layer_task: Option<Uuid>,
 		external_seat: Option<&aidash_domain::external_agent::ExternalAgentSnapshot>,
 		fixed_task_id: Option<Uuid>,
+		private_audience_run: Option<Uuid>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -1538,13 +1545,15 @@ impl Management<'_> {
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}
-		// A Participant Task inside a Work Queue item is Item content; other Subnode Tasks
+		// A Delivery Follow-up Task stays privately scoped to its creator Run (ADR 0274);
+		// a Participant Task inside a Work Queue item is Item content; other Subnode Tasks
 		// reach the whole Subnode (ADR 0221).
-		let audience = match work_queue_item_task_id {
-			Some(item) => aidash_domain::provenance::Audience::Item(item),
-			None => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
+		let audience = match (work_queue_item_task_id, private_audience_run) {
+			(_, Some(creator_run)) => aidash_domain::provenance::Audience::Run(creator_run),
+			(Some(item), None) => aidash_domain::provenance::Audience::Item(item),
+			(None, None) => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
 		};
-		if run.id == subnode.creator_run_id {
+		if private_audience_run.is_none() && run.id == subnode.creator_run_id {
 			// A single handoff publication also records the creator's output.
 			crate::apps::identity::services::run_inputs::publish(
 				&mut **self.access.tx,

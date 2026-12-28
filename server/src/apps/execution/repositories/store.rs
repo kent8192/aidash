@@ -4667,23 +4667,68 @@ impl Store {
 		})
 	}
 
+	async fn resolve_follow_up_audience(
+		tx: &mut dyn TransactionExecutor,
+		task: Uuid,
+		thread: Uuid,
+	) -> Result<aidash_domain::provenance::Audience> {
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let origin: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if let Some(creator_run) = origin {
+			return Ok(aidash_domain::provenance::Audience::Run(creator_run));
+		}
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let creator: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("creator_run_id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let creator_run = creator.ok_or_else(|| {
+			Error::Internal(format!("follow-up task {task} has no private creator Run"))
+		})?;
+		Ok(aidash_domain::provenance::Audience::Run(creator_run))
+	}
+
 	pub(crate) async fn resolve_task_audience(
 		tx: &mut dyn TransactionExecutor,
 		task: Uuid,
 		thread: Uuid,
 	) -> Result<aidash_domain::provenance::Audience> {
-		let item: Option<Uuid> = crate::database::native::query_scalar(
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let row = crate::database::native::query(
 			&Query::select()
-				.column(Alias::new("work_queue_item_task_id"))
+				.columns(["work_queue_item_task_id", "creation_key"].map(Alias::new))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("work_queue_item_task_id").is_not_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.fetch_optional(&mut *tx)
 		.await?;
-		if let Some(item) = item {
-			return Ok(aidash_domain::provenance::Audience::Item(item));
+		if let Some(row) = row {
+			let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+			if let Some(item) = item {
+				return Ok(aidash_domain::provenance::Audience::Item(item));
+			}
+			let creation_key: Option<String> = row.try_get("creation_key")?;
+			if creation_key.is_some_and(|key| {
+				key.starts_with(
+					aidash_domain::topology::work_queue::follow_up::FOLLOW_UP_TASK_KEY_PREFIX,
+				)
+			}) {
+				return Self::resolve_follow_up_audience(tx, task, thread).await;
+			}
 		}
 		Self::resolve_thread_audience(tx, thread).await
 	}
@@ -4694,9 +4739,11 @@ impl Store {
 		thread: Uuid,
 	) -> Result<aidash_domain::provenance::Audience> {
 		if let Some(run) = run {
-			let item: Option<Uuid> = crate::database::native::query_scalar(
+			let row = crate::database::native::query(
 				&Query::select()
+					.column((Alias::new("t"), Alias::new("id")))
 					.column((Alias::new("t"), Alias::new("work_queue_item_task_id")))
+					.column((Alias::new("t"), Alias::new("creation_key")))
 					.from_as(Alias::new("task_executions"), Alias::new("r"))
 					.inner_join(
 						reinhardt::query::TableRef::table_alias(
@@ -4708,13 +4755,24 @@ impl Store {
 							.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
 					)
 					.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
-					.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(&mut *tx)
+			.fetch_optional(&mut *tx)
 			.await?;
-			if let Some(item) = item {
-				return Ok(aidash_domain::provenance::Audience::Item(item));
+			if let Some(row) = row {
+				let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+				if let Some(item) = item {
+					return Ok(aidash_domain::provenance::Audience::Item(item));
+				}
+				let creation_key: Option<String> = row.try_get("creation_key")?;
+				if creation_key.is_some_and(|key| {
+					key.starts_with(
+						aidash_domain::topology::work_queue::follow_up::FOLLOW_UP_TASK_KEY_PREFIX,
+					)
+				}) {
+					let task_id: Uuid = row.try_get("id")?;
+					return Self::resolve_follow_up_audience(tx, task_id, thread).await;
+				}
 			}
 		}
 		Self::resolve_thread_audience(tx, thread).await

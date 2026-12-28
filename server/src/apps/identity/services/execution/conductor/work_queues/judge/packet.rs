@@ -247,6 +247,54 @@ fn evaluate_commands(
 		})
 		.collect();
 
+	if command_reqs.is_empty() {
+		// Preserve bounded advisory shell observations independently of retired
+		// mandatory Command requirements (ADR 0274), without emitting gating checks.
+		let mut observed = Vec::new();
+		for (rec_idx, (participant, evidence)) in records.iter().enumerate() {
+			for (cmd_idx, (span, result)) in evidence.commands.iter().enumerate() {
+				let Some(result) = result else {
+					continue;
+				};
+				let ord = order
+					.get(rec_idx)
+					.and_then(|entries| entries.get(cmd_idx))
+					.copied()
+					.flatten();
+				observed.push(WinningCommand {
+					rec_idx,
+					first_cmd_idx: cmd_idx,
+					participant,
+					expected: span.clone(),
+					result,
+					order: ord,
+				});
+			}
+		}
+		observed.sort_by(|a, b| match (a.order, b.order) {
+			(Some((ts_a, _)), Some((ts_b, _))) => ts_b
+				.cmp(&ts_a)
+				.then_with(|| a.first_cmd_idx.cmp(&b.first_cmd_idx))
+				.then_with(|| a.rec_idx.cmp(&b.rec_idx)),
+			(Some(_), None) => std::cmp::Ordering::Less,
+			(None, Some(_)) => std::cmp::Ordering::Greater,
+			(None, None) => a
+				.first_cmd_idx
+				.cmp(&b.first_cmd_idx)
+				.then_with(|| a.rec_idx.cmp(&b.rec_idx)),
+		});
+		let omitted_commands = observed.len().saturating_sub(MAX_COMMAND_OUTPUTS);
+		let mut serialized_commands = Vec::with_capacity(observed.len().min(MAX_COMMAND_OUTPUTS));
+		for entry in observed.into_iter().take(MAX_COMMAND_OUTPUTS) {
+			serialized_commands.push(serialize_command_result(
+				entry.participant,
+				&entry.expected,
+				entry.result,
+			)?);
+		}
+		return Ok((Value::Array(serialized_commands), omitted_commands, false));
+	}
+
 	let mut ambiguous = false;
 	let mut winners: Vec<WinningCommand<'_>> = Vec::new();
 	let mut seen_winners = BTreeSet::new();

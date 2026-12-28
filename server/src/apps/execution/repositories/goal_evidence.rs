@@ -251,6 +251,27 @@ pub(crate) async fn item_record(
 				};
 			evidence.commands.push((command.to_owned(), result));
 		}
+	} else if crate::apps::execution::capabilities::services::sessions::run_area_readable(
+		access, run.id,
+	)
+	.await?
+	{
+		// After retiring mandatory Command requirements (ADR 0274), still collect
+		// up to eight bounded advisory shell observations per Run so the Judge
+		// can verify execution-based criteria from recorded host facts.
+		let recent = recent_shell_operations(access, run.id, 8).await?;
+		positions.reserve(recent.len());
+		for (operation, at) in recent {
+			match shell_observation(store, access, run, &operation, true, true).await {
+				Ok(result) => {
+					let command = result.command.clone();
+					positions.push(Some((at, operation.id)));
+					evidence.commands.push((command, Some(result)));
+				}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(err) => return Err(err),
+			}
+		}
 	}
 	Ok((evidence, positions))
 }
@@ -895,6 +916,35 @@ pub(crate) async fn command_exit(
 	Ok(latest_shell_operation(access, runs, command)
 		.await?
 		.and_then(|(operation, _)| operation.result["exit_code"].as_i64()))
+}
+
+async fn recent_shell_operations(
+	access: &mut Access,
+	run_id: Uuid,
+	limit: u64,
+) -> Result<Vec<(Operation, DateTime<Utc>)>> {
+	// orm-query-exception: selects Operation rows via `Operation::decode` with JSON/limit
+	let rows = crate::database::native::query(
+		&Query::select()
+			.expr(Expr::col(ColumnRef::Asterisk))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.and_where(Expr::col("kind").eq(aidash_application::capabilities::pod::SHELL))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(limit)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut results = Vec::with_capacity(rows.len());
+	for row in rows {
+		let operation = Operation::decode(&row, &[])?;
+		let created_at: DateTime<Utc> = row.try_get("created_at")?;
+		results.push((operation, created_at));
+	}
+	Ok(results)
 }
 
 async fn latest_shell_operation(

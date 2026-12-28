@@ -647,6 +647,11 @@ fn queue_enqueue_properties() -> serde_json::Value {
 		"queue": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
 		"wave": {"type": "string", "minLength": 1, "maxLength": 64},
 		"items": {"type": "array", "minItems": 1, "items": item_spec},
+		"predecessors": {
+			"type": "object",
+			"description": "Map each re-enqueued item_id to the earlier not_yet item_id it supersedes when instruction and inputs match.",
+			"additionalProperties": text
+		},
 		"source": {
 			"oneOf": [
 				{"type": "object", "required": ["manifest_path"], "properties": {"manifest_path": text}, "additionalProperties": false},
@@ -703,6 +708,11 @@ fn compact_queue_enqueue_parameters(prepared: bool) -> serde_json::Value {
 			"queue": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
 			"wave": {"type": "string", "minLength": 1, "maxLength": 64},
 			"items": {"type": "array", "minItems": 1, "items": item_spec},
+			"predecessors": {
+				"type": "object",
+				"description": "Map each re-enqueued item_id to the earlier not_yet item_id it supersedes when instruction and inputs match.",
+				"additionalProperties": text
+			},
 			"source": {
 				"oneOf": [
 					{"type": "object", "required": ["manifest_path"], "properties": {"manifest_path": text}, "additionalProperties": false},

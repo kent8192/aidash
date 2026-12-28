@@ -128,21 +128,64 @@ async fn blocking_resource_holder(
 	if !tight_concurrency {
 		return Ok(None);
 	}
+	let Some(tenant) = state.stream.as_ref().map(|s| s.tenant.as_str()) else {
+		return Ok(None);
+	};
+	// orm-query-exception: aggregates active core_operations across a task's runs via join
 	let live_ops: i64 = native::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("COUNT(*)"))
-			.from(Alias::new("operations"))
-			.and_where(Expr::col("task_id").eq(Expr::value(requester_task)))
-			.and_where(Expr::col("status").is_in(["queued", "running", "in_progress"]))
+			.from_as(Alias::new("core_operations"), Alias::new("o"))
+			.inner_join(
+				reinhardt::query::TableRef::table_alias(
+					Alias::new("task_executions"),
+					Alias::new("r"),
+				),
+				reinhardt::query::Condition::all()
+					.add(Expr::col(("o", "run_id")).equals(("r", "id")))
+					.add(Expr::col(("o", "tenant")).equals(("r", "tenant"))),
+			)
+			.and_where(Expr::col(("o", "tenant")).eq(tenant))
+			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(requester_task)))
+			.and_where(
+				Expr::col(("o", "state")).is_in(
+					[
+						aidash_domain::capabilities::operations::OperationState::Prepared,
+						aidash_domain::capabilities::operations::OperationState::Submitted,
+						aidash_domain::capabilities::operations::OperationState::Running,
+						aidash_domain::capabilities::operations::OperationState::Cancelling,
+					]
+					.map(aidash_domain::capabilities::operations::OperationState::as_str),
+				),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(tx)
-	.await
-	.unwrap_or(0);
+	.await?;
 	if live_ops > 0 {
 		return Ok(Some(requester_node.clone()));
 	}
 	Ok(None)
+}
+
+/// Request system cancellation for a closed Delivery Follow-up Task's open Runs
+/// so expired, revoked, or orphaned work cannot continue consuming resources (ADR 0274).
+async fn stop_follow_up_worker_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &Saved,
+	task_id: Uuid,
+) -> Result<()> {
+	let Some(tenant) = state.stream.as_ref().map(|s| s.tenant.as_str()) else {
+		return Ok(());
+	};
+	// orm-query-exception: passed as a `SelectStatement` subquery to `run_stops::stop_runs`
+	let tasks = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(task_id)))
+		.to_owned();
+	crate::apps::execution::repositories::run_stops::stop_runs(tx, tenant, tasks).await
 }
 
 async fn ensure_evidence_cutover(
@@ -272,13 +315,19 @@ pub(crate) async fn ask(
 				.get(&request_id)
 				.map(|r| r.deadline)
 				.unwrap_or(now);
-			let wait_seconds = (deadline - now).num_seconds().max(1);
+			let open = state.state.follow_ups.is_open(&request_id);
+			let wait_seconds = if open {
+				(deadline - now).num_seconds().max(1)
+			} else {
+				0
+			};
 			Ok(json!({
 				"status": "admitted",
 				"request_id": request_id,
 				"delivery_ref": delivery_ref,
 				"deadline": deadline,
 				"wait_seconds": wait_seconds,
+				"team_wait": open,
 			}))
 		}
 		Decision::Replay(Err(cause)) => Err(Error::ToolRefused(cause.refused())),
@@ -339,6 +388,7 @@ pub(crate) async fn ask(
 						"delivery_ref": delivery_ref,
 						"deadline": request.deadline,
 						"wait_seconds": wait_seconds,
+						"team_wait": true,
 					}))
 				}
 				_ => Err(Error::Internal(
@@ -392,6 +442,7 @@ async fn spawn_follow_up_task_in(
 		aidash_domain::subnodes::SubnodeId(subnode_id),
 	)
 	.await?;
+	// orm-query-exception: executes on `&mut dyn TransactionExecutor` via `scalar_optional`
 	let creator_run_id: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("creator_run_id"))
@@ -421,7 +472,11 @@ async fn spawn_follow_up_task_in(
 		request.queue, request.item, request.producer.participant
 	);
 	let prompt = follow_up_prompt(request);
-	let creation_key = format!("delivery-follow-up-task:{}", request.request_id);
+	let creation_key = format!(
+		"{}{}",
+		aidash_domain::topology::work_queue::follow_up::FOLLOW_UP_TASK_KEY_PREFIX,
+		request.request_id
+	);
 
 	let mut management = Management {
 		access,
@@ -663,6 +718,7 @@ pub(super) async fn on_task_settled(
 				now,
 			)
 			.await?;
+		stop_follow_up_worker_in(&mut **tx, state, request.task_id).await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
 		return Ok(true);
 	}
@@ -730,6 +786,7 @@ pub(super) async fn on_task_settled(
 					now,
 				)
 				.await?;
+			stop_follow_up_worker_in(&mut **tx, state, request.task_id).await?;
 		}
 		persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
 		return Ok(true);
@@ -817,6 +874,7 @@ pub(super) async fn reconcile(
 			.await?;
 		changed = true;
 		if let Some(req) = req {
+			stop_follow_up_worker_in(&mut **access.tx, state, req.task_id).await?;
 			let notice = [NoticeText::unrecorded(format!(
 				"Delivery follow-up {request_id} for delivery {} expired at {}.",
 				req.question.delivery_ref, req.deadline
@@ -894,6 +952,7 @@ pub(super) async fn reconcile(
 					now,
 				)
 				.await?;
+			stop_follow_up_worker_in(&mut **access.tx, state, req.task_id).await?;
 			changed = true;
 		}
 	}
