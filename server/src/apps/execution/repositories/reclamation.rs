@@ -251,6 +251,7 @@ let ids: Vec<Uuid> = {
 			.store
 			.capabilities
 			.reap_transfers(
+				outside,
 				&self.store.pool,
 				*cursor,
 				std::time::Duration::from_secs(10),

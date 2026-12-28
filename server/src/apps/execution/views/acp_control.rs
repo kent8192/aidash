@@ -251,9 +251,29 @@ pub struct OutputCommitBody {
 )]
 pub async fn output_chunk_put(
 	#[inject] runtime: Federation,
-	Path((id, file_id, offset)): Path<(Uuid, Uuid, u64)>,
 	request: Request,
 ) -> ViewResult<Response> {
+	let id = request
+		.path_params
+		.get("id")
+		.and_then(|value| value.parse::<Uuid>().ok())
+		.ok_or_else(|| {
+			reinhardt::core::exception::Error::Validation("invalid ACP job id path".into())
+		})?;
+	let file_id = request
+		.path_params
+		.get("file_id")
+		.and_then(|value| value.parse::<Uuid>().ok())
+		.ok_or_else(|| {
+			reinhardt::core::exception::Error::Validation("invalid ACP file_id path".into())
+		})?;
+	let offset = request
+		.path_params
+		.get("offset")
+		.and_then(|value| value.parse::<u64>().ok())
+		.ok_or_else(|| {
+			reinhardt::core::exception::Error::Validation("invalid ACP offset path".into())
+		})?;
 	let result = run_outside(async |outside| {
 		let claims = claims_of(&request, id)?;
 		let bytes = request.body().to_vec();

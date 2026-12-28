@@ -15,7 +15,7 @@ use crate::{
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
 	ports::capabilities::reconciliation::{
 		DirectAcpControl, DirectAcpPermission, ExternalAgentPermission, ExternalArtifactWriter,
 		Loaded, OperationReconciliationRepository, OperationReconciliationScope, PermissionVerdict,

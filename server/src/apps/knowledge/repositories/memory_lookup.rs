@@ -430,7 +430,7 @@ impl Authority {
 		hold: Hold,
 	) -> Result<Self> {
 		if let Some(recovery) = tx.pool().memory_recovery() {
-			recovery.require_serving()?;
+			recovery.require_serving().await?;
 		}
 		let mut authority = Self::default();
 		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();

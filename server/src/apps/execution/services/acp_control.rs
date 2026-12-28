@@ -582,7 +582,7 @@ async fn delete_acp_reservation_tx(
 	// orm-query-exception: consumes or releases a settled ACP upload reservation/pin row by ID.
 	let drop_res = Query::delete()
 		.from_table(Alias::new("core_blob_uploads"))
-		.and_where(Expr::col(Alias::new("id")).eq(reservation_id))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(reservation_id)))
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&drop_res)
 		.execute(&mut **tx)
@@ -621,11 +621,14 @@ async fn publish_acp_blob_tx(
 	} else {
 		0
 	};
-	let (chosen_generation, redundant) =
-		match super::super::repositories::blob_fencing::catalogued(tx, tenant, digest_str).await? {
-			Some((stored_size, generation)) if stored_size == size_i64 => {
-				if credit > 0 {
-					super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+	let (chosen_generation, redundant) = match super::super::repositories::blob_fencing::catalogued(
+		tx, tenant, digest_str,
+	)
+	.await?
+	{
+		Some((stored_size, generation)) if stored_size == size_i64 => {
+			if credit > 0 {
+				crate::apps::execution::capabilities::services::core::Runtime::adjust_quota_with_deployment_tx(
 						tx,
 						tenant,
 						-credit,
@@ -634,24 +637,24 @@ async fn publish_acp_blob_tx(
 						0,
 					)
 					.await?;
-				}
-				if !reservation.is_uploaded() {
-					// Consume the reuse pin in the same transaction that adds the holder reference.
-					delete_acp_reservation_tx(tx, reservation.reservation_id()).await?;
-				}
-				(generation, true)
 			}
-			Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
-			None => match reservation {
-				AcpBlobReservation::Uploaded {
-					target_generation,
-					reservation_id,
-				} => {
-					let net_delta = size_i64
-						.checked_sub(credit)
-						.ok_or_else(|| Error::Invalid("ACP quota delta overflow".into()))?;
-					if net_delta != 0 {
-						super::super::repositories::capability_objects::Runtime::adjust_quota_with_deployment_tx(
+			if !reservation.is_uploaded() {
+				// Consume the reuse pin in the same transaction that adds the holder reference.
+				delete_acp_reservation_tx(tx, reservation.reservation_id()).await?;
+			}
+			(generation, true)
+		}
+		Some(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+		None => match reservation {
+			AcpBlobReservation::Uploaded {
+				target_generation,
+				reservation_id,
+			} => {
+				let net_delta = size_i64
+					.checked_sub(credit)
+					.ok_or_else(|| Error::Invalid("ACP quota delta overflow".into()))?;
+				if net_delta != 0 {
+					crate::apps::execution::capabilities::services::core::Runtime::adjust_quota_with_deployment_tx(
 							tx,
 							tenant,
 							net_delta,
@@ -660,31 +663,31 @@ async fn publish_acp_blob_tx(
 							0,
 						)
 						.await?;
-					}
-					// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
-					let blob_sql = Query::insert()
-						.into_table(Alias::new("core_blobs"))
-						.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
-						.values_expr(vec![
-							Expr::value(tenant).into(),
-							Expr::value(digest_str).into(),
-							Expr::value(size_i64).into(),
-							Expr::value(target_generation.get()).into(),
-						])
-						.map_err(Error::Invalid)?
-						.to_string(PostgresQueryBuilder);
-					crate::database::native::query(&blob_sql)
-						.execute(&mut **tx)
-						.await?;
-					delete_acp_reservation_tx(tx, reservation_id).await?;
-					(target_generation, false)
 				}
-				AcpBlobReservation::Reused { .. } => {
-					// Never register an un-uploaded generation for a reuse reservation.
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-				}
-			},
-		};
+				// orm-query-exception: registers the newly charged content-addressed blob row under the digest lock.
+				let blob_sql = Query::insert()
+					.into_table(Alias::new("core_blobs"))
+					.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
+					.values_expr(vec![
+						Expr::value(tenant).into(),
+						Expr::value(digest_str).into(),
+						Expr::value(size_i64).into(),
+						Expr::value(target_generation.get()).into(),
+					])
+					.map_err(Error::Invalid)?
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&blob_sql)
+					.execute(&mut **tx)
+					.await?;
+				delete_acp_reservation_tx(tx, reservation_id).await?;
+				(target_generation, false)
+			}
+			AcpBlobReservation::Reused { .. } => {
+				// Never register an un-uploaded generation for a reuse reservation.
+				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+			}
+		},
+	};
 	// orm-query-exception: ON CONFLICT DO NOTHING registers holder references idempotently before state publication.
 	let ref_sql = Query::insert()
 		.into_table(Alias::new("core_blob_references"))
@@ -728,7 +731,7 @@ async fn reserve_and_upload_acp_blob(
 	let scope = TenancyScope::tenant(tenant)?;
 	let reservation = store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			super::super::repositories::blob_fencing::lock_digest(tx, tenant, digest_str).await?;
 			super::super::repositories::blob_fencing::refuse_deleting(tx, tenant, digest_str)
 				.await?;
@@ -810,7 +813,7 @@ async fn cleanup_acp_upload(
 		let reservation_id = reservation.reservation_id();
 		let _ = store
 			.pool
-			.atomic_with(outside, &scope, async |tx| {
+			.scoped_with(outside, &scope, async |tx| {
 				delete_acp_reservation_tx(tx, reservation_id).await
 			})
 			.await;
@@ -862,7 +865,7 @@ async fn put_raw_blob_from_reader_inner(
 		.unwrap_or(&empty_candidates);
 	let publish_result = store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			publish_acp_blob_tx(
 				tx,
 				tenant,
@@ -906,7 +909,7 @@ async fn release_acp_blob_refs(
 	let scope = TenancyScope::tenant(tenant)?;
 	store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
@@ -949,7 +952,7 @@ async fn release_acp_job_refs(
 	let job_prefix = format!("{job_id}/%");
 	store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			use reinhardt::query::{
 				Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 			};
@@ -1523,7 +1526,7 @@ async fn save_profile_bundle_atomically(
 	let tenant_owned = tenant.to_owned();
 	let publish_result = store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::save_profile_bundle_with(
 				tx,
 				profile,
@@ -1664,7 +1667,7 @@ pub(crate) async fn put_session(
 	let publish_result = runtime
 		.store
 		.pool
-		.atomic_with(outside, &scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			external_agent_profiles::save_session_archive_with(
 				tx,
 				&profile,
@@ -2741,7 +2744,7 @@ mod tests {
 		crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let revision: Option<i64> = crate::database::native::query_scalar(
 						&Query::select()
 							.column(Alias::new("revision"))
@@ -2788,7 +2791,7 @@ mod tests {
 		crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let bytes: i64 = crate::database::native::query_scalar(
 						&Query::select()
 							.column(Alias::new("used_bytes"))
@@ -2814,7 +2817,7 @@ mod tests {
 		crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let count: i64 = crate::database::native::query_scalar(
 						&Query::select()
 							.expr(Expr::col(Alias::new("id")).count())
@@ -3102,7 +3105,7 @@ mod tests {
 		crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					external_agent_profiles::acquire_profile_checkout_lease(
 						tx.as_mut(),
 						&profile,
@@ -3132,7 +3135,7 @@ mod tests {
 		let current_digest: String = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let loaded =
 						external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile)
 							.await?
@@ -3173,7 +3176,7 @@ mod tests {
 		let retained_digest = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					Ok(
 						external_agent_profiles::load_profile_bundle(tx.as_mut(), &profile)
 							.await?
@@ -3242,7 +3245,7 @@ mod tests {
 				.unwrap();
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let sql = Query::insert()
 						.into_table(Alias::new("core_blobs"))
 						.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
@@ -3290,7 +3293,7 @@ mod tests {
 		let collection = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					crate::apps::execution::repositories::blob_fencing::deletion::mark_unreferenced(
 						tx,
 						tenant,
@@ -3312,7 +3315,7 @@ mod tests {
 		let (chosen, redundant) = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					publish_acp_blob_tx(
 						tx,
 						tenant,
@@ -3336,11 +3339,11 @@ mod tests {
 		let pin_count: i64 = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					let sql = Query::select()
 						.expr(Expr::col(Alias::new("id")).count())
 						.from(Alias::new("core_blob_uploads"))
-						.and_where(Expr::col(Alias::new("id")).eq(res_id))
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(res_id)))
 						.to_string(PostgresQueryBuilder);
 					Ok(crate::database::native::query_scalar(&sql)
 						.scalar_one(&mut **tx)
@@ -3364,7 +3367,7 @@ mod tests {
 		let err = crate::database::test_root(async |outside| {
 			store
 				.pool
-				.atomic_with(outside, &scope, async |tx| {
+				.scoped_with(outside, &scope, async |tx| {
 					publish_acp_blob_tx(
 						tx,
 						tenant,

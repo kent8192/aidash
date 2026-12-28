@@ -302,6 +302,7 @@ async fn open(
 		None => options.application_name(super::labels::process()),
 	};
 	let session_auth = super::workload::current_session_auth(&options)?;
+	let session_auth_mode = session_auth.mode;
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(1)
@@ -332,7 +333,7 @@ async fn open(
 			}
 			(_, error) => Error::from(error),
 		})?;
-	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth.mode);
+	super::workload::spawn_cloud_sql_token_refresher(pool.clone(), base_options, session_auth_mode);
 	Ok(Pool::new(pool, name, fair))
 }
 

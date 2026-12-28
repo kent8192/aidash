@@ -1227,7 +1227,7 @@ impl Runtime {
 				.order_by("id", reinhardt::query::Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_all(pool.in_scope(&MAINTENANCE))
+		.scalar_all(pool.in_scope_with(outside, &MAINTENANCE))
 		.await?;
 		for id in ids {
 			let pool_clone = pool.clone();
