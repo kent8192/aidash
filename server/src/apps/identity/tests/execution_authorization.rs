@@ -1,6 +1,8 @@
 #![recursion_limit = "256"] // Layout of nested execution authorization test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use http::Method;
@@ -72,9 +74,7 @@ fn first_result(context: &Value) -> &Value {
 #[case::unreachable("unreachable")]
 #[tokio::test]
 async fn worker_delegates_to_an_agent_on_a_sibling_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] mode: &str,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -85,11 +85,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 		.parse()
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &target).await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
@@ -306,9 +302,7 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 #[rstest::rstest]
 #[tokio::test]
 async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -318,11 +312,7 @@ async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
 		.parse()
 		.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	common::approve_agent_on(&f, "acme", &agent, &address).await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
@@ -388,9 +378,7 @@ async fn owner_prepares_remote_grant_for_agent_approved_only_on_a_sibling_node(
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_file(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -701,9 +689,7 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_approval_and_run_read_denials_cover_search_collections_and_event_replay(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use futures_util::StreamExt;
 	use std::time::Duration;
@@ -1183,9 +1169,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 #[rstest::rstest]
 #[tokio::test]
 async fn child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1214,18 +1198,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		200
 	);
 	let mut entry = serde_json::to_value(
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"research",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap(),
+		crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"research",
+			"1.0.0",
+		)
+		.await,
 	)
 	.unwrap();
 	entry["id"] = json!("child");
@@ -1235,18 +1214,13 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 		.unwrap()
 		.remove("binding_normalization");
 	let mut tool = serde_json::to_value(
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"http",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap(),
+		crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"http",
+			"1.0.0",
+		)
+		.await,
 	)
 	.unwrap();
 	tool["id"] = json!("child-http");
@@ -1941,9 +1915,7 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_delegation_requires_permission_before_atomic_admission(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2015,9 +1987,7 @@ async fn scoped_delegation_requires_permission_before_atomic_admission(
 #[rstest::rstest]
 #[tokio::test]
 async fn legacy_pinned_skills_leave_the_node_state_readable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2095,9 +2065,7 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denied_tail(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2265,9 +2233,7 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 #[rstest::rstest]
 #[tokio::test]
 async fn malformed_scoped_delegation_arguments_remain_model_correctable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2415,9 +2381,7 @@ async fn run_with_pending_call(
 #[case::unapproved(true)]
 #[tokio::test]
 async fn delegation_distinguishes_missing_and_unapproved_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] registered: bool,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2425,18 +2389,11 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	if registered {
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		agent.id = "missing-agent".into();
 		agent.binding_normalization = None;
-		aidash_server::database::test_root(async |outside| {
-			f.registry.register(outside, &tenant, agent).await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, agent).await;
 	}
 	let harness = Harness {
 		federation: f.clone(),
@@ -2485,9 +2442,7 @@ async fn delegation_distinguishes_missing_and_unapproved_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_denial_is_audited(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2569,9 +2524,7 @@ async fn a_delegation_naming_a_task_the_run_cannot_read_is_rejected_and_its_deni
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2621,9 +2574,7 @@ async fn a_run_paused_by_a_short_node_name_resumes_into_a_rejected_call(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2693,9 +2644,7 @@ async fn a_policy_denied_delegation_pauses_the_run_naming_the_tool_and_the_check
 #[rstest::rstest]
 #[tokio::test]
 async fn a_tenant_deletion_during_a_tool_call_still_pauses_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the Tenant is deleted after the model asked for a call.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2754,9 +2703,7 @@ async fn a_tenant_deletion_during_a_tool_call_still_pauses_the_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn decision_cursor_follows_transaction_commit_order(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::{Authorization, policy::Evaluation};
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2814,9 +2761,7 @@ use reinhardt::query::ExprTrait as _;
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_history_failure_rolls_back_the_approval_and_preserves_retry(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::{authorization::Authorization, registry::EntityRef};
 	use reinhardt::query::{
@@ -3469,11 +3414,7 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	aidash_server::database::test_root(async |outside| {
-		f.registry.register(outside, &tenant, model).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, model).await;
 	let agent: Entry = serde_json::from_value(json!({
 		"id":"byok-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"BYOK agent"},"description":{"en":"BYOK fixture"},
@@ -3485,11 +3426,7 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		}
 	}))
 	.unwrap();
-	aidash_server::database::test_root(async |outside| {
-		f.registry.register(outside, &tenant, agent.clone()).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, agent.clone()).await;
 	common::approve_agent(&f, "acme", &agent).await;
 	openrouter.connect("acme").await;
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", t.server.url);
@@ -5193,9 +5130,7 @@ mod approval_modes {
 #[rstest::rstest]
 #[tokio::test]
 async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[values("credential", "lease", "inprocess", "outbound", "stream")] boundary: &str,
 ) {
 	use aidash_application::federation::inbound::{Inbound, Proof, RequestDigest, accept};
@@ -5467,9 +5402,7 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -5577,9 +5510,7 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_version_restriction_admits_only_the_named_run_starter(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -5667,9 +5598,7 @@ async fn an_agent_version_restriction_admits_only_the_named_run_starter(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -5759,9 +5688,7 @@ async fn a_dependency_restriction_follows_the_using_agent_not_the_person(
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_reports_readiness_and_hides_unreadable_dependencies(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -5831,9 +5758,7 @@ async fn approval_review_reports_readiness_and_hides_unreadable_dependencies(
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_creates_root_agent_with_selected_groups(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -5881,9 +5806,7 @@ async fn approval_review_creates_root_agent_with_selected_groups(
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then_starts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6039,9 +5962,7 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_submission_fences_stale_authority_and_approves_a_subset(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6151,9 +6072,7 @@ async fn approval_review_submission_fences_stale_authority_and_approves_a_subset
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non_default_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6169,17 +6088,12 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 		"provider":"integration.http@1","operation":"invoke","default_alias":"review",
 		"tier":"integration","narrow":{},"transport":{"transport":"http",
 		"endpoint":"https://tools.example/review","replay":"read_only"}}});
-	aidash_server::database::test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&tenant,
-				serde_json::from_value(source.clone()).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&tenant,
+		serde_json::from_value(source.clone()).unwrap(),
+	)
+	.await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
@@ -6315,9 +6229,7 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 #[rstest::rstest]
 #[tokio::test]
 async fn approval_review_submission_rejects_a_dependency_changed_after_the_review(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6392,9 +6304,7 @@ async fn approval_review_submission_rejects_a_dependency_changed_after_the_revie
 #[rstest::rstest]
 #[tokio::test]
 async fn withdrawal_impact_names_dependent_agents_and_needs_the_right_to_withdraw(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6418,9 +6328,7 @@ async fn withdrawal_impact_names_dependent_agents_and_needs_the_right_to_withdra
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_creation_needs_read_is_idempotent_and_refuses_a_ready_review(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6484,9 +6392,7 @@ async fn catalog_request_creation_needs_read_is_idempotent_and_refuses_a_ready_r
 #[rstest::rstest]
 #[tokio::test]
 async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6543,13 +6449,13 @@ async fn memory_learning_roles_enter_catalog_approval_without_a_grant(
 		assert_eq!(retry["id"], first["id"]);
 		assert_eq!(retry["closure_digest"], first["closure_digest"]);
 
-		let model = aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(outside, &tenant, &role.model.id, &role.model.version)
-				.await
-		})
-		.await
-		.unwrap();
+		let model = crate::common::registry_entry(
+			&f.registry,
+			&tenant,
+			&role.model.id,
+			&role.model.version,
+		)
+		.await;
 		assert_eq!(model.config["model_id"], role.model.config["model_id"]);
 		let path = format!(
 			"/api/authorization/acme/catalog/review?node={node}&entry=agent/{}@{}",
@@ -6653,9 +6559,7 @@ async fn request_create(app: &common::TestApplication, token: &str, body: &Value
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_decline_and_withdraw_respect_authority_and_pending_visibility(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6820,9 +6724,7 @@ async fn catalog_request_decline_and_withdraw_respect_authority_and_pending_visi
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_is_fulfilled_by_the_review_and_grants_nothing_before_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -6974,9 +6876,7 @@ async fn catalog_request_is_fulfilled_by_the_review_and_grants_nothing_before_it
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -7140,9 +7040,7 @@ async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -7184,17 +7082,12 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 			"operation":"invoke","default_alias":"later","tier":"integration","narrow":{},
 			"transport":{"transport":"http","endpoint":"https://tools.example/later",
 				"replay":"read_only"}}});
-	aidash_server::database::test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(later).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(later).unwrap(),
+	)
+	.await;
 
 	// Approving through the stale request is refused before any write.
 	let stale_submission = json!({
@@ -7270,9 +7163,7 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 #[rstest::rstest]
 #[tokio::test]
 async fn catalog_request_pending_paginates_past_a_scan_batch(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -7484,11 +7375,7 @@ impl SubnodeRig {
 		assert_eq!(status, 200, "policy: {body}");
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 		let base = serde_json::to_value(
-			aidash_server::database::test_root(async |outside| {
-				f.registry.get(outside, &tenant, "research", "1.0.0").await
-			})
-			.await
-			.unwrap(),
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await,
 		)
 		.unwrap();
 		if members.contains(&"restricted-member") {
@@ -7665,9 +7552,7 @@ impl SubnodeRig {
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -7711,9 +7596,7 @@ async fn subnode_create_reports_a_missing_member_without_pausing_the_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(
@@ -7835,9 +7718,7 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_tools_resolve_an_agent_without_a_version(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(
@@ -7920,9 +7801,7 @@ async fn subnode_tools_resolve_an_agent_without_a_version(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the creating Run made a Subnode and a task in the Subnode's Thread.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -7988,9 +7867,7 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 #[rstest::rstest]
 #[tokio::test]
 async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["delegate-target"], true).await;
@@ -8084,9 +7961,7 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_subnode_leader(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::ports::journal_export::JournalSource;
 	use aidash_domain::{RunPhase, RunState, TaskStatus, TerminalState};
@@ -8388,9 +8263,7 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 #[rstest::rstest]
 #[tokio::test]
 async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_model_as_not_visible(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the creating Run made a Subnode and a task in the Subnode's Thread.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -8451,9 +8324,7 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 #[rstest::rstest]
 #[tokio::test]
 async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a_rejected_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the first attempt committed its task and delegation but lost its receipt, and the
 	// Run's authority chain has since changed.
@@ -8533,9 +8404,7 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority_chain(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -8845,9 +8714,7 @@ const SUBNODE_TOOLS: [&str; 6] = [
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_refuses_member_with_broader_outbound_binding(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["restricted-member"], true).await;
@@ -8867,9 +8734,7 @@ async fn subnode_refuses_member_with_broader_outbound_binding(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_default_member_agent_creates_a_subnode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], false).await;
@@ -8891,9 +8756,7 @@ async fn a_default_member_agent_creates_a_subnode(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_creates_several_subnodes_with_several_members(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(
@@ -8975,9 +8838,7 @@ fn recorded_tool_result<'a>(run: &'a aidash_domain::Run, id: &str) -> Option<&'a
 #[rstest::rstest]
 #[tokio::test]
 async fn subnode_member_cannot_read_the_creating_runs_thread(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let replies = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
@@ -9208,9 +9069,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 #[case::node_administrator(true)]
 #[tokio::test]
 async fn a_paused_subnode_member_run_can_be_cancelled(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] node_administrator: bool,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -9944,9 +9803,7 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 #[case::message_with_files_then_dissolve(LateCall::Message, Ending::Dissolve)]
 #[tokio::test]
 async fn subnode_end_waits_for_a_call_in_progress(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] call: LateCall,
 	#[case] ending: Ending,
 ) {
@@ -9956,9 +9813,7 @@ async fn subnode_end_waits_for_a_call_in_progress(
 #[rstest::rstest]
 #[tokio::test]
 async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -10072,9 +9927,7 @@ async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
 #[case::message_with_files(LateCall::Message)]
 #[tokio::test]
 async fn call_after_the_subnode_ended_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] call: LateCall,
 ) {
 	a_call_after_the_end_is_refused(fixture, call).await;
@@ -10086,9 +9939,7 @@ async fn call_after_the_subnode_ended_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_read(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut rig =
@@ -10132,9 +9983,7 @@ async fn a_recorded_attachment_copy_is_withheld_once_the_attachment_cannot_be_re
 #[rstest::rstest]
 #[tokio::test]
 async fn human_request_after_the_subnode_ended_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -10179,9 +10028,7 @@ async fn human_request_after_the_subnode_ended_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn sampling_approval_after_the_subnode_ended_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -10244,9 +10091,7 @@ async fn sampling_approval_after_the_subnode_ended_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn live_preview_start_after_the_subnode_ended_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let rig = SubnodeRig::new(&f, &fixture.application, &["subnode-leader"], true).await;
@@ -10319,9 +10164,7 @@ async fn tool_call_approval_after_the_subnode_ended_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn deployment_approval_copies_agent_subjects_and_restrictions_to_new_node(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -10383,9 +10226,7 @@ async fn deployment_approval_copies_agent_subjects_and_restrictions_to_new_node(
 #[rstest::rstest]
 #[tokio::test]
 async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -10469,9 +10310,7 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 #[rstest::rstest]
 #[tokio::test]
 async fn a_deleted_node_neither_supplies_nor_revives_a_withdrawn_deployment_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -10571,9 +10410,7 @@ async fn a_deleted_node_neither_supplies_nor_revives_a_withdrawn_deployment_appr
 #[rstest::rstest]
 #[tokio::test]
 async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_other_nodes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -10638,11 +10475,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 		.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = app
@@ -10709,9 +10542,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 #[rstest::rstest]
 #[tokio::test]
 async fn stopping_carry_prevents_descendants_from_carrying_again(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -10729,11 +10560,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 		.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = app
@@ -10795,9 +10622,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 #[rstest::rstest]
 #[tokio::test]
 async fn request_mail_respects_recipients_opt_out_and_never_blocks_or_notifies_carry(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 	let (mut f, url, schema) = fixture.runtime.parts();
@@ -10847,11 +10672,7 @@ async fn request_mail_respects_recipients_opt_out_and_never_blocks_or_notifies_c
 		.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	let (status, body) = app
@@ -10954,19 +10775,13 @@ async fn request_mail_respects_recipients_opt_out_and_never_blocks_or_notifies_c
 #[rstest::rstest]
 #[tokio::test]
 async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	entry.id = "new-model-without-carry-source".into();
 	let mut held = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	{
@@ -11006,9 +10821,7 @@ async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
 #[rstest::rstest]
 #[tokio::test]
 async fn deployment_approval_rejects_another_nodes_stale_revision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -11075,9 +10888,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 #[rstest::rstest]
 #[tokio::test]
 async fn withdrawal_can_include_transitively_carried_versions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -11095,11 +10906,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 		.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.binding_normalization = None;
 	for (version, source) in [("1.1.0", "1.0.0"), ("1.2.0", "1.1.0"), ("1.1.1", "1.1.0")] {
 		entry.version = version.into();
@@ -11147,9 +10954,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_changed_tool_destination_requires_fresh_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -11167,11 +10972,7 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 		.await;
 	assert_eq!(status, 200, "{decision}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut tool = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "http", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut tool = crate::common::registry_entry(&f.registry, &tenant, "http", "1.0.0").await;
 	tool.version = "1.0.1".into();
 	tool.config["transport"]["endpoint"] = json!("https://example.com/effect");
 	let (status, registered) = app.post_as(&token, "/api/registry", json!(tool)).await;
@@ -11205,9 +11006,7 @@ async fn a_changed_tool_destination_requires_fresh_approval(
 #[rstest::rstest]
 #[tokio::test]
 async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restrictions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -11228,11 +11027,7 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 		assert_eq!(status, 200, "{id}: {body}");
 	}
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut next = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut next = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	next.version = "1.1.0".into();
 	next.binding_normalization = None;
 	next.config["instructions"] = json!("updated instructions");
@@ -11695,9 +11490,7 @@ async fn a_denied_schedule_tool_call_registers_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_claim_pins_tenant_and_node_instructions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -11762,11 +11555,7 @@ async fn a_claim_pins_tenant_and_node_instructions(
 /// delivery wait keeps the Stint open (#1009, ADR 0141).
 #[rstest::rstest]
 #[tokio::test]
-async fn stints_follow_waking_and_sleeping(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+async fn stints_follow_waking_and_sleeping(#[future(awt)] fixture: common::ApplicationFixture) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
@@ -11856,9 +11645,7 @@ async fn stints_follow_waking_and_sleeping(
 #[rstest::rstest]
 #[tokio::test]
 async fn stints_record_the_last_lease_holder_and_lease_recoveries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: a claimed Run whose open Stint has no lease taken over yet.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -12013,9 +11800,7 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pause_ends_the_stint_and_a_resume_opens_the_next(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: a claimed Run with its Stint open.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -12109,9 +11894,7 @@ async fn a_pause_ends_the_stint_and_a_resume_opens_the_next(
 #[rstest::rstest]
 #[tokio::test]
 async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -12124,11 +11907,7 @@ async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent
 	).await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut tool = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "http", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut tool = crate::common::registry_entry(&f.registry, &tenant, "http", "1.0.0").await;
 	for (version, source, changed) in [
 		("1.1.0", "1.0.0", false),
 		("1.0.1", "1.0.0", false),
@@ -12180,9 +11959,7 @@ async fn tool_backports_carry_from_a_lower_version_and_new_hosts_require_consent
 #[rstest::rstest]
 #[tokio::test]
 async fn native_run_inspection_and_the_next_model_request_agree_on_a_persons_answer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_domain::{RunState, WaitingState};
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
@@ -12275,9 +12052,7 @@ async fn native_run_inspection_and_the_next_model_request_agree_on_a_persons_ans
 #[rstest::rstest]
 #[tokio::test]
 async fn mcp_carry_distinguishes_narrower_scopes_from_a_new_read_only_operation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;

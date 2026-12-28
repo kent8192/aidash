@@ -112,18 +112,11 @@ fn task() -> Task {
 		title: "old intent".into(),
 		description: "invalid producer context".into(),
 		status: TaskStatus::Running,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
 		owner: Some("agent".into()),
-		created_by: "requester".into(),
 		dependencies: vec![Uuid::from_u128(90)],
 		parent_id: Some(Uuid::from_u128(91)),
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: Utc.timestamp_opt(1, 0).unwrap(),
+		..crate::test_support::open_task("requester".into(), Utc.timestamp_opt(1, 0).unwrap())
 	}
 }
 fn grant(required: bool) -> Grant {

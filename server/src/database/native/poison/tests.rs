@@ -1,5 +1,6 @@
 use super::Remembering;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::db::backends::TransactionExecutor;

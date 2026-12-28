@@ -312,11 +312,8 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 	let agent = json!({"id":"memory-reader","version":"1.0.0"});
 	let narrowed = json!({"id":"memory-reader","version":"2.0.0"});
 	for (runtime, reference) in [(&p.a, &agent), (&p.b, &agent), (&p.a, &narrowed)] {
-		let mut entry = runtime
-			.registry
-			.get(&tenant, "research", "1.0.0")
-			.await
-			.unwrap();
+		let mut entry =
+			crate::common::registry_entry(&runtime.registry, &tenant, "research", "1.0.0").await;
 		entry.binding_normalization = None;
 		entry.id = reference["id"].as_str().unwrap().into();
 		entry.version = reference["version"].as_str().unwrap().into();
@@ -329,11 +326,7 @@ async fn required_home_native_grant_pins_the_unrestricted_participant(
 				"narrow":{"scope":{"scope":["node"]}}
 			}));
 		}
-		runtime
-			.registry
-			.register(&tenant, entry.clone())
-			.await
-			.unwrap();
+		crate::common::register_entry(&runtime.registry, &tenant, entry.clone()).await;
 		common::approve_agent(runtime, "acme", &entry).await;
 	}
 	let participants = format!("/api/threads/{thread}/memory/participants");

@@ -13,7 +13,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_domain::{
-	app_api::{AidashDataKind, AppCallerScope},
+	app_api::{AidashDataKind, AppCallerScope, DeclaredEffect},
 	nodes::NodeName,
 };
 use bytes::Bytes;
@@ -55,8 +55,8 @@ pub async fn drive_content(
 				.get::<AppCallerScope>()
 				.unwrap_or_else(AppCallerScope::browser_session);
 			let node_name = NodeName::parse(&input.node)?;
-			let access = crate::database::native::Open::with(outside, async || {
-				open_app_access(&f.store, &identity).await
+			let access = crate::database::native::Open::with(outside, async |opening| {
+				open_app_access(&opening, &f.store, &identity, &scope).await
 			})
 			.await?;
 			let mut access =

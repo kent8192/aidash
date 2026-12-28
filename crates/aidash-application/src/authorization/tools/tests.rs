@@ -3,7 +3,7 @@ use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
 use aidash_domain::ForbiddenReason;
 use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
-	HumanRequest, RunControl, RunPhase, Task, TaskStatus,
+	HumanRequest, Task,
 	policy::Resource,
 	registry::{
 		Entry,
@@ -401,24 +401,15 @@ fn reference() -> EntityRef {
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
-		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: id(1),
 		task_id: id(2),
 		thread_id: id(3),
 		home_node: "aidash://home".into(),
 		agent_id: "producer".into(),
 		agent_version: "1".into(),
-		phase: RunPhase::Ready,
-		control: RunControl::Active,
-		step: 0,
 		revision: 5,
-		observed_input_seq: 0,
 		ledger_worker_ready: false,
-		control_revision: 0,
-		control_source: Default::default(),
-		causes: Default::default(),
-		lease_owner: None,
-		updated_at: Utc::now(),
+		..crate::test_support::ready_run_metadata(Utc::now())
 	}
 }
 #[fixture]
@@ -685,20 +676,8 @@ impl AgentToolScope for Scope<'_> {
 			id: key,
 			thread_id: id(3),
 			title: "saved".into(),
-			description: String::new(),
-			status: TaskStatus::Open,
-			goal: None,
-			outcome: None,
-			outcome_reason: None,
-			requirements: json!({}),
-			owner: None,
-			created_by: "saved creator".into(),
-			dependencies: vec![],
-			parent_id: None,
-			task_model: None,
-			started_by_duty: None,
 			revision: 7,
-			created_at: Utc::now(),
+			..crate::test_support::open_task("saved creator".into(), Utc::now())
 		})
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {

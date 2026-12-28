@@ -310,6 +310,9 @@ pub(crate) async fn poll(outside: &mut aidash_application::OutsideTx, store: &St
 	// advance the cursor until every delivery committed.
 	*WARM_POOL_SIZE.lock().expect("warm pool size") = Some(poll.warm_pool_size);
 	outbox::wake();
+	if batch.wake_fold {
+		super::fold::wake();
+	}
 	if let Some(error) = batch.error {
 		return Err(error);
 	}
@@ -561,6 +564,7 @@ fn note_orphans<'a>(
 struct Delivery {
 	blocked: HashSet<Uuid>,
 	error: Option<Error>,
+	wake_fold: bool,
 }
 
 impl Delivery {
@@ -664,14 +668,18 @@ async fn apply_to(
 	}
 	let result = sweep::attempt("pod_observation", subject, async {
 		let mut tx = store.control_pool.begin_with(outside, &scope()).await?;
-		ingest(&mut tx, layer, pod, report).await?;
+		let wake_fold = ingest_report(&mut tx, layer, pod, report).await?;
 		tx.commit().await?;
-		Ok(())
+		Ok(wake_fold)
 	})
 	.await;
-	if let Err(error) = result {
-		batch.blocked.insert(subject);
-		batch.defer(error);
+	match result {
+		Ok(true) => batch.wake_fold = true,
+		Ok(false) => {}
+		Err(error) => {
+			batch.blocked.insert(subject);
+			batch.defer(error);
+		}
 	}
 }
 
@@ -711,11 +719,29 @@ pub(super) async fn ingest(
 	pod: Option<Uuid>,
 	report: &Report,
 ) -> Result<()> {
+	ingest_report(tx, layer, pod, report).await?;
+	Ok(())
+}
+
+fn awaiting_ensured_claim(rows: &lifecycle::Rows) -> bool {
+	rows.layer.has_volume
+		&& rows.layer.claim_uid.is_none()
+		&& rows.pod.as_ref().is_some_and(|pod| {
+			pod.ensured_at.is_some() && PodState::parse(&pod.state).is_some_and(PodState::live)
+		})
+}
+
+async fn ingest_report(
+	tx: &mut crate::database::native::Transaction,
+	layer: Option<Uuid>,
+	pod: Option<Uuid>,
+	report: &Report,
+) -> Result<bool> {
 	let observation = &report.observation;
 	// The lease counts from when the Runner saw the Pod.
 	let now = lifecycle::clock(observation.observed_at.min(Utc::now()));
 	if heartbeat::renew(tx, layer, pod, report, now).await? {
-		return Ok(());
+		return Ok(false);
 	}
 	match layer {
 		Some(layer) => {
@@ -726,7 +752,7 @@ pub(super) async fn ingest(
 					Some(layer),
 					pod,
 				);
-				return Ok(());
+				return Ok(false);
 			};
 			#[cfg(test)]
 			if matches!(observation.kind, ObservationKind::VolumeGone { .. }) {
@@ -765,7 +791,7 @@ pub(super) async fn ingest(
 						Some(layer),
 						pod,
 					);
-					return Ok(());
+					return Ok(false);
 				}
 			}
 			let current = rows.pod.as_ref().is_some_and(|p| {
@@ -791,10 +817,22 @@ pub(super) async fn ingest(
 			}
 			let tenant = rows.layer.tenant.clone();
 			let task = rows.layer.task_id;
+			let awaited_claim = awaiting_ensured_claim(&rows);
 			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation.clone()), now).await?;
+			let wake_fold = applied.step.ignored.is_none()
+				&& awaited_claim
+				&& !awaiting_ensured_claim(&applied.rows);
 			if applied.step.ignored.is_none() {
-				record_capacity(tx, &tenant, task, current, report).await?;
+				record_capacity(
+					tx,
+					&tenant,
+					applied.rows.layer.scratch_space_id,
+					task,
+					current,
+					report,
+				)
+				.await?;
 				if current
 					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
 					&& let Some(base) = &report.base
@@ -805,6 +843,7 @@ pub(super) async fn ingest(
 						.await?;
 				}
 			}
+			return Ok(wake_fold);
 		}
 		None => match pod {
 			Some(pod) => {
@@ -833,7 +872,7 @@ pub(super) async fn ingest(
 			),
 		},
 	}
-	Ok(())
+	Ok(false)
 }
 
 /// Compute and attach the UID-bound base-update decision (ADR 0235).
@@ -912,13 +951,14 @@ fn identify_bare_node(row: &mut TaskPod, uid: &str, seen: &str) {
 async fn record_capacity(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
+	space: Uuid,
 	task: Uuid,
 	current: bool,
 	report: &Report,
 ) -> Result<()> {
 	match (&report.observation.kind, report.capacity) {
 		(ObservationKind::PodStarted { .. }, Some(Some(capacity))) if current => {
-			waits::record_reported(tx, tenant, task, capacity.kind(), capacity.reason()).await
+			waits::record_pod_capacity(tx, tenant, space, task, capacity).await
 		}
 		(ObservationKind::PodStarted { .. }, Some(None)) if current => {
 			waits::clear_reported(tx, task).await

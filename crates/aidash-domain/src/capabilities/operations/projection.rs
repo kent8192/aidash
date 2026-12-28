@@ -1,12 +1,13 @@
 //! Operation output projection borrows its durable input and result without native row types.
 use super::MountedFile as FileEntry;
+use super::OperationState;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 pub struct OperationView<'a> {
 	pub id: Uuid,
 	pub area_id: Uuid,
 	pub kind: &'a str,
-	pub state: &'a str,
+	pub state: OperationState,
 	pub generation: i64,
 	pub revision: i64,
 	pub epoch: i64,

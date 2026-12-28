@@ -104,6 +104,11 @@ pub struct ScriptRun {
 	/// comparison for a repeated `operation_id`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub proxy_credential: Option<EgressCredential>,
+	/// The script sees empty folders of its own instead of the files that the
+	/// Scratch Space shares with other Tasks, because it may hold data that
+	/// their readers may not see.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub private_files: bool,
 	pub seconds: NonZeroU32,
 }
 

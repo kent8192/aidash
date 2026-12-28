@@ -11,6 +11,7 @@
 //! Statement counts come from the thread-local SQLx tracing recorder; field sizes
 //! are compact JSON values after parsing and reserializing the response.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
 use serde_json::{Value, json};
 use std::{
 	collections::BTreeMap,

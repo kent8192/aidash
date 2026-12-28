@@ -15,6 +15,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::OperationState;
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::query::{
@@ -67,16 +68,15 @@ impl Observer {
 	) -> Result<()> {
 		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
 		// can never acquire row or advisory locks on candidate rows (ADR 0257).
-		let mut ro = store.pool.begin_read_only(&MAINTENANCE).await?;
-		let result = async {
-			Ok::<_, crate::Error>((
-				clock_read_only(&mut ro).await?,
-				eligible_read_only(&mut ro, None).await?,
-			))
-		}
-		.await;
-		let _ = ro.rollback().await;
-		let (now, candidates) = result?;
+		let (now, candidates) = store
+			.pool
+			.read_only_with(outside, &MAINTENANCE, async |ro| {
+				Ok((
+					clock_read_only(ro).await?,
+					eligible_read_only(ro, None).await?,
+				))
+			})
+			.await?;
 		metrics::gauge!("aidash_placement_oldest_eligible_seconds").set(
 			candidates
 				.iter()
@@ -172,7 +172,7 @@ async fn signal(
 	if let Some(generation) = candidate.generation {
 		matches = matches
 			.add(Expr::col("generation").eq(Expr::value(generation)))
-			.add(Expr::col("state").eq("prepared"))
+			.add(Expr::col("state").eq(OperationState::Prepared.as_str()))
 			.add(
 				Expr::col("run_id").in_subquery(
 					Query::select()

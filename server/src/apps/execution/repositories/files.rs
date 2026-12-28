@@ -654,6 +654,7 @@ pub(crate) struct RequestPatchClaims<'a> {
 impl PatchClaims for RequestPatchClaims<'_> {
 	async fn record_volume(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: Uuid,
 		digest: &str,
 		claim: Uuid,
@@ -681,7 +682,7 @@ impl PatchClaims for RequestPatchClaims<'_> {
 		let held = self
 			.store
 			.control_pool
-			.atomic(&scope, async |tx| {
+			.atomic_with(outside, &scope, async |tx| {
 				let updated = crate::database::native::query(&update)
 					.execute(&mut *tx)
 					.await?

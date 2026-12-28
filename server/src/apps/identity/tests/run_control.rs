@@ -3,8 +3,9 @@
 //! The owner's resume of every Run a suspension paused goes through the same checks (#876).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
-use aidash_server::database::test_root;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
+use common::native_application as fixture;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -80,13 +81,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	common::approve_agent(&f, "acme", &registered[2]).await;
@@ -353,9 +348,7 @@ fn named(id: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_withdrawal_leaves_a_run_that_only_listed_the_version_readable_and_resumable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// dev-lead found the version in `agent_discover` and nothing else (#769).
 	let w = world(fixture).await;
@@ -406,9 +399,7 @@ async fn a_withdrawal_leaves_a_run_that_only_listed_the_version_readable_and_res
 #[rstest::rstest]
 #[tokio::test]
 async fn resume_of_a_run_whose_binding_names_a_withdrawn_version_says_so_and_does_not_bounce(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -441,9 +432,7 @@ async fn resume_of_a_run_whose_binding_names_a_withdrawn_version_says_so_and_doe
 #[rstest::rstest]
 #[tokio::test]
 async fn a_definition_is_named_only_to_a_reader_of_it_and_policy_is_told_apart_from_approval(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -468,9 +457,7 @@ async fn a_definition_is_named_only_to_a_reader_of_it_and_policy_is_told_apart_f
 #[rstest::rstest]
 #[tokio::test]
 async fn an_approved_agent_the_policy_refuses_is_not_usable_and_is_not_named_as_withdrawn(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -491,9 +478,7 @@ async fn an_approved_agent_the_policy_refuses_is_not_usable_and_is_not_named_as_
 #[rstest::rstest]
 #[tokio::test]
 async fn someone_who_may_not_read_the_run_can_stop_it_but_learns_nothing_of_its_reads(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let carol = w.add_carol().await;
@@ -524,9 +509,7 @@ async fn someone_who_may_not_read_the_run_can_stop_it_but_learns_nothing_of_its_
 #[case::human_request("human.read", "human_request")]
 #[tokio::test]
 async fn a_read_met_before_the_runs_own_policy_is_not_reported_to_someone_that_policy_hides_it_from(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] action: &str,
 	#[case] kind: &str,
 ) {
@@ -570,9 +553,7 @@ async fn a_read_met_before_the_runs_own_policy_is_not_reported_to_someone_that_p
 #[rstest::rstest]
 #[tokio::test]
 async fn the_owner_resumes_the_runs_a_suspension_paused_each_with_the_manual_resume_checks(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -625,9 +606,7 @@ async fn the_owner_resumes_the_runs_a_suspension_paused_each_with_the_manual_res
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the index as the seed wrote it, and an approved Agent that binds it.
 	let (f, _, _) = fixture.runtime.parts();
@@ -678,13 +657,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		),
 	] {
 		registered.push(
-			test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	// Registration has refused an External service Binding since #738, so the version is
@@ -703,11 +676,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await
 	.unwrap();
 	let name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &name, "npm-agent", "1.0.0").await;
 	let normalized = |entry: &aidash_server::registry::Entry| {
 		entry
 			.binding_normalization
@@ -744,11 +713,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 	.await;
 
 	// Assert: the version keeps a consistent normalization, and its Run starts.
-	let migrated = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &name, "npm-agent", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let migrated = crate::common::registry_entry(&f.registry, &name, "npm-agent", "1.0.0").await;
 	assert_eq!(migrated.config["bindings"], json!([]));
 	assert!(!normalized(&migrated));
 	common::subject_claim(&f, "acme", &task, &agent)
@@ -777,9 +742,7 @@ use summary_allowance::{manual_recompaction_events, pause_for_summary_exhaustion
 #[rstest::rstest]
 #[tokio::test]
 async fn manual_recompaction_exposes_exhaustion_diagnostics_and_requires_matching_human_resume(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -905,9 +868,7 @@ async fn manual_recompaction_exposes_exhaustion_diagnostics_and_requires_matchin
 #[rstest::rstest]
 #[tokio::test]
 async fn ordinary_and_bulk_resume_and_explicit_scope_grant_no_manual_recompaction(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -972,9 +933,7 @@ async fn ordinary_and_bulk_resume_and_explicit_scope_grant_no_manual_recompactio
 #[rstest::rstest]
 #[tokio::test]
 async fn manual_recompaction_does_not_cascade_grants_to_subnodes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();

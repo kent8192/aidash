@@ -4,11 +4,12 @@ use super::{
 	CommandCredential, completion::matches_schema, issue_command_credential,
 	revoke_invocation_credentials_in, settlement,
 };
+use crate::apps::collections::data_flows;
 use crate::apps::execution::repositories::stored_files::StoredBlob;
 use crate::apps::registry::repositories::script_tools::{
 	self, Dispatch, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
 };
-use crate::apps::registry::services::script_deps::open_bundle;
+use crate::apps::registry::services::script_deps::{ValidatedDependencyLock, open_bundle};
 use crate::apps::registry::services::script_tests::COMMAND_SECONDS;
 use crate::authorization::execution::{
 	WorkerAuthority,
@@ -23,7 +24,7 @@ use aidash_application::script_tools::protocol::{
 };
 use aidash_application::script_tools::{ScriptOutcome, program, ready, run_command};
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::tool::script::ScriptReplay;
+use aidash_domain::{app_api::flows, nodes::NodeName, tool::script::ScriptReplay};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -116,7 +117,8 @@ pub(crate) async fn execute(
 		let reason = format!("the input does not match the tool's input schema: {reason}");
 		return refuse(outside, store, &record, Error::Invalid(reason)).await;
 	}
-	let artifacts = match bundles(outside, store, &record.tenant, &admitted).await {
+	let artifacts = match dependency_files(outside, store, &record.tenant, &admitted.bundles).await
+	{
 		Ok(artifacts) => artifacts,
 		Err(error) => return refuse(outside, store, &record, error).await,
 	};
@@ -192,14 +194,15 @@ async fn current(
 		.ok_or_else(|| Error::NotFound("Script tool invocation".into()))
 }
 
-async fn bundles(
+/// The files of the stored `bundles` that `runnable` found for a tool.
+pub(crate) async fn dependency_files(
 	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
-	admitted: &Admitted,
+	bundles: &[(ValidatedDependencyLock, String)],
 ) -> Result<Vec<ScriptArtifact>> {
 	let mut artifacts = Vec::new();
-	for (lock, digest) in &admitted.bundles {
+	for (lock, digest) in bundles {
 		let gone = || {
 			Error::Invalid(format!(
 				"the stored {} dependencies are gone",
@@ -325,6 +328,8 @@ async fn dispatch(
 		program: program(&admitted.config, artifacts),
 		input: record.input.clone(),
 		proxy_credential: credential,
+		// A file it left behind would reach people no approval names.
+		private_files: !admitted.config.data_flows.is_empty(),
 		seconds: COMMAND_SECONDS,
 	};
 	let outcome = run_command(outside, &*admitted.pod.runtime, &command, repeated).await;
@@ -338,6 +343,29 @@ struct Decided {
 	output: Option<Value>,
 	error: Option<String>,
 	image_digest: Option<String>,
+}
+
+impl Decided {
+	/// The end of a call that read data from outside its Node. Its result and
+	/// error have no approved destination, so they may only say that it ended.
+	fn withheld(self, is_router: bool) -> Self {
+		let told = self
+			.output
+			.as_ref()
+			.is_some_and(|output| !flows::says_nothing_for(output, is_router));
+		Self {
+			status: if told {
+				InvocationStatus::Failed
+			} else {
+				self.status
+			},
+			error: (told || self.error.is_some()).then(|| {
+				"the script read data from outside its Node, so what it returned is not kept".into()
+			}),
+			output: self.output.filter(|_| !told),
+			image_digest: self.image_digest,
+		}
+	}
 }
 
 fn decide(output_schema: &Value, outcome: &ScriptOutcome) -> Decided {
@@ -440,6 +468,37 @@ async fn record_end(
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
+			let crossed = match record.run_id {
+				Some(run) => {
+					let own = NodeName::parse(&record.node)?;
+					data_flows::crossed(&mut **tx, &record.tenant, &own, run).await?
+				}
+				None => false,
+			};
+			let decided = if crossed {
+				let is_router = match (record.duty_id, record.task_id) {
+					(Some(duty_id), Some(task_id)) => {
+						let role: Option<String> = crate::database::native::query_scalar(
+							// orm-query-exception: reads only role without loading script source/stdin
+							&Query::select()
+								.column(Alias::new("role"))
+								.from(Alias::new("duty_script_runs"))
+								.and_where(Expr::col("tenant").eq(Expr::value(&record.tenant)))
+								.and_where(Expr::col("duty_id").eq(Expr::value(duty_id)))
+								.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+								.limit(1)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?;
+						role.as_deref() == Some("router")
+					}
+					_ => false,
+				};
+				decided.clone().withheld(is_router)
+			} else {
+				decided.clone()
+			};
 			let ended = settlement::end(
 				&mut **tx,
 				&record.tenant,
@@ -480,6 +539,32 @@ mod tests {
 			image_digest: Some(format!("sha256:{}", "a".repeat(64))),
 			termination_confirmed: true,
 		})
+	}
+
+	#[rstest]
+	#[case::nothing(json!([]), InvocationStatus::Succeeded)]
+	#[case::acted(json!({"action":"act"}), InvocationStatus::Succeeded)]
+	#[case::told(json!({"total":1}), InvocationStatus::Failed)]
+	fn a_call_that_read_past_its_node_only_says_that_it_ended(
+		#[case] output: Value,
+		#[case] expected: InvocationStatus,
+	) {
+		let end = |output, error: Option<&str>| {
+			Decided {
+				status: InvocationStatus::Succeeded,
+				output,
+				error: error.map(str::to_owned),
+				image_digest: None,
+			}
+			.withheld(true)
+		};
+		let kept = end(Some(output.clone()), None);
+		assert_eq!(kept.status, expected);
+		let succeeded = expected == InvocationStatus::Succeeded;
+		assert_eq!(kept.output, succeeded.then_some(output));
+		assert_eq!(kept.error.is_none(), succeeded);
+		let failed = end(None, Some("17 Tasks are late")).error.unwrap();
+		assert!(!failed.contains("17"));
 	}
 
 	#[rstest]

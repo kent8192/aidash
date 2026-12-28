@@ -7,6 +7,7 @@
 //! - Tenant cross-Node guard, and only shareable Node facts for the Tenant's model
 //! - One turn per route and interval
 use super::*;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{

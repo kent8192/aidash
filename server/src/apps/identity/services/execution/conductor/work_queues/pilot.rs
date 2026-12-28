@@ -122,11 +122,11 @@ impl Host<'_> {
 				super::super::super::access_for_run(outside, store, &run.metadata(), false).await
 			}
 			#[cfg(test)]
-			Self::Subject(identity) => {
-				native::Open::with(outside, async || Access::begin(store, identity).await)
-					.await
-					.map(Some)
-			}
+			Self::Subject(identity) => native::Open::with(outside, async |opening| {
+				Access::open(&opening, store, identity).await
+			})
+			.await
+			.map(Some),
 		}
 	}
 }

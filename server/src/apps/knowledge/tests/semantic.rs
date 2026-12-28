@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+use common::native_application as application_fixture;
 use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
@@ -68,11 +70,8 @@ mod controlled_context_composition {
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, true, false).await;
 		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &acme, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &acme, "research", "1.0.0").await;
 		agent.version = "1.0.1".into();
 		agent.binding_normalization = None;
 		let mut bindings = vec![];
@@ -83,13 +82,12 @@ mod controlled_context_composition {
 			// the explicit Outage Wait policy.
 			let on_unavailable = if degrade { "degrade" } else { "pause" };
 			let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Explicit native context"},"config":{"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":on_unavailable}}});
-			aidash_server::database::test_root(async |outside| {
-				f.registry
-					.register(outside, &acme, serde_json::from_value(entry).unwrap())
-					.await
-			})
-			.await
-			.unwrap();
+			crate::common::register_entry(
+				&f.registry,
+				&acme,
+				serde_json::from_value(entry).unwrap(),
+			)
+			.await;
 			assert_eq!(
 				common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}))
 				.await
@@ -99,11 +97,7 @@ mod controlled_context_composition {
 			bindings.push(json!({"kind":kind,"target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
 		}
 		agent.config["bindings"] = json!(bindings);
-		aidash_server::database::test_root(async |outside| {
-			f.registry.register(outside, &acme, agent).await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &acme, agent).await;
 		let owner = qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 			"research",
@@ -1298,9 +1292,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	#[from(embeddings_router)]
 	#[with(fault.clone())]
 	_router: Arc<Router>,
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 	#[future(awt)]
 	#[with(_router.clone())]
 	embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
@@ -1324,13 +1316,8 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			"name":{"en":"Switch model"}, "description":{"en":"Local embedding fixture"},
 			"config":embedding,
 		});
-		aidash_server::database::test_root(async |outside| {
-			f.registry
-				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 	}
 	let mut admin = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let path = "/api/tenants/acme/embedding-settings";
@@ -1647,9 +1634,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 #[tokio::test]
 async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	#[case] provider: &str,
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -1825,9 +1810,7 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -1934,9 +1917,7 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -2006,9 +1987,7 @@ async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
 #[rstest::rstest]
 #[tokio::test]
 async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)]
 	#[from(semantic_context_is_provenanced_and_revocation_hides_run_journals_provider)]
@@ -2192,9 +2171,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 #[rstest::rstest]
 #[tokio::test]
 async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {
@@ -2639,9 +2616,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals_provi
 #[rstest::rstest]
 #[tokio::test]
 async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_knowledge(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)] embeddings: std::sync::Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 ) {

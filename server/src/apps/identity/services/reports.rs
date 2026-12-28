@@ -66,8 +66,8 @@ impl ReportProjectionReader for ScopedReportReader {
 		outside: &mut aidash_application::OutsideTx,
 		node: &NodeName,
 	) -> aidash_application::Result<ReportSnapshot> {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			Access::begin(&self.runtime.store, &self.identity).await
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, &self.runtime.store, &self.identity).await
 		})
 		.await?;
 		access.lists = true;

@@ -7,6 +7,7 @@ use aidash_domain::agent_plugin::{
 	self, AgentPluginRef, MCP_SCHEMA, PLUGIN_SCHEMA, PluginFile, PluginName, ServerName,
 	model_alias, schema_digest,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::Authorization,
@@ -15,6 +16,7 @@ use aidash_server::{
 	harness::Harness,
 	registry::EntityRef,
 };
+use common::native_application as fixture;
 use common::*;
 use http::Method;
 use reinhardt::query::{
@@ -299,13 +301,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
-		test_root(async |outside| {
-			f.registry
-				.register(outside, &tenant, serde_json::from_value(entry).unwrap())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, serde_json::from_value(entry).unwrap())
+			.await;
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			authorization
 				.set_catalog(
@@ -577,9 +574,7 @@ async fn expire_worker_lease_and_admitted_approval(world: &World, approval: uuid
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_and_closes_its_sessions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let harness = Harness {
@@ -698,9 +693,7 @@ async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_event_lists_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, true).await;
 	let harness = Harness {
@@ -745,9 +738,7 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 #[tokio::test]
 async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 	#[case] recovers: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	*world.model.only_tool.lock().unwrap() = Some("lookup");
@@ -892,9 +883,7 @@ async fn add_policy(world: &World, policy: Value) {
 #[rstest::rstest]
 #[tokio::test]
 async fn secret_readiness_reports_a_plugin_servers_shared_secret(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
 	let readiness = async || {
@@ -939,9 +928,7 @@ async fn secret_readiness_reports_a_plugin_servers_shared_secret(
 #[rstest::rstest]
 #[tokio::test]
 async fn registering_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
 	// alice may create Agents but may not use any Tenant Secret.
@@ -1029,9 +1016,7 @@ async fn row_counts(world: &World) -> std::collections::BTreeMap<String, i64> {
 #[rstest::rstest]
 #[tokio::test]
 async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_stores_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Only the shared `docs-token` exists at first.
 	let world = world_with(
@@ -1131,9 +1116,7 @@ async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_st
 #[rstest::rstest]
 #[tokio::test]
 async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let authorization = Authorization {
@@ -1182,9 +1165,7 @@ async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_server_without_oauth_receives_the_named_secret_in_its_header_on_every_request(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world_with(
 		fixture,
@@ -1218,9 +1199,7 @@ async fn a_server_without_oauth_receives_the_named_secret_in_its_header_on_every
 #[rstest::rstest]
 #[tokio::test]
 async fn a_required_personal_secret_the_person_lacks_leaves_the_server_out_without_a_request(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	// Only the shared `docs-token` exists; the definition refuses it.
 	let world = world_with(
@@ -1258,9 +1237,7 @@ async fn a_required_personal_secret_the_person_lacks_leaves_the_server_out_witho
 #[case::pause_subject_management(Some("management"), false, RunControlAction::Pause)]
 #[tokio::test]
 async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_commits(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] endpoint: Option<&str>,
 	#[case] administrator: bool,
 	#[case] action: RunControlAction,
@@ -1359,9 +1336,7 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 #[rstest::rstest]
 #[tokio::test]
 async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_sampling_request_once(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
@@ -1773,9 +1748,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 #[rstest::rstest]
 #[tokio::test]
 async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
@@ -1835,9 +1808,7 @@ async fn new_user_input_during_a_modern_wait_does_not_discard_the_admitted_call(
 #[case::provider_unavailable("allow_once", "mcp_sampling_failed", 1)]
 #[tokio::test]
 async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 	#[case] choice: &str,
 	#[case] error: &str,
 	#[case] sample_requests: usize,
@@ -1893,9 +1864,7 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_provider(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	world.mcp.modern_inputs(json!({"sample":{
@@ -1927,9 +1896,7 @@ async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_prov
 #[rstest::rstest]
 #[tokio::test]
 async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetting_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	world.mcp.modern_inputs(json!({}));
@@ -1958,9 +1925,7 @@ async fn state_only_modern_rounds_exhaust_the_continuation_limit_without_resetti
 #[tokio::test]
 async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	#[case] modern_sampling: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use aidash_application::ports::tools::PluginSessions;
 	use aidash_domain::{RunState, WaitingState};
@@ -2202,9 +2167,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_api_binds_a_selected_existing_scratch_space(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -2253,9 +2216,7 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 #[rstest::rstest]
 #[tokio::test]
 async fn default_space_wipe_requires_confirmation_of_the_claimed_task(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: ApplicationFixture,
+	#[future(awt)] fixture: ApplicationFixture,
 ) {
 	let world = world(fixture, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");

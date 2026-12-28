@@ -11,6 +11,7 @@ use aidash_domain::{
 		self, Actor, BudgetRemoval, Change, Definition, Deleter, Duty, Halt, Patch, Tick,
 		templates::{Source, Template},
 	},
+	nodes::NodeName,
 	registry::EntityRef,
 };
 use async_trait::async_trait;
@@ -110,6 +111,12 @@ pub trait DutyScope: Send {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
 	async fn require_playbook(&mut self, reference: &EntityRef) -> Result<()>;
+	/// Refuses a Duty that hands its work to the Conductor when neither the
+	/// Tenant nor the Duty names a model the Conductor can run on (#1659).
+	async fn require_conductor(
+		&mut self,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()>;
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -129,6 +136,9 @@ pub trait DutyScope: Send {
 	/// Node hosting `from`. The Requester's first message contains the
 	/// Duty's title and mission.
 	async fn open_thread(&mut self, from: Uuid, definition: &Definition) -> Result<Uuid>;
+	/// Opens it in `node`, for a Duty registered from no Thread, when the
+	/// Requester may start a Thread there.
+	async fn open_thread_in(&mut self, node: &NodeName, definition: &Definition) -> Result<Uuid>;
 	/// Refuses, naming the space and saying why, a Duty whose named Scratch
 	/// Space its Requester can no longer use for new Tasks (#1377).
 	async fn require_scratch_space(&mut self, duty: &Duty) -> Result<()>;
@@ -200,7 +210,7 @@ pub struct Detail {
 pub const HISTORY_LIMIT: u32 = 50;
 
 /// Checks everything a definition names as the person who will be its
-/// Requester: the Thread, the Agent version and the mode.
+/// Requester: the Thread, the Agent version, Playbook or Conductor, and the mode.
 async fn check_definition(
 	scope: &mut dyn DutyScope,
 	thread: Uuid,
@@ -231,6 +241,11 @@ async fn check_definition(
 	if let Some(reference) = &definition.playbook {
 		scope.require_playbook(reference).await?;
 	}
+	if definition.conductor {
+		scope
+			.require_conductor(definition.task_model.as_ref())
+			.await?;
+	}
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
 	{
@@ -249,14 +264,24 @@ pub async fn register(
 	definition: Definition,
 	origin: Origin,
 ) -> Result<Duty> {
-	register_with(scope, thread, definition, origin, None).await
+	register_with(scope, Place::Beside(thread), definition, origin, None).await
+}
+
+/// Registers a Duty in `node` from no Thread, as an app's Duty template does
+/// (#1658 decision 31). The same rules hold, checked on the Thread it opens.
+pub async fn register_in(
+	scope: &mut dyn DutyScope,
+	node: &NodeName,
+	definition: Definition,
+) -> Result<Duty> {
+	register_with(scope, Place::In(node), definition, Origin::Person, None).await
 }
 
 /// Sets up a Duty from a Marketplace template the person may install
 /// (#1011 D4) from `thread`, as a Duty registered there: it opens its own
 /// Thread beside it (#1008). The person who installs it is its Requester, as
 /// for any Duty they set up, and it is staffed by `agent`, else by the Agent
-/// the template suggests, with `task_model` when that Agent has no model of
+/// the template suggests or by the Conductor when it says so, with `task_model` when that Agent has no model of
 /// its own. Its time trigger is the template's; its other
 /// triggers are the person's to create, since only they may hold a webhook
 /// secret. The template version is recorded so a later one can be offered as
@@ -270,12 +295,15 @@ pub async fn install_template(
 	source: Source,
 ) -> Result<Duty> {
 	template.validate(scope.now())?;
-	let agent = agent
-		.or_else(|| template.agent.as_ref().map(|agent| agent.reference()))
-		.ok_or_else(|| Error::Invalid("choose the Agent that carries the Duty out".into()))?;
+	let agent = agent.or_else(|| template.agent.as_ref().map(|agent| agent.reference()));
+	if agent.is_none() && !template.conductor {
+		return Err(Error::Invalid(
+			"choose the Agent that carries the Duty out".into(),
+		));
+	}
 	register_with(
 		scope,
-		thread,
+		Place::Beside(thread),
 		template.definition(agent, task_model),
 		Origin::Person,
 		Some(source),
@@ -283,19 +311,37 @@ pub async fn install_template(
 	.await
 }
 
+/// Where a new Duty's own Thread opens.
+enum Place<'a> {
+	/// Beside the Thread it is registered from.
+	Beside(Uuid),
+	In(&'a NodeName),
+}
+
 async fn register_with(
 	scope: &mut dyn DutyScope,
-	thread: Uuid,
+	place: Place<'_>,
 	definition: Definition,
 	origin: Origin,
 	template: Option<Source>,
 ) -> Result<Duty> {
-	scope.require_thread(thread, "thread.read").await?;
+	if let Place::Beside(thread) = place {
+		scope.require_thread(thread, "thread.read").await?;
+	}
 	if let Origin::Agent { run_id, key } = &origin
 		&& let Some(existing) = scope.created_by(*run_id, key).await?
 	{
 		return Ok(existing);
 	}
+	// Without an origin, its own Thread is what the rules are checked on; a
+	// refusal below undoes it with everything else.
+	let (thread, opened) = match place {
+		Place::Beside(thread) => (thread, None),
+		Place::In(node) => {
+			let own = scope.open_thread_in(node, &definition).await?;
+			(own, Some(own))
+		}
+	};
 	scope.require_thread(thread, duties::CREATE).await?;
 	let requester = scope.subject().to_owned();
 	// A Duty always acts as one person (ADR 0134): a service or Agent
@@ -309,10 +355,15 @@ async fn register_with(
 	let total = scope.count().await?;
 	duties::admit_within_tier(total, scope.tier_cap().await?)?;
 	let now = scope.now();
-	let own = scope.open_thread(thread, &definition).await?;
+	let own = match opened {
+		Some(own) => own,
+		None => scope.open_thread(thread, &definition).await?,
+	};
 	let mut duty = Duty {
 		id: Uuid::new_v4(),
 		thread_id: own,
+		// `thread` is the Duty's own when it was registered from none: an origin
+		// marks a Thread the Duty opened, which goes to its successor with it.
 		origin_thread_id: Some(thread),
 		requester,
 		credential_id: scope.requester_credential().await?,

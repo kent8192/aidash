@@ -6,6 +6,7 @@
 mod common;
 use aidash_application::ports::execution::ToolSlots;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
@@ -380,18 +381,13 @@ impl Batching {
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"research",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap();
+		let mut agent = crate::common::registry_entry(
+			&f.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"research",
+			"1.0.0",
+		)
+		.await;
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		if deferred {
@@ -399,11 +395,8 @@ impl Batching {
 		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-			let mut model = aidash_server::database::test_root(async |outside| {
-				f.registry.get(outside, &tenant, "model", "1.0.0").await
-			})
-			.await
-			.unwrap();
+			let mut model =
+				crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 			model.version = AGENT_VERSION.into();
 			model.config["modalities"] = json!(["text", "image"]);
 			model.config["media_routes"] = json!([{

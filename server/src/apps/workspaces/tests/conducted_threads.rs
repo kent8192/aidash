@@ -4,6 +4,7 @@ use crate::{
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
 };
 use aidash_server::authorization::{Authorization, identity::Actor, thread::Threads};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::scope::begin_fixture_deployment;
 use aidash_server::database::test_root;
 use reinhardt::query::ExprTrait as _;

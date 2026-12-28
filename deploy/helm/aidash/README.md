@@ -723,13 +723,22 @@ It uses a private kubeconfig, a new kind cluster and upstream gVisor, and delete
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
 
+### App Pods
+
+Tenant Apps, the built-in ones included, run in App Pods. Build their image from
+`runner/app_pod/Dockerfile` in the repository root and set
+`execution.runner.appPods.image` to its registry digest. It needs
+`execution.pods.enabled` and `execution.egress.enabled`, and `preview.enabled` to
+open an app. An App Pod answers only the Preview gateway and reaches only the
+Egress gateway. Without the image, apps are listed but do not open.
+
 ### App API token key
 
-The Egress gateway signs the App API tokens of Script tools. Put a random
-`AIDASH_APP_API_TOKEN_KEY` of at least 32 bytes in the server's Secret (and in the
-worker's when it has its own). The chart gives the gateway this entry and no other
-one. Without it, Script tools cannot call the App API: the gateway warns at startup,
-and the server refuses its tokens.
+The Egress gateway, and a Preview gateway outside the API process, sign or check
+App API tokens. Put a random `AIDASH_APP_API_TOKEN_KEY` of at least 32 bytes in the
+server's Secret (and in the worker's when it has its own). The chart gives both
+gateways this entry and no other one. Without it, apps and Script tools cannot call
+the App API: the gateways warn at startup, and the server refuses their tokens.
 
 ### External Agent jobs
 

@@ -1,3 +1,4 @@
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	authorization::{Authorization, identity::Actor},
@@ -445,8 +446,8 @@ pub use tenant_roots::issued_credential;
 #[allow(unused_imports)] // Only suites that create Tenants under fixed names use these.
 pub use tenant_roots::{
 	admitted_run, approve_agent, approve_agent_on, default_node, deliver_task, local_run,
-	remote_run, remote_run_in, replace_policy, second_node_in, subject_claim, subject_credential,
-	tenant_root, tenant_root_in, tenant_scope, tenant_token,
+	register_entry, registry_entry, remote_run, remote_run_in, replace_policy, second_node_in,
+	subject_claim, subject_credential, tenant_root, tenant_root_in, tenant_scope, tenant_token,
 };
 
 #[allow(dead_code)] // Header-sensitive browser and peer tests share this request dispatcher.
@@ -2002,6 +2003,14 @@ pub async fn configure_webhook_store(f: &mut Federation) {
 
 #[fixture]
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
+	runtime_with_scratch_policy(execution_database, http_client, Default::default())
+}
+
+pub fn runtime_with_scratch_policy(
+	execution_database: DatabaseFuture,
+	http_client: reqwest::Client,
+	scratch_policy: aidash_server::config::ScratchOperatorPolicy,
+) -> RuntimeFuture {
 	async move {
 		let database = execution_database.await;
 		// Establish the fixture default once. The page-reading target opts in
@@ -2042,7 +2051,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 			registry,
 			config: Config {
 				smtp: None,
-				scratch_policy: Default::default(),
+				scratch_policy,
 				egress_prices: Default::default(),
 				credential_max_seconds: 90 * 24 * 60 * 60,
 				deployment: aidash_domain::nodes::DeploymentId::parse("aidash://execution-test")
@@ -2123,16 +2132,7 @@ pub async fn pause_leased_question(
 	run: &mut aidash_server::domain::Run,
 	token: Uuid,
 ) {
-	use aidash_application::{
-		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
-	};
 	use aidash_domain::run_state::WaitingState;
-	use aidash_server::{
-		apps::execution::repositories::RecoveryRepository,
-		database::lock_order::{self, LockKey, LockMode, LockResource},
-	};
-	use reinhardt::query::{Alias, Expr};
-	let store = &federation.store;
 	let home = aidash_server::federation::Home::new(federation.clone(), run.clone());
 	let question = home
 		.human_request(
@@ -2149,6 +2149,25 @@ pub async fn pause_leased_question(
 		resume,
 	})
 	.unwrap();
+	pause_leased_wait(&federation.store, run, token).await;
+}
+
+/// Seed a wait under the current lease, then overlay a real authority pause.
+/// Ordinary activation cannot claim a Run already waiting for failure delivery.
+#[allow(dead_code)]
+pub async fn pause_leased_wait(
+	store: &aidash_server::store::Store,
+	run: &aidash_server::domain::Run,
+	token: Uuid,
+) {
+	use aidash_application::{
+		ports::ExecutionRecoveryStore, recovery::Pause, tenancy::TEST_FIXTURE,
+	};
+	use aidash_server::{
+		apps::execution::repositories::RecoveryRepository,
+		database::lock_order::{self, LockKey, LockMode, LockResource},
+	};
+	use reinhardt::query::{Alias, Expr};
 	let pending = run.stored_pending().unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let changed = lock_order::execute_update_for_mode(
@@ -2161,6 +2180,10 @@ pub async fn pause_leased_question(
 			update
 				.value(Alias::new("phase"), run.phase().as_str())
 				.value(Alias::new("pending"), pending)
+				.value(
+					Alias::new("causes"),
+					serde_json::to_value(&run.causes).unwrap(),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("lease_owner").eq(Expr::value(token)));
 		},

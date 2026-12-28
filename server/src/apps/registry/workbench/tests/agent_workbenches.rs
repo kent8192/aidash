@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use common::native_application as application_fixture;
 use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
@@ -37,9 +39,7 @@ fn agent() -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn simulated_test_never_invokes_the_registered_external_tool(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 
 	#[future(awt)]
 	#[from(simulated_test_never_invokes_the_registered_external_tool_provider)]
@@ -304,9 +304,7 @@ async fn simulated_test_never_invokes_the_registered_external_tool(
 #[rstest::rstest]
 #[tokio::test]
 async fn draft_conflict_register_and_factual_inspection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	application_fixture: common::ApplicationFixture,
+	#[future(awt)] application_fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();

@@ -108,6 +108,14 @@ impl DutyScope for Fake {
 	async fn require_playbook(&mut self, _: &EntityRef) -> Result<()> {
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
+	async fn require_conductor(
+		&mut self,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()> {
+		selection
+			.map(|_| ())
+			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired.into())
+	}
 	async fn require_agent(
 		&mut self,
 		agent: &EntityRef,
@@ -144,6 +152,16 @@ impl DutyScope for Fake {
 		assert!(self.threads.contains(&from));
 		assert!(!definition.title.is_empty());
 		// The Requester opens it, so they hold everything in it.
+		let own = Uuid::new_v4();
+		self.threads.insert(own);
+		Ok(own)
+	}
+	async fn open_thread_in(&mut self, node: &NodeName, _: &Definition) -> Result<Uuid> {
+		if node.as_str() == "warm-stone-ijkl9012" {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
+		}
 		let own = Uuid::new_v4();
 		self.threads.insert(own);
 		Ok(own)
@@ -259,6 +277,7 @@ fn definition() -> Definition {
 		mission: "List outdated dependencies.".into(),
 		procedure: "1. Check every manifest.".into(),
 		goal: None,
+		conductor: false,
 		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
@@ -684,6 +703,32 @@ async fn a_watcher_runs_at_the_next_pass_once_set_and_never_once_removed() {
 	assert_eq!(switched.watcher_next_at, Some(fake.now));
 }
 
+/// The Conductor needs a model before the first tick, not at it (#1659).
+#[rstest]
+#[tokio::test]
+async fn a_duty_for_the_conductor_needs_a_model_it_can_run_on() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut fake = alice_in(thread);
+	let mut handed = definition();
+	handed.agent = None;
+	handed.conductor = true;
+	handed.goal = Some("Every invoice matches.".into());
+	// Act
+	let refused = register(&mut fake, thread, handed.clone(), Origin::Person).await;
+	handed.task_model = Some(aidash_domain::TaskModel {
+		model: EntityRef {
+			id: "model".into(),
+			version: "1.0.0".into(),
+		},
+		reasoning_effort: None,
+	});
+	let duty = register(&mut fake, thread, handed, Origin::Person).await;
+	// Assert
+	assert!(matches!(refused, Err(Error::TaskModel(_))), "{refused:?}");
+	assert!(duty.unwrap().definition.conductor);
+}
+
 mod templates {
 	//! Duties set up from Marketplace templates (#1011 D4).
 	use super::*;
@@ -896,6 +941,22 @@ async fn a_successor_takes_over_the_dutys_own_thread() {
 		1,
 		"the Requester's own resume hands nothing over"
 	);
+}
+
+/// So does a Duty an app's template registered from no Thread (#1658).
+#[tokio::test]
+async fn a_successor_takes_over_the_thread_of_a_duty_registered_in_a_node() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = NodeName::parse("calm-river-abcd1234").unwrap();
+	let mut duty = register_in(&mut alice, &node, definition()).await.unwrap();
+	duty.stop(Halt::RequesterLeft, alice.now);
+	duty.successor = Some("carol".into());
+	let mut carol = alice_in(Uuid::new_v4()).acting_as("carol");
+	carol.duties.insert(duty.id, duty.clone());
+	// Act
+	take_over(&mut carol, duty.id).await.unwrap();
+	// Assert
+	assert!(carol.threads.contains(&duty.thread_id));
 }
 
 /// A Duty whose own Thread was deleted gets a new one when its Requester
@@ -1171,4 +1232,23 @@ async fn duties_of_a_scratch_space_are_only_those_the_person_sees() {
 	// Assert
 	let ids: Vec<Uuid> = listed.iter().map(|duty| duty.id).collect();
 	assert_eq!(ids, vec![own.id]);
+}
+
+#[tokio::test]
+async fn a_duty_registered_in_a_node_owns_its_thread_and_keeps_the_rules() {
+	let mut alice = alice_in(Uuid::new_v4());
+	let node = |name: &str| NodeName::parse(name).unwrap();
+	// Act
+	let duty = register_in(&mut alice, &node("calm-river-abcd1234"), definition())
+		.await
+		.unwrap();
+	let closed = register_in(&mut alice, &node("warm-stone-ijkl9012"), definition()).await;
+	alice.tier = Some(1);
+	let over = register_in(&mut alice, &node("calm-river-abcd1234"), definition()).await;
+	// Assert
+	assert_eq!(duty.origin_thread_id, Some(duty.thread_id));
+	assert!(alice.threads.contains(&duty.thread_id));
+	assert!(matches!(closed, Err(Error::ForbiddenBecause(_))));
+	assert!(over.is_err());
+	assert_eq!(alice.duties.len(), 1);
 }

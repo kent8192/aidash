@@ -3,6 +3,7 @@
 //! request it receives is recorded for inspection.
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, RunControl, RunPhase},
@@ -241,18 +242,13 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 	if deferred {
 		plugin["exposure"] = json!("eager");
 	}
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(
+		&c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	agent.version = version.into();
 	agent.binding_normalization = None;
 	agent.config["instructions"] = json!("Follow the scripted capability journey.");
@@ -853,18 +849,12 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 			)
 			.await;
 	assert_eq!(status, 200, "{result}");
-	test_root(async |outside| {
-		d.c.f
-			.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("globex").unwrap(),
-				serde_json::from_value(zebra("zebra-foreign")).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&d.c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("globex").unwrap(),
+		serde_json::from_value(zebra("zebra-foreign")).unwrap(),
+	)
+	.await;
 	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 		aidash_server::authorization::Authorization {
 			pool: d.c.f.store.pool.clone(),
@@ -1577,24 +1567,12 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 	// Arrange: a second Source carrying the same Skills as `fixture-skills`.
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut duplicate = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "fixture-skills", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut duplicate =
+		crate::common::registry_entry(&d.c.f.registry, &tenant, "fixture-skills", "1.0.0").await;
 	duplicate.id = "duplicate-fixture-skills".into();
 	register_approved(&d.c, json!(duplicate)).await;
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent =
+		crate::common::registry_entry(&d.c.f.registry, &tenant, "research", "1.1.0").await;
 	let version = "2.1.0";
 	agent.version = version.into();
 	agent.binding_normalization = None;
@@ -1665,14 +1643,7 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted_core: Deferred) {
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let base = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let base = crate::common::registry_entry(&d.c.f.registry, &tenant, "research", "1.1.0").await;
 	let node = d.c.f.config.deployment.clone();
 	let target = |id: &str| json!({"registry_deployment":node,"id":id,"version":"1.0.0"});
 	let tool = |narrow: Value| json!({"kind":"tool","target":target("http"),"alias":"fetch","narrow":narrow});
@@ -1920,13 +1891,8 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let registry = &d.c.f.registry;
-	let mut source = aidash_server::database::test_root(async |outside| {
-		registry
-			.get(outside, &tenant, "fixture-skills", "1.0.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut source =
+		crate::common::registry_entry(registry, &tenant, "fixture-skills", "1.0.0").await;
 	source.version = "1.1.0".into();
 	source.config["context_source"] = json!({
 		"provider":"aidash.native-context/1","operation":"skills","tools":{"read":[],"write":[],"detail":null},
@@ -1940,13 +1906,8 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 		.collect();
 	register_approved(&d.c, json!(source)).await;
 
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		registry
-			.get(outside, &tenant, "research", DEFAULT_BUDGETS)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent =
+		crate::common::registry_entry(registry, &tenant, "research", DEFAULT_BUDGETS).await;
 	agent.version = "2.1.0".into();
 	agent.binding_normalization = None;
 	let binding = agent.config["bindings"]
@@ -2038,14 +1999,8 @@ async fn conducted_participant_refuses_unbound_or_unapproved_skills(
 		.expect("the default Agent can discover Skill authoring");
 
 	// Register an agent WITHOUT any Skill bindings (remove default skills).
-	let mut plain = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", DEFERRED)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut plain =
+		crate::common::registry_entry(&d.c.f.registry, &tenant, "research", DEFERRED).await;
 	plain.id = "plain-participant".into();
 	plain.version = "1.0.0".into();
 	// The fetched definition carries server-owned normalization; a new
@@ -2141,14 +2096,8 @@ async fn conducted_deferred_participant_uses_capability_search_load_and_skill_as
 
 	let d = Box::pin(deferred_fixture).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut participant = aidash_server::database::test_root(async |outside| {
-		d.c.f
-			.registry
-			.get(outside, &tenant, "research", DEFERRED)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut participant =
+		crate::common::registry_entry(&d.c.f.registry, &tenant, "research", DEFERRED).await;
 	participant.id = "deferred-skill-participant".into();
 	participant.version = "1.0.0".into();
 	// The fetched definition carries server-owned normalization; a new

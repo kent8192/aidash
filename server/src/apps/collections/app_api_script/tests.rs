@@ -16,7 +16,7 @@ fn script(effects: &[&str]) -> AppCallerScope {
 
 fn inline() -> AppCallerScope {
 	AppCallerScope::inline_script(
-		NodeName::parse("default").unwrap(),
+		NodeName::parse("calm-river-abcd1234").unwrap(),
 		Uuid::nil(),
 		None,
 		Some(Uuid::nil()),
@@ -44,14 +44,18 @@ fn a_script_asks_only_the_models_it_declares(
 fn inline_code_reaches_neither_models_nor_agents_nor_events() {
 	assert!(model::require_declared(&inline(), "fast").is_err());
 	assert!(agents::require_declared(&inline(), "writer").is_err());
-	assert!(events::require_effects(&inline()).is_err());
+	assert!(events::require_declared(&inline()).is_err());
 }
 
 #[rstest]
-fn a_pure_script_sends_no_event() {
-	assert!(events::require_effects(&script(&[])).is_err());
-	assert!(events::require_effects(&script(&["records:read"])).is_ok());
-	assert!(events::require_effects(&AppCallerScope::browser_session()).is_ok());
+#[case::nothing(&[], false)]
+#[case::another_effect(&["records:write", "notify"], false)]
+#[case::the_effect(&["events:emit"], true)]
+fn a_script_sends_events_only_when_it_declares_them(
+	#[case] effects: &[&str],
+	#[case] allowed: bool,
+) {
+	assert_eq!(events::require_declared(&script(effects)).is_ok(), allowed);
 }
 
 #[rstest]
@@ -78,4 +82,47 @@ fn a_key_belongs_to_its_caller_and_its_target() {
 		)
 	};
 	assert_ne!(of("acme"), of("globex"), "alice is another person there");
+}
+
+#[rstest]
+fn a_notices_key_belongs_to_its_recipient_and_its_duty() {
+	let call = |duty, invocation| AppCallerScope {
+		duty_id: Some(Uuid::from_u128(duty)),
+		invocation_id: Some(Uuid::from_u128(invocation)),
+		run_id: Some(Uuid::from_u128(invocation)),
+		..script(&["notify"])
+	};
+	let id = |scope: &AppCallerScope, tenant, recipient| {
+		notice_id(scope, tenant, recipient, "k").unwrap()
+	};
+	let first = id(&call(1, 1), "acme", "alice");
+
+	assert_eq!(first, id(&call(1, 2), "acme", "alice"));
+	assert_ne!(first, id(&call(2, 1), "acme", "alice"));
+	assert_ne!(first, id(&call(1, 1), "acme", "bob"));
+	assert_ne!(first, id(&call(1, 1), "beta", "alice"));
+	assert!(notice_id(&call(1, 1), "acme", "alice", " ").is_err());
+}
+
+#[rstest]
+fn a_viewers_key_belongs_to_one_app_and_one_placement() {
+	let screen = |app: &str, version: &str, placement| AppCallerScope {
+		app: Some(aidash_domain::registry::EntityRef {
+			id: app.into(),
+			version: version.into(),
+		}),
+		placement: Some(aidash_domain::app_api::PlacementScope::Node {
+			placement_id: Some(Uuid::from_u128(placement)),
+			node: NodeName::parse("calm-river-abcd1234").unwrap(),
+		}),
+		..script(&["agent:*"])
+	};
+	let id = |scope: &AppCallerScope| {
+		keyed_id("agent-thread", scope, ("acme", "alice"), &["default", "k"])
+	};
+	let first = id(&screen("acme.board", "1.0.0", 1));
+
+	assert_eq!(first, id(&screen("acme.board", "1.1.0", 1)));
+	assert_ne!(first, id(&screen("acme.queue", "1.0.0", 1)));
+	assert_ne!(first, id(&screen("acme.board", "1.0.0", 2)));
 }

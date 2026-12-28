@@ -23,41 +23,39 @@ mod registry_fixtures {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await
 	}
 }
 
@@ -1189,8 +1187,9 @@ impl WorkerAuthority {
 		let mut call = if let Some(step) = step {
 			step.call(outside).await?
 		} else {
-			let access =
-				crate::authorization::peer::admission::card_replay_lease(outside, f, run).await?;
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
 			replay = Self::new(
 				f.store.clone(),
 				run.clone(),
@@ -1237,7 +1236,8 @@ impl WorkerAuthority {
 				} else {
 					call.install(
 						crate::authorization::peer::admission::card_replay_lease(outside, f, run)
-							.await?,
+							.await?
+							.detach(),
 					);
 				}
 				return result.map(|_| ());
@@ -2072,8 +2072,32 @@ async fn invoke_with_recovery_files(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
-		.await
+	let output =
+		team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+			.await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call

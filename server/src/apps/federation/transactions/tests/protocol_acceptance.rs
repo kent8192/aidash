@@ -6,6 +6,7 @@ mod sender_schedule;
 #[path = "../../../execution/tests/support/worker_process.rs"]
 mod worker_process;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	Error,
@@ -1227,28 +1228,18 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 	let (a, b, mut manifest, wa, _wb) = pair;
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","bindings":[],"remove_default":[]}})).unwrap();
 	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
-	test_root(async |outside| {
-		b.f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		b.f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				agent.clone(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&b.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		model,
+	)
+	.await;
+	crate::common::register_entry(
+		&b.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		agent.clone(),
+	)
+	.await;
 
 	let owner = qualified_agent(&b.node_address(), &agent.id, &agent.version);
 	let task =

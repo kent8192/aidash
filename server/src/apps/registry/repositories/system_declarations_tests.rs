@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::authorization::{Authorization, catalog, identity::Actor};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::egress_tests::statements::recorded;
 use crate::store::Store;

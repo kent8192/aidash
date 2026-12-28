@@ -1,7 +1,9 @@
 #![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::{Alias, ExprTrait as _, Query};
@@ -67,9 +69,7 @@ async fn lease_clock(pool: &sqlx::PgPool, run: Uuid, until: &str) {
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_lease_after_input_ledger_admission(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -340,9 +340,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 #[rstest::rstest]
 #[tokio::test]
 async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenced(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -411,9 +409,7 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -566,9 +562,7 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 #[rstest::rstest]
 #[tokio::test]
 async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -641,9 +635,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 #[rstest::rstest]
 #[tokio::test]
 async fn messages_accepted_during_and_after_inference_are_seen_before_completion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[from(notification)] entered: Arc<Notify>,
 	#[from(notification)] release: Arc<Notify>,
 	#[from(upstream_fixtures::hits)] _calls: Arc<AtomicUsize>,
@@ -951,9 +943,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 #[rstest::rstest]
 #[tokio::test]
 async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1032,9 +1022,7 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 #[case::node_deletion(true)]
 #[tokio::test]
 async fn the_commit_fence_persists_the_completion_basis(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] delete_node: bool,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
@@ -1231,9 +1219,7 @@ async fn the_commit_fence_persists_the_completion_basis(
 #[case::ordinary_cancel_lost_ack(true, "FAILED", true)]
 #[tokio::test]
 async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] task_already_failed: bool,
 	#[case] terminal_status: &str,
 	#[case] ordinary: bool,
@@ -1549,9 +1535,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1686,9 +1670,7 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 async fn rejected_catchup_summary_consumes_one_step(
 	#[case] response_text: &str,
 	#[case] oversized: bool,
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1771,9 +1753,7 @@ async fn rejected_catchup_summary_consumes_one_step(
 #[rstest::rstest]
 #[tokio::test]
 async fn empty_media_observation_consumes_a_step(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1831,9 +1811,7 @@ async fn empty_media_observation_consumes_a_step(
 #[rstest::rstest]
 #[tokio::test]
 async fn reference_only_inputs_suppress_uninformed_tool_calls(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1948,9 +1926,7 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 #[rstest::rstest]
 #[tokio::test]
 async fn effects_recheck_input_sequence_under_the_run_lock(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2096,9 +2072,7 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 #[rstest::rstest]
 #[tokio::test]
 async fn channel_messages_a_local_run_publishes_record_that_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2142,9 +2116,7 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_message_key_replayed_for_another_run_is_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: a Run has published a message under a key.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2204,9 +2176,7 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 #[rstest::rstest]
 #[tokio::test]
 async fn run_message_limit_rejects_oversized_input_before_recording_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2251,9 +2221,7 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 #[rstest::rstest]
 #[tokio::test]
 async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_and_limits(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2459,9 +2427,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 #[rstest::rstest]
 #[tokio::test]
 async fn scoped_run_never_infers_from_an_unreadable_message(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2519,9 +2485,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 #[rstest::rstest]
 #[tokio::test]
 async fn queued_terminal_transitions_reject_new_run_messages(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2601,9 +2565,7 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 #[rstest::rstest]
 #[tokio::test]
 async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2668,9 +2630,7 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 #[rstest::rstest]
 #[tokio::test]
 async fn expired_worker_lease_cannot_begin_final_completion(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -2784,9 +2744,7 @@ fn finalization_router(
 #[rstest::rstest]
 #[tokio::test]
 async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
@@ -2898,9 +2856,7 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 #[rstest::rstest]
 #[tokio::test]
 async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 
@@ -3045,9 +3001,7 @@ async fn worker_publishes_mixed_text_and_tools_under_active_step_lease(
 #[rstest::rstest]
 #[tokio::test]
 async fn paused_step_publication_fences_newer_input_and_drains_disposal_before_lease_release(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::Expr;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};

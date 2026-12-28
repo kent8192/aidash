@@ -309,182 +309,87 @@ impl TeamToolRefusal {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
 
-	#[rstest]
-	#[case::exchange_thread_unreadable(
-		TeamToolRefusal::ExchangeThreadUnreadable { words: "w".into() },
-		"handoff_exchange_thread_unreadable",
-		"The work was not handed over: the recipient, quoted here, cannot read the exchange Thread."
-	)]
-	#[case::recipient_memory_unreadable(
-		TeamToolRefusal::RecipientMemoryUnreadable { words: "w".into() },
-		"handoff_memory_unreadable",
-		"The work was not handed over: the recipient cannot read a Built-in Memory fact that a member Run recalled, both quoted here. That member Run keeps the fact for as long as it lasts."
-	)]
-	#[case::recipient_dependency_unreadable(
-		TeamToolRefusal::RecipientDependencyUnreadable { words: "w".into() },
-		"handoff_dependency_unreadable",
-		"The work was not handed over: the recipient cannot read something the work depends on; both are quoted here."
-	)]
-	#[case::topology_not_applied(
-		TeamToolRefusal::TopologyNotApplied { words: "w".into() },
-		"topology_not_applied",
-		"The Topology was not applied; the result of applying it is quoted here."
-	)]
-	#[case::configurator_fixed(
-		TeamToolRefusal::ConfiguratorFixed,
-		"configurator_topology_fixed",
-		"The Tenant Configurator has a fixed Topology."
-	)]
-	#[case::playbooks_chosen(
-		TeamToolRefusal::PlaybooksChosen,
-		"playbooks_already_chosen",
-		"The requester already chose this Thread's Playbooks."
-	)]
-	#[case::saved_team_not_single(
-		TeamToolRefusal::SavedTeamNotSingle,
-		"saved_team_not_one_topology",
-		"A saved team describes a single Topology."
-	)]
-	#[case::goal_not_agreed(
-		TeamToolRefusal::GoalNotAgreed,
-		"goal_not_agreed",
-		"The Goal is not yet agreed with the requester."
-	)]
-	#[case::task_plan_active(
-		TeamToolRefusal::TaskPlanActive,
-		"task_plan_has_active_tasks",
-		"The Task Plan has active Tasks, so this work belongs in the Task Plan."
-	)]
-	#[case::team_stopped_use_plan(
-		TeamToolRefusal::TeamStoppedUsePlan,
-		"team_stopped",
-		"This Thread's team was stopped."
-	)]
-	#[case::migration_without_topology(
-		TeamToolRefusal::MigrationWithoutTopology,
-		"migration_without_topology",
-		"No initial Topology is applied, so there is nothing to migrate."
-	)]
-	#[case::handoff_without_team(
-		TeamToolRefusal::HandoffWithoutTeam,
-		"handoff_without_team",
-		"No team is created, so there is nothing to hand work over to."
-	)]
-	#[case::why_not_rewritten(
-		TeamToolRefusal::WhyNotRewritten { words: "w".into() },
-		"why_not_rewritten",
-		"The why of the entry quoted here changed without a new text."
-	)]
-	#[case::request_or_evidence_missing(
-		TeamToolRefusal::RequestOrEvidenceMissing,
-		"change_without_request_or_evidence",
-		"The change names neither the Topology Request message behind it nor a migration with new evidence."
-	)]
-	#[case::request_missing(
-		TeamToolRefusal::RequestMissing,
-		"change_without_request",
-		"The change does not name the Topology Request message behind it."
-	)]
-	#[case::request_unavailable(
-		TeamToolRefusal::RequestUnavailable,
-		"topology_request_unavailable",
-		"The Topology Request is not available in this Card."
-	)]
-	#[case::team_why_not_rewritten(
-		TeamToolRefusal::TeamWhyNotRewritten,
-		"team_why_not_rewritten",
-		"The team changed without a new why."
-	)]
-	#[case::team_of_other_conductor(
-		TeamToolRefusal::TeamOfOtherConductor { thread: Uuid::nil(), revision: 1 },
-		"team_of_other_conductor",
-		"The team on Thread 00000000-0000-0000-0000-000000000000 belongs to another Conductor Run. Its current document is revision 1; applying it again lets work be handed over."
-	)]
-	#[case::team_has_ended_member(
-		TeamToolRefusal::TeamHasEndedMember { thread: Uuid::nil(), revision: 1, words: "w".into() },
-		"team_has_ended_member",
-		"The team placed directly on Thread 00000000-0000-0000-0000-000000000000 has an ended member, quoted here. Its current document is revision 1; applying it again lets work be handed over."
-	)]
-	#[case::simultaneous_questions(
-		TeamToolRefusal::SimultaneousQuestions,
-		"handoff_simultaneous_questions",
-		"More than one human question is pending, so the work is not handed over until they are resolved."
-	)]
-	#[case::no_successor_for_answer(
-		TeamToolRefusal::NoSuccessorForAnswer,
-		"handoff_no_successor_for_answer",
-		"No successor can receive the pending human answer yet."
-	)]
-	#[case::record_outside_thread(
-		TeamToolRefusal::RecordOutsideThread { words: "w".into() },
-		"record_outside_thread",
-		"The record quoted here is not in the Thread this call reads. A thread_id of a Subnode this Run created, or of a member of its Task Plan, reads another Thread."
-	)]
-	#[case::record_in_creator_thread(
-		TeamToolRefusal::RecordInCreatorThread,
-		"record_in_creator_thread",
-		"That record is in the Thread of the Agent that created this Subnode, which members cannot read. The creator can put what a member needs in the Task or the Subnode Workspace."
-	)]
-	#[case::rejected(
-		TeamToolRefusal::Rejected { words: "w".into() },
-		"team_action_refused",
-		"The team did not accept the action; the reason is quoted here."
-	)]
-	#[case::result_unreadable(
-		TeamToolRefusal::ResultUnreadable { message: Uuid::nil(), words: "w".into() },
-		"entry_result_unreadable",
-		"An Entry Point, quoted here, cannot read the confirmed result 00000000-0000-0000-0000-000000000000."
-	)]
-	#[case::external_item_unanswerable(
-		TeamToolRefusal::ExternalItemUnanswerable { words: "w".into() },
-		"external_item_request_unavailable",
-		"The request in the Work Queue item cannot be answered; the reason is quoted here."
-	)]
-	#[case::result_not_from_exit_point(
-		TeamToolRefusal::ResultNotFromExitPoint,
-		"result_not_from_exit_point",
-		"Only a planned Task's Exit Point can confirm a result."
-	)]
-	#[case::file_recipient_not_related(
-		TeamToolRefusal::FileRecipientNotRelated,
-		"file_recipient_not_related",
-		"Files are exchanged only with a local recipient on a declared relationship."
-	)]
-	#[case::file_recipient_without_run(
-		TeamToolRefusal::FileRecipientWithoutRun { words: "w".into() },
-		"file_recipient_without_run",
-		"The file recipient, quoted here, has no local Run."
-	)]
-	#[case::team_stopped(
-		TeamToolRefusal::TeamStopped,
-		"team_has_stopped",
-		"This team has stopped."
-	)]
-	#[case::ask_into_queue(
-		TeamToolRefusal::AskIntoQueue,
-		"ask_into_work_queue",
-		"An ask does not cross into a Work Queue from outside."
-	)]
-	#[case::output_outside_item(
-		TeamToolRefusal::OutputOutsideItem,
-		"queue_output_outside_item",
-		"Work Queue outputs are written in the item's assigned directory."
-	)]
-	#[case::reply_cannot_attach(
-		TeamToolRefusal::ReplyCannotAttach,
-		"reply_cannot_attach_files",
-		"Only a Thread writer can attach files to this reply. A reply without files is accepted."
-	)]
-	fn a_refusal_has_its_own_code_and_text(
-		#[case] refusal: TeamToolRefusal,
-		#[case] code: &str,
-		#[case] message: &str,
-	) {
-		let explanation = refusal.explain();
-
-		assert_eq!(explanation.code().as_str(), code);
-		assert_eq!(explanation.message().as_str(), message);
+	refusal_cases! { a_refusal_has_its_own_code_and_text(TeamToolRefusal);
+		exchange_thread_unreadable: TeamToolRefusal::ExchangeThreadUnreadable { words: "w".into() } =>
+			"handoff_exchange_thread_unreadable",
+			"The work was not handed over: the recipient, quoted here, cannot read the exchange Thread.";
+		recipient_memory_unreadable: TeamToolRefusal::RecipientMemoryUnreadable { words: "w".into() } =>
+			"handoff_memory_unreadable",
+			"The work was not handed over: the recipient cannot read a Built-in Memory fact that a member Run recalled, both quoted here. That member Run keeps the fact for as long as it lasts.";
+		recipient_dependency_unreadable: TeamToolRefusal::RecipientDependencyUnreadable { words: "w".into() } =>
+			"handoff_dependency_unreadable",
+			"The work was not handed over: the recipient cannot read something the work depends on; both are quoted here.";
+		topology_not_applied: TeamToolRefusal::TopologyNotApplied { words: "w".into() } =>
+			"topology_not_applied", "The Topology was not applied; the result of applying it is quoted here.";
+		configurator_fixed: TeamToolRefusal::ConfiguratorFixed =>
+			"configurator_topology_fixed", "The Tenant Configurator has a fixed Topology.";
+		playbooks_chosen: TeamToolRefusal::PlaybooksChosen =>
+			"playbooks_already_chosen", "The requester already chose this Thread's Playbooks.";
+		saved_team_not_single: TeamToolRefusal::SavedTeamNotSingle =>
+			"saved_team_not_one_topology", "A saved team describes a single Topology.";
+		goal_not_agreed: TeamToolRefusal::GoalNotAgreed =>
+			"goal_not_agreed", "The Goal is not yet agreed with the requester.";
+		task_plan_active: TeamToolRefusal::TaskPlanActive =>
+			"task_plan_has_active_tasks",
+			"The Task Plan has active Tasks, so this work belongs in the Task Plan.";
+		team_stopped_use_plan: TeamToolRefusal::TeamStoppedUsePlan =>
+			"team_stopped", "This Thread's team was stopped.";
+		migration_without_topology: TeamToolRefusal::MigrationWithoutTopology =>
+			"migration_without_topology", "No initial Topology is applied, so there is nothing to migrate.";
+		handoff_without_team: TeamToolRefusal::HandoffWithoutTeam =>
+			"handoff_without_team", "No team is created, so there is nothing to hand work over to.";
+		why_not_rewritten: TeamToolRefusal::WhyNotRewritten { words: "w".into() } =>
+			"why_not_rewritten", "The why of the entry quoted here changed without a new text.";
+		request_or_evidence_missing: TeamToolRefusal::RequestOrEvidenceMissing =>
+			"change_without_request_or_evidence",
+			"The change names neither the Topology Request message behind it nor a migration with new evidence.";
+		request_missing: TeamToolRefusal::RequestMissing =>
+			"change_without_request", "The change does not name the Topology Request message behind it.";
+		request_unavailable: TeamToolRefusal::RequestUnavailable =>
+			"topology_request_unavailable", "The Topology Request is not available in this Card.";
+		team_why_not_rewritten: TeamToolRefusal::TeamWhyNotRewritten =>
+			"team_why_not_rewritten", "The team changed without a new why.";
+		team_of_other_conductor: TeamToolRefusal::TeamOfOtherConductor { thread: Uuid::nil(), revision: 1 } =>
+			"team_of_other_conductor",
+			"The team on Thread 00000000-0000-0000-0000-000000000000 belongs to another Conductor Run. Its current document is revision 1; applying it again lets work be handed over.";
+		team_has_ended_member: TeamToolRefusal::TeamHasEndedMember { thread: Uuid::nil(), revision: 1, words: "w".into() } =>
+			"team_has_ended_member",
+			"The team placed directly on Thread 00000000-0000-0000-0000-000000000000 has an ended member, quoted here. Its current document is revision 1; applying it again lets work be handed over.";
+		simultaneous_questions: TeamToolRefusal::SimultaneousQuestions =>
+			"handoff_simultaneous_questions",
+			"More than one human question is pending, so the work is not handed over until they are resolved.";
+		no_successor_for_answer: TeamToolRefusal::NoSuccessorForAnswer =>
+			"handoff_no_successor_for_answer", "No successor can receive the pending human answer yet.";
+		record_outside_thread: TeamToolRefusal::RecordOutsideThread { words: "w".into() } =>
+			"record_outside_thread",
+			"The record quoted here is not in the Thread this call reads. A thread_id of a Subnode this Run created, or of a member of its Task Plan, reads another Thread.";
+		record_in_creator_thread: TeamToolRefusal::RecordInCreatorThread =>
+			"record_in_creator_thread",
+			"That record is in the Thread of the Agent that created this Subnode, which members cannot read. The creator can put what a member needs in the Task or the Subnode Workspace.";
+		rejected: TeamToolRefusal::Rejected { words: "w".into() } =>
+			"team_action_refused", "The team did not accept the action; the reason is quoted here.";
+		result_unreadable: TeamToolRefusal::ResultUnreadable { message: Uuid::nil(), words: "w".into() } =>
+			"entry_result_unreadable",
+			"An Entry Point, quoted here, cannot read the confirmed result 00000000-0000-0000-0000-000000000000.";
+		external_item_unanswerable: TeamToolRefusal::ExternalItemUnanswerable { words: "w".into() } =>
+			"external_item_request_unavailable",
+			"The request in the Work Queue item cannot be answered; the reason is quoted here.";
+		result_not_from_exit_point: TeamToolRefusal::ResultNotFromExitPoint =>
+			"result_not_from_exit_point", "Only a planned Task's Exit Point can confirm a result.";
+		file_recipient_not_related: TeamToolRefusal::FileRecipientNotRelated =>
+			"file_recipient_not_related",
+			"Files are exchanged only with a local recipient on a declared relationship.";
+		file_recipient_without_run: TeamToolRefusal::FileRecipientWithoutRun { words: "w".into() } =>
+			"file_recipient_without_run", "The file recipient, quoted here, has no local Run.";
+		team_stopped: TeamToolRefusal::TeamStopped =>
+			"team_has_stopped", "This team has stopped.";
+		ask_into_queue: TeamToolRefusal::AskIntoQueue =>
+			"ask_into_work_queue", "An ask does not cross into a Work Queue from outside.";
+		output_outside_item: TeamToolRefusal::OutputOutsideItem =>
+			"queue_output_outside_item", "Work Queue outputs are written in the item's assigned directory.";
+		reply_cannot_attach: TeamToolRefusal::ReplyCannotAttach =>
+			"reply_cannot_attach_files",
+			"Only a Thread writer can attach files to this reply. A reply without files is accepted.";
 	}
 }

@@ -1,4 +1,5 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod app_pods;
 pub mod cache;
 pub mod lineage;
 pub mod reporting;

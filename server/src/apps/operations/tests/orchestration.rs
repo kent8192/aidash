@@ -3,6 +3,7 @@
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::execution::services::lifecycle::ProcessLifecycle;
+use aidash_server::database::fixture::PoolFixture as _;
 
 use futures_util::FutureExt;
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
@@ -310,11 +311,7 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	.await
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	common::tenant_root(&f, "other").await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
@@ -477,11 +474,7 @@ async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the
 	.await
 	.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
 

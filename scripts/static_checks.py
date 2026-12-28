@@ -2248,6 +2248,7 @@ ROOTS_ON_OTHER_TASKS = {
     ("server/src/apps/identity/services/credential_cells.rs", "open_revocation"),
     ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"),
     ("server/src/database/cells.rs", "refresh"),
+    ("server/src/database/cells.rs", "thread"),
 }
 
 
@@ -2425,6 +2426,50 @@ def check_one_root_per_task(root, other_tasks=frozenset(ROOTS_ON_OTHER_TASKS)):
                         f"{rel.as_posix()}:{line}: {name} takes the token and opens another root "
                         f"({found[0].rstrip('( ')}); pass the token on, or give the work a task of its own (ADR 0234)"
                     )
+    return errors
+
+
+# Test support that production never compiles, outside the paths `is_test_rs` knows.
+FIXTURE_OPENER_FILES = frozenset(
+    {
+        "server/src/database/fixture.rs",
+        "server/src/apps/identity/services/execution/testing.rs",
+        "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs",
+        # `#[cfg(test)] mod contention;` in `server/src/apps/knowledge/repositories.rs`.
+        "server/src/apps/knowledge/repositories/contention.rs",
+    }
+)
+FIXTURE_METHOD_DEF_FILES = frozenset({"server/src/database/native.rs"})
+FIXTURE_METHOD_OPENER = re.compile(r"\b(?:begin_elsewhere|fixture_driver)\b")
+FIXTURE_OPENER = re.compile(
+    r"\b(?:PoolFixture|AccessFixture|fixture\s*::\s*\*|database\s*::\s*fixture"
+    r"|begin_elsewhere|fixture_driver)\b"
+)
+
+
+def check_fixture_openers(root):
+    """ADR 0234: production code opens no transaction without the token, so it
+    does not import the tests' openers or call Pool's debug-only fixture
+    methods (`begin_elsewhere`, `fixture_driver`). A debug build compiles them,
+    so only a release build would refuse them.
+    """
+    errors = []
+    for base in ("server/src", "enterprise"):
+        for path in sorted((root / base).rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel) or rel in FIXTURE_OPENER_FILES or "target/" in rel:
+                continue
+            raw = path.read_text()
+            if not FIXTURE_OPENER.search(raw):
+                continue
+            _, code = _strip_test_items(*_scan_rust_lex(raw))
+            for match in FIXTURE_OPENER.finditer(code):
+                if rel in FIXTURE_METHOD_DEF_FILES and FIXTURE_METHOD_OPENER.fullmatch(match[0]):
+                    continue
+                errors.append(
+                    f"{rel}:{code.count(chr(10), 0, match.start()) + 1}: {match[0]} opens a transaction without the "
+                    f"token; production code opens with `begin_with` or `scoped_with` (ADR 0234)"
+                )
     return errors
 
 
@@ -2959,12 +3004,21 @@ OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/tenant_apps/pod_runtime.rs", "run"): 1,
     ("server/src/apps/collections/app_api_script/model.rs", "generate_with_model"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "admit_app_api"): 1,
     ("server/src/apps/execution/repositories/scope_egress.rs", "app_api_active"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app_events"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "app_touch"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "next"): 1,
+    ("server/src/apps/tenant_apps/tools.rs", "execute"): 1,
+    ("server/src/apps/tenant_apps/views.rs", "rooted"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "effects"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "tests"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "invocations"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "data_flows"): 1,
+    ("server/src/apps/registry/views/script_tools.rs", "decide_data_flow"): 1,
     ("server/src/apps/registry/views/script_tools.rs", "try_script"): 1,
     ("enterprise/server/src/billing/service.rs", "change_tier"): 1,
     ("enterprise/server/src/billing/service.rs", "consent"): 1,
@@ -3515,6 +3569,8 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/bootstrap/workload/attachment.rs", "handle"): 2,
     ("server/src/database/cells.rs", "follow"): 1,
     ("server/src/database/cells.rs", "refresh"): 1,
+    ("server/src/database/cells.rs", "thread"): 1,
+    ("server/src/database/contention.rs", "sample_holder"): 1,
     ("server/src/database/provider_io.rs", "test_root"): 1,
 }
 OUTSIDE_TX_HINT_TOKENS = (
@@ -3834,14 +3890,14 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
         ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
     },
-    "inside the transaction that reads their row (#2015 8f-3)": {
+    "inside the transaction that reads their row (#2267)": {
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
         ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
-    "between the writes of one transaction (#2015 8f-3)": {
+    "between the writes of one transaction (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
@@ -3858,7 +3914,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
         ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
     },
-    "the untyped reads the entries above go through (#2015 8f-3)": {
+    "the untyped reads the entries above go through (#2267)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
     },
@@ -3932,6 +3988,9 @@ TASK_ISOLATION_KINDS = frozenset(
 TASK_ISOLATION_PREFILTER = re.compile(
     r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
     r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|serializable_in_cell|allow-same-task-mux"
+    # What `TASK_TX_OWNER_RE` matches without one of the words above.
+    r"|unlent|run_atomic|scoped_disposing|Opening|detach|into_unheld"
+    r"|fixture_driver|opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside"
 )
 TASK_MUX_RE = re.compile(
     r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
@@ -4014,15 +4073,31 @@ TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\b" + _TASK_INDEPENDENT_NAME_RE
 # are not owners.
 _TASK_BEGIN_NAMES_RE = (
     r"(?:begin_serializable|begin_with_isolation|begin_audit|begin_under_lease"
-    r"|begin_in_cell|serializable_in_cell)"
+    r"|begin_in_cell|serializable_in_cell"
+    # The private steps under them, which open without a token of their own.
+    r"|open_unlent|open_read_only_unlent|scoped_disposing|run_atomic|run_atomic_write)"
 )
 _TASK_BEGIN_RE = r"\s*\.\s*begin\s*\("
+_TASK_TX_OWNER_HELPER_RE = (
+    r"(?:begin_elsewhere|fixture_driver"
+    r"|opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside)"
+)
 TASK_TX_OWNER_RE = re.compile(
     r"\b(?:[a-zA-Z_]\w*_pool|pool|connection|conn)\s*\.\s*begin\s*\("
     r"|(?:\b\w+\s*)?\.\s*" + _TASK_BEGIN_NAMES_RE + r"\s*\("
     r"|\bself\s*\.\s*begin\s*\((?:[^,()]|\([^()]*\))*\)"
     r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin\s*\("
     r"|\b(?:NativeAccess|Access|Lease|Pool)\s*::\s*begin\w*\s*\("
+    # Leave to open, made up instead of taken from the token.
+    r"|\bOpening\s*::\s*(?:lent|fixture)\s*\("
+    # Debug-only fixture openers on Pool (ADR 0234).
+    r"|\.\s*(?:begin_elsewhere|fixture_driver)\s*\("
+    r"|(?<![.\w])(?<!fn\s)(?:begin_elsewhere|fixture_driver)\b(?!\s*:)"
+    # Generic exceptional opener helpers (ADR 0234): restrict call sites, not just definitions.
+    r"|\.\s*(?:scoped_beside|atomic_beside)\s*\("
+    r"|(?<![.\w])(?<!fn\s)(?:opening_in_other_cell|opening_under_lease|scoped_beside|atomic_beside)\b"
+    # The transaction outlives the loan of the token that opened it.
+    r"|\.\s*(?:detach|into_unheld)\s*\(\s*\)|\b(?:Open\s*::\s*detach|Held\s*::\s*into_unheld)\b"
 )
 # A pool under another name: a local bound to a pool or to `Pool::...(...)`, or a
 # `Pool` parameter or field.
@@ -4373,6 +4448,10 @@ def _task_isolation_import_hits(wo):
                 statement.group(1) or local != item
             ):
                 hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
+            if re.fullmatch(_TASK_TX_OWNER_HELPER_RE, item) and (
+                local != item or (statement.group(1) and tuple(path) != ("ownership", item))
+            ):
+                hits.append(("tx-owner", statement.start(), f"use {item} as {local}"))
             if path[0] == "tokio" and re.fullmatch(_TASK_SPAWN_NAME_RE, item):
                 spawns.add(local)
             elif path == ("tokio", "task") or (path == ("tokio",) and local != "tokio"):
@@ -4460,6 +4539,8 @@ def _scan_task_isolation_hits(wo):
             raw_hits.append(("independent-root", match.start(), match.group(0)))
     begin_ends = set()
     for match in TASK_TX_OWNER_RE.finditer(wo):
+        if any(start <= match.start() < end for start, end in use_spans):
+            continue
         begin_ends.add(match.end())
         raw_hits.append(("tx-owner", match.start(), re.sub(r"\s+", " ", match.group(0))))
     pools = {next(g for g in m.groups() if g) for m in TASK_POOL_BIND_RE.finditer(wo)}
@@ -5884,6 +5965,49 @@ def check_transient_retries(root):
     return errors
 
 
+def check_side_effect_states(root):
+    """Catch raw predicates at the Operation and Approval persistence seams (#1934)."""
+    errors = []
+    rules = []
+    for table, receiver, variants in [
+        ("core_operations", "op|operation", "prepared|submitted|running|cancelling|completed|failed|cancelled|withdrawn|uncertain"),
+        ("approvals", "approval", "pending|awaiting_home|approved|consumed|denied|revoked|closed|expired|blocked|attempted|active|completed|failed|uncertain"),
+    ]:
+        literal = rf"""["'](?:{variants})["']"""
+        predicate = (
+            r"(?:[!=]=?|,|\.(?:eq|ne|is_in|is_not_in)\s*\(\s*\[?)\s*"
+            rf"(?:(?:\w+::)*Expr::(?:value|val)\(\s*)?{literal}"
+        )
+        field = rf"\b(?:{receiver}|{table})\.state(?:\.as_str\(\))?\s*"
+        column = r'(?:Alias::new\(\s*)?"state"\s*\)*\s*'
+        rules.append((table, re.compile(field + predicate),
+                      re.compile(rf'"{table}"[^;]{{0,1200}}?{column}{predicate}'),
+                      re.compile(rf'(?:\b(?:record|row|self)\.state(?:\.as_str\(\))?\s*|{column}){predicate}')))
+    for rel in tracked(root, "server/src/*.rs", "crates/*/src/*.rs"):
+        if is_test_rs(rel) or "/migrations/" in rel:
+            continue
+        source = (root / rel).read_text()
+        if "state" not in source or not (
+            "core_operations" in source or "approvals" in source
+            or any(name in source for name in ("op.state", "operation.state", "approval.state"))
+            or re.search(r"/(?:operations|approvals)(?:/|\.rs$)", rel)
+        ):
+            continue
+        code = _without_test_module(strip_rust_comments(source))
+        for table, field, query, local in rules:
+            module = table.removeprefix("core_")
+            patterns = [field]
+            if f"/{module}/" in rel or rel.endswith(f"/{module}.rs"):
+                patterns.append(local)
+            else:
+                patterns.append(query)
+            for pattern in patterns:
+                for match in pattern.finditer(code):
+                    line = code.count("\n", 0, match.end()) + 1
+                    errors.append(f"{rel}:{line}: use a typed {table}.state predicate (#1934)")
+    return errors
+
+
 # ADR 0256. Count occurrences, not files. A second identical acquisition in
 # an existing repository is a new lock site. Delete entries as callers migrate.
 CORE_TABLES = (
@@ -7108,6 +7232,213 @@ def check_registry_policies(root):
         if (name, finding) not in found
     ]
     return errors
+TENANT_APP_TEMPLATE_REQUIRED_FILES = (
+    "app.json",
+    "server.ts",
+    "lib/html.ts",
+    "lib/htmx.ts",
+    "lib/page.ts",
+    "lib/router.ts",
+    "lib/app_api.ts",
+    "lib/forms.ts",
+    "lib/format.ts",
+    "api/queries.ts",
+    "api/client.ts",
+    "domain/model.ts",
+    "views/components.ts",
+    "views/main.ts",
+    "views/drawers.ts",
+    "routes/index.ts",
+    "routes/views.ts",
+    "routes/actions.ts",
+    "static/index.html",
+    "static/styles.css",
+    "tests/lib_test.ts",
+    "tests/server_test.ts",
+)
+
+# The helpers a built-in app copies from the template. They are the same bytes in
+# every app, so that a fix to one of them reaches all. An app's own helpers live beside.
+SHARED_TENANT_APP_LIBS = (
+    "html.ts", "htmx.ts", "page.ts", "router.ts", "app_api.ts", "forms.ts", "format.ts",
+)
+MAX_TENANT_APP_SERVER_LINES = 400
+
+
+def check_tenant_apps(root):
+    errors = []
+    template_dir = root / "apps" / "template"
+    if not template_dir.is_dir():
+        errors.append("apps/template: missing Tenant App template directory")
+    else:
+        for rel in TENANT_APP_TEMPLATE_REQUIRED_FILES:
+            if not (template_dir / rel).is_file():
+                errors.append(f"apps/template/{rel}: missing required template file")
+
+    app_dirs = []
+    if template_dir.is_dir():
+        app_dirs.append(("template", template_dir))
+    builtin_root = root / "apps" / "builtin"
+    if builtin_root.is_dir():
+        for entry in sorted(builtin_root.iterdir()):
+            if entry.is_dir() and (entry / "app.json").is_file():
+                app_dirs.append((entry.name, entry))
+
+    for _, app_dir in app_dirs:
+        rel_dir = app_dir.relative_to(root).as_posix()
+        for path in sorted(app_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: GraphQL files are forbidden in Tenant App packages"
+                )
+        server_path = app_dir / "server.ts"
+        if not server_path.is_file():
+            errors.append(f"{rel_dir}/server.ts: missing entrypoint")
+        else:
+            line_count = len(server_path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_TENANT_APP_SERVER_LINES:
+                errors.append(
+                    f"{rel_dir}/server.ts: {line_count} lines exceeds limit {MAX_TENANT_APP_SERVER_LINES}; split routes/views/api/lib following apps/template/"
+                )
+        for required_subdir in ("lib", "views", "routes", "static"):
+            if not (app_dir / required_subdir).is_dir():
+                errors.append(
+                    f"{rel_dir}/{required_subdir}: missing required modular directory (scaffold from apps/template/ via scripts/new-app.sh)"
+                )
+        for required_util in ("lib/html.ts", "lib/router.ts"):
+            if not (app_dir / required_util).is_file():
+                errors.append(
+                    f"{rel_dir}/{required_util}: missing required template utility (use auto-escaping html and URLPattern Router)"
+                )
+        for shared in SHARED_TENANT_APP_LIBS:
+            copy, original = app_dir / "lib" / shared, template_dir / "lib" / shared
+            if (
+                copy.is_file()
+                and original.is_file()
+                and copy.read_bytes() != original.read_bytes()
+            ):
+                errors.append(
+                    f"{rel_dir}/lib/{shared}: differs from apps/template/lib/{shared}; change the template and copy it"
+                )
+    return errors
+
+
+SCRIPT_TRANSPORT = "crates/aidash-domain/src/tool.rs"
+
+
+# This is a deliberately narrow static recognizer, not a SQL interpreter.
+# Pin the executable token shapes of the two known migrations (including the
+# backup/delegation statements). Only the real 0137 rejection guard's array may
+# vary. A change to the validator's control flow must update this checker.
+SCRIPT_DESCRIPTOR_BASE = "0140_script_tools_descriptor.sql"
+SCRIPT_DESCRIPTOR_WRAPPER = "0146_app_kind_and_tools.sql"
+SCRIPT_DESCRIPTOR_BASE_SHAPE = "2974a0f2f612ec68151f4b816b7ffb6089c7c34477c1fbd025f897d2af43c440"
+SCRIPT_DESCRIPTOR_WRAPPER_SHAPE = "7306bc589675a53ef7482698929792a707dbf7c70281b2af0382b292276f03bb"
+_SQL_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_]\w*|\$\w*\$|[^\s]""")
+_SQL_DOLLAR_TAG = re.compile(r"\$\w*\$")
+_SCRIPT_GUARD = re.compile(
+    r"\bOR \( transport - ARRAY \[ ((?:'[a-z_]+' , )*'[a-z_]+') \] : : text \[ \] \) < > '\{\}' : : jsonb\b"
+)
+
+
+def _descriptor_sql_tokens(sql):
+    """Preserve literals and executable tokens; discard actual SQL comments.
+
+    Recurse into dollar-quoted PL/pgSQL bodies, whose comments are SQL too.
+    Quoted values remain indivisible, so an arbitrary SELECT or literal cannot
+    masquerade as the rejection guard.
+    """
+    tokens = []
+    i = 0
+    while i < len(sql):
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = len(sql) if end < 0 else end + 1
+        elif sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth:
+                if i >= len(sql):
+                    raise ValueError("unterminated SQL comment")
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        else:
+            match = _SQL_TOKEN.match(sql, i)
+            if match is None:
+                raise ValueError("unknown SQL token")
+            token = match[0]
+            i = match.end()
+            if _SQL_DOLLAR_TAG.fullmatch(token):
+                end = sql.find(token, i)
+                if end < 0:
+                    raise ValueError("unterminated SQL body")
+                tokens.extend([token, *_descriptor_sql_tokens(sql[i:end]), token])
+                i = end + len(token)
+            elif token in {"'", '"'}:
+                raise ValueError("unterminated SQL quote")
+            else:
+                tokens.append(token)
+    return tokens
+
+
+def _descriptor_shape(tokens):
+    return hashlib.sha256(tokens.encode()).hexdigest()
+
+
+def check_script_descriptor(root):
+    """Check keys accepted by the current, recognized Script validator chain."""
+    path = root / SCRIPT_TRANSPORT
+    source = path.read_text(encoding="utf-8") if path.is_file() else ""
+    variant = re.search(r"^\tScript \{\n(.*?)^\t\},", source, re.M | re.S)
+    if variant is None:
+        return [f"{SCRIPT_TRANSPORT}: the Script transport is no longer here; update this check"]
+    known = set()
+    failures = []
+    forward = root / "server/migrations/registry/sql/forward"
+    for sql in sorted(forward.glob("*.sql")):
+        if sql.name < SCRIPT_DESCRIPTOR_BASE:
+            continue
+        try:
+            tokens = " ".join(_descriptor_sql_tokens(sql.read_text(encoding="utf-8")))
+        except ValueError as error:
+            failures.append(f"{sql.name}: cannot recognize descriptor SQL: {error}")
+            continue
+        if sql.name == SCRIPT_DESCRIPTOR_BASE:
+            guards = list(_SCRIPT_GUARD.finditer(tokens))
+            if len(guards) == 1:
+                guard = guards[0]
+                shape = tokens[:guard.start(1)] + "<allowed_keys>" + tokens[guard.end(1):]
+                if _descriptor_shape(shape) == SCRIPT_DESCRIPTOR_BASE_SHAPE:
+                    known = set(re.findall(r"'([a-z_]+)'", guard[1]))
+                    continue
+            failures.append(f"{sql.name}: unrecognized Script descriptor rejection guard; update this check")
+        elif sql.name == SCRIPT_DESCRIPTOR_WRAPPER:
+            if _descriptor_shape(tokens) == SCRIPT_DESCRIPTOR_WRAPPER_SHAPE and known:
+                # 0141 checks that data_flows is an array, strips that key, and
+                # delegates to a backup of the preceding validator.
+                known.add("data_flows")
+            else:
+                failures.append(f"{sql.name}: unrecognized Script descriptor strip/delegate chain; update this check")
+        elif re.search(r"\baidash_descriptor_\w+\b|\bEXECUTE\b", tokens, re.I):
+            # Later changes to the validator or opaque dynamic SQL may override
+            # or bypass the checked chain. Do not credit any older allowlist.
+            failures.append(f"{sql.name}: unrecognized later descriptor SQL; update this check")
+    return failures + [
+        f"{SCRIPT_TRANSPORT}: no registry migration lets aidash_descriptor_is_valid accept"
+        f" the Script transport key `{field}`"
+        for field in re.findall(r"^\t\t([a-z_]+):", variant[1], re.M)
+        if field not in known
+    ]
+
+
 ORM_QUERY_BASELINE = "scripts/orm_query_baseline.json"
 ORM_QUERY_START = re.compile(r"\bQuery::(select|insert|update|delete)\s*\(\s*\)")
 ORM_MODEL_ATTRIBUTE = re.compile(r"#\[\s*(?:reinhardt::)?model\s*\(")
@@ -7727,6 +8058,7 @@ def check_graphql_serial_resolvers(root):
 
 CHECKS = {
     "gateway-grants": check_gateway_grants,
+    "side-effect-states": check_side_effect_states,
     "egress-scope-forwarding": check_egress_scope_forwarding,
     "graphql-serial-resolvers": check_graphql_serial_resolvers,
     "da-revocation": check_da_revocation,
@@ -7748,6 +8080,7 @@ CHECKS = {
     "lock-waits": check_lock_waits,
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
+    "fixture-openers": check_fixture_openers,
     "one-root-per-task": check_one_root_per_task,
     "outside-tx-roots": check_outside_tx_roots,
     "held-blob-io": check_held_blob_io,
@@ -7799,7 +8132,9 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "tenant-apps": check_tenant_apps,
     "registry-policies": check_registry_policies,
+    "script-descriptor": check_script_descriptor,
 }
 
 

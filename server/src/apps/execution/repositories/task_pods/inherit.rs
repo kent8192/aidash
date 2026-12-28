@@ -17,7 +17,7 @@ use super::{
 use crate::{
 	Error, Result,
 	apps::execution::{
-		models::task_pods::{LayerCheckpoint, SpaceBaseVersion, TaskLayer},
+		models::task_pods::{LayerCheckpoint, SpaceBaseVersion, TaskLayer, TaskPod},
 		repositories::blob_fencing::staging::Purpose,
 	},
 	database::native::Transaction,
@@ -26,7 +26,7 @@ use crate::{
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
 use aidash_domain::{
 	capabilities::Digest,
-	scratch::lifecycle::{CheckpointState, Event, MaterializationError},
+	scratch::lifecycle::{CheckpointState, Event, MaterializationError, PodState},
 };
 use chrono::Utc;
 use reinhardt::{core::exception::Error as DbError, db::orm::Model};
@@ -151,6 +151,10 @@ pub(super) enum Lower {
 	Stored(SpaceBaseVersion),
 }
 
+// Keep the recovered payload out of every placement variant.
+#[cfg(test)]
+const _: () = assert!(std::mem::size_of::<Lower>() < 256);
+
 #[derive(Clone, Debug)]
 pub(super) struct RecoveredLower {
 	base: SpaceBaseVersion,
@@ -249,6 +253,17 @@ impl Prepared {
 	}
 }
 
+/// Whether `layer` holds a volume whose Pod is still live before its
+/// `claim_uid` is recorded (from `EnsurePod` or `PodStarted`). Until that
+/// claim arrives — or the Pod ends without one — the volume may already exist
+/// on the Runner, so inheritance waits instead of starting empty.
+fn awaiting_claim(layer: &TaskLayer, pod: Option<&TaskPod>) -> bool {
+	layer.has_volume
+		&& layer.claim_uid.is_none()
+		&& !layer.discarded
+		&& pod.is_some_and(|p| PodState::parse(&p.state).is_some_and(PodState::live))
+}
+
 /// Inherit `layer`'s checkpoint for `waiter`. Runs under the Space lock with
 /// `layer` locked by the caller.
 pub(super) async fn from_layer(
@@ -257,6 +272,7 @@ pub(super) async fn from_layer(
 	space: Uuid,
 	waiter: Uuid,
 	layer: &TaskLayer,
+	pod: Option<&TaskPod>,
 ) -> Result<Inherited> {
 	if layer.discarded {
 		return Ok(Inherited::Unsaved);
@@ -269,6 +285,9 @@ pub(super) async fn from_layer(
 		if layer.has_volume && layer.claim_uid.is_some() {
 			let pinned = request_copy(tx, layer).await?;
 			return Ok(Inherited::Wait(PlacementWait::Checkpoint(pinned)));
+		}
+		if awaiting_claim(layer, pod) {
+			return Ok(Inherited::Wait(PlacementWait::Checkpoint(None)));
 		}
 		return Ok(Inherited::Unsaved);
 	};
@@ -732,12 +751,4 @@ pub(super) async fn stowed_work(
 	let lower = draft.files(base).await?;
 	let upper = read::upper_manifest(draft.blobs(), tenant, tree).await?;
 	fold::effective_work(&draft, &lower, inherited, &upper, patch).await
-}
-
-#[cfg(test)]
-mod layout_tests {
-	#[test]
-	fn recovered_lower_does_not_enlarge_all_placement_variants() {
-		assert!(std::mem::size_of::<super::Lower>() < 256);
-	}
 }

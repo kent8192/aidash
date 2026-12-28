@@ -1,8 +1,11 @@
 //! Fixtures create Tenants under fixed names, which the Tenant creation API
 //! never does: it assigns them (ADR 0050). These write the root record a
 //! Tenant needs before its first policy, as the API's creation steps would.
+use aidash_domain::tenancy::TenantName;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
+use aidash_server::registry::{Entry, Registry};
 
 // Some isolated test binaries use just this fixture and others use both.
 #[allow(clippy::duplicate_mod)]
@@ -440,6 +443,27 @@ pub async fn issued_credential(
 	.await
 	.expect("the Subject Credential is issued");
 	serde_json::to_value(issued).expect("the issued credential serializes")
+}
+
+/// Register one definition in its own test transaction.
+#[allow(dead_code)] // Only suites that publish definitions need this helper.
+pub async fn register_entry(registry: &Registry, tenant: &TenantName, entry: Entry) -> Entry {
+	test_root(async |outside| registry.register(outside, tenant, entry).await)
+		.await
+		.unwrap()
+}
+
+/// Read the exact registered version in its own test transaction.
+#[allow(dead_code)] // Only suites that read definitions need this helper.
+pub async fn registry_entry(
+	registry: &Registry,
+	tenant: &TenantName,
+	id: &str,
+	version: &str,
+) -> Entry {
+	test_root(async |outside| registry.get(outside, tenant, id, version).await)
+		.await
+		.unwrap()
 }
 
 #[allow(dead_code)]

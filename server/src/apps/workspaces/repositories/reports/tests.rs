@@ -17,6 +17,7 @@ use crate::apps::{
 	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::fixture::AccessFixture as _;
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
