@@ -317,11 +317,14 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		&& let Some((id, suffix)) = rest.split_once('/')
 		&& uuid::Uuid::parse_str(id).is_ok()
 	{
-		if method == http::Method::PUT
-			&& (matches!(suffix, "profile" | "session")
-				|| suffix
-					.strip_prefix("outputs/")
-					.is_some_and(|file_id| uuid::Uuid::parse_str(file_id).is_ok()))
+		if method == http::Method::PUT && suffix == "profile" {
+			128 * 1024 * 1024
+		} else if method == http::Method::PUT && suffix == "session" {
+			256 * 1024 * 1024
+		} else if method == http::Method::PUT
+			&& suffix
+				.strip_prefix("outputs/")
+				.is_some_and(|file_id| uuid::Uuid::parse_str(file_id).is_ok())
 		{
 			64 * 1024 * 1024
 		} else if method == http::Method::PUT

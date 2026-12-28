@@ -711,6 +711,12 @@ impl Builtin {
 		{
 			return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 		}
+		conductor::check_admission(self.name, &input, ctx.run.context.is_independent_reading())?;
+		if self.name == "queue_delivery_ask" && ctx.operations.is_remote_receiver() {
+			return Err(Error::ToolRefused(
+				CallRefusal::CrossNodeUnsupported.refused(),
+			));
+		}
 		if self.name == "work_return"
 			&& let Some(message) = arguments::work_return_address_error(&input)
 		{

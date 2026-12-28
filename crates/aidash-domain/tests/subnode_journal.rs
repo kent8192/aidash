@@ -28,7 +28,7 @@ fn command(state: &State, change: Change) -> Command {
 			| Route::TopologyRequested { from, .. }
 			| Route::ConductorAsked { from, .. },
 		) => Some(from),
-		Change::Enqueued { waiter, .. } => waiter.as_ref(),
+		Change::Enqueued { waiter, .. } | Change::Reenqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
 	};
 	Command {

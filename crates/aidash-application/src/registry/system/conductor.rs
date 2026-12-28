@@ -57,7 +57,7 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 17] = [
+pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
 	MODULAR_GUIDE_VERSION,
 	REQUESTS_VERSION,
@@ -127,6 +127,11 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 		} else {
 			include_str!("conducting-guide-core.md").to_owned()
 		};
+		let work_queue_ref = if version == MODULAR_GUIDE_VERSION {
+			include_str!("conducting-ref-work-queue-acceptance-0.1.18.md")
+		} else {
+			include_str!("conducting-ref-work-queue-acceptance.md")
+		};
 		json!({
 			"id": GUIDE,
 			"kind": "skill",
@@ -150,7 +155,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 					},
 					{
 						"path": "references/work-queue-acceptance.md",
-						"content": include_str!("conducting-ref-work-queue-acceptance.md")
+						"content": work_queue_ref
 					},
 					{
 						"path": "references/graph-view-edits.md",
@@ -551,6 +556,7 @@ mod tests {
 			(BREAKER_HOLD_VERSION, "1.3.0", "1.3.0"),
 			(DECISIONS_VERSION, "1.3.0", "1.3.0"),
 			(REQUESTS_VERSION, "1.3.0", "1.3.0"),
+			(MODULAR_GUIDE_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -839,6 +845,26 @@ mod tests {
 		assert_eq!(modular.version, "0.1.18");
 		let [current, current_agent] = definitions(node).unwrap();
 		assert_eq!(current.version, "0.1.19");
+		let current_wq_ref = current.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(current_wq_ref.contains("queue_delivery_ask"));
+		assert!(!current_wq_ref.contains("optional `require_evidence`"));
+		let modular_wq_ref = modular.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(modular_wq_ref.contains("optional `require_evidence`"));
+		assert_eq!(modular_agent.version, "0.1.18");
 		let [breaker_hold, breaker_hold_agent] =
 			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
 		assert_eq!(breaker_hold.version, "0.1.15");

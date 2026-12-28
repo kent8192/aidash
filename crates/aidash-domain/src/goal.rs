@@ -213,6 +213,7 @@ impl OutcomeDeclaration {
 pub enum Verdict {
 	Met,
 	NotYet,
+	ObservationGap,
 	Impossible,
 }
 
@@ -222,6 +223,7 @@ impl Verdict {
 		match self {
 			Self::Met => "met",
 			Self::NotYet => "not_yet",
+			Self::ObservationGap => "observation_gap",
 			Self::Impossible => "impossible",
 		}
 	}
@@ -232,6 +234,11 @@ impl Verdict {
 pub struct Judgment {
 	pub verdict: Verdict,
 	pub reason: String,
+	/// Absent on historical receipts. Required on new not_yet judgments.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unmet_criterion: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub correction: Option<String>,
 }
 
 impl Judgment {
@@ -246,7 +253,24 @@ impl Judgment {
 				"Goal verdict reason must contain 1–2,000 characters".into(),
 			));
 		}
+		match (&judgment.verdict, &judgment.unmet_criterion, &judgment.correction) {
+			(Verdict::NotYet, Some(criterion), Some(fix))
+				if [criterion, fix].into_iter().all(|text| !text.trim().is_empty() && text.chars().count() <= MAX_REASON_CHARACTERS) => {}
+			(Verdict::NotYet, ..) => return Err(Error::Invalid("not_yet requires a concrete unmet_criterion and actionable correction. Use observation_gap for missing observations alone.".into())),
+			(_, None, None) => {}
+			_ => return Err(Error::Invalid("Only not_yet accepts correction fields".into())),
+		}
 		Ok(judgment)
+	}
+
+	pub fn feedback(&self) -> String {
+		match (&self.unmet_criterion, &self.correction) {
+			(Some(criterion), Some(fix)) => format!(
+				"{}\nUnmet criterion: {criterion}\nCorrection: {fix}",
+				self.reason
+			),
+			_ => self.reason.clone(),
+		}
 	}
 }
 
@@ -348,7 +372,7 @@ impl VerdictRecord {
 			.identity
 			.as_ref()
 			.filter(|identity| {
-				self.judgment.verdict != Verdict::NotYet
+				matches!(self.judgment.verdict, Verdict::Met | Verdict::Impossible)
 					&& identity.attempt_id == attempt_id
 					&& identity.goal_revision == goal_revision
 			})
@@ -449,12 +473,19 @@ mod tests {
 	#[test]
 	fn verdict_requires_a_supported_verdict_and_a_bounded_reason() {
 		let reason = "界".repeat(2_000);
-		let ready = serde_json::json!({"verdict": "not_yet", "reason": reason});
+		let ready = serde_json::json!({"verdict": "not_yet", "reason": reason, "unmet_criterion":"report totals", "correction":"add the missing sum"});
 		assert_eq!(
 			Judgment::parse(&ready.to_string()).unwrap().verdict,
 			Verdict::NotYet
 		);
+		assert!(
+			Judgment::parse(r#"{"verdict":"observation_gap","reason":"Cannot observe reads"}"#)
+				.is_ok()
+		);
 		for invalid in [
+			serde_json::json!({"verdict":"not_yet","reason":"missing reads"}),
+			serde_json::json!({"verdict":"not_yet","reason":"missing reads","unmet_criterion":" ", "correction":"read"}),
+			serde_json::json!({"verdict":"not_yet","reason":"incomplete","unmet_criterion":"totals", "correction":" "}),
 			serde_json::json!({"verdict": "success", "reason": "Done"}),
 			serde_json::json!({"verdict": "met", "reason": "界".repeat(2_001)}),
 			serde_json::json!({"verdict": "met", "reason": "Done", "confidence": 1}),

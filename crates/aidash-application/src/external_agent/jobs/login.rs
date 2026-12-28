@@ -1,6 +1,7 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
 use super::{
 	RunnerCapabilities, State, acknowledge, authorize_scope, merge_direct_control_completion,
+	reattach_control_if_awaiting,
 	persist, state_matches, verify_observation,
 };
 use crate::{
@@ -139,7 +140,17 @@ impl Login {
 				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request(outside, "GET", &path, None).await?
+			let observed = runner.request(outside, "GET", &path, None).await?;
+			reattach_control_if_awaiting(
+				outside,
+				repository,
+				runner,
+				snapshot,
+				&path,
+				self.job_id,
+				observed,
+			)
+			.await?
 		} else {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.

@@ -548,7 +548,7 @@ async fn an_undispatched_hold_ends_its_reservation_through_the_card_writer(
 	})
 	.await;
 
-	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
+	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
 	assert!(
 		rooted(async |outside| {
 			hand_off_undispatched(outside, &fed, &scope, &candidate, &hold, None).await
@@ -614,11 +614,12 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 		data: json!({}),
 		history: json!({}),
 		fingerprint: "before".into(),
-		failures: Vec::new(),
 	};
 	let met = RecordedOutcome::Verdict(Judgment {
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
+		unmet_criterion: None,
+		correction: None,
 	});
 	record_outcome_in_tx(&mut **access.tx, &candidate, &snapshot, &met, None, false)
 		.await
@@ -662,7 +663,10 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 
 	// The spent generation refuses a different judgment instead of losing it,
 	// and the item's next local judgment does not collide with it.
-	let local = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let local = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	let refused = enqueue_judge_request_in_tx(
 		&mut *tx,
@@ -1001,7 +1005,10 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 
 	// Queue a sibling Card Writer request behind the paid handoff so a turn
 	// that swallows a poisoned owner would process it after the disconnect.
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold("sibling behind"), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, "sibling behind"),
+		None,
+	);
 	let mut enqueue_tx = fed.store.pool.begin(&scope).await.unwrap();
 	let behind_id = enqueue_judge_request_in_tx(
 		&mut *enqueue_tx,
@@ -1300,7 +1307,10 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 
 	// Queue a sibling Judge request on the same Card so a Settle disconnect
 	// that failed to poison the borrowed owner would continue and drain it.
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold("sibling behind"), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, "sibling behind"),
+		None,
+	);
 	let mut judge_tx = fed.store.pool.begin(&scope).await.unwrap();
 	enqueue_judge_request_in_tx(
 		&mut *judge_tx,
@@ -2013,7 +2023,7 @@ async fn a_failed_local_judgment_is_handed_over_again(#[future] database: Databa
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
+	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
 	let failed = enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2081,7 +2091,10 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	let first = enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2191,7 +2204,10 @@ async fn a_judgment_that_keeps_failing_lets_the_next_one_pass(#[future] database
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2474,7 +2490,10 @@ async fn a_closed_card_discards_its_waiting_judgment(
 	enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
-		&JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None),
+		&JudgeRequestPayload::for_decision(
+			&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+			None,
+		),
 		paid,
 		RetryIntent::CrashOrContentionRecovery,
 	)
@@ -4228,10 +4247,12 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	})
 	.await
 	.unwrap();
-	assert!(snapshot.refusal().is_none(), "the required file is found");
+	assert!(snapshot.data["aidash_item_evidence"]["checks"].is_array());
 	let met = RecordedOutcome::Verdict(Judgment {
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
+		unmet_criterion: None,
+		correction: None,
 	});
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();

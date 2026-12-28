@@ -173,6 +173,16 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	) -> Result<Option<DirectAcpControl>> {
 		Ok(None)
 	}
+	/// Mint fresh single-Operation direct-control credentials for an already
+	/// registered ACP job when Runner leadership fails over before dispatch.
+	async fn reattach_external_agent_direct_control(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_job_id: Uuid,
+	) -> Result<Option<DirectAcpControl>> {
+		Ok(None)
+	}
 	/// List unanswered permission requests raised directly by a live ACP Pod.
 	async fn direct_control_pending_permissions(
 		&self,

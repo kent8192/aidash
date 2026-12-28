@@ -1047,7 +1047,11 @@ pub(crate) async fn reconcile(
 					.request(outside, "POST", JOBS_PATH, Some(&body))
 					.await?
 			} else {
-				runner.request(outside, "GET", &path, None).await?
+				let observed = runner.request(outside, "GET", &path, None).await?;
+				reattach_control_if_awaiting(
+					outside, repository, runner, snapshot, &path, id, observed,
+				)
+				.await?
 			};
 			let mut observation = verify_observation(id, observed)?;
 			if matches!(observation.state, State::Completed | State::Uncertain)
@@ -1625,6 +1629,29 @@ fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
 			"read External Agent runner observation",
 			"External Agent runner operation changed",
 		));
+	}
+	Ok(observed)
+}
+
+pub(super) async fn reattach_control_if_awaiting(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn OperationReconciliationRepository,
+	runner: &dyn RunnerTransport,
+	snapshot: &Snapshot,
+	path: &str,
+	job_id: Uuid,
+	observed: Value,
+) -> Result<Value> {
+	if observed["status"] == "accepted"
+		&& observed["awaiting_control"] == true
+		&& let Some(control) = repository
+			.reattach_external_agent_direct_control(outside, snapshot, job_id)
+			.await?
+	{
+		let body = serde_json::to_value(control)?;
+		return runner
+			.request(outside, "POST", &format!("{path}/control"), Some(&body))
+			.await;
 	}
 	Ok(observed)
 }

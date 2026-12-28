@@ -1409,21 +1409,21 @@ _Avoid_: REST data API, dynamic GraphQL schema, internal admin API
 The order in which a model resolves conflicting directions: the Harness Contract, then human answers, then Tenant Instructions, then Node Instructions, then the Agent definition's instructions and Skills, then a Duty's mission and procedure, then the task and its messages, then Repository rules, then data, which never directs. It shapes only how work is done; runtime authorization alone decides what may execute.
 _Avoid_: priority, override order, trust order
 
-**Goal**:
-The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. For an Item Task the Goal covers the combined result and includes any Evidence Requirements.
+**Goal** (ADR 0274):
+The completion condition set by a Task's requester, its Duty's procedure or the Agent that created it. For an Item Task it applies to the combined result.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
-**Goal judge** (ADRs 0161, 0211 and 0273):
-An independent Agent that assesses whether a Goal is met, not yet met or impossible once Aidash's required checks pass. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review.
+**Goal judge** (ADRs 0161, 0273 and 0274):
+An independent Agent that assesses whether a Goal is met, not yet met or impossible. It can investigate evidence for an ordinary Task or a Work Queue Item without changing the work under review, and considers available observations without treating a missing record as proof of failure.
 _Avoid_: Approval Judge, Completion Gate
 
 **Goal Scope** (ADR 0238):
 The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
 _Avoid_: bare Goal string, Audience, queue-wide criteria
 
-**Required command** (ADRs 0161 and 0211):
-A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
-_Avoid_: command example, suggested command
+**Required command** (superseded, ADR 0274):
+A command whose latest matching execution once had to succeed for a Goal to be met. Command results now inform the Goal judge.
+_Avoid_: Required command (say command result)
 
 **Task Settlement** (#2075):
 The immutable terminal record committed once with the terminal transition of each Run attempt, Work Queue Item attempt, or pre-start Task/Item termination, whether or not the model produced prose. Identified by an immutable attempt ID with a subject-coupled terminal disposition, it records any Boundary Failure and failure-time retry classification, produced Deliverable identities and digests settled at that moment, Home-reconciled abandoned Unassigned Tasks, and recovered unrecorded external calls; post-settlement stages (Fold, Drive publication, delivery and consumer verification) attach as subsequent bindings to the same Deliverable identity. An outcome a Goal judge decided names the adopted verdict. Erasure redacts its reasons and titles while IDs, outcome kind and times stay.
@@ -1521,8 +1521,8 @@ _Avoid_: Worker Pool, Batch, Job Queue
 One unit of work that runs the queue's internal Topology independently. Its Threads, outstanding Asks, joins and Back Pass rounds belong to that item alone.
 _Avoid_: Participant, Run, wave
 
-**Item Task** (ADRs 0209 and 0211):
-The child Task responsible for one Work Queue Item and its combined result. Its Goal combines the item's written Completion Criteria (the queue's when omitted) with the Evidence Requirements of both the queue and the item.
+**Item Task** (ADRs 0209 and 0274):
+The child Task responsible for one Work Queue Item's combined result. Its Goal uses the item's written Completion Criteria or the queue's if the item omits them.
 _Avoid_: Participant Task, entry Participant
 
 **Item Output Folder** (ADR 0244):
@@ -1553,52 +1553,56 @@ _Avoid_: Inference Attempt, correction round
 The parts of the working Agent's latest compacted conversation, or those of an item's final submitters, that the Goal judge may use to assess the Goal. Each shared record requires current access for both the judge and the Agent under review.
 _Avoid_: shared permissions, agent clone
 
-**Item Evidence** (ADR 0211):
-The records the Goal judge may use to assess one Item Task's combined result. They cover work by its Participants and replies, attachments and deliveries addressed to that item.
+**Item Evidence** (ADRs 0211 and 0274):
+Advisory observations about one Item Task's work and the replies, attachments and deliveries it received. The Goal judge and recipients may consider the records they are authorized to read.
 _Avoid_: Decision Evidence, Participant transcript
 
-**Evidence Requirement** (ADR 0211):
-A condition of an Item Task's Goal that Aidash can check against its own records, such as a complete read-back of a particular file version.
-_Avoid_: Completion Gate, model verdict
+**Evidence Requirement** (superseded, ADR 0274):
+A condition of an Item Task's Goal that Aidash once checked against its records. Written Completion Criteria now define the result, and Item Evidence informs judgment.
+_Avoid_: Evidence Requirement (say Completion Criteria or Item Evidence)
 
-**Evidence Wait** (ADR 0238):
-A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
-_Avoid_: Judgment Hold, stale manifest, retry backoff
+**Evidence Wait** (superseded, ADR 0274):
+A former pause in Goal judgment while an operation such as Drive publication settled. The wait now belongs to the pending operation.
+_Avoid_: Evidence Wait (name the pending operation)
 
-**Judgment Hold** (ADRs 0211, 0238 and 0273):
-A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, a failure retry ceiling was reached, or the judge needs approval for more investigation time or dispatches. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
-_Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
+**Judgment Hold** (ADRs 0238, 0273 and 0274):
+A pause when Aidash cannot safely run the Goal judge or settle its call, or when a Judgment Run needs approval for more investigation time or dispatches. It covers uncertain settlement with or without revoked authority, context overflow, exhausted judge retries, no distinct judge family under strict policy, and investigation allowance extensions. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+_Avoid_: failed item, Delivery Hold, Send Hold
 
-**Independent Reading** (ADR 0211):
-A Participant's first transcription of the original Page Image, submitted privately before that Participant receives another reader's transcription. Each reading of the same page comes from a distinct Participant and remains separate from subsequent corrections.
-_Avoid_: image access, review of a draft
+**Independent Reading** (superseded, ADR 0274):
+A private first transcription of a Page Image before a reader saw another reader's work. Parallel readers now work on separate Topology branches that join.
+_Avoid_: Independent Reading (say parallel branches)
 
 **Work Queue Wave** (ADR 0209):
 A group of Work Queue Items from one submission whose outcomes appear together in one manifest. Two waves can have the same display name and different submitters.
 _Avoid_: Batch, concurrency limit
 
-**Work Queue Delivery** (ADR 0212):
-One result from a Work Queue Item reaching one declared downstream recipient. The same result reaching two recipients constitutes two deliveries.
+**Work Queue Delivery** (ADRs 0212 and 0274):
+One Work Queue Item result delivered by an Exit Participant to one declared downstream recipient. Two recipients of the same result have separate deliveries.
 _Avoid_: Item completion, wave manifest
 
-**Ask Evidence** (ADR 0212):
-Confirmation that Aidash accepted a reply to a particular Ask associated with the delivered result. It distinguishes a Participant's own return from a Host Return.
-_Avoid_: proof of review, proof of correctness
+**Ask Evidence** (superseded, ADR 0274):
+Confirmation that Aidash accepted a reply to an Ask tied to a delivery. Recipients can now consider Ask history and decide even when no Ask took place.
+_Avoid_: Ask Evidence (say Ask history)
 
-**Recipient Decision** (ADR 0212):
-The recipient's optional choice to accept, hold or reject one Work Queue Delivery. The latest decision expresses the recipient's current judgment.
+**Recipient Decision** (ADRs 0212 and 0274):
+A recipient's optional choice to accept, hold or reject one Work Queue Delivery. Only a downstream Goal that explicitly requires acceptance creates a bounded wait for that decision.
 _Avoid_: Goal judgment, delivery confirmation
 
 **Delivery Hold** (ADR 0212):
 A Recipient Decision that explicitly defers acceptance of a delivered result. The recipient has the result and still needs to decide whether to accept or reject it.
 _Avoid_: Send Hold, missing delivery, no decision
 
+**Delivery Follow-up** (ADR 0274):
+A bounded Thread request from an authorized Work Queue Delivery recipient to the delivering Agent on the same Node. The recipient can receive a private answer or a new Deliverable linked to the original.
+_Avoid_: Correction Request, Item retry, Delivery Hold
+
 **Work Queue Dispatch** (ADR 0215):
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
 
-**Pilot Gate** (#2075, #1849):
-A Work Queue safeguard that holds bulk items above a size threshold until one sample item has a Consumer Receipt. It amends ADR 0244, which only recommended a trial. The threshold counts every item the queue ever accepted, so small waves do not get around it. A sample that ends without proof is replaced by the next pending item; after a fixed number of such losses, or when results stay unverifiable past a fixed deadline, the gate waits for an operator, who retries, waives it with a recorded reason, or closes the queue. A Breaker Hold comes before it.
+**Pilot Gate** (#2075, #1849, ADR 0274):
+A Work Queue safeguard that holds bulk dispatch above the cumulative size threshold until a sample has a Consumer Receipt or an explicit waiver. For a sample that must produce files, the receipt must cover the files themselves.
 _Avoid_: Breaker Hold (stops after consecutive failures), Send Hold
 
 **Consumer Receipt** (#2075, #1849):

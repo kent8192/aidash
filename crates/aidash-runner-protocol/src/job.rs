@@ -184,6 +184,10 @@ pub struct JobResponse {
 	/// The Runner had no record of this job when it was cancelled.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub unknown: Option<bool>,
+	/// The job is `accepted` but needs fresh direct-control credentials before dispatch
+	/// (for example after Runner leadership failover).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub awaiting_control: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

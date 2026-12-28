@@ -4,6 +4,8 @@ status: accepted
 
 # Unified Goal judgment state machine and evidence-gated budgets
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Operation recovery replaces Evidence Wait. Judgment Hold covers only judge execution and settlement.
+
 Decided on 2026-12-20 for [#2074](https://github.com/kent8192/aidash/issues/2074).
 This amends [ADR 0161](0161-a-goal-judged-by-a-separate-model-replaces-the-completion-gate.md)
 and [ADR 0211](0211-evidence-for-a-work-queue-item.md). It targets the root

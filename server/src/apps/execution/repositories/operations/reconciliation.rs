@@ -530,6 +530,49 @@ impl OperationReconciliationRepository for Repository<'_> {
 			egress_port: None,
 		}))
 	}
+	async fn reattach_external_agent_direct_control(
+		&self,
+		outside: &mut OutsideTx,
+		snapshot: &Snapshot,
+		job_id: Uuid,
+	) -> Result<Option<DirectAcpControl>> {
+		let base_url = self
+			.store
+			.capabilities
+			.0
+			.runner
+			.as_ref()
+			.and_then(|runner| runner.acp_control_url.clone())
+			.or_else(|| std::env::var("AIDASH_ACP_CONTROL_URL").ok())
+			.map(|s| s.trim_end_matches('/').to_owned())
+			.filter(|s| !s.is_empty());
+		let (Some(base_url), Some(in_process), Some(profile)) = (
+			base_url,
+			self.store.in_process.get(),
+			snapshot_profile(snapshot),
+		) else {
+			return Ok(None);
+		};
+		let Some(token) = acp_control::refresh_job_token(
+			outside,
+			self.store,
+			&in_process.config.transaction_seed_key,
+			&profile,
+			snapshot.run_id,
+			job_id,
+		)
+		.await
+		.map_err(aidash_application::Error::from)?
+		else {
+			return Ok(None);
+		};
+		Ok(Some(DirectAcpControl {
+			url: format!("{base_url}/internal/acp/v1/jobs/{job_id}"),
+			token,
+			egress_ip: None,
+			egress_port: None,
+		}))
+	}
 	async fn direct_control_pending_permissions(
 		&self,
 		outside: &mut OutsideTx,

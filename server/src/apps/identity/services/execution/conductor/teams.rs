@@ -3687,6 +3687,15 @@ async fn participate_inner(
 	if op == "queue_wave_read" {
 		return work_queues::deliveries::wave(access, &state, run, Some(&who), &input).await;
 	}
+	if op == "queue_delivery_ask" {
+		// Delivery Follow-ups always check live authority first and deduplicate
+		// through the Card Writer ledger (ADR 0274).
+		let result =
+			work_queues::follow_up::ask(access, f, &mut state, run, root, &who, &input, key)
+				.await?;
+		persist(access, root, &mut state).await?;
+		return Ok(result);
+	}
 	if op == "queue_delivery_decide" {
 		work_queues::deliveries::authorize(&state, run, &who, &input)?;
 	}

@@ -5,7 +5,8 @@ pub const ID: &str = "aidash.conductor";
 pub const RECORDED_CALLS: [&str; 2] = ["goal_propose", "topology_apply"];
 pub const VERSION: &str = "0.1.19";
 /// Fold Verification (ADR 0271) and the modular Conducting guide with deferred
-/// rare schemas (ADR 0268), before a Topology could hold Duties (#1659, ADR 0266).
+/// rare schemas (ADR 0268), before a Topology could hold Duties (#1659, ADR 0266)
+/// and before retiring mandatory evidence gates (ADR 0274).
 pub const MODULAR_GUIDE_VERSION: &str = "0.1.18";
 /// Conductor Requests (ADR 0240), before Fold Verification (ADR 0271) and the
 /// modular Conducting guide with deferred rare schemas (ADR 0268).
@@ -937,6 +938,7 @@ mod tests {
 		assert!(!permits("worker", VERSION, "request_reply"));
 		for op in [
 			"queue_delivery_read",
+			"queue_delivery_ask",
 			"queue_delivery_decide",
 			"report_invalid_input",
 		] {

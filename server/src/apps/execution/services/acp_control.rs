@@ -54,8 +54,8 @@ use crate::{Error, Result, federation::Federation, store::Store};
 pub(crate) const TOKEN_PREFIX: &str = "aidash-acp-op-v1.";
 const TOKEN_HKDF_SALT: &[u8] = b"aidash-acp-control-token/v1";
 const BUNDLE_HKDF_SALT: &[u8] = b"aidash-acp-external-bundle/v1";
-const MAX_PROFILE_BYTES: usize = 64 << 20;
-const MAX_SESSION_BYTES: usize = 64 << 20;
+const MAX_PROFILE_BYTES: usize = 128 << 20;
+const MAX_SESSION_BYTES: usize = 256 << 20;
 const MAX_OUTPUT_BYTES: u64 = 1 << 30;
 const MAX_OUTPUT_CHUNK_BYTES: usize = 16 << 20;
 const MAX_SESSION_ARCHIVES_PER_PROFILE: usize = 64;
@@ -859,6 +859,68 @@ pub(crate) async fn prepare_job(
 		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
 	};
 	mint_token(seed_key, &claims)
+}
+
+/// Mint a fresh single-Operation bearer token for an already-registered
+/// direct-control ACP job (for example, when Runner leadership fails over
+/// while the job is still `accepted`). Does not re-stage inputs.
+pub(crate) async fn refresh_job_token(
+	outside: &mut OutsideTx,
+	store: &Store,
+	seed_key: &[u8; 32],
+	profile: &AcpProfileKey,
+	run_id: Uuid,
+	job_id: Uuid,
+) -> Result<Option<String>> {
+	let now = Utc::now();
+	let scope = TenancyScope::tenant(&profile.tenant)?;
+	let found = store
+		.control_pool
+		.scoped_with(outside, &scope, async |tx| {
+			external_agent_profiles::read_profile_state(tx.as_mut(), profile, |state, generation| {
+				Ok(state
+					.direct_control_jobs
+					.get(&job_id)
+					.map(|job| (job.manifest.clone(), generation)))
+			})
+			.await
+		})
+		.await?
+		.flatten();
+	let Some((manifest_ref, credential_generation)) = found else {
+		return Ok(None);
+	};
+	let owner = format!("{}:{job_id}", profile.scope_key());
+	let Some(bytes) = get_encrypted_blob(
+		outside,
+		store,
+		seed_key,
+		&profile.tenant,
+		"manifest",
+		&owner,
+		&manifest_ref,
+	)
+	.await?
+	else {
+		return Ok(None);
+	};
+	let stored: StoredJobManifest = serde_json::from_slice(&bytes)?;
+	let timeout_seconds = stored.job["timeout_seconds"]
+		.as_u64()
+		.unwrap_or(600)
+		.clamp(1, 3600);
+	let claims = AcpOperationClaims {
+		operation_id: job_id,
+		run_id,
+		tenant: profile.tenant.clone(),
+		requester_subject: profile.requester_subject.clone(),
+		harness: profile.harness.as_str().to_owned(),
+		credential_generation,
+		allow_profile_write: stored.profile_writable,
+		allow_session_write: stored.session_writable,
+		exp: now.timestamp() + i64::try_from(timeout_seconds).unwrap_or(600) + 300,
+	};
+	mint_token(seed_key, &claims).map(Some)
 }
 
 /// Remove a settled or cancelled direct-control job from PostgreSQL and release

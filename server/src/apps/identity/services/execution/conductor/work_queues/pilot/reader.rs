@@ -373,7 +373,7 @@ impl<'a> ConsumerRunReader<'a> {
 		let tenant = sample.check.route.queue.tenant();
 		let Some(result) = &sample.result else {
 			return Ok(PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot sample has no recorded result yet.".into(),
 			});
 		};
@@ -382,15 +382,19 @@ impl<'a> ConsumerRunReader<'a> {
 			.await?;
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
+		let mut expected_places = BTreeMap::new();
+		let mut observed_places = BTreeMap::new();
 		let mut mismatched = Vec::new();
 		// Look at every file before concluding: what is wrong with one must not
 		// depend on which file came first.
 		let mut missing = None;
 		let mut pending = None;
 		for (file, (found, _)) in result.files.iter().zip(&found) {
+			let label = place_name(file);
+			expected_places.insert(label.clone(), file.digest.clone());
 			let digest = match found {
 				Found::Absent => {
-					missing.get_or_insert_with(|| place_name(file));
+					missing.get_or_insert(label);
 					continue;
 				}
 				// Other content lies at the place; its bytes prove nothing more.
@@ -398,13 +402,14 @@ impl<'a> ConsumerRunReader<'a> {
 				Found::Blob(digest) => match hash(blobs.as_ref(), tenant, digest).await? {
 					Some(read) => read,
 					None => {
-						pending.get_or_insert_with(|| place_name(file));
+						pending.get_or_insert(label);
 						continue;
 					}
 				},
 				Found::Inline(digest) => digest.clone(),
 			};
 			let digest = Sha256Digest::parse(&digest)?;
+			observed_places.insert(label, digest.clone());
 			if digest != file.digest {
 				mismatched.push(Mismatch {
 					deliverable: file.deliverable,
@@ -416,15 +421,17 @@ impl<'a> ConsumerRunReader<'a> {
 		}
 		// The read took time. What counts is what the consumer may read now.
 		// The same content again does not mean that nobody published in between.
-		let (current, places) = self
+		let (current, mut places) = self
 			.locate(outside, tenant, consumer, &result.files)
 			.await?;
 		if current != found || places != before {
 			return Ok(PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::DestinationChanged,
 				detail: "The delivered result changed while the consumer read it.".into(),
 			});
 		}
+		places.expected = expected_places;
+		places.observed = observed_places;
 		let places = Some(places);
 		// Changed content is a fact about a file and taints it. It outweighs a
 		// file that is gone, which a repair can still bring, and both outweigh
@@ -438,7 +445,7 @@ impl<'a> ConsumerRunReader<'a> {
 			}
 			if let Some(place) = pending {
 				return Ok(PilotReadOutcome::Unverifiable {
-					reason: UnverifiableReason::PublicationPending,
+					reason: UnverifiableReason::PublicationInProgress,
 					detail: format!("The content of {place} is not in storage yet."),
 				});
 			}
@@ -515,7 +522,7 @@ fn unverifiable(error: &Error) -> PilotReadOutcome {
 			"The Node that holds the delivered result did not answer.".to_owned(),
 		),
 		Error::NotFound(_) => (
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::Undelivered,
 			"The delivered result is not visible to the consumer yet.".to_owned(),
 		),
 		error => {
@@ -561,6 +568,8 @@ pub(super) fn read_places<'f>(
 		hasher.update(b"\n");
 	}
 	Ok(ReadPlaces {
+		expected: BTreeMap::new(),
+		observed: BTreeMap::new(),
 		files: Sha256Digest::parse(&format!("{:x}", hasher.finalize()))?,
 		space_base: space_base.filter(|_| in_space).cloned(),
 	})
@@ -605,7 +614,12 @@ async fn standing_of(
 		places.push(place);
 	}
 	let now = read_places(places, base.as_ref())?;
-	Ok(if same && read == Some(&now) {
+	let same_places = read.is_some_and(|seen| {
+		seen.files == now.files
+			&& seen.space_base == now.space_base
+			&& (seen.expected.is_empty() || seen.expected == seen.observed)
+	});
+	Ok(if same && same_places {
 		Standing::Unchanged
 	} else {
 		Standing::Changed

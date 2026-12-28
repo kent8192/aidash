@@ -1,6 +1,6 @@
 //! The typed routes of the Runner. Each family has its own trait, so
 //! `ControlPlane` keeps only health, activity and receipts.
-use crate::{ControlPlane, Plane, Reply, bad, refusal, script, telemetry};
+use crate::{ControlPlane, Plane, Reply, bad, refusal, script, telemetry, unavailable};
 use aidash_runner_protocol::{
 	BackgroundProcesses, BrowserCallRequest, BrowserCallResult, BrowserStartRequest,
 	BrowserStarted, BrowserState, BrowserStopped, CommandRefusal, CommandRequest, CommandResult,
@@ -18,8 +18,8 @@ use aidash_runner_protocol::{
 		JournalSession, JournalSessionState, JournalStopped, OutputName, StopJournalSession,
 	},
 	job::{
-		Acknowledged, AuthCallback, AuthChallenge, Chunk, Delivered, InputData, JobHealth,
-		JobRequest, JobResponse, PermissionAnswer, Received,
+		Acknowledged, AcpControl, AuthCallback, AuthChallenge, Chunk, Delivered, InputData,
+		JobHealth, JobRequest, JobResponse, PermissionAnswer, Received,
 	},
 	script::{ScriptReceipt, ScriptRun, ScriptStop, ScriptTest},
 	task::{
@@ -232,6 +232,11 @@ pub trait ExternalAgentControl: Send + Sync {
 	async fn acknowledge_job(&self, job: Uuid) -> Reply<Acknowledged>;
 	/// Run a job whose input files are all staged.
 	async fn start_job(&self, job: Uuid) -> Reply<JobResponse>;
+	/// Reattach fresh direct-control credentials to an `accepted` job whose
+	/// previous Runner leader exited before dispatch.
+	async fn attach_control(&self, _job: Uuid, _control: AcpControl) -> Reply<JobResponse> {
+		Err(unavailable())
+	}
 	async fn auth_challenge(&self, job: Uuid) -> Reply<AuthChallenge>;
 	async fn deliver_callback(&self, job: Uuid, callback: AuthCallback) -> Reply<Delivered>;
 	async fn answer_permission(
@@ -683,6 +688,15 @@ async fn deliver_callback(
 	p.deliver_callback(uuid(&job)?, callback).await.map(Json)
 }
 
+async fn attach_control(
+	State(p): State<ExternalAgents>,
+	Path(job): Path<String>,
+	body: Bytes,
+) -> Reply<Json<JobResponse>> {
+	let control = parse_within(CALLBACK_BODY_LIMIT, &body)?;
+	p.attach_control(uuid(&job)?, control).await.map(Json)
+}
+
 async fn answer_permission(
 	State(p): State<ExternalAgents>,
 	Path((job, permission)): Path<(String, String)>,
@@ -738,6 +752,10 @@ pub(crate) fn external_agents(plane: ExternalAgents) -> Router<Plane> {
 		.route(
 			"/v3/external-agent-jobs/{job}/start",
 			post(job_call!(start_job)),
+		)
+		.route(
+			"/v3/external-agent-jobs/{job}/control",
+			post(attach_control),
 		)
 		.route(
 			"/v3/external-agent-jobs/{job}/auth",

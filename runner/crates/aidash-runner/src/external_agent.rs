@@ -106,6 +106,7 @@ fn public(r: &Value) -> Reply<JobResponse> {
 		"effective_profile_mode",
 		"credential_generation",
 		"unknown",
+		"awaiting_control",
 	] {
 		if let Some(x) = r.get(k) {
 			v[k] = x.clone();
@@ -143,6 +144,41 @@ fn capabilities(
 	}
 }
 
+fn validate_control(control: &AcpControl) -> Reply<()> {
+	let uri = control.url.parse::<axum::http::Uri>().map_err(|_| bad())?;
+	if !matches!(uri.scheme_str(), Some("https" | "http"))
+		|| uri.host().is_none()
+		|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
+		|| uri.port_u16() == Some(0)
+		|| control.url.len() > 2048
+		|| control.url.contains('#')
+		|| control.token.is_empty()
+		|| control.token.len() > 4096
+		|| control.token.chars().any(char::is_control)
+	{
+		return Err(bad());
+	}
+	if let Some(port) = control.egress_port
+		&& port == 0
+	{
+		return Err(bad());
+	}
+	if let Some(ip) = &control.egress_ip {
+		let _ = ip.parse::<std::net::IpAddr>().map_err(|_| bad())?;
+	}
+	Ok(())
+}
+
+fn needs_control(r: &Value, config: &Value) -> bool {
+	if !r["control_url"].is_null() {
+		return true;
+	}
+	Settings::parse(config)
+		.ok()
+		.and_then(|settings| settings.control_endpoint())
+		.is_some()
+}
+
 /// Check what the types of a job request leave open.
 fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 	let job = &request.job;
@@ -178,27 +214,7 @@ fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
 		));
 	}
 	if let Some(control) = &request.control {
-		let uri = control.url.parse::<axum::http::Uri>().map_err(|_| bad())?;
-		if !matches!(uri.scheme_str(), Some("https" | "http"))
-			|| uri.host().is_none()
-			|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
-			|| uri.port_u16() == Some(0)
-			|| control.url.len() > 2048
-			|| control.url.contains('#')
-			|| control.token.is_empty()
-			|| control.token.len() > 4096
-			|| control.token.chars().any(char::is_control)
-		{
-			return Err(bad());
-		}
-		if let Some(port) = control.egress_port
-			&& port == 0
-		{
-			return Err(bad());
-		}
-		if let Some(ip) = &control.egress_ip {
-			let _ = ip.parse::<std::net::IpAddr>().map_err(|_| bad())?;
-		}
+		validate_control(control)?;
 	}
 	let Some(gateway) = &job.gateway else {
 		return Ok(());
@@ -280,8 +296,18 @@ impl Controller {
 						.unwrap_or(std::cmp::Ordering::Equal)
 				})
 		});
-		for r in records {
+		for mut r in records {
 			if !terminal(&r) {
+				if r["status"] == "accepted"
+					&& r["cancel"] == false
+					&& needs_control(&r, &self.config["external_agent_jobs"])
+					&& let Some(id) = r["operation_id"].as_str()
+					&& !self.external_state.controls.lock().await.contains_key(id)
+				{
+					r["awaiting_control"] = json!(true);
+					jobs.write(&r)?;
+					continue;
+				}
 				jobs.launch(&r, proven).await?
 			}
 		}
@@ -343,6 +369,12 @@ impl ExternalAgentControl for Controller {
 		let jobs = self.served_jobs()?;
 		let _guard = jobs.lock.lock().await;
 		public(&jobs.read(&job.to_string())?)
+	}
+
+	async fn attach_control(&self, job: Uuid, control: AcpControl) -> Reply<JobResponse> {
+		self.served_jobs()?
+			.attach_control(&job.to_string(), control)
+			.await
 	}
 
 	async fn auth_challenge(&self, _job: Uuid) -> Reply<AuthChallenge> {
@@ -515,6 +547,35 @@ impl Jobs {
 		public(&r)
 	}
 
+	async fn attach_control(&self, id: &str, control: AcpControl) -> Reply<JobResponse> {
+		validate_control(&control)?;
+		let _guard = self.lock.lock().await;
+		let mut r = self.read(id)?;
+		if r["status"] != "accepted" || r["cancel"] == true {
+			return public(&r);
+		}
+		if !self.controller.admitted() {
+			return Err(unavailable());
+		}
+		if let Some(expected_url) = r["control_url"].as_str()
+			&& expected_url != control.url
+		{
+			return Err(mismatch());
+		}
+		r["control_url"] = json!(control.url);
+		if let Some(obj) = r.as_object_mut() {
+			obj.remove("awaiting_control");
+		}
+		self.write(&r)?;
+		self.state
+			.controls
+			.lock()
+			.await
+			.insert(id.to_owned(), control);
+		self.launch(&r, true).await?;
+		public(&r)
+	}
+
 	async fn cancel(&self, id: &str) -> Reply<JobResponse> {
 		let _guard = self.lock.lock().await;
 		let mut r = match self.read(id) {
@@ -626,6 +687,15 @@ impl Jobs {
 				drop(barrier.take());
 			}
 			if r["status"] == "accepted" && allowed && r["cancel"] == false {
+				if needs_control(&r, &self.controller.config["external_agent_jobs"])
+					&& !self.state.controls.lock().await.contains_key(id)
+				{
+					r["awaiting_control"] = json!(true);
+					self.write(&r)?;
+					drop(guard);
+					drop(barrier.take());
+					return Ok(());
+				}
 				r["status"] = json!("starting");
 				self.write(&r)?;
 				drop(guard);

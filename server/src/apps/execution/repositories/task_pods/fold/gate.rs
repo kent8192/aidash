@@ -548,6 +548,42 @@ impl Gate<'_> {
 					row.integration_verdict =
 						serde_json::to_value(verdict)?.as_str().map(str::to_owned);
 				}
+				Ok(Ok(verification::VerifyOutcome::ObservationGap {
+					command_passed,
+					detail,
+				})) => {
+					store
+						.control_pool
+						.scoped_with(outside, &self.scope, async |tx| {
+							let mut locked =
+								Locked::borrow(tx, tenant, self.thread.scratch_space_id).await?;
+							let db = locked.tx();
+							if let Some(mut saved) = Attempt::objects()
+								.filter(Attempt::field_id().eq(verification_id))
+								.all_with_executor(&mut **db)
+								.await
+								.map_err(DbError::from)?
+								.pop()
+							{
+								saved.status = "held_unknown".into();
+								saved.failure_kind = Some("observation_gap".into());
+								saved.command_passed = command_passed;
+								saved.integration_verdict = Some("observation_gap".into());
+								saved.detail = Some(detail);
+								saved.updated_at = Utc::now();
+								Attempt::objects()
+									.save_with_executor(&mut **db, &saved)
+									.await
+									.map_err(DbError::from)?;
+							}
+							Ok(())
+						})
+						.await?;
+					return Err(Error::Conflict(
+						"Fold Verification integration judge reported observation_gap; awaiting decision/reconciliation"
+							.into(),
+					));
+				}
 				Ok(Ok(verification::VerifyOutcome::SemanticFailure {
 					failure_kind: kind,
 					command_passed,

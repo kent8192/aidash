@@ -1,7 +1,8 @@
 //! Recover transcript evidence without repeating an ACP prompt.
 use super::{
 	ExternalAgentGateway, RunnerCapabilities, State, acknowledge, authorize_scope,
-	find_or_withdraw, merge_direct_control_completion, persist, state_matches, verify_observation,
+	find_or_withdraw, merge_direct_control_completion, persist, reattach_control_if_awaiting,
+	state_matches, verify_observation,
 };
 use crate::{
 	Result,
@@ -125,7 +126,17 @@ impl Replay {
 				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request(outside, "GET", &path, None).await?
+			let observed = runner.request(outside, "GET", &path, None).await?;
+			reattach_control_if_awaiting(
+				outside,
+				repository,
+				runner,
+				snapshot,
+				&path,
+				self.job_id,
+				observed,
+			)
+			.await?
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(outside, runner, expected.id).await?;

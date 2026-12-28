@@ -1065,8 +1065,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			}
 			behavior.tool_call_approval = true;
 		}
-		"task_plan_apply" | "task_plan_observe" | "ask" | "pass" | "work_return"
-		| "work_handoff" | "topology_request" | "conductor_ask" | "queue_enqueue" => {
+		"task_plan_apply" | "task_plan_observe" | "ask" | "queue_delivery_ask" | "pass"
+		| "work_return" | "work_handoff" | "topology_request" | "conductor_ask"
+		| "queue_enqueue" => {
 			behavior.continuation = Continuation::Wait;
 		}
 		"app_find" | "app_scaffold" | "app_validate" => {
@@ -1388,6 +1389,7 @@ mod tests {
 				"conductor_ask",
 				"queue_enqueue",
 				"queue_delivery_read",
+				"queue_delivery_ask",
 				"queue_delivery_decide",
 				"queue_wave_read",
 				"report_invalid_input"

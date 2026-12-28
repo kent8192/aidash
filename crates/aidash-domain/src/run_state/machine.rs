@@ -514,7 +514,6 @@ pub enum RetryKind {
 	Semantic,
 	Decider,
 	Node,
-	FailureDelivery,
 }
 
 impl RetryKind {
@@ -524,7 +523,6 @@ impl RetryKind {
 			Self::Semantic => RunEventKind::SemanticRetrying,
 			Self::Decider => RunEventKind::DeciderRetrying,
 			Self::Node => RunEventKind::NodeRetrying,
-			Self::FailureDelivery => RunEventKind::FailurePending,
 		}
 	}
 }
@@ -1148,10 +1146,12 @@ fn apply_observation(
 		} => {
 			let publishing = retry_kind == RetryKind::Generic
 				&& slot.state.tool().is_ok_and(|tool| tool.finalizing);
-			if slot.control == RunControl::Cancelled
-				&& retry_kind != RetryKind::FailureDelivery
-				&& !publishing
-			{
+			if slot.state.failure_delivery() {
+				return Err(Error::Conflict(
+					"Failure delivery requires its Attempt retry budget".into(),
+				));
+			}
+			if slot.control == RunControl::Cancelled && !publishing {
 				return Err(Error::Conflict(
 					"cancelled Run cannot schedule a step retry".into(),
 				));
@@ -1554,8 +1554,27 @@ fn apply_finish_failure_delivery(
 			else {
 				return Err(Error::Conflict("expected FailureDelivery wait".into()));
 			};
+			let deadline = slot
+				.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.map(|b| b.deadline);
 			let (message, transient, blocked) = match failure {
-				DeliveryFailure::Transient(error) => (error, Some(TransientError::Delivery), false),
+				DeliveryFailure::Transient(error) => {
+					let exhausted = match slot.recovery.failure_delivery_budget.as_mut() {
+						Some(b) => {
+							if b.stopped || now >= b.deadline || b.attempts >= b.ceiling {
+								b.stopped = true;
+								true
+							} else {
+								b.attempts = b.attempts.saturating_add(1);
+								false
+							}
+						}
+						None => false,
+					};
+					(error, Some(TransientError::Delivery), exhausted)
+				}
 				DeliveryFailure::Refused(error) => {
 					// One immutable delivery per Run. Do not key on changing
 					// diagnostics, worker generations or unrelated Card traffic.
@@ -1564,18 +1583,28 @@ fn apply_finish_failure_delivery(
 						&serde_json::json!(target),
 						"refused",
 					);
-					(error, None, count >= 3)
+					let expired = slot
+						.recovery
+						.failure_delivery_budget
+						.as_ref()
+						.is_some_and(|b| b.stopped || now >= b.deadline);
+					let blocked = count >= 3 || expired;
+					if blocked && let Some(b) = slot.recovery.failure_delivery_budget.as_mut() {
+						b.stopped = true;
+					}
+					(error, None, blocked)
 				}
 			};
 			let detail: String = message.chars().take(512).collect();
 			*last_delivery_error = Some(detail.clone());
-			*wake_at = now + chrono::Duration::seconds(5);
+			let next_wake = now + chrono::Duration::seconds(5);
+			*wake_at = deadline.map_or(next_wake, |limit| next_wake.min(limit));
 			if blocked && slot.control == RunControl::Active {
 				*wake_at = now;
 				slot.causes.wait(
 					WaitKind::Person,
 					format!(
-						"Failure delivery was refused three times. Check the Home Task and current team assignment, then Resume to deliver the saved outcome. {detail}"
+						"Failure delivery was refused or reached its retry limit. Check the Home Task and current team assignment, then Resume to deliver the saved outcome. {detail}"
 					),
 					None,
 				);
@@ -1600,6 +1629,9 @@ fn apply_finish_failure_delivery(
 	};
 	if !slot.state.failure_delivery() {
 		return Err(Error::Conflict("expected FailureDelivery wait".into()));
+	}
+	if let Some(budget) = slot.recovery.failure_delivery_budget.as_mut() {
+		budget.stopped = true;
 	}
 	let event_kind = match status {
 		crate::TaskStatus::Completed => {
