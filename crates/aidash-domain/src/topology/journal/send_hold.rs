@@ -176,7 +176,11 @@ impl State {
 		self.authorize_sender(event)?;
 		if matches!(
 			event.change,
-			Change::WorkMigrated { .. }
+			Change::EvidenceGatesRetired
+				| Change::DeliveryFollowUp(_)
+				| Change::AcceptanceWaitStarted { .. }
+				| Change::AcceptanceWaitSpent { .. }
+				| Change::WorkMigrated { .. }
 				| Change::MemberRestarted { .. }
 				| Change::NodeMigration(_)
 				| Change::ConductorRequestStaged { .. }
@@ -190,7 +194,9 @@ impl State {
 		}
 		let send = send(&event.change);
 		let from = match &event.change {
-			Change::Enqueued { waiter, .. } => waiter.as_deref(),
+			Change::Reenqueued { waiter, .. } | Change::Enqueued { waiter, .. } => {
+				waiter.as_deref()
+			}
 			Change::QueuePassRecorded { queue, item, .. } => {
 				Some(self.queue_item(queue, item)?.entry.as_str())
 			}
@@ -204,6 +210,18 @@ impl State {
 		// A held send was refused above, so it never opens a request.
 		self.open_conductor_request(event)?;
 		self.close_ended_conductor_requests();
+		self.follow_ups.reconcile(
+			event.at,
+			self.stopped.is_some() || self.parent_cancelled,
+			|origin| match &event.change {
+				Change::RunEnded { run, .. } => *run == origin.run_id,
+				Change::MemberTaskEnded { task, .. } | Change::ItemTaskEnded { task, .. } => {
+					*task == origin.task_id
+				}
+				Change::MemberRestarted { previous, .. } => *previous == origin.task_id,
+				_ => false,
+			},
+		);
 		// A queued pass reaches its recipients only after a successful verdict.
 		// Compare the submitted text, excluding the generated manifest.
 		let delivered = if let Change::QueueDelivered { queue, item, .. } = &event.change {

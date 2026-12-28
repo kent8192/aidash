@@ -1037,6 +1037,32 @@ fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	replays(&events, &state);
 }
 
+/// Reproduce old item requirements from the stored stream. The current
+/// writer must reject those exact same documents on new admission.
+fn replay_before_retirement(state: &mut State, change: Change) -> Event {
+	let cmd = command(state, change);
+	assert!(matches!(
+		decide(state, command(state, cmd.change.clone())).unwrap(),
+		Decision::Refused {
+			reason: Refusal::Invalid(_),
+			..
+		}
+	));
+	let event = Event {
+		sender_task: cmd.sender_task,
+		sequence: state.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	state.apply(&event).unwrap();
+	event
+}
+
 /// A queue with two readers. Both must park before an image hold can free the slot.
 fn reading_team() -> (State, Vec<Event>) {
 	let members = &["a", "b", "c", "d"];
@@ -1084,7 +1110,10 @@ fn start_reading(
 	(d_task, d_run): (u128, u128),
 ) -> (State, Vec<Event>, ItemSource) {
 	let (mut state, mut events) = reading_team();
-	events.push(accept(&mut state, enqueue_with_evidence(1, requirements)));
+	events.push(replay_before_retirement(
+		&mut state,
+		enqueue_with_evidence(1, requirements),
+	));
 	events.push(accept(&mut state, dispatch(0)));
 	let origin = ItemSource {
 		task: Uuid::from_u128(b_task),
@@ -1209,10 +1238,9 @@ fn hold_for_image_mismatch(
 
 #[test]
 fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
-	use aidash_domain::goal::machine::HoldCause;
 	let (mut state, mut events) = setup(0);
 	let add = enqueue_with_evidence(1, vec![page_requirement("book.pdf", "d")]);
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let exec = state.queues["q"].executions["0"].clone();
 	let progress = image_mismatch_progress(state.revision, exec, 1, None);
@@ -1220,10 +1248,14 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 	let hold = |held| judgment_hold(1, held);
 	admitted(&mut state, &mut events, hold(true));
 	let q = &state.queues["q"];
-	assert_eq!(
-		q.executions["0"].hold_cause(),
-		Some(HoldCause::CapabilityMismatch)
-	);
+	assert_eq!(q.executions["0"].held_image_reader.as_deref(), Some("d"));
+	let mut cutover = state.clone();
+	accept(&mut cutover, Change::EvidenceGatesRetired);
+	let after = &cutover.queues["q"];
+	assert!(!after.state.items["0"].judgment_hold);
+	assert!(after.executions["0"].held_image_reader.is_none());
+	assert!(after.executions["0"].evidence_requirements().is_empty());
+	assert_eq!(after.executions["0"].judge_not_yet_attempts, 0);
 	assert_eq!(q.state.running_count(), 0);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	assert_eq!(
@@ -1241,7 +1273,7 @@ fn image_mismatch_releases_the_slot_and_only_a_successor_can_readmit_it() {
 	assert_eq!(q.state.running_count(), 1);
 	assert_eq!(q.state.items["0"].child_task_id, Some(successor));
 	assert!(!q.state.items["0"].judgment_hold);
-	assert_eq!(q.executions["0"].hold_cause(), None);
+	assert_eq!(q.executions["0"].judgment_hold_cause, None);
 	assert_eq!(q.state.circuit_breaker.consecutive_logical_failures, 0);
 	replays(&events, &state);
 }
@@ -1257,7 +1289,7 @@ fn image_mismatch_keeps_slot_while_sibling_works_and_forbids_double_admission() 
 		},
 	));
 	let add = enqueue_with_evidence(2, vec![independent_reading(1)]);
-	events.push(accept(&mut state, add));
+	events.push(replay_before_retirement(&mut state, add));
 	events.push(accept(&mut state, dispatch(0)));
 	let sibling_task = Uuid::from_u128(0xa10);
 	let sibling_run = Uuid::from_u128(0xa11);
@@ -1409,7 +1441,7 @@ fn image_recovery_adding_new_page_requirement_preserves_prior_receipts() {
 	applied.document.load_balancing[0]
 		.evidence_requirements
 		.push(independent_reading(2));
-	events.push(accept(
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));
@@ -1446,7 +1478,7 @@ fn image_recovery_preserves_provenance_for_newly_added_successor_page_image_requ
 	applied.document.load_balancing[0]
 		.evidence_requirements
 		.push(page_requirement("book.pdf", "b"));
-	events.push(accept(
+	events.push(replay_before_retirement(
 		&mut state,
 		Change::TopologyApplied(Box::new(applied)),
 	));

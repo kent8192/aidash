@@ -312,6 +312,12 @@ impl ToolOperations for Operations {
 						.await?
 						.map_err(operation_error);
 				}
+				"queue_delivery_ask" => {
+					return Err(operation_error(crate::Error::ToolRefused(
+						aidash_domain::coordination::call::CallRefusal::CrossNodeUnsupported
+							.refused(),
+					)));
+				}
 				_ => {}
 			}
 		}

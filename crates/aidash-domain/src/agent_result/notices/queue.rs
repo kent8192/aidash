@@ -219,6 +219,8 @@ pub enum QueueNotice {
 pub enum BlockCause {
 	RecipientEnded,
 	RequiredReplyAbsent,
+	DeliveryHoldUnresolvable,
+	AcceptanceWaitExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

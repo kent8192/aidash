@@ -2262,7 +2262,7 @@ impl ExecutionEnvironment for Backend {
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
-		goal: Option<&str>,
+		_goal: Option<&str>,
 		_attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
 		let attachment_digests = self
@@ -2307,12 +2307,6 @@ impl ExecutionEnvironment for Backend {
 			verified_reads,
 			verified_publications,
 			outside_versions,
-			commands: goal
-				.map(aidash_domain::goal::evidence::named_commands)
-				.unwrap_or_default()
-				.into_iter()
-				.map(|command| (command, None))
-				.collect(),
 			..Default::default()
 		})
 	}

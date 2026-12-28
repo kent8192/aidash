@@ -4,6 +4,8 @@ status: accepted
 
 # Unified keyed Asks
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Delivery Follow-ups use keyed requests outside the completed item.
+
 Decided on 2026-12-20 for [#2014](https://github.com/kent8192/aidash/issues/2014)
 and [#2011](https://github.com/kent8192/aidash/issues/2011). This amends
 [ADR 0212](0212-verifying-an-answered-ask-after-delivery.md).

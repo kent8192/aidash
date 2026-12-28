@@ -4,6 +4,8 @@ status: accepted
 
 # Applied Topology carries confirmed plan inputs, and queued revocations hold
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). Independent Reading ends. Confirmed inputs and held releases still require current authority.
+
 Decided on 2026-12-22 for [#2116](https://github.com/kent8192/aidash/issues/2116). This amends [ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md), [ADR 0189](0189-check-conducted-read-dependencies-before-handoff.md), [ADR 0197](0197-subnode-journal.md), [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md), and [ADR 0244](0244-a-work-queue-item-writes-to-its-item-output-folder-and-a-failing-queue-holds.md).
 
 ## Context
