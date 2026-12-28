@@ -112,18 +112,11 @@ fn task() -> Task {
 		title: "old intent".into(),
 		description: "invalid producer context".into(),
 		status: TaskStatus::Running,
-		goal: None,
-		outcome: None,
-		outcome_reason: None,
-		requirements: json!({}),
 		owner: Some("agent".into()),
-		created_by: "requester".into(),
 		dependencies: vec![Uuid::from_u128(90)],
 		parent_id: Some(Uuid::from_u128(91)),
-		task_model: None,
-		started_by_duty: None,
 		revision: 7,
-		created_at: Utc.timestamp_opt(1, 0).unwrap(),
+		..crate::test_support::open_task("requester".into(), Utc.timestamp_opt(1, 0).unwrap())
 	}
 }
 fn grant(required: bool) -> Grant {
@@ -770,7 +763,10 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 			"remote execution authority unavailable",
 		),
 	));
-	let tool_result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	let tool_result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task_id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(&tool_result, Err(error) if matches!(refusal(error), TaskRefusal::AdmissionUnanswered { task } if *task == task_id)),
 		"{tool_result:?}"
@@ -785,7 +781,10 @@ async fn an_unanswered_admission_tells_the_tool_outcome_is_uncertain_while_manag
 			"remote execution authority unavailable",
 		),
 	));
-	let mgmt_result = activate(&mgmt, task_id, Uuid::from_u128(4)).await;
+	let mgmt_result = crate::OutsideTx::test_root(async |outside| {
+		activate(outside, &mgmt, task_id, Uuid::from_u128(4)).await
+	})
+	.await;
 	assert!(
 		matches!(mgmt_result, Err(Error::Upstream(_))),
 		"{mgmt_result:?}"
@@ -808,7 +807,10 @@ async fn node_unreachable_during_admission_stays_an_outage_wait_for_reconciliati
 			after_effect,
 		},
 	));
-	let result = activate_as(&repository, task_id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task_id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(
 			&result,
@@ -913,7 +915,10 @@ async fn activation_reply_loss_never_claims_the_target_did_not_activate() {
 			"remote execution authority unavailable",
 		),
 	));
-	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
+	let result = crate::OutsideTx::test_root(async |outside| {
+		activate_as(outside, &repository, task().id, Uuid::from_u128(4), true).await
+	})
+	.await;
 	assert!(
 		matches!(
 			&result,

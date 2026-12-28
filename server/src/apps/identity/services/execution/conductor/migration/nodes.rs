@@ -274,21 +274,19 @@ async fn resolve_admitted_subnode(
 	})
 }
 
-#[derive(Clone, Debug)]
-struct ExecutionRow {
-	id: Uuid,
-	phase: String,
-	control: String,
-	control_source: String,
-	lease_owner: Option<Uuid>,
-}
-
+use domain::Execution as ExecutionRow;
 async fn locked_participant_executions(
 	tx: &mut dyn TransactionExecutor,
 	local_thread: Uuid,
 	admission_id: Uuid,
 ) -> Result<Vec<ExecutionRow>> {
-	let raw_rows = crate::database::lock_order::query_all(
+	let rows: Vec<(
+		Uuid,
+		aidash_domain::RunPhase,
+		aidash_domain::RunControl,
+		aidash_domain::ControlSource,
+		Option<Uuid>,
+	)> = crate::database::lock_order::queries::query_all_as(
 		&mut *tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
 		vec![crate::database::lock_order::LockKey::All],
@@ -311,22 +309,9 @@ async fn locked_participant_executions(
 			)
 			.order_by(Alias::new("id"), Order::Asc)
 			.to_owned(),
-		None,
 		Some("id"),
 	)
 	.await?;
-	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = raw_rows
-		.iter()
-		.map(|row| {
-			Ok((
-				row.try_get("id")?,
-				row.try_get("phase")?,
-				row.try_get("control")?,
-				row.try_get("control_source")?,
-				row.try_get("lease_owner")?,
-			))
-		})
-		.collect::<Result<_>>()?;
 	Ok(rows
 		.into_iter()
 		.map(
@@ -362,27 +347,12 @@ async fn check_participant_work_settled(
 				.iter()
 				.any(|end| end.kind == domain_journal::EndKind::Node)
 		});
-	if pending_stop {
-		return Ok(false);
-	}
-	if executions.iter().any(|row| row.lease_owner.is_some()) {
-		return Ok(false);
-	}
-	let root = executions.iter().find(|row| row.id == admission_id);
-	let root_terminal_or_cancelled = match root {
-		Some(row) => {
-			matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-				|| (row.control == "CANCELLED" && admission_cancelled)
-		}
-		None => admission_cancelled,
-	};
-	if !root_terminal_or_cancelled {
-		return Ok(false);
-	}
-	Ok(executions.iter().all(|row| {
-		matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-			|| row.control == "CANCELLED"
-	}))
+	Ok(domain::handoff_ready(
+		executions,
+		admission_id,
+		admission_cancelled,
+		pending_stop,
+	))
 }
 
 async fn check_participant_local_stop(
@@ -409,9 +379,7 @@ async fn check_participant_local_stop(
 	if !matches!(thread_flags, Some((None, None))) {
 		return Ok(true);
 	}
-	Ok(executions
-		.iter()
-		.any(|row| row.control == "PAUSED" || row.control_source == "deployment_administrator"))
+	Ok(executions.iter().any(ExecutionRow::protected))
 }
 
 async fn check_local_confirmation(
@@ -1716,6 +1684,7 @@ pub(super) async fn ensure_coordinated_in(
 mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::nodes::DeploymentId;
 	use aidash_domain::tenancy::TenantName;
 	use aidash_domain::topology::journal::{Change, Command};
@@ -2330,6 +2299,14 @@ mod tests {
 				update
 					.value(Alias::new("phase"), Expr::value("CANCELLED"))
 					.value(Alias::new("control"), Expr::value("CANCELLED"))
+					.value_expr(
+						Alias::new("control_source"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.and_where(Expr::col("id").eq(Expr::value(admission_id)));
 			},

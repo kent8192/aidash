@@ -444,7 +444,7 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 	state.advance(&catalog);
 	for (step, alias) in [(1, "first"), (2, "second"), (3, "third")] {
 		let digest = capability(&catalog, alias).digest.clone();
-		let output = load(&catalog, &state, alias, &digest, step).unwrap();
+		let output = load(&catalog, &state, alias, Some(&digest), step).unwrap();
 		state = applied(&state, &output);
 	}
 	assert_eq!(state.loaded.len(), 3);
@@ -470,7 +470,7 @@ fn eager_capabilities_are_exposed_and_evict_loaded_drops_only_dynamic_loads_fifo
 		..Default::default()
 	};
 	let digest = capability(&catalog, "first").digest.clone();
-	let output = load(&catalog, &rebuild_state, "first", &digest, 1).unwrap();
+	let output = load(&catalog, &rebuild_state, "first", Some(&digest), 1).unwrap();
 	rebuild_state = applied(&rebuild_state, &output);
 	assert_eq!(rebuild_state.head_generation, 0);
 	assert_eq!(rebuild_state.evict_loaded(1), 1);

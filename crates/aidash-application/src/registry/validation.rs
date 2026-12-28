@@ -669,6 +669,7 @@ impl DefinitionValidation {
 				source,
 				dependencies,
 				declared_effects,
+				data_flows,
 				replay,
 				input_schema,
 				output_schema,
@@ -676,7 +677,7 @@ impl DefinitionValidation {
 				bundled_app,
 				image: _,
 			} => {
-				aidash_domain::tool::script::validate_script_config(
+				let effects = aidash_domain::tool::script::validate_script_config(
 					*language,
 					source,
 					dependencies,
@@ -687,6 +688,7 @@ impl DefinitionValidation {
 					examples,
 					bundled_app.as_ref(),
 				)?;
+				aidash_domain::app_api::flows::validate_declared_flows(data_flows, &effects)?;
 			}
 		}
 		Ok(())

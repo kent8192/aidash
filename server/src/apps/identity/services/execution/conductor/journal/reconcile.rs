@@ -488,6 +488,15 @@ pub(crate) async fn reconcile_subnode(
 				}
 			}
 
+			// 4. Evaluate non-cyclic wait graph for terminal nodes lacking a resolver (ADR 0227 §5).
+			super::super::work_queues::deadlock::detect_unowned_waits_for_saved(
+				&mut **tx,
+				&saved,
+				subnode,
+				"reconcile_30s",
+			)
+			.await?;
+
 			let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
 			let settled = saved.state.deferred_stops.is_empty()
 				&& saved.state.ends_unconfirmed.is_empty()
@@ -600,6 +609,7 @@ mod tests {
 		models::subnode_journal::Stream,
 		test_database::{DatabaseFixture, database},
 	};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::{
 		nodes::DeploymentId,
 		registry::EntityRef,

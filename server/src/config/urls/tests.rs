@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 fn catalog(catalog: &str, offering: Offering) -> BTreeMap<(String, String), usize> {
 	let catalog: serde_json::Value = serde_json::from_str(catalog).unwrap();
 	let mut expected = BTreeMap::new();
-	for endpoint in catalog.as_array().unwrap() {
+	for endpoint in catalog["routes"].as_array().unwrap() {
 		let serves = endpoint.get("offerings").is_none_or(|offerings| {
 			offerings
 				.as_array()

@@ -5,8 +5,7 @@
 //! The billing core on PostgreSQL: meters, Billing Accounts, Tiers, the rules
 //! for who may exist on Cloud, Run admission and the usage report.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../server/src/apps/execution/tests/support/fixtures.rs"]
-mod common;
+use aidash_server_test_support::fixtures as common;
 #[path = "billing/real_allocation.rs"]
 mod real_allocation;
 use aidash_application::tenancy::TenancyScope;
@@ -23,6 +22,7 @@ use aidash_enterprise_server::billing::service::{Billing, Consented, Party};
 use aidash_enterprise_server::billing::settings::{Settings, sandbox_defaults};
 use aidash_enterprise_server::billing::store;
 use aidash_server::config::OidcConfig;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::federation::Federation;
 use chrono::{DateTime, Duration, Utc};

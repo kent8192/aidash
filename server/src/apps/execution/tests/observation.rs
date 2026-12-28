@@ -1,12 +1,13 @@
 //! Observation and paged record reads against the native migration schema.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/endpoint.rs"]
-mod endpoint_fixtures;
-#[path = "support/native_database.rs"]
-mod native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as endpoint_fixtures;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::apps::workspaces::models::Message;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{NewTask, Task, Thread},
@@ -450,5 +451,5 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 	);
 }
 
-#[path = "support/state.rs"]
-mod state;
+#[allow(unused_imports)]
+use aidash_server_test_support::state;

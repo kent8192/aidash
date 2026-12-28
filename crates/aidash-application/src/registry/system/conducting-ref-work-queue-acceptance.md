@@ -16,10 +16,10 @@ Use a unique lowercase `queue` identifier (`<= 64` chars) with `why` and `comple
 
 Each entry of `items` is either a string or an object with required `item_id` and `instruction`, optional `inputs` (paths), and optional `completion_criteria` (no `id` or `payload`). For example: `"source": { "items": [{ "item_id": "growth", "instruction": "Transcribe bench/growth/book.pdf, version 1, page by page.", "inputs": ["bench/growth/book.pdf"] }, "Transcribe bench/lights/book.pdf, version 3."] }`.
 
-## Check downstream acceptance
+## Check downstream acceptance and Delivery Follow-ups
 
-Load `queue_wave_read` with `capability_load` when needed, and call it with the queue name and the host-assigned wave ID. A completed item can have undecided, held, or rejected deliveries. If a later Goal needs specific recipients to accept, declare `load_balancing[].acceptance` with `recipients` and optional `require_evidence`. Never put that condition in the sending item's completion criteria. Only the recipient can use `queue_delivery_read` and `queue_delivery_decide`. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.
+Load `queue_wave_read` with `capability_load` when needed, and call it with the queue name and the host-assigned wave ID. Write `completion_criteria` for the combined result of each item; use parallel Topology branches and joins for independent work. A Recipient Decision is optional unless an explicit downstream Goal names `load_balancing[].acceptance.recipients`. Only the recipient can use `queue_delivery_read` and `queue_delivery_decide`, and never put recipient acceptance in the sending item's completion criteria. A recipient may call `queue_delivery_ask` for missing information or files from the delivering Agent on the same Node; all recipients and amended Deliverables from one item Attempt share two requests and 900 seconds from first admission. Revise the plan on rejection, an ended recipient, an unresolved Delivery Hold, or expiry. A missing observation does not prove work was skipped, and an observed read does not prove correctness.
 
 ## Structured media inputs
 
-Use one structured media input per item for `$input`. Independent reading needs a drive source with `node` and `path`. Readers submit the same structured source and page privately.
+Use structured media inputs (`$input`) for assigned media sources. Do not declare retired `evidence_requirements` or `acceptance.require_evidence` fields.

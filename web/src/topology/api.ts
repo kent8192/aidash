@@ -76,6 +76,29 @@ export type DeliveryView = {
   reason?: string | null;
   evidence: DeliveryEvidenceStatus;
 };
+export type FollowUpClosure =
+  | "cancelled"
+  | "origin_ended"
+  | "authority_revoked"
+  | "expired"
+  | "subnode_ended";
+export type FollowUpState =
+  | "admitted"
+  | "running"
+  | "completed"
+  | "delivered"
+  | "observed"
+  | { closed: FollowUpClosure };
+export type FollowUpSummary = {
+  request_id: string;
+  delivery_ref: string;
+  requester: string;
+  producer: string;
+  original_deliverable: string;
+  additions?: string[];
+  state: FollowUpState;
+  deadline: string;
+};
 export type ManifestEntry = {
   item_id: string;
   wave: string;
@@ -93,6 +116,7 @@ export type ManifestEntry = {
   history?: QueueItemHistoryEntry[];
   topology?: Topology | null;
   deliveries?: DeliveryView[];
+  follow_ups?: FollowUpSummary[];
 };
 export type SignInHold = {
   profile: { requester: string; harness: string };
@@ -139,6 +163,7 @@ export type WorkQueueSummary = {
   sign_in_hold?: SignInHold | null;
   outage_hold?: SharedOutageHold | null;
   profile_holds?: ProfileHoldRecord[];
+  evidence_gates_retired?: boolean;
   items: ManifestEntry[];
 };
 /// The first items of a Work Queue failed one after another, so the host
@@ -168,7 +193,6 @@ export type PlannedTask = {
   completion_criteria: string;
   required_byproducts?: string[];
   approvals?: string[];
-  duty_observation?: { condition: string; matches: Record<string, unknown> };
   topology?: Topology | null;
   dependencies: {
     producer: string;
@@ -277,6 +301,8 @@ export type Snapshot = {
   } | null;
   topology: { revision: number; document: Topology } | null;
   participants: MemberState[];
+  /** Which Duty stands behind each entry of the document, until it ends. */
+  duties?: { id: string; duty_id: string }[];
   send_holds?: { id: string; participant: string; reason: string }[];
   can_lift_send_hold?: boolean;
   work_queues?: WorkQueueSummary[];
@@ -416,6 +442,8 @@ export const startThread = (
     node?: string;
     playbooks?: { id: string; version: string }[];
     playbook_use?: "adapted" | "as_written";
+    /** By Playbook id, then `task/duty` (#1659). */
+    standing_duties?: Record<string, Record<string, string>>;
     task_model?: import("../task-model").TaskModel;
     scratch_space_id?: string;
     completion_review?: boolean;

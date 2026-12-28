@@ -1,14 +1,14 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_server::apps::identity::models::states::AuthorizationRunReadResourceKind as Kind;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+use native_database::{DatabaseFixture, database as database_fixture};
 use reinhardt::{
 	db::orm::{DatabaseValue, Model, connection::OrmExecutor},
 	model,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-#[path = "support/native_database.rs"]
-mod native_database;
-use native_database::{DatabaseFixture, database as database_fixture};
 
 #[model(app_label = "repro", table_name = "composite_boundary_repro")]
 #[derive(Serialize, Deserialize)]

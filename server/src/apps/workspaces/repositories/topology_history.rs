@@ -127,6 +127,7 @@ fn initial(conducted: bool) -> CardTopology {
 		topology: None,
 		task_plan: None,
 		participants: vec![],
+		duties: vec![],
 		thread_ids: Default::default(),
 		can_write: false,
 		send_holds: vec![],
@@ -834,6 +835,7 @@ mod migration_tests {
 		},
 		*,
 	};
+	use crate::database::fixture::AccessFixture as _;
 	use crate::{
 		apps::execution::{
 			models::event_records,

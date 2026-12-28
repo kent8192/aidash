@@ -17,6 +17,7 @@ use crate::apps::{
 	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
 use crate::authorization::identity::SubjectIdentity;
+use crate::database::fixture::AccessFixture as _;
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
 	settlement::{
@@ -161,6 +162,20 @@ async fn update_run_state(
 			update
 				.value(Alias::new("phase"), phase)
 				.value(Alias::new("control"), control_str)
+				.value_expr(
+					Alias::new("control_source"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN 'system' ELSE control_source END",
+						[Expr::value(control_str)],
+					),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::cust_with_values(
+						"CASE WHEN control IS DISTINCT FROM ? THEN control_revision + 1 ELSE control_revision END",
+						[Expr::value(control_str)],
+					),
+				)
 				.value(Alias::new("pending"), pending)
 				.and_where(Expr::col("id").eq(Expr::value(run_id)));
 		},
@@ -498,7 +513,6 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				completion_criteria: "All pages".into(),
 				required_byproducts: vec![],
 				approvals: vec![],
-				duty_observation: None,
 				topology: None,
 				dependencies: vec![],
 				fold_verification: None,

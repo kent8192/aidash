@@ -3,8 +3,8 @@
 //! Space reaches a fake Runner served by `reinhardt_test::msw`; each test
 //! asserts what the server sent to the Runner and what it persisted.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "execution_pods/runner.rs"]
 mod runner;
 
@@ -159,7 +159,7 @@ fn pod(
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let mut entry = aidash_server::database::test_root(async |outside| f.registry.get(outside, &tenant, "research", "1.0.0").await).await.unwrap();
+		let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		entry.version = "1.1.0".into();
 		entry.binding_normalization = None;
 		entry.config["remove_default"] = json!([]);

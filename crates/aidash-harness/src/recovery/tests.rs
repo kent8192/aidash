@@ -432,12 +432,16 @@ async fn a_cancel_racing_fenced_completion_recovery_keeps_the_saved_answer(
 
 	// This is the production recovery function invoked for a temporary
 	// Home.complete failure while the original lease still belongs to the worker.
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::DatabaseUnavailable,
-		now,
-	)
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 
@@ -652,14 +656,43 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 	.unwrap();
 	// Assert
 	assert!(!retry);
+	{
+		let mut state = repository.run.lock().unwrap();
+		let run = state.as_mut().unwrap();
+		assert!(
+			matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, last_delivery_error: Some(error), .. } if error == "home unavailable"))
+		);
+		assert!(
+			!run.recovery
+				.failure_delivery_budget
+				.as_ref()
+				.unwrap()
+				.stopped
+		);
+		run.revision += 42;
+	}
+	// Passing the absolute deadline stops automatic retries regardless of row revision bumps.
+	aidash_application::OutsideTx::test_root(async |outside| {
+		recover(
+			outside,
+			&repository,
+			repository.token,
+			ExecutionFailure::Other("home unavailable".into()),
+			now + chrono::Duration::minutes(15),
+		)
+		.await
+	})
+	.await
+	.unwrap();
 	let run = repository.run.lock().unwrap();
 	let run = run.as_ref().unwrap();
+	assert_eq!(run.control, RunControl::Paused);
 	assert!(
-		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: FailureTarget::Failed, wake_at, last_delivery_error: Some(error) } if *wake_at == now + chrono::Duration::seconds(5) && error == "home unavailable"))
-	);
-	assert_eq!(
-		*repository.writes.lock().unwrap(),
-		[Write::Save("execution.failure_pending".into())]
+		run.recovery
+			.failure_delivery_budget
+			.as_ref()
+			.unwrap()
+			.stopped
 	);
 }
 /// The boundary an adapter named survives into the Run's cause, where its
@@ -2318,6 +2351,88 @@ async fn a_database_failure_ends_the_run_with_its_own_text(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn only_the_continuously_throttled_item_pauses_at_the_bound(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	let throttle = || ExecutionFailure::Throttle {
+		status: 429,
+		retry_after: Some(std::time::Duration::from_secs(100_000)),
+		message: "busy".into(),
+	};
+	let deadline = now + chrono::Duration::hours(24);
+	for time in [now, deadline - chrono::Duration::seconds(1)] {
+		assert!(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				throttle(),
+				time
+			)
+			.await)
+			.await
+			.unwrap()
+		);
+		let run = repository.run.lock().unwrap().clone().unwrap();
+		assert_eq!(run.recovery.retry.as_ref().unwrap().at, deadline);
+		assert!(
+			!pause_exhausted_item(&repository, &run, repository.token, time)
+				.await
+				.unwrap()
+		);
+		let saved = run.worker_snapshot(RunEventKind::Retrying).unwrap();
+		let (_, recovery) = aidash_domain::run_state::decode(run.phase(), saved.pending).unwrap();
+		repository.run.lock().unwrap().as_mut().unwrap().recovery = recovery;
+	}
+	let run = repository.run.lock().unwrap().clone().unwrap();
+	let progressed = run.worker_snapshot(RunEventKind::ModelCompleted).unwrap();
+	let (_, recovery) = aidash_domain::run_state::decode(run.phase(), progressed.pending).unwrap();
+	assert!(!recovery.item_throttle_exhausted(deadline));
+	assert!(
+		pause_exhausted_item(&repository, &run, repository.token, deadline)
+			.await
+			.unwrap()
+	);
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_throttle_report_at_the_deadline_pauses_instead_of_retrying(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	for (hours, retry) in [(0, true), (24, false)] {
+		assert_eq!(
+			aidash_application::OutsideTx::test_root(async |outside| recover(
+				outside,
+				&repository,
+				repository.token,
+				ExecutionFailure::Throttle {
+					status: 429,
+					retry_after: None,
+					message: "busy".into()
+				},
+				now + chrono::Duration::hours(hours)
+			)
+			.await)
+			.await
+			.unwrap(),
+			retry
+		);
+	}
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}
+
 /// A refusal only a person can fix gets the short retries and then that person,
 /// never the 24 h Outage Wait. Each retry reads nothing but the stored Run, so
 /// a restarted worker continues the same schedule (#2188).
@@ -2400,16 +2515,20 @@ async fn failure_delivery_refusal_survives_reload(
 		run.causes.end(TerminalCause::new(TerminalKind::CouldNot));
 	}
 	for attempt in 0..4 {
-		recover(
-			&repository,
-			repository.token,
-			if attempt == 1 {
-				ExecutionFailure::DatabaseUnavailable
-			} else {
-				ExecutionFailure::Other(format!("refused at attempt {attempt}"))
-			},
-			now + chrono::Duration::seconds(5 * attempt),
-		)
+		aidash_application::OutsideTx::test_root(async |outside| {
+			recover(
+				outside,
+				&repository,
+				repository.token,
+				if attempt == 1 {
+					ExecutionFailure::DatabaseUnavailable
+				} else {
+					ExecutionFailure::Other(format!("refused at attempt {attempt}"))
+				},
+				now + chrono::Duration::seconds(5 * attempt),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		let mut guard = repository.run.lock().unwrap();

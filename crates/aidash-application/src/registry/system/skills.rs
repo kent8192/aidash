@@ -86,13 +86,29 @@ pub fn definitions() -> Result<Vec<Entry>> {
 	])
 }
 
-/// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
-/// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
+/// The SHA-256 digest of every version of `configuring-apps-and-scripts`, oldest
+/// first (`SKILL.md` plus sorted chapter files, each framed as
+/// `<name>\0<bytes>\0`). A Registry keeps a version it was given, so changed files
+/// need a new entry here and never another digest for an old one.
 #[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
-#[cfg(test)]
-pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5";
+const CONFIGURING_APPS_AND_SCRIPTS_DIGESTS: &[(&str, &str)] = &[
+	(
+		"1.0.0",
+		"c083a749feafdf7cdcf6e7ce42435cc9b5bf94ed23b5616aae24aa15eb2d93e5",
+	),
+	(
+		"1.1.0",
+		"67bb1043687e2c4638ca95537e0cfe1d6ea3fbbb8dcada937ec2777276e86695",
+	),
+	(
+		"1.2.0",
+		"f78937d7ed4968c23af508583cb036223ca82d291679d8252eba04319418f667",
+	),
+	(
+		"1.3.0",
+		"ae9b4cf7cae8450bfa3b659b0991ea6638d649483137f68c2b717b9834e84c32",
+	),
+];
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();
@@ -104,9 +120,12 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 			}));
 		};
 	}
+	file!("app-authoring.md");
+	file!("app-spec.md");
 	file!("apps.md");
 	file!("duties-and-events.md");
 	file!("examples.md");
+	file!("keeping-a-condition-true.md");
 	file!("script-tools.md");
 	file!("sdk-python.md");
 	file!("sdk-shell.md");
@@ -116,7 +135,7 @@ pub fn configuring_apps_and_scripts() -> Result<Entry> {
 		"kind": "skill",
 		"version": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION,
 		"name": {"en": "Configuring apps and scripts"},
-		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and answer requests for Tenant Apps."},
+		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and find, author, customize, validate, register, request, and place apps."},
 		"tags": ["system"],
 		"schema": {},
 		"config": {
@@ -235,8 +254,7 @@ mod tests {
 		let named: BTreeSet<&str> = texts
 			.iter()
 			.flat_map(|text| text.split(|c: char| !c.is_ascii_lowercase() && c != '_'))
-			// Names of app tools (#1866) stay out until such tools exist.
-			.filter(|word| known.contains(word) || word.starts_with("app_"))
+			.filter(|word| known.contains(word))
 			.collect();
 		assert!(named.contains("tool_add") && named.contains("catalog_review_approve"));
 		assert_eq!(
@@ -249,7 +267,6 @@ mod tests {
 	#[test]
 	fn configuring_apps_and_scripts_bytes_require_version_bump() {
 		let entry = configuring_apps_and_scripts().unwrap();
-		assert_eq!(entry.version, CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION);
 		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
 		files.sort_by(|a, b| a.path.cmp(&b.path));
 		let mut hasher = Sha256::new();
@@ -262,10 +279,15 @@ mod tests {
 			hasher.update(file.content.as_bytes());
 			hasher.update(b"\0");
 		}
+		let digests = CONFIGURING_APPS_AND_SCRIPTS_DIGESTS;
+		let digest = format!("{:x}", hasher.finalize());
 		assert_eq!(
-			format!("{:x}", hasher.finalize()),
-			CONFIGURING_APPS_AND_SCRIPTS_DIGEST,
-			"configuring-apps-and-scripts bytes changed without updating version and digest"
+			digests.last(),
+			Some(&(entry.version.as_str(), digest.as_str())),
+			"configuring-apps-and-scripts changed: raise its version and add the digest"
 		);
+		let versions: std::collections::BTreeSet<_> =
+			digests.iter().map(|(version, _)| version).collect();
+		assert_eq!(versions.len(), digests.len(), "a version keeps its digest");
 	}
 }

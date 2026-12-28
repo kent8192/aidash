@@ -1,5 +1,7 @@
 use super::*;
 use crate::apps::execution::models::CardHead;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use std::{
 	sync::{
@@ -546,7 +548,7 @@ async fn an_undispatched_hold_ends_its_reservation_through_the_card_writer(
 	})
 	.await;
 
-	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
+	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
 	assert!(
 		rooted(async |outside| {
 			hand_off_undispatched(outside, &fed, &scope, &candidate, &hold, None).await
@@ -612,11 +614,12 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 		data: json!({}),
 		history: json!({}),
 		fingerprint: "before".into(),
-		failures: Vec::new(),
 	};
 	let met = RecordedOutcome::Verdict(Judgment {
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
+		unmet_criterion: None,
+		correction: None,
 	});
 	record_outcome_in_tx(&mut **access.tx, &candidate, &snapshot, &met, None, false)
 		.await
@@ -660,7 +663,10 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 
 	// The spent generation refuses a different judgment instead of losing it,
 	// and the item's next local judgment does not collide with it.
-	let local = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let local = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	let refused = enqueue_judge_request_in_tx(
 		&mut *tx,
@@ -872,11 +878,15 @@ async fn a_failed_dispatch_mirror_allows_inference_only_after_disposal(
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Verify the page.")).await;
+	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify the page.")).await)
+		.await;
 	seed_creator_stint(&mut access, creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
-	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
 	let snapshot =
 		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
 			.await
@@ -948,7 +958,7 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some(goal)).await;
+	} = test_root(async |outside| judge_pair(outside, &database, Some(goal)).await).await;
 	seed_creator_stint(&mut access, creator).await;
 	let creator_task_id = saved.runtime.links["feeder"];
 	let (appended, _) = saved
@@ -995,11 +1005,17 @@ async fn card_writer_disconnect_stops_settlement_pass_until_fresh_owner_reconcil
 	assert_eq!(behind.item_task_id, second_task);
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
-	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
 
 	// Queue a sibling Card Writer request behind the paid handoff so a turn
 	// that swallows a poisoned owner would process it after the disconnect.
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold("sibling behind"), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, "sibling behind"),
+		None,
+	);
 	let mut enqueue_tx = fed.store.pool.begin(&scope).await.unwrap();
 	let behind_id = enqueue_judge_request_in_tx(
 		&mut *enqueue_tx,
@@ -1279,7 +1295,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, None).await;
+	} = test_root(async |outside| judge_pair(outside, &database, None).await).await;
 	let behind = next_judge_candidate(
 		access.tx.native_mut(),
 		&mut saved,
@@ -1294,11 +1310,17 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	assert_eq!(behind.item_task_id, second_task);
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
-	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
 
 	// Queue a sibling Judge request on the same Card so a Settle disconnect
 	// that failed to poison the borrowed owner would continue and drain it.
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold("sibling behind"), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, "sibling behind"),
+		None,
+	);
 	let mut judge_tx = fed.store.pool.begin(&scope).await.unwrap();
 	enqueue_judge_request_in_tx(
 		&mut *judge_tx,
@@ -1333,10 +1355,13 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 		.await
 		.unwrap();
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let worker = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let worker = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let settle_run =
 		crate::tenant_roots::local_run(&fed.store, &scope, &settle_task, &worker).await;
-	let settle_task = fed.store.task(&scope, settle_task.id).await.unwrap();
+	let settle_task =
+		test_root(async |outside| fed.store.task(outside, &scope, settle_task.id).await)
+			.await
+			.unwrap();
 	assert_eq!(settle_task.status, TaskStatus::Running);
 	let settle_owner = settle_task
 		.owner
@@ -1374,7 +1399,9 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	.await
 	.unwrap();
 	run_tx.commit().await.unwrap();
-	let settle_run = fed.store.run(&scope, settle_run.id).await.unwrap();
+	let settle_run = test_root(async |outside| fed.store.run(outside, &scope, settle_run.id).await)
+		.await
+		.unwrap();
 	let key = format!("complete-{}", settle_task.id);
 	let completion = Completion::new(settle_task.id, &key, "done".into(), None);
 	let mut db = database.lease.handle();
@@ -1467,7 +1494,10 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	assert!(settle_rows[0].failed_at.is_none());
 	assert!(settle_rows[0].last_error.is_none());
 	assert_eq!(
-		fed.store.task(&scope, settle_task.id).await.unwrap().status,
+		test_root(async |outside| fed.store.task(outside, &scope, settle_task.id).await)
+			.await
+			.unwrap()
+			.status,
 		TaskStatus::Running
 	);
 	let sibling = only_request(&fed.store, &scope, second_task)
@@ -1504,9 +1534,7 @@ async fn settle_request_disconnect_stops_card_writer_before_accounting_and_sibli
 	seq_tx.rollback().await.unwrap();
 	assert_eq!(final_attempts, 2);
 	assert_eq!(
-		restarted
-			.store
-			.task(&scope, settle_task.id)
+		test_root(async |outside| restarted.store.task(outside, &scope, settle_task.id).await)
 			.await
 			.unwrap()
 			.status,
@@ -2011,7 +2039,7 @@ async fn a_failed_local_judgment_is_handed_over_again(#[future] database: Databa
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
+	let hold = Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD);
 	let failed = enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2079,7 +2107,10 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	let first = enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2189,7 +2220,10 @@ async fn a_judgment_that_keeps_failing_lets_the_next_one_pass(#[future] database
 		..
 	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify output.")).await).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
-	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let hold = JudgeRequestPayload::for_decision(
+		&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+		None,
+	);
 	enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
@@ -2472,7 +2506,10 @@ async fn a_closed_card_discards_its_waiting_judgment(
 	enqueue_judge_request_in_tx(
 		&mut **access.tx,
 		&candidate,
-		&JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None),
+		&JudgeRequestPayload::for_decision(
+			&Decision::Hold(HoldCause::ContextOverflow, CONTEXT_OVERFLOW_HOLD),
+			None,
+		),
 		paid,
 		RetryIntent::CrashOrContentionRecovery,
 	)
@@ -2585,6 +2622,53 @@ async fn insert_conductor_stint(tx: &mut crate::database::native::Transaction, c
 	.execute(&mut **tx)
 	.await
 	.unwrap();
+}
+
+/// Reconcile queue attempt 1 on p1. Keep the caller and dispatch proof explicit.
+struct ReconcilePage<'a> {
+	token: &'a str,
+	card: &'a str,
+	generation: &'a str,
+	attempt_id: &'a str,
+	request_digest: &'a str,
+	evidence_ref: &'a str,
+	fingerprint: &'a str,
+	reason: &'a str,
+}
+
+impl<'a> ReconcilePage<'a> {
+	fn args(self) -> [&'a str; 28] {
+		[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			self.token,
+			"--card",
+			self.card,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			self.generation,
+			"--attempt-id",
+			self.attempt_id,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			self.request_digest,
+			"--evidence-ref",
+			self.evidence_ref,
+			"--fingerprint",
+			self.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			self.reason,
+		]
+	}
 }
 
 async fn run_recovery_cli(
@@ -3050,36 +3134,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// An Agent subject credential is strictly refused (never accepts an agent-authored verdict).
 	let agent_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&agent_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&request_digest,
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Agent attempt must be rejected.",
-		],
+		&ReconcilePage {
+			token: &agent_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: &request_digest,
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Agent attempt must be rejected.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3089,36 +3154,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// Untrusted/mismatched durable request_digest is refused.
 	let bad_digest_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			"sha256:wrong",
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Mismatched digest must fail.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: "sha256:wrong",
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Mismatched digest must fail.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3132,36 +3178,17 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// the durable request_digest proved by model_calls + inference_usage.
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_str,
-			"--attempt-id",
-			&attempt_id_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&request_digest,
-			"--evidence-ref",
-			"provider-req-001",
-			"--fingerprint",
-			&snapshot.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled from provider record.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_str,
+			generation: &gen_str,
+			attempt_id: &attempt_id_str,
+			request_digest: &request_digest,
+			evidence_ref: "provider-req-001",
+			fingerprint: &snapshot.fingerprint,
+			reason: "Reconciled from provider record.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3263,11 +3290,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = crate::database::test_root(async |outside| {
-		fed.registry.get(outside, &acme, "worker", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 	assert_ne!(card_a, card_b);
@@ -3427,36 +3450,17 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	// Cross-Card mismatch (card_b with card_a's attempt_id) is strictly refused.
 	let cross_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_b_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_a,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_a,
-			"--evidence-ref",
-			"provider-req-a",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Cross-card attempt must fail.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_b_str,
+			generation: &gen_a,
+			attempt_id: &attempt_a,
+			request_digest: &digest_a,
+			evidence_ref: "provider-req-a",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Cross-card attempt must fail.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3466,36 +3470,17 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	// Reconcile ONLY card_a via the real operator CLI entry.
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_a,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_a,
-			"--evidence-ref",
-			"provider-req-a",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled card_a only.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_a,
+			request_digest: &digest_a,
+			evidence_ref: "provider-req-a",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Reconciled card_a only.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -3743,12 +3728,16 @@ async fn restart_resumes_only_the_unsent_parse_retry(#[future] database: Databas
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Verify the page.")).await;
+	} = test_root(async |outside| judge_pair(outside, &database, Some("Verify the page.")).await)
+		.await;
 	insert_conductor_stint(access.tx.native_mut(), creator).await;
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	cancel_task_for_test(&fed.store, &scope, second_task).await;
-	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	test_root(async |outside| {
+		insert_active_subnode(outside, &fed.store, &scope, card, creator).await
+	})
+	.await;
 	let snapshot =
 		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
 			.await
@@ -3835,11 +3824,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	.await;
 
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let agent = crate::database::test_root(async |outside| {
-		fed.registry.get(outside, &acme, "worker", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let agent = crate::tenant_roots::registry_entry(&fed.registry, &acme, "worker", "1.0.0").await;
 	let (card_b, creator_b, _, candidate_b) =
 		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
 
@@ -4021,36 +4006,17 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let attempt_0_str = attempt_0_id.to_string();
 	let stale_attempt_err = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_0_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_1,
-			"--evidence-ref",
-			"provider-req-attempt-0",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Attempt 0 evidence cannot clear attempt 1.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_0_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-0",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Attempt 0 evidence cannot clear attempt 1.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -4065,36 +4031,17 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let attempt_1_str = attempt_1_id.to_string();
 	let resolved = run_recovery_cli(
 		&restarted.store,
-		&[
-			"judge-dispatch-recovery",
-			"resolve",
-			"--token",
-			&operator_token,
-			"--card",
-			&card_a_str,
-			"--queue",
-			"pages",
-			"--item",
-			"p1",
-			"--attempt",
-			"1",
-			"--generation",
-			&gen_a,
-			"--attempt-id",
-			&attempt_1_str,
-			"--action",
-			"reconcile",
-			"--request-digest",
-			&digest_1,
-			"--evidence-ref",
-			"provider-req-attempt-1",
-			"--fingerprint",
-			&snap_a.fingerprint,
-			"--verdict",
-			"met",
-			"--reason",
-			"Reconciled from parse-retry attempt 1.",
-		],
+		&ReconcilePage {
+			token: &operator_token,
+			card: &card_a_str,
+			generation: &gen_a,
+			attempt_id: &attempt_1_str,
+			request_digest: &digest_1,
+			evidence_ref: "provider-req-attempt-1",
+			fingerprint: &snap_a.fingerprint,
+			reason: "Reconciled from parse-retry attempt 1.",
+		}
+		.args(),
 		expired_now,
 	)
 	.await
@@ -4320,10 +4267,12 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 	})
 	.await
 	.unwrap();
-	assert!(snapshot.refusal().is_none(), "the required file is found");
+	assert!(snapshot.data["aidash_item_evidence"]["checks"].is_array());
 	let met = RecordedOutcome::Verdict(Judgment {
 		verdict: Verdict::Met,
 		reason: "Verified.".into(),
+		unmet_criterion: None,
+		correction: None,
 	});
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();

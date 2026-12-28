@@ -4,6 +4,7 @@ pub mod agent_plugin;
 pub mod agent_result;
 pub mod app_api;
 pub mod approval_rules;
+pub mod apps;
 pub mod browser;
 pub mod budgets;
 pub mod capacity;
@@ -25,6 +26,7 @@ pub mod exposure;
 pub mod external_agent;
 pub mod forbidden;
 pub mod goal;
+pub mod human_requests;
 pub mod identity;
 pub mod intervention;
 pub mod keyless;
@@ -37,6 +39,7 @@ pub mod model_call;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod offering;
+pub mod outages;
 pub mod plan_connections;
 pub mod playbook;
 pub mod policy;
@@ -45,6 +48,8 @@ pub mod projection;
 pub mod provenance;
 pub mod provider;
 pub mod provider_credentials;
+pub mod retry;
+pub mod rotation;
 pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
@@ -52,6 +57,7 @@ pub mod scratch;
 pub mod site_signins;
 pub mod subnodes;
 pub mod unassigned;
+pub mod uploads;
 
 pub mod semantic;
 pub mod setting_requests;
@@ -135,6 +141,7 @@ pub mod invocation;
 pub mod transactions;
 
 pub mod activation;
+pub mod card_settlement;
 
 pub mod egress;
 

@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/duties.rs"]
+mod duties;
 #[cfg(test)]
 mod registry_fixtures {
 	use aidash_domain::tenancy::TenantName;
@@ -23,41 +25,39 @@ mod registry_fixtures {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await
 	}
 }
 
@@ -150,6 +150,14 @@ impl Saved {
 
 	pub(crate) fn is_stop_settled(&self) -> bool {
 		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
+	/// Producer participant name if `task_id` is a Delivery Follow-up Task (ADR 0274).
+	pub(crate) fn follow_up_producer_for_task(&self, task_id: Uuid) -> Option<&str> {
+		self.state
+			.follow_ups
+			.find_by_task(task_id)
+			.map(|req| req.producer.participant.as_str())
 	}
 
 	/// The number of the last event in this team's journal.
@@ -246,9 +254,13 @@ pub(crate) async fn choose_playbooks(
 ) -> Result<ThreadPlaybooks> {
 	let mut pinned = record.clone();
 	for reference in &mut pinned.items {
-		let (entry, _) = approved_playbook(access, reference).await?;
+		let (entry, mut playbook) = approved_playbook(access, reference).await?;
+		record
+			.fill(reference, &mut playbook)
+			.map_err(Error::InvalidDocument)?;
 		*reference = EntityRef::from(&entry);
 	}
+	duties::check_choices(access, &pinned).await?;
 	write_playbooks(access, thread, &pinned).await?;
 	Ok(pinned)
 }
@@ -836,6 +848,7 @@ async fn check(
 			_ => {}
 		}
 	}
+	duties::check(access, store, doc, &mut violations).await?;
 	Ok((violations, team))
 }
 
@@ -976,16 +989,27 @@ pub(crate) async fn validated_playbook(
 	store: &crate::store::Store,
 	reference: &EntityRef,
 ) -> Result<Playbook> {
-	let (_, playbook) = checked_playbook(access, store, reference).await?;
+	let (_, playbook) = checked_playbook(
+		access,
+		store,
+		&ThreadPlaybooks::as_written(reference.clone()),
+	)
+	.await?;
 	Ok(playbook)
 }
 
 async fn checked_playbook(
 	access: &mut Access,
 	store: &crate::store::Store,
-	reference: &EntityRef,
+	record: &ThreadPlaybooks,
 ) -> Result<(EntityRef, Playbook)> {
-	let (entry, playbook) = approved_playbook(access, reference).await?;
+	let reference = record
+		.as_written_item()
+		.ok_or_else(|| Error::Internal("a checked Playbook is used as written".into()))?;
+	let (entry, mut playbook) = approved_playbook(access, reference).await?;
+	record
+		.fill(reference, &mut playbook)
+		.map_err(Error::InvalidDocument)?;
 	let pinned = EntityRef::from(&entry);
 	if let Some(mut document) = playbook.single_topology() {
 		let (errors, _) = check(access, store, &mut document, None).await?;
@@ -1013,20 +1037,17 @@ async fn checked_playbook(
 	}
 }
 
-/// Pin `reference` as the Thread's Playbook, used as written, and return it.
+/// Pin the one Playbook of `record`, used as written, as the Thread's, and
+/// return it with the standing Duties the person chose.
 pub(crate) async fn pin(
 	access: &mut Access,
 	f: &Federation,
 	thread: Uuid,
-	reference: &EntityRef,
+	mut record: ThreadPlaybooks,
 ) -> Result<(Playbook, EntityRef)> {
-	let (reference, playbook) = checked_playbook(access, &f.store, reference).await?;
-	write_playbooks(
-		access,
-		thread,
-		&ThreadPlaybooks::as_written(reference.clone()),
-	)
-	.await?;
+	let (reference, playbook) = checked_playbook(access, &f.store, &record).await?;
+	record.items = vec![reference.clone()];
+	write_playbooks(access, thread, &record).await?;
 	Ok((playbook, reference))
 }
 
@@ -1075,41 +1096,45 @@ impl WorkerAuthority {
 		id: Uuid,
 		paths: &[String],
 	) -> Result<ExchangeFiles> {
-		let mut outer = self.access.write().await;
-		let access = outer.active_mut()?;
-		let thread = access.thread(run.thread_id).await?;
-		access.require(&thread, "message.create").await?;
+		let mut call = self.call(outside).await?;
+		let outcome = async {
+			let access = call.access_mut()?;
+			let thread = access.thread(run.thread_id).await?;
+			access.require(&thread, "message.create").await?;
 
-		// A replay or an exchange staged by an earlier server can finish from
-		// its original bytes even if the Pod is no longer available.
-		let ids: Vec<_> = paths
-			.iter()
-			.map(|path| Uuid::new_v5(&id, path.as_bytes()))
-			.collect();
-		// orm-query-exception: fetch just the matching IDs, without inline file contents.
-		let existing: Vec<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("channel_attachments"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
-				.and_where(Expr::col("uploaded_by").eq(Expr::value(
-					run.executor_subject(f.store.deployment.as_str()),
-				)))
-				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **access.tx)
-		.await?;
-		let staged = if existing.len() == ids.len() {
-			None
-		} else {
-			Some(Box::new(
-				self.stage_attachments_for(outside, &f.store, &mut outer, run, id, paths)
-					.await?,
-			))
-		};
-		Ok(ExchangeFiles { id, ids, staged })
+			// A replay or an exchange staged by an earlier server can finish from
+			// its original bytes even if the Pod is no longer available.
+			let ids: Vec<_> = paths
+				.iter()
+				.map(|path| Uuid::new_v5(&id, path.as_bytes()))
+				.collect();
+			// orm-query-exception: fetch just the matching IDs, without inline file contents.
+			let existing: Vec<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("planned_completion").eq(Expr::value(id)))
+					.and_where(Expr::col("uploaded_by").eq(Expr::value(
+						run.executor_subject(f.store.deployment.as_str()),
+					)))
+					.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut **access.tx)
+			.await?;
+			let staged = if existing.len() == ids.len() {
+				None
+			} else {
+				Some(Box::new(
+					self.stage_attachments_for(outside, &f.store, &mut call, run, id, paths)
+						.await?,
+				))
+			};
+			Ok(ExchangeFiles { id, ids, staged })
+		}
+		.await;
+		call.end(outcome).await
 	}
 }
 
@@ -1181,7 +1206,9 @@ impl WorkerAuthority {
 		key: &str,
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
-		deliver: impl Future<Output = Result<aidash_domain::deliverable::Completion>>,
+		deliver: impl AsyncFnOnce(
+			&mut aidash_application::OutsideTx,
+		) -> Result<aidash_domain::deliverable::Completion>,
 	) -> Result<aidash_domain::deliverable::Completion> {
 		// A recovery lease is local to this delivery. Never return an expired
 		// grant's authority to a step or refresh it through Home describe.
@@ -1189,8 +1216,9 @@ impl WorkerAuthority {
 		let mut call = if let Some(step) = step {
 			step.call(outside).await?
 		} else {
-			let access =
-				crate::authorization::peer::admission::card_replay_lease(outside, f, run).await?;
+			let access = crate::authorization::peer::admission::card_replay_lease(outside, f, run)
+				.await?
+				.detach();
 			replay = Self::new(
 				f.store.clone(),
 				run.clone(),
@@ -1200,7 +1228,7 @@ impl WorkerAuthority {
 			replay.call(outside).await?
 		};
 		use crate::apps::execution::models::subnode_journal::batch;
-		let completed = batch::retry!(async {
+		batch::retry!(async {
 			let access = call.access_mut()?;
 			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
@@ -1237,7 +1265,8 @@ impl WorkerAuthority {
 				} else {
 					call.install(
 						crate::authorization::peer::admission::card_replay_lease(outside, f, run)
-							.await?,
+							.await?
+							.detach(),
 					);
 				}
 				return result.map(|_| ());
@@ -1258,7 +1287,7 @@ impl WorkerAuthority {
 		// cancellation cannot leave a result for the step finisher to commit.
 		// Only a successful Home receipt authorizes the private publication.
 		let staged = call.take().await.ok_or(Error::TransactionPending)?;
-		let result = match deliver.await {
+		let result = match deliver(outside).await {
 			Ok(receipt) => staged.finish(Ok(receipt)).await.map_err(|error| {
 				// The Home committed. Never treat a local commit failure as a
 				// refusal that permits the harness to discard this answer.
@@ -1449,7 +1478,7 @@ impl WorkerAuthority {
 		// The nested transaction admits each Participant under its own restrictions.
 		catalog::pin_for_delegation(lease).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
-		let result = batch::retry!(async {
+		let result = Box::pin(batch::retry!(async {
 			let mut access = Access::under_lease(call.access()?).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
@@ -1501,7 +1530,7 @@ impl WorkerAuthority {
 					teams::participate(&mut access, f, local, op, input.clone(), &submission, key)
 						.await
 				}
-				Ok(None) => match invoke_with_recovery_files(
+				Ok(None) => match Box::pin(invoke_with_recovery_files(
 					&mut access,
 					f,
 					local,
@@ -1509,7 +1538,7 @@ impl WorkerAuthority {
 					input.clone(),
 					&recovery_files,
 					key,
-				)
+				))
 				.await
 				{
 					Ok(output) if recorded => {
@@ -1534,7 +1563,7 @@ impl WorkerAuthority {
 				access.tx.queue_starts = None;
 			}
 			access.finish(result).await
-		})
+		}))
 		.await;
 		// Release unused uploads before dispatching anything else.
 		drop(submission);
@@ -1834,6 +1863,7 @@ async fn invoke_with_recovery_files(
 						"deliverable": task.deliverable
 					})).collect::<Vec<_>>(),
 					"open_seats": playbook.open_seats().len(),
+					"open_duties": playbook.open_duties().len(),
 				}));
 			}
 			if results.len() == 5 {
@@ -1899,7 +1929,9 @@ async fn invoke_with_recovery_files(
 							TeamToolRefusal::PlaybooksChosen.refused(),
 						));
 					}
-					let (reference, book) = checked_playbook(access, &f.store, &requested).await?;
+					let (reference, book) =
+						checked_playbook(access, &f.store, &ThreadPlaybooks::as_written(requested))
+							.await?;
 					if book.single_topology().is_none() {
 						return Err(Error::ToolRefused(
 							TeamToolRefusal::SavedTeamNotSingle.refused(),
@@ -1975,7 +2007,12 @@ async fn invoke_with_recovery_files(
 			return Ok(output);
 		}
 		if let Some(reference) = selected {
-			let (_, playbook) = playbook_document(access, &reference).await?;
+			let (_, mut playbook) = playbook_document(access, &reference).await?;
+			if let PlaybookChoice::Chosen(record) = &picked {
+				record
+					.fill(&reference, &mut playbook)
+					.map_err(Error::InvalidDocument)?;
+			}
 			let mut output = if let Some(document) = playbook.single_topology() {
 				let task = goals::task(&mut **access.tx, task.id, false).await?;
 				handoff_document(
@@ -2072,8 +2109,32 @@ async fn invoke_with_recovery_files(
 		}
 		_ => TeamCall::Tool(op),
 	};
-	team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
-		.await
+	let output =
+		team_operation_with_recovery_files(access, f, run, &task, call, input, recovery_files, key)
+			.await?;
+	if op == "topology_apply" && !output["revision"].is_null() {
+		inherit_duty_mode(access, &task).await?;
+	}
+	Ok(output)
+}
+
+/// The team the Conductor chose for work a Duty handed to it runs in the Duty's
+/// Approval Mode, as the team a Duty names does (#1659).
+async fn inherit_duty_mode(access: &mut Access, task: &aidash_domain::Task) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	if task.started_by_duty.is_none() {
+		return Ok(());
+	}
+	let (tenant, subject) = (
+		access.identity.tenant.clone(),
+		access.identity.subject.clone(),
+	);
+	match approval_preferences::thread_mode(&mut **access.tx, &tenant, &subject, task.thread_id)
+		.await?
+	{
+		Some(mode) => set_participant_mode(access, task.thread_id, mode).await,
+		None => Ok(()),
+	}
 }
 
 /// Take the head that [`requests::settle_call`] needs at the end of the call

@@ -14,8 +14,8 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[path = "../../../execution/tests/support/secret_attachment.rs"]
-mod secret_attachment;
+#[allow(unused_imports)]
+use aidash_server_test_support::secret_attachment;
 // Terminate TLS in front of the msw worker so registration exercises the production
 // HTTPS requirement and both callers reach the same protected resource.
 async fn tls_upstream(
@@ -171,17 +171,12 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	f.store.keyless.permit_origin_of(&origin).unwrap();
 	let entry = json!({"id":"fixture","kind":"external_service","version":"1.0.0","name":{"en":"Fixture"},"description":{"en":"Local HTTPS service"},"config":{"base_url":format!("{resource}/"),"methods":["GET"],"oauth_connection":resource}});
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				serde_json::from_value(entry).unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		serde_json::from_value(entry).unwrap(),
+	)
+	.await;
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};

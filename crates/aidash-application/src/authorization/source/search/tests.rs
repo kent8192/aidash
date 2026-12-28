@@ -20,6 +20,7 @@ use aidash_domain::{
 	federation::execution::{Description, Inspection, home::HomeBinding},
 	generation::{
 		dispatch::{FinalizeInput, Record as DispatchRecord},
+		lifecycle::DispatchState,
 		remote::{Finalization, Reserved, Usage},
 	},
 	semantic::{
@@ -28,7 +29,7 @@ use aidash_domain::{
 		mutations::{Entry, Index},
 		remote::{
 			Boundary, InputRead, Provider, SourceRead,
-			journal::{Attempt, Record as JournalRecord},
+			journal::{Attempt, OperationState, Record as JournalRecord},
 		},
 		results::SearchResult,
 	},
@@ -68,8 +69,8 @@ impl GenerationDispatchRepository for NoEffects {
 		&self,
 		_outside: &mut crate::OutsideTx,
 		_: Uuid,
-		_: &str,
-		_: &str,
+		_: DispatchState,
+		_: DispatchState,
 		_: &Value,
 	) -> Result<u64> {
 		panic!("unexpected finalize effect in disclosure scenario")
@@ -392,7 +393,7 @@ impl Journal {
 				admission_id: op.admission_id,
 				digest: operation_digest,
 				binding: json!({"operation":operation(),"semantic":binding()}),
-				state: "WAITING".into(),
+				state: OperationState::Waiting,
 				cycle: 0,
 				failures: 0,
 				attempt_id: None,
@@ -465,7 +466,7 @@ impl JournalRepository for Journal {
 			record.receipt = Some(json!(newer));
 		}
 		if record.fence == fence {
-			record.state = "WAITING".into();
+			record.state = OperationState::Waiting;
 			record.receipt = None;
 		}
 		Ok(())
@@ -506,7 +507,7 @@ impl JournalScope for JournalLease {
 		_: Uuid,
 		_: i32,
 		_: Option<i64>,
-		_: &str,
+		_: OperationState,
 		_: &str,
 	) -> Result<()> {
 		panic!("unexpected wait_expired effect in disclosure scenario")
@@ -514,7 +515,7 @@ impl JournalScope for JournalLease {
 	async fn activate(&mut self, _: Uuid, attempt: &Attempt, _: &JournalRecord) -> Result<()> {
 		self.trace.lock().unwrap().push("claim");
 		let r = &mut self.working;
-		r.state = "ACTIVE".into();
+		r.state = OperationState::Active;
 		r.attempt_id = Some(attempt.id);
 		r.fence = attempt.fence;
 		Ok(())
@@ -542,7 +543,7 @@ impl JournalScope for JournalLease {
 		assert_eq!(corpus_digest, "home-corpus");
 		self.trace.lock().unwrap().push("complete");
 		let r = &mut self.working;
-		r.state = "READY".into();
+		r.state = OperationState::Ready;
 		r.receipt = Some(json!(receipt));
 		Ok(())
 	}
@@ -563,17 +564,17 @@ impl JournalScope for JournalLease {
 		_: &JournalRecord,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		if error == "context_budget" {
-			assert_eq!(state, "PAUSED");
+			assert_eq!(state, OperationState::Failed);
 		} else {
 			assert!(["unavailable", "pending"].contains(&error), "{error}");
-			assert_eq!(state, "WAITING");
+			assert_eq!(state, OperationState::Waiting);
 		}
 		let r = &mut self.working;
-		r.state = state.into();
+		r.state = state;
 		r.failures = failures;
 		r.error = Some(error.into());
 		r.next_attempt = delay.map(|secs| Utc.timestamp_opt(secs, 0).unwrap());
@@ -630,7 +631,7 @@ impl Repository {
 	}
 	fn cached(&self, candidate: &str) {
 		let mut r = self.journal.record.lock().unwrap();
-		r.state = "READY".into();
+		r.state = OperationState::Ready;
 		r.receipt = Some(json!(cached_receipt(candidate)));
 	}
 }
@@ -938,7 +939,7 @@ async fn finalization_failures_roll_back_the_receipt(
 	assert!(result.as_ref().is_err_and(expected), "{result:?}");
 	let record = repo.journal.record.lock().unwrap();
 	assert!(record.receipt.is_none());
-	assert_eq!(record.state, "WAITING");
+	assert_eq!(record.state, OperationState::Waiting);
 }
 
 #[rstest]
@@ -1120,7 +1121,10 @@ async fn an_outdated_reading_neither_expires_a_receipt_nor_saves_one(#[case] cac
 	assert!(!trace.contains(&"complete"));
 	assert_eq!(trace.contains(&"claim"), !cached);
 	let record = repo.journal.record.lock().unwrap();
-	assert_eq!(record.state, if cached { "READY" } else { "WAITING" });
+	assert_eq!(
+		record.state.as_str(),
+		if cached { "READY" } else { "WAITING" }
+	);
 	assert_eq!(record.receipt.is_some(), cached);
 }
 #[rstest]

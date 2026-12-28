@@ -578,15 +578,33 @@ impl WorkerStep for Step {
 		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 	) -> Result<()> {
-		if self.run.phase() == aidash_domain::RunPhase::Thinking
-			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
-			&& self
-				.federation
-				.store
-				.hold_unaccepted_response(outside, &self.run, token, attempt, included)
-				.await?
+		if aidash_harness::recovery::pause_exhausted_item(
+			&self.recovery,
+			&self.run,
+			token,
+			chrono::Utc::now(),
+		)
+		.await?
 		{
 			return Ok(());
+		}
+		if self.run.phase() == aidash_domain::RunPhase::Thinking
+			&& let Some((attempt, included)) = self.run.recovery.main_inference.take()
+		{
+			let store = self.federation.store.clone();
+			let run = self.run.clone();
+			// The step can hold its authority lease here (ADR 0010).
+			let held = super::agent::beside_step(move |outside| {
+				Box::pin(async move {
+					store
+						.hold_unaccepted_response(outside, &run, token, attempt, included)
+						.await
+				})
+			})
+			.await?;
+			if held {
+				return Ok(());
+			}
 		}
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())

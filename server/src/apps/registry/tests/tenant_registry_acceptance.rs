@@ -1,10 +1,10 @@
 #![allow(clippy::disallowed_methods)]
-#[path = "../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../execution/tests/support/endpoint.rs"]
-mod support;
-#[path = "../../execution/tests/support/upstream.rs"]
-mod upstream;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint as support;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
+#[allow(unused_imports)]
+use aidash_server_test_support::upstream;
 
 use aidash_application::{
 	ports::registry::{AgentPluginSource, FetchedPlugin, PluginFetch, PluginImportRequest},
@@ -15,6 +15,7 @@ use aidash_domain::agent_plugin::{self, AgentPluginRef, PLUGIN_SCHEMA, PluginFil
 use aidash_domain::identity::tenancy::{ADMINISTRATORS, MEMBERS, initial_policy};
 use aidash_domain::policy::{Policy, ResourceSelector, Subject, SubjectKind, SubjectSelector};
 use aidash_domain::tenancy::TenantName;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };

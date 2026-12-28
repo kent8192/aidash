@@ -159,7 +159,7 @@ impl OutboundRepository for Repository {
 			if record.state != "approved" {
 				return Ok(None);
 			}
-			attempted(&mut record, now, deadline);
+			attempted(&mut record, now, deadline)?;
 			scope.authorize(&record).await?;
 			scope.update(&mut record).await?;
 			Ok(Some(record))
@@ -180,7 +180,7 @@ impl OutboundRepository for Repository {
 			let mut record = scope.load(record.id).await?;
 			let run = scope.authorize(&record).await?;
 			let (file_id, digest) = scope.put(record.area_id, bytes).await?;
-			completed(&mut record, file_id, digest, status, bytes, final_url);
+			completed(&mut record, file_id, digest, status, bytes, final_url)?;
 			scope.update(&mut record).await?;
 			scope.event(&run, record.id, status).await?;
 			Ok(None)

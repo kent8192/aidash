@@ -1,5 +1,5 @@
 //! A disposable native worker using the same isolated database as its HTTP fixture.
-use aidash_server::federation::Federation;
+use aidash_server::{config::settings::ProjectSettings, federation::Federation};
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
@@ -12,14 +12,14 @@ use std::{
 };
 use tempfile::TempDir;
 
-use crate::common::{process_settings, settings_for};
+use aidash_server_test_support::fixtures::{self as common, process_settings, settings_for};
 
 pub type ConfigurationFuture =
 	Shared<BoxFuture<'static, (Federation, String, String, Option<std::path::PathBuf>)>>;
 
 #[fixture]
 pub fn worker_configuration(
-	#[from(crate::common::runtime)] runtime: crate::common::RuntimeFuture,
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) -> ConfigurationFuture {
 	async move {
 		let (runtime, url, schema) = runtime.await.parts();
@@ -34,6 +34,56 @@ pub struct WorkerCommand {
 	directory: TempDir,
 }
 
+fn worker_settings(runtime: &Federation, url: &str) -> ProjectSettings {
+	let mut settings = settings_for(url);
+	settings.deployment.id = runtime.config.deployment.to_string();
+	settings.deployment.endpoint = runtime.config.endpoint.clone();
+
+	settings.deployment.nats_url = runtime.config.nats_url.clone();
+	settings.deployment.lease_seconds = runtime.config.lease_seconds;
+	settings.deployment.background_enabled = true;
+	settings.deployment.worker_count = 1;
+	// The process signs with the Deployment's own key.
+	common::peering::configure_process(&mut settings, runtime);
+	// A worker process must reach the same Keyless fixtures (ADR 0036).
+	settings.keyless_endpoints.permitted_private_origins =
+		runtime.store.keyless.permitted_origins();
+	settings.deployment.hosted_model_origins = runtime.store.keyless.hosted_origins();
+	settings
+}
+
+impl WorkerCommand {
+	fn new(mut settings: ProjectSettings, schema: &str, directory: TempDir) -> Self {
+		settings
+			.core
+			.databases
+			.get_mut("default")
+			.unwrap()
+			.options
+			.insert("options".into(), format!("-c application_name={schema}"));
+		std::fs::write(
+			directory.path().join("base.toml"),
+			process_settings(&settings),
+		)
+		.unwrap();
+		let log = File::create(directory.path().join("worker.log")).unwrap();
+		// The database fixture already applied migrations. Exercise worker recovery directly.
+		let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
+		command
+			.args(["runworker"])
+			.env_clear()
+			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
+			.env("REINHARDT_SETTINGS_DIR", directory.path())
+			.env("REINHARDT_ENV", "test")
+			.env("RUST_BACKTRACE", "0")
+			.current_dir(env!("CARGO_MANIFEST_DIR"))
+			.stdin(Stdio::null())
+			.stdout(log.try_clone().unwrap())
+			.stderr(log);
+		Self { command, directory }
+	}
+}
+
 #[fixture]
 pub fn worker_command(
 	worker_configuration: ConfigurationFuture,
@@ -41,20 +91,7 @@ pub fn worker_command(
 ) -> BoxFuture<'static, WorkerCommand> {
 	async move {
 		let (runtime, url, schema, memory) = worker_configuration.await;
-		let mut settings = settings_for(&url);
-		settings.deployment.id = runtime.config.deployment.to_string();
-		settings.deployment.endpoint = runtime.config.endpoint.clone();
-
-		settings.deployment.nats_url = runtime.config.nats_url.clone();
-		settings.deployment.lease_seconds = runtime.config.lease_seconds;
-		settings.deployment.background_enabled = true;
-		settings.deployment.worker_count = 1;
-		// The process signs with the Deployment's own key.
-		crate::common::peering::configure_process(&mut settings, &runtime);
-		// A worker process must reach the same Keyless fixtures (ADR 0036).
-		settings.keyless_endpoints.permitted_private_origins =
-			runtime.store.keyless.permitted_origins();
-		settings.deployment.hosted_model_origins = runtime.store.keyless.hosted_origins();
+		let mut settings = worker_settings(&runtime, &url);
 		// A runtime with a Secret Store gives its worker a self-hosted
 		// Store, so the worker admits definitions that use Tenant credentials.
 		let provider_store = runtime.store.provider_credentials.is_some();
@@ -73,47 +110,20 @@ pub fn worker_command(
 				retired_master_keys: vec![],
 			});
 		}
-		settings
-			.core
-			.databases
-			.get_mut("default")
-			.unwrap()
-			.options
-			.insert("options".into(), format!("-c application_name={schema}"));
-		std::fs::write(
-			temp_dir.path().join("base.toml"),
-			process_settings(&settings),
-		)
-		.unwrap();
-		let log = File::create(temp_dir.path().join("worker.log")).unwrap();
-		let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
-		command
-			// The database fixture already applied migrations; exercise worker recovery directly.
-			.args(["runworker"])
-			.env_clear()
-			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
-			.env("REINHARDT_SETTINGS_DIR", temp_dir.path())
-			.env("REINHARDT_ENV", "test")
-			.env("RUST_BACKTRACE", "0")
-			.current_dir(env!("CARGO_MANIFEST_DIR"))
-			.stdin(Stdio::null())
-			.stdout(log.try_clone().unwrap())
-			.stderr(log);
+		let mut prepared = WorkerCommand::new(settings, &schema, temp_dir);
 		if let Some(memory) = memory {
-			command.env("AIDASH_MEMORY_RECOVERY_DIR", memory);
+			prepared.command.env("AIDASH_MEMORY_RECOVERY_DIR", memory);
 		}
 		if provider_store {
-			command
+			prepared
+				.command
 				.env(
 					"AIDASH_TEST_PROVIDER_FINGERPRINT_KEY",
 					"worker-process-fingerprint-key-of-32-bytes",
 				)
 				.env("AIDASH_TEST_PROVIDER_STORE_MASTER_KEY", "1f".repeat(32));
 		}
-		WorkerCommand {
-			command,
-			directory: temp_dir,
-		}
+		prepared
 	}
 	.boxed()
 }
@@ -147,75 +157,11 @@ impl WorkerProcess {
 
 	#[allow(dead_code)] // This shared fixture is compiled by suites with different startup paths.
 	pub fn start(runtime: &Federation, url: &str, schema: &str, directory: TempDir) -> Self {
-		Self::start_configured(runtime, url, schema, None, directory)
-	}
-	#[allow(dead_code)] // Native-memory suites additionally require the independent Home ledger.
-	pub fn start_with_memory(
-		runtime: &Federation,
-		url: &str,
-		schema: &str,
-		memory: &std::path::Path,
-		directory: TempDir,
-	) -> Self {
-		Self::start_configured(runtime, url, schema, Some(memory), directory)
-	}
-	fn start_configured(
-		runtime: &Federation,
-		url: &str,
-		schema: &str,
-		memory: Option<&std::path::Path>,
-		directory: TempDir,
-	) -> Self {
-		let mut settings = settings_for(url);
-		settings.deployment.id = runtime.config.deployment.to_string();
-		settings.deployment.endpoint = runtime.config.endpoint.clone();
-
-		settings.deployment.nats_url = runtime.config.nats_url.clone();
-		settings.deployment.lease_seconds = runtime.config.lease_seconds;
-		settings.deployment.background_enabled = true;
-		settings.deployment.worker_count = 1;
-		// The process signs with the Deployment's own key.
-		crate::common::peering::configure_process(&mut settings, runtime);
-		// A worker process must reach the same Keyless fixtures (ADR 0036).
-		settings.keyless_endpoints.permitted_private_origins =
-			runtime.store.keyless.permitted_origins();
-		settings.deployment.hosted_model_origins = runtime.store.keyless.hosted_origins();
-		settings
-			.core
-			.databases
-			.get_mut("default")
-			.unwrap()
-			.options
-			.insert("options".into(), format!("-c application_name={schema}"));
-		std::fs::write(
-			directory.path().join("base.toml"),
-			process_settings(&settings),
-		)
-		.unwrap();
-		let log = File::create(directory.path().join("worker.log")).unwrap();
-		let mut command = Command::new(env!("CARGO_BIN_EXE_aidash"));
-		command
-			// Fixtures have already applied the native migration graph. Exercise
-			// the worker lifecycle directly; deployment migration is tested by
-			// the command suites and must not consume the provider-cut deadline.
-			.args(["runworker"])
-			.env_clear()
-			.env("PATH", std::env::var_os("PATH").unwrap_or_default())
-			.env("REINHARDT_SETTINGS_DIR", directory.path())
-			.env("REINHARDT_ENV", "test")
-			.env("RUST_BACKTRACE", "0")
-			.current_dir(env!("CARGO_MANIFEST_DIR"))
-			.stdin(Stdio::null())
-			.stdout(log.try_clone().unwrap())
-			.stderr(log);
-		if let Some(memory) = memory {
-			command.env("AIDASH_MEMORY_RECOVERY_DIR", memory);
-		}
-		let process = command.spawn().unwrap();
-		Self {
-			process,
-			_directory: directory,
-		}
+		Self::spawn(WorkerCommand::new(
+			worker_settings(runtime, url),
+			schema,
+			directory,
+		))
 	}
 }
 

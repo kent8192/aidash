@@ -4,6 +4,8 @@ status: accepted
 
 # Typed media sources for Work Queue evidence
 
+Amended by [ADR 0274](0274-retire-mandatory-evidence-gates-and-add-bounded-delivery-follow-ups.md). `MediaSourceRef` still identifies media inputs after Evidence Requirements end.
+
 Decided on 2026-12-20 for [#2014](https://github.com/kent8192/aidash/issues/2014)
 and [#2010](https://github.com/kent8192/aidash/issues/2010). This amends
 [ADR 0211](0211-evidence-for-a-work-queue-item.md).

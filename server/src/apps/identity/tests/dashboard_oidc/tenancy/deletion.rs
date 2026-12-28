@@ -750,7 +750,7 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Deployment::new(runtime, open_rules()).await;
-	let store = crate::personal_credentials::configure(&mut d.federation).await;
+	let store = super::super::personal_credentials::configure(&mut d.federation).await;
 	d.app.context.set_singleton(d.federation.clone());
 	let alice = d.person("alice").await;
 	let bob = d.person("bob").await;
@@ -759,8 +759,8 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 		.admit(&tenant, &bob, "bob", json!(["administrators"]))
 		.await;
 	let leave = format!("/api/tenants/{tenant}/leave");
-	let contents = crate::personal_credentials::seed(&d.federation, &tenant, "bob").await;
-	let retained = crate::personal_credentials::seed(&d.federation, &tenant, "alice").await;
+	let contents = super::super::personal_credentials::seed(&d.federation, &tenant, "bob").await;
+	let retained = super::super::personal_credentials::seed(&d.federation, &tenant, "alice").await;
 
 	// Bob leaves; his administrator group stays on the subject but no
 	// enabled Mapping reaches it.
@@ -769,8 +769,10 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 		.await;
 	assert_eq!(status, 204, "{body}");
 	assert!(d.context_or_none(&bob, &tenant).await.is_none());
-	crate::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, false).await;
-	crate::personal_credentials::assert_present(store.as_ref(), &tenant, &retained, true).await;
+	super::super::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, false)
+		.await;
+	super::super::personal_credentials::assert_present(store.as_ref(), &tenant, &retained, true)
+		.await;
 	// Alice is now the last administrator and may not leave.
 	let (status, body) = d
 		.as_person(&alice, "POST", &leave, Some(&context), Value::Null)
@@ -1385,7 +1387,7 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let mut d = Deployment::new(runtime, open_rules()).await;
-	let store = crate::personal_credentials::configure(&mut d.federation).await;
+	let store = super::super::personal_credentials::configure(&mut d.federation).await;
 	d.app.context.set_singleton(d.federation.clone());
 	let creator = d.person("creator").await;
 	let alice = d.person("alice").await;
@@ -1395,7 +1397,7 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 	let second = d
 		.admit(&tenant, &alternate, "alice", json!(["members"]))
 		.await;
-	let contents = crate::personal_credentials::seed(&d.federation, &tenant, "alice").await;
+	let contents = super::super::personal_credentials::seed(&d.federation, &tenant, "alice").await;
 	for (context, retained) in [(first, true), (second, false)] {
 		let mapping = context.rsplit(':').next().unwrap();
 		let (status, body) = d
@@ -1406,8 +1408,13 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 			)
 			.await;
 		assert_eq!(status, 204, "{body}");
-		crate::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, retained)
-			.await;
+		super::super::personal_credentials::assert_present(
+			store.as_ref(),
+			&tenant,
+			&contents,
+			retained,
+		)
+		.await;
 	}
 	d.finish().await;
 }
@@ -1529,14 +1536,7 @@ async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_wa
 		),
 	] {
 		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
-		test_root(async |outside| {
-			d.federation
-				.registry
-				.register(outside, &name, entry.clone())
-				.await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&d.federation.registry, &name, entry.clone()).await;
 		entries.push(entry);
 	}
 	{

@@ -412,6 +412,7 @@ impl Bound {
 				payload.digest
 			),
 			expected_session_id: None,
+			duty_thread_id: None,
 			cwd: None,
 			timeout_seconds: Some(run.seconds.get()),
 			background: false,
@@ -425,6 +426,7 @@ impl Bound {
 			staged: Some(Staged {
 				folder: folder.clone(),
 				image,
+				private_files: run.private_files,
 			}),
 		};
 		let started = match scope.stage(&self.pod, &folder, payload.bytes).await {

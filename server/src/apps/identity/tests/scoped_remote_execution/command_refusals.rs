@@ -288,14 +288,13 @@ async fn a_lapsed_grant_replays_its_lost_final_completion_reply_then_stays_close
 	assert_eq!(status, 403, "wrong admission: {body}");
 
 	// Explicit revocation ends even exact terminal replay.
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		Value::Null,
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "revoke grant: {body}");
 	let (status, body) = command(&p, "run_message_complete", exact).await;
 	assert_eq!(
@@ -361,14 +360,13 @@ async fn a_lapsed_grant_replays_its_lost_terminal_transition_reply_only_for_the_
 	let (status, body) = command_as(&p, p.grant, Uuid::new_v4(), operation, data.clone()).await;
 	assert_eq!(status, 403, "wrong admission: {body}");
 
-	let (status, body) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
-		Value::Null,
-	)
-	.await;
+	let (status, body) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "revoke grant: {body}");
 	let (status, body) = command(&p, operation, data).await;
 	assert_eq!(

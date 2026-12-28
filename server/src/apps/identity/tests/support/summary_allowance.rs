@@ -1,5 +1,6 @@
 //! Exercise the control routes from a durable pause without running a provider.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -41,6 +42,10 @@ pub(super) async fn pause_for_summary_exhaustion(
 				update
 					.value(Alias::new("control"), "PAUSED")
 					.value(Alias::new("control_source"), control_source)
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
 					.value(
 						Alias::new("causes"),

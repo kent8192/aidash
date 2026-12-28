@@ -6,12 +6,14 @@ use aidash_domain::{
 	run_state::{PausedCall, RecoveryState, RunState, ToolCallState, encode},
 	tool::RefusalKind,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{federation::Federation, harness::Harness};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 const LISTED: &str = "listed-agent";
 
@@ -74,13 +76,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		registered.push(
-			aidash_server::database::test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	common::approve_agent(&f, "acme", &registered[2]).await;
@@ -160,9 +156,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_condition_gives_the_screen_and_decline_route_the_same_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -261,6 +255,14 @@ impl World {
 					.value(reinhardt::query::Alias::new("pending"), encoded)
 					.value(reinhardt::query::Alias::new("phase"), phase_value)
 					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.value_expr(
 						reinhardt::query::Alias::new("causes"),
 						reinhardt::query::Expr::cust_with_values(
@@ -395,6 +397,14 @@ impl World {
 					.value(reinhardt::query::Alias::new("phase"), "TOOL_CALL")
 					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
 					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+					)
+					.value_expr(
 						reinhardt::query::Alias::new("lease_owner"),
 						reinhardt::query::Expr::value(Option::<Uuid>::None),
 					)
@@ -453,9 +463,7 @@ fn declined(kind: RefusalKind) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	w.pause(true).await;
@@ -518,9 +526,7 @@ async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_new_child_run_does_not_inherit_the_parent_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	w.pause(true).await;
@@ -591,6 +597,14 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 		|update| {
 			update
 				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(
 					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(w.run)),
 				);
@@ -627,9 +641,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 #[case::refused_row(true)]
 #[tokio::test]
 async fn the_runs_person_declines_the_call_and_the_run_goes_on(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] refused: bool,
 ) {
 	let w = world(fixture).await;
@@ -685,9 +697,7 @@ async fn the_runs_person_declines_the_call_and_the_run_goes_on(
 #[case::completed("COMPLETED")]
 #[tokio::test]
 async fn a_call_that_may_have_run_is_not_offered_and_answers_conflict(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] status: &str,
 ) {
 	let w = world(fixture).await;
@@ -707,9 +717,7 @@ async fn a_call_that_may_have_run_is_not_offered_and_answers_conflict(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -725,9 +733,7 @@ async fn a_pause_that_is_not_an_authority_pause_on_a_call_answers_conflict(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stale_call_key_answers_conflict_and_changes_nothing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -764,9 +770,7 @@ async fn a_stale_call_key_answers_conflict_and_changes_nothing(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_run_blocked_by_what_it_read_answers_like_resuming(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -784,9 +788,7 @@ async fn a_run_blocked_by_what_it_read_answers_like_resuming(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let alice = w.alice.clone();
@@ -874,9 +876,7 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -907,9 +907,7 @@ async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_member_who_may_see_the_run_but_not_decline_is_refused_for_that_action_alone(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let bob = w.add_member_denied_decline("bob").await;
@@ -941,9 +939,7 @@ async fn a_member_who_may_see_the_run_but_not_decline_is_refused_for_that_action
 #[rstest::rstest]
 #[tokio::test]
 async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_read_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
@@ -1015,9 +1011,7 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 #[rstest::rstest]
 #[tokio::test]
 async fn what_the_run_read_still_stops_someone_else_with_the_same_reason(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;

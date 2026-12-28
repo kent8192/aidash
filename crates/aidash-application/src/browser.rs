@@ -58,11 +58,11 @@ pub trait BrowserHost: Send + Sync {
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
 	async fn admit_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// Refresh the Run and tool authority without admitting usage a second time.
-	async fn recheck_call(&self, tool: &str) -> Result<()>;
+	async fn recheck_call(&self, outside: &mut crate::OutsideTx, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a
 	/// person; such a Run never loads or saves a Saved Site Sign-in (ADR 0164).
-	async fn acting_person(&self) -> Result<Option<ActingPerson>>;
+	async fn acting_person(&self, outside: &mut crate::OutsideTx) -> Result<Option<ActingPerson>>;
 	/// The Saved Site Sign-in store; `None` when this Deployment keeps none.
 	fn site_signins(&self) -> Option<Arc<dyn SiteSignins>>;
 	/// Ask the Run's person; the same key answers with the same request.
@@ -127,11 +127,11 @@ impl BrowserSessions {
 			.as_ref()
 			.is_none_or(|browser| browser.handed_over)
 		{
-			state.host.recheck_call(tool).await?;
+			state.host.recheck_call(outside, tool).await?;
 		}
 		ensure_started(outside, &mut state, run, tool).await?;
 		save_after_handover(outside, &mut state, run).await;
-		state.host.recheck_call(tool).await?;
+		state.host.recheck_call(outside, tool).await?;
 		if tool == HANDOVER_TOOL {
 			return handover(&mut state, run, &input, key).await;
 		}
@@ -150,7 +150,7 @@ impl BrowserSessions {
 			.await;
 		// Withhold the reply after withdrawal. A dispatched action cannot
 		// become a pre-send refusal merely because its result is no longer readable.
-		if state.host.recheck_call(tool).await.is_err() {
+		if state.host.recheck_call(outside, tool).await.is_err() {
 			return Err(Error::upstream(
 				crate::upstream::Service::Browser,
 				"call tool",
@@ -317,7 +317,7 @@ async fn ensure_started(
 	if pod.browser_credential.is_empty() {
 		return Err(PodFault::BrowserUnavailable.into());
 	}
-	let person = state.host.acting_person().await?;
+	let person = state.host.acting_person(outside).await?;
 	let signins = state.host.site_signins();
 	let loaded = match (&person, &signins) {
 		(Some(person), Some(signins)) => signins
@@ -338,7 +338,7 @@ async fn ensure_started(
 		}
 		other => not_delivered(other),
 	})?;
-	state.host.recheck_call(tool).await?;
+	state.host.recheck_call(outside, tool).await?;
 	let started = pod
 		.runtime
 		.browser_start(

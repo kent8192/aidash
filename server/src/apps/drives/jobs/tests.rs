@@ -2,6 +2,7 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::test_root;
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
@@ -153,7 +154,7 @@ async fn drive_job_releases_its_claim_connection_before_reading_the_run(database
 		.expect("Drive job waited for its own connection")
 		.unwrap();
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["job_id"], json!(id));
 	assert_eq!(result["error_code"], "not_found");
@@ -178,7 +179,7 @@ async fn drive_job_rechecks_due_time_after_another_worker_defers(database: Datab
 		"stale scan ran the job: {outcome:?}"
 	);
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "pending");
+	assert_eq!(job.state.as_str(), "pending");
 	assert!(job.result.is_none());
 	assert_eq!(job.attempts, 1);
 }
@@ -253,8 +254,8 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "pending");
-	assert_eq!(saved(&database, independent).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "pending");
+	assert_eq!(saved(&database, independent).await.state.as_str(), "failed");
 	held.rollback().await.unwrap();
 
 	let row = db::select("drive_jobs", TENANT)
@@ -269,7 +270,7 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	assert_eq!(attempt.unwrap(), None);
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "failed");
 }
 
 async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
@@ -409,7 +410,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	.await;
 	assert!(matches!(transient, Err(Error::Unavailable(_))));
 	let deferred = saved(&database, id).await;
-	assert_eq!(deferred.state, "pending");
+	assert_eq!(deferred.state.as_str(), "pending");
 	assert_eq!(deferred.attempts, 1);
 	assert!(deferred.result.is_none());
 	assert!(
@@ -433,12 +434,12 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	})
 	.await;
 	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
-	assert_eq!(saved(&database, id).await.state, "pending");
+	assert_eq!(saved(&database, id).await.state.as_str(), "pending");
 	expire(&database, id).await;
 	let failure = process_test(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
 	let terminal = saved(&database, id).await;
-	assert_eq!(terminal.state, "failed");
+	assert_eq!(terminal.state.as_str(), "failed");
 	assert_eq!(
 		serde_json::from_str::<Value>(&terminal.result.unwrap()).unwrap(),
 		failure
@@ -599,7 +600,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.await
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
-	assert_eq!(saved(&database, job.id).await.state, "pending");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "pending");
 	assert!(
 		test_root(async |outside| store.run_inputs(outside, &scope, root.id).await)
 			.await
@@ -642,7 +643,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 			job.id
 		)
 	);
-	assert_eq!(saved(&database, job.id).await.state, "failed");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "failed");
 }
 
 struct Publication {
@@ -1071,7 +1072,7 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 	assert_eq!(
 		poll().await,
 		json!({"status":"pending","job_id":f.id,"copied":1,"total":1})
@@ -1209,7 +1210,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 		.unwrap()
 		.unwrap();
 	assert_eq!(result["error_code"], "forbidden");
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 }
 
 #[rstest::rstest]
@@ -1247,7 +1248,7 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let job = saved(&database, f.id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["error_code"], "conflict");
 }
@@ -1286,7 +1287,7 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 		.unwrap();
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 	// The durable job already records this failure, so the Run must not count it again.
 	assert_eq!(result["job_id"], json!(f.id));
 	let receipt: aidash_domain::tool::receipts::PublishReceipt =
@@ -1432,7 +1433,7 @@ async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
 	assert_eq!(rows.len(), 1);
 	assert_eq!(rows[0].id, uploaded_res.id);
 	assert_eq!(rows[0].owner_token, second_token);
-	assert_eq!(rows[0].state, "uploaded");
+	assert_eq!(rows[0].state.as_str(), "uploaded");
 
 	let recovered = staging::Reservation {
 		id: rows[0].id,
@@ -1701,7 +1702,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		.await,
 		Err(Error::Unavailable(_))
 	));
-	assert_eq!(f.staging_rows().await[0].state, "reserved");
+	assert_eq!(f.staging_rows().await[0].state.as_str(), "reserved");
 	assert_eq!(f.staging_rows().await[0].owner_token, second_token);
 	assert!(matches!(
 		with_outside(async |outside| {
@@ -1736,7 +1737,7 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 
 	let new_key = new_owner.lease_key();
 	with_outside(async |outside| {
@@ -2033,7 +2034,7 @@ async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(databas
 		f.staging_rows()
 			.await
 			.iter()
-			.all(|row| row.state == "uploaded")
+			.all(|row| row.state.as_str() == "uploaded")
 	);
 
 	// Settling only expires the uploads, so the next claim never waits for them.
@@ -2176,7 +2177,7 @@ async fn drive_job_review_keeps_staged_files_private_until_commit(
 			.unwrap();
 		tx.commit().await.unwrap();
 		assert_eq!(f.inspect().await, (0, vec![]));
-		assert_eq!(saved(&database, f.id).await.state, "superseded");
+		assert_eq!(saved(&database, f.id).await.state.as_str(), "superseded");
 		return;
 	}
 	let completion = aidash_domain::deliverable::Completion::new(

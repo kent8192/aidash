@@ -1,11 +1,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::reply;
-#[path = "support/fixtures.rs"]
-mod common;
 #[path = "worker_activation/review.rs"]
 mod review;
 #[path = "worker_activation/unblock.rs"]
@@ -629,6 +630,14 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "PAUSED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1626,6 +1635,73 @@ async fn startup_reconciliation_drains_all_batches(
 	cleanup(f, &url, &schema).await;
 }
 
+const EMBEDDED_WORKER_CHILD_MARKER: &str = "AIDASH_EMBEDDED_WORKER_CHILD_COMPLETED";
+
+fn embedded_worker_child_test_name() -> String {
+	match module_path!().split_once("::") {
+		Some((_, module)) => format!("{module}::embedded_worker_child"),
+		None => "embedded_worker_child".into(),
+	}
+}
+
+fn assert_embedded_worker_child_output(output: &std::process::Output) -> Result<(), String> {
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	if !output.status.success() {
+		return Err(format!(
+			"embedded worker child exited with {}:\n{stdout}\n{stderr}",
+			output.status
+		));
+	}
+	if !stdout.contains("1 passed; 0 failed") {
+		return Err(format!(
+			"embedded worker child did not execute exactly one test case:\n{stdout}\n{stderr}"
+		));
+	}
+	if !stdout.contains(EMBEDDED_WORKER_CHILD_MARKER) {
+		return Err(format!(
+			"embedded worker child did not emit completion handshake:\n{stdout}\n{stderr}"
+		));
+	}
+	Ok(())
+}
+
+#[test]
+fn embedded_worker_child_selector_matches_inventory_and_rejects_bad_filter() {
+	let exe = std::env::current_exe().unwrap();
+	let expected = embedded_worker_child_test_name();
+	let list = std::process::Command::new(&exe)
+		.args(["--ignored", "--list"])
+		.output()
+		.unwrap();
+	assert!(list.status.success());
+	let listed = String::from_utf8_lossy(&list.stdout);
+	assert!(
+		listed
+			.lines()
+			.any(|line| line.trim() == format!("{expected}: test")),
+		"expected `{expected}: test` in ignored inventory, got:\n{listed}"
+	);
+
+	// A bare/wrong `--exact` filter exits 0 with `0 passed`; the parent helper must reject it.
+	let bad = std::process::Command::new(&exe)
+		.args([
+			"--exact",
+			"__deliberately_nonexistent_embedded_worker_child__",
+			"--ignored",
+			"--nocapture",
+		])
+		.output()
+		.unwrap();
+	assert!(bad.status.success());
+	let err = assert_embedded_worker_child_output(&bad)
+		.expect_err("zero-test child run must be rejected");
+	assert!(
+		err.contains("did not execute exactly one test case"),
+		"{err}"
+	);
+}
+
 #[rstest::rstest]
 #[case::explicit_shutdown(true)]
 #[case::continuous_worker(false)]
@@ -1654,13 +1730,9 @@ async fn embedded_worker_uses_dedicated_activation_broker(
 	database
 		.query_pairs_mut()
 		.append_pair("options", &format!("-c application_name={schema}"));
+	let child_selector = embedded_worker_child_test_name();
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-		.args([
-			"--exact",
-			"embedded_worker_child",
-			"--ignored",
-			"--nocapture",
-		])
+		.args(["--exact", &child_selector, "--ignored", "--nocapture"])
 		.env("AIDASH_ACTIVATION_CHILD_DATABASE", database.as_str())
 		.env(
 			"AIDASH_ACTIVATION_CHILD_UNTIL",
@@ -1676,11 +1748,19 @@ async fn embedded_worker_uses_dedicated_activation_broker(
 		.output()
 		.await
 		.unwrap();
-	assert!(
-		output.status.success(),
-		"{}\n{}",
-		String::from_utf8_lossy(&output.stdout),
-		String::from_utf8_lossy(&output.stderr)
+	assert_embedded_worker_child_output(&output).unwrap_or_else(|err| panic!("{err}"));
+	let quarantined: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(a("activation_quarantine"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		quarantined, 1,
+		"parent database must observe the quarantined activation written by the child worker"
 	);
 	broker
 		.context
@@ -1741,6 +1821,7 @@ async fn embedded_worker_child(#[future(awt)] child_runtime: Federation) {
 		"embedded worker never consumed the dedicated broker notification"
 	);
 	assert_eq!(f.config.nats_url, "nats://127.0.0.1:1");
+	println!("{EMBEDDED_WORKER_CHILD_MARKER}");
 }
 
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
@@ -2103,11 +2184,8 @@ fn prepared_activation(
 		// grow. These process scenarios only request a model reply or task_wait.
 		let f = &runtime.federation;
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		agent.id = "activation".into();
 		agent.binding_normalization = None;
 		agent.config["bindings"] = json!([]);
@@ -2118,11 +2196,7 @@ fn prepared_activation(
 				.filter(|name| *name != "task_wait")
 				.collect::<Vec<_>>()
 		);
-		aidash_server::database::test_root(async |outside| {
-			f.registry.register(outside, &tenant, agent.clone()).await
-		})
-		.await
-		.unwrap();
+		crate::common::register_entry(&f.registry, &tenant, agent.clone()).await;
 		common::approve_agent(f, "acme", &agent).await;
 		let settings = Settings {
 			namespace: runtime.schema.clone(),

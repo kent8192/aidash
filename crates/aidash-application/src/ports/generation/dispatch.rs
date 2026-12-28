@@ -42,8 +42,8 @@ pub trait GenerationDispatchRepository: Send + Sync {
 		&self,
 		outside: &mut crate::OutsideTx,
 		attempt: Uuid,
-		from: &str,
-		state: &str,
+		from: aidash_domain::generation::lifecycle::DispatchState,
+		state: aidash_domain::generation::lifecycle::DispatchState,
 		result: &Value,
 	) -> Result<u64>;
 	async fn begin_visibility(

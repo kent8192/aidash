@@ -8,9 +8,9 @@ use futures_util::{
 use upstream_fixtures::{async_upstream, reply};
 #[path = "../../tests/support/worker_process.rs"]
 mod worker_process;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use worker_process::WorkerProcess;
-#[path = "../../tests/support/fixtures.rs"]
-mod common;
 
 use aidash_server::{federation::Federation, harness::Harness, semantic};
 
@@ -31,7 +31,6 @@ struct Fixture {
 	app: common::TestApplication,
 	token: String,
 	thread: Uuid,
-	index: Value,
 	job: Value,
 	embeddings: Arc<AtomicUsize>,
 	inference: Arc<AtomicUsize>,
@@ -762,7 +761,7 @@ let embedding_calls = embeddings.clone();
                     reinhardt::Response::ok().with_json(&json!({"model":"fixture-embedding","data":[{"index":0,"embedding":[1.0,0.0,0.0]}],"usage":(if before == 0 { Some(1) } else { usage }).map(|tokens| json!({"prompt_tokens":tokens,"total_tokens":tokens}))})).unwrap()
                 }
             }))
-.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {let input = request.json::<Value>().unwrap();
+.route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {request.json::<Value>().unwrap();
                 let calls = model_calls.clone();
                 let query_turns = query_turns.clone();
                 async move {
@@ -785,6 +784,7 @@ mod semantic_fixture_composition {
 	// Keep the distinct scenario inputs and owned infrastructure visible in this fixture graph.
 	#![allow(clippy::too_many_arguments)]
 	use super::*;
+	use aidash_server::database::fixture::PoolFixture as _;
 	#[rstest::fixture]
 	pub(super) fn semantic_fixture(
 		#[default(None)] allowance: Option<i64>,
@@ -921,7 +921,6 @@ mod semantic_fixture_composition {
 			app,
 			token,
 			thread,
-			index,
 			job: assignment["generation"].clone(),
 			embeddings,
 			inference,

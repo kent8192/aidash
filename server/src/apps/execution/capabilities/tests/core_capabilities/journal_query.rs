@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::ports::execution::ExecutionStore as _;
 use aidash_domain::context::ContextEvent;
+use aidash_server::database::fixture::PoolFixture as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::{
 	Mutex,
@@ -31,14 +32,14 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let mut c = capability_fixture.await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", c.task),
-		json!({"node_id":c.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id":c.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let worker = Uuid::new_v4();
 	let mut run = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
@@ -1231,14 +1232,13 @@ async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_sett
 				.fetch_one(driver)
 				.await
 				.unwrap();
-		let (status, body) = request(
-			app,
-			admin,
-			"POST",
-			"/api/authorization/acme",
-			json!({"expected_revision": revision, "bundle": bundle}),
-		)
-		.await;
+		let (status, body) = app
+			.post_as(
+				admin,
+				"/api/authorization/acme",
+				json!({"expected_revision": revision, "bundle": bundle}),
+			)
+			.await;
 		assert_eq!(status, 200, "{body}");
 	}
 
@@ -1273,15 +1273,13 @@ async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_sett
 	});
 	publish_policy(&c.app, &driver, &admin, allowed_policy.clone()).await;
 
-	let mut entry =
-		c.f.registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-			.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	entry.version = "1.2.0".into();
 	entry.binding_normalization = None;
 	entry.config["bindings"]
@@ -1297,24 +1295,23 @@ async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_sett
 			"alias": "journal_query",
 			"narrow": {}
 		}));
-	let (status, registered) =
-		request(&c.app, &c.token, "POST", "/api/registry", json!(entry)).await;
+	let (status, registered) = c.app.post_as(&c.token, "/api/registry", json!(entry)).await;
 	assert_eq!(status, 200, "{registered}");
-	let (status, approved) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({
-			"node": aidash_domain::nodes::NodeName::derived("acme"),
-			"entry": {"id": "research", "version": "1.2.0"},
-			"expected_revision": 0,
-			"enabled": true,
-			"carry_over": false,
-			"scope": "node"
-		}),
-	)
-	.await;
+	let (status, approved) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/authorization/acme/catalog",
+			json!({
+				"node": aidash_domain::nodes::NodeName::derived("acme"),
+				"entry": {"id": "research", "version": "1.2.0"},
+				"expected_revision": 0,
+				"enabled": true,
+				"carry_over": false,
+				"scope": "node"
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{approved}");
 
 	let mut denied_policy = allowed_policy.clone();
@@ -1333,44 +1330,44 @@ async fn journal_query_rechecks_tool_invoke_across_authority_boundaries_and_sett
 		}));
 
 	let worker = Uuid::new_v4();
-	let (status, delegated_a) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", c.task),
-		json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
-	)
-	.await;
+	let (status, delegated_a) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{delegated_a}");
 	let mut run_a = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
 	assert_eq!(run_a.task_id, c.task);
 
-	let (status, opened_b) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/threads",
-		json!({
-			"title": "Second journal query task",
-			"request": "Exercise pre-dispatch revocation barrier",
-			"target_kind": "node",
-			"target": {
-				"id": aidash_domain::nodes::NodeName::derived("acme"),
-				"version": "1"
-			}
-		}),
-	)
-	.await;
+	let (status, opened_b) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/threads",
+			json!({
+				"title": "Second journal query task",
+				"request": "Exercise pre-dispatch revocation barrier",
+				"target_kind": "node",
+				"target": {
+					"id": aidash_domain::nodes::NodeName::derived("acme"),
+					"version": "1"
+				}
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{opened_b}");
 	let task_b: Uuid = serde_json::from_value(opened_b["task"]["id"].clone()).unwrap();
-	let (status, delegated_b) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{task_b}/delegate"),
-		json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
-	)
-	.await;
+	let (status, delegated_b) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{task_b}/delegate"),
+			json!({"node_id": c.f.config.deployment, "agent": {"id": "research", "version": "1.2.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{delegated_b}");
 	let mut run_b = c.f.store.lease_run(worker, 300).await.unwrap().unwrap();
 	assert_eq!(run_b.task_id, task_b);

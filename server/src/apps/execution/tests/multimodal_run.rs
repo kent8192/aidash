@@ -1,13 +1,15 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::ExprTrait as _;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
-#[path = "support/fixtures.rs"]
-mod common;
 
 use aidash_server::{federation::Federation, harness::Harness};
 
@@ -501,18 +503,13 @@ async fn verify_expired_route_retry(
 	worker: &Harness,
 	member: &str,
 ) {
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"model",
-				"1.0.1",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"model",
+		"1.0.1",
+	)
+	.await;
 	model.version = "1.0.2".into();
 	// The first message must arrive while the route is current; a loaded runner
 	// has taken more than 3 s to set up the Agent and upload the image.
@@ -523,18 +520,13 @@ async fn verify_expired_route_retry(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.2"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.1",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.1",
+	)
+	.await;
 	agent.version = "1.0.2".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.2");
@@ -591,18 +583,13 @@ async fn verify_separate_format_routes(
 	received: &mut mpsc::UnboundedReceiver<Value>,
 	member: &str,
 ) {
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"model",
-				"1.0.1",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"model",
+		"1.0.1",
+	)
+	.await;
 	model.version = "1.0.3".into();
 	model.config["media_routes"] = json!([
 		{"tag":"fixture/png", "formats":["image/png"], "source":"mock provider contract",
@@ -617,18 +604,13 @@ async fn verify_separate_format_routes(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.3"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.1",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.1",
+	)
+	.await;
 	agent.version = "1.0.3".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.3");
@@ -725,9 +707,7 @@ async fn verify_separate_format_routes(
 #[rstest::rstest]
 #[tokio::test]
 async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	media_requests: MediaRequests,
 	#[from(empty_media_observation)] _empty_media: Arc<AtomicBool>,
 	#[from(media_router)]
@@ -759,18 +739,13 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"model",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"model",
+		"1.0.0",
+	)
+	.await;
 	model.version = "1.0.1".into();
 	// The ten-image request needs about 90k with the full tool set, Native
 	// history and Reply Room. Keep the paired audio clips over the window.
@@ -788,18 +763,13 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true,"carry_over":false}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");
@@ -1464,11 +1434,7 @@ async fn register_image_agents(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.version = "1.0.1".into();
 	model.config["max_images_per_request"] = json!(100);
 	model.config["modalities"] = json!(["text", "image"]);
@@ -1477,11 +1443,7 @@ async fn register_image_agents(
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");
@@ -1501,9 +1463,7 @@ async fn register_image_agents(
 #[rstest::rstest]
 #[tokio::test]
 async fn drive_model_input_reaches_inference(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	media_requests: MediaRequests,
 	#[from(media_router)]
 	#[with(media_requests.clone())]
@@ -1781,9 +1741,7 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_thread_attachment_is_replayed_at_its_tool_result(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	selected_thread_requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
 	#[with(selected_thread_requests.clone())]
@@ -2278,9 +2236,7 @@ async fn hide_from_alice(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_agents_message_with_files_is_sent_by_the_agent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[from(selected_thread_requests)] _requests: SelectedThreadRequests,
 	#[from(selected_thread_router)]
 	#[with(_requests.clone())]
@@ -2629,11 +2585,7 @@ async fn live_openrouter_thread_attachment(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.version = "1.0.1".into();
 	model.config["model_id"] = json!(live_media_model());
 	model.config["modalities"] = json!(["text", "image", "audio"]);
@@ -2644,11 +2596,7 @@ async fn live_openrouter_thread_attachment(
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");
@@ -2772,9 +2720,7 @@ fn attachment_search_router(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selection(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	attachment_search_requests: AttachmentSearchRequests,
 	#[from(attachment_search_router)]
 	#[with(attachment_search_requests.clone())]
@@ -2803,11 +2749,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "model", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut model = crate::common::registry_entry(&f.registry, &tenant, "model", "1.0.0").await;
 	model.version = "1.0.1".into();
 	model.config["modalities"] = json!(["text", "image"]);
 	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
@@ -2815,11 +2757,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	agent.version = "1.0.1".into();
 	agent.binding_normalization = None;
 	agent.config["model"]["version"] = json!("1.0.1");

@@ -1,14 +1,16 @@
 //! A Deployment Administrator's Safety Stop of one Run (#485, ADR 0101).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::federation::Federation;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
+use common::native_application as fixture;
 use reinhardt::query::QueryStatementBuilder as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-#[path = "../../execution/tests/support/late_subnode.rs"]
-mod late_subnode;
 
 /// A Tenant with one local Run and one Run it executes for another Home.
 struct World {
@@ -63,13 +65,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		),
 	] {
 		agent = Some(
-			aidash_server::database::test_root(async |outside| f.registry
-				.register(outside,
-					acme.tenant_name().unwrap(),
-					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
-				)
-				.await).await
-				.unwrap(),
+			crate::common::register_entry(&f.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap()).await,
 		);
 	}
 	// An admitted Run keeps its origin, so the Tenant can resume it afterwards.
@@ -170,24 +166,17 @@ impl World {
 #[rstest::rstest]
 #[tokio::test]
 async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		w.f.registry
-			.get(
-				outside,
-				scope.tenant_name().unwrap(),
-				"fixture-agent",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(
+		&w.f.registry,
+		scope.tenant_name().unwrap(),
+		"fixture-agent",
+		"1.0.0",
+	)
+	.await;
 	let mut runs = vec![w.run];
 	let mut subnodes = vec![];
 	for depth in 1..=3 {
@@ -308,9 +297,7 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 #[rstest::rstest]
 #[tokio::test]
 async fn the_administrator_reads_only_the_allowlisted_metadata(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let facts = w.facts(w.run).await;
@@ -345,9 +332,7 @@ async fn the_administrator_reads_only_the_allowlisted_metadata(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stop_pauses_replays_and_never_resumes(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let key = Uuid::new_v4();
@@ -533,9 +518,7 @@ async fn a_stop_pauses_replays_and_never_resumes(
 #[rstest::rstest]
 #[tokio::test]
 async fn ordinary_control_refuses_every_administrator_action(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	for action in ["pause", "resume", "cancel"] {
@@ -560,9 +543,7 @@ async fn ordinary_control_refuses_every_administrator_action(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	for extra in [
@@ -617,9 +598,7 @@ async fn a_subject_keeps_its_contract_and_may_not_send_administrator_fields(
 #[rstest::rstest]
 #[tokio::test]
 async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let paused: Uuid = {
@@ -687,9 +666,7 @@ async fn an_identity_outage_pause_is_not_left_for_automatic_recovery(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_failed_audit_write_rolls_the_stop_back(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// A real database fault on the audit insert, with no seam in production code.
@@ -712,9 +689,7 @@ async fn a_failed_audit_write_rolls_the_stop_back(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_receiver_run_is_stoppable_and_a_deleted_tenant_is_refused(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	// Required-Home receiver: content hidden, still stoppable here.
@@ -754,9 +729,7 @@ async fn a_receiver_run_is_stoppable_and_a_deleted_tenant_is_refused(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stop_does_not_wait_for_the_workers_own_run_references(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	let w = world(fixture).await;
@@ -798,9 +771,7 @@ async fn a_stop_does_not_wait_for_the_workers_own_run_references(
 #[rstest::rstest]
 #[tokio::test]
 async fn one_operation_id_for_two_runs_conflicts_instead_of_failing(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let w = world(fixture).await;
 	let key = Uuid::new_v4();

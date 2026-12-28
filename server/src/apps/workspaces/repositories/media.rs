@@ -695,7 +695,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						return Ok(HandleResolution::Unsupported);
 					}
 					if !home
-						.thread_attachment_available(att_sel, media_type, size)
+						.thread_attachment_available(outside, att_sel, media_type, size)
 						.await?
 					{
 						return Ok(HandleResolution::Unavailable);

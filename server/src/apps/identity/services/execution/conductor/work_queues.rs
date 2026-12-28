@@ -2,7 +2,7 @@
 #[path = "work_queues/admission.rs"]
 mod admission;
 #[path = "work_queues/deadlock.rs"]
-mod deadlock;
+pub(crate) mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
 use aidash_domain::agent_result::{
@@ -22,6 +22,8 @@ mod files;
 #[cfg(test)]
 #[path = "work_queues/fixtures.rs"]
 pub(crate) mod fixtures;
+#[path = "work_queues/follow_up.rs"]
+pub(crate) mod follow_up;
 #[path = "work_queues/image_recovery.rs"]
 pub(super) mod image_recovery;
 #[path = "work_queues/judge.rs"]
@@ -1690,7 +1692,7 @@ async fn image_items_gap(
 	queue: &aidash_domain::topology::LoadBalancing,
 	specs: &[QueueItemSpec],
 ) -> Result<Option<String>> {
-	if specs.is_empty() {
+	if specs.is_empty() || state.state.evidence_cutover.is_some() {
 		return Ok(None);
 	}
 	let readers: BTreeSet<_> = queue
@@ -1819,15 +1821,54 @@ pub(crate) async fn enqueue(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
+	if state.state.evidence_cutover.is_none() {
+		let subnode = state
+			.stream
+			.as_ref()
+			.map(|s| s.subnode)
+			.unwrap_or(card_thread_id);
+		state
+			.change_in(
+				&f.store,
+				&mut **access.tx,
+				JournalChange::EvidenceGatesRetired,
+				format!("evidence-gates-retired:{subnode}"),
+			)
+			.await?;
+		let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+		for name in names {
+			sync_queue(state, &name)?;
+		}
+	}
+	let predecessors: BTreeMap<String, String> = input
+		.get("predecessors")
+		.and_then(Value::as_object)
+		.map(|obj| {
+			obj.iter()
+				.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+				.collect()
+		})
+		.unwrap_or_default();
+	let change = if !predecessors.is_empty() {
+		JournalChange::Reenqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+			predecessors,
+		}
+	} else {
+		JournalChange::Enqueued {
+			queue: queue_name.into(),
+			waiter: Some(caller.into()),
+			wave,
+			items: specs.clone(),
+		}
+	};
 	let (event, _) = state
 		.append(
 			&mut **access.tx,
-			JournalChange::Enqueued {
-				queue: queue_name.into(),
-				waiter: Some(caller.into()),
-				wave,
-				items: specs.clone(),
-			},
+			change,
 			format!("{key}:enqueue"),
 			Some(run.task_id),
 			Utc::now(),
@@ -2338,13 +2379,23 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
-		let evidence_requirements = balancing
-			.effective_evidence(spec)
-			.map_err(|words| Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused()))?;
+		// ADR 0274 / ADR 0260: post-cutover dispatches never enforce retired
+		// evidence_requirements or enter new Independent Reading isolation.
+		let evidence_requirements = if state.state.evidence_cutover.is_some() {
+			Vec::new()
+		} else {
+			balancing.effective_evidence(spec).map_err(|words| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words }.refused())
+			})?
+		};
 
+		// Reopening a failed item moves its Task from child_task_id to retry_of.
+		// Clear the old work before seeding the new attempt, or a single Pass
+		// will forward the result once for each attempt's piece.
+		let replacing_attempt = existing_item_task.is_some() || retry_of.is_some();
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
-			if existing_item_task.is_some() {
+			if replacing_attempt {
 				queue_rt.update_progress(&item_id, |prog| {
 					reset_attempt_progress(prog, corrected);
 				});
@@ -2423,7 +2474,7 @@ async fn dispatch_queue_batch_at(
 		}
 		// The Journal still holds the ended attempt's progress. Replace it before
 		// participants bind, since the readiness of a corrected item reads it.
-		if existing_item_task.is_some() {
+		if replacing_attempt {
 			state.append_item_progress(&mut **access.tx).await?;
 		}
 		let seq = state.state.sequence;
@@ -2675,6 +2726,8 @@ async fn deliver_pending_item_work_inner(
 			.is_some_and(|row| row.status == QueueItemStatus::Running)
 		&& let Some(exec) = rt.executions.get(item_id)
 		&& exec.phase == ItemPhase::Running
+		&& !exec.evidence_gates_retired
+		&& state.state.evidence_cutover.is_none()
 		&& let Some(pin) = exec.pinned()
 	{
 		let readers: BTreeSet<_> = pin
@@ -2943,15 +2996,17 @@ async fn deliver_pending_item_work_inner(
 		// topology was applied. Never silently switch to its model. Skip the
 		// gate only if this seat already satisfied every required page image.
 		let exec_ro = &state.runtime.queues[queue_name].executions[item_id];
-		let authorized =
-			readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
-		if readings::has_unsatisfied_image_evidence_for(
-			exec_ro,
-			exec_ro.evidence_requirements(),
-			&authorized,
-			&recipient,
-		) {
-			require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+		if state.state.evidence_cutover.is_none() && !exec_ro.evidence_gates_retired {
+			let authorized =
+				readings::authorized_image_evidence(access, f, exec_ro, &recipient).await?;
+			if readings::has_unsatisfied_image_evidence_for(
+				exec_ro,
+				exec_ro.evidence_requirements(),
+				&authorized,
+				&recipient,
+			) {
+				require_image_reader(access, f, &recipient, pin.bindings.get(&recipient)).await?;
+			}
 		}
 		let agent_ref = resolve_participant_ref(&pin.document, &recipient)?;
 		let binding = pin.bindings.get(&recipient);
@@ -6167,6 +6222,7 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 /// Words of the item, marked because Aidash's notices stand around them.
 fn written(text: &str) -> String {
 	Said {
+		exchange: None,
 		producers: Vec::new(),
 		by: Writer::WorkItem,
 		text: text.to_owned(),
@@ -6929,6 +6985,7 @@ async fn has_pending_external_operation(
 		])
 	};
 	let stopped = proof("termination_confirmed").and(proof("runner_acknowledged"));
+	// orm-query-exception: checks JSON result proof fields alongside typed OperationState
 	let found: Option<i32> = native::query_scalar(
 		&Query::select()
 			.expr(Expr::value(1_i32))
@@ -6936,13 +6993,25 @@ async fn has_pending_external_operation(
 			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)))
 			.cond_where(
 				Cond::any()
-					.add(Expr::col("state").is_in([
-						"prepared",
-						"submitted",
-						"running",
-						"cancelling",
-					]))
-					.add(Expr::col("state").eq("uncertain").and(stopped.not())),
+					.add(
+						Expr::col("state").is_in(
+							[
+								aidash_domain::capabilities::operations::OperationState::Prepared,
+								aidash_domain::capabilities::operations::OperationState::Submitted,
+								aidash_domain::capabilities::operations::OperationState::Running,
+								aidash_domain::capabilities::operations::OperationState::Cancelling,
+							]
+							.map(aidash_domain::capabilities::operations::OperationState::as_str),
+						),
+					)
+					.add(
+						Expr::col("state")
+							.eq(
+								aidash_domain::capabilities::operations::OperationState::Uncertain
+									.as_str(),
+							)
+							.and(stopped.not()),
+					),
 			)
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -7758,6 +7827,10 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	if follow_up::on_task_settled(store, tx, &mut state, root_thread_id, task, completion).await? {
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let participant_loc = participant_location(&state.runtime, task.id);
 	let item_loc = if participant_loc.is_none() {
 		item_task_location(&state.runtime, task.id)
@@ -7811,7 +7884,15 @@ async fn settle_in_tx_inner(
 	}
 
 	if participant_loc.is_none() {
-		record_item_task_end(store, tx, &mut state, &queue_name, &item_id, task).await?;
+		Box::pin(record_item_task_end(
+			store,
+			tx,
+			&mut state,
+			&queue_name,
+			&item_id,
+			task,
+		))
+		.await?;
 	}
 
 	// The Task waited out the Pod capacity deadline: its item goes back to the
@@ -7828,7 +7909,7 @@ async fn settle_in_tx_inner(
 		&& waits::take_returned(tx, task.id).await?
 		&& may_return
 	{
-		return_item_for_capacity_in_tx(
+		Box::pin(return_item_for_capacity_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -7836,7 +7917,7 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&item_id,
 			task.id,
-		)
+		))
 		.await?;
 		return Ok(());
 	}
@@ -7891,7 +7972,7 @@ async fn settle_in_tx_inner(
 					.as_deref()
 					.is_some_and(|r| r.to_ascii_lowercase().contains("cancel"));
 			if cancelled {
-				cancel_item_in_tx(
+				Box::pin(cancel_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -7899,7 +7980,7 @@ async fn settle_in_tx_inner(
 					&queue_name,
 					&item_id,
 					"Item Participant task was cancelled.",
-				)
+				))
 				.await?;
 			} else {
 				match outcome {
@@ -7942,7 +8023,7 @@ async fn settle_in_tx_inner(
 								});
 							}
 						} else {
-							fail_item_in_tx(
+							Box::pin(fail_item_in_tx(
 								store,
 								tx,
 								&mut state,
@@ -7953,7 +8034,7 @@ async fn settle_in_tx_inner(
 									"Item failed after {part_attempts} attempts at {participant_name}: {error}"
 								),
 								false,
-							)
+							))
 							.await?;
 						}
 					}
@@ -7967,7 +8048,7 @@ async fn settle_in_tx_inner(
 							.and_then(|q| q.executions.get(&item_id))
 							.and_then(|e| e.participants.get(&participant_name))
 							.and_then(|p| p.run);
-						let opened = open_acp_profile_hold_in_tx(
+						let opened = Box::pin(open_acp_profile_hold_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -7977,7 +8058,7 @@ async fn settle_in_tx_inner(
 							Some(&participant_name),
 							participant_run,
 							&acp,
-						)
+						))
 						.await?;
 						match opened {
 							ProfileHoldOpening::Held(hold) => {
@@ -8024,7 +8105,7 @@ async fn settle_in_tx_inner(
 								.await?;
 							}
 							ProfileHoldOpening::Declined { reason } => {
-								end_failed_item_in_tx(
+								Box::pin(end_failed_item_in_tx(
 									store,
 									tx,
 									&mut state,
@@ -8034,7 +8115,7 @@ async fn settle_in_tx_inner(
 									JournalOutcome::Refused(reason.clone()),
 									&reason,
 									false,
-								)
+								))
 								.await?;
 							}
 						}
@@ -8133,7 +8214,7 @@ async fn settle_in_tx_inner(
 						}
 					}
 					ItemOutcome::LogicalFailure { error } => {
-						fail_item_in_tx(
+						Box::pin(fail_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -8142,11 +8223,11 @@ async fn settle_in_tx_inner(
 							&item_id,
 							&error,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Refused { reason } => {
-						end_failed_item_in_tx(
+						Box::pin(end_failed_item_in_tx(
 							store,
 							tx,
 							&mut state,
@@ -8156,7 +8237,7 @@ async fn settle_in_tx_inner(
 							JournalOutcome::Refused(reason.clone()),
 							&reason,
 							false,
-						)
+						))
 						.await?;
 					}
 					ItemOutcome::Completed { .. } => {}
@@ -8539,7 +8620,7 @@ async fn settle_in_tx_inner(
 			}
 
 			if let Some(err) = host_return_error {
-				fail_item_in_tx(
+				Box::pin(fail_item_in_tx(
 					store,
 					tx,
 					&mut state,
@@ -8548,12 +8629,18 @@ async fn settle_in_tx_inner(
 					&item_id,
 					&err,
 					false,
-				)
+				))
 				.await?;
 			}
 		}
 
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8597,7 +8684,7 @@ async fn settle_in_tx_inner(
 				.as_deref()
 				.is_some_and(|r| r.to_ascii_lowercase().contains("cancel")))
 	{
-		cancel_item_in_tx(
+		Box::pin(cancel_item_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -8605,9 +8692,15 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&item_id,
 			"Work Queue Item task was cancelled.",
-		)
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8656,7 +8749,7 @@ async fn settle_in_tx_inner(
 			| ItemOutcome::AcpApiKeyRequired { .. }
 			| ItemOutcome::AcpAllowanceExhausted { .. }
 	) {
-		let opened = open_acp_profile_hold_in_tx(
+		let opened = Box::pin(open_acp_profile_hold_in_tx(
 			store,
 			tx,
 			&mut state,
@@ -8666,7 +8759,7 @@ async fn settle_in_tx_inner(
 			None,
 			None,
 			&outcome,
-		)
+		))
 		.await?;
 		outcome = match opened {
 			ProfileHoldOpening::Held(_) => {
@@ -8818,9 +8911,19 @@ async fn settle_in_tx_inner(
 						)
 						.await?;
 				}
-				publish_wave_pass(store, tx, &mut state, source, &content, pass).await?;
+				Box::pin(publish_wave_pass(
+					store, tx, &mut state, source, &content, pass,
+				))
+				.await?;
 			} else {
-				deliver_manifest_in(store, tx, &state, w_waiter.as_deref(), manifest).await?;
+				Box::pin(deliver_manifest_in(
+					store,
+					tx,
+					&state,
+					w_waiter.as_deref(),
+					manifest,
+				))
+				.await?;
 			}
 			store
 				.event(
@@ -8832,7 +8935,7 @@ async fn settle_in_tx_inner(
 				.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
@@ -8840,10 +8943,16 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&released,
 			reported_wave.as_slice(),
-		)
+		))
 		.await?;
-		teams::complete_draining_members(store, tx, &mut state).await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(teams::complete_draining_members(store, tx, &mut state)).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -8917,7 +9026,8 @@ async fn settle_in_tx_inner(
 		let queue_rt = state.runtime.queues.get_mut(&queue_name).ok_or_else(|| {
 			Error::Internal("the Queue journal lacks a Work Queue it routed to".into())
 		})?;
-		let pinned_doc = queue_rt.executions[&item_id]
+		let exec_snapshot = queue_rt.executions[&item_id].clone();
+		let pinned_doc = exec_snapshot
 			.pinned_document()
 			.unwrap_or(&state.document)
 			.clone();
@@ -8956,7 +9066,7 @@ async fn settle_in_tx_inner(
 				} else {
 					prog.initial_work = None;
 					push_progress_event(prog, "complete", None, None, None, None, None, None);
-					deliveries::label(prog);
+					deliveries::label(&exec_snapshot, prog);
 					(
 						prog.pending_cross_queue.take(),
 						std::mem::take(&mut prog.held_outside),
@@ -9011,7 +9121,7 @@ async fn settle_in_tx_inner(
 				.await?;
 		}
 		if !decision.held {
-			missing_result(
+			Box::pin(missing_result(
 				store,
 				tx,
 				&mut state,
@@ -9019,11 +9129,11 @@ async fn settle_in_tx_inner(
 				&queue_name,
 				&item_id,
 				&err,
-			)
+			))
 			.await?;
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
-		finalize_items(
+		Box::pin(finalize_items(
 			store,
 			tx,
 			&mut state,
@@ -9031,9 +9141,15 @@ async fn settle_in_tx_inner(
 			&queue_name,
 			&released,
 			&[wave.as_str()],
-		)
+		))
 		.await?;
-		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
+		Box::pin(maybe_finish_card_in_tx(
+			store,
+			tx,
+			root_thread_id,
+			&mut state,
+		))
+		.await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -9736,10 +9852,12 @@ async fn with_pass_access<T>(
 	};
 	Access::scoped_with_setup(
 		outside,
-		async || {
+		async |opening| {
 			during_pass(
 				evaluating,
-				super::super::access_for_card_pass(store, &metadata, grant, root, deadline),
+				super::super::access_for_card_pass(
+					&opening, store, &metadata, grant, root, deadline,
+				),
 			)
 			.await
 			.map(Some)
@@ -9861,6 +9979,14 @@ async fn subnode_pass_once(
 				park_blocked_deliveries(&f.store, &mut **access.tx, &mut state).await?;
 				let outbox_changed =
 					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
+				let follow_up_changed = follow_up::reconcile(
+					access,
+					f,
+					root_thread_id,
+					&mut state,
+					evaluate_at.unwrap_or_else(Utc::now),
+				)
+				.await?;
 				if let Some(now) = evaluate_at {
 					deliveries::recheck(access, f, &mut retire, &mut state).await?;
 					let tenant = access.identity.tenant.clone();
@@ -9887,7 +10013,7 @@ async fn subnode_pass_once(
 						}
 					}
 				}
-				if outbox_changed || !state.runtime.queues.is_empty() {
+				if outbox_changed || follow_up_changed || !state.runtime.queues.is_empty() {
 					expert::recheck(access, f, &mut state, root_thread_id).await?;
 					// The final RunEnded or delivery can arrive after the last Fold.
 					// Reuse the same notice key on restart and after a late acknowledgement.
@@ -10930,6 +11056,7 @@ mod tests {
 						request_id: "req-1".into(),
 					})],
 					words: vec![aidash_domain::agent_result::Said {
+						exchange: None,
 						producers: Vec::new(),
 						by: aidash_domain::agent_result::Writer::Unrecorded,
 						text: "q1".into(),
@@ -11295,9 +11422,16 @@ mod tests {
 	}
 
 	fn judgment(verdict: Verdict, reason: &str) -> Judgment {
+		let (unmet_criterion, correction) = if verdict == Verdict::NotYet {
+			(Some("Criterion unmet".into()), Some(reason.into()))
+		} else {
+			(None, None)
+		};
 		Judgment {
 			verdict,
 			reason: reason.into(),
+			unmet_criterion,
+			correction,
 		}
 	}
 

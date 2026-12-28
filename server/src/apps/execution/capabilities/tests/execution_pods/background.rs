@@ -3,6 +3,7 @@
 //! input, and a finished Run stops its foreground commands but leaves its
 //! Background processes running.
 use super::*;
+use aidash_server::database::fixture::PoolFixture as _;
 use reinhardt::query::ExprTrait as _;
 
 fn background(command: &str, notify: bool) -> Value {

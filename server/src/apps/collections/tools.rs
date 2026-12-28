@@ -230,205 +230,229 @@ async fn dispatch(
 	};
 	match name {
 		"collection_create" => {
-			let parsed: CollectionCreateInput = serde_json::from_value(input)?;
-			let created = service::create_collection(
-				outside,
-				f,
-				&identity,
-				&parsed.node,
-				&parsed.name,
-				parsed.retention_days,
-			)
+			Box::pin(async {
+				let parsed: CollectionCreateInput = serde_json::from_value(input)?;
+				let created = service::create_collection(
+					outside,
+					f,
+					&identity,
+					&parsed.node,
+					&parsed.name,
+					parsed.retention_days,
+				)
+				.await
+				.map_err(map_tool_error)?;
+				Ok::<Value, Stop>(serde_json::to_value(created)?)
+			})
 			.await
-			.map_err(map_tool_error)?;
-			Ok(serde_json::to_value(created)?)
 		}
 		"collection_rule_set" => {
-			let parsed: CollectionRuleSetInput = serde_json::from_value(input)?;
-			let col_id = match parsed.action {
-				RuleSetAction::ListViolations => {
-					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
-					resolve_collection_id(outside, f, read_caller, &parsed.node, &parsed.collection)
+			Box::pin(async {
+				let parsed: CollectionRuleSetInput = serde_json::from_value(input)?;
+				let col_id = match parsed.action {
+					RuleSetAction::ListViolations => {
+						let read_caller =
+							service::RecordsCaller::app(&identity, &call_ctx, None, true);
+						resolve_collection_id(
+							outside,
+							f,
+							read_caller,
+							&parsed.node,
+							&parsed.collection,
+						)
 						.await?
-				}
-				RuleSetAction::Add | RuleSetAction::Remove => {
-					resolve_collection_id_for_admin(
-						outside,
-						f,
-						&identity,
-						&parsed.node,
-						&parsed.collection,
-					)
-					.await?
-				}
-			};
-			match parsed.action {
-				RuleSetAction::Add => {
-					let field_path = parsed
-						.field_path
-						.ok_or(CollectionArguments::AddWithoutFieldPath)?;
-					let rule_kind = parsed
-						.rule_kind
-						.ok_or(CollectionArguments::AddWithoutRuleKind)?;
-					let spec = match rule_kind {
-						RuleKindInput::Unique => {
-							if parsed.value_type.is_some() || parsed.target_collection.is_some() {
-								return Err(CollectionArguments::UniqueWithExtras.into());
+					}
+					RuleSetAction::Add | RuleSetAction::Remove => {
+						resolve_collection_id_for_admin(
+							outside,
+							f,
+							&identity,
+							&parsed.node,
+							&parsed.collection,
+						)
+						.await?
+					}
+				};
+				match parsed.action {
+					RuleSetAction::Add => {
+						let field_path = parsed
+							.field_path
+							.ok_or(CollectionArguments::AddWithoutFieldPath)?;
+						let rule_kind = parsed
+							.rule_kind
+							.ok_or(CollectionArguments::AddWithoutRuleKind)?;
+						let spec = match rule_kind {
+							RuleKindInput::Unique => {
+								if parsed.value_type.is_some() || parsed.target_collection.is_some()
+								{
+									return Err(CollectionArguments::UniqueWithExtras.into());
+								}
+								CollectionRuleSpec::Unique
 							}
-							CollectionRuleSpec::Unique
-						}
-						RuleKindInput::Required => {
-							if parsed.value_type.is_some() || parsed.target_collection.is_some() {
-								return Err(CollectionArguments::RequiredWithExtras.into());
+							RuleKindInput::Required => {
+								if parsed.value_type.is_some() || parsed.target_collection.is_some()
+								{
+									return Err(CollectionArguments::RequiredWithExtras.into());
+								}
+								CollectionRuleSpec::Required
 							}
-							CollectionRuleSpec::Required
-						}
-						RuleKindInput::Type => {
-							if parsed.target_collection.is_some() {
-								return Err(CollectionArguments::TypeWithTarget.into());
+							RuleKindInput::Type => {
+								if parsed.target_collection.is_some() {
+									return Err(CollectionArguments::TypeWithTarget.into());
+								}
+								let value_type = parsed
+									.value_type
+									.ok_or(CollectionArguments::TypeWithoutValueType)?;
+								CollectionRuleSpec::Type(value_type)
 							}
-							let value_type = parsed
-								.value_type
-								.ok_or(CollectionArguments::TypeWithoutValueType)?;
-							CollectionRuleSpec::Type(value_type)
-						}
-						RuleKindInput::Reference => {
-							if parsed.value_type.is_some() {
-								return Err(CollectionArguments::ReferenceWithValueType.into());
+							RuleKindInput::Reference => {
+								if parsed.value_type.is_some() {
+									return Err(CollectionArguments::ReferenceWithValueType.into());
+								}
+								let target = parsed
+									.target_collection
+									.ok_or(CollectionArguments::ReferenceWithoutTarget)?;
+								CollectionRuleSpec::Reference {
+									target_collection: CollectionRef::Name(target),
+								}
 							}
-							let target = parsed
-								.target_collection
-								.ok_or(CollectionArguments::ReferenceWithoutTarget)?;
-							CollectionRuleSpec::Reference {
-								target_collection: CollectionRef::Name(target),
-							}
-						}
-					};
-					let rule = service::set_rule(
-						outside,
-						f,
-						&identity,
-						&parsed.node,
-						col_id,
-						&field_path,
-						&spec,
-					)
-					.await
-					.map_err(map_tool_error)?;
-					Ok(serde_json::to_value(rule)?)
-				}
-				RuleSetAction::Remove => {
-					let rule_id = parsed
-						.rule_id
-						.ok_or(CollectionArguments::RemoveWithoutRuleId)?;
-					service::remove_rule(outside, f, &identity, &parsed.node, col_id, rule_id)
+						};
+						let rule = service::set_rule(
+							outside,
+							f,
+							&identity,
+							&parsed.node,
+							col_id,
+							&field_path,
+							&spec,
+						)
 						.await
 						.map_err(map_tool_error)?;
-					Ok(json!({ "removed": true, "rule_id": rule_id }))
+						Ok::<Value, Stop>(serde_json::to_value(rule)?)
+					}
+					RuleSetAction::Remove => {
+						let rule_id = parsed
+							.rule_id
+							.ok_or(CollectionArguments::RemoveWithoutRuleId)?;
+						service::remove_rule(outside, f, &identity, &parsed.node, col_id, rule_id)
+							.await
+							.map_err(map_tool_error)?;
+						Ok(json!({ "removed": true, "rule_id": rule_id }))
+					}
+					RuleSetAction::ListViolations => {
+						let read_caller =
+							service::RecordsCaller::app(&identity, &call_ctx, None, true);
+						let violations = service::list_rule_violations(
+							outside,
+							f,
+							read_caller,
+							&parsed.node,
+							col_id,
+							parsed.field_path.as_deref(),
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok(json!({ "violations": violations }))
+					}
 				}
-				RuleSetAction::ListViolations => {
-					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
-					let violations = service::list_rule_violations(
+			})
+			.await
+		}
+		"record_query" => {
+			Box::pin(async {
+				let parsed: RecordQueryInput = serde_json::from_value(input)?;
+				let read_caller = service::RecordsCaller::app(&identity, &call_ctx, None, true);
+				let col_id = resolve_collection_id(
+					outside,
+					f,
+					read_caller,
+					&parsed.node,
+					&parsed.collection,
+				)
+				.await?;
+				if let Some(target_record_id) = parsed.versions_of {
+					if parsed.record_id.is_some()
+						|| parsed.group_by.is_some()
+						|| parsed.aggregates.is_some()
+						|| parsed.filter.is_some()
+						|| parsed.sort.is_some()
+						|| parsed.include_references.is_some()
+					{
+						return Err(CollectionArguments::VersionsOfCombined.into());
+					}
+					let versions = service::list_record_versions(
 						outside,
 						f,
 						read_caller,
 						&parsed.node,
 						col_id,
-						parsed.field_path.as_deref(),
+						target_record_id,
+						parsed.limit,
+						parsed.offset,
 					)
 					.await
 					.map_err(map_tool_error)?;
-					Ok(json!({ "violations": violations }))
+					return Ok(json!({ "versions": versions }));
 				}
-			}
-		}
-		"record_query" => {
-			let parsed: RecordQueryInput = serde_json::from_value(input)?;
-			let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
-			let col_id =
-				resolve_collection_id(outside, f, read_caller, &parsed.node, &parsed.collection)
-					.await?;
-			if let Some(target_record_id) = parsed.versions_of {
-				if parsed.record_id.is_some()
-					|| parsed.group_by.is_some()
-					|| parsed.aggregates.is_some()
-					|| parsed.filter.is_some()
-					|| parsed.sort.is_some()
-					|| parsed.include_references.is_some()
-				{
-					return Err(CollectionArguments::VersionsOfCombined.into());
-				}
-				let versions = service::list_record_versions(
-					outside,
-					f,
-					read_caller,
-					&parsed.node,
-					col_id,
-					target_record_id,
-					parsed.limit,
-					parsed.offset,
-				)
-				.await
-				.map_err(map_tool_error)?;
-				return Ok(json!({ "versions": versions }));
-			}
-			if let Some(record_id) = parsed.record_id {
-				if parsed.group_by.is_some()
-					|| parsed.aggregates.is_some()
-					|| parsed.filter.is_some()
-					|| parsed.sort.is_some()
-					|| parsed.include_references.is_some()
-				{
-					return Err(CollectionArguments::RecordIdCombined.into());
-				}
-				let record = service::get_record(
-					outside,
-					f,
-					read_caller,
-					&parsed.node,
-					col_id,
-					record_id,
-					parsed.include_deleted.unwrap_or(false),
-				)
-				.await
-				.map_err(map_tool_error)?;
-				return Ok(serde_json::to_value(record)?);
-			}
-			if parsed.aggregates.is_some() || parsed.group_by.is_some() {
-				if parsed.sort.is_some() || parsed.include_references.is_some() {
-					return Err(CollectionArguments::AggregateCombined.into());
-				}
-				let params = AggregateParams {
-					filter: parsed.filter,
-					group_by: parsed.group_by.unwrap_or_default(),
-					aggregates: parsed.aggregates.unwrap_or_default(),
-					include_deleted: parsed.include_deleted.unwrap_or(false),
-				};
-				let rows = service::aggregate_records(
-					outside,
-					f,
-					read_caller,
-					&parsed.node,
-					col_id,
-					&params,
-				)
-				.await
-				.map_err(map_tool_error)?;
-				return Ok(json!({ "rows": rows }));
-			}
-			let params = RecordQueryParams {
-				filter: parsed.filter,
-				sort: parsed.sort.unwrap_or_default(),
-				limit: parsed.limit,
-				offset: parsed.offset,
-				include_deleted: parsed.include_deleted.unwrap_or(false),
-				include_references: parsed.include_references.unwrap_or_default(),
-			};
-			let page =
-				service::query_records(outside, f, read_caller, &parsed.node, col_id, &params)
+				if let Some(record_id) = parsed.record_id {
+					if parsed.group_by.is_some()
+						|| parsed.aggregates.is_some()
+						|| parsed.filter.is_some()
+						|| parsed.sort.is_some()
+						|| parsed.include_references.is_some()
+					{
+						return Err(CollectionArguments::RecordIdCombined.into());
+					}
+					let record = service::get_record(
+						outside,
+						f,
+						read_caller,
+						&parsed.node,
+						col_id,
+						record_id,
+						parsed.include_deleted.unwrap_or(false),
+					)
 					.await
 					.map_err(map_tool_error)?;
-			Ok(serde_json::to_value(page)?)
+					return Ok(serde_json::to_value(record)?);
+				}
+				if parsed.aggregates.is_some() || parsed.group_by.is_some() {
+					if parsed.sort.is_some() || parsed.include_references.is_some() {
+						return Err(CollectionArguments::AggregateCombined.into());
+					}
+					let params = AggregateParams {
+						filter: parsed.filter,
+						group_by: parsed.group_by.unwrap_or_default(),
+						aggregates: parsed.aggregates.unwrap_or_default(),
+						include_deleted: parsed.include_deleted.unwrap_or(false),
+					};
+					let rows = service::aggregate_records(
+						outside,
+						f,
+						read_caller,
+						&parsed.node,
+						col_id,
+						&params,
+					)
+					.await
+					.map_err(map_tool_error)?;
+					return Ok(json!({ "rows": rows }));
+				}
+				let params = RecordQueryParams {
+					filter: parsed.filter,
+					sort: parsed.sort.unwrap_or_default(),
+					limit: parsed.limit,
+					offset: parsed.offset,
+					include_deleted: parsed.include_deleted.unwrap_or(false),
+					include_references: parsed.include_references.unwrap_or_default(),
+				};
+				let page =
+					service::query_records(outside, f, read_caller, &parsed.node, col_id, &params)
+						.await
+						.map_err(map_tool_error)?;
+				Ok::<Value, Stop>(serde_json::to_value(page)?)
+			})
+			.await
 		}
 		"record_write" => {
 			let parsed: RecordWriteInput = serde_json::from_value(input)?;
@@ -440,15 +464,23 @@ async fn dispatch(
 					data,
 					evidence,
 				} => {
-					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
-					let record = service::insert_record(
-						outside, f, &identity, &node, col_id, id, &data, evidence, &call_ctx,
-					)
+					Box::pin(async {
+						let col_id = resolve_collection_id_for_write(
+							outside,
+							f,
+							&identity,
+							&node,
+							&collection,
+						)
+						.await?;
+						let record = service::insert_record(
+							outside, f, &identity, &node, col_id, id, &data, evidence, &call_ctx,
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok::<Value, Stop>(serde_json::to_value(record)?)
+					})
 					.await
-					.map_err(map_tool_error)?;
-					Ok(serde_json::to_value(record)?)
 				}
 				RecordWriteInput::Update {
 					node,
@@ -458,24 +490,32 @@ async fn dispatch(
 					patch,
 					evidence,
 				} => {
-					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
-					let record = service::update_record(
-						outside,
-						f,
-						&identity,
-						&node,
-						col_id,
-						id,
-						expected_version,
-						&patch,
-						evidence,
-						&call_ctx,
-					)
+					Box::pin(async {
+						let col_id = resolve_collection_id_for_write(
+							outside,
+							f,
+							&identity,
+							&node,
+							&collection,
+						)
+						.await?;
+						let record = service::update_record(
+							outside,
+							f,
+							&identity,
+							&node,
+							col_id,
+							id,
+							expected_version,
+							&patch,
+							evidence,
+							&call_ctx,
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok::<Value, Stop>(serde_json::to_value(record)?)
+					})
 					.await
-					.map_err(map_tool_error)?;
-					Ok(serde_json::to_value(record)?)
 				}
 				RecordWriteInput::Delete {
 					node,
@@ -484,23 +524,31 @@ async fn dispatch(
 					expected_version,
 					evidence,
 				} => {
-					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
-					let record = service::delete_record(
-						outside,
-						f,
-						&identity,
-						&node,
-						col_id,
-						id,
-						expected_version,
-						evidence,
-						&call_ctx,
-					)
+					Box::pin(async {
+						let col_id = resolve_collection_id_for_write(
+							outside,
+							f,
+							&identity,
+							&node,
+							&collection,
+						)
+						.await?;
+						let record = service::delete_record(
+							outside,
+							f,
+							&identity,
+							&node,
+							col_id,
+							id,
+							expected_version,
+							evidence,
+							&call_ctx,
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok::<Value, Stop>(serde_json::to_value(record)?)
+					})
 					.await
-					.map_err(map_tool_error)?;
-					Ok(serde_json::to_value(record)?)
 				}
 				RecordWriteInput::Restore {
 					node,
@@ -508,15 +556,23 @@ async fn dispatch(
 					id,
 					evidence,
 				} => {
-					let col_id =
-						resolve_collection_id_for_admin(outside, f, &identity, &node, &collection)
-							.await?;
-					let record = service::restore_record(
-						outside, f, &identity, &node, col_id, id, evidence, &call_ctx,
-					)
+					Box::pin(async {
+						let col_id = resolve_collection_id_for_admin(
+							outside,
+							f,
+							&identity,
+							&node,
+							&collection,
+						)
+						.await?;
+						let record = service::restore_record(
+							outside, f, &identity, &node, col_id, id, evidence, &call_ctx,
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok::<Value, Stop>(serde_json::to_value(record)?)
+					})
 					.await
-					.map_err(map_tool_error)?;
-					Ok(serde_json::to_value(record)?)
 				}
 				RecordWriteInput::Batch {
 					node,
@@ -524,22 +580,30 @@ async fn dispatch(
 					operations,
 					evidence,
 				} => {
-					let col_id =
-						resolve_collection_id_for_write(outside, f, &identity, &node, &collection)
-							.await?;
-					let outcomes = service::batch_write(
-						outside,
-						f,
-						&identity,
-						&node,
-						col_id,
-						&operations,
-						evidence,
-						&call_ctx,
-					)
+					Box::pin(async {
+						let col_id = resolve_collection_id_for_write(
+							outside,
+							f,
+							&identity,
+							&node,
+							&collection,
+						)
+						.await?;
+						let outcomes = service::batch_write(
+							outside,
+							f,
+							&identity,
+							&node,
+							col_id,
+							&operations,
+							evidence,
+							&call_ctx,
+						)
+						.await
+						.map_err(map_tool_error)?;
+						Ok::<Value, Stop>(json!({ "outcomes": outcomes }))
+					})
 					.await
-					.map_err(map_tool_error)?;
-					Ok(json!({ "outcomes": outcomes }))
 				}
 			}
 		}

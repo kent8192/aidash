@@ -1,13 +1,13 @@
 //! Receiver-side execution inspection remains read-only under live policy changes.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/endpoint.rs"]
-mod endpoint;
+#[allow(unused_imports)]
+use aidash_server_test_support::endpoint;
 #[path = "../../../execution/tests/support/execution.rs"]
 mod execution_fixtures;
-#[path = "../../../execution/tests/support/native_database.rs"]
-mod native_database;
-#[path = "../../../execution/tests/support/federation.rs"]
-mod peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::federation as peering;
+#[allow(unused_imports)]
+use aidash_server_test_support::native_database;
 // This suite needs the successful provider fixture; adapter tests use the other modes.
 #[allow(dead_code)]
 #[path = "../../../execution/tests/provider_fixtures.rs"]

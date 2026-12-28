@@ -3,11 +3,12 @@
 //! Journal reads, provider overflow recovery and reported usage
 //! (ADR 0010-staged, 0125, 0245).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{RunControl, context::recovery::Failure};
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	context::ContextEvent,
@@ -24,8 +25,8 @@ use std::{
 };
 use uuid::Uuid;
 
-#[path = "support/tenant_openrouter.rs"]
-mod tenant_openrouter;
+#[allow(unused_imports)]
+use aidash_server_test_support::tenant_openrouter;
 
 #[path = "context_compaction/estimates.rs"]
 mod estimates;
@@ -174,11 +175,8 @@ impl LongRun {
 			json!({"node":node,"entry":{"id":"small","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-		let mut agent = aidash_server::database::test_root(async |outside| {
-			f.registry.get(outside, &tenant, "research", "1.0.0").await
-		})
-		.await
-		.unwrap();
+		let mut agent =
+			crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
 		agent.config["model"] = json!({"id":"small","version":"1.0.0"});

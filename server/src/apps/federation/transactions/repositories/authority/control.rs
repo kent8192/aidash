@@ -57,10 +57,15 @@ impl AuthorityRepository for Repository {
 		self.receiver.as_deref()
 	}
 	async fn node_tenant(&self, node: &str) -> Result<Option<String>> {
-		self.runtime
-			.tenant_of_node_address(node)
-			.await
-			.map_err(Into::into)
+		// A submission asks this under its source authority, so the lookup runs on
+		// a task of its own, like the sends that follow it (ADR 0234).
+		let (runtime, node) = (self.runtime.clone(), node.to_owned());
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move { runtime.tenant_of_node_address(outside, &node).await })
+		})
+		.await
+		.map_err(|_| crate::Error::Unavailable("Node lookup interrupted".into()))?
+		.map_err(Into::into)
 	}
 	fn validate(&self, manifest: &Manifest) -> Result<()> {
 		aidash_application::transactions::validate(manifest)

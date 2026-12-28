@@ -738,6 +738,14 @@ async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
 	sqlx::query(&Query::update()
 		.table(a("task_executions"))
 		.value(a("control"), "CANCELLED")
+		.value_expr(
+			a("control_source"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+		)
+		.value_expr(
+			a("control_revision"),
+			Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+		)
 		.value(a("phase"), "WAITING")
 		.value(a("pending"), pending)
 		.value(a("causes"), json!({"terminal_cause":{"kind":"could_not","detail":reason},"current_wait":{"kind":"delivery","detail":"delivering"}}))
@@ -1010,10 +1018,12 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 			"remove_default": ["file_search", "file_read"]
 		}
 	});
-	f.registry
-		.register(&tenant, serde_json::from_value(ordinary_entry).unwrap())
-		.await
-		.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&tenant,
+		serde_json::from_value(ordinary_entry).unwrap(),
+	)
+	.await;
 	let set_catalog_approval = async |agent_id: &str, rev: i64, approved: bool| {
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
 			aidash_server::authorization::Authorization {
@@ -1071,6 +1081,14 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "CANCELLED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.value(a("phase"), "WAITING")
 			.value(a("pending"), initial_pending)
 			.value(
@@ -1298,6 +1316,14 @@ async fn stopped_saved_failure_refusal_backs_off_without_starving_ordinary_work_
 		&Query::update()
 			.table(a("task_executions"))
 			.value(a("control"), "CANCELLED")
+			.value_expr(
+				a("control_source"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+			)
+			.value_expr(
+				a("control_revision"),
+				Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+			)
 			.value(a("phase"), "WAITING")
 			.value(a("pending"), cancel_pending)
 			.and_where(Expr::col(a("id")).eq(Expr::value(cancel_run)))

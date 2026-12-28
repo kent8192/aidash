@@ -434,7 +434,7 @@ fn verify_item_against_ledger(
 			continue;
 		}
 		all_verified = false;
-		deliveries.push(Delivery::new(
+		deliveries.push(Delivery::legacy(
 			recipient.clone(),
 			deliveries::legacy_requests(exec, &recipient),
 		));
@@ -1996,6 +1996,7 @@ async fn legacy_recovery_body(
 		.chain(report.into_iter().map(HostNotice::Completion))
 		.collect(),
 		words: vec![aidash_domain::agent_result::Said {
+			exchange: None,
 			producers: Vec::new(),
 			by: aidash_domain::agent_result::Writer::Agent,
 			text: words,
@@ -2043,7 +2044,7 @@ fn missing_deliveries(
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
 		let id = Uuid::new_v4();
-		let mut delivery = Delivery::new(
+		let mut delivery = Delivery::legacy(
 			recipient.to_owned(),
 			deliveries::legacy_requests(exec, recipient),
 		);
@@ -2889,6 +2890,8 @@ pub(super) async fn legacy_recovery_cards(
 mod tests {
 	use super::super::{WorkQueueRuntime, fixtures, settled};
 	use super::*;
+	use crate::database::fixture::AccessFixture as _;
+	use crate::database::fixture::PoolFixture as _;
 
 	/// A held result as Aidash labels it: the reference, then the words.
 	fn referenced(delivery: Uuid, words: &str) -> NoticeText {
@@ -2897,6 +2900,7 @@ mod tests {
 				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
 			)],
 			words: vec![aidash_domain::agent_result::Said {
+				exchange: None,
 				producers: Vec::new(),
 				by: aidash_domain::agent_result::Writer::Agent,
 				text: words.into(),
@@ -2949,7 +2953,7 @@ mod tests {
 			messages: vec![NoticeText::agent("delivery_ref: test\ndone")],
 			pieces: Vec::new(),
 		});
-		let mut delivery = Delivery::new(recipient.to_owned(), None);
+		let mut delivery = Delivery::legacy(recipient.to_owned(), None);
 		delivery.waiting_for_evidence = true;
 		exec.deliveries.insert(Uuid::new_v4(), delivery);
 		exec
@@ -3109,7 +3113,7 @@ mod tests {
 		assert_eq!(entry.deliveries, Vec::<DeliveryView>::new());
 
 		let received = Uuid::new_v4();
-		let mut prior = Delivery::new("other_seat".into(), None);
+		let mut prior = Delivery::legacy("other_seat".into(), None);
 		prior.destination = Destination::Member {
 			task: Uuid::new_v4(),
 			message: Uuid::new_v4(),
@@ -3425,6 +3429,14 @@ mod tests {
 						|update| {
 							update
 								.value(Alias::new("control"), "CANCELLED")
+								.value_expr(
+									Alias::new("control_source"),
+									Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+								)
+								.value_expr(
+									Alias::new("control_revision"),
+									Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+								)
 								.and_where(Expr::col("id").eq(Expr::value(run.id)));
 						},
 					)
@@ -3552,7 +3564,7 @@ mod tests {
 		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.push_event("complete", None, None, None, None, None, None);
 		exec.deliveries
-			.insert(delivery_id, Delivery::new(recipient.into(), None));
+			.insert(delivery_id, Delivery::legacy(recipient.into(), None));
 		q_rt.executions.insert(item_id.into(), exec);
 		delivery_id
 	}
@@ -3708,7 +3720,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let results = |[one, two]: [Uuid; 2]| {
@@ -3876,7 +3888,7 @@ mod tests {
 			.update_progress("p1", |prog| {
 				for id in later {
 					prog.deliveries
-						.insert(id, Delivery::new("collector".into(), None));
+						.insert(id, Delivery::legacy("collector".into(), None));
 				}
 			})
 			.unwrap();
@@ -3939,7 +3951,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 			})
 			.unwrap();
 		let held = staged(
@@ -4280,6 +4292,7 @@ mod tests {
 		message: &aidash_domain::Message,
 		filename: &str,
 		position: i32,
+		exchange: Option<Uuid>,
 	) {
 		native::query(
 			&Query::insert()
@@ -4290,6 +4303,7 @@ mod tests {
 						"tenant",
 						"thread_id",
 						"message_id",
+						"planned_completion",
 						"uploaded_by",
 						"idempotency_key",
 						"filename",
@@ -4306,6 +4320,7 @@ mod tests {
 					Expr::value("acme"),
 					Expr::value(message.thread_id),
 					Expr::value(message.id),
+					Expr::value(exchange),
 					Expr::value(message.sender.clone()),
 					Expr::value(Uuid::new_v4()),
 					Expr::value(filename),
@@ -4322,6 +4337,101 @@ mod tests {
 		.unwrap();
 	}
 
+	/// A queue release can finish an ordinary seat's wait. Exercise the stored
+	/// source, recipient ledger and link copies across a repeat of that release.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_deferred_team_exchange_reaches_its_link_once(#[future] database: DatabaseFixture) {
+		use aidash_domain::{agent_result::DeferredExchange, provenance::Audience};
+
+		let fx = OutboxFixture::new(database.await).await;
+		let thread = fx.create_thread("Earlier sender").await;
+		let (_, author) = fx.seed_member_run(thread, "worker", SeedState::Live).await;
+		let link = fx.create_thread("Collector link").await;
+		let mut saved = empty_saved(collector_topology(), None);
+		let receiver = seat_collector(&fx, &mut saved, SeedState::Live).await;
+		saved.runtime.links.insert("collect_pages".into(), link);
+		saved.stream = Some(crate::apps::execution::models::subnode_journal::Stream {
+			tenant: "acme".into(),
+			node: fx.store.deployment.as_str().into(),
+			card: fx.card_id,
+			subnode: thread,
+		});
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let source = Message::insert_fixture(
+			&mut *tx,
+			thread,
+			&fx.agent_subject,
+			"Earlier words",
+			"team-file-source:earlier",
+			Some(author),
+		)
+		.await
+		.unwrap();
+		let exchange = Uuid::new_v4();
+		for (position, name) in [(1, "two.txt"), (0, "one.txt")] {
+			attach(&mut *tx, &source, name, position, Some(exchange)).await;
+		}
+		let originals = files::attached(&mut tx, thread, source.id).await.unwrap();
+		let mut text = NoticeText::agent("Earlier words");
+		let NoticeText::Words(words) = &mut text else {
+			panic!("agent text must carry words");
+		};
+		words.exchange = Some(Box::new(DeferredExchange {
+			author,
+			receiver,
+			link,
+			source: source.id,
+			exchange,
+			attachments: originals.iter().map(|file| file.id).collect(),
+		}));
+		tx.commit().await.unwrap();
+
+		let key = format!("{TEAM_NOTICE_PREFIX}release:0");
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let notice = Notice {
+				recipient: Some("collector".into()),
+				messages: vec![text.clone()],
+				pieces: Vec::new(),
+			};
+			teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, notice, key.clone(), None)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		assert_eq!(run_input_count(&mut *tx, receiver).await, 1);
+		let key = format!("{key}{TEAM_FILE_EXCHANGE_SUFFIX}");
+		let id = Message::keyed_id(link, &key);
+		let (message, publication, _) = Message::published(&mut *tx, id).await.unwrap().unwrap();
+		assert_eq!(publication.producer, Some(author));
+		assert_eq!(publication.audience, Audience::Run(receiver));
+		let copies = files::attached(&mut tx, link, id).await.unwrap();
+		assert_eq!(copies.len(), 2);
+		assert_eq!(copies[0].filename, "one.txt");
+		assert_eq!(copies[1].filename, "two.txt");
+		for (file, original) in copies.iter().zip(originals) {
+			assert_eq!(file.id, ChannelAttachment::exchanged_id(original.id, &key));
+			assert!(message.content.contains(&file.id.to_string()));
+			assert!(message.content.contains(&file.sha256));
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", file.id)
+					.await
+					.unwrap(),
+				Some(link)
+			);
+			assert_eq!(
+				RunInput::delivered_input_thread(&mut *tx, receiver, "attachment", original.id)
+					.await
+					.unwrap(),
+				None
+			);
+		}
+		tx.rollback().await.unwrap();
+	}
+
 	/// A file that `publisher` sent from `thread`, as [`files::archive`] keeps it.
 	async fn exchange_of(fx: &OutboxFixture, thread: Uuid, publisher: Uuid) -> Exchange {
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
@@ -4335,7 +4445,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		attach(&mut **access.tx, &source, "report.txt", 0).await;
+		attach(&mut **access.tx, &source, "report.txt", 0, None).await;
 		access.finish(Ok(())).await.unwrap();
 		Exchange {
 			source: source.id,
@@ -4513,7 +4623,7 @@ mod tests {
 			.unwrap()
 			.update_progress("p1", |prog| {
 				prog.deliveries
-					.insert(second, Delivery::new("collector".into(), None));
+					.insert(second, Delivery::legacy("collector".into(), None));
 				prog.files.insert("collector".into(), vec![exchange]);
 			})
 			.unwrap();
@@ -4605,7 +4715,7 @@ mod tests {
 		.await
 		.unwrap();
 		for (position, name) in ["one.txt", "two.txt"].into_iter().enumerate() {
-			attach(&mut **access.tx, &source, name, position as i32).await;
+			attach(&mut **access.tx, &source, name, position as i32, None).await;
 		}
 		let originals = files::attached(access.tx.native_mut(), passer_thread, source.id)
 			.await

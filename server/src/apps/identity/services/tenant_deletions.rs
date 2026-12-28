@@ -120,25 +120,30 @@ impl Steward {
 	/// else learns from the answer how far the deletion went.
 	async fn may_restore(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		tenant: &str,
 	) -> Result<bool> {
-		pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| match self {
-			Self::DeploymentAdministrator(origin) => {
-				origin.require_deployment_administrator(tx, false).await?;
-				Ok(true)
-			}
-			Self::TenantAdministrator(administrator) => {
-				match AuthorizationBundle::lock_frozen(tx, tenant, false).await {
-					Ok(snapshot) => Ok(snapshot
-						.bundle
-						.may_allow(&administrator.identity.subject, TENANT_DELETE)),
-					// A purge already took the policy, which `refuse_purged` answers.
-					Err(Error::NotFound(_)) => Ok(false),
-					Err(error) => Err(error),
+		pool.atomic_with(
+			outside,
+			&TenancyScope::tenant(tenant)?,
+			async |tx| match self {
+				Self::DeploymentAdministrator(origin) => {
+					origin.require_deployment_administrator(tx, false).await?;
+					Ok(true)
 				}
-			}
-		})
+				Self::TenantAdministrator(administrator) => {
+					match AuthorizationBundle::lock_frozen(tx, tenant, false).await {
+						Ok(snapshot) => Ok(snapshot
+							.bundle
+							.may_allow(&administrator.identity.subject, TENANT_DELETE)),
+						// A purge already took the policy, which `refuse_purged` answers.
+						Err(Error::NotFound(_)) => Ok(false),
+						Err(error) => Err(error),
+					}
+				}
+			},
+		)
 		.await
 	}
 
@@ -314,7 +319,7 @@ impl TenantDeletions {
 		let steward = self.restorer(outside, &headers, &tenant).await?;
 		let f = &self.runtime;
 		let scope = TenancyScope::tenant(&tenant)?;
-		let exclusive = steward.may_restore(&f.store.pool, &tenant).await?;
+		let exclusive = steward.may_restore(outside, &f.store.pool, &tenant).await?;
 		// The serialization claim borrows Work capacity. Retirement keeps its
 		// separate Control capacity while the claim is held.
 		// Each inner `f.store.pool` operation runs on an isolated root so it

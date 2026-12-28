@@ -8,11 +8,15 @@ mod gateway_row_locks;
 mod moved_channel;
 #[path = "../../../database/policy/assets.rs"]
 mod policy_assets;
-#[path = "support/settings.rs"]
-mod settings;
 use aidash_server::apps::workspaces::models::Thread;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::postgres;
+#[allow(unused_imports)]
+use aidash_server_test_support::settings;
 use deployment::{deployment_command, deployment_command_excluding};
+use postgres::postgres_container;
 use reinhardt::db::backends::DatabaseConnection as BackendConnection;
 use reinhardt::db::migrations::{
 	DatabaseMigrationExecutor, DatabaseMigrationRecorder, FilesystemSource, Migration,
@@ -24,9 +28,6 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::test::fixtures::temp_dir;
-#[path = "support/postgres.rs"]
-mod postgres;
-use postgres::postgres_container;
 
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -161,6 +162,13 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -234,6 +242,13 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0160_record_write_digest"),
 	("workspaces", "0157_task_updated_at"),
 	("workspaces", "0161_completion_review_overrides"),
+	("workspaces", "0162_tenant_apps"),
+	("workspaces", "0163_tenant_apps_row_level_security"),
+	("workspaces", "0164_tenant_apps_state"),
+	("workspaces", "0165_app_trials"),
+	("workspaces", "0166_duty_app_placement"),
+	("workspaces", "0167_duty_conductor"),
+	("workspaces", "0168_duty_conductor_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -347,6 +362,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0338_staging_claims"),
 	("execution", "0339_pinned_definition_locks"),
 	("execution", "0341_fold_verification_and_completion_reviews"),
+	("execution", "0342_app_previews"),
+	("execution", "0343_app_previews_state"),
+	("execution", "0344_explicit_run_control_provenance"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -8509,19 +8527,27 @@ async fn retiring_exposure_budgets_preserves_keyed_registration_idempotency_repl
 	)
 	.await
 	.unwrap();
-	runtime
-		.registry
-		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::test_root(async |outside| {
+		runtime
+			.registry
+			.seed(
+				outside,
+				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			)
+			.await
+	})
+	.await
+	.unwrap();
 	context.set_singleton(runtime.clone());
 	let auth = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	let alice = auth
-		.issue_credential("acme", "alice", 3600, "operator")
-		.await
-		.unwrap();
+	let alice = aidash_server::database::test_root(async |outside| {
+		auth.issue_credential(outside, "acme", "alice", 3600, "operator")
+			.await
+	})
+	.await
+	.unwrap();
 	let api = reinhardt::test::fixtures::server::test_server_guard(
 		aidash_server::routes()
 			.with_di_context(context.clone())
@@ -15795,6 +15821,294 @@ async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
 	assert_eq!(restored_phase, "THINKING");
 	assert_eq!(restored_pending, legacy_thinking);
 	assert_eq!(restored_causes["current_wait"]["kind"], "settle");
+}
+
+#[rstest]
+#[tokio::test]
+async fn explicit_run_control_provenance_migration_enforces_monotonic_revision_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0344_explicit_run_control_provenance")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = migration_in(
+		&history,
+		"execution",
+		"0344_explicit_run_control_provenance",
+	);
+
+	let tenant = "acme";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let card_id = Uuid::new_v4();
+	let task_id = Uuid::new_v4();
+	let run_id = Uuid::new_v4();
+	let native_pool = aidash_server::database::native::Pool::from(pool.clone());
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(card_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(card_id),
+						Expr::value(tenant),
+						Expr::value(node.clone()),
+						Expr::value("Control Guard Card"),
+						Expr::value(0_i64),
+						Expr::value(scratch),
+						Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"owner",
+							"revision",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(task_id),
+						Expr::value(tenant),
+						Expr::value(card_id),
+						Expr::value("Control Guard Task"),
+						Expr::value("desc"),
+						Expr::value("RUNNING"),
+						Expr::value("alice"),
+						Expr::value(0_i64),
+						Expr::value("alice"),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"control_source",
+							"control_revision",
+							"context",
+							"pending",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value(tenant),
+						Expr::value(task_id),
+						Expr::value(card_id),
+						Expr::value(node.clone()),
+						Expr::value(home.clone()),
+						Expr::value("agent"),
+						Expr::value("1"),
+						Expr::value("READY"),
+						Expr::value("ACTIVE"),
+						Expr::value("tenant"),
+						Expr::value(2_i64),
+						Expr::value(json!([])),
+						Expr::value(json!({})),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	// Apply forward migration 0344.
+	fixture.migrate().await;
+
+	// Implicit control update without incrementing control_revision is rejected.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let implicit_err = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			implicit_err.to_string().contains("control_revision"),
+			"expected check_violation for implicit control update: {implicit_err:?}"
+		);
+	}
+
+	// Decreasing control_revision is rejected.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let regress_err = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control_revision"), 1_i64)
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			regress_err.to_string().contains("control_revision"),
+			"expected check_violation for non-monotonic control_revision: {regress_err:?}"
+		);
+	}
+
+	// Explicit control_source and incremented control_revision succeed.
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), "system")
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::cust("control_revision + 1"),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (control, source, rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(control.as_str(), source.as_str(), rev),
+		("PAUSED", "system", 3)
+	);
+
+	// Rollback restores 0076's legacy trigger behavior.
+	executor.rollback_migrations(&[target]).await.unwrap();
+	{
+		let mut tx = native_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "ACTIVE")
+					.and_where(Expr::col("id").eq(Expr::value(run_id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let (restored_ctrl, restored_source, restored_rev): (String, String, i64) = sqlx::query_as(
+		"SELECT control::text, control_source::text, control_revision FROM task_executions WHERE id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		(
+			restored_ctrl.as_str(),
+			restored_source.as_str(),
+			restored_rev
+		),
+		("ACTIVE", "system", 4)
+	);
 }
 
 #[rstest]

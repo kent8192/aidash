@@ -190,6 +190,7 @@ impl Deferred {
 					step,
 				)?)
 			}),
+			_ => return Ok(None),
 		};
 		let output = match output {
 			Ok(output) if operation == "capability_search" => {

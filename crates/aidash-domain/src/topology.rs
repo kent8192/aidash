@@ -1,5 +1,6 @@
 //! The Conductor's Topology document and its pure checks (#1271, decision 32).
 mod document;
+mod duties;
 mod entry_points;
 pub mod evidence;
 mod form;
@@ -12,6 +13,7 @@ mod validation;
 pub mod work_queue;
 
 pub use document::*;
+pub use duties::{DocumentDuty, DutyWait};
 pub use entry_points::EntryPoint;
 pub use evidence::{EvidenceRequirement, EvidenceSource, HandoffOperation, QueueItemInputValue};
 

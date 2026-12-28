@@ -2,8 +2,6 @@
 //! ADR 0007, ADR 0031). The lifecycle fixtures also exercise the production
 //! OpenAI HTTP adapter against a local provider.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::{
 	Error, Result,
 	plan_connections::{
@@ -15,6 +13,7 @@ use aidash_application::{
 };
 use aidash_domain::plan_connections::{Failure, PlanModel, SCOPES};
 use aidash_domain::provider_credentials::Provider;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{
 	apps::identity::repositories::{
@@ -25,6 +24,8 @@ use aidash_server::{
 	config::OidcConfig,
 	federation::Federation,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::FutureExt;
@@ -983,6 +984,7 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 #[tokio::test]
 async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 	const CHILD_DB: &str = "AIDASH_TEST_PLAN_DISCONNECT_DB";
+	const CHILD_DONE_MARKER: &str = "AIDASH_PLAN_DISCONNECT_CHILD_COMPLETED";
 	if let Ok(url) = std::env::var(CHILD_DB) {
 		let pool = sqlx::PgPool::connect(&url).await.unwrap();
 		let store = Arc::new(MemoryStore::default());
@@ -1005,6 +1007,7 @@ async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 			Err(Error::NotFound(_))
 		));
 		pool.close().await;
+		println!("{CHILD_DONE_MARKER}");
 		return;
 	}
 
@@ -1027,22 +1030,30 @@ async fn loopback_disconnect_in_another_process_retires_the_listeners() {
 				.unwrap(),
 		);
 	}
+	let test_name = std::thread::current()
+		.name()
+		.expect("libtest names its test thread")
+		.to_owned();
+	assert!(
+		test_name.ends_with("loopback_disconnect_in_another_process_retires_the_listeners"),
+		"unexpected libtest thread name: {test_name}"
+	);
 	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
 	child
-		.args([
-			"--exact",
-			"loopback_disconnect_in_another_process_retires_the_listeners",
-		])
+		.args(["--exact", &test_name, "--nocapture"])
 		.env(CHILD_DB, &fixture.url)
 		.kill_on_drop(true);
 	let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
 		.await
 		.unwrap()
 		.unwrap();
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert!(
-		output.status.success(),
-		"{}",
-		String::from_utf8_lossy(&output.stdout)
+		output.status.success()
+			&& stdout.contains("1 passed; 0 failed; 0 ignored")
+			&& stdout.contains(CHILD_DONE_MARKER),
+		"child disconnect process did not execute its test case:\n{stdout}\n{stderr}"
 	);
 	assert_eq!(table_text(&fixture.f, "plan_authorizations").await, "");
 
@@ -1980,17 +1991,12 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingSnapshot {
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-agent","version":"1.0.0","kind":"agent","name":{"en":"Plan agent"},"description":{"en":"Plan agent"},"config":{"bindings":[],"model":{"id":"plan-model","version":"1.0.0"},"instructions":"Test admission"}})).unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
-				model,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("alpha").unwrap(),
+		model,
+	)
+	.await;
 	struct Lookup<'a>(&'a aidash_server::registry::Registry);
 	#[async_trait]
 	impl aidash_application::ports::registry::DefinitionLookup for Lookup<'_> {

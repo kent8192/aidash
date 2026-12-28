@@ -148,7 +148,9 @@ impl Controller {
 		};
 		// `ephemeral` answers only after the Node guard confirmed that the
 		// container's processes are gone and the Pod is deleted.
-		let ran = self.ephemeral(operation, profile, Some(origin)).await;
+		let ran = self
+			.ephemeral(operation, profile, Some(origin), None, None)
+			.await;
 		let outcome = ran.and_then(|seen| {
 			let mut receipt: ScriptReceipt = serde_json::from_value(seen)?;
 			receipt.termination_confirmed = true;

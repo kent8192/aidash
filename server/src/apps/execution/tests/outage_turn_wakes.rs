@@ -3,8 +3,8 @@
 //! wake obligations on `dependency_outages` transitions, and safe recovery across
 //! worker restarts, dropped publications, and representative cancellation.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::{
 	Error, Result,
@@ -18,7 +18,6 @@ use aidash_domain::{
 	plan_connections::{PlanModel, SCOPES},
 	run_state::OutageCadence,
 };
-use aidash_server::database::test_root;
 use aidash_server::{
 	activation::{Broker, Settings},
 	apps::identity::repositories::plan_connections::NativeRepository,
@@ -437,16 +436,8 @@ async fn install_plan_connection(
 	}))
 	.unwrap();
 	let tenant_name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-	test_root(async |outside| f.registry.register(outside, &tenant_name, model).await)
-		.await
-		.unwrap();
-	test_root(async |outside| {
-		f.registry
-			.register(outside, &tenant_name, agent.clone())
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&f.registry, &tenant_name, model).await;
+	crate::common::register_entry(&f.registry, &tenant_name, agent.clone()).await;
 	common::approve_agent(f, tenant, &agent).await;
 	agent_id
 }

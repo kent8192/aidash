@@ -3,6 +3,7 @@ use super::{
 	Message, RunInput, Store, migrate::deliver_carried_text, notify_run_caused, relay_run_text,
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::{NoticeText, render_texts};
 use aidash_domain::{
@@ -289,6 +290,14 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		|update| {
 			update
 				.value("control", "CANCELLED")
+				.value_expr(
+					reinhardt::query::Alias::new("control_source"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN 'system' ELSE control_source END"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					Expr::cust("CASE WHEN control IS DISTINCT FROM 'CANCELLED' THEN control_revision + 1 ELSE control_revision END"),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(ended)));
 		},
 	)

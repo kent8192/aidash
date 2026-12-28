@@ -79,26 +79,25 @@ impl CoreTool {
 					aidash_domain::ForbiddenReason::LocalRunOnly,
 				));
 			}
-			let call = ctx.store.browser_sessions.invoke(
-				outside,
-				ctx.run.id,
-				authority.browser_host(&ctx.store, &ctx.run, &ctx.scope),
-				self.name,
-				input,
-				key,
-			);
+			let host = authority.browser_host(&ctx.store, &ctx.run, &ctx.scope);
 			return authority
-				.with_lease_released(&ctx.store, &ctx.run, Box::pin(call))
-				.await
+				.outside_transaction(outside, async |outside| {
+					ctx.store
+						.browser_sessions
+						.invoke(outside, ctx.run.id, host, self.name, input, key)
+						.await
+				})
+				.await?
 				.map_err(Into::into);
 		}
 		// A Run executing here for another Home reaches the Home's person and the Home's Run
 		// through the Home, not through this Node's own people and Areas (ADR 0139). Neither
 		// call holds a transaction across its Federation requests.
 		if self.name == "outbound_get" && !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return authority
-				.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key)
-				.await;
+			return Box::pin(
+				authority.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key),
+			)
+			.await;
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
@@ -106,23 +105,23 @@ impl CoreTool {
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
-			return authority
-				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
-				.await;
+			return Box::pin(
+				authority.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key),
+			)
+			.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
-		authority
-			.core_tool(
-				outside,
-				&ctx.store,
-				&ctx.run,
-				self.name,
-				input,
-				key,
-				shared_read,
-			)
-			.await
+		Box::pin(authority.core_tool(
+			outside,
+			&ctx.store,
+			&ctx.run,
+			self.name,
+			input,
+			key,
+			shared_read,
+		))
+		.await
 	}
 }
 /// The model and HTTP APIs share the exact deserialization types. Inline local

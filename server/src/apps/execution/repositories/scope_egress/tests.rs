@@ -1,5 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{egress_tests::settings, tenant_roots};
 use aidash_application::egress::Admission;
@@ -646,6 +647,11 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 		|update| {
 			update
 				.value("control", "PAUSED")
+				.value("control_source", "system")
+				.value_expr(
+					reinhardt::query::Alias::new("control_revision"),
+					reinhardt::query::Expr::cust("control_revision + 1"),
+				)
 				.value_expr(
 					reinhardt::query::Alias::new("causes"),
 					reinhardt::query::Expr::cust(
@@ -661,6 +667,15 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	sqlx::query(
+		"INSERT INTO run_interventions (intervention_id, tenant, run_id, generation, state, kind, origin, protection, resolvers, detail) \
+		 VALUES ($1, 'acme', $2, 1, 'open', 'budget_stop', 'system', 'budget', '[\"budget_authority\",\"run_control\"]'::jsonb, 'Budget is at its Hard Limit; raise it, then resume the Run')",
+	)
+	.bind(Uuid::new_v4())
+	.bind(rig.sibling)
+	.execute(rig.pool())
+	.await
+	.unwrap();
 	let credential = test_root(async |outside| {
 		rig.authority
 			.credential(outside, "acme", rig.space, rig.sibling)

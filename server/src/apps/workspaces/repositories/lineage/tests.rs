@@ -13,6 +13,7 @@ use crate::apps::workspaces::models::Message;
 use crate::apps::workspaces::repositories::{
 	card_work::Silence, kanban, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::AccessFixture as _;
 use crate::database::test_root;
 use aidash_domain::{
 	NewTask,
@@ -66,7 +67,6 @@ fn planned_task(id: &str, deps: Vec<TaskDependency>) -> PlannedTask {
 		completion_criteria: format!("{id} done"),
 		required_byproducts: vec![],
 		approvals: vec![],
-		duty_observation: None,
 		topology: None,
 		dependencies: deps,
 		fold_verification: None,

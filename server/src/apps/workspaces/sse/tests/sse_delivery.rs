@@ -1,15 +1,16 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "sse_delivery/common_auth.rs"]
 mod common_auth;
 #[path = "sse_delivery/edge_cases.rs"]
 mod edge_cases;
-#[path = "../../../execution/tests/support/otlp.rs"]
-mod otlp;
+#[allow(unused_imports)]
+use aidash_server_test_support::otlp;
 #[path = "sse_delivery/process.rs"]
 mod process;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
 use aidash_server::{domain::Event, federation::Federation, sse};
 use common::*;

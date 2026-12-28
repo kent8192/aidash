@@ -23,6 +23,7 @@ import {
   InvocationGone,
   type InvocationStatus,
 } from "./script-invocation";
+import { DataFlows } from "./data-flows";
 import { apiFetch, ApiError } from "./transport";
 import { useI18n } from "./ui";
 
@@ -112,7 +113,12 @@ export interface ScriptToolPanelProps {
 
 function effectTone(effect: string): BadgeProps["tone"] {
   if (effect.startsWith("external:")) return "danger";
-  if (effect === "notify" || effect.startsWith("agent:")) return "warning";
+  if (
+    effect === "notify" ||
+    effect === "events:emit" ||
+    effect.startsWith("agent:")
+  )
+    return "warning";
   if (effect.startsWith("records:") || effect.startsWith("model:"))
     return "brand";
   return "neutral";
@@ -396,6 +402,8 @@ export function ScriptToolPanel({
           </Hint>
         )}
       </div>
+
+      <DataFlows toolId={toolId} version={version} />
 
       <div className="grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">

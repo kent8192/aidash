@@ -219,7 +219,14 @@ async fn cancelled_receiver_declaration_does_not_reenter_delivery(mut scope: Sco
 		"instrument offline",
 	));
 	scope.cancelled_declaration = true;
-	assert!(finish_cancelled(&mut scope).await.unwrap());
+	assert!(
+		aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(scope.calls, ["declaration"]);
 	assert_eq!(scope.finished, Some(TaskStatus::Cancelled));
 }
@@ -233,7 +240,14 @@ async fn a_declaration_without_a_receiver_stop_keeps_its_failed_target(mut scope
 		TerminalKind::CouldNot,
 		"instrument offline",
 	));
-	assert!(!finish_cancelled(&mut scope).await.unwrap());
+	assert!(
+		!aidash_application::OutsideTx::test_root(async |outside| finish_cancelled(
+			outside, &mut scope
+		)
+		.await)
+		.await
+		.unwrap()
+	);
 	assert_eq!(scope.calls, ["declaration"]);
 	let result = deliver(&mut scope).await;
 	settle(&mut scope, result).await.unwrap();

@@ -1,6 +1,6 @@
 //! `generateWithModel`: one question, one answer, no tools and no history
 //! (#1657 d17).
-use super::{node_of, refuse_inline, request_key};
+use super::{UNDECLARED, audited, node_of, refuse_inline, request_key};
 use crate::apps::collections::repository::request_keys::{self, Claim, RequestKey};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::repositories::model_calls::{
@@ -114,21 +114,29 @@ pub(super) fn require_declared(scope: &AppCallerScope, model: &str) -> Result<()
 		.as_ref()
 		.is_some_and(|effects| !effects.allows_model(model))
 	{
-		return Err(Error::Invalid(format!(
-			"declared effect 'model:{model}' is required"
-		)));
+		return Err(UNDECLARED);
 	}
 	Ok(())
 }
 
 /// Resolves `generateWithModel(input)`.
 pub async fn generate_with_model(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	input: GenerateWithModelInput,
 ) -> Result<GenerateWithModelResultObject> {
-	require_declared(scope, &input.model)?;
+	let declared = require_declared(scope, &input.model);
+	audited(
+		outside,
+		f,
+		identity,
+		scope,
+		("model", &input.node),
+		declared,
+	)
+	.await?;
 	let node = node_of(scope, &input.node)?;
 	let named = EntityRef::parse_short(&input.model)
 		.ok_or_else(|| Error::Invalid("model must be '<id>' or '<id>@<version>'".into()))?;
@@ -174,7 +182,10 @@ pub async fn generate_with_model(
 	};
 	let tenant = &identity.tenant;
 	crate::http::waiting::admit(tenant)?;
-	let mut access = open_app_access(&f.store, identity).await?;
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		open_app_access(&opening, &f.store, identity, scope).await
+	})
+	.await?;
 	let admitted = async {
 		let resource = access.node_resource(&node).await?;
 		access.require(&resource, NODE_USE).await?;
@@ -312,19 +323,22 @@ pub async fn generate_with_model(
 	// The answer is paid for even when the caller hangs up, so asking and
 	// charging do not end with the request.
 	let f = f.clone();
-	let response = tokio::spawn(crate::database::provider_io::run_owner(
-		crate::database::provider_io::run_root(async move |outside| {
-			ask(
-				outside,
-				f,
-				(config, provider),
-				request,
-				(attempt, once),
-				charge,
-			)
-			.await
-		}),
-	))
+	let response = tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				ask(
+					outside,
+					f,
+					(config, provider),
+					request,
+					(attempt, once),
+					charge,
+				)
+				.await
+			},
+		))
+		.await
+	})
 	.await
 	.map_err(|error| Error::Internal(format!("the model request stopped: {error}")))??;
 	result(call, model, Answer::from(&response), schema.as_ref())

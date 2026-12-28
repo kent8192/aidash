@@ -113,7 +113,7 @@ pub struct ReconcilePage {
 }
 
 pub struct Approval {
-	pub state: String,
+	pub state: aidash_domain::capabilities::approvals::ApprovalState,
 	pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -366,6 +366,14 @@ pub trait ClaimScope: SchedulingScope {
 	async fn settle(&mut self, id: Uuid, reason: &str) -> Result<()>;
 	async fn record_claim(&mut self, id: Uuid, run: &Run, token: Uuid, seconds: i32) -> Result<()>;
 	async fn defer(&mut self, id: Uuid, due: Option<DateTime<Utc>>) -> Result<()>;
+	async fn defer_with_reason(
+		&mut self,
+		id: Uuid,
+		due: Option<DateTime<Utc>>,
+		_reason: aidash_domain::activation::DeferReason,
+	) -> Result<()> {
+		self.defer(id, due).await
+	}
 }
 
 #[async_trait]

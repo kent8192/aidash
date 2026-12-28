@@ -271,11 +271,16 @@ impl Federation {
 	/// when running on the API server; workers have only their local Cell pool
 	/// and must verify [`crate::database::cells::Cells::require_local_tenant_home`]
 	/// before mutating Tenant-wide state.
-	pub(crate) async fn tenant_home(&self, tenant: &str) -> Result<Self> {
+	pub(crate) async fn tenant_home(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		tenant: &str,
+	) -> Result<Self> {
 		if !self.store.cells.is_directory() {
 			return Ok(self.clone());
 		}
 		let home = crate::database::cells::resolve(
+			outside,
 			&self.store.pool,
 			tenant,
 			crate::database::cells::Data::Tenant,
@@ -504,7 +509,11 @@ impl Federation {
 	}
 	/// The Tenant that holds the Node at `address`, or `None` when the address
 	/// is not a Node of this Deployment.
-	pub(crate) async fn tenant_of_node_address(&self, address: &str) -> Result<Option<String>> {
+	pub(crate) async fn tenant_of_node_address(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		address: &str,
+	) -> Result<Option<String>> {
 		let Ok(address) = aidash_domain::nodes::NodeAddress::parse(address) else {
 			return Ok(None);
 		};
@@ -513,7 +522,7 @@ impl Federation {
 		}
 		self.store
 			.control_pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
+			.atomic_with(outside, &TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::node_registrations::name_tenant(
 					tx,
 					address.node.as_str(),
@@ -528,15 +537,18 @@ impl Federation {
 	/// its transaction on a task of its own (ADR 0220, ADR 0234).
 	pub async fn route(&self, sender: &Sender, node: &str) -> Result<Route> {
 		let (runtime, sender, node) = (self.clone(), sender.clone(), node.to_owned());
-		crate::database::provider_io::try_isolated_task(async move {
-			let own = &runtime.config.deployment;
-			runtime
-				.store
-				.pool
-				.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-					routes::route_to(tx, own, &sender, &node, false).await
-				})
-				.await
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				let own = &runtime.config.deployment;
+				let scope = TenancyScope::Tenant(sender.tenant.clone());
+				runtime
+					.store
+					.pool
+					.atomic_with(outside, &scope, async |tx| {
+						routes::route_to(tx, own, &sender, &node, false).await
+					})
+					.await
+			})
 		})
 		.await
 		.map_err(route_draining)??
@@ -561,16 +573,19 @@ impl Federation {
 		let body = request.body.to_vec();
 		// On a task of its own, as in `route`: a submission sends to every
 		// participant at once while its own transaction is open.
-		crate::database::provider_io::try_isolated_task(async move {
-			let request = aidash_application::federation::inbound::RequestDigest {
-				method: &method,
-				path: &path,
-				body: &body,
-			};
-			pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_delivery(tx, &own, &sender, &target, &request).await
+		crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move {
+				let request = aidash_application::federation::inbound::RequestDigest {
+					method: &method,
+					path: &path,
+					body: &body,
+				};
+				let scope = TenancyScope::Tenant(sender.tenant.clone());
+				pool.atomic_with(outside, &scope, async |tx| {
+					routes::route_delivery(tx, &own, &sender, &target, &request).await
+				})
+				.await
 			})
-			.await
 		})
 		.await
 		.map_err(route_draining)??
@@ -984,12 +999,13 @@ impl Home {
 	/// opener still fetches every byte under fresh authority (ADR 0108, 0246).
 	pub(crate) async fn thread_attachment_available(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
 		media_type: &str,
 		size: u64,
 	) -> Result<bool> {
 		let Some(fetch) = self
-			.attachment_fetch(selection.attachment_id, selection.message_id)
+			.attachment_fetch(outside, selection.attachment_id, selection.message_id)
 			.await?
 		else {
 			return Ok(false);
@@ -1009,18 +1025,20 @@ impl Home {
 	/// Fetch an immutable attachment from the direct Home without caching it.
 	pub(crate) async fn thread_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
 	) -> Result<Option<(String, String, Vec<u8>)>> {
 		let mut bytes = Vec::new();
 		let result = self
-			.write_thread_attachment(id, message_id, expected_digest, None, &mut bytes)
+			.write_thread_attachment(outside, id, message_id, expected_digest, None, &mut bytes)
 			.await?;
 		Ok(result.map(|(filename, kind)| (filename, kind, bytes)))
 	}
 	pub(crate) async fn write_thread_attachment(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		message_id: Uuid,
 		expected_digest: &str,
@@ -1028,7 +1046,7 @@ impl Home {
 		writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
 	) -> Result<Option<(String, String)>> {
 		use tokio::io::AsyncWriteExt as _;
-		let Some(fetch) = self.attachment_fetch(id, message_id).await? else {
+		let Some(fetch) = self.attachment_fetch(outside, id, message_id).await? else {
 			return Ok(None);
 		};
 		// An attachment of any size arrives in parts (#1168 decision 13). Each
@@ -2082,7 +2100,7 @@ impl Home {
 			// local completion transaction so a concurrent revocation cannot commit
 			// between the earlier authorization phase and `complete_from_worker`.
 			let completion_call = if let Some(authority) = &self.authority {
-				let mut call = authority.hold_for_adoption().await?;
+				let mut call = authority.hold_for_adoption(outside).await?;
 				let checked = async {
 					let access = call.access_mut()?;
 					let task = access.task_read(self.run.task_id).await?;
@@ -2222,7 +2240,6 @@ impl Home {
 		// A completion names its version even when the Home settles alone.
 		data["settlement_version"] = json!(frozen.version);
 		frozen.attach(&mut data)?;
-		let deliver = self.command(outside, "run_message_complete", data);
 		if receiving {
 			crate::authorization::execution::WorkerAuthority::complete_receiving_card(
 				outside,
@@ -2232,11 +2249,11 @@ impl Home {
 				key,
 				completion,
 				abandon,
-				deliver,
+				async |outside| self.command(outside, "run_message_complete", data).await,
 			)
 			.await
 		} else {
-			deliver.await
+			self.command(outside, "run_message_complete", data).await
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.

@@ -23,6 +23,7 @@ fn definition(trigger: Trigger) -> Definition {
 		mission: "Summarize yesterday's merged pull requests.".into(),
 		procedure: String::new(),
 		goal: None,
+		conductor: false,
 		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
@@ -549,6 +550,7 @@ fn halts_and_tick_statuses_round_trip() {
 		Halt::RequesterLeft,
 		Halt::AgentVersionUnusable,
 		Halt::ThreadDeleted,
+		Halt::ThreadEnded,
 		Halt::ScratchSpaceUnusable,
 		Halt::TenantDeleted,
 	] {
@@ -565,7 +567,49 @@ fn halts_and_tick_statuses_round_trip() {
 		assert_eq!(TickStatus::parse(status.as_str()).unwrap(), status);
 	}
 	assert!(!Halt::Paused.notifies());
+	assert!(!Halt::ThreadEnded.notifies());
 	assert!(Halt::RequesterLeft.notifies());
+}
+
+#[rstest]
+fn an_ended_duty_seat_only_gets_deleted() {
+	let ended = standing(Some(Halt::ThreadEnded), Some("alice"));
+	for change in [
+		Change::Edit,
+		Change::Resume,
+		Change::TakeOver,
+		Change::NameSuccessor,
+	] {
+		assert!(
+			matches!(
+				permit(person("alice", true), ended, change),
+				Err(Error::Conflict(_))
+			),
+			"{change:?}"
+		);
+	}
+	assert!(permit(person("alice", false), ended, Change::Delete).is_ok());
+}
+
+#[rstest]
+#[case(Halt::ThreadEnded, None, true)]
+#[case(Halt::ThreadEnded, Some(Halt::Paused), true)]
+#[case(Halt::ThreadEnded, Some(Halt::RequesterLeft), true)]
+#[case(Halt::ThreadEnded, Some(Halt::ThreadEnded), false)]
+#[case(Halt::RequesterLeft, Some(Halt::ThreadEnded), false)]
+#[case(Halt::RequesterLeft, Some(Halt::Paused), true)]
+#[case(Halt::RequesterLeft, Some(Halt::TenantDeleted), false)]
+#[case(Halt::ThreadDeleted, None, true)]
+#[case(Halt::ThreadDeleted, Some(Halt::Paused), false)]
+#[case(Halt::ScratchSpaceUnusable, Some(Halt::Paused), false)]
+#[case(Halt::TenantDeleted, Some(Halt::RequesterLeft), false)]
+#[case(Halt::Paused, Some(Halt::Failures), false)]
+fn only_the_end_of_its_thread_replaces_another_stop(
+	#[case] next: Halt,
+	#[case] current: Option<Halt>,
+	#[case] replaces: bool,
+) {
+	assert_eq!(next.replaces(current), replaces);
 }
 
 #[rstest]
@@ -599,6 +643,7 @@ fn a_definition_checks_its_router_and_watcher() {
 			source: "echo '[]'".into(),
 		}),
 		every_seconds: 30,
+		cron: None,
 		while_busy: events::WhileBusy::Skip,
 	});
 	assert!(definition.validate(at("2026-11-19T00:00:00Z")).is_err());
@@ -699,7 +744,9 @@ fn naming_a_script_tool_replaces_inline_code_and_back() {
 		Some(scripts::Program::Tool("route@1.0.0"))
 	);
 	assert_eq!(
-		named.watcher_program(),
+		named
+			.watcher_program()
+			.map(|(program, watcher)| (program, watcher.every_seconds)),
 		Some((scripts::Program::Tool("poll@1.0.0"), 300))
 	);
 	assert_eq!(
@@ -785,4 +832,45 @@ fn the_procedure_supplies_a_unicode_bounded_duty_goal() {
 	assert!(goal.starts_with("調調"));
 	assert_eq!(goal.chars().count(), DUTY_INVOCATION_GOAL_CHARACTERS);
 	crate::goal::validate_goal(Some(&goal)).unwrap();
+}
+
+/// The Conductor is a third target, on its own and with a Goal (#1659).
+#[rstest]
+fn a_duty_hands_its_work_to_the_conductor_with_a_goal() {
+	// Arrange
+	let now = at("2026-12-25T00:00:00Z");
+	let base = definition(cron("0 9 * * *", "UTC"));
+	assert!(
+		serde_json::to_value(&base)
+			.unwrap()
+			.get("conductor")
+			.is_none()
+	);
+	// Act: naming the Conductor takes the Agent's place.
+	let (handed, retimed) =
+		patch(serde_json::json!({"conductor": true, "goal": "Every invoice matches."}))
+			.apply(&base);
+	// Assert
+	assert!(!retimed);
+	assert!(handed.conductor);
+	assert_eq!(handed.agent, None);
+	assert!(handed.validate(now).is_ok());
+	let mut aimless = handed.clone();
+	aimless.goal = None;
+	assert!(
+		aimless
+			.validate(now)
+			.unwrap_err()
+			.to_string()
+			.contains("Goal")
+	);
+	let mut both = handed.clone();
+	both.agent = base.agent.clone();
+	assert!(both.validate(now).is_err());
+	let (nobody, _) = patch(serde_json::json!({"conductor": false})).apply(&handed);
+	assert!(nobody.validate(now).is_err());
+	let (staffed, _) =
+		patch(serde_json::json!({"agent": {"id": "reporter", "version": "1.0.0"}})).apply(&handed);
+	assert!(!staffed.conductor);
+	assert!(staffed.validate(now).is_ok());
 }

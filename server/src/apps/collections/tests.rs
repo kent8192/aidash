@@ -4,6 +4,7 @@
 
 use super::{maintenance, service, tools};
 use crate::apps::execution::capabilities::models::capacity_limits::CoreCapacityLimits;
+use crate::apps::execution::serializers::preview::PreviewConfig;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
 use crate::apps::identity::services::node_purge;
 use crate::apps::workspaces::services::duty_events;
@@ -13,6 +14,7 @@ use crate::authorization::{
 };
 use crate::config::{Config, OidcConfig, settings::ProjectSettings};
 use crate::database::classification::node::{Ownership, ownership};
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::federation::Federation;
 use crate::registry::Registry;
@@ -103,6 +105,7 @@ async fn build_server(
 	database_url: &str,
 	blob_dir: &std::path::Path,
 	http: reqwest::Client,
+	preview: Option<PreviewConfig>,
 ) -> (Federation, Arc<TestServerGuard>) {
 	let pool = database.pool().await;
 	let deployment = DeploymentId::parse(DEPLOYMENT_ID).unwrap();
@@ -154,7 +157,7 @@ async fn build_server(
 			federation: false,
 			deployment_key: None,
 			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
-			preview: None,
+			preview,
 			dashboard_origin: "http://localhost:3000".into(),
 			transaction_seed_key: [7; 32],
 			upload_expiry_seconds: 86_400,
@@ -203,20 +206,36 @@ pub(super) struct TestEnv {
 	pub(super) federation: Federation,
 	pub(super) server: Arc<TestServerGuard>,
 	pub(super) http: reqwest::Client,
+	preview: Option<PreviewConfig>,
 	_blobs: Arc<tempfile::TempDir>,
 }
 
 impl TestEnv {
 	pub(super) async fn new(database: DatabaseFixture) -> Self {
+		Self::with_preview(database, None).await
+	}
+
+	/// A server whose apps have origins of their own.
+	pub(super) async fn with_preview(
+		database: DatabaseFixture,
+		preview: Option<PreviewConfig>,
+	) -> Self {
 		let http = reqwest::Client::new();
 		let blobs = Arc::new(tempfile::tempdir().unwrap());
-		let (federation, server) =
-			build_server(&database, &database.url, blobs.path(), http.clone()).await;
+		let (federation, server) = build_server(
+			&database,
+			&database.url,
+			blobs.path(),
+			http.clone(),
+			preview.clone(),
+		)
+		.await;
 		Self {
 			database,
 			federation,
 			server,
 			http,
+			preview,
 			_blobs: blobs,
 		}
 	}
@@ -227,6 +246,7 @@ impl TestEnv {
 			&self.database.url,
 			self._blobs.path(),
 			self.http.clone(),
+			self.preview.clone(),
 		)
 		.await;
 		self.federation = federation;
@@ -1472,6 +1492,67 @@ async fn v4_data_change_triggers_are_pointer_only_filtered_and_recheck_node_read
 	assert_eq!(env.count(&told).await, 2);
 }
 
+/// A Collection may share its name and fields with the Reports app's (#1868).
+/// Retention still ends versions and deleted Records only, never a live one.
+#[rstest]
+#[tokio::test]
+async fn retention_keeps_live_records_of_a_collection_named_measurement(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let (default_node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let namesake = service::create_collection(
+		&env.federation,
+		&alice.identity,
+		&default_node,
+		"measurement",
+		Some(7),
+	)
+	.await
+	.unwrap();
+	let live = service::insert_record(
+		&env.federation,
+		&alice.identity,
+		&default_node,
+		namesake.id,
+		None,
+		&json!({
+			"indicatorId": "lab-7",
+			"value": 1,
+			"measuredAt": "2020-01-01T00:00:00Z",
+		}),
+		Vec::new(),
+		&service::CallContext::default(),
+	)
+	.await
+	.unwrap();
+	sqlx::query(
+		"UPDATE collection_record_versions SET changed_at = $1 WHERE tenant = 'acme' AND record_id = $2",
+	)
+	.bind(Utc::now() - Duration::days(400))
+	.bind(live.id)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	maintenance::sweep_at(&env.federation.store, Utc::now())
+		.await
+		.unwrap();
+	for table in [
+		"collection_records WHERE deleted_at IS NULL AND id",
+		"collection_record_versions WHERE version = 1 AND record_id",
+	] {
+		assert_eq!(
+			env.count(&format!("SELECT count(*) FROM {table} = '{}'", live.id))
+				.await,
+			1,
+			"{table}"
+		);
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn lifecycle_retention_quota_and_node_purge(#[from(database)] database: DatabaseFuture) {
@@ -2278,7 +2359,7 @@ async fn a_repeated_record_write_under_one_key_happens_once(
 	}
 }
 
-async fn wait_for_ungranted_advisory_lock(driver: &sqlx::PgPool, mode: &str) -> bool {
+pub(super) async fn wait_for_ungranted_advisory_lock(driver: &sqlx::PgPool, mode: &str) -> bool {
 	for _ in 0..40 {
 		let waiting: i64 = sqlx::query_scalar(
 			"SELECT count(*) FROM pg_locks \
@@ -2703,8 +2784,8 @@ async fn data_change_subscription_fence_linearizes_registrations_across_both_sid
 		let rollback_node = node.clone();
 		let rollback_task = tokio::spawn(async move {
 			test_root(async |outside| {
-				let mut access = crate::database::native::Open::with(outside, async || {
-					service::open_app_access(&rollback_f.store, &rollback_id).await
+				let mut access = crate::database::native::Open::with(outside, async |opening| {
+					service::begin_app_access(&opening, &rollback_f.store, &rollback_id).await
 				})
 				.await
 				.unwrap();

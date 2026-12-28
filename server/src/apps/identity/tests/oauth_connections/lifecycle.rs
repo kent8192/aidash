@@ -7,12 +7,12 @@ use super::common;
 use aidash_application::oauth_connections::Owner;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{agent_plugin::ConnectionCause, oauth_connections::ConnectionState};
-use aidash_server::database::test_root;
 use aidash_server::{
 	federation::{Federation, Home},
 	tool::{PluginTool, Tool, ToolContext},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use common::native_application as fixture;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
@@ -379,9 +379,7 @@ impl Lifecycle {
 #[rstest::rstest]
 #[tokio::test]
 async fn oauth_callback_exchanges_one_pkce_bound_code_and_never_returns_tokens(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	let probe = format!(
@@ -501,9 +499,7 @@ async fn oauth_callback_exchanges_one_pkce_bound_code_and_never_returns_tokens(
 #[case::reject_rfc8414_for_another_issuer(Discovery::MismatchedIssuer, false)]
 #[tokio::test]
 async fn oauth_discovery_falls_back_only_when_metadata_is_absent(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] discovery: Discovery,
 	#[case] can_use_openid: bool,
 ) {
@@ -564,9 +560,7 @@ async fn oauth_discovery_falls_back_only_when_metadata_is_absent(
 #[rstest::rstest]
 #[tokio::test]
 async fn forced_disconnect_and_losing_the_mapping_revoke_the_grant_at_the_issuer(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	let connected = t.connect().await;
@@ -617,9 +611,7 @@ async fn forced_disconnect_and_losing_the_mapping_revoke_the_grant_at_the_issuer
 #[rstest::rstest]
 #[tokio::test]
 async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	common::start_agent_on_node(
@@ -834,9 +826,7 @@ async fn calling_model() -> MockServiceWorker {
 #[case::dont_ask_returns_a_tool_refusal(false)]
 #[tokio::test]
 async fn a_run_handles_missing_consent_according_to_its_approval_mode(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] waits_for_consent: bool,
 ) {
 	use aidash_server::domain::{RunPhase, RunState, WaitingState};
@@ -852,12 +842,8 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 			"remove_default":["file_search","file_read"]}
 	}))
 	.unwrap();
-	test_root(async |outside| t.f.registry.register(outside, &tenant, tool).await)
-		.await
-		.unwrap();
-	test_root(async |outside| t.f.registry.register(outside, &tenant, agent.clone()).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&t.f.registry, &tenant, tool).await;
+	crate::common::register_entry(&t.f.registry, &tenant, agent.clone()).await;
 	common::approve_agent(&t.f, "acme", &agent).await;
 	common::start_agent_on_node(
 		&t.browser.app,
@@ -1022,9 +1008,7 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnects(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	// The person declines at the authorization server.
@@ -1125,9 +1109,7 @@ async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnect
 #[rstest::rstest]
 #[tokio::test]
 async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_permitted(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
@@ -1147,40 +1129,28 @@ async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_perm
 			"context_window":8192,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
-	test_root(async |outside| t.f.registry.register(outside, &tenant, model).await)
-		.await
-		.unwrap();
-	test_root(async |outside| {
-		t.f.registry
-			.register(
-				outside,
-				&tenant,
-				tool(
-					"other-resource",
-					json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
+	crate::common::register_entry(&t.f.registry, &tenant, model).await;
+	crate::common::register_entry(
+		&t.f.registry,
+		&tenant,
+		tool(
+			"other-resource",
+			json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
 					"tool_name":"lookup","replay":"read_only","idempotency_argument":null,
 					"scopes":["read"]}),
-				),
-			)
-			.await
-	})
-	.await
-	.unwrap();
-	test_root(async |outside| {
-		t.f.registry
-			.register(
-				outside,
-				&tenant,
-				tool(
-					"this-resource",
-					json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
+		),
+	)
+	.await;
+	crate::common::register_entry(
+		&t.f.registry,
+		&tenant,
+		tool(
+			"this-resource",
+			json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
 					"replay":"read_only","idempotency_argument":null,"scopes":["read"]}),
-				),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+		),
+	)
+	.await;
 	let start = async |body: Value| {
 		t.browser
 			.send("POST", "/api/tenants/acme/connections/authorizations", body)
@@ -1246,9 +1216,7 @@ async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_perm
 #[rstest::rstest]
 #[tokio::test]
 async fn a_start_refuses_ambiguous_clients_and_unsafe_return_destinations(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	let path = "/api/tenants/acme/connections/authorizations";
@@ -1322,9 +1290,7 @@ async fn a_start_refuses_ambiguous_clients_and_unsafe_return_destinations(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_probe_requires_registry_or_secret_authority_and_a_canonical_resource(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let t = Lifecycle::new(fixture, None).await;
 	let invalid = format!(

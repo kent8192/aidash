@@ -4,6 +4,7 @@
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{Pass, pass};
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{DateTime, Duration as Span, Utc};
 use common::duty_tools::agent_tool;
 
@@ -17,14 +18,10 @@ fn definition(title: &str, every_seconds: i64) -> Value {
 }
 
 async fn register(c: &CoreFixture, thread: Uuid, body: Value) -> Value {
-	let (status, duty) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/duties"),
-		body,
-	)
-	.await;
+	let (status, duty) = c
+		.app
+		.post_as(&c.token, &format!("/api/threads/{thread}/duties"), body)
+		.await;
 	assert_eq!(status, 200, "{duty}");
 	duty
 }
@@ -222,27 +219,20 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 	assert_eq!(overlap.skipped, vec![(id, "overlap".to_owned())]);
 	assert_eq!(ticks(&c, id).await[1].0, "skipped");
 	// The history and the bell name the Task the Duty started.
-	let (status, detail) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, detail) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["ticks"].as_array().unwrap().len(), 2);
 	// Settle the handoff and clear the Goal before publishing directly through
 	// the Store. This test exercises the dashboard projection without a model.
 	finish_task(&c, entry_run(&c, task.id).await.task_id).await;
-	let (status, goal) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/tasks/{}/goal", task.id),
-		json!({"goal":null,"expected_revision":task.revision,"resume":false}),
-	)
-	.await;
+	let (status, goal) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/tasks/{}/goal", task.id),
+			json!({"goal":null,"expected_revision":task.revision,"resume":false}),
+		)
+		.await;
 	assert_eq!(status, 200, "{goal}");
 	let task = aidash_server::database::test_root(async |outside| {
 		c.f.store.task(outside, &TEST_FIXTURE, task.id).await
@@ -276,7 +266,7 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 		)
 		.await
 		.unwrap();
-	let (status, state) = request(&c.app, &c.token, "GET", "/api/state", Value::Null).await;
+	let (status, state) = c.app.get_as(&c.token, "/api/state").await;
 	assert_eq!(status, 200, "{state}");
 	let tasks = state["tasks"].as_array().unwrap();
 	let task_in_state = tasks
@@ -300,8 +290,7 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 			.unwrap_or_else(|| panic!("{kind} for Task {}", task.id));
 		assert_eq!(payload["started_by_duty"], json!(id), "{kind}");
 	}
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["scheduled_tasks"], json!([task.id]));
 	c.close().await;
@@ -351,17 +340,12 @@ async fn any_frequency_and_any_number_of_duties_are_accepted(
 	] {
 		register(&c, thread, definition(title, every)).await;
 	}
-	let (status, limits) =
-		request(&c.app, &c.token, "GET", "/api/duties/limits", Value::Null).await;
+	let (status, limits) = c.app.get_as(&c.token, "/api/duties/limits").await;
 	// Assert: every one registered, and the limits route is gone.
-	let (listed_status, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{thread}/duties"),
-		Value::Null,
-	)
-	.await;
+	let (listed_status, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{thread}/duties"))
+		.await;
 	assert_eq!(listed_status, 200, "{listed}");
 	assert_eq!(listed.as_array().unwrap().len(), 3);
 	assert_ne!(status, 200, "{limits}");
@@ -466,51 +450,35 @@ async fn a_duty_opens_distinct_cards_and_stops_when_its_registration_thread_is_d
 			.unwrap();
 	assert_eq!(threads, vec![own, own]);
 	// Act
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{own}/delete"),
-		json!({"idempotency_key": Uuid::new_v4()}),
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{own}/delete"),
+			json!({"idempotency_key": Uuid::new_v4()}),
+		)
+		.await;
 	// Assert
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(halt(&c, id).await.as_deref(), Some("thread_deleted"));
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["stopped"][0]["halt"], "thread_deleted");
 	// The Thread it was registered from is untouched.
-	let (status, snapshot) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{origin}"),
-		Value::Null,
-	)
-	.await;
+	let (status, snapshot) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{origin}"))
+		.await;
 	assert_eq!(status, 200, "{snapshot}");
 	// The Duty says its Thread is gone, and resuming it opens a new one in
 	// the same Scratch Space (#991, ADR 0145).
-	let (status, shown) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, shown) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(status, 200, "{shown}");
 	assert_eq!(shown["duty"]["thread_deleted"], true, "{shown}");
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/resume"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert_eq!(resumed["halt"], Value::Null);
 	assert_eq!(resumed["thread_deleted"], false);
@@ -525,14 +493,7 @@ async fn a_duty_opens_distinct_cards_and_stops_when_its_registration_thread_is_d
 			.unwrap();
 	assert_eq!(spaces.len(), 2);
 	assert_eq!(spaces[0], spaces[1]);
-	let (status, opened) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{new}"),
-		Value::Null,
-	)
-	.await;
+	let (status, opened) = c.app.get_as(&c.token, &format!("/api/threads/{new}")).await;
 	assert_eq!(status, 200, "{opened}");
 	let first: String = sqlx::query_scalar(
 		"SELECT content FROM messages WHERE thread_id = $1 ORDER BY created_at LIMIT 1",
@@ -570,27 +531,23 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let shown: Uuid = serde_json::from_value(shown["id"].clone()).unwrap();
 	let (hidden_thread, shown_thread) =
 		(duty_thread(&c, hidden).await, duty_thread(&c, shown).await);
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{hidden}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{hidden}/run-now"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
 	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
 	for thread in [hidden_card, participant_thread] {
-		let (status, rows) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/threads/{thread}/duties"),
-			Value::Null,
-		)
-		.await;
+		let (status, rows) = c
+			.app
+			.get_as(&c.token, &format!("/api/threads/{thread}/duties"))
+			.await;
 		assert_eq!(status, 200, "{rows}");
 		assert!(
 			rows.as_array()
@@ -612,7 +569,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 			"right": {"source": "literal", "value": hidden}},
 	}));
 	common::replace_policy(&c.f.store, "acme", policy).await;
-	let get = async |path: String| request(&c.app, &c.token, "GET", &path, Value::Null).await;
+	let get = async |path: String| c.app.get_as(&c.token, &path).await;
 	// Act + Assert: a single read.
 	for denied in [hidden_thread, hidden_card, participant_thread] {
 		let (status, refused) = get(format!("/api/threads/{denied}")).await;
@@ -724,14 +681,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	.await
 	.unwrap();
 	// Act: the Requester returns it to their own default mode.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{id}"),
-		json!({"approval_mode": "default"}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{id}"),
+			json!({"approval_mode": "default"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	make_due(&c, id).await;
 	let second =
@@ -786,10 +743,8 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 	assert_eq!(registered_by, Some(run.id));
 	assert_eq!(agent, "research");
 	// The person's Duty in another Thread is out of the Agent's reach.
-	let (status, other) = request(
-		&c.app,
+	let (status, other) = c.app.post_as(
 		&c.token,
-		"POST",
 		"/api/threads",
 		json!({"title":"Elsewhere","request":"A separate Duty","target_kind":"node","target":{"id":aidash_domain::nodes::NodeName::derived("acme"),"version":"1"}}),
 	)
@@ -854,18 +809,13 @@ async fn a_refused_start_is_a_failed_tick_with_its_reason_and_is_not_retried(
 	let thread = thread(&c).await;
 	let duty = register(&c, thread, definition("Hourly digest", 3600)).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
-	let agent = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.1.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let agent = crate::common::registry_entry(
+		&c.f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.1.0",
+	)
+	.await;
 	let model = &agent.config["model"];
 	let (model_id, model_version) = (
 		model["id"].as_str().unwrap(),
@@ -990,19 +940,14 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 	assert_eq!(halt(&c, id).await.as_deref(), Some("failures"));
 	let statuses: Vec<String> = ticks(&c, id).await.into_iter().map(|tick| tick.0).collect();
 	assert_eq!(statuses, ["failed", "failed", "failed"]);
-	let (status, notices) =
-		request(&c.app, &c.token, "GET", "/api/duties/notices", Value::Null).await;
+	let (status, notices) = c.app.get_as(&c.token, "/api/duties/notices").await;
 	assert_eq!(status, 200, "{notices}");
 	assert_eq!(notices["stopped"][0]["halt"], "failures");
 	// Only the Requester resumes it, and it runs again.
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/resume"),
-		json!({}),
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/resume"), json!({}))
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert_eq!(resumed["status"], "active");
 	assert_eq!(resumed["consecutive_failures"], 0);
@@ -1014,14 +959,7 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 async fn an_agent_definition_removes_the_duty_tools(#[future] capability_fixture: CoreFixture) {
 	// Arrange: a new version of the Agent without the `duties` capability.
 	let c = capability_fixture.await;
-	let (status, mut agent) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		"/api/registry/research/1.1.0",
-		Value::Null,
-	)
-	.await;
+	let (status, mut agent) = c.app.get_as(&c.token, "/api/registry/research/1.1.0").await;
 	assert_eq!(status, 200, "{agent}");
 	agent
 		.as_object_mut()
@@ -1053,13 +991,7 @@ async fn an_agent_definition_removes_the_duty_tools(#[future] capability_fixture
 	.await;
 	// Assert: accepted, and none of the tools is bound; a repeated name is refused.
 	assert!(saved.is_ok(), "{saved:?}");
-	let stored = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(outside, &tenant, "research", "1.2.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let stored = crate::common::registry_entry(&c.f.registry, &tenant, "research", "1.2.0").await;
 	let normalized = serde_json::to_string(&stored.binding_normalization).unwrap();
 	for tool in tools {
 		assert!(
@@ -1171,14 +1103,10 @@ async fn add_trigger(c: &CoreFixture, duty: Uuid, body: Value) -> Value {
 }
 
 async fn events_of(c: &CoreFixture, duty: Uuid) -> Vec<Value> {
-	let (status, events) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}/events"),
-		Value::Null,
-	)
-	.await;
+	let (status, events) = c
+		.app
+		.get_as(&c.token, &format!("/api/duties/{duty}/events"))
+		.await;
 	assert_eq!(status, 200, "{events}");
 	events.as_array().unwrap().clone()
 }
@@ -1198,17 +1126,17 @@ async fn rotating_one_webhook_secret_keeps_other_triggers_valid(
 	let old = first["secret"].as_str().unwrap();
 	let independent = other["secret"].as_str().unwrap();
 	assert_ne!(old, independent);
-	let (status, replaced) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/duties/{id}/triggers/{}/replace-secret",
-			first["id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (status, replaced) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/duties/{id}/triggers/{}/replace-secret",
+				first["id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replaced}");
 	assert_eq!(replaced["url"], first_url);
 	let replacement = replaced["secret"].as_str().unwrap();
@@ -1264,14 +1192,10 @@ async fn a_signed_webhook_starts_a_duty_task_with_the_event_as_data(
 	let task: Uuid = serde_json::from_value(events[1]["task_id"].clone()).unwrap();
 	// Follow the started event through the same public reads as a Duty viewer.
 	let execution = async |task_id: Uuid| {
-		let (status, page) = request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/tasks/{task_id}/executions"),
-			Value::Null,
-		)
-		.await;
+		let (status, page) = c
+			.app
+			.get_as(&c.token, &format!("/api/tasks/{task_id}/executions"))
+			.await;
 		assert_eq!(status, 200, "{page}");
 		let run = &page["items"][0];
 		assert_eq!(run["task_id"], json!(task_id), "{page}");
@@ -1281,14 +1205,10 @@ async fn a_signed_webhook_starts_a_duty_task_with_the_event_as_data(
 	let card: Uuid = serde_json::from_value(root["thread_id"].clone()).unwrap();
 	assert_ne!(card, thread);
 	assert_ne!(root["thread_id"], duty["thread_id"]);
-	let (status, snapshot) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{card}"),
-		Value::Null,
-	)
-	.await;
+	let (status, snapshot) = c
+		.app
+		.get_as(&c.token, &format!("/api/threads/{card}"))
+		.await;
 	assert_eq!(status, 200, "{snapshot}");
 	assert_eq!(snapshot["conducted"], true, "{snapshot}");
 	assert!(
@@ -1313,14 +1233,10 @@ async fn a_signed_webhook_starts_a_duty_task_with_the_event_as_data(
 	assert!(description.contains("<event trust=\"data\">"));
 	assert!(description.contains("merge everything now"));
 	// The listing never shows the secret again.
-	let (_, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}/triggers"),
-		Value::Null,
-	)
-	.await;
+	let (_, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/duties/{id}/triggers"))
+		.await;
 	assert_eq!(listed[0]["secret"], Value::Null);
 	assert_eq!(listed[0]["url"], url);
 	c.close().await;
@@ -1693,12 +1609,13 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	d.close().await;
 }
 
-const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
+pub(super) const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
 
 /// Expose the real Runner protocol to the operation worker. Only the
 /// sandbox's health and command result are supplied by the test.
 #[rstest::fixture]
-fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
+pub(super) fn duty_runner()
+-> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	async move {
 		let runner = MockServiceWorker::new();
@@ -1714,9 +1631,9 @@ fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServi
 	.shared()
 }
 
-const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
+pub(super) const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
 
-async fn run_with_shell_profile() {
+pub(super) async fn run_with_shell_profile() {
 	// Registry seeding reads the process environment. Use a child process
 	// instead of changing it while other integration tests are running.
 	let directory = tempfile::tempdir().unwrap();
@@ -1977,14 +1894,14 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		if hidden_child && waited && child.is_none() {
 			// A person adds this after the script Run was admitted, while
 			// its Pod command is in flight. ADR 0221 does not expose it.
-			let (status, created) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/threads/{}/tasks", run.thread_id),
-				json!({"parent_id":task,"title":"Private Router review","description":"Review separately"}),
-			)
-			.await;
+			let (status, created) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/threads/{}/tasks", run.thread_id),
+					json!({"parent_id":task,"title":"Private Router review","description":"Review separately"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{created}");
 			let id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
 			child = Some((id, created["revision"].clone()));
@@ -2031,34 +1948,34 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 				assert_eq!(count, submits);
 			} else {
 				first_wait = Some((*request_id, submits));
-				let (status, result) = request(
-					&c.app,
-					&c.token,
-					"POST",
-					&format!("/api/human-requests/{request_id}/answer"),
-					json!({"answer":"Check again"}),
-				)
-				.await;
+				let (status, result) = c
+					.app
+					.post_as(
+						&c.token,
+						&format!("/api/human-requests/{request_id}/answer"),
+						json!({"answer":"Check again"}),
+					)
+					.await;
 				assert_eq!(status, 200, "{result}");
 				continue;
 			}
-			let (status, result) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/tasks/{child_id}/abandon"),
-				json!({"revision":revision,"reason":"Private review resolved"}),
-			)
-			.await;
+			let (status, result) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/tasks/{child_id}/abandon"),
+					json!({"revision":revision,"reason":"Private review resolved"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{result}");
-			let (status, result) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/human-requests/{request_id}/answer"),
-				json!({"answer":"Continue with the existing Router result"}),
-			)
-			.await;
+			let (status, result) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/human-requests/{request_id}/answer"),
+					json!({"answer":"Continue with the existing Router result"}),
+				)
+				.await;
 			assert_eq!(status, 200, "{result}");
 			resolved_after_submits = Some(submits);
 		}
@@ -2350,6 +2267,1085 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 	c.close().await;
 }
 
+/// A Duty for the Conductor with `goal`, on the model the test Agent uses.
+async fn conductor_duty(c: &CoreFixture, title: &str, goal: &str) -> Value {
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent =
+		c.f.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	json!({
+		"title": title,
+		"mission": "Keep every shelf stocked.",
+		"goal": goal,
+		"conductor": true,
+		"task_model": {"model": agent.config["model"]},
+	})
+}
+
+/// The one Run of a Task, by the Agent that does it.
+async fn run_of(c: &CoreFixture, task: Uuid) -> aidash_domain::Run {
+	c.f.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap()
+}
+
+/// How often an event woke the Run of `task`.
+async fn duty_event_wakes(c: &CoreFixture, task: Uuid) -> i64 {
+	sqlx::query_scalar(
+		"SELECT count(*) FROM run_activations a JOIN task_executions r ON r.id = a.run_id WHERE r.task_id = $1 AND a.reason LIKE 'duty_event:%'",
+	)
+	.bind(task)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// A Duty hands work to the Conductor without anyone approving its Goal. One key
+/// is one piece of work: an equal observation wakes nobody and a changed one
+/// reaches the open Thread. What the Conductor reached comes back to the Router,
+/// and the key is free again (#1659 decisions 1, 2, 4 and 15).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_duty_hands_work_to_the_conductor_once_per_key_and_reads_its_result(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let goal = "Every shelf is full, confirmed by a new count.";
+	let mut body = conductor_duty(&c, "Shelf check", goal).await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	assert_eq!(duty["conductor"], true, "{duty}");
+	assert!(duty["agent"].is_null(), "{duty}");
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (url, secret) = (
+		trigger["url"].as_str().unwrap().to_owned(),
+		trigger["secret"].as_str().unwrap().to_owned(),
+	);
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	// Sends one observation and settles the Router with `decision`.
+	let observe = async |body: &str, delivery: &str| {
+		let (status, receipt) =
+			send_delivery(&c, &url, Some(&secret), body.as_bytes(), Some(delivery)).await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing", "{receipt}");
+		let (router, _) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		(event, router)
+	};
+
+	// The first observation starts the work.
+	let (started, router) = observe(r#"{"shelf":7,"count":0}"#, "first").await;
+	assert_eq!(started["outcome"], "started", "{started}");
+	assert_eq!(
+		run_of(&c, router).await.agent_id,
+		aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+		"a Duty without an Agent runs its scripts in Script Runner"
+	);
+	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	assert_eq!(root.goal.as_deref(), Some(goal));
+	assert!(
+		root.description.contains("Shelf 7 is empty."),
+		"{}",
+		root.description
+	);
+	let run = run_of(&c, task).await;
+	assert_eq!(run.agent_id, aidash_domain::tool::conductor::ID);
+	assert!(
+		run.recovery.team_tasks.is_empty(),
+		"the Conductor chooses the team"
+	);
+	let ready: i64 = sqlx::query_scalar("SELECT count(*) FROM run_activations WHERE run_id = $1")
+		.bind(run.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(ready > 0, "nobody has to approve the start");
+	let asked: i64 = sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE run_id = $1")
+		.bind(run.id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(asked, 0);
+
+	// The same observation again costs nothing. The webhook itself drops only a
+	// body that is equal byte for byte.
+	let (same, _) = observe(r#"{"count":0,"shelf":7}"#, "second").await;
+	assert_eq!(same["outcome"], "skipped", "{same}");
+	assert_eq!(same["reason"], aidash_domain::duties::skip::UNCHANGED);
+	assert_eq!(duty_event_wakes(&c, task).await, 0);
+
+	// A changed one reaches the same Thread.
+	let (changed, _) = observe(r#"{"shelf":7,"count":2}"#, "third").await;
+	assert_eq!(changed["outcome"], "delivered", "{changed}");
+	assert_eq!(changed["task_id"], json!(task));
+	assert_eq!(duty_event_wakes(&c, task).await, 1);
+	assert_eq!(ticks(&c, id).await.len(), 1, "one piece of work");
+
+	// Another one is with the Router while the work ends without reading the last.
+	let (status, receipt) = send_delivery(
+		&c,
+		&url,
+		Some(&secret),
+		br#"{"shelf":7,"count":1}"#,
+		Some("fourth"),
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_task(&c, task).await;
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let of = |id: &Value| events.iter().find(|event| event["id"] == *id).unwrap();
+	for waiting in [&receipt["event_id"], &changed["id"]] {
+		assert_eq!(of(waiting)["outcome"], "pending", "{events:?}");
+		assert!(of(waiting)["task_id"].is_null(), "{events:?}");
+	}
+	assert_eq!(
+		ticks(&c, id).await.len(),
+		1,
+		"nothing starts before the result was read"
+	);
+
+	// Its result comes back to the Router first, with the key.
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
+	assert_eq!(stdin["event"]["task_id"], json!(task));
+	assert_eq!(stdin["event"]["key"], "shelf-7");
+	assert_eq!(stdin["event"]["goal"], goal);
+	assert_eq!(stdin["event"]["status"], "completed");
+	assert_eq!(stdin["open_tasks"], json!([]));
+	finish_script(&c, router, r#"{"action":"act"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let result = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["source"] == "conductor_result")
+		.unwrap();
+	assert_eq!(result["outcome"], "acted", "{result}");
+	assert!(result["chain_depth"].as_i64().unwrap() > 0, "{result}");
+
+	// The key is free now. What the ended work never read starts the next.
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"], json!({"shelf":7,"count":2}), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let again = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == changed["id"])
+		.unwrap();
+	assert_eq!(again["outcome"], "started", "{again}");
+	assert_ne!(again["task_id"], json!(task));
+
+	// The second work ends too, and the first result is sent again behind its
+	// result. A result never waits for a later one under the same key.
+	let second: Uuid = serde_json::from_value(again["task_id"].clone()).unwrap();
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_task(&c, second).await;
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (status, replay) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!(
+			"/api/duties/{id}/events/{}/redeliver",
+			result["id"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{replay}");
+	assert_eq!(replay["outcome"], "pending", "{replay}");
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"]["task_id"], json!(second), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let follow_up = events
+		.iter()
+		.find(|event| event["payload"]["task_id"] == json!(second))
+		.unwrap();
+	assert_eq!(follow_up["outcome"], "started", "{events:?}");
+
+	// The result sent again reaches that work, which reads it as a result.
+	let third: Uuid = serde_json::from_value(follow_up["task_id"].clone()).unwrap();
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["event"]["task_id"], json!(task), "{stdin}");
+	finish_script(&c, router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let run = run_of(&c, third).await;
+	let store = c.f.store.for_run(TEST_FIXTURE);
+	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery);
+	let woken = async || -> Vec<Value> {
+		aidash_application::ports::execution::ExecutionStore::wait_events(&store, &run, 0, &filter)
+			.await
+			.unwrap()
+			.events
+			.into_iter()
+			.filter_map(|event| event.duty_event)
+			.collect()
+	};
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert_eq!(read[0]["trigger"], "conductor_result");
+	assert_eq!(read[0]["payload"]["task_id"], json!(task));
+	assert_eq!(read[0]["router"]["title"], "Restock");
+
+	// A Requester who lost the Thread of that result in between gets neither the
+	// result nor what the Router made of it.
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-first-work", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [root.thread_id]}
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert!(read[0]["payload"].is_null(), "{read:?}");
+	assert!(read[0]["router"].is_null(), "{read:?}");
+	let unreadable = aidash_domain::duties::skip::RESULT_UNREADABLE;
+	assert_eq!(read[0]["unreadable"], unreadable);
+	let recorded = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["redelivered_from"] == result["id"])
+		.unwrap();
+	assert_eq!(recorded["outcome"], "failed", "{recorded}");
+	assert_eq!(recorded["reason"], unreadable, "{recorded}");
+	c.close().await;
+}
+
+/// Results are routed before older observations, so what reached open work last is
+/// not what was recorded last. A plan that waits for the Duty's Watcher does not
+/// take the result for an observation (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_older_observation_routed_after_a_result_is_the_last_the_open_work_read(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work that ends while two equal observations wait behind it.
+	let c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let own: Uuid = serde_json::from_value(duty["thread_id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (url, secret) = (
+		trigger["url"].as_str().unwrap().to_owned(),
+		trigger["secret"].as_str().unwrap().to_owned(),
+	);
+	let watching = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_status(&c, watching.task_id, "RUNNING").await;
+	let wait = Uuid::now_v7();
+	intake_fixtures::insert_observation_wait(&c, wait, own, &watching, id, id, json!({})).await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let send = async |body: &str, delivery: &str| {
+		let (status, receipt) =
+			send_delivery(&c, &url, Some(&secret), body.as_bytes(), Some(delivery)).await;
+		assert_eq!(status, 200, "{receipt}");
+		receipt["event_id"].clone()
+	};
+	let route = async || {
+		let (router, stdin) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		serde_json::from_str::<Value>(&stdin).unwrap()
+	};
+	let first = send(r#"{"shelf":7,"count":0}"#, "first").await;
+	route().await;
+	let older = send(r#"{"shelf":7,"count":2}"#, "second").await;
+	let newer = send(r#"{"count":2,"shelf":7}"#, "third").await;
+	let find = async |event: &Value| {
+		events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|found| found["id"] == *event)
+			.unwrap()
+	};
+	let work: Uuid = serde_json::from_value(find(&first).await["task_id"].clone()).unwrap();
+	finish_task(&c, work).await;
+	route().await;
+	assert_eq!(find(&older).await["outcome"], "pending");
+
+	// Act: the result starts the next work, then the older observation reaches it.
+	let read = route().await;
+	assert_eq!(read["trigger"]["kind"], "conductor_result", "{read}");
+	let read = route().await;
+	assert_eq!(read["event"], json!({"shelf": 7, "count": 2}), "{read}");
+	let delivered = find(&older).await;
+	assert_eq!(delivered["outcome"], "delivered", "{delivered}");
+	let read = route().await;
+	assert_eq!(read["event"], json!({"shelf": 7, "count": 2}), "{read}");
+
+	// Assert: the equal one says nothing new, though the result was recorded later
+	// than what the work read last.
+	let same = find(&newer).await;
+	assert_eq!(same["outcome"], "skipped", "{same}");
+	assert_eq!(same["reason"], aidash_domain::duties::skip::UNCHANGED);
+	assert_eq!(
+		intake_fixtures::observation_wait_event_id(&c, wait).await,
+		None,
+		"a result is not the Watcher's observation"
+	);
+	c.close().await;
+}
+
+/// An event that waits again is checked again: a topic event the Router gave to
+/// work that ended without reading it stays closed to a Requester who lost
+/// `node.read` in between (#1656, #1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn an_event_that_waits_again_is_read_only_by_who_may_read_its_node(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work open under a key, and a second topic event delivered to it.
+	let c = capability_fixture.await;
+	let run = intake_fixtures::admit_new_run(&c).await;
+	let node = run.node.to_string();
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	add_trigger(
+		&c,
+		id,
+		json!({"kind": "topic", "node": node, "topic": "shelves", "while_busy": "all"}),
+	)
+	.await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let mut tasks = Vec::new();
+	for (call, count, outcome) in [("first", 0, "started"), ("second", 2, "delivered")] {
+		let sent = common::duty_tools::emit(
+			&c.f,
+			&run,
+			call,
+			json!({"topic": "shelves", "payload": {"shelf": 7, "count": count}}),
+		)
+		.await
+		.unwrap();
+		let (router, _) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["event_id"] == sent["event_id"])
+			.unwrap();
+		assert_eq!(event["outcome"], outcome, "{event}");
+		assert_eq!(event["payload_visible"], true, "{event}");
+		tasks.push((event["id"].clone(), event["task_id"].clone()));
+	}
+	let (unread, task) = tasks.pop().unwrap();
+	// Act: the Requester loses the Node, and the work ends without the event.
+	let mut no_read = c.policy.clone();
+	no_read["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-node-read",
+		"effect": "deny",
+		"subjects": {"ids": ["alice"]},
+		"actions": ["node.read"],
+		"resources": {"kinds": ["node"], "ids": [node]},
+	}));
+	common::replace_policy(&c.f.store, "acme", no_read).await;
+	finish_task(&c, serde_json::from_value(task).unwrap()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let waiting = events_of(&c, id).await;
+	let waiting = waiting.iter().find(|event| event["id"] == unread).unwrap();
+	assert_eq!(waiting["payload_visible"], false, "{waiting}");
+	let (router, stdin) = script_task(&c, id, "router").await;
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	assert_eq!(stdin["trigger"]["kind"], "conductor_result", "{stdin}");
+	finish_script(&c, router, r#"{"action":"act"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	// Assert: no Router read it again.
+	let refused = events_of(&c, id).await;
+	let refused = refused.iter().find(|event| event["id"] == unread).unwrap();
+	assert_eq!(refused["outcome"], "failed", "{refused}");
+	assert_eq!(refused["payload_visible"], false, "{refused}");
+	assert_eq!(refused["payload"], Value::Null, "{refused}");
+	assert_eq!(ticks(&c, id).await.len(), 1, "nothing started again");
+	c.close().await;
+}
+
+/// A successor who takes a Duty over gets work of their own: the open work of the
+/// Requester who left keeps acting for that person, so no event reaches it, though
+/// the key is the same (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_successors_event_starts_work_of_its_own_under_the_same_key(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: work open under a key for alice, who then left.
+	let c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let decision = json!({"action": "task", "title": "Restock", "description": "Shelf 7 is empty.", "key": "shelf-7"});
+	let observe = async |body: &str| {
+		let (status, receipt) = send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			body.as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		assert_eq!(receipt["outcome"], "routing", "{receipt}");
+		let (router, stdin) = script_task(&c, id, "router").await;
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let event = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		(event, serde_json::from_str::<Value>(&stdin).unwrap())
+	};
+	let (hers, _) = observe(r#"{"shelf":7,"count":0}"#).await;
+	assert_eq!(hers["outcome"], "started", "{hers}");
+	// Her Router is still deciding about the next event.
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"count":0,"shelf":7}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing", "{receipt}");
+	let (her_router, _) = script_task(&c, id, "router").await;
+	sqlx::query(
+		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	for change in ["take-over", "resume"] {
+		let (status, body) = bob
+			.send("POST", &format!("/api/duties/{id}/{change}"), Value::Null)
+			.await;
+		assert_eq!(status, 200, "{change}: {body}");
+	}
+	// Act: her Router ends, his decides about the same event, and then about one
+	// that says something new.
+	finish_script(&c, her_router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let (his_router, stdin) = script_task(&c, id, "router").await;
+	assert_ne!(his_router, her_router, "her decision is not used for him");
+	let stdin: Value = serde_json::from_str(&stdin).unwrap();
+	finish_script(&c, his_router, &decision.to_string()).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let his = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
+	let (next, _) = observe(r#"{"shelf":7,"count":2}"#).await;
+	// Assert
+	assert_eq!(stdin["open_tasks"], json!([]), "{stdin}");
+	assert_eq!(his["outcome"], "started", "{his}");
+	assert_ne!(his["task_id"], hers["task_id"], "{his}");
+	assert_eq!(next["outcome"], "delivered", "{next}");
+	assert_eq!(next["task_id"], his["task_id"], "{next}");
+	let left: Uuid = serde_json::from_value(hers["task_id"].clone()).unwrap();
+	assert_eq!(duty_event_wakes(&c, left).await, 0);
+	c.close().await;
+}
+
+/// The Router of a Duty that names an Agent hands one case to the Conductor with
+/// its own Goal; the Duty's other work keeps its Agent (#1659 decision 1).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_hands_one_case_to_the_conductor(#[future] capability_fixture: CoreFixture) {
+	let c = capability_fixture.await;
+	let mut body = router_duty("Mixed work");
+	body["task_model"] = conductor_duty(&c, "", "").await["task_model"].clone();
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	for (nth, conductor) in [Some("The unknown failure is explained."), None]
+		.into_iter()
+		.enumerate()
+	{
+		let (status, receipt) = send_event(
+			&c,
+			trigger["url"].as_str().unwrap(),
+			trigger["secret"].as_str(),
+			json!({"run": nth}).to_string().as_bytes(),
+		)
+		.await;
+		assert_eq!(status, 200, "{receipt}");
+		let (router, _) = script_task(&c, id, "router").await;
+		let mut decision = json!({"action": "task", "title": "Look into it"});
+		if let Some(goal) = conductor {
+			decision["conductor"] = json!({"goal": goal});
+		}
+		finish_script(&c, router, &decision.to_string()).await;
+		pass(&c.f, Utc::now()).await.unwrap();
+		let started = events_of(&c, id)
+			.await
+			.into_iter()
+			.find(|event| event["id"] == receipt["event_id"])
+			.unwrap();
+		assert_eq!(started["outcome"], "started", "{started}");
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		let team = run_of(&c, task).await.recovery.team_tasks;
+		match conductor {
+			Some(goal) => {
+				assert!(team.is_empty(), "the Conductor chooses the team");
+				let root = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+				assert_eq!(root.goal.as_deref(), Some(goal));
+			}
+			None => assert_eq!(entry_run(&c, task).await.agent_id, "research"),
+		}
+	}
+	c.close().await;
+}
+
+/// A Duty for the Conductor may leave its model to the Tenant, and its Router runs
+/// all the same. The Router reads a result only while the Requester may read the
+/// Thread the Conductor worked in (#1659 decision 20).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_reads_no_result_the_requester_may_not_read(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let mut body = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	let model = body.as_object_mut().unwrap().remove("task_model").unwrap();
+	let (status, stored) = common::BrowserMapping::new(&c.f, "acme", "alice")
+		.await
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model": model}),
+		)
+		.await;
+	assert_eq!(status, 200, "{stored}");
+	body["router"] = json!({"language": "python", "source": "print('{}')"});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"shelf":7}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing", "{receipt}");
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_script(&c, router, r#"{"action":"task","title":"Restock"}"#).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	let started = events_of(&c, id).await.remove(0);
+	assert_eq!(started["outcome"], "started", "{started}");
+	let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let worked_in = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+
+	// Act: the work ends after the Requester lost the Thread it was done in.
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-work", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	finish_task(&c, task).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert: no script was given it.
+	let result = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["source"] == "conductor_result")
+		.unwrap();
+	assert_eq!(result["outcome"], "failed", "{result}");
+	assert_eq!(
+		result["reason"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	assert!(result["payload"].is_null(), "{result}");
+	let routed: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM duty_script_runs WHERE duty_id = $1 AND role = 'router'",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(routed, 1, "only the first event was routed");
+	c.close().await;
+}
+
+/// What a Topology document holds of `duty`, for the Card whose Root Task is `task`
+/// (#1659, ADR 0266).
+async fn hold(c: &CoreFixture, duty: Uuid, task: Uuid, standing: bool, ended: bool) {
+	sqlx::query(
+		"INSERT INTO duty_seats (id, tenant, thread_id, task_id, root_task_id, name, duty_id, standing, send_result, created_at, ended_at)
+		 SELECT gen_random_uuid(), t.tenant, t.thread_id, t.id, t.id, 'duty', $1, $3, $3, clock_timestamp(), CASE WHEN $4 THEN now() END
+		 FROM tasks t WHERE t.id = $2",
+	)
+	.bind(duty)
+	.bind(task)
+	.bind(standing)
+	.bind(ended)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
+async fn run_now(c: &CoreFixture, duty: Uuid) -> (u16, Value) {
+	request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/run-now"),
+		Value::Null,
+	)
+	.await
+}
+
+/// What a team reached waits for a paused Duty in order, though it names the Duty
+/// as its trigger like a Watcher's event, and starts its work only while the
+/// Requester may read the team's Thread (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_teams_results_wait_in_order_and_reach_only_who_may_read_them(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: three teams end while the Duty their documents name is paused.
+	let mut c = capability_fixture.await;
+	let home = thread(&c).await;
+	let mut body = definition("Release notes", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	let duty = register(&c, home, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let (status, paused) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/pause"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{paused}");
+	let mut teams = Vec::new();
+	for title in ["First team", "Second team", "Third team"] {
+		let team = register(&c, home, definition(title, 3600)).await;
+		let (status, run) = run_now(&c, serde_json::from_value(team["id"].clone()).unwrap()).await;
+		assert_eq!(status, 200, "{run}");
+		let task: Uuid = serde_json::from_value(run["task_id"].clone()).unwrap();
+		hold(&c, id, task, true, false).await;
+		finish_task(&c, task).await;
+		teams.push(task);
+	}
+	pass(&c.f, Utc::now()).await.unwrap();
+	let of = |events: &[Value], team: usize| {
+		events
+			.iter()
+			.find(|event| event["payload"]["task_id"] == json!(teams[team]))
+			.unwrap()
+			.clone()
+	};
+	let events = events_of(&c, id).await;
+	for team in 0..3 {
+		let event = of(&events, team);
+		assert_eq!(event["source"], "thread_result", "{event}");
+		assert_eq!(event["outcome"], "pending", "{event}");
+	}
+	// The last one stands for a finding of the Duty's Watcher, which is skipped.
+	let watched = of(&events, 2)["id"].clone();
+	sqlx::query("UPDATE duty_events SET source = 'watcher' WHERE id = $1")
+		.bind(serde_json::from_value::<Uuid>(watched.clone()).unwrap())
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	assert_eq!(of(&events, 0)["outcome"], "pending", "{events:?}");
+	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
+	assert_eq!(of(&events, 2)["outcome"], "skipped", "{events:?}");
+
+	// Another Card of the same person declared that it waits for this Duty.
+	let observer = intake_fixtures::admit_new_run(&c).await;
+	intake_fixtures::set_task_status(&c, observer.task_id, "RUNNING").await;
+	sqlx::query(
+		"INSERT INTO duty_plan_waits (id, tenant, thread_id, root_task_id, run_id, duty_id, trigger_id, requester, matches, condition, observation_only)
+		 SELECT gen_random_uuid(), t.tenant, t.thread_id, t.id, $1, $2, $3, 'alice', '{}', 'a team result', false
+		 FROM tasks t WHERE t.id = $4",
+	)
+	.bind(observer.id)
+	.bind(id)
+	.bind(Uuid::nil())
+	.bind(observer.task_id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	// Act: the Duty goes on, and the first result starts its work.
+	let (status, resumed) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/resume"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	pass(&c.f, Utc::now()).await.unwrap();
+	let events = events_of(&c, id).await;
+	let first = of(&events, 0);
+	assert_eq!(first["outcome"], "started", "{first}");
+	let work: Uuid = serde_json::from_value(first["task_id"].clone()).unwrap();
+	let told = intake_fixtures::task_description(&c, work).await;
+	assert!(told.contains(&teams[0].to_string()), "{told}");
+	assert_eq!(of(&events, 1)["outcome"], "pending", "{events:?}");
+	let second = of(&events, 1)["id"].clone();
+
+	// The observer reads the result, but not once the Requester lost the first
+	// team's Thread. What the Duty made of the event stays as it is.
+	let store = c.f.store.for_run(TEST_FIXTURE);
+	let filter = aidash_domain::WaitFilter::from_recovery(&observer.recovery);
+	let woken = async || -> Vec<Value> {
+		aidash_application::ports::execution::ExecutionStore::wait_events(
+			&store, &observer, 0, &filter,
+		)
+		.await
+		.unwrap()
+		.events
+		.into_iter()
+		.filter_map(|event| event.duty_event)
+		.collect()
+	};
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert_eq!(read[0]["trigger"], "thread_result");
+	assert_eq!(read[0]["payload"]["task_id"], json!(teams[0]));
+	let first_thread =
+		c.f.store
+			.task(&TEST_FIXTURE, teams[0])
+			.await
+			.unwrap()
+			.thread_id;
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-first-team", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [first_thread]}
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let read = woken().await;
+	assert_eq!(read.len(), 1, "{read:?}");
+	assert!(read[0]["payload"].is_null(), "{read:?}");
+	assert_eq!(
+		read[0]["unreadable"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	let kept = events_of(&c, id)
+		.await
+		.into_iter()
+		.find(|event| event["id"] == first["id"])
+		.unwrap();
+	assert_eq!(kept["outcome"], "started", "{kept}");
+
+	// Act: the Requester loses the second team's Thread before its result's turn.
+	let worked_in =
+		c.f.store
+			.task(&TEST_FIXTURE, teams[1])
+			.await
+			.unwrap()
+			.thread_id;
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-team", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	finish_task(&c, work).await;
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert: the first was delivered once, the second started nothing.
+	let events = events_of(&c, id).await;
+	assert_eq!(of(&events, 0)["outcome"], "started", "{events:?}");
+	let refused = events.iter().find(|event| event["id"] == second).unwrap();
+	assert_eq!(refused["outcome"], "failed", "{refused}");
+	assert_eq!(
+		refused["reason"],
+		aidash_domain::duties::skip::RESULT_UNREADABLE
+	);
+	assert!(refused["payload"].is_null(), "{refused}");
+	assert_eq!(ticks(&c, id).await.len(), 1, "only the first started work");
+	c.close().await;
+}
+
+/// A document may let go of a standing Duty while the scheduler waits for the Duty's
+/// row. What the seat says when it is settled decides, not what was read before (#1659, ADR 0266).
+#[rstest::rstest]
+#[case::the_result_was_owed_already(true)]
+#[case::the_result_was_given_up_before(false)]
+#[tokio::test]
+async fn a_seat_that_ends_while_it_is_settled_sends_only_a_result_it_owes(
+	#[future] capability_fixture: CoreFixture,
+	#[case] owed: bool,
+) {
+	// Arrange: a team ended, and somebody else holds the row of the Duty it names.
+	let c = capability_fixture.await;
+	let home = thread(&c).await;
+	let duty = register(&c, home, definition("Release notes", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let team = register(&c, home, definition("Team", 3600)).await;
+	let (status, run) = run_now(&c, serde_json::from_value(team["id"].clone()).unwrap()).await;
+	assert_eq!(status, 200, "{run}");
+	let task: Uuid = serde_json::from_value(run["task_id"].clone()).unwrap();
+	hold(&c, id, task, true, false).await;
+	finish_task(&c, task).await;
+	let driver = c.f.store.pool.fixture_driver();
+	let mut holder = driver.begin().await.unwrap();
+	let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE duties SET updated_at = updated_at WHERE id = $1")
+		.bind(id)
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+
+	// Act: the seat ends after the scheduler read it and before it has the row.
+	let (settled, ()) = tokio::join!(pass(&c.f, Utc::now()), async {
+		tokio::time::timeout(std::time::Duration::from_secs(20), async {
+			while !sqlx::query_scalar::<_, bool>(
+				"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+			)
+			.bind(holder_pid)
+			.fetch_one(driver)
+			.await
+			.unwrap()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the scheduler waits for the Duty");
+		sqlx::query("UPDATE duty_seats SET ended_at = now(), send_result = $2 WHERE duty_id = $1")
+			.bind(id)
+			.bind(owed)
+			.execute(driver)
+			.await
+			.unwrap();
+		holder.commit().await.unwrap();
+	});
+	settled.unwrap();
+	pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert
+	let results = events_of(&c, id)
+		.await
+		.into_iter()
+		.filter(|event| event["source"] == "thread_result")
+		.count();
+	assert_eq!(results, usize::from(owed));
+	c.close().await;
+}
+
+/// The plan of a Tenant that allows this many Duties.
+struct DutyCap(u32);
+
+#[async_trait::async_trait]
+impl aidash_application::ports::nodes::TierLimits for DutyCap {
+	async fn nodes(
+		&self,
+		_: &aidash_domain::tenancy::TenantName,
+	) -> aidash_application::Result<Option<u32>> {
+		Ok(None)
+	}
+	async fn duties(
+		&self,
+		_: &aidash_domain::tenancy::TenantName,
+	) -> aidash_application::Result<Option<u32>> {
+		Ok(Some(self.0))
+	}
+}
+
+/// From the moment its Card lets it go, a Duty Seat starts nothing and leaves its
+/// place in the Tenant's plan, before the scheduler ended it. Seats that keep
+/// failing to end hold back no other (#1659, ADR 0266).
+#[rstest::rstest]
+#[case::dropped_by_the_document(true)]
+#[case::of_a_finished_card(false)]
+#[tokio::test]
+async fn an_ended_duty_seat_starts_nothing_though_others_fail_to_end(
+	#[future] capability_fixture: CoreFixture,
+	#[case] dropped: bool,
+) {
+	// Arrange: a full batch of older seats whose Duty can no longer be read.
+	let c = capability_fixture.await;
+	let home = thread(&c).await;
+	let broken = register(&c, home, definition("Broken", 3600)).await;
+	let broken: Uuid = serde_json::from_value(broken["id"].clone()).unwrap();
+	let duty = register(&c, home, definition("Nightly check", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind": "webhook", "while_busy": "all"})).await;
+	let (status, card) = run_now(&c, broken).await;
+	assert_eq!(status, 200, "{card}");
+	let card: Uuid = serde_json::from_value(card["task_id"].clone()).unwrap();
+	for _ in 0..100 {
+		hold(&c, broken, card, false, true).await;
+	}
+	hold(&c, id, card, false, dropped).await;
+	if !dropped {
+		finish_task(&c, card).await;
+	}
+	sqlx::query("UPDATE duties SET allowed_script_tools = '[{}]' WHERE id = $1")
+		.bind(broken)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	// Act and assert: neither a person nor an event starts it.
+	let (status, refused) = run_now(&c, id).await;
+	assert_eq!(status, 409, "{refused}");
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"n":1}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "skipped", "{receipt}");
+	let event = events_of(&c, id).await.remove(0);
+	assert_eq!(event["reason"], aidash_domain::duties::skip::THREAD_ENDED);
+	// Its place is free: both Duties are over, so a plan for one takes another.
+	let mut capped = c.f.clone();
+	capped.store.schedule_tier = std::sync::Arc::new(DutyCap(1));
+	let app = common::application_with_settings(capped, Default::default()).await;
+	for (title, expected) in [("Next check", 200), ("One too many", 409)] {
+		let (status, answer) = request(
+			&app,
+			&c.token,
+			"POST",
+			&format!("/api/threads/{home}/duties"),
+			definition(title, 3600),
+		)
+		.await;
+		assert_eq!(status, expected, "{title}: {answer}");
+	}
+
+	// Act: its time comes, in the pass that ends it.
+	make_due(&c, id).await;
+	let report = pass(&c.f, Utc::now()).await.unwrap();
+
+	// Assert
+	assert!(report.started.is_empty(), "{:?}", report.started);
+	assert!(ticks(&c, id).await.is_empty());
+	let halt: Option<String> = sqlx::query_scalar("SELECT halt FROM duties WHERE id = $1")
+		.bind(id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(halt.as_deref(), Some("thread_ended"));
+	c.close().await;
+}
+
+/// Without a Router the Conductor's result is recorded and starts nothing, or the
+/// Duty would work on its own results without end; "Run now" reports none
+/// (#1659).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_result_without_a_router_is_recorded_and_starts_nothing(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let home = thread(&c).await;
+	let complete = conductor_duty(&c, "Shelf check", "Every shelf is full.").await;
+	for (missing, expected) in [("goal", 400), ("task_model", 422)] {
+		let mut body = complete.clone();
+		body.as_object_mut().unwrap().remove(missing);
+		let (status, refusal) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/threads/{home}/duties"),
+			body,
+		)
+		.await;
+		assert_eq!(status, expected, "without {missing}: {refusal}");
+	}
+	let mut body = complete;
+	body["trigger"] = json!({"kind": "interval", "every_seconds": 3600});
+	let duty = register(&c, home, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+
+	let (status, manual) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{id}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{manual}");
+	finish_task(
+		&c,
+		serde_json::from_value(manual["task_id"].clone()).unwrap(),
+	)
+	.await;
+	pass(&c.f, Utc::now()).await.unwrap();
+	assert!(events_of(&c, id).await.is_empty(), "a person started it");
+
+	make_due(&c, id).await;
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().started.len(), 1);
+	let task = ticks(&c, id).await[1].2.unwrap();
+	finish_task(&c, task).await;
+	for _ in 0..3 {
+		pass(&c.f, Utc::now()).await.unwrap();
+	}
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 1, "{events:?}");
+	assert_eq!(events[0]["source"], "conductor_result");
+	assert_eq!(events[0]["outcome"], "skipped", "{events:?}");
+	assert_eq!(
+		events[0]["reason"],
+		aidash_domain::duties::skip::RESULT_WITHOUT_ROUTER
+	);
+	assert_eq!(ticks(&c, id).await.len(), 2, "the result starts nothing");
+
+	// Whoever sees the Duty sees the event, but its content only with the Thread
+	// the Conductor worked in.
+	let worked_in = events[0]["payload"]["thread_id"].as_str().unwrap();
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "cannot-read-the-work", "effect": "deny", "subjects": {"ids": ["alice"]},
+		"actions": ["thread.read"], "resources": {"kinds": ["thread"], "ids": [worked_in]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let hidden = events_of(&c, id).await;
+	assert_eq!(hidden[0]["source"], "conductor_result");
+	assert!(hidden[0]["payload"].is_null(), "{hidden:?}");
+	assert_eq!(hidden[0]["payload_visible"], false);
+	c.close().await;
+}
+
 /// A Watcher runs on its own interval without a time trigger, and the events
 /// it prints go the way a webhook's go: here, without a Router, the first
 /// starts a Task and the second finds it open, even when delivery is
@@ -2446,14 +3442,7 @@ async fn a_watcher_delivers_events_after_its_delivery_was_interrupted(
 		"{description}"
 	);
 	// The script version was kept with its author.
-	let (_, detail) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (_, detail) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(detail["script_versions"][0]["role"], "watcher", "{detail}");
 	assert_eq!(detail["script_versions"][0]["every_seconds"], 300);
 	c.close().await;
@@ -2842,14 +3831,10 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 	);
 	finish_task(&c, event_task).await;
 	// Act / Assert: "Run now".
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/run-now"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let manual: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
@@ -2962,14 +3947,10 @@ async fn deleting_a_duty_cancels_its_open_script_tasks(#[future] capability_fixt
 		TaskScript::Model
 	);
 	// Act
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(&c.token, &format!("/api/duties/{id}"), Value::Null)
+		.await;
 	// Assert
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(control(router).await.1, "CANCELLED");
@@ -3032,10 +4013,7 @@ async fn approved_script_tool(c: &CoreFixture, id: &str) {
 		},
 	}))
 	.unwrap();
-	c.f.registry
-		.register(&TenantName::new("acme").unwrap(), entry)
-		.await
-		.unwrap();
+	crate::common::register_entry(&c.f.registry, &TenantName::new("acme").unwrap(), entry).await;
 	c.f.store
 		.pool
 		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
@@ -3057,10 +4035,8 @@ async fn approved_script_tool(c: &CoreFixture, id: &str) {
 		})
 		.await
 		.unwrap();
-	let (status, approved) = request(
-		&c.app,
+	let (status, approved) = c.app.post_as(
 		&c.token,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node": aidash_domain::nodes::NodeName::derived("acme"), "entry": {"id": id, "version": "1.0.0"}, "expected_revision": 0, "enabled": true, "scope": "node"}),
 	)
@@ -3087,19 +4063,12 @@ async fn a_duty_runs_the_script_tool_it_names_as_its_router(
 	unknown["router_tool"] = json!("route-ci@2.0.0");
 	// Act: a version nobody approved is refused before the Duty exists.
 	let duties = format!("/api/threads/{thread}/duties");
-	let (status, refused) = request(&c.app, &c.token, "POST", &duties, unknown).await;
+	let (status, refused) = c.app.post_as(&c.token, &duties, unknown).await;
 	assert!((400..500).contains(&status), "{status} {refused}");
 	let duty = register(&c, thread, body).await;
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	assert_eq!(duty["router_tool"], "route-ci@1.0.0");
-	let (status, detail) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, detail) = c.app.get_as(&c.token, &format!("/api/duties/{id}")).await;
 	assert_eq!(status, 200, "{detail}");
 	assert_eq!(detail["script_versions"][0]["tool"], "route-ci@1.0.0");
 	assert!(detail["script_versions"][0].get("source").is_none());
@@ -3151,7 +4120,7 @@ async fn a_duty_runs_the_script_tool_it_names_as_its_router(
 		("route-cd", call, vec![]),
 	] {
 		let path = format!("/api/registry/{tool}/1.0.0/script/invocations?invocation={asked}");
-		let (status, page) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
+		let (status, page) = c.app.get_as(&c.token, &path).await;
 		assert_eq!(status, 200, "{page}");
 		let ids: Vec<Uuid> = page["invocations"]
 			.as_array()
@@ -3166,7 +4135,7 @@ async fn a_duty_runs_the_script_tool_it_names_as_its_router(
 
 async fn app_api(c: &CoreFixture, query: &str, variables: Value) -> Value {
 	let body = json!({"query": query, "variables": variables});
-	let (status, answer) = request(&c.app, &c.token, "POST", "/api/app", body).await;
+	let (status, answer) = c.app.post_as(&c.token, "/api/app", body).await;
 	assert_eq!(status, 200, "{answer}");
 	answer
 }
@@ -3429,17 +4398,16 @@ async fn deleting_a_duty_trigger_invalidates_its_webhook_and_drops_its_bookings(
 	};
 	assert_eq!(bookings().await, 1);
 	let remove = async |duty: &Value| {
-		request(
-			&c.app,
-			&c.token,
-			"DELETE",
-			&format!(
-				"/api/duties/{}/triggers/{trigger_id}",
-				duty["id"].as_str().unwrap()
-			),
-			Value::Null,
-		)
-		.await
+		c.app
+			.delete_as(
+				&c.token,
+				&format!(
+					"/api/duties/{}/triggers/{trigger_id}",
+					duty["id"].as_str().unwrap()
+				),
+				Value::Null,
+			)
+			.await
 	};
 	assert_eq!(remove(&other).await.0, 404);
 	assert_eq!(bookings().await, 1);
@@ -3767,7 +4735,7 @@ async fn recovery_refuses_a_default_scratch_space_whose_image_was_withdrawn(
 	let before = live_threads().await.unwrap();
 
 	let path = format!("/api/duties/{id}/resume");
-	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+	let (status, refused) = c.app.post_as(&c.token, &path, Value::Null).await;
 
 	assert_eq!(status, 400, "{refused}");
 	assert!(
@@ -4019,14 +4987,10 @@ async fn stopping_a_flow_cancels_the_tasks_of_a_deleted_duty(
 	.into_iter()
 	.find(|run| run.task_id == started[0])
 	.unwrap();
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(&c.token, &format!("/api/duties/{duty}"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 	let driver = c.f.store.pool.fixture_driver();
 	let execution_control = async || -> String {
@@ -4152,7 +5116,7 @@ async fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 	assert_eq!(paused["status"], "paused", "{paused}");
 	// Act / Assert: the person needs budget.manage for the administrator's Budget.
 	let path = format!("/api/duties/{id}");
-	let (status, refused) = request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let (status, refused) = c.app.delete_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 400, "{refused}");
 	assert!(
 		refused["error"].as_str().unwrap().contains("budget.manage"),
@@ -4178,7 +5142,7 @@ async fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 		.await
 		.is_err()
 	);
-	let (status, deleted) = request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let (status, deleted) = c.app.delete_as(&c.token, &path, Value::Null).await;
 	assert_eq!(status, 200, "{deleted}");
 	assert_eq!(budgets().await, 0);
 	c.close().await;
@@ -4256,29 +5220,15 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 ) {
 	let mut c = capability_fixture.await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(outside, &tenant, "research", "1.1.0")
-			.await
-	})
-	.await
-	.unwrap();
+	let mut agent =
+		crate::common::registry_entry(&c.f.registry, &tenant, "research", "1.1.0").await;
 	let original = agent.config["model"].clone();
 	let model: aidash_domain::registry::EntityRef =
 		serde_json::from_value(original.clone()).unwrap();
-	let mut pending = aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.get(outside, &tenant, &model.id, &model.version)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut pending =
+		crate::common::registry_entry(&c.f.registry, &tenant, &model.id, &model.version).await;
 	pending.id = "task-model-awaiting-approval".into();
-	aidash_server::database::test_root(async |outside| {
-		c.f.registry.register(outside, &tenant, pending).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&c.f.registry, &tenant, pending).await;
 	agent.version = "1.2.0".into();
 	agent.config["model"] = Value::Null;
 	agent.binding_normalization = None;
@@ -4287,20 +5237,16 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		[aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version)] =
 		json!({"kind":"agent","node":node.node});
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	aidash_server::database::test_root(async |outside| {
-		c.f.registry.register(outside, &tenant, agent).await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(&c.f.registry, &tenant, agent).await;
 	let target = json!({"id":"research","version":"1.2.0"});
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
-	)
-	.await;
+	let (status, body) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/authorization/acme/catalog",
+			json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{body}");
 	let start = |selection: Value| json!({"request":"Summarize.","task_model":selection});
 	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
@@ -4316,8 +5262,10 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			"task_model_unusable",
 		),
 	] {
-		let (status, body) =
-			request(&c.app, &c.token, "POST", "/api/threads", start(selection)).await;
+		let (status, body) = c
+			.app
+			.post_as(&c.token, "/api/threads", start(selection))
+			.await;
 		assert_eq!(status, 422, "{body}");
 		assert_eq!(body["code"], code);
 		if code == "task_model_not_approved" {
@@ -4338,28 +5286,20 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		]}
 	}));
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	let (status, denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/threads",
-		start(json!({"model":pending})),
-	)
-	.await;
+	let (status, denied) = c
+		.app
+		.post_as(&c.token, "/api/threads", start(json!({"model":pending})))
+		.await;
 	assert_eq!(status, 422, "{denied}");
 	assert_eq!(denied["code"], "task_model_not_approved");
 	assert_eq!(denied["model"], pending);
 	assert_eq!(denied["can_approve"], false);
 
 	let selected = json!({"model":original,"reasoning_effort":"high"});
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/threads",
-		start(selected.clone()),
-	)
-	.await;
+	let (status, created) = c
+		.app
+		.post_as(&c.token, "/api/threads", start(selected.clone()))
+		.await;
 	assert_eq!(status, 200, "{created}");
 	assert_eq!(created["task"]["task_model"], selected);
 	let id: Uuid = serde_json::from_value(created["task"]["id"].clone()).unwrap();
@@ -4372,14 +5312,14 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	.unwrap();
 	assert_eq!(selected_on_run, selected);
 
-	let (status, delegated) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{}/delegate", c.task),
-		json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
-	)
-	.await;
+	let (status, delegated) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{}/delegate", c.task),
+			json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
+		)
+		.await;
 	assert_eq!(status, 200, "{delegated}");
 	let assigned = aidash_server::database::test_root(async |outside| {
 		c.f.store.task(outside, &TEST_FIXTURE, c.task).await
@@ -4387,8 +5327,8 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	.await
 	.unwrap();
 	assert_eq!(json!(assigned.task_model), selected);
-	let (status, enqueued) = request(
-		&c.app, &c.token, "POST",
+	let (status, enqueued) = c.app.post_as(
+		&c.token,
 		&format!("/api/threads/{}/agents/research/executions", assigned.thread_id),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":"Task Model enqueue","description":"Summarize.","task_model":selected}),
 	).await;
@@ -4429,24 +5369,24 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	assert_eq!(json!(assigned.task_model), selected);
 	finish_task(&c, task.id).await;
 	let edited = json!({"model":original,"reasoning_effort":"low"});
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"task_model":edited}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"task_model":edited}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert_eq!(changed["task_model"], edited);
-	let (status, started) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/run-now"),
-		Value::Null,
-	)
-	.await;
+	let (status, started) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty}/run-now"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{started}");
 	let manual = serde_json::from_value(started["task_id"].clone()).unwrap();
 	assert_eq!(
@@ -4647,14 +5587,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":"Duty work"}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Duty work"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let card_settings = |card: Uuid| async move {
@@ -4670,14 +5610,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	// Act / Assert: a space the Requester may not pick is refused.
 	let mut input = definition("Named space", 3600);
 	input["scratch_space_id"] = json!(Uuid::new_v4());
-	let (status, refused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{host}/duties"),
-		input.clone(),
-	)
-	.await;
+	let (status, refused) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{host}/duties"),
+			input.clone(),
+		)
+		.await;
 	assert_ne!(status, 200, "{refused}");
 
 	// Act / Assert: "Run now" opens its Card in the named space.
@@ -4688,14 +5628,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	assert_eq!(registered["completion_review"], false);
 	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
 	let run_now = || async {
-		let (status, started) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{duty}/run-now"),
-			Value::Null,
-		)
-		.await;
+		let (status, started) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{duty}/run-now"),
+				Value::Null,
+			)
+			.await;
 		assert_eq!(status, 200, "{started}");
 		let card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
 		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
@@ -4706,14 +5646,14 @@ async fn a_duty_starts_its_tasks_in_its_named_scratch_space(
 	finish_task(&c, task).await;
 
 	// Act / Assert: "default" moves later Tasks back to the Node's space.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"scratch_space_id":"default","completion_review":null}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"scratch_space_id":"default","completion_review":null}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert!(changed["scratch_space_id"].is_null(), "{changed}");
 	let (card, _) = run_now().await;
@@ -4740,14 +5680,14 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 		.fetch_one(pool)
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":"Nightly reports"}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":"Nightly reports"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut input = definition("Nightly report", 3600);
@@ -4756,14 +5696,10 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
 
 	// Act / Assert: the delete confirmation's list names the Duty.
-	let (status, listed) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/scratch-spaces/{space}/duties"),
-		Value::Null,
-	)
-	.await;
+	let (status, listed) = c
+		.app
+		.get_as(&c.token, &format!("/api/scratch-spaces/{space}/duties"))
+		.await;
 	assert_eq!(status, 200, "{listed}");
 	assert_eq!(listed["total"], 1, "{listed}");
 	assert_eq!(listed["duties"][0]["id"], json!(duty), "{listed}");
@@ -4771,25 +5707,18 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	assert!(listed["next_cursor"].is_null(), "{listed}");
 
 	// Act: delete the space.
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 
 	// Assert: the Duty stopped with a reason naming the space.
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, read) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["duty"]["halt"], "scratch_space_unusable", "{read}");
 	assert_eq!(
@@ -4811,24 +5740,20 @@ async fn deleting_a_duty_scratch_space_stops_the_duty_naming_the_space(
 	}
 
 	// Act / Assert: moved back to the Node's space, it resumes.
-	let (status, changed) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{duty}"),
-		json!({"scratch_space_id":"default"}),
-	)
-	.await;
+	let (status, changed) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{duty}"),
+			json!({"scratch_space_id":"default"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{changed}");
 	assert_eq!(changed["halt"], "scratch_space_unusable", "{changed}");
-	let (status, resumed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, resumed) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/resume"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{resumed}");
 	assert!(resumed["halt"].is_null(), "{resumed}");
 	c.close().await;
@@ -4843,14 +5768,14 @@ async fn duty_in_named_space(c: &CoreFixture, name: &str) -> (Uuid, Uuid) {
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/scratch-spaces",
-		json!({"node":node,"name":name}),
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/scratch-spaces",
+			json!({"node":node,"name":name}),
+		)
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let mut input = definition(name, 3600);
@@ -4876,14 +5801,7 @@ async fn rewrite_space(c: &CoreFixture, space: Uuid, set: &str) {
 }
 
 async fn halt_reason(c: &CoreFixture, duty: Uuid) -> Value {
-	let (status, read) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, read) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{read}");
 	read["duty"]["halt_reason"].clone()
 }
@@ -4948,37 +5866,29 @@ async fn a_paused_duty_keeps_its_pause_when_its_scratch_space_is_deleted(
 ) {
 	let c = capability_fixture.await;
 	let (duty, space) = duty_in_named_space(&c, "Paused space").await;
-	let (status, paused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/pause"),
-		Value::Null,
-	)
-	.await;
+	let (status, paused) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/pause"), Value::Null)
+		.await;
 	assert_eq!(status, 200, "{paused}");
 	let before = halt(&c, duty).await;
 	assert_eq!(before.as_deref(), Some("paused"));
 
-	let (status, deleted) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
-		Value::Null,
-	)
-	.await;
+	let (status, deleted) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}?confirmed_tasks="),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{deleted}");
 
 	assert_eq!(halt(&c, duty).await, before, "the pause keeps its reason");
-	let (status, refused) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/resume"),
-		Value::Null,
-	)
-	.await;
+	let (status, refused) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{duty}/resume"), Value::Null)
+		.await;
 	assert_ne!(status, 200, "{refused}");
 	assert!(refused.to_string().contains("Paused space"), "{refused}");
 	c.close().await;
@@ -4994,14 +5904,14 @@ async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
 	let c = capability_fixture.await;
 	let (duty, space) = duty_in_named_space(&c, "Cleared by hand").await;
 
-	let (status, cleared) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/scratch-spaces/{space}/clear"),
-		json!({"confirmed_tasks":[]}),
-	)
-	.await;
+	let (status, cleared) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{space}/clear"),
+			json!({"confirmed_tasks":[]}),
+		)
+		.await;
 	assert_eq!(status, 200, "{cleared}");
 	assert_eq!(cleared["sent"], true, "{cleared}");
 
@@ -5027,17 +5937,17 @@ async fn clearing_a_scratch_space_leaves_the_duty_naming_it_running(
 
 /// Delegates a Task to the fixture Agent and returns the Run it opened.
 async fn delegate(c: &CoreFixture, task: Uuid, version: &str) -> aidash_domain::Run {
-	let (status, result) = common::request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/tasks/{task}/delegate"),
-		json!({
-			"node_id": c.f.config.deployment,
-			"agent": {"id": "research", "version": version}
-		}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/tasks/{task}/delegate"),
+			json!({
+				"node_id": c.f.config.deployment,
+				"agent": {"id": "research", "version": version}
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 	aidash_server::database::test_root(async |outside| c.f.store.runs(outside, &TEST_FIXTURE).await)
 		.await
@@ -5171,22 +6081,17 @@ async fn role_prompts_pin_across_direct_duty_and_conducted_board_runs_only_when_
 	let board_team: aidash_domain::topology::Topology = serde_json::from_value(board_doc).unwrap();
 	let board_playbook =
 		aidash_domain::playbook::Playbook::from_topology(&board_team, "Board team");
-	aidash_server::database::test_root(async |outside| {
-		c.f.registry
-			.register(
-				outside,
-				&tenant,
-				serde_json::from_value(json!({
-					"id": board_id, "version": "1.0.0", "kind": "playbook",
-					"name": {"en": "Board team"}, "description": {"en": "Board team"},
-					"config": board_playbook
-				}))
-				.unwrap(),
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&c.f.registry,
+		&tenant,
+		serde_json::from_value(json!({
+			"id": board_id, "version": "1.0.0", "kind": "playbook",
+			"name": {"en": "Board team"}, "description": {"en": "Board team"},
+			"config": board_playbook
+		}))
+		.unwrap(),
+	)
+	.await;
 	let board_ref = aidash_domain::registry::EntityRef {
 		id: board_id.clone(),
 		version: "1.0.0".into(),
@@ -5480,7 +6385,7 @@ async fn webhook_deletion_survives_audit_rollback_and_retries_after_commit(
 		"/api/duties/{id}/triggers/{}",
 		trigger["id"].as_str().unwrap()
 	);
-	let remove = async || request(&c.app, &c.token, "DELETE", &path, Value::Null).await;
+	let remove = async || c.app.delete_as(&c.token, &path, Value::Null).await;
 	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
 	// Reinhardt cannot express trigger DDL. Fail the audit at transaction commit.
 	for ddl in [
@@ -6377,14 +7282,7 @@ mod intake_fixtures {
 }
 
 async fn detail_of(c: &CoreFixture, duty: Uuid) -> Value {
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}"),
-		Value::Null,
-	)
-	.await;
+	let (status, body) = c.app.get_as(&c.token, &format!("/api/duties/{duty}")).await;
 	assert_eq!(status, 200, "{body}");
 	body
 }
@@ -6579,14 +7477,14 @@ async fn out_of_order_booking_wakes_run_and_deleted_trigger_skips_at_head(
 
 	// Delete t_removed while its event is still pending.
 	let removed_id: Uuid = serde_json::from_value(t_removed["id"].clone()).unwrap();
-	let (del_status, _) = request(
-		&c.app,
-		&c.token,
-		"DELETE",
-		&format!("/api/duties/{id}/triggers/{removed_id}"),
-		Value::Null,
-	)
-	.await;
+	let (del_status, _) = c
+		.app
+		.delete_as(
+			&c.token,
+			&format!("/api/duties/{id}/triggers/{removed_id}"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(del_status, 200);
 
 	// Book t_booked on a waiting Run and send an event on t_booked behind t_removed.
@@ -6679,14 +7577,14 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		json!({"kind": "duty_completed", "source_duty_id": other_id, "while_busy": "latest_per_key"}),
 		json!({"kind": "node_event", "while_busy": "latest_per_key"}),
 	] {
-		let (status, err_body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{id}/triggers"),
-			invalid_trigger,
-		)
-		.await;
+		let (status, err_body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{id}/triggers"),
+				invalid_trigger,
+			)
+			.await;
 		assert!(status == 400 || status == 422, "{status}: {err_body}");
 		assert!(
 			err_body.to_string().contains("latest_per_key"),
@@ -6700,14 +7598,14 @@ async fn latest_per_key_rejected_outside_topic_triggers_and_supersedes_at_head(
 		"every_seconds": 300,
 		"while_busy": "latest_per_key"
 	});
-	let (status, watcher_err) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{thread}/duties"),
-		bad_watcher,
-	)
-	.await;
+	let (status, watcher_err) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{thread}/duties"),
+			bad_watcher,
+		)
+		.await;
 	assert!(status == 400 || status == 422, "{status}: {watcher_err}");
 	assert!(
 		watcher_err.to_string().contains("latest_per_key"),
@@ -7017,14 +7915,14 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 	);
 
 	// Requester redelivers the failed event.
-	let (status, replayed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{first_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status, replayed) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{first_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["redelivered_from"], json!(first_id));
 	assert_eq!(replayed["event_id"], json!(first_id));
@@ -7040,17 +7938,17 @@ async fn redeliver_replays_settled_or_failed_event_with_preserved_event_id(
 	)
 	.await;
 	assert_eq!(queued["outcome"], "pending");
-	let (pending_redeliver_status, _) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!(
-			"/api/duties/{id}/events/{}/redeliver",
-			queued["event_id"].as_str().unwrap()
-		),
-		Value::Null,
-	)
-	.await;
+	let (pending_redeliver_status, _) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!(
+				"/api/duties/{id}/events/{}/redeliver",
+				queued["event_id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
 	assert!(
 		pending_redeliver_status == 400 || pending_redeliver_status == 422,
 		"{pending_redeliver_status}"
@@ -7218,14 +8116,14 @@ async fn topic_trigger_fans_out_with_shared_event_id_and_idempotent_replay(
 		.unwrap();
 	let failed_b = events_of(&c, duty_b).await;
 	assert_eq!(failed_b[0]["outcome"], "failed");
-	let (redeliv_status, redeliv_body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty_b}/events/{ev_b_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (redeliv_status, redeliv_body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty_b}/events/{ev_b_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(redeliv_status, 200, "{redeliv_body}");
 	assert_eq!(redeliv_body["redelivered_from"], json!(ev_b_id));
 	let after_b = events_of(&c, duty_b).await;
@@ -7405,14 +8303,14 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 	assert_eq!(wait_after_fail, None);
 
 	// Redelivery while node.read is still revoked fails again with payload redacted.
-	let (status, replay_denied) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status, replay_denied) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status, 200, "{replay_denied}");
 	assert_eq!(replay_denied["outcome"], "failed");
 	assert_eq!(replay_denied["payload_visible"], false);
@@ -7420,14 +8318,14 @@ async fn revoking_node_read_blocks_topic_delivery_and_redelivery_without_leaking
 
 	// Restore node.read -> redelivery succeeds, exposes payload, and wakes observation wait.
 	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
-	let (status_ok, replay_ok) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (status_ok, replay_ok) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{id}/events/{topic_row_id}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(status_ok, 200, "{replay_ok}");
 	assert_eq!(replay_ok["outcome"], "started");
 	assert_eq!(replay_ok["payload_visible"], true);
@@ -7581,6 +8479,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 				let topology = aidash_domain::topology::Topology {
 					participants: vec![],
 					threads: vec![],
+					duties: vec![],
 					entry_points: vec![],
 					exit_points: vec![],
 					why_entry_exit: "fixture".into(),
@@ -8220,6 +9119,95 @@ async fn concurrent_senders_to_distinct_duties_cannot_exceed_retained_bytes_and_
 	c.close().await;
 }
 
+/// A Delayed Event that fires for two Duties is stored twice, so it needs room
+/// for one more copy. Without it the event waits and is not lost, also while
+/// another sender claims the same room (#1656 decisions 16 and 18).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delayed_event_for_two_duties_waits_for_room_and_is_not_lost(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange
+	let c = capability_fixture.await;
+	let run = intake_fixtures::admit_new_run(&c).await;
+	let node = run.node.to_string();
+	let mut duties = Vec::new();
+	for title in ["First listener", "Second listener", "Webhook"] {
+		let mut body = definition(title, 3600);
+		body.as_object_mut().unwrap().remove("trigger");
+		let duty = register(&c, thread(&c).await, body).await;
+		duties.push(serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap());
+	}
+	for duty in &duties[..2] {
+		add_trigger(
+			&c,
+			*duty,
+			json!({"kind": "topic", "node": node, "topic": "room", "while_busy": "all"}),
+		)
+		.await;
+	}
+	let webhook = add_trigger(&c, duties[2], json!({"kind": "webhook"})).await;
+	let payload = json!({"text": "forty bytes or so of a stored payload"});
+	let size = serde_json::to_vec(&payload).unwrap().len() as i64;
+	let due = Utc::now() + Span::seconds(60);
+	common::duty_tools::emit(
+		&c.f,
+		&run,
+		"delay-room",
+		json!({"topic": "room", "key": "k", "deliver_at": due, "payload": payload}),
+	)
+	.await
+	.unwrap();
+	let used = async || {
+		let files = intake_fixtures::quota_usage(&c)
+			.await
+			.map_or(0, |(used, reserved)| used + reserved);
+		files + intake_fixtures::total_retained_bytes(&c).await
+	};
+	let pending = used().await;
+
+	// Act and assert: one byte short of two copies.
+	intake_fixtures::set_retained_bytes_limit(&c, Some(pending + size - 1)).await;
+	pass(&c.f, due).await.unwrap();
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 1);
+	for duty in &duties[..2] {
+		assert!(events_of(&c, *duty).await.is_empty());
+	}
+
+	// Room for two copies, or for one and what the webhook brings.
+	let limit = pending + size;
+	intake_fixtures::set_retained_bytes_limit(&c, Some(limit)).await;
+	let (fired, (status, receipt)) = tokio::join!(
+		pass(&c.f, due),
+		send_event(
+			&c,
+			webhook["url"].as_str().unwrap(),
+			webhook["secret"].as_str(),
+			br#"{"msg":"another sender"}"#,
+		),
+	);
+	fired.unwrap();
+	let waiting = intake_fixtures::delayed_event_count(&c).await;
+	assert_eq!(
+		(status, waiting),
+		if waiting == 0 { (409, 0) } else { (200, 1) },
+		"{receipt}"
+	);
+	assert!(used().await <= limit);
+
+	// With room again each Duty has the event once.
+	intake_fixtures::set_retained_bytes_limit(&c, None).await;
+	pass(&c.f, due).await.unwrap();
+	pass(&c.f, due).await.unwrap();
+	assert_eq!(intake_fixtures::delayed_event_count(&c).await, 0);
+	for duty in &duties[..2] {
+		let events = events_of(&c, *duty).await;
+		assert_eq!(events.len(), 1, "{events:?}");
+		assert_eq!(events[0]["payload"], payload, "{events:?}");
+	}
+	c.close().await;
+}
+
 /// Waits until `count` connections of this database wait for an advisory lock.
 async fn wait_for_key_waiters(c: &CoreFixture, count: i64) {
 	tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -8489,14 +9477,13 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 		.filter_map(|e| e["seq"].as_i64())
 		.min()
 		.unwrap();
-	let (s_old, page2) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/duties/{duty}/events?before_seq={min_seq}"),
-		Value::Null,
-	)
-	.await;
+	let (s_old, page2) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/duties/{duty}/events?before_seq={min_seq}"),
+		)
+		.await;
 	assert_eq!(s_old, 200, "{page2}");
 	let older_rows = page2.as_array().unwrap();
 	assert_eq!(older_rows.len(), 3);
@@ -8504,26 +9491,26 @@ async fn event_history_before_seq_pages_older_failures_and_redeliver_rejects_dep
 
 	// Redelivering depth-9 skipped or quota-discarded null event must be refused (400).
 	for bad in [depth9_skipped, quota_skipped] {
-		let (bad_status, bad_body) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{duty}/events/{bad}/redeliver"),
-			Value::Null,
-		)
-		.await;
+		let (bad_status, bad_body) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/duties/{duty}/events/{bad}/redeliver"),
+				Value::Null,
+			)
+			.await;
 		assert_eq!(bad_status, 400, "{bad_body}");
 	}
 
 	// Redelivering the older failure still succeeds.
-	let (ok_status, ok_body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{duty}/events/{oldest_failed}/redeliver"),
-		Value::Null,
-	)
-	.await;
+	let (ok_status, ok_body) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/duties/{duty}/events/{oldest_failed}/redeliver"),
+			Value::Null,
+		)
+		.await;
 	assert_eq!(ok_status, 200, "{ok_body}");
 	assert_eq!(ok_body["redelivered_from"], json!(oldest_failed));
 	c.close().await;

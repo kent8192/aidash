@@ -1,28 +1,28 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+use aidash_server::{
+	domain::{NewTask, qualified_agent},
+	harness::Harness,
+};
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use common::upstream_fixtures;
+use common::*;
 use futures_util::{FutureExt, future::BoxFuture};
+use serde_json::{Value, json};
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
 };
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
-use aidash_server::{
-	domain::{NewTask, qualified_agent},
-	harness::Harness,
-};
-use common::*;
-use serde_json::{Value, json};
 
 #[rstest::rstest]
 #[tokio::test]
 async fn guarded_child_summary_pages_minimal_visible_rows(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -183,9 +183,7 @@ async fn guarded_child_summary_pages_minimal_visible_rows(
 #[rstest::rstest]
 #[tokio::test]
 async fn task_and_message_denials_filter_aggregate_events_and_run_details(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -349,9 +347,7 @@ async fn task_and_message_denials_filter_aggregate_events_and_run_details(
 #[rstest::rstest]
 #[tokio::test]
 async fn hidden_task_cannot_be_claimed_or_used_as_a_dependency(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -633,9 +629,7 @@ async fn retained_snapshot_revocation(
 #[rstest::rstest]
 #[tokio::test]
 async fn stored_message_author_controls_visibility_and_forged_authorship_is_rejected(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -722,9 +716,7 @@ async fn stored_message_author_controls_visibility_and_forged_authorship_is_reje
 #[rstest::rstest]
 #[tokio::test]
 async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -794,9 +786,7 @@ async fn denied_new_task_read_rolls_back_creation_but_retains_the_decision(
 #[rstest::rstest]
 #[tokio::test]
 async fn cyclic_journal_dependencies_terminate_and_propagate_revocation(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -1205,18 +1195,13 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	let _calls = fixture.calls;
 	let (mut bundle, token, mut task) =
 		common::bootstrap_unassigned(&f, &app, &endpoint, false, false).await;
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	let default_node = common::default_node(&f.store, "acme").await.node;
 	let node = if named_node {
 		let node = f
@@ -1256,17 +1241,12 @@ async fn discovered_registry_entries_remain_live_journal_dependencies(
 	entry
 		.description
 		.insert("en".into(), "discovered-private-metadata".into());
-	test_root(async |outside| {
-		f.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&f.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		entry,
+	)
+	.await;
 	assert_eq!(
 		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"discovered-only","version":"1.0.0"},"expected_revision":0,"enabled":true,"scope":"node"}))
 		.await

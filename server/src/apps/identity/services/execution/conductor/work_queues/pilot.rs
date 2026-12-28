@@ -92,12 +92,24 @@ pub(crate) fn endpoints(state: &journal::State, queue: &str) -> Result<Option<Pi
 	} else {
 		PilotEndpoints::consumer_of(recipients.iter().map(String::as_str))
 	};
-	Ok(Some(PilotEndpoints::new(
+	let mut endpoints = PilotEndpoints::new(
 		members.join("\n"),
 		consumer,
 		crate::registry::digest(&json!(tools)),
 		format!("queues/{queue}"),
-	)?))
+	)?;
+	let expects_files = entry.fold_verification.is_some()
+		|| entry.evidence_requirements.iter().any(|req| {
+			matches!(
+				req,
+				aidash_domain::topology::evidence::EvidenceRequirement::File { .. }
+					| aidash_domain::topology::evidence::EvidenceRequirement::ReadBack { .. }
+			)
+		});
+	if expects_files {
+		endpoints = endpoints.requiring_files();
+	}
+	Ok(Some(endpoints))
 }
 
 /// Who opens the transactions that journal a check. The consumer never does,
@@ -122,11 +134,11 @@ impl Host<'_> {
 				super::super::super::access_for_run(outside, store, &run.metadata(), false).await
 			}
 			#[cfg(test)]
-			Self::Subject(identity) => {
-				native::Open::with(outside, async || Access::begin(store, identity).await)
-					.await
-					.map(Some)
-			}
+			Self::Subject(identity) => native::Open::with(outside, async |opening| {
+				Access::open(&opening, store, identity).await
+			})
+			.await
+			.map(Some),
 		}
 	}
 }
@@ -408,11 +420,11 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 				delivery: None,
 			},
 			Some(_) => Consumer::NotYet {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot item handed over no file, so nothing proves its result. Its Item Output Folder holds what it wrote. Where the text alone is the wanted result, pilot_decide waives the gate once the gate asks for a decision.",
 			},
 			None => Consumer::NotYet {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::ConsumerAbsent,
 				detail: "The team has no Conductor that could read the pilot result.",
 			},
 		};
@@ -464,7 +476,7 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 	}
 	let remote = delivered.iter().any(|(_, delivery)| on_node(delivery));
 	let (reason, detail) = if delivered.is_empty() {
-		(UnverifiableReason::PublicationPending, NOT_DELIVERED)
+		(UnverifiableReason::Undelivered, NOT_DELIVERED)
 	} else if remote {
 		(
 			UnverifiableReason::SilentNode,
@@ -472,12 +484,12 @@ fn consumer_of(state: &Saved, check: &PilotCheck, result: Option<&ItemResult>) -
 		)
 	} else if has_files {
 		(
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::ConsumerAbsent,
 			"No Run of the recipient can read the pilot result now.",
 		)
 	} else {
 		(
-			UnverifiableReason::PublicationPending,
+			UnverifiableReason::PendingDecision,
 			"The pilot item handed over no file its recipient can read. The recipient has to accept the result with queue_delivery_decide.",
 		)
 	};
@@ -894,7 +906,7 @@ async fn inspect(
 				places: None,
 			},
 			None => PilotReadOutcome::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason: UnverifiableReason::Undelivered,
 				detail: "The pilot sample has no recorded result yet.".into(),
 			},
 		},
@@ -1035,14 +1047,14 @@ async fn conclude_in(
 		None => found,
 		Some(Lost::Changed) => {
 			replaced = unknown(
-				UnverifiableReason::PublicationPending,
+				UnverifiableReason::DestinationChanged,
 				"The delivered result or its consumer changed during the read.",
 			)?;
 			&replaced
 		}
 		Some(Lost::Busy) => {
 			replaced = unknown(
-				UnverifiableReason::PublicationPending,
+				UnverifiableReason::PublicationInProgress,
 				"The Space of the delivered result was published into during the check.",
 			)?;
 			&replaced

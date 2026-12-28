@@ -60,16 +60,18 @@ pub enum CollectionsErrorCode {
 
 impl CollectionsErrorCode {
 	pub const fn as_str(self) -> &'static str {
+		use aidash_domain::app_api::AppApiErrorCode;
 		match self {
-			Self::Forbidden => "FORBIDDEN",
-			Self::NotFound => "NOT_FOUND",
-			Self::VersionConflict => "VERSION_CONFLICT",
-			Self::DuplicateKey => "DUPLICATE_KEY",
-			Self::BrokenReference => "BROKEN_REFERENCE",
-			Self::RuleViolation => "RULE_VIOLATION",
-			Self::QuotaExceeded => "QUOTA_EXCEEDED",
-			Self::Invalid => "INVALID",
+			Self::Forbidden => AppApiErrorCode::Forbidden,
+			Self::NotFound => AppApiErrorCode::NotFound,
+			Self::VersionConflict => AppApiErrorCode::VersionConflict,
+			Self::DuplicateKey => AppApiErrorCode::DuplicateKey,
+			Self::BrokenReference => AppApiErrorCode::BrokenReference,
+			Self::RuleViolation => AppApiErrorCode::RuleViolation,
+			Self::QuotaExceeded => AppApiErrorCode::QuotaExceeded,
+			Self::Invalid => AppApiErrorCode::Invalid,
 		}
+		.as_str()
 	}
 }
 
@@ -815,6 +817,35 @@ pub(crate) async fn restore_collection(
 		}
 		return Err(err.into());
 	}
+	collection_view(row)
+}
+
+pub(crate) async fn update_collection_retention(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	retention_days: Option<i32>,
+) -> CollectionsResult<CollectionView> {
+	if let Some(days) = retention_days
+		&& days < 1
+	{
+		return Err(CollectionsError::invalid(
+			"retention_days must be at least 1",
+		));
+	}
+	let Some(mut row) = lock_collection_for_update(&mut *tx, tenant, node, collection_id).await?
+	else {
+		return Err(CollectionsError::not_found("Collection not found"));
+	};
+	if row.deleted_at.is_some() {
+		return Err(CollectionsError::not_found("Collection not found"));
+	}
+	row.retention_days = retention_days;
+	CollectionRow::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
 	collection_view(row)
 }
 

@@ -1,12 +1,13 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::Method;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 
 async fn administrator_bearer(app: &common::TestApplication) -> String {
 	let f = app
@@ -871,11 +872,8 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 			json!({"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Browser management fixture","bindings":[],"remove_default":[]}),
 		),
 	] {
-		agent = Some(test_root(async |outside| federation
-			.registry
-			.register(outside, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Browser management fixture"},"schema":{},"config":config})).unwrap())
-			.await).await
-			.unwrap());
+		agent = Some(crate::common::register_entry(&federation
+			.registry, acme.tenant_name().unwrap(), serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Browser management fixture"},"schema":{},"config":config})).unwrap()).await);
 	}
 	let run = common::local_run(&federation.store, &acme, &task, &agent.unwrap()).await;
 	let run_management = format!("/api/executions/{}/management", run.id);

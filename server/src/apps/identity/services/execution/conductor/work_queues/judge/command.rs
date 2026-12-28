@@ -147,8 +147,20 @@ impl reinhardt::commands::CapabilityCommand for Command {
 					.arg(
 						clap::Arg::new("verdict")
 							.long("verdict")
-							.value_parser(["met", "not_yet", "impossible"])
+							.value_parser(["met", "not_yet", "observation_gap", "impossible"])
 							.help("Reconciled Goal Judge verdict"),
+					)
+					.arg(
+						clap::Arg::new("unmet-criterion")
+							.long("unmet-criterion")
+							.value_name("TEXT")
+							.help("Concrete unmet criterion when --verdict not_yet"),
+					)
+					.arg(
+						clap::Arg::new("correction")
+							.long("correction")
+							.value_name("TEXT")
+							.help("Actionable correction when --verdict not_yet"),
 					)
 					.arg(
 						clap::Arg::new("reason")
@@ -264,8 +276,8 @@ async fn run_list(
 		.copied()
 		.collect();
 	let identity = authenticate_operator(outside, store, token).await?;
-	let mut access = crate::database::native::Open::with(outside, async || {
-		Access::begin(store, &identity).await
+	let mut access = crate::database::native::Open::with(outside, async |opening| {
+		Access::open(&opening, store, &identity).await
 	})
 	.await?;
 	let result: Result<Vec<UnknownJudgeDispatch>> = async {
@@ -351,6 +363,7 @@ async fn run_resolve(
 				let verdict = match sub.get_one::<String>("verdict").map(String::as_str) {
 					Some("met") => Verdict::Met,
 					Some("not_yet") => Verdict::NotYet,
+					Some("observation_gap") => Verdict::ObservationGap,
 					Some("impossible") => Verdict::Impossible,
 					_ => {
 						return Err(Error::Invalid(
@@ -366,7 +379,31 @@ async fn run_resolve(
 					.filter(|s| !s.is_empty())
 					.ok_or_else(|| Error::Invalid("reconcile verdict requires --reason".into()))?
 					.to_owned();
-				RecordedOutcome::Verdict(Judgment { verdict, reason })
+				let (unmet_criterion, correction) = if verdict == Verdict::NotYet {
+					let criterion = sub
+						.get_one::<String>("unmet-criterion")
+						.map(String::as_str)
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+						.unwrap_or(reason.as_str())
+						.to_owned();
+					let fix = sub
+						.get_one::<String>("correction")
+						.map(String::as_str)
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+						.unwrap_or(reason.as_str())
+						.to_owned();
+					(Some(criterion), Some(fix))
+				} else {
+					(None, None)
+				};
+				RecordedOutcome::Verdict(Judgment {
+					verdict,
+					reason,
+					unmet_criterion,
+					correction,
+				})
 			};
 			UnknownJudgeResolution::Reconcile {
 				request_digest,
@@ -390,8 +427,8 @@ async fn run_resolve(
 	};
 	let identity = authenticate_operator(outside, store, token).await?;
 	batch::retry!(async {
-		let mut access = crate::database::native::Open::with(outside, async || {
-			Access::begin(store, &identity).await
+		let mut access = crate::database::native::Open::with(outside, async |opening| {
+			Access::open(&opening, store, &identity).await
 		})
 		.await?;
 		batch::begin(&mut **access.tx).await?;

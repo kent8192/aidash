@@ -344,6 +344,8 @@ pub(crate) struct Staged {
 	pub(crate) folder: String,
 	/// The digest of the image the script runs in.
 	pub(crate) image: String,
+	/// Whether it neither sees nor leaves files in the Pod.
+	pub(crate) private_files: bool,
 }
 impl Controller {
 	/// The controller of one Pod incarnation: its journal and the placement
@@ -1229,9 +1231,11 @@ impl Controller {
 		if let Some(id) = session {
 			r["session_operation_id"] = json!(id)
 		}
-		if let Some(Staged { folder, image }) = staged {
-			r["staged"] = json!(folder);
-			r["image_digest"] = json!(image);
+		let mut private_files = None;
+		if let Some(staged) = staged {
+			r["staged"] = json!(staged.folder);
+			r["image_digest"] = json!(staged.image);
+			private_files = staged.private_files.then_some(staged.folder);
 		}
 		let role = if kind == "python_session" {
 			"session"
@@ -1274,6 +1278,9 @@ impl Controller {
 			command.push("proxy-stdin".into());
 			input.push_str(&proxy(&self.config, &c.0)?);
 			input.push('\n')
+		}
+		if let Some(folder) = private_files {
+			command.extend(["private-files".into(), folder]);
 		}
 		let command = self.fence_exec(command)?;
 		self.touch(name, field(&r, "pod_uid")?)?;
@@ -1951,7 +1958,7 @@ impl Controller {
 		&self,
 		pod: &str,
 		uid: &str,
-		mut current_state: Option<&mut Value>,
+		current_state: Option<&mut Value>,
 	) -> Reply<()> {
 		let Some((guard_binding, already_terminated)) = self.read_pod_guard(pod, uid)? else {
 			return Err(fail("termination_unconfirmed"));
@@ -1960,7 +1967,7 @@ impl Controller {
 			self.confirm_guard_proof(uid, &guard_binding).await?;
 			self.save_pod_guard(uid, &guard_binding, true)?;
 		}
-		if let Some(state) = current_state.as_deref_mut() {
+		if let Some(state) = current_state {
 			if state["pod_uid"] == uid {
 				state["guard_terminated"] = json!(true);
 			}
@@ -2699,10 +2706,12 @@ mod tests {
 		// Replacement-UID command never acquires old-UID's proof, even once
 		// the replacement Pod itself is gone from Kubernetes.
 		pod_present.store(false, Ordering::SeqCst);
-		assert!(matches!(
-			restarted_scope.read_pod_guard(&pname, "new-uid").unwrap(),
-			None
-		));
+		assert!(
+			restarted_scope
+				.read_pod_guard(&pname, "new-uid")
+				.unwrap()
+				.is_none()
+		);
 		assert!(matches!(
 			restarted_scope.look(op_new_1, false).await.unwrap(),
 			Look::Unconfirmed(_)

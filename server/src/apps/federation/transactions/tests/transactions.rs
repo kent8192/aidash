@@ -1,11 +1,13 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 #[path = "transactions/review.rs"]
 mod review;
 
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_server::database::fixture::PoolFixture as _;
 use chrono::{Duration, Utc};
+use common::native_application as fixture;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,9 +22,7 @@ async fn node(f: &aidash_server::federation::Federation) -> String {
 #[case::agent_denied(true)]
 #[tokio::test]
 async fn paired_subject_completion_preserves_the_stored_execution_chain(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] denied: bool,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator, participant};
@@ -224,9 +224,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 #[case::revoked_after_admission(1, "COMMIT", 1)]
 #[tokio::test]
 async fn subject_transaction_admission_preserves_only_accepted_obligations(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] steps_before_revocation: usize,
 	#[case] decision: &str,
 	#[case] revision: i64,
@@ -332,9 +330,7 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 #[rstest::rstest]
 #[tokio::test]
 async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::{Error, transactions::coordinator};
 	let (f, url, schema) = fixture.runtime.parts();
@@ -438,9 +434,7 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 #[case::removed_disclosure_permission("transaction.disclose", 202)]
 #[tokio::test]
 async fn subject_transaction_requires_all_authority_before_persisting_a_manifest(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] denied: &str,
 	#[case] expected: u16,
 ) {
@@ -502,9 +496,7 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 #[rstest::rstest]
 #[tokio::test]
 async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_authority(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::transactions::coordinator;
 	let (f, url, schema) = fixture.runtime.parts();
@@ -612,9 +604,7 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 #[rstest::rstest]
 #[tokio::test]
 async fn authority_control_does_not_unlock_ordinary_mutations(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator};
 	let (f, url, schema) = fixture.runtime.parts();
@@ -732,9 +722,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 #[case::browser_context(true)]
 #[tokio::test]
 async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 	#[case] browser: bool,
 ) {
 	use aidash_server::transactions::coordinator;

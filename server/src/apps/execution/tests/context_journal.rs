@@ -1,7 +1,7 @@
 //! The Context Journal is authoritative; `runs.context` is its lossy projection.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/fixtures.rs"]
-mod common;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 
 use aidash_application::ports::execution::ExecutionStore;
 use aidash_application::ports::journal_export::JournalSource;
@@ -10,6 +10,7 @@ use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
 	recovery::{Attempt, Outcome, Settlement, Stage, SummaryAllowance, SummaryScope},
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::{
 	database::lock_order::LockResource, domain::Run, federation::Federation, store::Store,
 };
@@ -1105,8 +1106,8 @@ async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
 	cleanup(f, &url, &schema).await;
 }
 
-#[path = "support/late_subnode.rs"]
-mod late_subnode;
+#[allow(unused_imports)]
+use aidash_server_test_support::late_subnode;
 
 async fn released(store: &Store, run: Uuid) -> bool {
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
@@ -1325,6 +1326,14 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 				update
 					.value(reinhardt::query::Alias::new("phase"), "FAILED")
 					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
 							.eq(reinhardt::query::Expr::value(run.id)),
@@ -1347,6 +1356,14 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 			|update| {
 				update
 					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+					)
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
 							.eq(reinhardt::query::Expr::value(run.id)),

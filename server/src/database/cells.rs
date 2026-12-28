@@ -7,7 +7,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, panic::Location, sync::Arc};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 
 #[derive(Clone, Default)]
@@ -93,7 +93,7 @@ impl CrossCellPlan {
 			reserve(&participants).await?
 		};
 		for (cell, (role, pool)) in self.others {
-			match pool.begin(scope).await {
+			match pool.open_unlent(scope, false, Location::caller()).await {
 				Ok(tx) => prepared.guards.push(CellGuard {
 					cell,
 					role,
@@ -117,7 +117,7 @@ impl CrossCellPlan {
 	) -> Result<(native::Transaction, CrossCellPrepared)> {
 		let pool = self.home.1.clone();
 		let prepared = self.open(scope).await?;
-		match pool.begin(scope).await {
+		match pool.open_unlent(scope, false, Location::caller()).await {
 			Ok(tx) => Ok((tx, prepared)),
 			Err(error) => {
 				if let Err(rollback) = prepared.rollback_all().await {
@@ -384,6 +384,7 @@ impl CrossCellCoordinator {
 impl Cells {
 	pub(crate) async fn tenant_placements(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		directory: &Pool,
 		tenant: &str,
 	) -> Result<TenantPlacements> {
@@ -393,12 +394,16 @@ impl Cells {
 				nodes: BTreeMap::new(),
 			});
 		}
-		TenantPlacements::read(directory, tenant).await
+		TenantPlacements::read(outside, directory, tenant).await
 	}
 }
 
 impl TenantPlacements {
-	pub(crate) async fn read(directory: &Pool, tenant: &str) -> Result<Self> {
+	pub(crate) async fn read(
+		outside: &mut aidash_application::OutsideTx,
+		directory: &Pool,
+		tenant: &str,
+	) -> Result<Self> {
 		// The original Tenant tombstone is independent of the destination's
 		// mirrored policy. A surviving local credential cannot resurrect it.
 		let deleted = Query::select()
@@ -425,7 +430,7 @@ impl TenantPlacements {
 			.and_where(Expr::col(("tenants", "name")).eq(tenant))
 			.to_string(PostgresQueryBuilder);
 		let rows = native::query(&sql)
-			.fetch_all(directory.in_scope(&TenancyScope::tenant(tenant)?))
+			.fetch_all(directory.in_scope_with(outside, &TenancyScope::tenant(tenant)?))
 			.await?;
 		let first = rows
 			.first()
@@ -505,27 +510,32 @@ impl Cells {
 	#[cfg(test)]
 	pub(crate) async fn work(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		directory: &Pool,
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<Pool> {
-		Ok(self.work_with_home(directory, tenant, data).await?.0)
+		Ok(self
+			.work_with_home(outside, directory, tenant, data)
+			.await?
+			.0)
 	}
 
 	/// Defer connecting to home. A Node-owned bearer can authorize a local
 	/// read even while the authority for Tenant-wide sessions is offline.
 	pub(crate) async fn work_with_home(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		directory: &Pool,
 		tenant: &str,
 		data: Data<'_>,
 	) -> Result<(Pool, Placement)> {
-		let placement = resolve(directory, tenant, data).await?;
+		let placement = resolve(outside, directory, tenant, data).await?;
 		let pool = self.pool(directory, &placement.cell).await?;
 		if let Data::TenantAndNode(node) = data
 			&& (placement.moved || placement.home.is_some())
 		{
-			verify_active(&pool, tenant, node).await?;
+			verify_active(outside, &pool, tenant, node).await?;
 		}
 		Ok((pool, placement))
 	}
@@ -546,6 +556,7 @@ impl Cells {
 	/// Tenant and never accept a retained source row as proof of placement.
 	pub(crate) async fn thread(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		directory: &Pool,
 		tenant: &str,
 		thread: uuid::Uuid,
@@ -558,7 +569,7 @@ impl Cells {
 			.to_string(PostgresQueryBuilder);
 		let mut candidates = BTreeMap::<String, Vec<String>>::new();
 		for row in native::query(&claims)
-			.fetch_all(directory.in_scope(&scope))
+			.fetch_all(directory.in_scope_with(outside, &scope))
 			.await?
 		{
 			candidates
@@ -582,8 +593,12 @@ impl Cells {
 						.and_where(Expr::col("id").eq(Expr::value(thread)))
 						.and_where(Expr::col("node").is_in(nodes))
 						.to_string(PostgresQueryBuilder);
-					let found: Option<String> = native::query_scalar(&sql)
-						.scalar_optional(pool.in_scope(&scope))
+					let found: Option<String> =
+						super::run_owner(super::run_root(async |outside| {
+							native::query_scalar(&sql)
+								.scalar_optional(pool.in_scope_with(outside, &scope))
+								.await
+						}))
 						.await?;
 					Ok::<_, Error>((cell, found))
 				}
@@ -601,7 +616,7 @@ impl Cells {
 			.await?;
 		match outcome {
 			Ok((cell, node)) => {
-				let placement = resolve(directory, tenant, Data::Node(&node)).await?;
+				let placement = resolve(outside, directory, tenant, Data::Node(&node)).await?;
 				if placement.cell != cell {
 					return Err(Error::Unavailable("Thread placement changed".into()));
 				}
@@ -750,7 +765,12 @@ impl Placement {
 	}
 }
 
-pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Result<()> {
+pub(crate) async fn verify_active(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+	node: &str,
+) -> Result<()> {
 	let scope = TenancyScope::tenant(tenant)?;
 	let sql = Query::select()
 		.column(Alias::new("phase"))
@@ -760,7 +780,7 @@ pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Resu
 		.and_where(Expr::col("phase").eq("active"))
 		.to_string(PostgresQueryBuilder);
 	if native::query(&sql)
-		.fetch_optional(pool.in_scope(&scope))
+		.fetch_optional(pool.in_scope_with(outside, &scope))
 		.await?
 		.is_none()
 	{
@@ -771,10 +791,15 @@ pub(crate) async fn verify_active(pool: &Pool, tenant: &str, node: &str) -> Resu
 	Ok(())
 }
 
-pub(crate) async fn resolve(directory: &Pool, tenant: &str, data: Data<'_>) -> Result<Placement> {
+pub(crate) async fn resolve(
+	outside: &mut aidash_application::OutsideTx,
+	directory: &Pool,
+	tenant: &str,
+	data: Data<'_>,
+) -> Result<Placement> {
 	let scope = TenancyScope::tenant(tenant)?;
 	directory
-		.atomic(&scope, async |tx| {
+		.atomic_with(outside, &scope, async |tx| {
 			let mut query = Query::select();
 			query
 				.column((Alias::new("tenants"), Alias::new("home_cell")))
@@ -841,12 +866,15 @@ pub(crate) async fn command_pool(url: &str) -> Result<Pool> {
 
 /// One-shot Tenant commands open just the work pool on the authoritative home.
 pub(crate) async fn command_home(
+	outside: &mut aidash_application::OutsideTx,
 	settings: &crate::config::settings::ProjectSettings,
 	default_url: &str,
 	tenant: &str,
 ) -> Result<Pool> {
 	let directory = command_pool(default_url).await?;
-	let home = resolve(&directory, tenant, Data::Tenant).await?.cell;
+	let home = resolve(outside, &directory, tenant, Data::Tenant)
+		.await?
+		.cell;
 	if home == "default" {
 		return Ok(directory);
 	}
@@ -861,6 +889,7 @@ mod tests {
 	use crate::apps::identity::repositories::standing_instructions::{
 		self as instructions, Target,
 	};
+	use crate::database::fixture::PoolFixture as _;
 	use aidash_domain::nodes::NodeName;
 
 	#[rstest::rstest]
@@ -889,18 +918,33 @@ mod tests {
 			.unwrap();
 		admin.commit().await.unwrap();
 
-		let refused = cells
-			.work(&directory, "placed", Data::TenantAndNode(node.as_str()))
-			.await;
+		let refused = crate::database::test_root(async |outside| {
+			cells
+				.work(
+					outside,
+					&directory,
+					"placed",
+					Data::TenantAndNode(node.as_str()),
+				)
+				.await
+		})
+		.await;
 		assert!(matches!(refused, Err(Error::Conflict(_))));
 		let node_target = Target::Node(node.as_str());
 		for (where_to, target, text) in [
 			(Data::Tenant, Target::Tenant, "home only"),
 			(Data::Node(node.as_str()), node_target, "node only"),
 		] {
-			let pool = cells.work(&directory, "placed", where_to).await.unwrap();
-			pool.atomic(&scope, async |tx| {
-				instructions::set(tx, "placed", target, text, 0, "operator").await
+			let pool = crate::database::test_root(async |outside| {
+				cells.work(outside, &directory, "placed", where_to).await
+			})
+			.await
+			.unwrap();
+			crate::database::test_root(async |outside| {
+				pool.atomic_with(outside, &scope, async |tx| {
+					instructions::set(tx, "placed", target, text, 0, "operator").await
+				})
+				.await
 			})
 			.await
 			.unwrap();
@@ -1280,35 +1324,43 @@ mod tests {
 		let second_pool = second.pool().await;
 		let home_pool = home.pool().await;
 		for pool in [&second_pool, &home_pool] {
-			let refused = pool
-				.atomic(&scope, async |tx| {
+			let refused = crate::database::test_root(async |outside| {
+				pool.atomic_with(outside, &scope, async |tx| {
 					Cells::require_local_tenant_home(tx, "two-cell-tenant").await
 				})
-				.await;
+				.await
+			})
+			.await;
 			assert!(matches!(refused, Err(Error::Conflict(_))));
 		}
 
 		// The server with Directory access resolves Home Cell A and writes
 		// authoritatively there.
 		let server_cells = Cells::new([("second".to_owned(), second.url.clone())]);
-		let resolved = server_cells
-			.work(&home_pool, "two-cell-tenant", Data::Tenant)
-			.await
-			.unwrap();
-		resolved
-			.atomic(&scope, async |tx| {
-				instructions::set(
-					tx,
-					"two-cell-tenant",
-					Target::Tenant,
-					"from server",
-					0,
-					"op",
-				)
+		let resolved = crate::database::test_root(async |outside| {
+			server_cells
+				.work(outside, &home_pool, "two-cell-tenant", Data::Tenant)
 				.await
-			})
-			.await
-			.unwrap();
+		})
+		.await
+		.unwrap();
+		crate::database::test_root(async |outside| {
+			resolved
+				.atomic_with(outside, &scope, async |tx| {
+					instructions::set(
+						tx,
+						"two-cell-tenant",
+						Target::Tenant,
+						"from server",
+						0,
+						"op",
+					)
+					.await
+				})
+				.await
+		})
+		.await
+		.unwrap();
 		let mut check = home.begin_in(&scope).await;
 		assert_eq!(
 			instructions::get(&mut *check, "two-cell-tenant", Target::Tenant)

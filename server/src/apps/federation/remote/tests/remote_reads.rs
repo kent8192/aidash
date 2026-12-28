@@ -1,12 +1,12 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
-use http::Method;
-#[path = "../../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_server::harness::Harness;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
 use common::upstream_fixtures;
 use common::*;
 use futures_util::StreamExt;
+use http::Method;
 use reinhardt::ServerRouter as Router;
 use serde_json::{Value, json};
 use std::sync::{
@@ -41,34 +41,24 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 	let endpoint = model_server.url.clone();
 	let (a_policy, token, task) = bootstrap(&a, &a_app, &endpoint).await;
 	let (b_policy, b_token, _) = bootstrap(&b, &b_app, "http://localhost:1").await;
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		b.registry
-			.get(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"research",
-				"1.0.0",
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(
+		&b.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		"research",
+		"1.0.0",
+	)
+	.await;
 	entry.id = "remote-only".into();
 	entry.binding_normalization = None;
 	entry
 		.description
 		.insert("en".into(), "remote-private-metadata".into());
-	aidash_server::database::test_root(async |outside| {
-		b.registry
-			.register(
-				outside,
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry,
-			)
-			.await
-	})
-	.await
-	.unwrap();
+	crate::common::register_entry(
+		&b.registry,
+		&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		entry,
+	)
+	.await;
 	assert_eq!(
 		request(
 			&b_app,
@@ -139,18 +129,13 @@ async fn worker_remote_discovery_dependencies_survive_restart_and_hide_revoked_j
 	// A misconfigured/replaced peer must not substitute different metadata under
 	// an already copied id/version. Simulate that otherwise forbidden mutation.
 	let original = serde_json::to_value(
-		aidash_server::database::test_root(async |outside| {
-			b.registry
-				.get(
-					outside,
-					&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-					"remote-only",
-					"1.0.0",
-				)
-				.await
-		})
-		.await
-		.unwrap(),
+		crate::common::registry_entry(
+			&b.registry,
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"remote-only",
+			"1.0.0",
+		)
+		.await,
 	)
 	.unwrap();
 	let mut altered = original.clone();

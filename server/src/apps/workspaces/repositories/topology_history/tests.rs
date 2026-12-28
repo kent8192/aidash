@@ -1,4 +1,6 @@
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{
@@ -27,6 +29,11 @@ use reinhardt::query::{
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
+
+const FIRST_FIFTY: HistoryQuery = HistoryQuery {
+	cursor: None,
+	limit: Some(50),
+};
 
 async fn setup_store_and_users(
 	database: &DatabaseFixture,
@@ -297,6 +304,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -320,6 +328,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					reason: None,
 				}],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -337,6 +346,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				revision: Some(1),
 				participants: vec![],
 				deliveries: vec![],
+				follow_ups: vec![],
 				history: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p2".into(),
@@ -404,6 +414,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -447,6 +458,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 					},
 				],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: Some(topo_v1.clone()),
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -464,6 +476,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 				revision: Some(2),
 				participants: vec![],
 				deliveries: vec![],
+				follow_ups: vec![],
 				history: vec![],
 				topology: Some(topo_v2.clone()),
 				item_id: "p2".into(),
@@ -527,15 +540,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 
 	// Authorized viewer sees full reconstructed frames at both sequences.
 	let mut alice_access = Access::begin(&store, &alice).await.unwrap();
-	let alice_page = history(
-		&mut alice_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let alice_page = history(&mut alice_access, card.id, FIRST_FIFTY).await;
 	let alice_page = alice_access.finish(alice_page).await.unwrap();
 	assert!(alice_page.initial.work_queues.is_empty());
 	assert_eq!(alice_page.events.len(), 2);
@@ -594,15 +599,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		.unwrap();
 
 	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	assert_eq!(
 		bob_page.events[1].snapshot.work_queues[0].items[0].summary,
@@ -637,15 +634,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		.unwrap();
 
 	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	let bob_p1 = &bob_page.events[1].snapshot.work_queues[0].items[0];
 	assert_eq!(bob_p1.child_task_id, None);
@@ -688,15 +677,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		.unwrap();
 
 	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
-	let denied = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let denied = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let denied = bob_access.finish(denied).await;
 	assert!(matches!(denied, Err(crate::Error::NotFound(_))));
 }
@@ -786,6 +767,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			generation: 1,
 		}),
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: None,
 			attempts: 2,
@@ -793,6 +775,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 			revision: Some(1),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![],
 			topology: None,
 			item_id: "p1".into(),
@@ -1066,6 +1049,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 1".into()),
 			attempts: 1,
@@ -1073,6 +1057,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			revision: Some(1),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![],
 			topology: Some(topo_v1.clone()),
 			item_id: "p1".into(),
@@ -1134,6 +1119,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Wave 2".into()),
 			attempts: 0,
@@ -1141,6 +1127,7 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 			revision: Some(2),
 			participants: vec![],
 			deliveries: vec![],
+			follow_ups: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "enqueue".into(),
@@ -1251,28 +1238,12 @@ async fn replay_withholds_hidden_conductor_run_and_preserves_intermediate_deltas
 		.unwrap();
 
 	let mut alice_access = Access::begin(&store, &alice).await.unwrap();
-	let alice_page = history(
-		&mut alice_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let alice_page = history(&mut alice_access, card.id, FIRST_FIFTY).await;
 	let alice_page = alice_access.finish(alice_page).await.unwrap();
 	assert_eq!(alice_page.events.len(), 4);
 
 	let mut bob_access = Access::begin(&store, &bob).await.unwrap();
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	// run_2 mark is omitted; run_1, execution.updated, and run_3 marks remain.
 	assert_eq!(bob_page.events.len(), 3);
@@ -1451,6 +1422,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![
 			ManifestEntry {
 				wave_name: Some("Pages".into()),
@@ -1494,6 +1466,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					},
 				],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: None,
 				item_id: "p1".into(),
 				wave: "wave-1".into(),
@@ -1528,6 +1501,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 					reason: Some("SECRET_PARTIAL_FAIL".into()),
 				}],
 				deliveries: vec![],
+				follow_ups: vec![],
 				topology: None,
 				item_id: "p_partial".into(),
 				wave: "wave-1".into(),
@@ -1567,15 +1541,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 
 	// Alice sees full details including wrapped message-derived errors and history.
 	let mut alice_access = Access::begin(&store, &alice).await.unwrap();
-	let alice_page = history(
-		&mut alice_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let alice_page = history(&mut alice_access, card.id, FIRST_FIFTY).await;
 	let alice_page = alice_access.finish(alice_page).await.unwrap();
 	let alice_items = &alice_page.events[0].snapshot.work_queues[0].items;
 	assert_eq!(
@@ -1712,15 +1678,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	assert!(visible.summary.is_none() && visible.error.is_none());
 	assert!(visible.history.is_empty() && visible.wait_reason.is_none());
 	assert!(visible.acp.is_none());
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	let bob_p1 = &bob_page.events[0].snapshot.work_queues[0].items[0];
 	assert_eq!(bob_p1.child_task_id, Some(child_1.id));
@@ -1776,15 +1734,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	assert!(visible.summary.is_none() && visible.error.is_none());
 	assert!(visible.history.is_empty() && visible.wait_reason.is_none());
 	assert!(visible.acp.is_none());
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	let bob_items = &bob_page.events[0].snapshot.work_queues[0].items;
 	assert_eq!(bob_items[0].summary, None);
@@ -1834,15 +1784,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	assert!(visible.summary.is_none() && visible.error.is_none());
 	assert!(visible.history.is_empty() && visible.wait_reason.is_none());
 	assert!(visible.acp.is_none());
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	let bob_p1 = &bob_page.events[0].snapshot.work_queues[0].items[0];
 	assert_eq!(bob_p1.summary, None);
@@ -2124,6 +2066,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		sign_in_hold: None,
 		outage_hold: None,
 		profile_holds: Vec::new(),
+		evidence_gates_retired: false,
 		items: vec![ManifestEntry {
 			wave_name: Some("Pages".into()),
 			attempts: 1,
@@ -2144,6 +2087,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 				},
 			],
 			deliveries: vec![d_trans.clone(), d_col_undecided.clone()],
+			follow_ups: vec![],
 			history: vec![QueueEvent {
 				seq: 1,
 				operation: "deliver".into(),
@@ -2211,15 +2155,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 
 	// Alice sees all historical frames with exact delivery states as of each frame.
 	let mut alice_access = Access::begin(&store, &alice).await.unwrap();
-	let alice_page = history(
-		&mut alice_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let alice_page = history(&mut alice_access, card.id, FIRST_FIFTY).await;
 	let alice_page = alice_access.finish(alice_page).await.unwrap();
 	let q_marks: Vec<_> = alice_page
 		.events
@@ -2274,15 +2210,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		.await
 		.unwrap();
 	assert!(live[0].items[0].deliveries.is_empty());
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	for mark in bob_page
 		.events
@@ -2325,15 +2253,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		.await
 		.unwrap();
 	assert!(live[0].items[0].deliveries.is_empty());
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	assert!(
 		bob_page.events.last().unwrap().snapshot.work_queues[0].items[0]
@@ -2374,15 +2294,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		.await
 		.unwrap();
 	assert_eq!(live[0].items[0].deliveries, vec![d_trans.clone()]);
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	for mark in bob_page
 		.events
@@ -2424,15 +2336,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		live[0].items[0].deliveries,
 		vec![d_trans.clone(), d_col_rejected.clone()]
 	);
-	let bob_page = history(
-		&mut bob_access,
-		card.id,
-		HistoryQuery {
-			cursor: None,
-			limit: Some(50),
-		},
-	)
-	.await;
+	let bob_page = history(&mut bob_access, card.id, FIRST_FIFTY).await;
 	let bob_page = bob_access.finish(bob_page).await.unwrap();
 	assert_eq!(
 		bob_page.events.last().unwrap().snapshot.work_queues[0].items[0].deliveries,

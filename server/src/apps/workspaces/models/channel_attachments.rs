@@ -244,6 +244,36 @@ impl ChannelAttachment {
 		Ok(files)
 	}
 
+	/// Read exactly the ordered files bound by the sender's approved exchange.
+	/// A missing or replaced source cannot become a partial recipient message.
+	pub(crate) async fn exchange_source(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		sender: &str,
+		held: &aidash_domain::agent_result::DeferredExchange,
+	) -> Result<Vec<Self>> {
+		let mut files = Self::objects()
+			.filter(Self::field_tenant().eq(tenant.to_owned()))
+			.filter(Self::field_message_key().eq(Some(held.source)))
+			.filter(Self::field_planned_completion().eq(Some(held.exchange)))
+			.filter(Self::field_uploaded_by().eq(sender.to_owned()))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		files.sort_by_key(|file| file.position);
+		if files.is_empty()
+			|| files
+				.iter()
+				.map(|file| file.id)
+				.ne(held.attachments.iter().copied())
+		{
+			return Err(Error::Conflict(
+				"The original team file exchange is no longer available.".into(),
+			));
+		}
+		Ok(files)
+	}
+
 	pub(crate) fn exchanged_id(source: Uuid, destination_key: &str) -> Uuid {
 		Uuid::new_v5(&source, destination_key.as_bytes())
 	}

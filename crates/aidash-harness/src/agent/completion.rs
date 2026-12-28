@@ -178,37 +178,6 @@ impl Executor<'_> {
 				}
 			}
 		}
-		if record.is_none()
-			&& last_error.is_none()
-			&& let Some(reason) = evidence.veto()
-		{
-			match self.judge_model(outside, run, agent).await {
-				Ok(_) => {
-					record = Some(VerdictRecord {
-						run_id: run.id,
-						response_epoch: epoch,
-						goal: goal.clone(),
-						judgment: Judgment {
-							verdict: Verdict::NotYet,
-							reason,
-						},
-						model: None,
-						same_family_judge: false,
-						cost_nanocredits: None,
-						judged_at: chrono::Utc::now(),
-						input_digest: Some(judge_input_digest(evidence, answer, revision)?),
-						identity: None,
-					});
-				}
-				Err(
-					error @ (Error::BudgetExhausted { .. }
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::TransactionPending),
-				) => return Err(error),
-				Err(error) => last_error = Some(error),
-			}
-		}
 		if record.is_none() && last_error.is_none() {
 			while attempt_index < DEFAULT_MAX_PARSE_ATTEMPTS {
 				let pending = PendingJudgment {
@@ -253,7 +222,7 @@ impl Executor<'_> {
 						}));
 						// Never contact Home with a paid result until another worker can recover it.
 						store.checkpoint_goal(run, token).await?;
-						if goal_changed(home, &goal, revision).await? {
+						if goal_changed(outside, home, &goal, revision).await? {
 							self.restart_after_goal_edit(run, token).await?;
 							return Ok(None);
 						}
@@ -304,7 +273,7 @@ impl Executor<'_> {
 				.as_ref()
 				.is_some_and(|identity| identity.goal_revision != revision)
 			{
-				if goal_changed(home, &goal, revision).await? {
+				if goal_changed(outside, home, &goal, revision).await? {
 					self.restart_after_goal_edit(run, token).await?;
 					return Ok(None);
 				}
@@ -319,7 +288,7 @@ impl Executor<'_> {
 			{
 				return self.restart_after_evidence_change(run, token).await;
 			}
-			if record.judgment.verdict != Verdict::NotYet {
+			if matches!(record.judgment.verdict, Verdict::Met | Verdict::Impossible) {
 				run.context.goal_judging.pending = None;
 				run.context.goal_judging.last = Some(Box::new(record.clone()));
 				return Ok(Some(Some(record.judgment)));
@@ -344,73 +313,82 @@ impl Executor<'_> {
 					progress, revision,
 				)));
 			}
-			let budget = progress.budget.as_mut().expect("initialized above");
-			let digest = match &record.input_digest {
-				Some(digest) => digest.clone(),
-				None => judge_input_digest(evidence, answer, revision)?,
-			};
-			let mut verified_reads = evidence.verified_reads.clone();
-			for delivery in &run.context.source_deliveries {
-				verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
-					path: format!("source:{}", delivery.identity.key()),
-					content_digest: delivery.content_digest.clone(),
-				});
-			}
-			for image in &run.context.accepted_page_images {
-				verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
-					path: format!("page:{}:{}", image.origin.source_ref(), image.page),
-					content_digest: format!("{}:{}", image.source_digest, image.page_image),
-				});
-			}
-			// Only host-verified publication content digests count toward
-			// progress (ADR 0238 §4); caller-supplied `OutsideVersion` notes
-			// remain deliverable/validity context only.
-			budget.record_not_yet(
-				&LogicalJudgmentKey {
-					subject: JudgmentSubject::StandaloneRun {
-						run_id: record.run_id,
-					},
-					response_epoch: record.response_epoch,
-					goal_revision: revision,
-					validity: JudgmentValidityFingerprint::parse(digest.as_str())?,
-				},
-				ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
-					evidence: Some(evidence),
-					attachment_digests: &evidence.attachment_digests,
-					verified_reads: &verified_reads,
-					verified_publications: &evidence.verified_publications,
-				}),
-			)?;
-			progress.consecutive_not_yet = budget.stalled();
-			let total_exhausted = budget.total() >= budget.effective_max_total();
-			let stalled = budget.stalled() >= budget.limits().max_stalled;
-			let reason = record.judgment.reason.clone();
-			let source = if record.model.is_none() {
-				"Aidash"
-			} else {
-				"The Goal judge"
-			};
-			progress.last = Some(Box::new(record));
-			record_model_turn(run, answer, &[])?;
-			// The notice keeps the Agent working instead of re-wording a report
-			// of unfinished work (#1496).
-			run.context.push(ContextEvent::GoalFeedback {
-				notice: GoalNotice::NotYetMet {
-					source: source.into(),
-					reason: reason.clone(),
-				},
-			});
-			if !stalled && !total_exhausted {
-				None
-			} else {
-				let message = if total_exhausted {
-					"The Goal has reached its total limit for not yet met verdicts."
-				} else {
-					"The Goal was judged not yet met three times without a change in the recorded evidence."
-				};
+			if record.judgment.verdict == Verdict::ObservationGap {
+				let reason = record.judgment.reason.clone();
+				progress.last = Some(Box::new(record));
+				record_model_turn(run, answer, &[])?;
 				Some(format!(
-					"{message} {reason}\nPlease clarify the Goal or advise how to proceed."
+					"The Goal judge needs your decision. {reason}\nPlease clarify the Goal or advise how to proceed."
 				))
+			} else {
+				let budget = progress.budget.as_mut().expect("initialized above");
+				let digest = match &record.input_digest {
+					Some(digest) => digest.clone(),
+					None => judge_input_digest(evidence, answer, revision)?,
+				};
+				let mut verified_reads = evidence.verified_reads.clone();
+				for delivery in &run.context.source_deliveries {
+					verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
+						path: format!("source:{}", delivery.identity.key()),
+						content_digest: delivery.content_digest.clone(),
+					});
+				}
+				for image in &run.context.accepted_page_images {
+					verified_reads.push(aidash_domain::goal::evidence::VerifiedReadDigest {
+						path: format!("page:{}:{}", image.origin.source_ref(), image.page),
+						content_digest: format!("{}:{}", image.source_digest, image.page_image),
+					});
+				}
+				// Only host-verified publication content digests count toward
+				// progress (ADR 0238 §4); caller-supplied `OutsideVersion` notes
+				// remain deliverable/validity context only.
+				budget.record_not_yet(
+					&LogicalJudgmentKey {
+						subject: JudgmentSubject::StandaloneRun {
+							run_id: record.run_id,
+						},
+						response_epoch: record.response_epoch,
+						goal_revision: revision,
+						validity: JudgmentValidityFingerprint::parse(digest.as_str())?,
+					},
+					ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+						evidence: Some(evidence),
+						attachment_digests: &evidence.attachment_digests,
+						verified_reads: &verified_reads,
+						verified_publications: &evidence.verified_publications,
+					}),
+				)?;
+				progress.consecutive_not_yet = budget.stalled();
+				let total_exhausted = budget.total() >= budget.effective_max_total();
+				let stalled = budget.stalled() >= budget.limits().max_stalled;
+				let reason = record.judgment.feedback();
+				let source = if record.model.is_none() {
+					"Aidash"
+				} else {
+					"The Goal judge"
+				};
+				progress.last = Some(Box::new(record));
+				record_model_turn(run, answer, &[])?;
+				// The notice keeps the Agent working instead of re-wording a report
+				// of unfinished work (#1496).
+				run.context.push(ContextEvent::GoalFeedback {
+					notice: GoalNotice::NotYetMet {
+						source: source.into(),
+						reason: reason.clone(),
+					},
+				});
+				if !stalled && !total_exhausted {
+					None
+				} else {
+					let message = if total_exhausted {
+						"The Goal has reached its total limit for not yet met verdicts."
+					} else {
+						"The Goal was judged not yet met three times without a change in the recorded evidence."
+					};
+					Some(format!(
+						"{message} {reason}\nPlease clarify the Goal or advise how to proceed."
+					))
+				}
 			}
 		} else if let Some(reason) = hold_reason {
 			candidate = run.clone();
@@ -1012,6 +990,30 @@ pub(super) fn record_completion_tool(
 			at: chrono::Utc::now(),
 			failure: Some(failure),
 		});
+	}
+	if operation == Some("file_read")
+		&& output.get("encoding").and_then(Value::as_str) == Some("utf8")
+		&& let Some(drive_node) = call
+			.arguments
+			.get("drive")
+			.and_then(|d| d.get("node"))
+			.and_then(Value::as_str)
+		&& let Some(file_obj) = output.get("file")
+		&& let Ok(file) = serde_json::from_value::<aidash_domain::drive::File>(file_obj.clone())
+		&& let Ok(bytes) = u64::try_from(file.size)
+		&& let Some(start) = output.get("offset").and_then(Value::as_u64)
+		&& let Some(content) = output.get("content").and_then(Value::as_str)
+	{
+		let end = start.saturating_add(content.len() as u64).min(bytes);
+		context.record_drive_text_read(
+			drive_node.to_owned(),
+			file.path,
+			file.added_in_version,
+			file.digest,
+			bytes,
+			start,
+			end,
+		);
 	}
 }
 

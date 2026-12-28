@@ -7,24 +7,25 @@
 //! without asking the second Node: its silence or its deletion hides nothing.
 //! Delegation and admission still reach that Node.
 use aidash_application::tenancy::TEST_FIXTURE;
-use aidash_server::database::test_root;
-use common::upstream_fixtures;
-use futures_util::{FutureExt, future::BoxFuture};
-use std::{
-	sync::{Arc, Mutex},
-	time::Duration,
-};
-use upstream_fixtures::{async_upstream, reply};
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_domain::nodes::{NodeAddress, NodeName};
+use aidash_server::database::fixture::PoolFixture as _;
+use aidash_server::database::test_root;
 use aidash_server::{
 	domain::{Run, Task},
 	federation::Federation,
 	harness::Harness,
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::upstream_fixtures;
 use common::*;
+use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+use upstream_fixtures::{async_upstream, reply};
 use uuid::Uuid;
 
 /// What the scripted model does, decided from the transcript it is sent so
@@ -339,17 +340,11 @@ async fn world(provider: Provider) -> World {
 	// An Agent that only the second Node offers. The Tenant approves it, and
 	// everything it depends on, there.
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut entry = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut entry = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	entry.id = "sibling-agent".into();
 	entry.capabilities = vec!["sibling.discovery".into()];
 	entry.binding_normalization = None;
-	test_root(async |outside| f.registry.register(outside, &tenant, entry.clone()).await)
-		.await
-		.unwrap();
+	crate::common::register_entry(&f.registry, &tenant, entry.clone()).await;
 	approve_agent_on(&f, "acme", &entry, &sibling).await;
 	World {
 		f,

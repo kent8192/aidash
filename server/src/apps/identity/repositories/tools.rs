@@ -593,6 +593,17 @@ fn resolve_conducted_authority(
 		shape.can_be_asked |= saved.runtime.work.has_open_ask(id);
 		return (member.allowance.clone(), Some(tools), Some(shape));
 	}
+	if let Some(producer) = saved.follow_up_producer_for_task(task_id) {
+		let allowance = saved
+			.runtime
+			.allowances
+			.get(producer)
+			.cloned()
+			.unwrap_or(fallback);
+		// Delivery Follow-up Tasks run short-lived without nested follow-ups,
+		// queue enqueues, or team routing tools (ADR 0274).
+		return (allowance, Some(vec!["task_outcome"]), None);
+	}
 	if let Some(id) = crate::authorization::execution::conductor::work_queues::participant_for_task(
 		&saved.runtime,
 		task_id,
@@ -742,6 +753,7 @@ mod tests {
 				why: "Process pages independently.".into(),
 				fold_verification: None,
 			}],
+			duties: vec![],
 			entry_points: vec!["feeder".into()],
 			exit_points: vec!["sink".into()],
 			why_entry_exit: "The feeder submits pages and the sink accepts the output.".into(),
@@ -963,6 +975,7 @@ mod tests {
 					fold_verification: None,
 				},
 			],
+			duties: vec![],
 			entry_points: vec!["feeder".into()],
 			exit_points: vec!["collector".into()],
 			why_entry_exit: "feeder feeds q1, q1 delivers to q2, q2 delivers to collector.".into(),

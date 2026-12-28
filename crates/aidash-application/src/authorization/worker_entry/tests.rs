@@ -162,6 +162,36 @@ impl WorkerEntryRepository<Scope> for Repository {
 		Ok(Uuid::from_u128(42))
 	}
 }
+/// An entry whose scope outlives the root it was opened on, so that a test can
+/// see when it closes.
+struct Entered {
+	scope: Scope,
+	agent: AuthorizedRunTarget,
+	remote: bool,
+	scratch_space_id: Option<Uuid>,
+}
+impl From<WorkerEntry<'_, Scope>> for Entered {
+	fn from(entry: WorkerEntry<'_, Scope>) -> Self {
+		Self {
+			scope: entry.scope.into_unheld(),
+			agent: entry.agent,
+			remote: entry.remote,
+			scratch_space_id: entry.scratch_space_id,
+		}
+	}
+}
+async fn entered_execution(repository: &Repository, run: &Run) -> Result<Entered> {
+	crate::OutsideTx::test_root(async |outside| {
+		execution(outside, repository, run).await.map(Entered::from)
+	})
+	.await
+}
+async fn entered_delivery(repository: &Repository, run: &RunMetadata) -> Result<Entered> {
+	crate::OutsideTx::test_root(async |outside| {
+		delivery(outside, repository, run).await.map(Entered::from)
+	})
+	.await
+}
 #[rstest]
 #[case::enabled(true, RunControl::Active, true)]
 #[case::disabled(false, RunControl::Active, false)]
@@ -177,10 +207,7 @@ async fn local_execution_authorizes_before_optional_initialization(
 ) {
 	repository.0.lock().unwrap().files = files;
 	run.control = control;
-	let entry =
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await
-			.unwrap();
+	let entry = entered_execution(&repository, &run).await.unwrap();
 	assert!(!entry.remote);
 	let crate::authorization::execution::guard::AuthorizedRunTarget::Internal(admitted) =
 		&entry.agent
@@ -209,13 +236,9 @@ async fn scoped_receivers_keep_their_agent_without_entering_the_local_path(
 ) {
 	repository.0.lock().unwrap().remote = true;
 	let entry = if delivery_only {
-		crate::OutsideTx::test_root(async |outside| {
-			delivery(outside, &repository, &run.metadata()).await
-		})
-		.await
+		entered_delivery(&repository, &run.metadata()).await
 	} else {
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await
+		entered_execution(&repository, &run).await
 	}
 	.unwrap();
 	assert!(entry.remote);
@@ -245,10 +268,7 @@ async fn a_receiving_area_is_bound_only_for_a_run_that_may_still_use_files(
 		state.files = files;
 	}
 	run.control = control;
-	let entry =
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await
-			.unwrap();
+	let entry = entered_execution(&repository, &run).await.unwrap();
 	assert!(entry.remote);
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -268,8 +288,7 @@ async fn a_refused_receiving_area_stops_the_remote_run_before_it_works(
 		state.failure = Some("initialize_remote");
 	}
 	assert!(matches!(
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await,
+		entered_execution(&repository, &run).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().alive, 0);
@@ -285,13 +304,9 @@ async fn runs_without_a_grant_never_execute(
 ) {
 	repository.0.lock().unwrap().local = false;
 	let entry = if delivery_only {
-		crate::OutsideTx::test_root(async |outside| {
-			delivery(outside, &repository, &run.metadata()).await
-		})
-		.await
+		entered_delivery(&repository, &run.metadata()).await
 	} else {
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await
+		entered_execution(&repository, &run).await
 	};
 	// Both name the check. Execution fails the Run, which no person can lift; delivery of a
 	// failure cannot fail again, so it pauses.
@@ -317,11 +332,9 @@ async fn delivery_checks_current_authority_without_decoding_context_or_initializ
 	repository: Repository,
 	run: Run,
 ) {
-	let entry = crate::OutsideTx::test_root(async |outside| {
-		delivery(outside, &repository, &run.metadata()).await
-	})
-	.await
-	.unwrap();
+	let entry = entered_delivery(&repository, &run.metadata())
+		.await
+		.unwrap();
 	assert!(!entry.remote);
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -344,9 +357,7 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 	#[case] last: usize,
 ) {
 	repository.0.lock().unwrap().failure = Some(failure);
-	let result =
-		crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
-			.await;
+	let result = entered_execution(&repository, &run).await;
 	if failure == "scratch" {
 		assert!(
 			matches!(result, Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "scratch_space")
@@ -390,13 +401,7 @@ async fn every_entry_denial_stops_before_effects_and_releases_owned_authority(
 async fn a_receiver_error_never_falls_back_to_local_delivery(repository: Repository, run: Run) {
 	repository.0.lock().unwrap().failure = Some("receiver");
 	assert!(matches!(
-		crate::OutsideTx::test_root(async |outside| delivery(
-			outside,
-			&repository,
-			&run.metadata()
-		)
-		.await)
-		.await,
+		entered_delivery(&repository, &run.metadata()).await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.0.lock().unwrap().calls, vec!["receiver"]);
@@ -414,7 +419,7 @@ async fn cancellation_drops_the_authority_even_when_an_entry_call_is_pending(
 	assert!(
 		tokio::time::timeout(
 			Duration::from_millis(10),
-			crate::OutsideTx::test_root(async |outside| execution(outside, &repository, &run).await)
+			entered_execution(&repository, &run)
 		)
 		.await
 		.is_err()

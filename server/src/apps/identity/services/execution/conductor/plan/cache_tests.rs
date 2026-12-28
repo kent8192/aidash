@@ -14,6 +14,8 @@ use crate::cache::{
 	JournalCache, LatestJournalPointer, SUBNODE_JOURNAL_FORMAT_VERSION, binding_snapshot_key,
 	journal_latest_key, journal_versioned_key,
 };
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_application::ports::authorization::guard::UseRecheckScope;
 use aidash_application::tenancy::TenancyScope;
@@ -482,7 +484,6 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done A".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(queue_topology_doc()),
 							dependencies: vec![],
 							fold_verification: None,
@@ -505,7 +506,6 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 							completion_criteria: "Done B".into(),
 							required_byproducts: vec![],
 							approvals: vec![],
-							duty_observation: None,
 							topology: Some(simple_topology_doc()),
 							dependencies: vec![],
 							fold_verification: None,

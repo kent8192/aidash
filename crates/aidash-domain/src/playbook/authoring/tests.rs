@@ -188,7 +188,7 @@ fn playbook_one_team_save_removes_personal_references_and_execution_text() {
 }
 
 #[test]
-fn playbook_draft_preserves_reusable_evidence_and_strips_concrete_inputs_and_items() {
+fn playbook_draft_strips_retired_evidence_and_concrete_inputs_and_items() {
 	let plan: ActivePlan = serde_json::from_value(json!({
 		"revision": 1,
 		"entries": {
@@ -262,17 +262,11 @@ fn playbook_draft_preserves_reusable_evidence_and_strips_concrete_inputs_and_ite
 			"{concrete} escaped into draft: {encoded_str}"
 		);
 	}
-	let kept = encoded["tasks"][0]["topology"]["load_balancing"][0]["evidence_requirements"]
-		.as_array()
-		.unwrap();
-	assert_eq!(kept.len(), 5, "{kept:#?}");
-	assert_eq!(kept[3]["source"], "$input");
-	assert_eq!(kept[4]["source"], "$input");
-	assert_eq!(kept[4]["participants"], json!(["reader", "reviewer"]));
-	assert_eq!(kept[0]["kind"], "file");
-	assert_eq!(kept[1]["kind"], "command");
-	assert_eq!(kept[2]["kind"], "handoff");
-
+	assert!(
+		encoded["tasks"][0]["topology"]["load_balancing"][0]
+			.get("evidence_requirements")
+			.is_none()
+	);
 	let team_only = draft_team(
 		plan.entries["ocr"].task.topology.as_ref().unwrap(),
 		"Reusable OCR pipeline.",
@@ -284,5 +278,5 @@ fn playbook_draft_preserves_reusable_evidence_and_strips_concrete_inputs_and_ite
 	);
 	let team_json = serde_json::to_string(&team_only).unwrap();
 	assert!(!team_json.contains("private-secret-input.pdf"));
-	assert!(team_json.contains("check-page"));
+	assert!(!team_json.contains("check-page"));
 }

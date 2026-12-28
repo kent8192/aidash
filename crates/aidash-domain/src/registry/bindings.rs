@@ -656,6 +656,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::MODULAR_GUIDE_VERSION
 						| conductor::REQUESTS_VERSION
 						| conductor::DECISIONS_VERSION
 						| conductor::BREAKER_HOLD_VERSION
@@ -687,10 +688,10 @@ impl Entry {
 	// `capability_unload@1.0.0`) recorded in earlier immutable Agent
 	// normalizations so persisted BindingSnapshots remain verifiable across
 	// upgrades (ADR 0268, ADR 0272).
-	fn pin_historical_exposure(
+	fn pin_historical_exposure<'saved>(
 		node: &str,
 		bindings: &mut Vec<NormalizedBinding>,
-		saved_version: impl Fn(&str) -> Option<&str>,
+		saved_version: impl Fn(&str) -> Option<&'saved str>,
 	) {
 		for (id, historical) in [
 			("aidash.capability_search", &["1.0.0"][..]),
@@ -1232,8 +1233,10 @@ impl QualifiedRef {
 			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
 			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				// Fold Verification adds to the schemas embedded by the two plan tools.
-				"topology_apply" | "topology_check" | "task_plan_apply" => "1.5.0",
+				// Fold Verification (ADR 0271) and Duty Seats (ADR 0266) add to the schemas
+				// embedded by the two plan tools.
+				"topology_check" | "task_plan_apply" => "1.6.0",
+				"topology_apply" => "1.5.0",
 				"subnode_task" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "file_read"
 				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose" => "1.3.0",
@@ -1998,6 +2001,11 @@ impl BindingSnapshot {
 						&& binding.identity.registry_deployment == identity.registry_deployment
 						&& binding.identity.id == identity.id
 						&& matches!(binding.identity.version.as_str(), "1.0.0" | "1.1.0"))
+						|| (*name == "capability_search"
+							&& binding.identity.registry_deployment
+								== identity.registry_deployment
+							&& binding.identity.id == identity.id
+							&& binding.identity.version == "1.0.0")
 						|| (*name == "human_request"
 							&& binding.identity
 								== QualifiedRef {

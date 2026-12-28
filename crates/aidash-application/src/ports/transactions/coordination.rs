@@ -20,7 +20,7 @@ pub trait RecoveryScope: Send {
 		&mut self,
 		outside: &mut crate::OutsideTx,
 		node: &str,
-		phase: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
 	) -> Result<()>;
 	async fn record_error(&mut self, outside: &mut crate::OutsideTx, error: &str) -> Result<()>;
 	/// Release the persistence connection before committing the recovery lease.
@@ -69,7 +69,7 @@ pub trait CoordinatorRepository: Send + Sync {
 		outside: &mut crate::OutsideTx,
 		id: Uuid,
 		node: &str,
-		phase: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
 	) -> Result<()>;
 	async fn scoped(&self, outside: &mut crate::OutsideTx, id: Uuid) -> Result<bool>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;

@@ -1,4 +1,4 @@
-use crate::manage::{ManageFixture, native_server, native_worker};
+use super::manage::{ManageFixture, native_server, native_worker};
 use aidash_server::apps::workspaces::models::Thread;
 use reinhardt::db::orm::Model;
 use rstest::rstest;
@@ -242,7 +242,7 @@ async fn manage_runworker_recovers_durable_work_and_exposes_only_probes(
 		.all_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	assert!(history.iter().any(|row| row.phase == "ABORT"));
+	assert!(history.iter().any(|row| row.phase.as_str() == "ABORT"));
 	assert_eq!(app.probes.get("/live").await.unwrap().status_code(), 200);
 	assert_eq!(app.probes.get("/ready").await.unwrap().status_code(), 200);
 	assert_eq!(

@@ -1,6 +1,6 @@
 use super::*;
-#[path = "../support/isolated.rs"]
-mod isolated;
+#[allow(unused_imports)]
+use aidash_server_test_support::isolated;
 
 #[rstest::fixture]
 fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<Router> {
@@ -144,10 +144,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "PAUSED").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "PAUSED")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await
@@ -185,10 +195,20 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
 					true,
 					|update| {
-						update.value("control", "ACTIVE").and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(run)),
-						);
+						update
+							.value("control", "ACTIVE")
+							.value_expr(
+								reinhardt::query::Alias::new("control_source"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN 'system' ELSE control_source END"),
+							)
+							.value_expr(
+								reinhardt::query::Alias::new("control_revision"),
+								reinhardt::query::Expr::cust("CASE WHEN control IS DISTINCT FROM 'ACTIVE' THEN control_revision + 1 ELSE control_revision END"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(run)),
+							);
 					},
 				)
 				.await
@@ -282,11 +302,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap_with_area(&f, &app, &provider.url).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut agent = aidash_server::database::test_root(async |outside| {
-		f.registry.get(outside, &tenant, "research", "1.0.0").await
-	})
-	.await
-	.unwrap();
+	let mut agent = crate::common::registry_entry(&f.registry, &tenant, "research", "1.0.0").await;
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
 	// Registry history also contains superseded bundles that share poll and

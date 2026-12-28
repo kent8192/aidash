@@ -1,5 +1,7 @@
 //! Exercise the real publication, policy, provider and PostgreSQL commit boundaries.
 use super::*;
+use crate::database::fixture::AccessFixture as _;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::{
 	apps::{
@@ -522,8 +524,8 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(other.version).await.state, "ready");
-	assert_eq!(f.request(first.version).await.state, "pending");
+	assert_eq!(f.request(other.version).await.state.as_str(), "ready");
+	assert_eq!(f.request(first.version).await.state.as_str(), "pending");
 	assert_eq!(f.records("drive_passages").await.len(), 1);
 	assert_eq!(log.lock().unwrap().len(), 41);
 	let (left, right) = tokio::join!(
@@ -537,7 +539,7 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(first.version).await.state, "ready");
+	assert_eq!(f.request(first.version).await.state.as_str(), "ready");
 	assert!(f.prompts("alice").await.is_empty());
 	assert_eq!(f.records("drive_passages").await.len(), 101);
 	assert!(f.records("drive_index_parts").await.is_empty());
@@ -874,7 +876,7 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(previous.version).await.state, "ready");
+	assert_eq!(f.request(previous.version).await.state.as_str(), "ready");
 	let request = f.publish("paused", 2).await;
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
@@ -887,7 +889,7 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		access.finish(result).await,
 		Err(Error::Unavailable(_))
 	));
-	assert_eq!(f.request(request.version).await.state, "pending");
+	assert_eq!(f.request(request.version).await.state.as_str(), "pending");
 	assert_eq!(f.prompts("alice").await[0].retry.attempt, attempt);
 	let expected = if revoke {
 		Authorization {
@@ -919,8 +921,8 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 	))
 	.await
 	.unwrap();
-	assert_eq!(f.request(request.version).await.state, expected);
-	assert_eq!(f.request(previous.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), expected);
+	assert_eq!(f.request(previous.version).await.state.as_str(), "ready");
 	assert_eq!(f.records("drive_entries").await.len(), 3);
 	assert_eq!(f.records("drive_passages").await.len(), 1);
 	let records = f.records("embedding_attempts").await;
@@ -993,8 +995,8 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 			.await
 			.unwrap();
 		assert_eq!(log.lock().unwrap().len(), 4);
-		assert_eq!(f.request(copy.version).await.state, "ready");
-		assert_eq!(f.request(request.version).await.state, "declined");
+		assert_eq!(f.request(copy.version).await.state.as_str(), "ready");
+		assert_eq!(f.request(request.version).await.state.as_str(), "declined");
 	}
 }
 
@@ -1037,7 +1039,7 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	let target = reference("2.0.0");
 	let select = || {
 		test_root(async |outside| {
@@ -1206,7 +1208,7 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	let target = reference("2.0.0");
 	let settings = test_root(async |outside| {
 		embedding_settings_command::set(outside, &f.store.pool, TENANT, target.clone()).await
@@ -1255,4 +1257,40 @@ async fn switch_keeps_even_completed_drive_batches_private_until_activation(
 		.await
 		.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 34);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn exhausted_indexing_requires_explicit_retry_and_rechecks_cost(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let (provider, log) = provider_losing_reply(40).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let first = f.publish("limited", 1).await;
+	for _ in 0..aidash_domain::retry::MAX_FAILURES {
+		let current = f.request(first.version).await;
+		assert_eq!(current.state, IndexState::Pending);
+		crate::database::test_root(async |outside| defer(outside, &f.store, &current).await)
+			.await
+			.unwrap();
+	}
+	let failed = f.request(first.version).await;
+	assert_eq!(failed.state, IndexState::Failed);
+	assert_eq!(failed.attempts, aidash_domain::retry::MAX_FAILURES);
+	// Neither an old selection nor a fresh sweep may spend more.
+	crate::database::test_root(async |outside| process(&f.store, outside, &first).await)
+		.await
+		.unwrap();
+	crate::database::test_root(async |outside| tick(outside, &f.store).await)
+		.await
+		.unwrap();
+	assert!(log.lock().unwrap().is_empty());
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false)
+		.await
+		.unwrap();
+	let retry = confirm(access.tx.as_mut(), drive.id, &grant, first.id).await;
+	access.finish(retry).await.unwrap();
+	let retried = f.request(first.version).await;
+	assert_eq!((retried.state, retried.attempts), (IndexState::Pending, 0));
 }

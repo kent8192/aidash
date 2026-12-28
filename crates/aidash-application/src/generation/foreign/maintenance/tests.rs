@@ -6,6 +6,7 @@ use crate::{
 	},
 };
 use aidash_domain::RunPhase;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rstest::{fixture, rstest};
@@ -183,7 +184,7 @@ impl ForeignGenerationMaintenance for Repository {
 async fn terminate(
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
@@ -227,7 +228,7 @@ impl GenerationTerminalScope for Terminal {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()> {
@@ -243,7 +244,7 @@ impl GenerationTerminalScope for Terminal {
 			.lock()
 			.unwrap()
 			.transitions
-			.push((job.id, status.into()));
+			.push((job.id, status.to_string()));
 		Ok(())
 	}
 }
@@ -432,7 +433,7 @@ async fn peer_cancellation_is_idempotent_even_after_terminal_transition(
 		let mut w = repository.0.lock().unwrap();
 		w.job = Some(test_support::request(9));
 		let mut current = test_support::request(9);
-		current.status = "COMPLETED".into();
+		current.status = GenerationStatus::Completed;
 		w.reloaded = Some(current);
 	}
 	assert!(
@@ -456,7 +457,7 @@ async fn terminal_failure_does_not_commit_or_notify(
 ) {
 	repository.0.lock().unwrap().failure = Some(operation);
 	assert!(
-		matches!(terminate(&repository,&test_support::request(9),"STOPPED").await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
+		matches!(terminate(&repository,&test_support::request(9),GenerationStatus::Stopped).await,Err(Error::Internal(message)) if message==format!("{operation} failed"))
 	);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.commits, 0);

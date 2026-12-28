@@ -1,7 +1,8 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -9,9 +10,7 @@ use uuid::Uuid;
 #[rstest::rstest]
 #[tokio::test]
 async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -126,9 +125,7 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 #[rstest::rstest]
 #[tokio::test]
 async fn a_request_opens_a_thread_whose_root_task_carries_it(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
@@ -195,9 +192,7 @@ async fn a_request_opens_a_thread_whose_root_task_carries_it(
 #[rstest::rstest]
 #[tokio::test]
 async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_attribution(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::harness::Harness;
 	let (f, url, schema) = fixture.runtime.parts();

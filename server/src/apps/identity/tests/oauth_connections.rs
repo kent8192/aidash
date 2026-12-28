@@ -1,7 +1,5 @@
 //! PostgreSQL proof for Connection owner scopes and resource-bound human answers.
 #![allow(clippy::disallowed_methods)] // Disposable fixture access only.
-#[path = "../../execution/tests/support/fixtures.rs"]
-mod common;
 use aidash_application::{
 	oauth_connections::{Owner, Repository},
 	tenancy::TEST_FIXTURE,
@@ -9,7 +7,11 @@ use aidash_application::{
 use aidash_server::apps::identity::repositories::oauth_connections::{
 	NativeRepository, answer_pending,
 };
+use aidash_server::database::fixture::PoolFixture as _;
 use aidash_server::database::test_root;
+#[allow(unused_imports)]
+use aidash_server_test_support::fixtures as common;
+use common::native_application as fixture;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -20,9 +22,7 @@ use uuid::Uuid;
 #[rstest::rstest]
 #[tokio::test]
 async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_chain_root(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -478,9 +478,7 @@ impl aidash_application::ports::oauth::OAuthTokens for FixtureOAuth {
 #[rstest::rstest]
 #[tokio::test]
 async fn oauth_connections_subject_credentials_manage_only_their_persons_connections(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	use aidash_application::provider_credentials::Store as _;
 	use std::sync::Arc;
@@ -758,9 +756,7 @@ mod mcp_connection_owner;
 #[rstest::rstest]
 #[tokio::test]
 async fn oauth_connections_refusal_checkpoint_is_lease_fenced_and_preserves_other_attempts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -887,9 +883,7 @@ mod personal_credentials;
 #[rstest::rstest]
 #[tokio::test]
 async fn oauth_connections_a_person_can_decline_but_not_connect(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
+	#[future(awt)] fixture: common::ApplicationFixture,
 ) {
 	// Arrange
 	let (f, _, _) = fixture.runtime.parts();

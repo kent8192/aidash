@@ -1,5 +1,7 @@
 //! Native authority leases and unchanged PostgreSQL queries implement allowance ports.
-use crate::{authorization::access::Access, federation::Federation, store::Store};
+use crate::{
+	authorization::access::Access, database::native::Open, federation::Federation, store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
@@ -95,16 +97,16 @@ pub(crate) struct NativeProtocolAuthority {
 	/// The Node an inbound request arrived at; `None` for this Node's own work.
 	pub receiver: Option<aidash_domain::nodes::NodeName>,
 }
-struct ReservationLease {
-	access: Access,
+struct ReservationLease<'o> {
+	access: Open<'o, Access>,
 	store: Store,
 }
-struct Lease {
-	reservation: ReservationLease,
+struct Lease<'o> {
+	reservation: ReservationLease<'o>,
 	description: Description,
 }
 #[async_trait]
-impl GenerationProtocolReservation for ReservationLease {
+impl GenerationProtocolReservation for ReservationLease<'_> {
 	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
 		crate::generation::remote::reserve(&mut self.access, &self.store, usage)
 			.await
@@ -121,7 +123,7 @@ impl GenerationProtocolReservation for ReservationLease {
 	}
 }
 #[async_trait]
-impl GenerationProtocolReservation for Lease {
+impl GenerationProtocolReservation for Lease<'_> {
 	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
 		self.reservation.reserve(usage).await
 	}
@@ -133,7 +135,7 @@ impl GenerationProtocolReservation for Lease {
 	}
 }
 #[async_trait]
-impl GenerationProtocolLease for Lease {
+impl GenerationProtocolLease for Lease<'_> {
 	fn description(&self) -> &Description {
 		&self.description
 	}
@@ -209,13 +211,13 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 	fn node_id(&self) -> &str {
 		self.federation.config.deployment.as_str()
 	}
-	async fn leaf(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
+	async fn leaf<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		source: &str,
 		grant: Uuid,
 		admission: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>> {
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>> {
 		let receiver =
 			self.receiver
 				.as_ref()
@@ -233,18 +235,18 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 		.await?;
 		Ok(Box::new(Lease {
 			reservation: ReservationLease {
-				access: access.detach(),
+				access,
 				store: self.federation.store.clone(),
 			},
 			description,
 		}))
 	}
-	async fn grant(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
+	async fn grant<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		source: &str,
 		grant: Uuid,
-	) -> Result<Box<dyn GenerationProtocolLease>> {
+	) -> Result<Box<dyn GenerationProtocolLease + 'o>> {
 		let (access, description) =
 			crate::database::native::Open::lending(outside, async |outside| {
 				crate::authorization::remote::description_lease(
@@ -259,17 +261,17 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 			.split();
 		Ok(Box::new(Lease {
 			reservation: ReservationLease {
-				access: access.detach(),
+				access,
 				store: self.federation.store.clone(),
 			},
 			description,
 		}))
 	}
-	async fn worker(
-		&self,
-		outside: &mut aidash_application::OutsideTx,
+	async fn worker<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		run: &Run,
-	) -> Result<Option<Box<dyn GenerationProtocolReservation>>> {
+	) -> Result<Option<Box<dyn GenerationProtocolReservation + 'o>>> {
 		// Worker admission returns execution configuration, not a grant description.
 		// Its accounting lease does not need or reload that separate description.
 		Ok(crate::authorization::peer::admission::worker_lease(
@@ -280,9 +282,9 @@ impl GenerationProtocolAuthority for NativeProtocolAuthority {
 		.await?
 		.map(|(access, _)| {
 			Box::new(ReservationLease {
-				access: access.detach(),
+				access,
 				store: self.federation.store.clone(),
-			}) as Box<dyn GenerationProtocolReservation>
+			}) as Box<dyn GenerationProtocolReservation + 'o>
 		}))
 	}
 	async fn operation_evidence(

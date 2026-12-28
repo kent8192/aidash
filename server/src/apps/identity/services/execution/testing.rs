@@ -7,6 +7,7 @@ use super::{Access, Error, Federation, Result, conductor};
 use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use aidash_domain::{
 	Run, Task, TaskModel, Thread, nodes::NodeName, registry::EntityRef, run_state::WaitingState,
@@ -65,6 +66,7 @@ pub async fn start_conducted_handoff(
 					playbooks: interaction::StartPlaybooks::Chosen {
 						items: std::slice::from_ref(reference),
 						use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
+						standing_duties: Default::default(),
 					},
 					scratch_space_id: None,
 					correction: None,
@@ -993,7 +995,10 @@ pub async fn recheck_admitting_run(
 	.await;
 	if let Some(failure) = failure {
 		if let Some(id) = failure.retire_binding {
-			SubjectIdentity::retire_binding_opening(&f.store.pool, id).await?;
+			test_root(async |outside| {
+				SubjectIdentity::retire_binding(outside, &f.store.pool, id).await
+			})
+			.await?;
 		}
 		return Err(failure.error);
 	}
@@ -1245,10 +1250,13 @@ pub async fn run_is_writable(f: &Federation, run: Uuid) -> Result<bool> {
 
 /// Exercise both authorization gates without dispatching to the Runner.
 pub async fn check_journal_query(store: &super::Store, run: &Run) -> Result<()> {
-	super::journal_query_access(store, run)
-		.await?
-		.finish(Ok(()))
-		.await
+	test_root(async |outside| {
+		super::journal_query_access(outside, store, run)
+			.await?
+			.finish(Ok(()))
+			.await
+	})
+	.await
 }
 
 /// Transaction-local uncommitted suffix inserted by [`probe_conducted_targets`]
@@ -1360,8 +1368,11 @@ pub async fn seed_saved_task_layer(
 	files: std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<Uuid> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let task = store.task(&scope, task_id).await?;
-	let space = store.thread(&scope, task.thread_id).await?.scratch_space_id;
+	let task = store.task(outside, &scope, task_id).await?;
+	let space = store
+		.thread(outside, &scope, task.thread_id)
+		.await?
+		.scratch_space_id;
 	crate::apps::execution::repositories::task_pods::seed_saved_layer(
 		outside, store, tenant, space, task_id, files,
 	)
@@ -1382,7 +1393,7 @@ pub async fn seed_read_back_event(
 	content: &str,
 ) -> Result<aidash_domain::context::Context> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut run = store.run(&scope, run_id).await?;
+	let mut run = store.run(outside, &scope, run_id).await?;
 	run.context
 		.push(aidash_domain::context::ContextEvent::Tool {
 			call: aidash_domain::provider::ToolCall {

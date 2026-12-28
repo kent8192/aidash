@@ -83,9 +83,9 @@ impl Executor<'_> {
 				previous = run.context.goal_judging.pending.replace(Box::new(pending));
 				if let Err(error) = store.checkpoint_goal(run, token).await {
 					if let Some(reservation) = reservation {
-						reservation.abort().await?;
+						reservation.abort(outside).await?;
 					}
-					visibility.resume().await?;
+					visibility.resume(outside).await?;
 					return Err(error);
 				}
 			}

@@ -23,7 +23,7 @@ impl TenantAdministrations {
 		tenant: String,
 		update: Option<Update>,
 	) -> Result<Instructions> {
-		let home = self.home_for(&actor, &tenant).await?;
+		let home = self.home_for(outside, &actor, &tenant).await?;
 		let administrator = home.administrator(outside, actor, origin, &tenant).await?;
 		let store = &home.runtime.store;
 		let result = store
@@ -96,6 +96,7 @@ impl TenantAdministrations {
 		let (pool, placement) = store
 			.cells
 			.work_with_home(
+				outside,
 				&store.pool,
 				&tenant,
 				crate::database::cells::Data::TenantAndNode(&node),

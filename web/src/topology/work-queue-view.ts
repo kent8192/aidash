@@ -1,5 +1,6 @@
 import type {
   DeliveryView,
+  FollowUpState,
   ManifestEntry,
   QueueItemHistoryEntry,
   QueueItemStatus,
@@ -246,6 +247,27 @@ export function queueWaitReason(
     "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically."
     ? t("wqPlacementWait")
     : reason;
+}
+
+export function countFollowUps(
+  items?: readonly Pick<ManifestEntry, "follow_ups">[],
+): number {
+  if (!items?.length) return 0;
+  let count = 0;
+  for (const item of items) {
+    count += item.follow_ups?.length ?? 0;
+  }
+  return count;
+}
+
+export function formatFollowUpState(
+  state: FollowUpState,
+  t: (key: string) => string,
+): string {
+  if (typeof state === "string") {
+    return translateItemLabel(t, "wqFollowUpState_", state);
+  }
+  return translateItemLabel(t, "wqFollowUpClosed_", state.closed);
 }
 
 export function translateItemLabel(

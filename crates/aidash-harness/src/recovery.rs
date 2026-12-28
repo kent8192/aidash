@@ -25,11 +25,34 @@ const DECIDER: &str = "Decider";
 const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 /// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
 const BUDGET: &str = "Budget";
-/// How long a queue item's Run waits after a Throttle that names no `Retry-After`.
-const THROTTLE_WAIT_SECONDS: i64 = 30;
 /// How often a Run that waits for something else looks again at a shared Outage.
 const UNNAMED_OUTAGE_POLL_SECONDS: i64 = 30;
 
+/// Check at worker entry too. A Retry-After beyond the bound wakes only
+/// to pause, never to send an early request.
+pub async fn pause_exhausted_item(
+	store: &dyn ExecutionRecoveryStore,
+	run: &Run,
+	token: Uuid,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	if run.control != RunControl::Cancelled
+		&& !run.state.failure_delivery()
+		&& run.recovery.item_throttle_exhausted(now)
+	{
+		store
+			.pause(
+				run,
+				token,
+				"Work Queue item throttled for 24 hours",
+				aidash_application::recovery::Pause::ThrottleExhausted,
+				None,
+			)
+			.await?;
+		return Ok(true);
+	}
+	Ok(false)
+}
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
 	if let RunState::Waiting(wait) = &run.state
@@ -139,6 +162,12 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(outside, token).await? else {
 		return Ok(false);
 	};
+	// A delivery already owes Home one specific outcome. Classify it before
+	// generic outage, capacity or worker retries can replace that obligation.
+	if current.state.failure_delivery() {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+		return Ok(false);
+	}
 	// Cancellation stops new work. A transient publication failure after
 	// the completion fence must retry only that saved delivery.
 	let retry_completion = current.context.final_completion.is_some()
@@ -151,21 +180,20 @@ pub async fn recover(
 		// The cancel can commit while the step still runs. Nothing below may
 		// retry, wait or pause then: the Run gives its lease back and delivers
 		// the cancel now instead of when the lease expires (ADR 0123).
-		if current.state.failure_delivery() {
-			retry_failure_delivery(store, &mut current, token, &failure, now).await?;
-		} else {
-			enter_failure_delivery(
-				store,
-				&mut current,
-				token,
-				FailureTarget::Cancelled,
-				&failure,
-				boundary,
-				now,
-			)
-			.await?;
-		}
+		enter_failure_delivery(
+			store,
+			&mut current,
+			token,
+			FailureTarget::Cancelled,
+			&failure,
+			boundary,
+			now,
+		)
+		.await?;
 		return Ok(false);
+	}
+	if !matches!(failure, ExecutionFailure::Throttle { .. }) {
+		current.recovery.clear_item_throttle();
 	}
 	// A saved outcome must not re-enter generic step or inference recovery.
 	// Authority still has its own pause, preserving the underlying wait.
@@ -663,19 +691,24 @@ pub async fn recover(
 		&& !current.state.failure_delivery()
 		&& store.work_queue_item(&current).await?
 	{
-		let delay = retry_after
-			.and_then(|delay| chrono::Duration::from_std(delay).ok())
-			.filter(|delay| *delay > chrono::Duration::zero())
-			.unwrap_or_else(|| chrono::Duration::seconds(THROTTLE_WAIT_SECONDS));
+		current.recovery.throttle_item(now, retry_after);
+		if pause_exhausted_item(store, &current, token, now).await? {
+			return Ok(false);
+		}
+		let retry = current
+			.recovery
+			.retry
+			.clone()
+			.expect("throttle_item schedules retry");
 		apply_and_save(
 			store,
 			&mut current,
 			token,
 			StepObservation::RetryScheduled {
 				retry_kind: RetryKind::Generic,
-				count: attempts - 1,
-				at: now + delay,
-				waits: 0,
+				count: retry.count,
+				at: retry.at,
+				waits: retry.waits,
 				wait_kind: WaitKind::Provider,
 				detail: message.clone(),
 				transient: Some(TransientError::ProviderThrottle),
@@ -883,6 +916,11 @@ async fn retry_failure_delivery(
 	failure: &ExecutionFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
+	});
 	let transition = machine::next(
 		RunSlot::from_run(run),
 		RunEvent::FinishFailureDelivery(Err(failure.delivery_failure())),
@@ -901,6 +939,11 @@ async fn enter_failure_delivery(
 	boundary: BoundaryFailure,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let attempt =
+		aidash_domain::settlement::AttemptId::for_run(run.id, run.context.completion_attempt);
+	run.recovery.failure_delivery_budget.get_or_insert_with(|| {
+		Box::new(aidash_domain::run_state::host_retry::Budget::failure_delivery(attempt, now))
+	});
 	// A could_not the Agent declared before this failure stays the cause, even
 	// if the save that would have recorded it is what failed.
 	let declared_cause = TerminalCause::declared(run.context.task_outcome.as_ref());

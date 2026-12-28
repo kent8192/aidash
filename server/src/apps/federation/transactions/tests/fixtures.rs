@@ -1,13 +1,5 @@
 //! Two native HTTP nodes with disposable databases and controllable network links.
-#[path = "../../../execution/tests/support/administrator.rs"]
-mod administrator;
 use crate::native_database::{DatabaseFixture, DatabaseFuture, database};
-#[path = "../../../execution/tests/support/browser_context.rs"]
-pub(crate) mod browser_context;
-#[path = "../../../execution/tests/support/federation.rs"]
-pub(crate) mod peering;
-#[path = "../../../execution/tests/support/tenant_roots.rs"]
-pub(crate) mod tenant_roots;
 use crate::settings::{process_settings, settings_for};
 use aidash_server::{
 	bootstrap,
@@ -15,6 +7,14 @@ use aidash_server::{
 	federation::Federation,
 	transactions::{Manifest, Status},
 };
+#[allow(unused_imports)]
+use aidash_server_test_support::administrator;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::browser_context;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::federation as peering;
+#[allow(unused_imports)]
+pub(crate) use aidash_server_test_support::tenant_roots;
 use chrono::{Duration, Utc};
 use futures_util::{
 	FutureExt,
@@ -47,7 +47,7 @@ pub fn pair(
 	#[from(node)]
 	#[with("b")]
 	second: BoxFuture<'static, Node>,
-) -> impl Future<Output = Option<Pair>> {
+) -> impl Future<Output = Pair> {
 	Box::pin(async move {
 		let mut a = first.await;
 		let mut b = second.await;
@@ -90,7 +90,7 @@ pub fn pair(
 			]
 		}))
 		.unwrap();
-		Some((a, b, manifest, wa, wb))
+		(a, b, manifest, wa, wb)
 	})
 }
 

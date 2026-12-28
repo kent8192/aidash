@@ -24,7 +24,7 @@ use crate::apps::execution::capabilities::models::egress::{
 use crate::database::native::Transaction;
 use crate::{Error, Result, store::Store};
 
-mod accounting;
+pub(crate) mod accounting;
 mod authority;
 mod own_task;
 use accounting::Traffic;
@@ -107,7 +107,8 @@ impl DurableScopes {
 		self
 	}
 
-	pub(crate) fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
+	/// The key that signs what a script may ask the App API for.
+	pub fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
 		self.app_api_signing_key = key;
 		self
 	}
@@ -1148,7 +1149,13 @@ impl EgressScopes for CallerTask {
 	async fn app_api_active(&self, credential: &str) -> aidash_application::Result<()> {
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				super::tools::script::app_api_active(outside, &self.store, credential).await
+				super::tools::script::app_api_active(
+					outside,
+					&self.store,
+					&self.app_api_signing_key,
+					credential,
+				)
+				.await
 			},
 		))
 		.await

@@ -23,6 +23,7 @@ use crate::{
 	registry::{Entry, Search},
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::invocation::{InvocationEvent, InvocationState};
 use aidash_domain::{
 	ControlSource,
 	agent_result::{AgentReply, AgentResult},
@@ -1677,6 +1678,31 @@ impl Store {
 			.await
 	}
 
+	/// Create a fresh Task using a caller-assigned deterministic UUID (for example,
+	/// a Delivery Follow-up Task admitted by the Card Writer under ADR 0274).
+	pub(crate) async fn create_task_with_id_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		input: &NewTask,
+		creator: &str,
+		key: Option<&str>,
+		task_id: Uuid,
+	) -> Result<Task> {
+		if aidash_domain::deliverable::Correction::from_requirements(&input.requirements)?.is_some()
+			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
+				&input.requirements,
+			)?
+			.is_some()
+		{
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
+		}
+		self.insert_task_in(tx, thread, input, creator, key, None, Some(task_id))
+			.await
+	}
+
 	pub(crate) async fn create_task_with_duty_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1696,7 +1722,7 @@ impl Store {
 				aidash_domain::ForbiddenReason::ActorNotAllowed,
 			));
 		}
-		self.insert_task_in(tx, thread, input, creator, key, duty)
+		self.insert_task_in(tx, thread, input, creator, key, duty, None)
 			.await
 	}
 
@@ -1709,10 +1735,11 @@ impl Store {
 		creator: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
-		self.insert_task_in(tx, thread, input, creator, key, None)
+		self.insert_task_in(tx, thread, input, creator, key, None, None)
 			.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn insert_task_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1721,6 +1748,7 @@ impl Store {
 		creator: &str,
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
+		fixed_id: Option<Uuid>,
 	) -> Result<Task> {
 		nonempty(&input.title, "task title")?;
 		nonempty(&input.description, "task description")?;
@@ -1844,7 +1872,7 @@ impl Store {
 			(None, None) => None,
 		};
 		let task: Option<Task> = {
-			let query_bind_1 = Uuid::new_v4();
+			let query_bind_1 = fixed_id.unwrap_or_else(Uuid::new_v4);
 			let query_bind_2 = thread;
 			let query_bind_3 = &input.title;
 			let query_bind_4 = &input.description;
@@ -4639,23 +4667,68 @@ impl Store {
 		})
 	}
 
+	async fn resolve_follow_up_audience(
+		tx: &mut dyn TransactionExecutor,
+		task: Uuid,
+		thread: Uuid,
+	) -> Result<aidash_domain::provenance::Audience> {
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let origin: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if let Some(creator_run) = origin {
+			return Ok(aidash_domain::provenance::Audience::Run(creator_run));
+		}
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let creator: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("creator_run_id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let creator_run = creator.ok_or_else(|| {
+			Error::Internal(format!("follow-up task {task} has no private creator Run"))
+		})?;
+		Ok(aidash_domain::provenance::Audience::Run(creator_run))
+	}
+
 	pub(crate) async fn resolve_task_audience(
 		tx: &mut dyn TransactionExecutor,
 		task: Uuid,
 		thread: Uuid,
 	) -> Result<aidash_domain::provenance::Audience> {
-		let item: Option<Uuid> = crate::database::native::query_scalar(
+		// orm-query-exception: executes on `&mut dyn TransactionExecutor` rather than an `OrmExecutor`
+		let row = crate::database::native::query(
 			&Query::select()
-				.column(Alias::new("work_queue_item_task_id"))
+				.columns(["work_queue_item_task_id", "creation_key"].map(Alias::new))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("work_queue_item_task_id").is_not_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.fetch_optional(&mut *tx)
 		.await?;
-		if let Some(item) = item {
-			return Ok(aidash_domain::provenance::Audience::Item(item));
+		if let Some(row) = row {
+			let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+			if let Some(item) = item {
+				return Ok(aidash_domain::provenance::Audience::Item(item));
+			}
+			let creation_key: Option<String> = row.try_get("creation_key")?;
+			if creation_key.is_some_and(|key| {
+				key.starts_with(
+					aidash_domain::topology::work_queue::follow_up::FOLLOW_UP_TASK_KEY_PREFIX,
+				)
+			}) {
+				return Self::resolve_follow_up_audience(tx, task, thread).await;
+			}
 		}
 		Self::resolve_thread_audience(tx, thread).await
 	}
@@ -4666,9 +4739,11 @@ impl Store {
 		thread: Uuid,
 	) -> Result<aidash_domain::provenance::Audience> {
 		if let Some(run) = run {
-			let item: Option<Uuid> = crate::database::native::query_scalar(
+			let row = crate::database::native::query(
 				&Query::select()
+					.column((Alias::new("t"), Alias::new("id")))
 					.column((Alias::new("t"), Alias::new("work_queue_item_task_id")))
+					.column((Alias::new("t"), Alias::new("creation_key")))
 					.from_as(Alias::new("task_executions"), Alias::new("r"))
 					.inner_join(
 						reinhardt::query::TableRef::table_alias(
@@ -4680,13 +4755,24 @@ impl Store {
 							.add(Expr::col(("t", "tenant")).equals(("r", "tenant"))),
 					)
 					.and_where(Expr::col(("r", "id")).eq(Expr::value(run)))
-					.and_where(Expr::col(("t", "work_queue_item_task_id")).is_not_null())
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(&mut *tx)
+			.fetch_optional(&mut *tx)
 			.await?;
-			if let Some(item) = item {
-				return Ok(aidash_domain::provenance::Audience::Item(item));
+			if let Some(row) = row {
+				let item: Option<Uuid> = row.try_get("work_queue_item_task_id")?;
+				if let Some(item) = item {
+					return Ok(aidash_domain::provenance::Audience::Item(item));
+				}
+				let creation_key: Option<String> = row.try_get("creation_key")?;
+				if creation_key.is_some_and(|key| {
+					key.starts_with(
+						aidash_domain::topology::work_queue::follow_up::FOLLOW_UP_TASK_KEY_PREFIX,
+					)
+				}) {
+					let task_id: Uuid = row.try_get("id")?;
+					return Self::resolve_follow_up_audience(tx, task_id, thread).await;
+				}
 			}
 		}
 		Self::resolve_thread_audience(tx, thread).await
@@ -7642,6 +7728,7 @@ tx.as_mut(),
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
 						store.persist_tool_input_in(tx, &run, worker).await?;
+						// orm-query-exception: filtered delete executes on `TransactionExecutor`
 						let query = Query::delete()
 							.from_table(Alias::new("invocations"))
 							.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
@@ -7649,7 +7736,10 @@ tx.as_mut(),
 								Expr::col(Alias::new("idempotency_key"))
 									.eq(Expr::value(key.as_str())),
 							)
-							.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
+							.and_where(
+								Expr::col(Alias::new("status"))
+									.eq(Expr::value(InvocationState::Started.as_str())),
+							)
 							.to_string(PostgresQueryBuilder);
 						crate::database::native::query(&query)
 							.execute(&mut **tx)
@@ -7796,7 +7886,7 @@ tx.as_mut(),
 							.expr(Expr::value(query_bind_2.to_owned()))
 							.expr(Expr::value(query_bind_3.to_owned()))
 							.expr(Expr::value(query_bind_4.to_owned()))
-							.expr(reinhardt::query::Expr::cust("'STARTED'"))
+							.expr(Expr::value(InvocationState::Started.as_str()))
 							.expr(Expr::value(query_bind_5.to_owned()))
 							.expr(crate::database::scope::tenant_of(
 								"task_executions",
@@ -7841,68 +7931,50 @@ tx.as_mut(),
 		}
 		// Nothing was sent for a new or refused call, nor for one whose only attempt
 		// was not delivered.
+		let prior: InvocationState = invocation.status.parse()?;
 		let unexecuted = created
-			|| invocation.status == "REFUSED"
-			|| (invocation.status == "STARTED"
+			|| prior == InvocationState::Refused
+			|| (prior == InvocationState::Started
 				&& invocation.delivery_pending
 				&& invocation.uncertain_reason.is_none());
-		if !created
-			&& invocation.status == "STARTED"
-			&& (invocation.delivery_pending || invocation.replay_safe)
-		{
-			// The row outlives this attempt: keep that an earlier one may have been sent.
-			crate::database::native::query(
+		if !created {
+			let next = prior.next(InvocationEvent::Reenter {
+				replay_safe: invocation.replay_safe,
+				not_delivered: invocation.delivery_pending,
+			})?;
+			if next == InvocationState::Started || prior != next {
 				// orm-query-exception: the ORM updates by filter only on an `OrmExecutor`
-				&Query::update()
+				let mut update = Query::update();
+				update
 					.table(Alias::new("invocations"))
-					.value(Alias::new("delivery_pending"), false)
-					.value(
-						Alias::new("uncertain_reason"),
-						(!unexecuted).then(|| "dispatched".to_owned()),
-					)
-					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-		} else if !created && invocation.status == "REFUSED" {
-			// A refusal that paused the Run is decided again on resume. It proved nothing ran, so
-			// it starts over and is never reconciled (#754).
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("invocations"))
-					.value(Alias::new("status"), "STARTED")
-					.value_expr(Alias::new("result"), Expr::cust("NULL"))
-					.value(Alias::new("delivery_pending"), false)
-					.value(Alias::new("uncertain_reason"), Option::<String>::None)
-					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-					.and_where(Expr::col(Alias::new("status")).eq(Expr::value("REFUSED")))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			invocation.status = "STARTED".into();
-			invocation.result = None;
-		} else if !created && invocation.status != "COMPLETED" && !invocation.replay_safe {
-			{
-				let query_bind_1 = key;
-				crate::database::native::query(
-					&reinhardt::query::Query::update()
-						.table(reinhardt::query::Alias::new("invocations"))
-						.value_expr(
-							reinhardt::query::Alias::new("status"),
-							reinhardt::query::Expr::cust("'UNCERTAIN'"),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(idempotency_key = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?
-			};
-			invocation.status = "UNCERTAIN".into();
+					.value(Alias::new("status"), next.as_str())
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+					.and_where(Expr::col("status").eq(prior.as_str()));
+				if next == InvocationState::Started {
+					// The row outlives this attempt: keep that an earlier one may have been sent.
+					let uncertain_reason = (!unexecuted).then(|| "dispatched".to_owned());
+					update
+						.value(Alias::new("delivery_pending"), false)
+						.value(Alias::new("uncertain_reason"), uncertain_reason.clone());
+					invocation.uncertain_reason = uncertain_reason;
+					if prior == InvocationState::Refused {
+						update.value_expr(Alias::new("result"), Expr::cust("NULL"));
+						invocation.result = None;
+					}
+				}
+				if crate::database::native::query(&update.to_string(PostgresQueryBuilder))
+					.execute(&mut *tx)
+					.await?
+					.rows_affected()
+					!= 1
+				{
+					return Err(Error::Conflict(
+						"invocation changed during admission".into(),
+					));
+				}
+				invocation.status = next.as_str().into();
+			}
 		}
 		if created {
 			self.run_event(
@@ -7952,7 +8024,8 @@ tx.as_mut(),
 										.eq(Expr::value(key.as_str())),
 								)
 								.and_where(
-									Expr::col(Alias::new("status")).eq(Expr::value("STARTED")),
+									Expr::col(Alias::new("status"))
+										.eq(Expr::value(InvocationState::Started.as_str())),
 								)
 								.returning([Alias::new("delivery_failures")])
 								.to_string(PostgresQueryBuilder),
@@ -8049,6 +8122,7 @@ tx.as_mut(),
 								"worker lease lost while recording lost tool answer".into(),
 							));
 						}
+						// orm-query-exception: CAS update checks `rows_affected()` on `TransactionExecutor`
 						let changed = crate::database::native::query(
 							&Query::update()
 								.table(Alias::new("invocations"))
@@ -8060,7 +8134,8 @@ tx.as_mut(),
 										.eq(Expr::value(key.as_str())),
 								)
 								.and_where(
-									Expr::col(Alias::new("status")).eq(Expr::value("STARTED")),
+									Expr::col(Alias::new("status"))
+										.eq(Expr::value(InvocationState::Started.as_str())),
 								)
 								.to_string(PostgresQueryBuilder),
 						)
@@ -9151,7 +9226,7 @@ impl Store {
 		let (Some(call), Some(kind)) = (&refusal.call, refusal.check.declinable_kind()) else {
 			return Ok(None);
 		};
-		let status: Option<String> = crate::database::native::query_scalar(
+		let status: Option<InvocationState> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("status"))
 				.from(Alias::new("invocations"))
@@ -9164,7 +9239,7 @@ impl Store {
 		.scalar_optional(&mut *tx)
 		.await?;
 		Ok(
-			matches!(status.as_deref(), None | Some("REFUSED")).then(|| {
+			matches!(status, None | Some(InvocationState::Refused)).then(|| {
 				aidash_domain::run_state::PausedCall {
 					key: call.key.clone(),
 					index: call.index,

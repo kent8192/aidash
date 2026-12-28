@@ -30,7 +30,7 @@ use aidash_application::{
 	ports::blob_store::StorageGeneration,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
-use aidash_domain::identity::tenancy::deletion::PurgeStep;
+use aidash_domain::identity::tenancy::deletion::{Progress, PurgeStep};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -95,18 +95,20 @@ pub async fn purge_tenant(
 		None => PurgeStep::FIRST,
 	};
 	loop {
-		if let Err(error) = run(outside, store, &deletion, step).await {
-			let message = error.to_string();
-			store
-				.pool
-				.atomic_with(outside, &scope(), async |tx| {
-					tenant_purge::fail(tx, &deletion, step, &message).await
-				})
-				.await?;
-			return Err(error);
-		}
-		let Some(next) = step.next() else {
-			return Ok(());
+		let result = run(outside, store, &deletion, step).await;
+		let next = match step.after(result) {
+			Progress::Retry(step, error) => {
+				let message = error.to_string();
+				store
+					.pool
+					.atomic_with(outside, &scope(), async |tx| {
+						tenant_purge::fail(tx, &deletion, step, &message).await
+					})
+					.await?;
+				return Err(error);
+			}
+			Progress::Advance(next) => next,
+			Progress::Purged => return Ok(()),
 		};
 		store
 			.pool

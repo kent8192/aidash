@@ -16,6 +16,7 @@ use crate::apps::identity::services::interaction;
 use crate::apps::workspaces::repositories::{
 	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
 };
+use crate::database::fixture::PoolFixture as _;
 use crate::database::test_root;
 use crate::database::{
 	lock_order::{self, LockKey, LockMode, LockResource},
@@ -1164,6 +1165,8 @@ async fn refused_verdict_settlements_log_differing_dimensions_without_disclosing
 			judgment: Judgment {
 				verdict: Verdict::Met,
 				reason: "Verified against quarterly figures".into(),
+				unmet_criterion: None,
+				correction: None,
 			},
 			model: None,
 			same_family_judge: false,
@@ -1821,7 +1824,7 @@ async fn a_resume_reads_every_live_fact_in_its_own_transaction(
 
 	for (sql, id, expected) in [
 		(
-			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1",
+			"UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1",
 			w.run,
 			ResumeDenied::ResourcesUnavailable,
 		),
@@ -2087,6 +2090,8 @@ async fn one_worker_claims_the_judgment_and_replays_the_committed_home_receipt(
 		judgment: Judgment {
 			verdict: Verdict::Met,
 			reason: "Reviewed".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: Some(aidash_domain::registry::EntityRef {
 			id: "judge".into(),
@@ -2159,6 +2164,8 @@ async fn home_rejects_a_judgment_of_a_restored_goal_even_on_replay(
 		judgment: Judgment {
 			verdict: Verdict::Impossible,
 			reason: "The original request cannot be met".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: None,
 		cost_nanocredits: None,
@@ -2277,6 +2284,8 @@ async fn finalization_preserves_the_home_verdict_for_freeze_after_restart(
 		judgment: Judgment {
 			verdict,
 			reason: "Reviewed the report.".into(),
+			unmet_criterion: None,
+			correction: None,
 		},
 		model: None,
 		same_family_judge: false,
@@ -2738,7 +2747,7 @@ async fn the_executing_node_checks_a_resume_again_before_it_restarts(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
-	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator' WHERE id = $1";
+	const STOP: &str = "UPDATE task_executions SET control = 'PAUSED', control_source = 'deployment_administrator', control_revision = CASE WHEN control IS DISTINCT FROM 'PAUSED' THEN control_revision + 1 ELSE control_revision END WHERE id = $1";
 	let w = World::new(database.await, run).await;
 	let settled = w.fail().await;
 	let request = |operation: u128, acknowledged: BTreeSet<Uuid>| goals::RemoteResume {

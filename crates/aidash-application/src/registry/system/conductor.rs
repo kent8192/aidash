@@ -5,16 +5,16 @@ use aidash_domain::registry::{
 };
 pub use aidash_domain::tool::conductor::{
 	ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID,
-	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION,
-	QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION, SETTLEMENT_VERSION, THREADS_VERSION,
-	TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	INTAKE_VERSION, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, MODULAR_GUIDE_VERSION,
+	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, REQUESTS_VERSION, SETTLEMENT_VERSION,
+	THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
 	tool::conductor::{
 		BREAKER_RESUME, DECISION_TOOLS, HANDOFF_VERSION, LOST_CALL_HUMAN_REQUEST, PLANNING_VERSION,
 		REQUEST_TOOLS, TASK_PLAN_TOOLS, decides_on_results, resumes_breaker,
-		supports_conductor_requests, tools_for,
+		supports_conductor_requests, tools_for, uses_modular_guide,
 	},
 };
 use serde_json::json;
@@ -59,6 +59,7 @@ const LEGACY_DEFAULT_TOOLS: &[&str] = &[
 /// reads, startup seeding and Run-only subjects all use this list.
 pub(super) const INSTALLED: [&str; 16] = [
 	VERSION,
+	MODULAR_GUIDE_VERSION,
 	REQUESTS_VERSION,
 	DECISIONS_VERSION,
 	BREAKER_HOLD_VERSION,
@@ -116,7 +117,21 @@ const ITEM_OUTPUT_REPLACEMENTS: [(&str, &str); 2] = [
 const SETTLEMENT_ANCHOR: &str = "When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.\n";
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
-	let guide = if version == VERSION {
+	let guide = if uses_modular_guide(version) {
+		let instructions = if version == VERSION {
+			format!(
+				"{}\n{}",
+				include_str!("conducting-guide-core.md"),
+				include_str!("conducting-duties.md")
+			)
+		} else {
+			include_str!("conducting-guide-core.md").to_owned()
+		};
+		let work_queue_ref = if version == MODULAR_GUIDE_VERSION {
+			include_str!("conducting-ref-work-queue-acceptance-0.1.18.md")
+		} else {
+			include_str!("conducting-ref-work-queue-acceptance.md")
+		};
 		json!({
 			"id": GUIDE,
 			"kind": "skill",
@@ -128,7 +143,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 			"capabilities": [],
 			"schema": {},
 			"config": {
-				"instructions": include_str!("conducting-guide-core.md"),
+				"instructions": instructions,
 				"files": [
 					{
 						"path": "references/topology-migration.md",
@@ -140,7 +155,7 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 					},
 					{
 						"path": "references/work-queue-acceptance.md",
-						"content": include_str!("conducting-ref-work-queue-acceptance.md")
+						"content": work_queue_ref
 					},
 					{
 						"path": "references/graph-view-edits.md",
@@ -334,6 +349,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	let wave_read: &[&str] = if matches!(
 		version,
 		VERSION
+			| MODULAR_GUIDE_VERSION
 			| REQUESTS_VERSION
 			| DECISIONS_VERSION
 			| BREAKER_HOLD_VERSION
@@ -374,9 +390,16 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		if name == "human_request" {
 			target.version = LOST_CALL_HUMAN_REQUEST.into();
 		}
-		// Older Conductors keep the declarations before Fold Verification and Conductor
-		// Requests; the pins below restore older ones still.
-		if version != VERSION && matches!(name, "topology_check" | "task_plan_apply") {
+		// Every earlier Conductor keeps the documents before Duties (1.5.0), one
+		// before Fold Verification and the modular guide keeps 1.4.0, and one
+		// before Conductor Requests keeps those declarations; the pins below
+		// restore older ones still.
+		if version != VERSION
+			&& let Some(prior) = crate::tools::conductor::version_before_duties(name)
+		{
+			target.version = prior.into();
+		}
+		if !uses_modular_guide(version) && matches!(name, "topology_check" | "task_plan_apply") {
 			target.version = "1.4.0".into();
 		}
 		if !supports_conductor_requests(version)
@@ -418,6 +441,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		} else if !matches!(
 			version,
 			VERSION
+				| MODULAR_GUIDE_VERSION
 				| REQUESTS_VERSION
 				| DECISIONS_VERSION
 				| BREAKER_HOLD_VERSION
@@ -433,7 +457,9 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		}
 		let mut binding = json!({"kind":"tool","target":target,"alias":name});
 		if exposure.is_some() {
-			binding["exposure"] = json!(if version == VERSION && DEFERRED_TOOLS.contains(&name) {
+			binding["exposure"] = json!(if uses_modular_guide(version)
+				&& DEFERRED_TOOLS.contains(&name)
+			{
 				"deferred"
 			} else {
 				"eager"
@@ -530,6 +556,7 @@ mod tests {
 			(BREAKER_HOLD_VERSION, "1.3.0", "1.3.0"),
 			(DECISIONS_VERSION, "1.3.0", "1.3.0"),
 			(REQUESTS_VERSION, "1.3.0", "1.3.0"),
+			(MODULAR_GUIDE_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -813,8 +840,31 @@ mod tests {
 		assert_eq!(decisions.version, "0.1.16");
 		let [requests, requests_agent] = definitions_for_version(node, REQUESTS_VERSION).unwrap();
 		assert_eq!(requests.version, "0.1.17");
+		let [modular, modular_agent] =
+			definitions_for_version(node, MODULAR_GUIDE_VERSION).unwrap();
+		assert_eq!(modular.version, "0.1.18");
 		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.18");
+		assert_eq!(current.version, "0.1.19");
+		let current_wq_ref = current.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(current_wq_ref.contains("queue_delivery_ask"));
+		assert!(!current_wq_ref.contains("optional `require_evidence`"));
+		let modular_wq_ref = modular.config["files"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|file| file["path"] == "references/work-queue-acceptance.md")
+			.unwrap()["content"]
+			.as_str()
+			.unwrap();
+		assert!(modular_wq_ref.contains("optional `require_evidence`"));
+		assert_eq!(modular_agent.version, "0.1.18");
 		let [breaker_hold, breaker_hold_agent] =
 			definitions_for_version(node, BREAKER_HOLD_VERSION).unwrap();
 		assert_eq!(breaker_hold.version, "0.1.15");
@@ -880,7 +930,7 @@ mod tests {
 		);
 		// 0.1.18 combines the modular Conducting guide and deferred rare tools
 		// (ADR 0268) with Fold Verification tool upgrades (ADR 0271).
-		let mut expected_current = requests_agent.config.clone();
+		let mut expected_modular = requests_agent.config.clone();
 		for operation in [
 			"task_plan_reject",
 			"task_plan_confirm",
@@ -891,7 +941,7 @@ mod tests {
 			"playbook_draft",
 		] {
 			assert!(
-				current_agent.config["bindings"]
+				modular_agent.config["bindings"]
 					.as_array()
 					.unwrap()
 					.iter()
@@ -900,8 +950,8 @@ mod tests {
 				"{operation}"
 			);
 		}
-		expected_current["bindings"][0]["target"]["version"] = json!(VERSION);
-		for binding in expected_current["bindings"].as_array_mut().unwrap() {
+		expected_modular["bindings"][0]["target"]["version"] = json!(MODULAR_GUIDE_VERSION);
+		for binding in expected_modular["bindings"].as_array_mut().unwrap() {
 			if matches!(
 				binding["alias"].as_str(),
 				Some("task_plan_apply" | "topology_check")
@@ -914,10 +964,31 @@ mod tests {
 				binding["exposure"] = json!("deferred");
 			}
 		}
+		assert_eq!(modular_agent.config, expected_modular);
+		assert_eq!(
+			modular.config["instructions"],
+			include_str!("conducting-guide-core.md")
+		);
+		// 0.1.19 lets a Topology hold Duties (ADR 0266).
+		let mut expected_current = modular_agent.config.clone();
+		expected_current["bindings"][0]["target"]["version"] = json!(VERSION);
+		for binding in expected_current["bindings"].as_array_mut().unwrap() {
+			if matches!(
+				binding["alias"].as_str(),
+				Some("task_plan_apply" | "topology_check")
+			) {
+				assert_eq!(binding["target"]["version"], "1.5.0");
+				binding["target"]["version"] = json!("1.6.0");
+			}
+		}
 		assert_eq!(current_agent.config, expected_current);
 		assert_eq!(
-			current.config["instructions"],
-			include_str!("conducting-guide-core.md")
+			current.config["instructions"].as_str().unwrap(),
+			format!(
+				"{}\n{}",
+				include_str!("conducting-guide-core.md"),
+				include_str!("conducting-duties.md")
+			)
 		);
 		let files: Vec<_> = current.config["files"]
 			.as_array()

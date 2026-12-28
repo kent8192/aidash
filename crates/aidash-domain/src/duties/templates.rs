@@ -74,6 +74,10 @@ pub struct Template {
 	/// it when their Node has approved it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub agent: Option<SuggestedAgent>,
+	/// The Conductor carries the Duty out, unless whoever installs it chooses
+	/// an Agent (#1659).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub conductor: bool,
 }
 
 fn tool_choice(tool: Option<&String>) -> ToolChoice {
@@ -133,9 +137,11 @@ impl Slot {
 			TriggerKind::Webhook => Some(Self::Webhook),
 			TriggerKind::DutyCompleted { .. } => Some(Self::DutyCompleted),
 			TriggerKind::NodeEvent { .. } => Some(Self::NodeEvent),
-			TriggerKind::Watcher | TriggerKind::Topic { .. } | TriggerKind::DataChange { .. } => {
-				None
-			}
+			TriggerKind::Watcher
+			| TriggerKind::ConductorResult
+			| TriggerKind::ThreadResult
+			| TriggerKind::Topic { .. }
+			| TriggerKind::DataChange { .. } => None,
 		}
 	}
 }
@@ -328,6 +334,25 @@ fn instruction_valid(text: &str) -> bool {
 }
 
 impl Template {
+	/// The free texts, for erasing what they quote.
+	pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+		let mut texts = vec![&mut self.title, &mut self.mission, &mut self.procedure];
+		texts.extend(self.goal.as_mut());
+		texts.extend(self.router.as_mut().map(|script| &mut script.source));
+		texts.extend(
+			self.watcher
+				.as_mut()
+				.and_then(|watcher| watcher.script.as_mut())
+				.map(|script| &mut script.source),
+		);
+		texts.extend(
+			self.triggers
+				.iter_mut()
+				.map(ExpectedTrigger::instruction_mut),
+		);
+		texts
+	}
+
 	/// The template of a Duty as it stands, for its Requester to publish:
 	/// its title, mission, procedure, scripts and time trigger, the kinds of
 	/// its other triggers with empty instructions, and its Agent when
@@ -360,6 +385,7 @@ impl Template {
 					id: a.id.clone(),
 					version: a.version.clone(),
 				}),
+			conductor: definition.conductor,
 		}
 	}
 
@@ -404,10 +430,10 @@ impl Template {
 		// The same bounds as the Duty it becomes, with a placeholder Agent:
 		// the installing person picks the real one.
 		self.definition(
-			EntityRef {
+			(!self.conductor).then(|| EntityRef {
 				id: "template".into(),
 				version: "0.0.0".into(),
-			},
+			}),
 			None,
 		)
 		.validate(now)?;
@@ -428,6 +454,11 @@ impl Template {
 			refuse_secret("trigger instruction", trigger.instruction())?;
 		}
 		if let Some(agent) = &self.agent {
+			if self.conductor {
+				return Err(Error::Invalid(
+					"a Duty template suggests an Agent or the Conductor, not both".into(),
+				));
+			}
 			crate::policy::identifier(&agent.id)?;
 			crate::policy::identifier(&agent.version)?;
 		}
@@ -457,11 +488,16 @@ impl Template {
 			.collect()
 	}
 
-	/// The definition of the Duty it becomes, staffed with `agent`: its
+	/// The definition of the Duty it becomes, staffed with `agent`, or handed
+	/// to the Conductor when the template says so and no Agent is chosen: its
 	/// time trigger as given, the Requester's own default Approval Mode and
 	/// the default lateness and failure pause. `task_model` is the person's
 	/// pick for an Agent without its own model.
-	pub fn definition(&self, agent: EntityRef, task_model: Option<crate::TaskModel>) -> Definition {
+	pub fn definition(
+		&self,
+		agent: Option<EntityRef>,
+		task_model: Option<crate::TaskModel>,
+	) -> Definition {
 		Definition {
 			playbook: None,
 			task_model,
@@ -469,7 +505,8 @@ impl Template {
 			mission: self.mission.clone(),
 			procedure: self.procedure.clone(),
 			goal: self.goal.clone(),
-			agent: Some(agent),
+			conductor: self.conductor && agent.is_none(),
+			agent,
 			trigger: self.time_trigger(),
 			approval_mode: None,
 			max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
