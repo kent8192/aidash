@@ -57,6 +57,19 @@ pub struct Controller {
 	commands: Arc<OnceLock<bool>>,
 }
 
+/// Whether a start-up check passed. The cause of a failure goes to the log,
+/// because the health answer says only that admission is closed (#2698).
+fn passed<T, E: std::fmt::Display>(check: &'static str, result: &Result<T, E>) -> bool {
+	if let Err(error) = result {
+		tracing::error!(
+			check,
+			error = %format!("{error:#}"),
+			"Runner start-up check failed"
+		);
+	}
+	result.is_ok()
+}
+
 impl Controller {
 	pub fn new(kube: Arc<dyn KubeTransport>, root: PathBuf, config: Value) -> Self {
 		let resolved_image_source = Arc::new(OnceLock::new());
@@ -166,41 +179,64 @@ impl Controller {
 					}
 				}),
 			)?;
-			let mut succeeded = false;
-			if let Ok(created) = self.kube.create(&probe).await {
-				let uid = created.metadata.uid.unwrap_or_default();
-				let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
-				while tokio::time::Instant::now() < deadline {
-					match self.kube.get(&name).await {
-						Ok(Some(pod)) => match pod.status.and_then(|s| s.phase).as_deref() {
-							Some("Succeeded") => {
-								succeeded = true;
-								break;
-							}
-							Some("Failed") => break,
-							_ => {}
-						},
-						_ => break,
-					}
-					tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			match self.probe_image_volume(&name, &probe).await {
+				Ok(()) => "imageVolume".to_owned(),
+				Err(cause) if requested == "imageVolume" => {
+					return Err(cause.context("Kubernetes ImageVolume probe failed"));
 				}
-				let _ = self
-					.kube
-					.delete(&name, &uid, std::time::Duration::from_secs(30))
-					.await;
-			}
-			if succeeded {
-				"imageVolume".to_owned()
-			} else if requested == "imageVolume" {
-				anyhow::bail!("Kubernetes ImageVolume probe failed");
-			} else {
-				"nodeCache".to_owned()
+				Err(cause) => {
+					tracing::warn!(
+						cause = %format!("{cause:#}"),
+						"Kubernetes ImageVolume probe failed, using the node cache"
+					);
+					"nodeCache".to_owned()
+				}
 			}
 		} else {
 			anyhow::bail!("unknown execution.pods.imageSource: {requested}");
 		};
 		let _ = self.resolved_image_source.set(resolved.clone());
 		Ok(resolved)
+	}
+	/// Run the probe Pod to its end. It succeeds only where the node can mount an
+	/// image as a volume.
+	async fn probe_image_volume(
+		&self,
+		name: &str,
+		probe: &k8s_openapi::api::core::v1::Pod,
+	) -> anyhow::Result<()> {
+		let created = self.kube.create(probe).await?;
+		let uid = created.metadata.uid.unwrap_or_default();
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+		let ended = loop {
+			let status = match self.kube.get(name).await {
+				Ok(Some(pod)) => pod.status.unwrap_or_default(),
+				Ok(None) => break Err(anyhow::anyhow!("the probe Pod is gone")),
+				Err(error) => break Err(error),
+			};
+			let late = tokio::time::Instant::now() >= deadline;
+			match status.phase.as_deref() {
+				Some("Succeeded") => break Ok(()),
+				phase if late || phase == Some("Failed") => {
+					// The container's state holds the runtime's own words.
+					let state = status
+						.container_statuses
+						.and_then(|containers| containers.into_iter().next()?.state);
+					break Err(anyhow::anyhow!(
+						"the probe Pod is {} with container state {}",
+						phase.unwrap_or("Unknown"),
+						serde_json::json!(state)
+					));
+				}
+				_ => {}
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		};
+		let _ = self
+			.kube
+			.delete(name, &uid, std::time::Duration::from_secs(30))
+			.await;
+		ended
 	}
 	pub(crate) fn session_lock(&self, key: String) -> Reply<Lock> {
 		Ok({
@@ -232,15 +268,18 @@ impl Controller {
 			.get_or_try_init(|| async {
 				let commands = *self
 					.commands
-					.get_or_init(|| self.recover_commands().is_ok());
-				let image_source = self.resolve_image_source().await.is_ok();
+					.get_or_init(|| passed("recover_commands", &self.recover_commands()));
+				let image_source =
+					passed("resolve_image_source", &self.resolve_image_source().await);
 				let retired = self.recover_isolated().await;
-				let proven =
-					image_source && retired.is_ok() && self.prove_admission().await.is_ok();
+				let stopped = passed("recover_isolated", &retired);
+				let proven = image_source
+					&& stopped && passed("prove_admission", &self.prove_admission().await);
 				let supervised = self
 					.supervised
 					.get_or_init(|| async {
-						let external = self.recover_external(proven).await.is_ok();
+						let external =
+							passed("recover_external", &self.recover_external(proven).await);
 						commands && external
 					})
 					.await;
