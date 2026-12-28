@@ -50,7 +50,17 @@ if not enterprise:
         # consolidated collaboration binary and also needs this admitted cluster (#1384, ADR 0269).
         tests = ['cargo', 'test', '--locked', '-p', 'aidash-server',
                  '--features', 'capability-runtime-tests', '--test']
-        core = subprocess.run([*tests, 'execution', 'core_capabilities::'])
+        # CI splits the suite over several clusters. The restart case runs in the last shard.
+        shard, shards = (int(os.environ.get(name, '1'))
+                         for name in ('AIDASH_RUST_TEST_SHARD', 'AIDASH_RUST_TEST_SHARD_COUNT'))
+        sharded = {}
+        if shards > 1:
+            host = subprocess.check_output(['rustc', '-vV'], text=True).split('host: ')[1].split()[0]
+            runner_key = 'CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER'
+            sharded = {runner_key: str(pathlib.Path('scripts/rust-test-shard.py').resolve())}
+        core = subprocess.run([*tests, 'execution', 'core_capabilities::'], env={**os.environ, **sharded})
+        if shard != shards:
+            raise SystemExit(core.returncode)
         restart = 'conducted_scenarios::scenarios::a_restarted_worker_continues_in_the_stopped_workers_task_layer'
         result = subprocess.run([*tests, 'collaboration', '--', '--exact', restart, '--show-output'],
                                 stdout=subprocess.PIPE, text=True)

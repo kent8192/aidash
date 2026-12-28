@@ -12,7 +12,9 @@ command keeps its exit status. Without /proc it only runs the command.
 On a GitHub-hosted Linux runner the command also gets a memory limit. The compiler alone takes about
 14.5 GiB of the runner's 16, which left as little as 0.25 GiB for the agent that talks to GitHub.
 Above the limit the kernel swaps out the build's own memory and leaves the agent's alone. There
-Cargo also compiles through scripts/ci-rustc/rustc, which gives the compiler four front-end threads."""
+Cargo also compiles through scripts/ci-rustc/rustc, which gives the compiler four front-end threads,
+and debug builds split each crate into 64 code generation units instead of 16. LLVM holds several units
+at a time, and with 16 the library tests of the server lost their runner (ADR 0280)."""
 
 import os
 import pathlib
@@ -85,8 +87,9 @@ def limit_memory(proc=pathlib.Path("/proc"), group=pathlib.Path("/sys/fs/cgroup/
 
 
 def compiler_environment(command):
-    """What makes Cargo use CI_RUSTC. Clippy's driver never starts RUSTC, so it needs a wrapper."""
-    return {"RUSTC": str(CI_RUSTC), **({"RUSTC_WRAPPER": str(CI_RUSTC)} if "clippy" in command else {})}
+    """Smaller code generation units, and what makes Cargo use CI_RUSTC. Clippy's driver never starts RUSTC, so it needs a wrapper."""
+    environment = {"RUSTC": str(CI_RUSTC), "CARGO_PROFILE_DEV_CODEGEN_UNITS": "64"}
+    return {**environment, **({"RUSTC_WRAPPER": str(CI_RUSTC)} if "clippy" in command else {})}
 
 
 def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):

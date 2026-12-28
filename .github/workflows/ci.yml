@@ -402,12 +402,17 @@ jobs:
               | jq -e '.protocol_version and (.capabilities | length > 0)'
           done
   isolated-runner:
-    name: Isolated Runner integration tests
+    name: Isolated Runner integration tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: scope
     if: (needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'scoped') && needs.scope.outputs.run_isolated_runner == 'true'
     runs-on: ubuntu-latest
-    # A serial cold build precedes the 140-minute capability run (run 49440555409).
+    # The tests take turns on one cluster, which took 107 minutes after an hour of setup and
+    # building. Each shard owns a cluster and runs half of them (ADR 0280).
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -449,7 +454,7 @@ jobs:
           cache-from: type=gha,scope=aidash-test-postgres
           cache-to: type=gha,mode=max,scope=aidash-test-postgres
       - name: Repeat concurrent file calls during verification
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.shard == 1
         env:
           RUST_MIN_STACK: "33554432"
           AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
@@ -471,6 +476,8 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           AIDASH_TEST_POSTGRES_PREBUILT: "1"
+          AIDASH_RUST_TEST_SHARD: ${{ matrix.shard }}
+          AIDASH_RUST_TEST_SHARD_COUNT: ${{ strategy.job-total }}
         run: mold -run scripts/measure-server-rustc.py scripts/test-capability-cluster.sh --core-capabilities
       - name: Print setup and test failures
         if: failure()

@@ -107,10 +107,9 @@ class MeasureTest(unittest.TestCase):
 
     def test_clippy_reaches_the_compiler_script_through_a_wrapper(self):
         script = str(measure.CI_RUSTC)
-        self.assertEqual(measure.compiler_environment(["cargo", "test"]), {"RUSTC": script})
-        self.assertEqual(
-            measure.compiler_environment(["cargo", "clippy"]), {"RUSTC": script, "RUSTC_WRAPPER": script},
-        )
+        every = {"RUSTC": script, "CARGO_PROFILE_DEV_CODEGEN_UNITS": "64"}
+        self.assertEqual(measure.compiler_environment(["cargo", "test"]), every)
+        self.assertEqual(measure.compiler_environment(["cargo", "clippy"]), {**every, "RUSTC_WRAPPER": script})
 
 
 if __name__ == "__main__":

@@ -108,7 +108,10 @@ for _ in range(600):
 else: raise SystemExit('runner admission did not become ready')
 PY
 if [[ "$mode" == --core-capabilities ]]; then
-  python3 scripts/test_app_pods_cluster.py "$state/private" 2>&1 | tee "$evidence/app-pods.log"
+  # Every shard owns a cluster like this one, so what is not sharded runs in the first alone.
+  if [[ "${AIDASH_RUST_TEST_SHARD:-1}" == 1 ]]; then
+    python3 scripts/test_app_pods_cluster.py "$state/private" 2>&1 | tee "$evidence/app-pods.log"
+  fi
   RUST_TEST_THREADS=1 scripts/test-capability-runtime.sh --core-capabilities
   exit
 fi

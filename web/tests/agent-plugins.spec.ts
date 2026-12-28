@@ -317,7 +317,7 @@ test.describe("Agent form", () => {
       .click();
     await expect(
       page.getByText(
-        "Select at least one Skill or enter additional instructions.",
+        "Select at least one eager Skill or enter additional instructions.",
       ),
     ).toBeVisible();
   });
