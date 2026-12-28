@@ -734,6 +734,7 @@ impl Store {
 			restoration_pool.into(),
 			None,
 			deployment,
+			verify_recovery,
 		)
 		.await
 	}
@@ -748,6 +749,7 @@ impl Store {
 			pools.work,
 			Some(pools.recovery),
 			deployment,
+			true,
 		)
 		.await
 	}
@@ -757,7 +759,7 @@ impl Store {
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
 		let mut store =
-			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment).await?;
+			Self::from_pools(pool.clone(), pool.clone(), pool, None, deployment, true).await?;
 		// Standalone gateways share one pool across all handles, including
 		// derived runtimes. They do not run the execution worker.
 		store.process_recovery_pool = Some(store.pool.clone());
@@ -771,6 +773,7 @@ impl Store {
 		restoration_pool: Pool,
 		process_recovery_pool: Option<Pool>,
 		deployment: aidash_domain::nodes::DeploymentId,
+		verify_recovery: bool,
 	) -> Result<Self> {
 		let ceiling = tool_parallelism(
 			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),

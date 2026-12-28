@@ -316,7 +316,7 @@ impl MemoryRecovery for ObjectStorageRecovery {
 		self.step_memo_clear();
 		if let Err(err) = self.load_fresh().await {
 			super::history::notify_closed("verification_failed");
-			return Err(err);
+			return Err(err.into());
 		}
 		Ok(())
 	}

@@ -134,7 +134,8 @@ impl UploadSpool {
 		self.file
 			.rewind()
 			.await
-			.map_err(|error| self.map_io_error(error))
+			.map_err(|error| self.map_io_error(error))?;
+		Ok(())
 	}
 
 	#[cfg(test)]
