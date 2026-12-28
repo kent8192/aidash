@@ -55,6 +55,7 @@ async fn database_accepts_every_host_operation_and_its_exact_lifecycle(
 			.version(&entry.version)
 			.kind(DefinitionKind::Tool)
 			.metadata(serde_json::to_value(&entry).unwrap().into())
+			.pre_0138_metadata(None)
 			.finish();
 		Definition::objects()
 			.create_with_conn(&mut connection, &definition)
@@ -89,6 +90,7 @@ async fn database_accepts_every_host_operation_and_its_exact_lifecycle(
 					.version(&invalid.version)
 					.kind(DefinitionKind::Tool)
 					.metadata(serde_json::to_value(&invalid).unwrap().into())
+					.pre_0138_metadata(None)
 					.finish();
 				let error = Definition::objects()
 					.create_with_conn(&mut connection, &definition)
@@ -180,6 +182,7 @@ async fn database_admits_personal_transports_and_rejects_invalid_connection_fiel
 				.version(&invalid.version)
 				.kind(DefinitionKind::Tool)
 				.metadata(serde_json::to_value(&invalid).unwrap().into())
+				.pre_0138_metadata(None)
 				.finish();
 			let error = Definition::objects()
 				.create_with_conn(&mut connection, &definition)
@@ -407,6 +410,7 @@ async fn existing_workspace_tool_versions_are_preserved_when_seeding_attachment_
 			.version(&entry.version)
 			.kind(DefinitionKind::Tool)
 			.metadata(serde_json::to_value(entry).unwrap().into())
+			.pre_0138_metadata(None)
 			.finish();
 		Definition::objects()
 			.create_with_conn(&mut connection, &definition)
@@ -534,6 +538,7 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 			.version(&entry.version)
 			.kind(DefinitionKind::Tool)
 			.metadata(serde_json::to_value(entry).unwrap().into())
+			.pre_0138_metadata(None)
 			.finish();
 		Definition::objects()
 			.create_with_conn(&mut connection, &definition)
@@ -773,6 +778,7 @@ async fn startup_upgrades_stored_system_declarations_without_changing_tenant_acc
 			.version(&old.version)
 			.kind(serde_json::from_value::<DefinitionKind>(json!(old.kind)).unwrap())
 			.metadata(serde_json::to_value(old).unwrap().into())
+			.pre_0138_metadata(None)
 			.finish();
 		Definition::objects()
 			.create_with_conn(&mut connection, &row)
@@ -875,6 +881,7 @@ async fn system_seed_restores_the_builds_reserved_bytes(#[future] database: Data
 		.version(&forged.version)
 		.kind(DefinitionKind::Tool)
 		.metadata(serde_json::to_value(&forged).unwrap().into())
+		.pre_0138_metadata(None)
 		.finish();
 	let mut connection = database.lease.handle();
 	Definition::objects()
@@ -1003,6 +1010,7 @@ async fn bundle_member_id_ambiguity_is_rejected_by_registration_and_database(
 			.version(&bundle.version)
 			.kind(DefinitionKind::Bundle)
 			.metadata(serde_json::to_value(&bundle).unwrap().into())
+			.pre_0138_metadata(None)
 			.finish();
 		let mut connection = database.lease.handle();
 		let error = Definition::objects()
