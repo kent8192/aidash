@@ -302,7 +302,7 @@ macro_rules! page_store {
 			) -> Result<InvocationOutcome> {
 				Ok(InvocationOutcome {
 					agent_refusal: false,
-					status: "STARTED".into(),
+					status: InvocationState::Started,
 					result: None,
 					uncertain_reason: None,
 					retrying: false,

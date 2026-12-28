@@ -21,7 +21,7 @@ use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::agent_result::{Notify as _, TeamNotice};
-use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as DbError;
@@ -133,7 +133,9 @@ async fn live_process(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATION_STATES))
+			.and_where(
+				Expr::col(("o", "state")).is_in(OperationState::ACTIVE.map(OperationState::as_str)),
+			)
 			.and_where(Expr::cust("(o.input->>'background')::boolean IS TRUE"))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -1114,7 +1116,9 @@ pub(crate) async fn maintain(
 				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
 			)
 			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
-			.and_where(Expr::col(("core_operations", "state")).eq("submitted"))
+			.and_where(
+				Expr::col(("core_operations", "state")).eq(OperationState::Submitted.as_str()),
+			)
 			.and_where(Expr::cust(
 				"(core_operations.result->>'pod_admission_pending')::boolean IS TRUE",
 			))

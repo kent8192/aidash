@@ -25,41 +25,39 @@ mod registry_fixtures {
 		let acme = TenantName::new("acme").unwrap();
 		let registry =
 			crate::registry::Registry::new(store.pool.clone(), &store.deployment).unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"model",
-					"model",
-					json!({
-						"provider": "openai_compatible",
-						"model_id": "fixture",
-						"endpoint": "http://127.0.0.1:9999/v1",
-						"context_window": 128000,
-						"provider_max_output_tokens": 4096,
-						"modalities": ["text"],
-						"cost": {}
-					}),
-				),
-			)
-			.await
-			.unwrap();
-		registry
-			.register(
-				&acme,
-				test_entry(
-					"agent",
-					"worker",
-					json!({
-						"model": {"id": "model", "version": "1.0.0"},
-						"instructions": "Work",
-						"bindings": [],
-						"remove_default": []
-					}),
-				),
-			)
-			.await
-			.unwrap()
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible",
+					"model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9999/v1",
+					"context_window": 128000,
+					"provider_max_output_tokens": 4096,
+					"modalities": ["text"],
+					"cost": {}
+				}),
+			),
+		)
+		.await;
+		crate::tenant_roots::register_entry(
+			&registry,
+			&acme,
+			test_entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work",
+					"bindings": [],
+					"remove_default": []
+				}),
+			),
+		)
+		.await
 	}
 }
 

@@ -272,11 +272,14 @@ async fn an_approver_fills_in_the_agent_and_administrators_learn_of_its_loss(
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
 	// Starting an Agent reads the built-in definitions a real Tenant is born with.
-	env.federation
-		.registry
-		.seed(&TenantName::new(TENANT).unwrap())
-		.await
-		.unwrap();
+	crate::database::test_root(async |outside| {
+		env.federation
+			.registry
+			.seed(outside, &TenantName::new(TENANT).unwrap())
+			.await
+	})
+	.await
+	.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	register_checker(&env, &auth, &alice, &node).await;
 
@@ -434,7 +437,9 @@ async fn a_built_in_agent_fills_a_place_without_an_approval(
 	let (node, auth) = env
 		.seed_tenant_with_policy(TENANT, full_policy(TENANT, &["alice"]))
 		.await;
-	env.federation.registry.seed_system().await.unwrap();
+	crate::database::test_root(async |outside| env.federation.registry.seed_system(outside).await)
+		.await
+		.unwrap();
 	let alice = env.browser_person(&auth, TENANT, "alice").await;
 	let (status, body) = call(
 		&env,

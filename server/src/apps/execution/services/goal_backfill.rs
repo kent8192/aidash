@@ -1,4 +1,5 @@
 //! Reinhardt Query output for the Goal and Completion Message cutover.
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -52,15 +53,15 @@ pub(crate) fn execution() -> String {
 			"context #> '{execution_summary,content,goal}' IS NOT NULL",
 		))
 		.to_string(PostgresQueryBuilder);
-	let checks =
-		Query::update()
-			.table(Alias::new("core_operations"))
-			.value_expr(Alias::new("state"), Expr::value("cancelled"))
-			.and_where(Expr::col("kind").eq("verification"))
-			.and_where(Expr::col("state").is_in(
-				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
-			))
-			.to_string(PostgresQueryBuilder);
+	let checks = Query::update()
+		.table(Alias::new("core_operations"))
+		.value_expr(
+			Alias::new("state"),
+			Expr::value(OperationState::Cancelled.as_str()),
+		)
+		.and_where(Expr::col("kind").eq("verification"))
+		.and_where(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
+		.to_string(PostgresQueryBuilder);
 	let reads = Query::delete()
 		.from_table(Alias::new("authorization_run_reads"))
 		.and_where(Expr::col("resource_kind").eq("artifact"))

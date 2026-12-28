@@ -3,6 +3,7 @@
 // See enterprise/LICENSE.
 
 import { defineConfig } from "@playwright/test";
+import { chromiumOptions } from "../../web/playwright-browser.mjs";
 
 const server = (port: number, command: string) => ({
   command: `node node_modules/vite/bin/vite.js ${command} --host 127.0.0.1 --port ${port} --strictPort`,
@@ -14,7 +15,7 @@ export default defineConfig({
   testDir: "./tests",
   outputDir: "test-results",
   workers: 1,
-  use: { trace: "retain-on-failure" },
+  use: { ...chromiumOptions, trace: "retain-on-failure" },
   projects: [
     {
       // The SDK fixture replaces source modules that only the dev server serves.

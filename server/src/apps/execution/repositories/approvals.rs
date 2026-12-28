@@ -20,6 +20,7 @@ use aidash_application::{
 	capabilities::approvals::KINDS,
 	ports::capabilities::approvals::{ApprovalScope, Creation, Limits},
 };
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::{
 	RunMetadata,
 	approval_rules::{ApprovalRule, AutoBlocks, Settings},
@@ -59,9 +60,9 @@ impl ExternalAgentWait {
 		if record.kind != aidash_application::capabilities::approvals::TOOL_CALL {
 			return None;
 		}
-		let outcome = match record.state.as_str() {
-			"approved" => "allowed",
-			"denied" => "denied",
+		let outcome = match record.approval_state().ok()? {
+			ApprovalState::Approved => "allowed",
+			ApprovalState::Denied => "denied",
 			_ => return None,
 		};
 		let started_at = record.data["external_agent_requested_at_ms"].as_i64()?;
@@ -262,10 +263,9 @@ impl ApprovalScope for Scope<'_> {
 							Expr::col(Alias::new("kind"))
 								.eq(reinhardt::query::Expr::value("grant")),
 						)
-						.and_where(
-							Expr::col(Alias::new("state"))
-								.eq(reinhardt::query::Expr::value("active")),
-						)
+						.and_where(Expr::col(Alias::new("state")).eq(
+							reinhardt::query::Expr::value(ApprovalState::Active.as_str()),
+						))
 						.and_where(
 							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("expires_at")))
 								.gt(Expr::current_timestamp()),
@@ -292,7 +292,7 @@ impl ApprovalScope for Scope<'_> {
 	async fn insert(&mut self, mut creation: Creation) -> Result<Record> {
 		if self.external_agent_approval
 			&& creation.kind == aidash_application::capabilities::approvals::TOOL_CALL
-			&& creation.state == "pending"
+			&& creation.state == ApprovalState::Pending
 		{
 			creation.data["external_agent_requested_at_ms"] =
 				serde_json::json!(chrono::Utc::now().timestamp_millis());
@@ -302,7 +302,7 @@ impl ApprovalScope for Scope<'_> {
 			creation.id,
 			creation.area,
 			creation.kind,
-			creation.state,
+			creation.state.as_str(),
 			creation.data,
 			creation.expires,
 		)

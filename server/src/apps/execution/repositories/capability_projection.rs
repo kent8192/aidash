@@ -15,7 +15,7 @@ impl Operation {
 			id: self.id,
 			area_id: self.area_id,
 			kind: &self.kind,
-			state: &self.state,
+			state: self.state,
 			generation: self.generation,
 			revision: self.revision,
 			epoch: self.epoch,

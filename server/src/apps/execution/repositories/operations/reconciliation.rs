@@ -22,7 +22,10 @@ use aidash_domain::{
 	Run,
 	capabilities::{
 		CoreCapabilities,
-		operations::reconciliation::{Area, Limits, Snapshot},
+		operations::{
+			OperationState,
+			reconciliation::{Area, Limits, Snapshot},
+		},
 	},
 };
 use async_trait::async_trait;
@@ -40,7 +43,7 @@ struct Scope<'a> {
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
-	external_agent_state: Option<String>,
+	external_agent_state: Option<OperationState>,
 	external_agent_transition: &'a mut Option<observations::Transition>,
 	external_agent_wakes: external_agent_profiles::CardWakes,
 }
@@ -83,7 +86,7 @@ fn domain(operation: &Operation) -> Snapshot {
 		subjects: operation.subjects.clone(),
 		digest: operation.digest.clone(),
 		kind: operation.kind.clone(),
-		state: operation.state.clone(),
+		state: operation.state,
 		epoch: operation.epoch,
 		generation: operation.generation,
 		revision: operation.revision,
@@ -104,7 +107,7 @@ fn native(operation: &Snapshot) -> Operation {
 		subjects: operation.subjects.clone(),
 		digest: operation.digest.clone(),
 		kind: operation.kind.clone(),
-		state: operation.state.clone(),
+		state: operation.state,
 		epoch: operation.epoch,
 		generation: operation.generation,
 		revision: operation.revision,
@@ -504,7 +507,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		};
 		if result.operation.kind == aidash_domain::external_agent::TOOL {
 			self.external_agent_phase = Some(observations::phase(&result.operation));
-			self.external_agent_state = Some(result.operation.state.clone());
+			self.external_agent_state = Some(result.operation.state);
 		}
 		self.run = Some(run);
 		self.area = Some(area);
@@ -588,14 +591,14 @@ impl OperationReconciliationScope for Scope<'_> {
 				*self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
-			let was_settled = matches!(
-				self.external_agent_state.as_deref(),
-				Some("completed" | "failed" | "uncertain" | "cancelled")
-			);
+			let was_settled = self
+				.external_agent_state
+				.is_some_and(|state| !state.active());
 			if !was_settled
-				&& let Some(kind) =
-					work_queue_signals::AcpSignalKind::of(&operation.state, &operation.result)
-			{
+				&& let Some(kind) = work_queue_signals::AcpSignalKind::of(
+					operation.state.as_str(),
+					&operation.result,
+				) {
 				let tenant = self.access.identity.tenant.clone();
 				work_queue_signals::record_acp_signal(
 					self.access.tx.as_mut(),
@@ -610,7 +613,7 @@ impl OperationReconciliationScope for Scope<'_> {
 				.await?;
 			}
 			if !was_settled
-				&& operation.state == "completed"
+				&& operation.state == OperationState::Completed
 				&& let Ok(harness) =
 					serde_json::from_value(operation.input["job"]["harness"].clone())
 			{
@@ -624,7 +627,7 @@ impl OperationReconciliationScope for Scope<'_> {
 				.await?;
 				self.external_agent_wakes.extend(wakes);
 			}
-			self.external_agent_state = Some(operation.state.clone());
+			self.external_agent_state = Some(operation.state);
 			self.external_agent_phase = Some(current);
 		}
 		Ok(())

@@ -2,6 +2,7 @@
 //! journal, scripted read providers and a shared Node `ToolSlots`.
 use super::*;
 use aidash_application::ports::bindings::BindingResolver;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::provider::ToolSpec;
 use aidash_domain::tool::{
 	Concurrency, ToolContract, builtin_contract,
@@ -441,6 +442,11 @@ impl Bench {
 		self.0.reports.lock().unwrap().clone()
 	}
 }
+
+fn two_read_bench(lab: &Arc<Lab>) -> (Bench, Run) {
+	bench(lab, &["file_read", "file_read"], 2, Some(ToolSlots::new(2)))
+}
+
 fn bench(
 	lab: &Arc<Lab>,
 	names: &[&'static str],
@@ -714,7 +720,7 @@ impl ExecutionStore for Bench {
 				existing.status
 			};
 			return Ok(InvocationOutcome {
-				status: status.into(),
+				status: status.parse().unwrap(),
 				result: existing.result.clone(),
 				agent_refusal: existing.agent_refusal,
 				uncertain_reason,
@@ -736,7 +742,7 @@ impl ExecutionStore for Bench {
 			},
 		);
 		Ok(InvocationOutcome {
-			status: "STARTED".into(),
+			status: InvocationState::Started,
 			result: None,
 			agent_refusal: false,
 			uncertain_reason: None,
@@ -874,7 +880,7 @@ impl ExecutionStore for Bench {
 					invocation.result = None;
 				}
 				InvocationOutcome {
-					status: invocation.status.into(),
+					status: invocation.status.parse().unwrap(),
 					result: invocation.result.clone(),
 					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason.clone(),
@@ -1621,12 +1627,7 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert
@@ -1668,12 +1669,7 @@ async fn out_of_order_finishes_are_adopted_in_call_order() {
 async fn resumed_batch_reuses_completed_calls_and_dispatches_started_ones_once() {
 	// Arrange: the worker stopped after call 0 finished and before call 1 did.
 	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	run.state.tool_mut().unwrap().batch_end = Some(2);
 	let journaled = json!({"content":"read before the crash"});
 	let stored = done(journaled.clone());
@@ -1764,12 +1760,7 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_the_second() {
 	// Arrange
 	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	bench.miss("call-1");
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -1795,12 +1786,7 @@ async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_
 async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_dispatch() {
 	// Arrange: both calls started before the restart; call 0's definition is now missing.
 	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	run.state.tool_mut().unwrap().batch_end = Some(2);
 	bench.seed(&key(&run, 0), "STARTED", None);
 	bench.seed(&key(&run, 1), "STARTED", None);
@@ -1823,12 +1809,7 @@ async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_di
 async fn fresh_plan_denied_at_its_second_call_runs_the_first_call_sequentially() {
 	// Arrange
 	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	bench.deny("call-1");
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -2334,12 +2315,7 @@ async fn a_batch_retries_not_delivered_calls_and_recovers_without_replaying_its_
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	for count in 1..=6 {
 		let result = advance(&bench, &mut run).await;
 		assert!(matches!(result, Err(Error::ToolRetry { count: actual, .. }) if actual == count));
@@ -2367,12 +2343,7 @@ async fn infrastructure_error_lets_siblings_finish_and_reuses_them_later() {
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	// Act
 	let result = advance(&bench, &mut run).await;
 	// Assert: the sibling finished and was journaled; nothing was adopted.
@@ -2912,12 +2883,7 @@ async fn a_refused_error_from_a_batched_call_is_a_call_error() {
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(
 		adopted(&run),
@@ -2952,12 +2918,7 @@ async fn batched_calls_do_not_see_each_others_notes() {
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert: call 1 saw no note, so it is a Rejected Call with its own reason, not a pause.
@@ -2969,12 +2930,7 @@ async fn batched_calls_do_not_see_each_others_notes() {
 async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
 	let lab = Lab::echo();
 	lab.admit_refusals.store(1, SeqCst);
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	advance(&bench, &mut run).await.unwrap();
 	let results = adopted(&run);
 	assert_eq!(results[0].1["error"]["code"], "policy_denied");
@@ -2987,12 +2943,7 @@ async fn a_noted_admission_refusal_stays_declinable_after_a_resume() {
 	let lab = Lab::echo();
 	lab.admit_refusals.store(2, SeqCst);
 	lab.admit_policy.store(true, SeqCst);
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	for _ in 0..2 {
 		let Err(Error::AuthorityRefused(refusal)) = advance(&bench, &mut run).await else {
 			panic!("the noted refusal must pause on the first call");
@@ -3036,12 +2987,7 @@ async fn a_noted_refusal_in_a_batch_pauses_after_its_siblings_are_journaled_and_
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	// Act
 	let result = advance(&bench, &mut run).await;
 	// Assert: the named pause reaches the caller, nothing is adopted, and only the refused
@@ -3271,12 +3217,7 @@ async fn a_resumed_batch_answers_a_declined_call_through_its_stored_result() {
 #[tokio::test]
 async fn declining_one_of_two_refused_calls_leaves_the_run_paused_on_the_other() {
 	let lab = Lab::echo();
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	bench.refuse("call-0");
 	bench.refuse("call-1");
 	let first = pause_of(advance(&bench, &mut run).await);
@@ -3443,12 +3384,7 @@ async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse(
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	let merged = refusal_note::within(async {
 		advance(&bench, &mut run).await.unwrap();
 		refusal_note::take()
@@ -3482,12 +3418,7 @@ async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse(
 		}
 		.boxed()
 	});
-	let (bench, mut run) = self::bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = self::two_read_bench(&lab);
 	let merged = refusal_note::within(async {
 		advance(&bench, &mut run).await.unwrap();
 		refusal_note::take()
@@ -3521,12 +3452,7 @@ async fn tool_batch_refuses_adoption_when_child_swallows_stale_visibility_epoch(
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	*bench.0.expected_epoch.lock().unwrap() = Some(ExpectedVisibilityEpoch(7));
 
 	let result = advance(&bench, &mut run).await;
@@ -3590,12 +3516,7 @@ async fn tool_batch_cancellation_waits_for_drain_supervisor_before_advancing_gen
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	let supervisor = DrainSupervisor::new(1);
 	let sup_parent = supervisor.clone();
 	let bench_parent = bench.clone();
@@ -3694,12 +3615,7 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 		}
 		.boxed()
 	});
-	let (bench, mut run) = self::bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = self::two_read_bench(&lab);
 	let err = advance(&bench, &mut run).await.unwrap_err();
 	assert!(
 		matches!(&err, Error::Conflict(message) if message == "non-external conflict"),
@@ -3723,12 +3639,7 @@ async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
-		&lab,
-		&["file_read", "file_read"],
-		2,
-		Some(ToolSlots::new(2)),
-	);
+	let (bench, mut run) = two_read_bench(&lab);
 	let panic = tokio::time::timeout(
 		PATIENCE,
 		std::panic::AssertUnwindSafe(advance(&bench, &mut run)).catch_unwind(),

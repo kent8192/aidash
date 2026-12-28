@@ -419,7 +419,8 @@ impl Executor<'_> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::agent::page_fixture::{NoVisibility, PageHome, PageReservation, page_store};
+	use crate::agent::page_fixture::{PageHome, PageReservation, page_store};
+	use crate::agent::page_image_tests::advance;
 	use aidash_application::ports::{
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
@@ -1198,29 +1199,11 @@ mod tests {
 		];
 
 		let token = run.lease_owner.unwrap();
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(!backend.0.start_memory_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		let requests = backend.0.requests.lock().unwrap();
@@ -1323,16 +1306,7 @@ mod tests {
 		let token = run.lease_owner.unwrap();
 
 		for _ in 0..7 {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 
 		assert!(shell.calls.lock().unwrap().is_empty());
@@ -1356,16 +1330,7 @@ mod tests {
 		run.context = serde_json::from_value(saved).unwrap();
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
-		let result =
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await;
+		let result = advance(&backend, &mut run, token).await;
 		assert!(matches!(result, Err(Error::AuthorityRefused(reason))
 			if reason.check == RefusalCheck::IndependentPage && reason.call.is_none()));
 		assert!(run.context.is_independent_reading());
@@ -1389,16 +1354,7 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 
 		assert!(!backend.0.home.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
@@ -1437,16 +1393,9 @@ mod tests {
 		let backend_wait = TestBackend::new(&run_wait, tools);
 		let token_wait = run_wait.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_wait)
-					.advance(outside, &mut run_wait, token_wait, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_wait, &mut run_wait, token_wait)
+			.await
+			.unwrap();
 
 		assert!(run_wait.recovery.team_wait);
 		assert!(matches!(
@@ -1483,16 +1432,9 @@ mod tests {
 		let backend_other = TestBackend::new(&run_other, tools);
 		let token_other = run_other.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_other)
-					.advance(outside, &mut run_other, token_other, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_other, &mut run_other, token_other)
+			.await
+			.unwrap();
 		assert_eq!(
 			run_other.context.independent_pages,
 			vec![(
@@ -1525,16 +1467,9 @@ mod tests {
 		let backend_rel = TestBackend::new(&run_rel, tools);
 		let token_rel = run_rel.lease_owner.unwrap();
 
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend_rel)
-					.advance(outside, &mut run_rel, token_rel, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend_rel, &mut run_rel, token_rel)
+			.await
+			.unwrap();
 		assert!(run_rel.context.independent_pages.is_empty());
 	}
 
@@ -1572,16 +1507,7 @@ mod tests {
 			})));
 			let backend = TestBackend::new(&run, tools);
 			let token = run.lease_owner.unwrap();
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
 			assert!(!run.recovery.team_wait, "{output}");
 			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
@@ -1731,16 +1657,7 @@ mod tests {
 
 		let token = run.lease_owner.unwrap();
 		// Step 1: isolated first reading inference -> work_return tool call.
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(!run.context.independent_pages.is_empty());
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
@@ -1748,58 +1665,22 @@ mod tests {
 		// Step 2: work_return releases isolation and clears independent_pages,
 		// then the following advance finishes the tool phase into Thinking.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 		assert!(run.context.independent_pages.is_empty());
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
 		// Step 3: first post-release inference runs in full mode with strict probe.
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		assert!(matches!(run.state, RunState::ToolCall(_)));
 		assert!(backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		// Step 4: execute shell tool, return to Thinking, then run a second post-release inference.
 		while matches!(run.state, RunState::ToolCall(_)) {
-			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-				|_| {},
-				async |outside| {
-					Executor::new(&backend)
-						.advance(outside, &mut run, token, &mut NoVisibility)
-						.await
-				},
-			))
-			.await
-			.unwrap();
+			advance(&backend, &mut run, token).await.unwrap();
 		}
 		assert!(matches!(run.state, RunState::Thinking(_)));
-		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
-			|_| {},
-			async |outside| {
-				Executor::new(&backend)
-					.advance(outside, &mut run, token, &mut NoVisibility)
-					.await
-			},
-		))
-		.await
-		.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 
 		let probes = backend.0.cache_probes.lock().unwrap();
 		assert_eq!(probes.len(), 3);

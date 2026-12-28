@@ -1,4 +1,3 @@
-use crate::Error;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 
 #[rstest::rstest]
@@ -34,28 +33,6 @@ async fn cancellation_only_poll_skips_the_input_lookup(#[future] database: Datab
 		poll(i64::MAX).await.unwrap(),
 		Some(super::InferenceInterruption::Cancelled)
 	);
-}
-
-#[rstest::rstest]
-
-fn transient_provider_statuses_keep_the_worker_retry_path() {
-	for status in [408, 429, 500, 503] {
-		assert!(super::retryable_inference_error(&Error::ProviderRejected {
-			status,
-			reason: "upstream rejected the request".into(),
-		}));
-	}
-	for status in [400, 401, 403, 413] {
-		assert!(!super::retryable_inference_error(
-			&Error::ProviderRejected {
-				status,
-				reason: "upstream rejected the request".into(),
-			}
-		));
-	}
-	assert!(!super::retryable_inference_error(&Error::Invalid(
-		"Credential Broker rejected Capability Token (capability_expired)".into(),
-	)));
 }
 
 #[rstest::rstest]

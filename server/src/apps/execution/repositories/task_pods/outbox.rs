@@ -103,7 +103,7 @@ impl CopyLost {
 
 /// An answer for the seam.
 enum Answer {
-	Ensured(Uuid, NonZeroU64),
+	Ensured(Uuid, NonZeroU64, NonZeroU64, Option<String>),
 	WarmEnsured(Uuid, NonZeroU64),
 	Layer(Uuid, Event),
 	Warm(Uuid, Option<NonZeroU64>, ObservationKind),
@@ -435,6 +435,7 @@ struct Settled {
 impl Settled {
 	fn take(&mut self, answered: &Answered) {
 		self.released = answered.released;
+		self.saved |= answered.fold;
 		self.promoted = answered.promoted;
 		self.materialize = answered.materialize;
 	}
@@ -540,8 +541,22 @@ async fn answer_with(
 ) -> Result<Answered> {
 	let now = Utc::now();
 	match answer {
-		Answer::Ensured(layer, generation) => {
-			lifecycle::record_ensured(tx, layer, generation, now).await?
+		Answer::Ensured(layer, generation, task_generation, claim_uid) => {
+			if lifecycle::record_ensured_with_claim(
+				tx,
+				layer,
+				generation,
+				Some(task_generation),
+				claim_uid.as_deref(),
+				now,
+			)
+			.await?
+			{
+				return Ok(Answered {
+					fold: true,
+					..Answered::default()
+				});
+			}
 		}
 		Answer::WarmEnsured(pod, generation) => {
 			lifecycle::record_warm_ensured(tx, pod, generation, now).await?
@@ -552,6 +567,7 @@ async fn answer_with(
 			};
 			return Ok(Answered {
 				released: applied.step.commands.contains(&Command::ReturnReservation),
+				fold: false,
 				promoted: false,
 				materialize: materializes(&applied),
 			});
@@ -603,6 +619,7 @@ async fn answer_with(
 					.map_err(DbError::from)?;
 				return Ok(Answered {
 					released: false,
+					fold: false,
 					promoted: true,
 					materialize,
 				});
@@ -618,6 +635,8 @@ struct Answered {
 	/// The reducer returned the reservation of capacity: wake capacity
 	/// waiters.
 	released: bool,
+	/// A newly recorded volume claim can unblock a waiting Fold.
+	fold: bool,
 	/// The snapshot's staging reservation was promoted.
 	promoted: bool,
 	/// The step queued a Checkpoint Tree materialization: wake the
@@ -775,10 +794,19 @@ async fn run_layer_with_outside(
 			)?;
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
 			match runner.ensure_at_placement(outside, &body).await {
-				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
-					layer_id,
-					*pod_generation,
-				)))),
+				Ok(reply) => {
+					let claim_uid = reply
+						.get("claim_uid")
+						.and_then(serde_json::Value::as_str)
+						.filter(|uid| !uid.is_empty())
+						.map(str::to_owned);
+					Ok(Outcome::Answered(Some(Answer::Ensured(
+						layer_id,
+						*pod_generation,
+						*task_generation,
+						claim_uid,
+					))))
+				}
 				Err(error)
 					if refused(&error, ExecutionPodErrorCode::LayerGone) && claim_uid.is_some() =>
 				{
