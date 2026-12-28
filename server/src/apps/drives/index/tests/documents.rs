@@ -254,7 +254,7 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 		} else {
 			"pending"
 		};
-		assert_eq!(f.request(request.version).await.state, state);
+		assert_eq!(f.request(request.version).await.state.as_str(), state);
 		return;
 	}
 
@@ -283,7 +283,7 @@ async fn drive_document_is_released_before_estimation_and_paid_admission(
 	crate::database::test_root(async |outside| tick(outside, &f.store).await)
 		.await
 		.unwrap();
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	assert_eq!(*runner.events.lock().unwrap(), one_read.repeat(2));
 	assert_eq!(
 		*log.lock().unwrap(),

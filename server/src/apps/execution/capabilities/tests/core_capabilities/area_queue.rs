@@ -31,21 +31,21 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	.await
 	.unwrap()
 	.thread_id;
-	let (status, duty) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/threads/{origin}/duties"),
-		json!({
-			"title": "CI watcher",
-			"mission": "Report what CI says.",
-			"procedure":"Read the latest CI result.",
-			"goal":"Legacy instruction.",
-			"agent": {"id": "research", "version": "1.1.0"},
-			"trigger": {"kind": "interval", "every_seconds": 3600},
-		}),
-	)
-	.await;
+	let (status, duty) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/threads/{origin}/duties"),
+			json!({
+				"title": "CI watcher",
+				"mission": "Report what CI says.",
+				"procedure":"Read the latest CI result.",
+				"goal":"Legacy instruction.",
+				"agent": {"id": "research", "version": "1.1.0"},
+				"trigger": {"kind": "interval", "every_seconds": 3600},
+			}),
+		)
+		.await;
 	assert_eq!(status, 200, "{duty}");
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let due = Utc::now() - Span::seconds(90);
@@ -119,37 +119,33 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		serde_json::from_value(document.clone()).unwrap();
 	let playbook =
 		aidash_domain::playbook::Playbook::from_topology(&playbook_topology, "Review CI");
-	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"playbook","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":playbook})).await;
+	let (status,registered) = c.app.post_as(&c.token, "/api/registry", json!({"id":"ci-team","version":"1.0.0","kind":"playbook","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":playbook})).await;
 	assert_eq!(status, 200, "{registered}");
-	let (status, approved) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":node.node,"entry":reference,"expected_revision":0,"enabled":true,"scope":"node"}),
-	)
-	.await;
+	let (status, approved) = c
+		.app
+		.post_as(
+			&c.token,
+			"/api/authorization/acme/catalog",
+			json!({"node":node.node,"entry":reference,"expected_revision":0,"enabled":true,"scope":"node"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{approved}");
-	let (status, updated) = request(
-		&c.app,
-		&c.token,
-		"PATCH",
-		&format!("/api/duties/{id}"),
-		json!({"playbook":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
-	)
-	.await;
+	let (status, updated) = c
+		.app
+		.patch_as(
+			&c.token,
+			&format!("/api/duties/{id}"),
+			json!({"playbook":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{updated}");
 	assert!(updated["agent"].is_null());
 	assert_eq!(updated["playbook"], reference);
 	// Act: the Duty is run again while its Task sleeps.
-	let (status, second) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/duties/{id}/run-now"),
-		json!({}),
-	)
-	.await;
+	let (status, second) = c
+		.app
+		.post_as(&c.token, &format!("/api/duties/{id}/run-now"), json!({}))
+		.await;
 	assert_eq!(status, 200, "{second}");
 	let next = execution(
 		&c,
@@ -184,14 +180,13 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	.await
 	.unwrap();
 	assert_ne!(second_root.thread_id, root.thread_id);
-	let (status, team) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/threads/{}/topology", second_root.thread_id),
-		Value::Null,
-	)
-	.await;
+	let (status, team) = c
+		.app
+		.get_as(
+			&c.token,
+			&format!("/api/threads/{}/topology", second_root.thread_id),
+		)
+		.await;
 	assert_eq!(status, 200, "{team}");
 	assert_eq!(
 		team["topology"]["document"]["entry_points"],
@@ -222,14 +217,10 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	assert_eq!(copies[0], copies[1]);
 	assert!(copies[0].contains("Report what CI says."));
 	assert!(copies[0].contains("Goal: Read the latest CI result."));
-	let (status, board) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/nodes/{}/kanban", node.node),
-		Value::Null,
-	)
-	.await;
+	let (status, board) = c
+		.app
+		.get_as(&c.token, &format!("/api/nodes/{}/kanban", node.node))
+		.await;
 	assert_eq!(status, 200, "{board}");
 	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
 	assert_eq!(stack.len(), 2);
@@ -243,14 +234,10 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	// Every open Card remains visible alongside the five most recently closed Cards.
 	let mut closed = Vec::new();
 	for _ in 0..6 {
-		let (status, started) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/duties/{id}/run-now"),
-			json!({}),
-		)
-		.await;
+		let (status, started) = c
+			.app
+			.post_as(&c.token, &format!("/api/duties/{id}/run-now"), json!({}))
+			.await;
 		assert_eq!(status, 200, "{started}");
 		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 		let mut tx =
@@ -276,14 +263,10 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 		tx.commit().await.unwrap();
 		closed.push(started["thread_id"].clone());
 	}
-	let (status, board) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/nodes/{}/kanban", node.node),
-		Value::Null,
-	)
-	.await;
+	let (status, board) = c
+		.app
+		.get_as(&c.token, &format!("/api/nodes/{}/kanban", node.node))
+		.await;
 	assert_eq!(status, 200, "{board}");
 	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
 	assert_eq!(stack.len(), 7, "{stack:?}");

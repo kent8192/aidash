@@ -543,6 +543,15 @@ async fn with_assembly_transaction<T>(
 		.await
 }
 
+use aidash_domain::uploads::{Action, Assembly};
+fn assembly(row: &Row) -> Assembly {
+	Assembly::observe(
+		row.received == row.length,
+		row.digest.is_some() || row.claim.is_some(),
+		row.expires_at,
+		Utc::now(),
+	)
+}
 /// A fully received upload is durable work, independent of the request.
 /// Admission leaves its original parts in place across a replica failure.
 async fn assemble_once(
@@ -572,16 +581,14 @@ async fn assemble_once(
 					_ => Step::Gone,
 				}));
 			};
-			if row.expires_at <= Utc::now() {
-				return Ok(Admission::Done(Step::Gone));
+			let state = assembly(&row);
+			match state {
+				Assembly::Expired => return Ok(Admission::Done(Step::Gone)),
+				Assembly::Verified => return Ok(Admission::Done(Step::Verified(row))),
+				Assembly::Receiving => return Err(Error::Conflict("UPLOAD_INCOMPLETE".into())),
+				Assembly::Ready => {}
 			}
-			if row.digest.is_some() || row.claim.is_some() {
-				return Ok(Admission::Done(Step::Verified(row)));
-			}
-			if row.received != row.length {
-				return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
-			}
-			if db::transferring(tx.as_mut(), tenant, id).await? {
+			if state.resume(db::transferring(tx.as_mut(), tenant, id).await?) != Action::Copy {
 				return Ok(Admission::Done(Step::Busy));
 			}
 			let parts = db::parts(tx.as_mut(), tenant, id).await?;
@@ -636,10 +643,13 @@ async fn assemble_once(
 			return Ok(Step::Busy);
 		};
 		locked = Instant::now();
-		if current.expires_at <= Utc::now() {
+		let state = assembly(&current);
+		if state == Assembly::Expired {
 			return Ok(Step::Gone);
 		}
-		if current != row || db::parts(tx.as_mut(), tenant, id).await? != parts {
+		if state.copied(current == row && db::parts(tx.as_mut(), tenant, id).await? == parts)
+			!= Action::Publish
+		{
 			return Err(transfer::busy());
 		}
 		if let Some(stored) = stored {

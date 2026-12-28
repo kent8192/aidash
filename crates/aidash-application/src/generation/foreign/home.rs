@@ -170,7 +170,12 @@ pub async fn request(
 	if prepared.intent_id != input.id || prepared.node_id != input.node_id {
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
-	if prepared.prepared {
+	if prepared.prepared
+		&& matches!(
+			prepared.status.phase(true),
+			aidash_domain::generation::lifecycle::Phase::Prepared
+				| aidash_domain::generation::lifecycle::Phase::Active
+		) {
 		let agent_subject = aidash_domain::agent_subject(
 			&input.node_id,
 			&prepared.agent.id,

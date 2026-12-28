@@ -540,14 +540,14 @@ async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command
 		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command});
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
-		let (status, op) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/executions/{run}/shell"),
-			body.clone(),
-		)
-		.await;
+		let (status, op) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/executions/{run}/shell"),
+				body.clone(),
+			)
+			.await;
 		if status == 200 {
 			return op;
 		}

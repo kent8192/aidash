@@ -783,7 +783,7 @@ async fn prepare(
 			revision: run.revision,
 			ranges,
 		},
-		"pending",
+		aidash_domain::memory::pipeline::EngineState::Pending,
 		None,
 		Some(deadline),
 	)

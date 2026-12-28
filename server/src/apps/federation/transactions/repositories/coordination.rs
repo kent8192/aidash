@@ -1,7 +1,7 @@
 //! Native coordinator storage preserves row locks, audits and recovery ownership.
 use super::transport;
 use crate::apps::federation::transactions::{
-	models::{coordinator_records, states::AtomicVotePhase},
+	models::coordinator_records,
 	serializers::contracts as native,
 	services::{authority, fault, participant},
 };
@@ -21,7 +21,6 @@ use aidash_domain::transactions::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde_json::json;
 use uuid::Uuid;
 
 pub(crate) struct Repository {
@@ -63,15 +62,14 @@ impl RecoveryScope for Recovery {
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 		node: &str,
-		phase: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
 	) -> ApplicationResult<()> {
-		let phase: AtomicVotePhase = serde_json::from_value(json!(phase))?;
 		coordinator_records::acknowledge(
 			outside,
 			&self.runtime.store.control_pool,
 			self.id,
 			node,
-			phase,
+			phase.into(),
 		)
 		.await
 		.map_err(Into::into)
@@ -151,7 +149,10 @@ impl CoordinatorRepository for Repository {
 		change: CoordinatorTransition,
 		detail: &str,
 	) -> ApplicationResult<()> {
-		let point = format!("coordinator.{}", change.phase().to_ascii_lowercase());
+		let point = format!(
+			"coordinator.{}",
+			change.phase().as_str().to_ascii_lowercase()
+		);
 		fault::cut(id, &format!("{point}.before")).await?;
 		coordinator_records::transition(
 			outside,
@@ -252,9 +253,9 @@ impl CoordinatorRepository for Repository {
 		outside: &mut aidash_application::OutsideTx,
 		id: Uuid,
 		node: &str,
-		phase: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
 	) -> ApplicationResult<()> {
-		authority::settle(outside, &self.runtime, id, node, phase)
+		authority::settle(outside, &self.runtime, id, node, phase.as_str())
 			.await
 			.map_err(Into::into)
 	}

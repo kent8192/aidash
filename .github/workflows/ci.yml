@@ -116,6 +116,7 @@ jobs:
         if: steps.release_check.outputs.is_release == 'false'
         run: |
           python3 -m unittest scripts/test_static_checks.py
+          python3 scripts/test_bruno_contracts.py NativeCatalogProjectionTests.test_memory_typed_routes_never_fall_back_to_reviewed_transport_metadata
           python3 -m unittest scripts/test_ci_scope.py scripts/test_ci_success_aggregate.py
       - name: Verify the offline Native cache protocol
         if: steps.release_check.outputs.is_release == 'false'

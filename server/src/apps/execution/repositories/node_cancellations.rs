@@ -541,46 +541,36 @@ async fn stop_generation(
 	job: &NodeCancellationJob,
 ) -> Result<bool> {
 	let scope = TenancyScope::tenant(&job.tenant)?;
-	{
-		f.store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
-				crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true).await?;
-				crate::transactions::gate::read_in(tx).await?;
-				let request =
-					crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
-				if request.node.as_str() != job.node {
-					return Err(Error::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::WrongScope,
-					));
-				}
-				if !request.quota_released
-					|| matches!(
-						request.status.as_str(),
-						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-					) {
-					let status = if matches!(
-						request.status.as_str(),
-						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-					) {
-						"STOPPED"
-					} else {
-						&request.status
-					};
-					crate::generation::lifecycle::transition(
-						f,
-						tx,
-						&request,
-						status,
-						"node-lifecycle",
-						"owning Node deleted",
-					)
-					.await?;
-				}
-				Ok(true)
-			})
-			.await
-	}
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::authorization::Authorization::load_with_mode(tx, &job.tenant, true).await?;
+			crate::transactions::gate::read_in(tx).await?;
+			let request = crate::generation::lifecycle::load(tx, &job.tenant, job.work_id).await?;
+			if request.node.as_str() != job.node {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
+			}
+			if !request.quota_released || request.active() {
+				let status = if request.active() {
+					aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped
+				} else {
+					request.status
+				};
+				crate::generation::lifecycle::transition(
+					f,
+					tx,
+					&request,
+					status,
+					"node-lifecycle",
+					"owning Node deleted",
+				)
+				.await?;
+			}
+			Ok(true)
+		})
+		.await
 }
 async fn stop_run(
 	outside: &mut aidash_application::OutsideTx,

@@ -7,6 +7,7 @@ use aidash_server::{
 	provider::{ModelRequest, ModelResponse, ToolSpec},
 	registry::{Entry, ModelConfig, validate},
 };
+use aidash_server_test_support::fixtures::streaming_http_client as streaming_client;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use reinhardt::{Response, ServerRouter};
 use rstest::fixture;
@@ -130,13 +131,6 @@ fn whole_router(
 			)
 			.into_server_router(),
 	)
-}
-
-#[fixture]
-fn streaming_client() -> reqwest::Client {
-	// reinhardt-web#6689: the native HTTP client has a 10s total timeout.
-	// Streamed completions keep the provider stall deadline as their only bound.
-	reqwest::Client::builder().build().unwrap()
 }
 
 fn data(chunk: Value) -> Step {

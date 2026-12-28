@@ -140,7 +140,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 	})
 	.await
 	.unwrap();
-	assert_eq!(terminal.phase, "COMMITTED");
+	assert_eq!(terminal.phase.as_str(), "COMMITTED");
 	assert!(
 		!aidash_server::database::test_root(async |outside| coordinator::status(
 			outside,
@@ -487,7 +487,7 @@ async fn recovery_successor_persists_for_a_closed_disabled_participant(
 		})
 		.await
 		.unwrap();
-		assert_eq!(terminal.phase, "COMMITTED");
+		assert_eq!(terminal.phase.as_str(), "COMMITTED");
 		let old_token = FederationClaims {
 			kid: old.key_id().to_string(),
 			jti: Uuid::new_v4(),

@@ -475,6 +475,51 @@ pub async fn request(
 	json_response(method, path, response.status_code(), response.body())
 }
 
+// Keep the subject explicit at every call. The shared request fixture owns
+// authorization, body selection and response decoding for every verb.
+#[allow(dead_code)] // Each integration binary uses a different subset of verbs.
+impl TestApplication {
+	pub fn get_as(&self, token: &str, path: &str) -> impl Future<Output = (u16, Value)> {
+		request(self, token, "GET", path, Value::Null)
+	}
+
+	pub fn post_as(
+		&self,
+		token: &str,
+		path: &str,
+		value: Value,
+	) -> impl Future<Output = (u16, Value)> {
+		request(self, token, "POST", path, value)
+	}
+
+	pub fn put_as(
+		&self,
+		token: &str,
+		path: &str,
+		value: Value,
+	) -> impl Future<Output = (u16, Value)> {
+		request(self, token, "PUT", path, value)
+	}
+
+	pub fn patch_as(
+		&self,
+		token: &str,
+		path: &str,
+		value: Value,
+	) -> impl Future<Output = (u16, Value)> {
+		request(self, token, "PATCH", path, value)
+	}
+
+	pub fn delete_as(
+		&self,
+		token: &str,
+		path: &str,
+		value: Value,
+	) -> impl Future<Output = (u16, Value)> {
+		request(self, token, "DELETE", path, value)
+	}
+}
+
 /// Sends one tus 1.0 request (ADR 0168) with the Subject token.
 #[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
 pub async fn tus_request(

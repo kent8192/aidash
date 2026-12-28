@@ -1982,14 +1982,12 @@ impl Service {
 		source: RecoverySource,
 	) -> Result<RecoveryOutcome> {
 		let expected_revision = row.revision;
-		let (pinned_exists, intents, mut replacements) = self.scan_recovery(outside, row).await?;
-		let clean = pinned_exists && intents.is_empty() && replacements.is_empty();
-		// Adopt a replacement only when the old pin still survives and there is
-		// an exact single matching intent/replacement pair.
-		let single_pair = pinned_exists
-			&& intents.len() == 1
-			&& replacements.len() == 1
-			&& replacements[0].1.intent_version == intents[0];
+		use aidash_domain::rotation::Recovery;
+		let (pinned_exists, intents, replacements) = self.scan_recovery(outside, row).await?;
+		let recovery = Recovery::plan(pinned_exists, &intents, replacements, |(_, r)| {
+			&r.intent_version
+		});
+		let clean = matches!(recovery, Recovery::Current);
 		let (expected_generation, intent_version) = match source {
 			RecoverySource::StoreOnly(expected_generation) => {
 				if clean {
@@ -2023,8 +2021,7 @@ impl Service {
 				(Some(generation), intent_version)
 			}
 		};
-		if single_pair {
-			let (version, replacement) = replacements.pop().expect("one replacement");
+		if let Recovery::Commit((version, replacement)) = recovery {
 			row.pinned_version = Some(version);
 			row.access_expires_at = replacement.access_expires_at;
 			row.earliest_refresh_at = replacement.earliest_refresh_at;
@@ -2121,6 +2118,7 @@ impl Service {
 				.await;
 			return Err(plan_unavailable());
 		}
+		let rotation = aidash_domain::rotation::Intent::written(&intent_version);
 		let issued = match outside
 			.exclusive(async || {
 				self.authorization
@@ -2239,13 +2237,14 @@ impl Service {
 		});
 		// Store the rotated pair before anything else: the old refresh token
 		// is already spent.
+		let receipt = rotation.received(replacement);
 		let version = match self
 			.store
 			.add_version(
 				outside,
 				&row.tenant,
 				&row.secret_resource,
-				&replacement.seal(),
+				&receipt.value().seal(),
 			)
 			.await
 		{
@@ -2256,7 +2255,8 @@ impl Service {
 					.await);
 			}
 		};
-		row.pinned_version = Some(version);
+		let version = receipt.persisted(version);
+		row.pinned_version = Some(version.pin().to_owned());
 		row.access_expires_at = now + lifetime;
 		row.earliest_refresh_at = earliest_refresh(&issued, row.access_expires_at);
 		row.refresh_expires_at = now + domain::refresh_lifetime();
@@ -2279,6 +2279,7 @@ impl Service {
 			.await?
 		{
 			CommitRefreshOutcome::Committed => {
+				let _ = version.committed();
 				for version in stale {
 					self.destroy_quietly(outside, &row.tenant, &version).await;
 				}

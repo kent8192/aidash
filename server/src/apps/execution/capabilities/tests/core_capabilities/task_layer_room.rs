@@ -10,25 +10,21 @@ const LAYER_BYTES: u64 = 30 << 30;
 
 pub(super) async fn space_capacity(c: &CoreFixture, bytes: u64) {
 	let id = c.runtime_space.unwrap();
-	let (status, space) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/scratch-spaces/{id}"),
-		Value::Null,
-	)
-	.await;
+	let (status, space) = c
+		.app
+		.get_as(&c.token, &format!("/api/scratch-spaces/{id}"))
+		.await;
 	assert_eq!(status, 200, "{space}");
 	let mut settings = space["settings"].clone();
 	settings["capacity_bytes"] = json!(bytes);
-	let (status, result) = request(
-		&c.app,
-		&c.token,
-		"PUT",
-		&format!("/api/scratch-spaces/{id}/settings"),
-		json!({"revision":space["revision"], "settings":settings}),
-	)
-	.await;
+	let (status, result) = c
+		.app
+		.put_as(
+			&c.token,
+			&format!("/api/scratch-spaces/{id}/settings"),
+			json!({"revision":space["revision"], "settings":settings}),
+		)
+		.await;
 	assert_eq!(status, 200, "{result}");
 }
 
@@ -61,14 +57,14 @@ async fn second_run(c: &CoreFixture) -> aidash_server::domain::Run {
 }
 
 pub(super) async fn shell(c: &CoreFixture, run: Uuid, revision: &Value, command: &str) -> Value {
-	let (status, op) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{run}/shell"),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command}),
-	)
-	.await;
+	let (status, op) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{run}/shell"),
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":revision,"command":command}),
+		)
+		.await;
 	assert_eq!(status, 200, "{op}");
 	op
 }
@@ -91,14 +87,14 @@ async fn a_layer_the_cluster_cannot_hold_waits_or_is_refused_with_the_reason(
 /// Cancel `run`'s execution and drive its Task to a terminal status so its
 /// Task Layer begins saving and releasing.
 pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) {
-	let (status, cancelled) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/executions/{}/control", run.id),
-		json!({"action":"cancel"}),
-	)
-	.await;
+	let (status, cancelled) = c
+		.app
+		.post_as(
+			&c.token,
+			&format!("/api/executions/{}/control", run.id),
+			json!({"action":"cancel"}),
+		)
+		.await;
 	assert_eq!(status, 200, "{cancelled}");
 	// The cancel settles the Task asynchronously; abandon it once it is
 	// cancelled or blocked, at its revision then.
@@ -117,14 +113,14 @@ pub(super) async fn end_task(c: &CoreFixture, run: &aidash_server::domain::Run) 
 		if task.status.is_terminal() {
 			break;
 		}
-		let (status, abandoned) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/tasks/{}/abandon", run.task_id),
-			json!({"revision":task.revision,"reason":"free its Task Layer"}),
-		)
-		.await;
+		let (status, abandoned) = c
+			.app
+			.post_as(
+				&c.token,
+				&format!("/api/tasks/{}/abandon", run.task_id),
+				json!({"revision":task.revision,"reason":"free its Task Layer"}),
+			)
+			.await;
 		if status == 200 {
 			break;
 		}
@@ -213,7 +209,7 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 	let command =
 		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf second"});
 	let started = tokio::time::Instant::now();
-	let (status, submitted) = request(&c.app, &c.token, "POST", &path, command.clone()).await;
+	let (status, submitted) = c.app.post_as(&c.token, &path, command.clone()).await;
 	let retry_revision = if status == 503 {
 		assert_preflight_refusal(&submitted, first.task_id);
 
@@ -222,7 +218,7 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 		let mut delay = 1;
 		loop {
 			tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-			let (status, reply) = request(&c.app, &c.token, "POST", &path, command.clone()).await;
+			let (status, reply) = c.app.post_as(&c.token, &path, command.clone()).await;
 			if status == 503 {
 				assert!(
 					started.elapsed().as_secs() < 60,
@@ -256,14 +252,14 @@ async fn room(c: CoreFixture, first: aidash_server::domain::Run, worker: Capabil
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
 		let mut reason = None;
 		let exhausted = loop {
-			let (status, result) = request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("/api/executions/{}/shell/poll", second.id),
-				json!({"operation_id":submitted["operation_id"]}),
-			)
-			.await;
+			let (status, result) = c
+				.app
+				.post_as(
+					&c.token,
+					&format!("/api/executions/{}/shell/poll", second.id),
+					json!({"operation_id":submitted["operation_id"]}),
+				)
+				.await;
 			assert_eq!(status, 200, "{result}");
 			if let Some(text) = result["waiting_reason"].as_str() {
 				reason = Some(text.to_owned());

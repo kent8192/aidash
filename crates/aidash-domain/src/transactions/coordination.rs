@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vote {
 	pub node_id: String,
-	pub phase: String,
+	pub phase: VotePhase,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,80 +23,34 @@ pub struct LocalStatus {
 	pub coordinator: String,
 	pub digest: String,
 	pub manifest: Value,
-	pub phase: String,
+	pub phase: ParticipantPhase,
 	pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
 pub enum ParticipantPhase {
+	#[serde(rename = "RESERVED")]
 	Reserved,
+	#[serde(rename = "PREPARED")]
 	Prepared,
+	#[serde(rename = "APPLIED")]
 	Applied,
+	#[serde(rename = "COMMITTED")]
 	Committed,
+	#[serde(rename = "ABORTED")]
 	Aborted,
 }
-
-impl Vote {
-	pub fn vote_phase(&self) -> Result<VotePhase> {
-		VotePhase::parse(&self.phase)
-	}
-}
-
-impl LocalStatus {
-	pub fn participant_phase(&self) -> Result<ParticipantPhase> {
-		ParticipantPhase::parse(&self.phase)
-	}
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VotePhase {
-	Pending,
-	Reserved,
-	Prepared,
-	Applied,
-	Committed,
-	Aborted,
-}
-
-impl VotePhase {
-	pub fn parse(value: &str) -> Result<Self> {
-		if value == "PENDING" {
-			return Ok(Self::Pending);
-		}
-		Ok(match ParticipantPhase::parse(value)? {
-			ParticipantPhase::Reserved => Self::Reserved,
-			ParticipantPhase::Prepared => Self::Prepared,
-			ParticipantPhase::Applied => Self::Applied,
-			ParticipantPhase::Committed => Self::Committed,
-			ParticipantPhase::Aborted => Self::Aborted,
-		})
-	}
-	pub fn as_str(&self) -> &'static str {
-		match self {
-			Self::Pending => "PENDING",
-			Self::Reserved => ParticipantPhase::Reserved.as_str(),
-			Self::Prepared => ParticipantPhase::Prepared.as_str(),
-			Self::Applied => ParticipantPhase::Applied.as_str(),
-			Self::Committed => ParticipantPhase::Committed.as_str(),
-			Self::Aborted => ParticipantPhase::Aborted.as_str(),
-		}
-	}
-}
-
 impl ParticipantPhase {
-	pub fn parse(value: &str) -> Result<Self> {
-		match value {
-			"RESERVED" => Ok(Self::Reserved),
-			"PREPARED" => Ok(Self::Prepared),
-			"APPLIED" => Ok(Self::Applied),
-			"COMMITTED" => Ok(Self::Committed),
-			"ABORTED" => Ok(Self::Aborted),
-			_ => Err(Error::Conflict(
-				"participant returned an unexpected phase".into(),
-			)),
-		}
-	}
-
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::Reserved => "RESERVED",
@@ -108,6 +62,54 @@ impl ParticipantPhase {
 	}
 }
 
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
+pub enum VotePhase {
+	#[serde(rename = "PENDING")]
+	Pending,
+	#[serde(rename = "RESERVED")]
+	Reserved,
+	#[serde(rename = "PREPARED")]
+	Prepared,
+	#[serde(rename = "APPLIED")]
+	Applied,
+	#[serde(rename = "COMMITTED")]
+	Committed,
+	#[serde(rename = "ABORTED")]
+	Aborted,
+}
+impl VotePhase {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "PENDING",
+			Self::Reserved => "RESERVED",
+			Self::Prepared => "PREPARED",
+			Self::Applied => "APPLIED",
+			Self::Committed => "COMMITTED",
+			Self::Aborted => "ABORTED",
+		}
+	}
+}
+impl From<ParticipantPhase> for VotePhase {
+	fn from(value: ParticipantPhase) -> Self {
+		match value {
+			ParticipantPhase::Reserved => Self::Reserved,
+			ParticipantPhase::Prepared => Self::Prepared,
+			ParticipantPhase::Applied => Self::Applied,
+			ParticipantPhase::Committed => Self::Committed,
+			ParticipantPhase::Aborted => Self::Aborted,
+		}
+	}
+}
 /// A participant holds one share per transaction ID.
 pub fn participant_matches(share: &Share, digest: &str, existing: &LocalStatus) -> bool {
 	existing.coordinator == share.coordinator
@@ -115,18 +117,18 @@ pub fn participant_matches(share: &Share, digest: &str, existing: &LocalStatus) 
 		&& existing.manifest == json!(share)
 }
 
-pub fn abortable(existing: &LocalStatus) -> Result<bool> {
-	Ok(matches!(
-		existing.participant_phase()?,
-		ParticipantPhase::Reserved | ParticipantPhase::Prepared | ParticipantPhase::Aborted
-	))
+pub fn abortable(existing: &LocalStatus) -> bool {
+	!matches!(
+		existing.phase,
+		ParticipantPhase::Applied | ParticipantPhase::Committed
+	)
 }
 
-pub fn commit_ready(existing: &LocalStatus) -> Result<bool> {
-	Ok(matches!(
-		existing.participant_phase()?,
+pub fn commit_ready(existing: &LocalStatus) -> bool {
+	matches!(
+		existing.phase,
 		ParticipantPhase::Prepared | ParticipantPhase::Applied
-	))
+	)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,8 +168,7 @@ pub fn next_participant<'a>(
 	let mut selected = None;
 	let mut reserved = None;
 	for vote in votes {
-		let phase = vote.vote_phase()?;
-		match (state.decision.as_deref(), state.visible, phase) {
+		match (state.decision.as_deref(), state.visible, vote.phase) {
 			(None, false, Pending) => {
 				selected.get_or_insert((vote, ParticipantOperation::Reserve));
 			}
@@ -208,7 +209,7 @@ pub fn validate_acknowledgement(
 			"participant acknowledged another manifest".into(),
 		));
 	}
-	if response.participant_phase()? != operation.expected_phase(state) {
+	if response.phase != operation.expected_phase(state) {
 		return Err(Error::Conflict(
 			"participant returned an unexpected phase".into(),
 		));
@@ -232,6 +233,14 @@ pub fn next_transition(
 	state: &Status,
 	votes: &[Vote],
 ) -> Result<(CoordinatorTransition, &'static str)> {
+	if state.complete || votes.is_empty() {
+		return Err(Error::Conflict("invalid coordinator state".into()));
+	}
+	if state.decision.is_some() && next_participant(state, votes)?.is_some() {
+		return Err(Error::Conflict(
+			"participant acknowledgements outstanding".into(),
+		));
+	}
 	let (allowed, change, detail, error): (&[VotePhase], _, _, _) =
 		match (state.decision.as_deref(), state.visible) {
 			(None, false) => (
@@ -265,7 +274,7 @@ pub fn next_transition(
 			}
 		};
 	for vote in votes {
-		if !allowed.contains(&vote.vote_phase()?) {
+		if !allowed.contains(&vote.phase) {
 			return Err(Error::Conflict(error.into()));
 		}
 	}

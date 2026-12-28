@@ -69,9 +69,13 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 	)
 	.await;
 	assert_eq!(status, 200, "{original}");
-	let (status, posted) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({
+	let (status, posted) = p.aa.post_as(
+		&p.token,
+		&format!("/api/threads/{thread}/channel-messages"),
+		json!({
 		"content":"Please attach the report","idempotency_key":Uuid::new_v4(),"attachment_ids":[original["id"]]
-	})).await;
+	}),
+	).await;
 	assert_eq!(status, 200, "{posted}");
 
 	p.model
@@ -113,14 +117,13 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	.unwrap()
 	.thread_id;
 	// A Task uses a logical participant only through an observed, open Task revision.
-	let (status, participant) = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&format!("/api/threads/{thread}/memory/participants"),
-		json!({"agent":{"id":"research","version":"1.0.0"}}),
-	)
-	.await;
+	let (status, participant) =
+		p.aa.post_as(
+			&p.token,
+			&format!("/api/threads/{thread}/memory/participants"),
+			json!({"agent":{"id":"research","version":"1.0.0"}}),
+		)
+		.await;
 	assert_eq!(status, 200, "{participant}");
 	let selected =
 		json!({"participant":participant["id"],"expected_revision":participant["revision"]});
@@ -140,10 +143,8 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 				&& item["revision"] == selected["expected_revision"]),
 		"{page}"
 	);
-	let (status, open) = request(
-		&p.aa,
+	let (status, open) = p.aa.post_as(
 		&p.token,
-		"POST",
 		&format!("/api/threads/{thread}/tasks"),
 		json!({"parent_id":p.task,"title":"Assigned research","description":"Use the participant memory"}),
 	)
@@ -256,7 +257,7 @@ async fn prepare_behind_participant(
 			[pid],
 		))
 		.to_string(PostgresQueryBuilder);
-	let prepare = request(&p.aa, &p.token, "POST", path, input);
+	let prepare = p.aa.post_as(&p.token, path, input);
 	tokio::pin!(prepare);
 	let observed = async {
 		loop {
